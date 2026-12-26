@@ -12,16 +12,21 @@ pub fn Job.compile(job: Job) -> Outcome needs { Machine } fails { Broken, Unsupp
     let only = std.sys.Env.var("FHC_COMPILER") ?? ""
     let why = why_not_own(job.tools)
     if why == "" {
-        let graph = try Graph.of(job.units, job.environment())
+        let graph = try Graph.of(job.units, job.environment(), job.root)
         match graph {
             .Err(Broken { text }) => why = text
             .Ok(g) => {
+                if g.cycle is .Some(c) {
+                    // GHCi says it itself.
+                    if !job.for_ghci { complain(c.text) }
+                    return Outcome { ok: false, errors: [c.file.clone()], modules: [], files: [] }
+                }
                 for maker in [Maker.Own, Maker.Exact, Maker.GhcModules] {
                     if !maker.is_wanted(only) { continue }
                     let made = job.compile_with(g, maker, why) catch { Broken { text } => Made { why: text, news: false, outcome: Outcome { ok: false, errors: [], modules: [], files: [] } }, _ => ? }
                     if made.why == "" { return made.outcome }
                     if maker == .Own { job.splicer().forget() }
-                    if made.news { job.report.say(if maker == .Own { "fhc's exact compiler takes over: ${made.why}." } else { "GHC compiles this project: ${made.why}." }) }
+                    if made.news || maker != .Own { job.report.say(if maker == .Own { "fhc's exact compiler takes over: ${made.why}." } else { "GHC compiles this project: ${made.why}." }) }
                     job.report.detail("fhc's ${maker.title()} compiler isn't used: ${made.why}")
                     why = made.why
                 }
@@ -132,8 +137,7 @@ struct Shop {
     unwanted: Vec<bool>
     /// What each unit is compiled with.
     how: Vec<str>
-    /// The warnings about each unit as a whole, or nothing (`Graph.about_units`).
-    unlisted: Vec<str>
+    about: Vec<AboutUnit>
     maker: Maker
     /// Where the files of this compiler are.
     dir: str
@@ -225,16 +229,9 @@ fn Job.why_not(job: Job, g: Graph, maker: Maker) -> str needs { std.sys.Fs } {
         let what: Vec<str> = if maker == .Own { [flag_for_ghc(o) for o in u.options] } else { [lacking(u.options, false)].to_vec() }
         for w in what { if w != "" { return "${u.id} is compiled with $w" } }
     }
-    let unlisted = g.unlisted(job.units)
-    for i in 0..job.units.len() {
-        if unlisted[i] != "" && job.units[i].warnings().is_fatal(fhc.exact.flags.WARN_MISSING_HOME_MODULES) { return "${job.units[i].id} needs modules that it doesn't list, and is compiled with -Werror" }
-    }
-    let fatal = [u.warnings().is_fatal(fhc.exact.flags.WARN_UNUSED_PACKAGES) for u in job.units]
-    if fatal.contains(true) {
-        let unused = g.unused_packages(job)
-        for i in 0..job.units.len() { if fatal[i] && unused[i] != "" { return "${job.units[i].id} depends on packages that it doesn't need, and is compiled with -Werror" } }
-    }
     if maker != .Own { return "" }
+    let about = g.about_units(job)
+    for i in 0..job.units.len() { if about[i].fatal { return "a warning about ${job.units[i].id} is an error" } }
     for n in g.nodes {
         if n.boot { return "${under(job.root, n.file)} is an hs-boot file" }
         for o in n.header.options { if flag_for_ghc(o) != "" { return "${under(job.root, n.file)} asks for ${flag_for_ghc(o)}" } }
@@ -304,12 +301,13 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let headers = if maker == .Own { [] } else { job.headers() }
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
-        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.about_units(job) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
         ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), shared_code: SharedCode.of(job), job: job.clone()
     }
     let all = shop.survey(move notes)
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
+    let left_out = shop.leave_out()
     let done = Vec.filled(all.len(), false)
     let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
@@ -346,7 +344,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
         works.why = "fhc left out ${works.left} modules"
         works.news = true
     }
-    let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty() && works.broken.is_empty(), errors: works.broken.clone(), modules: [], files: [] }
+    let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty() && works.broken.is_empty() && left_out.is_empty(), errors: works.broken.clone(), units: move left_out, modules: [], files: [] }
     if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
     if !works.wrong.is_empty() {
         if maker == .Own { return job.ask_ghc(shop, works, dir, about)? }
@@ -443,6 +441,24 @@ fn Shop.survey(mut s: Shop, move notes: Vec<Note>) -> Vec<Note> {
         if s.graph.nodes[i].twin is .Some(boot) { todo.push(boot) }
     }
     move notes
+}
+
+/// Leaves out the units that GHC wouldn't begin because a warning about them is an error, and those that need them. Shows the messages, and returns the former.
+/// GHCi shows them itself for the component that it loads, which is the last one.
+fn Shop.leave_out(mut s: Shop) -> Vec<str> needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    let gone = Set.new<str>()
+    if !s.job.suspects.is_empty() { return out }
+    for u in 0..s.job.units.len() {
+        let unit = s.job.units[u]
+        if s.about[u].fatal && !(s.job.for_ghci && u + 1 == s.job.units.len()) {
+            complain(s.about[u].text)
+            out.push(unit.id.clone())
+        } else if !unit.values_of("-package-id").any({ d => gone.contains(d) }) { continue }
+        gone.insert(unit.id.clone())
+        for i in 0..s.graph.nodes.len() { if s.graph.nodes[i].unit == u { s.unwanted[i] = true } }
+    }
+    out
 }
 
 /// Deletes the files of modules that are gone: GHC would think that they are there.
@@ -880,9 +896,9 @@ fn Shop.take(s: Shop, by_ghc: bool, works: std.sync.Mutex<Works>) -> Option<Begu
             let b = move found
             if b.had != "" { b.old = std.sys.Fs.read(s.outputs(b.node).0) catch { _ => [] } }
             let unit = s.graph.nodes[b.node].unit
-            if s.unlisted[unit] != "" {
-                let new: bool = works.with({ w => w.told.insert("$unit\n${s.unlisted[unit]}") })
-                if new { complain(s.unlisted[unit]) }
+            if s.about[unit].text != "" {
+                let new: bool = works.with({ w => w.told.insert("$unit\n${s.about[unit].text}") })
+                if new { complain(s.about[unit].text) }
             }
             .Some(move b)
         }

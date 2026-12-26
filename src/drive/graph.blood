@@ -1,7 +1,11 @@
 namespace fhc.drive
 
 /// The modules of some units and how they depend on one another, dependencies first.
-pub struct Graph { pub nodes: Vec<Node> }
+pub struct Graph {
+    pub nodes: Vec<Node>
+    /// Then the order of the nodes means nothing.
+    pub cycle: Option<ImportCycle> = .None
+}
 
 pub struct Node {
     /// Index of the unit in the list the graph was made from.
@@ -24,15 +28,19 @@ pub struct Node {
     pub twin: Option<u64>
 }
 
-/// Finds every module the units need, starting from the ones they list. Programs that make a module's text run in `env`.
-pub fn Graph.of(sources: [Source], env: [str]) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
-    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], read: read_ahead(sources), env: env.to_vec() }
+/// Modules that import each other in a circle, and no `hs-boot` file breaks it. `text` is what GHC says; `file` is one of theirs.
+pub struct ImportCycle { pub text: str, pub file: str }
+
+/// Finds every module the units need, starting from the ones they list. Programs that make a module's text run in `env`. Messages name files from `root`.
+pub fn Graph.of(sources: [Source], env: [str], root: str) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
+    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: read_ahead(sources), env: env.to_vec() }
     for u in 0..sources.len() {
         let s = sources[u]
         if s.main != "" { let _ = b.add_file(sources, u, "main", s.main, false)? }
         for m in s.modules { let _ = b.add(sources, u, m, false)? }
     }
-    b.add_twins()?
+    b.add_twins()
+    let cycle: Option<ImportCycle> = if b.circular { .Some(b.about_cycle(root)) } else { .None }
     // Nodes were numbered as they were met; number them again in the order they were finished.
     let place = Vec.filled(b.nodes.len(), 0u64)
     for i in 0..b.order.len() { place[b.order[i]] = i }
@@ -43,14 +51,27 @@ pub fn Graph.of(sources: [Source], env: [str]) -> Graph needs { std.sys.Fs, std.
         if n.twin is .Some(t) { n.twin = .Some(place[t]) }
         nodes.push(move n)
     }
-    Graph { nodes: move nodes }
+    Graph { nodes: move nodes, cycle }
 }
 
-/// The warnings about each unit that `ghc --make` gives before it compiles, or nothing.
-fn Graph.about_units(g: Graph, job: Job) -> Vec<str> needs { std.sys.Fs } {
+/// What `ghc --make` says about a unit before it compiles any of its modules, or nothing. If one of these warnings is an error, GHC compiles none of them.
+struct AboutUnit { text: str, fatal: bool }
+
+fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs } {
     let unlisted = g.unlisted(job.units)
     let unused = g.unused_packages(job)
-    [ if unlisted[u] != "" && unused[u] != "" { "${unlisted[u]}\n${unused[u]}" } else { "${unlisted[u]}${unused[u]}" } for u in 0..job.units.len() ]
+    let out: Vec<AboutUnit> = []
+    for u in 0..job.units.len() {
+        let w = job.units[u].warnings()
+        let fatal = unlisted[u] != "" && w.is_fatal(fhc.exact.flags.WARN_MISSING_HOME_MODULES) || unused[u] != "" && w.is_fatal(fhc.exact.flags.WARN_UNUSED_PACKAGES)
+        out.push(AboutUnit { text: std.text.join([t.clone() for t in [unlisted[u].clone(), unused[u].clone()] if t != ""], "\n"), fatal })
+    }
+    out
+}
+
+/// The first line of a message that is about no place in a file.
+fn driver_warning(code: u64, name: str, fatal: bool) -> str {
+    "<no location info>: ${if fatal { "error" } else { "warning" }}: [GHC-$code] [-W$name${if fatal { ", Werror=$name" } else { "" }}]"
 }
 
 /// What GHC says about the modules that each unit needs but doesn't list (`warnMissingHomeModules`), or nothing.
@@ -58,27 +79,28 @@ fn Graph.unlisted(g: Graph, units: [Source]) -> Vec<str> {
     let out: Vec<str> = []
     for u in 0..units.len() {
         let names = [n.header.name.clone() for n in g.nodes if n.unit == u && n.file != units[u].main && !units[u].modules.contains(n.header.name)]
-        out.push(if names.is_empty() || !units[u].warnings().has(fhc.exact.flags.WARN_MISSING_HOME_MODULES) { "" } else { about_unlisted(units[u].id, move names) })
+        out.push(if names.is_empty() || !units[u].warnings().has(fhc.exact.flags.WARN_MISSING_HOME_MODULES) { "" } else { about_unlisted(units[u].id, move names, units[u].warnings().is_fatal(fhc.exact.flags.WARN_MISSING_HOME_MODULES)) })
     }
     out
 }
 
 /// `DriverMissingHomeModules`, as GHC prints it.
-fn about_unlisted(unit: str, move names: Vec<str>) -> str {
+fn about_unlisted(unit: str, move names: Vec<str>, fatal: bool) -> str {
     names.sort()
     // `sep`: on one line if they have room there.
     let apart = if std.text.join(names, " ").len() <= 67 { " " } else { "\n        " }
-    "<no location info>: warning: [GHC-32850] [-Wmissing-home-modules]\n    These modules are needed for compilation but not listed in your .cabal file's other-modules for ‘$unit’ :\n        ${std.text.join(names, apart)}"
+    "${driver_warning(32850, "missing-home-modules", fatal)}\n    These modules are needed for compilation but not listed in your .cabal file's other-modules for ‘$unit’ :\n        ${std.text.join(names, apart)}"
 }
 
 test "the message about modules that aren't listed" {
-    assert about_unlisted("a-1-inplace", ["B.C", "A"]).ends_with(" for ‘a-1-inplace’ :\n        A B.C")
+    assert about_unlisted("a-1-inplace", ["B.C", "A"], false).ends_with(" for ‘a-1-inplace’ :\n        A B.C")
+    assert about_unlisted("a", ["A"], true).starts_with("<no location info>: error: [GHC-32850] [-Wmissing-home-modules, Werror=missing-home-modules]\n    These modules")
     let long = [ "Module.With.A.Long.Name$i" for i in 1..4 ]
-    assert about_unlisted("a-1-inplace", move long).ends_with(" :\n        Module.With.A.Long.Name1\n        Module.With.A.Long.Name2\n        Module.With.A.Long.Name3")
+    assert about_unlisted("a-1-inplace", move long, false).ends_with(" :\n        Module.With.A.Long.Name1\n        Module.With.A.Long.Name2\n        Module.With.A.Long.Name3")
 }
 
 /// A module needs its own `hs-boot` file if some module imports that, whether it reaches that module or not.
-fn Builder.add_twins(mut b: Builder) fails { Broken } {
+fn Builder.add_twins(mut b: Builder) {
     let some = false
     for i in 0..b.nodes.len() {
         if b.nodes[i].boot { continue }
@@ -90,20 +112,119 @@ fn Builder.add_twins(mut b: Builder) fails { Broken } {
     if !some { return }
     b.order.clear()
     for i in 0..b.nodes.len() { b.state[i] = 0 }
-    for i in 0..b.nodes.len() { b.visit(i)? }
+    for i in 0..b.nodes.len() { b.visit(i) }
 }
 
 /// Puts a node into the order after all that it imports.
-fn Builder.visit(mut b: Builder, node: u64) fails { Broken } {
-    if b.state[node] == 2 { return }
-    if b.state[node] == 1 { fail Broken { text: cycle(b.nodes[node].file, b.nodes[node].header.name) } }
+fn Builder.visit(mut b: Builder, node: u64) {
+    if b.state[node] == 1 { b.circular = true }
+    if b.state[node] != 0 { return }
     b.state[node] = 1
-    for i in b.nodes[node].imports.clone() { b.visit(i)? }
+    for i in b.nodes[node].imports.clone() { b.visit(i) }
     b.state[node] = 2
     b.order.push(node)
 }
 
-fn cycle(file: str, name: str) -> str { "$file: error: [GHC-92213]\n    Module graph contains a cycle through module ‘$name’" }
+/// What GHC says about the first cycle (`cyclicModuleErr`).
+fn Builder.about_cycle(b: Builder, root: str) -> ImportCycle {
+    let circle = b.shortest(b.circular_group())
+    let shown = [ "module ‘${b.nodes[i].header.name}’ (${under(root, b.nodes[i].file)})" for i in circle ]
+    let text = "Module graph contains a cycle:\n"
+    if shown.len() == 1 { text.push("  ${shown[0]} imports itself") } else {
+        text.push("        ${shown[0]}\n        imports ${shown[1]}")
+        for i in 2..shown.len() { text.push("\n  which imports ${shown[i]}") }
+        text.push("\n  which imports ${shown[0]}")
+    }
+    ImportCycle { text, file: under(root, b.nodes[circle[0]].file) }
+}
+
+/// The first nodes that all reach each other, in GHC's order (`topSortModules` with `Data.Graph.scc`): the same cycle is shown each time, whatever file the search began with.
+fn Builder.circular_group(b: Builder) -> Vec<u64> {
+    let count = b.nodes.len()
+    let ranks: Vec<(str, bool, u64, u64)> = [ (b.nodes[i].header.name.clone(), b.nodes[i].boot, b.nodes[i].unit, i) for i in 0..count ]
+    ranks.sort()
+    ranks.reverse()
+    let place = Vec.filled(count, 0u64)
+    for k in 0..count { place[ranks[k].3] = k }
+    let next: Vec<Vec<u64>> = []
+    let users: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for k in 0..count {
+        let to = [ place[d] for d in b.nodes[ranks[k].3].imports ]
+        to.sort()
+        next.push(move to)
+    }
+    for k in 0..count { for d in next[count - 1 - k] { users[d].push(count - 1 - k) } }
+    let ends = Search { next: move users, seen: Vec.filled(count, false), begun: [], done: [] }
+    for k in 0..count { ends.from(k) }
+    let s = Search { next: next.clone(), seen: Vec.filled(count, false), begun: [], done: [] }
+    for k in 0..count {
+        s.begun.clear()
+        s.from(ends.done[count - 1 - k])
+        if s.begun.len() > 1 || s.begun.len() == 1 && next[s.begun[0]].contains(s.begun[0]) { return [ ranks[p].3 for p in s.begun ] }
+    }
+    []
+}
+
+/// Follows a graph, depth first. The lists have the nodes in the order in which they were met, and in the order in which all behind them was done.
+struct Search { next: Vec<Vec<u64>>, seen: Vec<bool>, begun: Vec<u64>, done: Vec<u64> }
+
+fn Search.from(mut s: Search, node: u64) {
+    if s.seen[node] { return }
+    s.seen[node] = true
+    s.begun.push(node)
+    for d in s.next[node].clone() { s.from(d) }
+    s.done.push(node)
+}
+
+/// The shortest way from a node back to itself within `group`. It begins with the first of those that import the fewest others of the group (`findCycle`).
+fn Builder.shortest(b: Builder, group: Vec<u64>) -> Vec<u64> {
+    let start = group[0]
+    let fewest = u64.MAX
+    for i in group {
+        let count = [ d for d in b.nodes[i].imports if group.contains(d) ].len()
+        if count < fewest { start = i }
+        fewest = std.num.min(fewest, count)
+    }
+    let seen = Set.new<u64>()
+    let now: Vec<Vec<u64>> = [[start]]
+    loop {
+        let later: Vec<Vec<u64>> = []
+        for path in now {
+            let further: Vec<Vec<u64>> = []
+            for d in b.nodes[path[path.len() - 1]].imports {
+                if d == start { return path.clone() }
+                if !group.contains(d) || !seen.insert(d) { continue }
+                let longer = path.clone()
+                longer.push(d)
+                further.push(move longer)
+            }
+            further.append_move(later)
+            later = move further
+        }
+        if later.is_empty() { return [start] }
+        now = move later
+    }
+}
+
+fn cycle_among(files: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken, std.sys.IoError } {
+    let names: Vec<str> = []
+    for (name, imports) in files {
+        std.sys.Fs.write_atomic("/a/$name.hs", "module $name where\n${std.text.join([ "import $i\n" for i in imports.split(" ") if i != "" ], "")}")?
+        names.push(name.clone())
+    }
+    let a = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: move names, main: "", objects: [], inputs: [], depends: [] }
+    if Graph.of([a], [], "/a")?.cycle is .Some(c) { c.text.clone() } else { "" }
+}
+
+test "GHC's words for modules that import each other in a circle" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/a")?
+        assert cycle_among([("A", "A")])? == "Module graph contains a cycle:\n  module ‘A’ (A.hs) imports itself"
+        assert cycle_among([("A", "B"), ("B", "A")])? == "Module graph contains a cycle:\n        module ‘B’ (B.hs)\n        imports module ‘A’ (A.hs)\n  which imports module ‘B’ (B.hs)"
+        // Of `Env` and `Opt`, which both import one module of the group, the second comes first in GHC's order, though it is imported later.
+        assert cycle_among([("Parse", "Env Opt"), ("Opt", "Low Parse"), ("Env", "Parse"), ("Low", "")])?.contains("module ‘Opt’ (Opt.hs)\n        imports module ‘Parse’ (Parse.hs)\n  which imports module ‘Opt’")
+    }
+}
 
 struct Builder {
     nodes: Vec<Node>
@@ -113,6 +234,8 @@ struct Builder {
     order: Vec<u64>
     /// 1 while a node's imports are followed, 2 when they are done.
     state: Vec<u8>
+    /// Whether some node leads back to itself.
+    circular: bool
     /// Files that have been read already.
     read: Map<str, Text>
     env: Vec<str>
@@ -140,7 +263,7 @@ fn read_ahead(sources: [Source]) -> Map<str, Text> needs { std.sys.Fs, std.tasks
 /// Adds a module of a unit and all it imports. Nothing if the unit has no such file.
 fn Builder.add(mut b: Builder, sources: [Source], unit: u64, name: str, boot: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { Broken } {
     if b.at.lookup("$unit $name $boot") is .Some(i) {
-        if b.state[i] == 1 { fail Broken { text: cycle(b.nodes[i].file, name) } }
+        if b.state[i] == 1 { b.circular = true }
         return .Some(i)
     }
     let stem = name.replace(".", "/")
@@ -292,7 +415,7 @@ test "modules come after what they import" {
         }
         let library = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["A", "B"], main: "", objects: [], inputs: [], depends: [] }
         let program = Source { id: "m", package: "m", version: "1", component: "exe:m", dir: "/m", out: "/o/m", options: [], source_dirs: ["/m"], modules: [], main: "/m/Main.hs", objects: [], inputs: [], depends: ["a"] }
-        let g = Graph.of([library, program], [])?
+        let g = Graph.of([library, program], [], "/")?
         assert [n.file.clone() for n in g.nodes] == ["/a/A.hs-boot", "/a/B.hs", "/a/A.hs", "/m/Main.hs"]
         assert g.nodes[3].imports == [2] && g.nodes[2].imports == [1, 0] && g.nodes[2].twin == .Some(0) && g.nodes[1].twin == .None
         let s = g.schedule([false, false, false, false], false)
@@ -313,7 +436,7 @@ test "an import that names a package means that one's module" {
         }
         let a = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["A"], main: "", objects: [], inputs: [], depends: [] }
         let b = Source { id: "b", package: "b", version: "1", component: "lib", dir: "/b", out: "/o/b", options: [], source_dirs: ["/b"], modules: ["A"], main: "", objects: [], inputs: [], depends: ["a"] }
-        let g = Graph.of([a, b], [])?
+        let g = Graph.of([a, b], [], "/")?
         assert [n.file.clone() for n in g.nodes] == ["/a/A.hs", "/b/A.hs"] && g.nodes[1].imports == [0]
     }
 }
