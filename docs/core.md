@@ -29,7 +29,8 @@ GHC, so compare variables with `s.same_var(a, b)`, never with `==`. Lists are ra
 - **Types from interface files load on first use too.** An unread one is the node `Later`, and `s.ty(t)` reads it, so it takes `mut s`. Look where GHC looks and
   not before: the order in which files are read shows in object files ([hi.md](hi.md)). Code that makes a node must not look into its parts; `add_ty` counts
   an unread part as having free variables. Printing doesn't read (`s.seen_ty`), so a test calls `s.look_at_all()` before it prints.
-- Sets and maps keyed by uniques are `fhc.exact.Map64` (order of the numbers, like `UniqFM`) and `DMap` (insertion order, like `UniqDFM`) in `s.maps`.
+- Sets and maps keyed by uniques are `fhc.exact.Map64` (order of the numbers, like `UniqFM`) and `DMap` (insertion order, like `UniqDFM`) in `s.maps`. A pass over a whole
+  program keeps the variables of the outermost level in a table that changes in place (`s.maps.begin_base`, `sink`); a map over it holds only what is its own.
 - GHC's free-variable walks go from right to left (`tyCoFVsOfTypes`), but `mapUnionFV` goes from left to right. The order of lists depends on it.
 
 ## What is where

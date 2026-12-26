@@ -4,7 +4,7 @@
 /// Ported from GHC.Data.Word64Map (as GHC.Types.Unique.{FM, Set, DFM} use it).
 namespace fhc.exact
 
-/// A map: index of its topmost node in `Maps`; 0 is the empty map. A value of 0 means "absent".
+/// A map: the link to its topmost node in `Maps`; 0 is the empty map. A value of 0 means "absent".
 @derive(Copy, Eq)
 pub struct Map64 { pub root: u32 = 0 }
 
@@ -12,196 +12,310 @@ pub struct Map64 { pub root: u32 = 0 }
 @derive(Copy, Eq)
 pub struct DMap { pub map: Map64 = Map64 {}, pub next: u32 = 0 }
 
-/// The nodes of all maps: a binary trie over the bits of the key, highest first. Ids with `LEAF` set are leaves.
+/// The nodes of all maps: a trie that takes two bits of the key at a time, the highest first. GHC's takes one, but a big module's maps have a hundred thousand
+/// entries, and most of the time went into following seventeen links. Nodes for three bits are as fast, and take half as much memory again.
+///
+/// A link is a leaf's index with `LEAF`, or a node's index and in the lowest five bits its level: which two bits of the key it takes, counted from the lowest.
+/// The link 0 leads nowhere.
+///
+/// Whoever goes over a whole program has the variables of its outermost level in every set of variables that are in scope. They are kept apart, in a table that
+/// changes in place (`begin_base`): the root of a map over it has the bit `OVER`, and the rest of it leads to what the map has of its own.
 pub struct Maps {
-    priv forks: Vec<Fork>
+    priv nodes: Vec<MapNode>
     priv leaves: Vec<Leaf>
-    /// The ids of the first fork and the first leaf. Lower ones belonged to maps that `forget` has ended; looking at such a map is a crash.
-    priv first_fork: u32 = 0
+    priv base: Base
+    /// The indices of the first node and the first leaf. Lower ones belonged to maps that `forget` has ended; looking at such a map is a crash.
+    priv first_node: u32 = 0
     priv first_leaf: u32 = 0
 }
 
 const LEAF: u32 = 0x8000_0000
+const OVER: u32 = 0x4000_0000
+const LEVEL: u32 = 31
+/// How many nodes and how many leaves have indices.
+const MOST_NODES: u64 = 1 << 25
+const MOST_LEAVES: u64 = 1 << 30
 
-/// All keys below share the bits of `key` above its lowest set bit; that bit is 0 in the keys on the left, 1 on the right.
+/// All keys below share the bits of `key` above those that the node's level takes. At least two of the links lead somewhere.
 @derive(Copy)
-priv struct Fork { key: u64, left: u32, right: u32 }
+priv struct MapNode { key: u64, below: [u32; 4] }
 
 @derive(Copy)
 priv struct Leaf { key: u64, value: u32, tag: u32 }
 
+/// `slots` is an open table of a power of two places, more than half of them free (with the key 0). `below` is the greatest key below `limit`.
+priv struct Base { slots: Vec<Leaf> = [], used: u64 = 0, limit: u64 = 0, below: u64 = 0, on: bool = false }
+
 pub fn Maps.new() -> Maps {
-    let m = Maps { forks: [], leaves: [] }
-    m.forks.push(Fork { key: 0, left: 0, right: 0 })
+    let m = Maps { nodes: [], leaves: [], base: Base {} }
+    m.nodes.push(MapNode { key: 0, below: [0; 4] })
     m
 }
 
 /// Where the arrays end, to give back with `release` what was added since.
 @derive(Copy)
-pub struct Mark { forks: u64, leaves: u64 }
+pub struct Mark { nodes: u64, leaves: u64 }
 
-pub fn Maps.mark(m: Maps) -> Mark { Mark { forks: m.forks.len(), leaves: m.leaves.len() } }
+pub fn Maps.mark(m: Maps) -> Mark { Mark { nodes: m.nodes.len(), leaves: m.leaves.len() } }
 
 /// Forget all maps made since `mark`.
 pub fn Maps.release(mut m: Maps, mark: Mark) {
-    m.forks.truncate(mark.forks)
+    m.nodes.truncate(mark.nodes)
     m.leaves.truncate(mark.leaves)
 }
 
 /// Forget all maps. No map made before may be used again, except the empty one.
 pub fn Maps.forget(mut m: Maps) {
-    m.first_fork += m.forks.len().to_u32()
-    m.first_leaf += m.leaves.len().to_u32()
-    m.forks.clear()
+    // Indices begin again only when half of them are used: until then an old map can't pass for a new one.
+    m.first_node = next_first(m.first_node, m.nodes.len(), MOST_NODES)
+    m.first_leaf = next_first(m.first_leaf, m.leaves.len(), MOST_LEAVES)
+    m.nodes.clear()
     m.leaves.clear()
+    m.base.on = false
+}
+
+priv fn next_first(first: u32, used: u64, most: u64) -> u32 {
+    let next = first.to_u64() + used
+    if next < most / 2 { next.to_u32() } else { 1 }
+}
+
+// ---- The base ----
+
+/// Begins a new base, without entries, and gives a map over it. It ends with the next `begin_base` or `forget`. `key_below` works for maps over it only with `limit`.
+pub fn Maps.begin_base(mut m: Maps, limit: u64) -> Map64 {
+    let none = Leaf { key: 0, value: 0, tag: 0 }
+    for i in 0..m.base.slots.len() { m.base.slots[i] = none }
+    while m.base.slots.len() < 1024 { m.base.slots.push(none) }
+    m.base.used = 0
+    m.base.limit = limit
+    m.base.below = 0
+    m.base.on = true
+    Map64 { root: OVER }
+}
+
+/// Moves what a map over the base has of its own there. From now on all maps over the base have these entries. Returns the map as it is now.
+pub fn Maps.sink(mut m: Maps, map: Map64) -> Map64 {
+    assert map.root & OVER != 0
+    m.sink_below(map.root & ~OVER)
+    Map64 { root: OVER }
+}
+
+priv fn Maps.sink_below(mut m: Maps, id: u32) {
+    if id == 0 { return }
+    if is_leaf(id) {
+        let l = m.leaf_at(id)
+        m.base.put(l)
+        return
+    }
+    let below = m.nodes[m.place(id)].below
+    for i in 0..4u64 { m.sink_below(below[i]) }
+}
+
+priv fn Base.put(mut b: Base, l: Leaf) {
+    assert b.on && l.key != 0
+    if (b.used + 1) * 2 > b.slots.len() {
+        let old = std.mem.replace(mut b.slots, std.Vec.filled(b.slots.len() * 2, Leaf { key: 0, value: 0, tag: 0 }))
+        for x in old { if x.key != 0 {
+            let at = b.place(x.key)
+            b.slots[at] = x
+        } }
+    }
+    let at = b.place(l.key)
+    if b.slots[at].key == 0 { b.used += 1 }
+    b.slots[at] = l
+    if l.key < b.limit && l.key > b.below { b.below = l.key }
+}
+
+/// Where a key is or would be.
+@inline
+@overflow(wrap)
+priv fn Base.place(b: Base, key: u64) -> u64 {
+    let mask = b.slots.len() - 1
+    let at = ((key * 0x9e37_79b9_7f4a_7c15) >> 32) & mask
+    while b.slots[at].key != key && b.slots[at].key != 0 { at = (at + 1) & mask }
+    at
+}
+
+/// The value of a key in the base, or 0.
+priv fn Base.value(b: Base, key: u64) -> u32 {
+    assert b.on
+    b.slots[b.place(key)].value
+}
+
+/// A map with all these entries of its own.
+priv fn Maps.flat(mut m: Maps, map: Map64) -> Map64 {
+    if map.root & OVER == 0 { return map }
+    let out = Map64 { root: map.root & ~OVER }
+    for i in 0..m.base.slots.len() {
+        let l = m.base.slots[i]
+        if l.key != 0 && !m.has(out, l.key) { out = m.insert(out, l.key, l.value) }
+    }
+    out
 }
 
 pub fn Map64.is_empty(x: Map64) -> bool { x.root == 0 }
 pub fn DMap.is_empty(x: DMap) -> bool { x.map.root == 0 }
 
-priv fn Maps.fork(m: Maps, id: u32) -> Fork { m.forks[(id - m.first_fork).to_u64()] }
+@inline
+priv fn is_leaf(id: u32) -> bool { id >= LEAF }
 
-priv fn Maps.leaf_at(m: Maps, id: u32) -> Leaf { m.leaves[((id & 0x7fff_ffff) - m.first_leaf).to_u64()] }
+/// Where a node is.
+@inline
+@overflow(wrap)
+priv fn Maps.place(m: Maps, id: u32) -> u64 { ((id >> 5) - m.first_node).to_u64() }
 
-/// The id that the next fork gets.
-priv fn Maps.next_fork(m: Maps) -> u32 { m.first_fork + m.forks.len().to_u32() }
+@inline
+@overflow(wrap)
+priv fn Maps.leaf_at(m: Maps, id: u32) -> Leaf { m.leaves[((id ^ LEAF) - m.first_leaf).to_u64()] }
 
-priv fn low_bit(x: u64) -> u64 { x & x.wrapping_neg() }
+/// Which of the links of a node at `level` is the one for `key`.
+@inline
+@overflow(wrap)
+priv fn turn(key: u64, level: u32) -> u64 { (key >> (level * 2).to_u64()) & 3 }
 
-/// Whether `key` belongs below a fork.
-priv fn Fork.covers(f: Fork, key: u64) -> bool {
-    let bit = low_bit(f.key)
-    ((key ^ f.key) & ~(bit | bit.wrapping_sub(1))) == 0
-}
+/// Whether two keys differ above the bits that `level` takes.
+@inline
+@overflow(wrap)
+priv fn part_above(a: u64, b: u64, level: u32) -> bool { ((a ^ b) >> (level * 2).to_u64()) >> 2 != 0 }
 
-/// On which side of a fork `key` belongs, if it belongs below it: the fork's own key is the lowest one on the right.
-priv fn Fork.goes_right(f: Fork, key: u64) -> bool { key >= f.key }
-
-/// The child of a fork on `key`'s side.
-priv fn Fork.towards(f: Fork, key: u64) -> u32 { if f.goes_right(key) { f.right } else { f.left } }
+/// The level that takes the highest bit in which two keys differ.
+priv fn parting(a: u64, b: u64) -> u32 { ((63 - (a ^ b).leading_zeros()) / 2).to_u32() }
 
 priv fn Maps.add_leaf(mut m: Maps, key: u64, value: u32, tag: u32) -> u32 {
-    let id = (m.first_leaf + m.leaves.len().to_u32()) | LEAF
+    let at = m.first_leaf.to_u64() + m.leaves.len()
+    assert at < MOST_LEAVES
     m.leaves.push(Leaf { key, value, tag })
-    id
+    at.to_u32() | LEAF
 }
 
-priv fn Maps.add_fork(mut m: Maps, key: u64, left: u32, right: u32) -> u32 {
-    if left == 0 { return right }
-    if right == 0 { return left }
-    let id = m.next_fork()
-    m.forks.push(Fork { key, left, right })
-    id
+priv fn Maps.push_node(mut m: Maps, level: u32, node: MapNode) -> u32 {
+    let at = m.first_node.to_u64() + m.nodes.len()
+    assert at < MOST_NODES
+    m.nodes.push(node)
+    at.to_u32() << 5 | level
 }
 
-/// Some key below a node, from which the fork's prefix can be read off.
-priv fn Maps.key_of(m: Maps, id: u32) -> u64 { if id >= LEAF { m.leaf_at(id).key } else { m.fork(id).key } }
+/// A node with these links, or what its only link leads to.
+priv fn Maps.add_node(mut m: Maps, key: u64, level: u32, below: [u32; 4]) -> u32 {
+    let (only, count) = (0u32, 0u32)
+    for i in 0..4u64 { if below[i] != 0 {
+        only = below[i]
+        count += 1
+    } }
+    if count < 2 { only } else { m.push_node(level, MapNode { key, below }) }
+}
 
-/// Join two nodes whose keys differ in a bit above everything that differs within either.
+/// Join two nodes or leaves whose keys differ in a bit above everything that differs within either.
 priv fn Maps.join(mut m: Maps, a_key: u64, a: u32, b_key: u64, b: u32) -> u32 {
-    let differ = a_key ^ b_key
-    let bit = 1u64 << (63 - differ.leading_zeros())
-    let key = (a_key & ~(bit | (bit - 1))) | bit
-    if (a_key & bit) == 0 { m.add_fork(key, a, b) } else { m.add_fork(key, b, a) }
+    let level = parting(a_key, b_key)
+    let below: [u32; 4] = [0; 4]
+    below[turn(a_key, level)] = a
+    below[turn(b_key, level)] = b
+    m.push_node(level, MapNode { key: a_key, below })
 }
 
 /// The value of `key`, or 0.
 pub fn Maps.get(m: Maps, map: Map64, key: u64) -> u32 {
-    if map.root == 0 { return 0 }
-    let l = m.leaf_at(m.nearest(map.root, key))
-    if l.key == key { l.value } else { 0 }
+    let at = m.find_leaf(map.root & ~OVER, key)
+    if at != 0 { return m.leaf_at(at).value }
+    if map.root & OVER == 0 { 0 } else { m.base.value(key) }
 }
 
-/// The leaf below `id` that one comes to on `key`'s way. No other shares more of its highest bits with `key`.
-priv fn Maps.nearest(m: Maps, id: u32, key: u64) -> u32 {
+/// The leaf with a key, or 0.
+priv fn Maps.find_leaf(m: Maps, id: u32, key: u64) -> u32 {
     let at = id
-    while at < LEAF { at = m.fork(at).towards(key) }
-    at
+    while !is_leaf(at) {
+        if at == 0 { return 0 }
+        at = m.nodes[m.place(at)].below[turn(key, at & LEVEL)]
+    }
+    if m.leaf_at(at).key == key { at } else { 0 }
 }
 
-pub fn Maps.has(m: Maps, map: Map64, key: u64) -> bool { m.get(map, key) != 0 }
+pub fn Maps.has(m: Maps, map: Map64, key: u64) -> bool { m.find_leaf(map.root & ~OVER, key) != 0 || map.root & OVER != 0 && m.base.value(key) != 0 }
 
 pub fn Maps.one(mut m: Maps, key: u64, value: u32) -> Map64 { Map64 { root: m.add_leaf(key, value, 0) } }
 
 /// Set `key`'s value, whether it was there or not.
-pub fn Maps.insert(mut m: Maps, map: Map64, key: u64, value: u32) -> Map64 { Map64 { root: m.insert_below(map.root, key, value, 0) } }
-
-/// `id` with a leaf for `key`; a leaf that is there gives way. The forks on the way are made again, the topmost first.
-priv fn Maps.insert_below(mut m: Maps, id: u32, key: u64, value: u32, tag: u32) -> u32 {
-    if id == 0 { m.add_leaf(key, value, tag) } else { m.insert_beside(id, m.leaf_at(m.nearest(id, key)), key, value, tag) }
+pub fn Maps.insert(mut m: Maps, map: Map64, key: u64, value: u32) -> Map64 {
+    let over = map.root & OVER
+    if over != 0 && m.get(map, key) == value { return map }
+    Map64 { root: m.insert_below(map.root & ~OVER, Leaf { key, value, tag: 0 }, 0) | over }
 }
 
-/// The same; `there` is the leaf that `nearest` finds.
-priv fn Maps.insert_beside(mut m: Maps, id: u32, there: Leaf, key: u64, value: u32, tag: u32) -> u32 {
-    if there.key == key {
-        if there.value == value && there.tag == tag { return id }
-        return m.replace_leaf(id, key, value, tag)
-    }
-    // The new leaf parts from all others at this bit; forks at lower bits stay below the new fork.
-    let bit = 1u64 << (63 - (there.key ^ key).leading_zeros())
-    let leaf = m.add_leaf(key, value, tag)
-    let first = m.next_fork()
-    let next = first
+/// `id` with a leaf; one with the same key gives way. `link` leads to the leaf if it has been added already, else it is 0. The nodes on the way are made again,
+/// the topmost first.
+priv fn Maps.insert_below(mut m: Maps, id: u32, leaf: Leaf, link: u32) -> u32 {
+    let first = m.nodes.len()
+    let top = 0u32
+    // The node made last, and which of its links is the next to set.
+    let (last, slot) = (0u64, 0u64)
     let at = id
-    while at < LEAF {
-        let f = m.fork(at)
-        if low_bit(f.key) < bit { break }
-        next += 1
-        if f.goes_right(key) {
-            m.forks.push(Fork { key: f.key, left: f.left, right: next })
-            at = f.right
-        } else {
-            m.forks.push(Fork { key: f.key, left: next, right: f.right })
-            at = f.left
-        }
-    }
-    let fork_key = (key & ~bit.wrapping_sub(1)) | bit
-    m.forks.push(if (key & bit) == 0 { Fork { key: fork_key, left: leaf, right: at } } else { Fork { key: fork_key, left: at, right: leaf } })
-    first
-}
-
-/// The same for a key that is there.
-priv fn Maps.replace_leaf(mut m: Maps, id: u32, key: u64, value: u32, tag: u32) -> u32 {
-    let leaf = m.add_leaf(key, value, tag)
-    if id >= LEAF { return leaf }
-    let first = m.next_fork()
-    let next = first
-    let at = id
-    while at < LEAF {
-        let f = m.fork(at)
-        next += 1
-        at = f.towards(key)
-        let child = if at >= LEAF { leaf } else { next }
-        m.forks.push(if f.goes_right(key) { Fork { key: f.key, left: f.left, right: child } } else { Fork { key: f.key, left: child, right: f.right } })
-    }
-    first
-}
-
-pub fn Maps.delete(mut m: Maps, map: Map64, key: u64) -> Map64 { Map64 { root: m.delete_below(map.root, key) } }
-
-/// `id` without `key`. The forks on the way are made again but for the last, whose other side takes its place.
-priv fn Maps.delete_below(mut m: Maps, id: u32, key: u64) -> u32 {
-    if id == 0 { return 0 }
-    if m.leaf_at(m.nearest(id, key)).key != key { return id }
-    if id >= LEAF { return 0 }
-    let first = m.next_fork()
-    let next = first
-    let f = m.fork(id)
+    let new = 0u32
     while true {
-        let right = f.goes_right(key)
-        let below = if right { f.right } else { f.left }
-        let other = if right { f.left } else { f.right }
-        if below >= LEAF {
-            if next == first { return other }
-            // `f` was announced as the child of the fork made last.
-            let last = m.forks.len() - 1
-            let parent = m.forks[last]
-            m.forks[last] = if parent.goes_right(key) { Fork { right: other, ..parent } } else { Fork { left: other, ..parent } }
-            return first
+        if at == 0 {
+            new = m.link_to(leaf, link)
+            break
         }
-        next += 1
-        m.forks.push(if right { Fork { key: f.key, left: other, right: next } } else { Fork { key: f.key, left: next, right: other } })
-        f = m.fork(below)
+        if is_leaf(at) {
+            let there = m.leaf_at(at)
+            if there.key == leaf.key && there.value == leaf.value && there.tag == leaf.tag {
+                m.nodes.truncate(first)
+                return id
+            }
+            new = m.link_to(leaf, link)
+            if there.key != leaf.key { new = m.join(there.key, at, leaf.key, new) }
+            break
+        }
+        let level = at & LEVEL
+        let from = m.place(at)
+        let key = m.nodes[from].key
+        if part_above(key, leaf.key, level) {
+            new = m.link_to(leaf, link)
+            new = m.join(key, at, leaf.key, new)
+            break
+        }
+        let next = m.nodes.len()
+        let copy = m.push_node(level, m.nodes[from])
+        if top == 0 { top = copy } else { m.nodes[last].below[slot] = copy }
+        last = next
+        slot = turn(leaf.key, level)
+        at = m.nodes[from].below[slot]
+    }
+    if top == 0 { return new }
+    m.nodes[last].below[slot] = new
+    top
+}
+
+@inline
+priv fn Maps.link_to(mut m: Maps, leaf: Leaf, link: u32) -> u32 { if link != 0 { link } else { m.add_leaf(leaf.key, leaf.value, leaf.tag) } }
+
+pub fn Maps.delete(mut m: Maps, map: Map64, key: u64) -> Map64 {
+    let from = if map.root & OVER != 0 && m.base.value(key) != 0 { m.flat(map) } else { map }
+    Map64 { root: m.delete_below(from.root & ~OVER, key) | from.root & OVER }
+}
+
+/// `id` without `key`. The nodes on the way are made again. If the last has only one other link, what that leads to takes the node's place.
+priv fn Maps.delete_below(mut m: Maps, id: u32, key: u64) -> u32 {
+    if m.find_leaf(id, key) == 0 { return id }
+    if is_leaf(id) { return 0 }
+    let top = 0u32
+    let (last, slot) = (0u64, 0u64)
+    let at = id
+    while true {
+        let level = at & LEVEL
+        let node = m.nodes[m.place(at)]
+        let here = turn(key, level)
+        let below = node.below[here]
+        let new = 0u32
+        if is_leaf(below) {
+            node.below[here] = 0
+            new = m.add_node(node.key, level, node.below)
+        } else { new = m.push_node(level, node) }
+        if top == 0 { top = new } else { m.nodes[last].below[slot] = new }
+        if is_leaf(below) { return top }
+        last = m.nodes.len() - 1
+        slot = here
+        at = below
     }
     0
 }
@@ -212,13 +326,27 @@ pub fn Maps.set_or_delete(mut m: Maps, map: Map64, key: u64, value: u32) -> Map6
 }
 
 /// Both maps' entries; where both have a key, `b`'s value (`plusUFM`, `unionVarSet`).
-pub fn Maps.plus(mut m: Maps, a: Map64, b: Map64) -> Map64 { Map64 { root: m.merge(a.root, b.root, .Plus) } }
+pub fn Maps.plus(mut m: Maps, a: Map64, b: Map64) -> Map64 {
+    if b.root & OVER == 0 { return Map64 { root: m.merge(a.root & ~OVER, b.root, .Plus) | a.root & OVER } }
+    // What the base has is `b`'s, too.
+    let own: Vec<(u32, u64, u32)> = []
+    m.entries_below(a.root & ~OVER, mut own)
+    let out = b
+    for (_, key, value) in own { if !m.has(b, key) { out = m.insert(out, key, value) } }
+    out
+}
 
 /// The entries of `a` whose key isn't in `b` (`minusUFM`, `minusVarSet`).
-pub fn Maps.minus(mut m: Maps, a: Map64, b: Map64) -> Map64 { Map64 { root: m.merge(a.root, b.root, .Minus) } }
+pub fn Maps.minus(mut m: Maps, a: Map64, b: Map64) -> Map64 {
+    let (x, y) = (m.flat(a), m.flat(b))
+    Map64 { root: m.merge(x.root, y.root, .Minus) }
+}
 
 /// The entries of `a` whose key is in `b` (`intersectUFM`, `intersectVarSet`).
-pub fn Maps.common(mut m: Maps, a: Map64, b: Map64) -> Map64 { Map64 { root: m.merge(a.root, b.root, .Common) } }
+pub fn Maps.common(mut m: Maps, a: Map64, b: Map64) -> Map64 {
+    let (x, y) = (m.flat(a), m.flat(b))
+    Map64 { root: m.merge(x.root, y.root, .Common) }
+}
 
 @derive(Copy, Eq)
 priv enum Merge { Plus, Minus, Common }
@@ -227,154 +355,183 @@ priv fn Maps.merge(mut m: Maps, a: u32, b: u32, how: Merge) -> u32 {
     if a == 0 { return if how is .Plus { b } else { 0 } }
     if b == 0 { return if how is .Common { 0 } else { a } }
     if a == b { return if how is .Minus { 0 } else { a } }
-    if b >= LEAF {
+    if is_leaf(b) {
         let l = m.leaf_at(b)
         match how {
-            .Plus => return m.insert_below(a, l.key, l.value, l.tag)
+            .Plus => return m.insert_below(a, l, b)
             .Minus => return m.delete_below(a, l.key)
             .Common => return m.find_leaf(a, l.key)
         }
     }
-    if a >= LEAF {
+    if is_leaf(a) {
         let l = m.leaf_at(a)
         let other = m.find_leaf(b, l.key)
         match how {
-            .Plus => return if other != 0 { b } else { m.insert_below(b, l.key, l.value, l.tag) }
+            .Plus => return if other != 0 { b } else { m.insert_below(b, l, a) }
             .Minus => return if other != 0 { 0 } else { a }
             .Common => return if other != 0 { a } else { 0 }
         }
     }
-    let f = m.fork(a)
-    let g = m.fork(b)
-    if f.key == g.key {
-        let left = m.merge(f.left, g.left, how)
-        let right = m.merge(f.right, g.right, how)
-        if left == f.left && right == f.right { return a }
-        return m.add_fork(f.key, left, right)
-    }
-    if low_bit(f.key) > low_bit(g.key) && f.covers(g.key) {
-        // `b` lies below one side of `a`.
-        if f.goes_right(g.key) {
-            let right = m.merge(f.right, b, how)
-            if how is .Common { return right }
-            return if right == f.right { a } else { m.add_fork(f.key, f.left, right) }
+    let (x, y) = (a & LEVEL, b & LEVEL)
+    let f = m.nodes[m.place(a)]
+    let g = m.nodes[m.place(b)]
+    if part_above(f.key, g.key, std.num.max(x, y)) {
+        match how {
+            .Plus => return m.join(f.key, a, g.key, b)
+            .Minus => return a
+            .Common => return 0
         }
-        let left = m.merge(f.left, b, how)
-        if how is .Common { return left }
-        return if left == f.left { a } else { m.add_fork(f.key, left, f.right) }
     }
-    if low_bit(g.key) > low_bit(f.key) && g.covers(f.key) {
-        // `a` lies below one side of `b`.
-        if g.goes_right(f.key) {
-            let right = m.merge(a, g.right, how)
-            return if how is .Plus { m.add_fork(g.key, g.left, right) } else { right }
+    if x == y {
+        let (is_a, is_b) = (true, true)
+        for i in 0..4u64 {
+            let (p, q) = (f.below[i], g.below[i])
+            let new = if p == 0 && q == 0 { 0 } else { m.merge(p, q, how) }
+            if new != p { is_a = false }
+            if new != q { is_b = false }
+            f.below[i] = new
         }
-        let left = m.merge(a, g.left, how)
-        return if how is .Plus { m.add_fork(g.key, left, g.right) } else { left }
+        return if is_a { a } else if is_b { b } else { m.add_node(f.key, x, f.below) }
     }
-    match how {
-        .Plus => m.join(f.key, a, g.key, b)
-        .Minus => a
-        .Common => 0
+    if x > y {
+        // `b` lies below one link of `a`.
+        let i = turn(g.key, x)
+        let new = m.merge(f.below[i], b, how)
+        if how is .Common { return new }
+        if new == f.below[i] { return a }
+        f.below[i] = new
+        return m.add_node(f.key, x, f.below)
     }
+    // `a` lies below one link of `b`.
+    let i = turn(f.key, y)
+    let new = m.merge(a, g.below[i], how)
+    if !(how is .Plus) { return new }
+    if new == g.below[i] { return b }
+    g.below[i] = new
+    m.add_node(g.key, y, g.below)
 }
 
-/// The leaf with a key, or 0.
-priv fn Maps.find_leaf(m: Maps, id: u32, key: u64) -> u32 {
-    if id == 0 { return 0 }
-    let at = m.nearest(id, key)
-    if m.leaf_at(at).key == key { at } else { 0 }
+/// Whether two maps have no key in common. Neither may be over the base, nor may those of the following functions.
+pub fn Maps.disjoint(m: Maps, a: Map64, b: Map64) -> bool {
+    assert (a.root | b.root) & OVER == 0
+    m.disjoint_below(a.root, b.root)
 }
-
-/// Whether two maps have no key in common.
-pub fn Maps.disjoint(m: Maps, a: Map64, b: Map64) -> bool { m.disjoint_below(a.root, b.root) }
 
 priv fn Maps.disjoint_below(m: Maps, a: u32, b: u32) -> bool {
     if a == 0 || b == 0 { return true }
     if a == b { return false }
-    if a >= LEAF { return m.find_leaf(b, m.leaf_at(a).key) == 0 }
-    if b >= LEAF { return m.find_leaf(a, m.leaf_at(b).key) == 0 }
-    let f = m.fork(a)
-    let g = m.fork(b)
-    if f.key == g.key { return m.disjoint_below(f.left, g.left) && m.disjoint_below(f.right, g.right) }
-    if low_bit(f.key) > low_bit(g.key) && f.covers(g.key) { return m.disjoint_below(if f.goes_right(g.key) { f.right } else { f.left }, b) }
-    if low_bit(g.key) > low_bit(f.key) && g.covers(f.key) { return m.disjoint_below(a, if g.goes_right(f.key) { g.right } else { g.left }) }
+    if is_leaf(a) { return m.find_leaf(b, m.leaf_at(a).key) == 0 }
+    if is_leaf(b) { return m.find_leaf(a, m.leaf_at(b).key) == 0 }
+    let (x, y) = (a & LEVEL, b & LEVEL)
+    let (f, g) = (m.place(a), m.place(b))
+    let (f_key, g_key) = (m.nodes[f].key, m.nodes[g].key)
+    if part_above(f_key, g_key, std.num.max(x, y)) { return true }
+    if x > y { return m.disjoint_below(m.nodes[f].below[turn(g_key, x)], b) }
+    if x < y { return m.disjoint_below(a, m.nodes[g].below[turn(f_key, y)]) }
+    for i in 0..4u64 { if !m.disjoint_below(m.nodes[f].below[i], m.nodes[g].below[i]) { return false } }
     true
 }
 
 /// Whether every key of `a` is in `b`.
-pub fn Maps.within(m: Maps, a: Map64, b: Map64) -> bool { m.within_below(a.root, b.root) }
+pub fn Maps.within(m: Maps, a: Map64, b: Map64) -> bool {
+    assert (a.root | b.root) & OVER == 0
+    m.within_below(a.root, b.root)
+}
 
 priv fn Maps.within_below(m: Maps, a: u32, b: u32) -> bool {
     if a == 0 || a == b { return true }
     if b == 0 { return false }
-    if a >= LEAF { return m.find_leaf(b, m.leaf_at(a).key) != 0 }
-    if b >= LEAF { return false }
-    let f = m.fork(a)
-    let g = m.fork(b)
-    if f.key == g.key { return m.within_below(f.left, g.left) && m.within_below(f.right, g.right) }
-    if low_bit(g.key) > low_bit(f.key) && g.covers(f.key) { return m.within_below(a, if g.goes_right(f.key) { g.right } else { g.left }) }
-    false
+    if is_leaf(a) { return m.find_leaf(b, m.leaf_at(a).key) != 0 }
+    if is_leaf(b) { return false }
+    let (x, y) = (a & LEVEL, b & LEVEL)
+    let (f, g) = (m.place(a), m.place(b))
+    let (f_key, g_key) = (m.nodes[f].key, m.nodes[g].key)
+    if x > y || part_above(f_key, g_key, y) { return false }
+    if x < y { return m.within_below(a, m.nodes[g].below[turn(f_key, y)]) }
+    for i in 0..4u64 { if !m.within_below(m.nodes[f].below[i], m.nodes[g].below[i]) { return false } }
+    true
 }
 
-pub fn Maps.size(m: Maps, map: Map64) -> u32 { m.size_below(map.root) }
+pub fn Maps.size(m: Maps, map: Map64) -> u32 {
+    assert map.root & OVER == 0
+    m.size_below(map.root)
+}
 
 priv fn Maps.size_below(m: Maps, id: u32) -> u32 {
     if id == 0 { return 0 }
-    if id >= LEAF { return 1 }
-    let f = m.fork(id)
-    m.size_below(f.left) + m.size_below(f.right)
+    if is_leaf(id) { return 1 }
+    let count = 0u32
+    let at = m.place(id)
+    for i in 0..4u64 { count += m.size_below(m.nodes[at].below[i]) }
+    count
 }
 
 /// Append the values, in ascending order of their keys.
-pub fn Maps.values(m: Maps, map: Map64, mut out: Vec<u32>) { m.values_below(map.root, mut out) }
+pub fn Maps.values(m: Maps, map: Map64, mut out: Vec<u32>) {
+    assert map.root & OVER == 0
+    m.values_below(map.root, mut out)
+}
 
 priv fn Maps.values_below(m: Maps, id: u32, mut out: Vec<u32>) {
     if id == 0 { return }
-    if id >= LEAF {
+    if is_leaf(id) {
         out.push(m.leaf_at(id).value)
         return
     }
-    let f = m.fork(id)
-    m.values_below(f.left, mut out)
-    m.values_below(f.right, mut out)
+    let at = m.place(id)
+    for i in 0..4u64 { m.values_below(m.nodes[at].below[i], mut out) }
 }
 
 /// Append the keys, in ascending order.
-pub fn Maps.keys(m: Maps, map: Map64, mut out: Vec<u64>) { m.keys_below(map.root, mut out) }
+pub fn Maps.keys(m: Maps, map: Map64, mut out: Vec<u64>) {
+    assert map.root & OVER == 0
+    m.keys_below(map.root, mut out)
+}
 
 priv fn Maps.keys_below(m: Maps, id: u32, mut out: Vec<u64>) {
     if id == 0 { return }
-    if id >= LEAF {
+    if is_leaf(id) {
         out.push(m.leaf_at(id).key)
         return
     }
-    let f = m.fork(id)
-    m.keys_below(f.left, mut out)
-    m.keys_below(f.right, mut out)
+    let at = m.place(id)
+    for i in 0..4u64 { m.keys_below(m.nodes[at].below[i], mut out) }
 }
 
 /// The greatest key below `key`, or 0 if there is none (`lookupLT`).
-pub fn Maps.key_below(m: Maps, map: Map64, key: u64) -> u64 { m.greatest_below(map.root, key) }
+pub fn Maps.key_below(m: Maps, map: Map64, key: u64) -> u64 {
+    let own = m.greatest_below(map.root & ~OVER, key)
+    if map.root & OVER == 0 { return own }
+    assert key == m.base.limit
+    std.num.max(own, m.base.below)
+}
 
 priv fn Maps.greatest_below(m: Maps, id: u32, key: u64) -> u64 {
     if id == 0 { return 0 }
-    if id >= LEAF {
+    if is_leaf(id) {
         let k = m.leaf_at(id).key
         return if k < key { k } else { 0 }
     }
-    let f = m.fork(id)
-    if !f.covers(key) { return if f.key < key { m.greatest(id) } else { 0 } }
-    if f.goes_right(key) {
-        let k = m.greatest_below(f.right, key)
-        return if k != 0 { k } else { m.greatest(f.left) }
+    let node = m.nodes[m.place(id)]
+    if part_above(node.key, key, id & LEVEL) { return if node.key < key { m.greatest(id) } else { 0 } }
+    let i = turn(key, id & LEVEL)
+    let k = m.greatest_below(node.below[i], key)
+    if k != 0 { return k }
+    while i > 0 {
+        i -= 1
+        if node.below[i] != 0 { return m.greatest(node.below[i]) }
     }
-    m.greatest_below(f.left, key)
+    0
 }
 
 priv fn Maps.greatest(m: Maps, id: u32) -> u64 {
     let at = id
-    while at < LEAF { at = m.fork(at).right }
+    while !is_leaf(at) {
+        let node = m.nodes[m.place(at)]
+        let i = 3u64
+        while node.below[i] == 0 { i -= 1 }
+        at = node.below[i]
+    }
     m.leaf_at(at).key
 }
 
@@ -385,12 +542,9 @@ pub fn Maps.dget(m: Maps, map: DMap, key: u64) -> u32 { m.get(map.map, key) }
 
 /// Set `key`'s value. A key that is there keeps its place.
 pub fn Maps.dinsert(mut m: Maps, map: DMap, key: u64, value: u32) -> DMap {
-    let root = map.map.root
-    let new = if root == 0 { m.add_leaf(key, value, map.next) } else {
-        let there = m.leaf_at(m.nearest(root, key))
-        m.insert_beside(root, there, key, value, if there.key == key { there.tag } else { map.next })
-    }
-    DMap { map: Map64 { root: new }, next: map.next + 1 }
+    let there = m.find_leaf(map.map.root, key)
+    let tag = if there == 0 { map.next } else { m.leaf_at(there).tag }
+    DMap { map: Map64 { root: m.insert_below(map.map.root, Leaf { key, value, tag }, 0) }, next: map.next + 1 }
 }
 
 pub fn Maps.ddelete(mut m: Maps, map: DMap, key: u64) -> DMap { DMap { map: m.delete(map.map, key), next: map.next } }
@@ -411,14 +565,13 @@ pub fn Maps.dentries(m: Maps, map: DMap) -> Vec<(u64, u32)> {
 
 priv fn Maps.entries_below(m: Maps, id: u32, mut out: Vec<(u32, u64, u32)>) {
     if id == 0 { return }
-    if id >= LEAF {
+    if is_leaf(id) {
         let l = m.leaf_at(id)
         out.push((l.tag, l.key, l.value))
         return
     }
-    let f = m.fork(id)
-    m.entries_below(f.left, mut out)
-    m.entries_below(f.right, mut out)
+    let at = m.place(id)
+    for i in 0..4u64 { m.entries_below(m.nodes[at].below[i], mut out) }
 }
 
 /// Both maps' entries (`plusUDFM`): the map that had fewer insertions is added to the other, entry by entry.
