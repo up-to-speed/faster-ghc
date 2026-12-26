@@ -36,16 +36,21 @@ blood build fhc.main -o out/fhc
 `bin/cabal` stands in for cabal. It gives `build`, `test`, `run`, `bench`, `list-bin` and `clean` to
 fhc, and every other command to fhc's own port of cabal or to the real one, which it finds further along PATH.
 
-**With devenv**, create `devenv.local.nix` next to `devenv.nix`. devenv reads it by itself, and
-projects made by `devenv init` keep it out of git:
+**With devenv**, add this to `devenv.local.nix` next to `devenv.nix`, or create that file. devenv reads it by itself:
 
 ```nix
 { ... }: {
   enterShell = ''
-    export PATH="$HOME/faster-ghc/bin:$PATH"
+    if [ -d "$HOME/faster-ghc/bin" ]; then
+      export PATH="$HOME/faster-ghc/bin:$PATH"
+    fi
   '';
 }
 ```
+
+**For worktrees, commit it.** Conductor and the like make a new worktree for each agent, and that has only what git tracks. Cubix tracks its
+`devenv.local.nix`, so commit the change there. Projects made by `devenv init` keep that file out of git: put the lines into `devenv.nix` instead.
+On a machine without fhc they do nothing.
 
 **Without devenv**, put the same `export` line in the project's `.envrc`, or type it in the shell
 that starts the agent.
