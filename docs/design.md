@@ -1,22 +1,19 @@
 # Design
 
-fhc is a Haskell compiler and build tool that trades fast generated code for fast builds. It
-replaces GHC for the code you are editing and reuses everything GHC already built: the packages in
-the cabal store, GHC's runtime system and its C libraries.
+fhc builds Haskell projects in one program: it plans like cabal, compiles like GHC 9.8.4 without optimization, and links. It
+uses what GHC and cabal have built already: the packages in cabal's store, GHC's runtime system and its C libraries.
 
-## Why it can be much faster
+## Why it is faster
 
-GHC spent 89.5% of a 200-second build of one real component in its optimizer. Turning the
-optimizer off leaves GHC at about 8 seconds, where most of the time goes to reading interfaces,
-type checking and a general-purpose code generator. fhc avoids that work:
+GHC spent 89.5% of a 200-second build of one real component in its optimizer. Without the optimizer, most of its time goes into starting
+over: each process reads the same interface files, each module waits for clang to assemble it, and each package waits for the whole
+package before it. fhc avoids that work:
 
-- **Dependencies cost nothing to load.** GHC's interface files are exported once into one
-  database, which fhc maps into memory and reads in place.
-- **Nothing is optimized.** One pass turns each checked declaration into machine code.
-- **Every core is used.** Modules compile in parallel as soon as their imports are checked. Object
-  code is not needed to compile an importing module, so code generation never holds anything up.
-- **Unchanged modules are skipped**, and so are the importers of a module whose interface did not
-  change.
+- **Interfaces are read once.** Those of packages are in files that fhc maps into memory, and what one module has read stays there for the next.
+- **Trees are arrays.** Types, syntax and code are small values in arrays, named by numbers, so there is nothing to trace or free.
+- **Every core is used.** A module compiles as soon as the interfaces that it imports are there. It waits for object code only if a splice runs it.
+- **Unchanged modules are skipped**, and so are the importers of a module whose interface did not change.
+- **Nothing starts a program that fhc has inside**: the assembler, the linker, the preprocessors, `alex`, `happy` and `ghc-pkg`.
 
 ## Binary compatibility
 
@@ -84,6 +81,11 @@ that runs them, beside the interface (`src/exact/th/record.blood`). That process
 same, the compiler would do the same as before, so if all of them are, the module's files stay, but for the hashes of that code in its interface. Otherwise the
 module is compiled.
 
+**Everybody else finds things where cabal puts them** (`src/drive/places.blood`), because scripts and agents know those places. Programs in `dist-newstyle/build` are
+links to fhc's, and test logs and `cache/plan.json` are there, too. When a link replaces a program that cabal has built, fhc deletes cabal's note about it and the program's `Main.o`,
+so that the real cabal links it again. Packages from git are unpacked in `dist-newstyle/src/NAME-VERSION`, never under the name of cabal's checkout: cabal runs `git reset --hard`
+there, and without a repository in that folder git takes the project's own.
+
 **GHCi gets these files as they are.** `cabal repl` (`src/drive/repl.blood`) brings the component and all below it up to date, then starts `ghc --interactive` with the
 component's modules as targets. GHCi takes a module's files only if it has the same options that the compiler had, and if the object file isn't older than the interface. fhc
 leaves an object file alone that comes out the same again, so it sets the interface's time back (`trust`). Errors are left to GHCi, which compiles again what failed.
@@ -113,27 +115,33 @@ steps it needs, whatever package they belong to, and the one with the longest ch
 **A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. After that the packages that need it are
 built here again. If a package can't be built at all, that also gives the user cabal's message.
 
-## Pipeline
+## Where the code is
+
+| Part | Source | What it does |
+|---|---|---|
+| Driver | `src/drive` | `cabal.project` → components, module graph, programs |
+| Packages | `src/packages` | builds the packages that no store has, for fhc's store |
+| Exact compiler | `src/exact` | a module → the interface and the object file of `ghc -O0`; [exact.md](exact.md) has its stages |
+| Fast compiler | `src/compile` and others, see below | a module → an object file and an interface of its own kind |
+| Linker | `src/link` | object files and shared libraries → program, with only those object files of the project's libraries that it needs. What it doesn't know it leaves to Apple's `ld` |
+| Tools | `src/cabal`, `src/alex`, `src/happy`, `src/hsc2hs`, `src/ghc_pkg`, `src/shake`, and `src/ghc` for GHC's own command line | ports of the originals, each with a page here |
+| Haskell helpers | `helper` | run splices and annotations, export interfaces for the fast compiler, compile what fhc can't; built with the project's own GHC |
+
+## The fast compiler
 
 | Stage | Source | From → to |
 |---|---|---|
-| Driver | `src/drive` | `cabal.project` → components, module graph, link |
-| Packages | `src/packages` | the packages that no store has → fhc's store |
-| One module | `src/compile` | runs the stages below for one module |
-| Preprocessor | `src/cpp` | `CPP` modules → plain source with the same line numbers |
-| Lexer | `src/lex` | bytes → tokens |
+| One module | `src/compile` | runs the stages below |
+| Preprocessor | `src/cpp` | `CPP` modules → plain source with the same line numbers (for both compilers) |
+| Lexer | `src/lex` | bytes → tokens (for both compilers) |
 | Parser | `src/parse` | tokens → `fhc.ast` |
 | Renamer | `src/rename` | names → references, fixities, dependency order |
 | Type checker | `src/tc` | `fhc.ast` → `fhc.core`, with class evidence made explicit |
 | Deriving | `src/tc/derive` | `deriving` clauses → instances as syntax, checked like written ones |
 | Template Haskell | `src/th` | splices → syntax, by asking the helper process |
 | Lowering | `src/lower` | `fhc.core` → `fhc.stg` |
-| Code generator | `src/gen` | `fhc.stg` → Mach-O object |
-| Linker | `src/link` | object files and shared libraries → program, with only those object files of the project's libraries that it needs. What it doesn't know it leaves to Apple's `ld` |
-| Interfaces | `src/db` | reads and writes the format in `docs/interfaces.md` |
-| Haskell helpers | `helper` | built with the project's own GHC: export interfaces, run Template Haskell, compile packages |
-
-## Decisions
+| Code generator | `src/gen` | `fhc.stg` → Mach-O object, in one pass without optimization |
+| Interfaces | `src/db` | reads and writes the format in [interfaces.md](interfaces.md). GHC's interface files are exported once into one database |
 
 **Types are checked, then forgotten.** Generated code depends on types only through how values are
 held (pointer, integer, double) and which dictionaries are passed. The checker emits an untyped

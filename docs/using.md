@@ -66,8 +66,9 @@ Delete the `export` line. To use the real cabal for a single command, set `FHC=o
 FHC=off cabal build all
 ```
 
-The two don't disturb each other. fhc keeps everything in `dist-newstyle/fhc` and never touches what
-cabal built, so the first real `cabal build` after a switch continues where cabal left off.
+The two don't disturb each other. fhc keeps its files in `dist-newstyle/fhc`, so the first real
+`cabal build` after a switch continues where cabal left off. It only links the programs again, because
+fhc puts links to its own in their places.
 
 ## What changes for you
 
@@ -79,8 +80,6 @@ cabal built, so the first real `cabal build` after a switch continues where caba
   `~/.cache/fhc/store`. It uses the optimized packages in cabal's store too, but never writes there. If your
   program runs too slowly that way, build once with `-O1` or with `FHC_PACKAGES=cabal`: the real cabal then builds the missing
   packages into its own store, and fhc uses those from then on.
-- **Programs are somewhere else.** `cabal run` and `cabal list-bin NAME` find them. A script that
-  spells out `dist-newstyle/build/…/NAME` gets the program cabal built last, which may be old.
 - **Programs load all their packages as one library**, which another process makes after a project's
   first build. The next build that links something uses it. Until then programs take 0.2 s to start, and
   from then on 0.02 s. The library is in `~/.cache/fhc/bundles` and takes 100 MB, or 280 MB if a package needs GHC's own
@@ -92,6 +91,9 @@ cabal built, so the first real `cabal build` after a switch continues where caba
   and imports. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
   what the disk has free. A splice that reads a file and doesn't tell GHC so (`addDependentFile`) runs in every worktree. `FHC_SHARE=off`
   does without all this.
+- **Programs, test logs and sources are where cabal puts them**, so scripts that look there find them: links to the programs and the logs of test suites in
+  `dist-newstyle/build/…`, the plan in `dist-newstyle/cache/plan.json`, and what comes from git in `dist-newstyle/src`. There the folders are called
+  `cubix-0.8.0`; cabal's own names end in a hash.
 - **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
   exports: `:load *Module` interprets that module and shows all of it. The real cabal opens the sessions of editors, and those with several components.
 - **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
@@ -118,7 +120,7 @@ interface files, the same warnings, and the same words for most type errors. Wha
   such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the few warnings that fhc can't word.
 - **Modules with errors that fhc has no words for**, such as parse errors. GHC then decides whether the error is real, and you read its message.
 - **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for optimization, profiling, a preprocessor (`-F`) or a plugin, or if GHC
-  has to compile a module whose splices run code of another library of the project. `-v2` says why.
+  has to compile a module whose splices run code of another library of the project. fhc says so: `GHC compiles this project: …`
 
 The compiler's processes, one for each processor, share one limit on memory. A module that needs too much beside others is compiled alone, and the next build
 does that at once.

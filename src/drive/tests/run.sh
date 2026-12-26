@@ -3,6 +3,7 @@
 # Needs ghc and cabal on PATH, and fhc built: `blood build fhc.main -o out/fhc`.
 # Usage: run.sh [WORD]    runs the checks whose names contain WORD, after those they rely on
 # FHC_COMPILER chooses the compiler, as for fhc.
+{ # bash reads all of this before it runs anything, so the file can be edited meanwhile.
 here=$(cd "$(dirname "$0")" && pwd)
 fhc=${FHC_PROGRAM:-$here/../../../out/fhc}
 tmp=$(mktemp -d)
@@ -82,7 +83,17 @@ check "a suite's output can be left out" 0 "!data files: ok" "$fhc" test shapes-
 check "a program runs with arguments" 0 "^hello$" "$fhc" run shapely -- hello
 check "C files find the headers of other packages in the project" 0 "^twice 18.0$" "$fhc" run shapely
 check "-v0 prints only the program's output" 0 "!Up to date" "$fhc" run -v0 shapely -- hello
-check "list-bin names the program" 0 "/shapely$" "$fhc" list-bin shapely
+place=dist-newstyle/build/$(uname -m | sed s/arm64/aarch64/)-osx/ghc-$(ghc --numeric-version)/app-1.0
+check "list-bin names the place where cabal puts the program" 0 "/$place/x/shapely/build/shapely/shapely$" "$fhc" list-bin shapely
+program=$place/x/shapely/build/shapely
+check "the program is there" 0 "^hello$" $program/shapely hello
+mkdir -p $program/shapely-tmp $place/x/shapely/cache
+rm $program/shapely; touch $program/shapely $program/shapely-tmp/{Main,Other}.dyn_o $place/x/shapely/cache/build
+check "a program that cabal has built since gives way to it" 0 "^hello$" "$fhc" run shapely hello
+check "and cabal builds it again if asked" 0 "^Other.dyn_o$" echo $(ls $program/shapely-tmp $place/x/shapely/cache | grep -v :)
+check "and the plan where cabal puts it" 0 "$PWD/$place/t/app-test/build/app-test/app-test\"" cat dist-newstyle/cache/plan.json
+"$fhc" test app-test --test-show-details=streaming >/dev/null
+check "a suite's log is where cabal puts it, with all that the suite printed" 0 "^Test suite app-test: RUNNING... shapes .* hello  Test suite app-test: PASS Test suite logged to: " tr '\n' ' ' <$place/t/app-test/test/app-1.0-app-test.log
 # GHCi loads GHC's own kind of files, and only the exact compiler makes those.
 ask() { local words=$1; shift; printf '%s\n' "$words" | "$fhc" repl "$@"; }
 if [ -z "$FHC_COMPILER" ]; then
@@ -98,7 +109,7 @@ if [ -z "$FHC_COMPILER" ]; then
     check "GHCi doesn't start if something below doesn't compile" 1 "Failed to build shapes" ask ":show modules" shapely
     undo
     check "GHCi loads everything once the error is fixed" 0 "!rror|interpreted" ask ":show modules" lib:shapes
-    check "GHCi runs code of the project's other libraries, and C code" 0 "^Circle 1.0: 3" ask "putStr (report [Data.Shape.Circle 1])" shapes:lib:extras
+    check "GHCi runs code of the project's other libraries, and C code" 0 "^ghci> Circle 1.0: 3" ask "putStr (report [Data.Shape.Circle 1])" shapes:lib:extras
     echo "write-ghc-environment-files: always" >cabal.project.local
     "$fhc" build all >/dev/null 2>&1
     check "a project can ask for a file that tells GHC about its packages" 0 "^package-id shapes-0.2.1-inplace-extras$" cat .ghc.environment.*
@@ -113,7 +124,7 @@ check "a comment recompiles one module" 0 "!Compiling Data.Shape " "$fhc" build 
 check "another compiler compiles everything again" 0 "Compiling Data.Shape " env FHC_COMPILER=$other "$fhc" build all
 check "and this one still has what it made" 0 "!Compiling" "$fhc" build all
 
-shapely=$("$fhc" list-bin shapely)
+shapely=$(readlink "$("$fhc" list-bin shapely)")
 # Another process makes one library of all packages, and the next build that links uses it.
 relink() { rm "$shapely"; echo "-- once more" >>$internal; "$fhc" build all; }
 bundled() {
@@ -159,9 +170,19 @@ edit shapes/cbits/area.c 3.0 4.0
 check "a changed C file is compiled" 1 "area: FAILED" "$fhc" test shapes-test
 undo
 edit shapes/cbits/area.c return retrun
-broken_c() { "$fhc" build all >"$tmp/out" 2>&1 && return; tr '\n' ' ' <"$tmp/out"; return 1; }
-check "an error in C code is shown, with the component" 1 "area.c:[0-9]+:[0-9]+: .*retrun.* Failed to build shapes-0.2.1\\." broken_c
+on_one_line() { "$fhc" build all >"$tmp/out" 2>&1; local code=$?; tr '\n' ' ' <"$tmp/out"; return $code; }
+check "an error in C code is shown, with the component" 1 "area.c:[0-9]+:[0-9]+: .*retrun.* Failed to build shapes-0.2.1\\." on_one_line
 undo
+# GHC itself names whole paths, and the last component.
+if [ "$FHC_COMPILER" != ghc ]; then
+edit $internal "^foreign import" "import Data.Shape (); foreign import"
+check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1\\. $" on_one_line
+undo
+edit app/app.cabal "base, app$" "base, app, directory, unix|  ghc-options: -Wunused-packages -Werror"
+tr '|' '\n' <app/app.cabal >"$tmp/app.cabal"; cp "$tmp/app.cabal" app/app.cabal; echo "-- a comment for this" >>shapes/extras/Data/Shape/Extras.hs
+check "a component with packages that it must not have is named, and the others are compiled" 1 "Compiling Data.Shape.Extras .*<no location info>: error: \[GHC-42258\] \[-Wunused-packages, Werror=unused-packages\] .* - directory-1[0-9.]+ .exposed by flag -package-id directory-.* - unix-2.* Failed to build exe:shapely from app-1.0\\. $|<no location info>: error: \[GHC-42258\].*Compiling Data.Shape.Extras .* Failed to build exe:shapely from app-1.0\\. $" on_one_line
+undo
+fi
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo
@@ -199,6 +220,7 @@ echo "-- the last comment" >>$internal
 both() { "$fhc" build all & "$fhc" build all; local first=$?; wait $! && return $first; }
 check "two builds at once take turns" 0 "^Up to date$" both
 "$fhc" clean; rm -rf dist-newstyle/fhc
+check "clean takes the links to programs away" 1 "" test -L $program/shapely
 check "a build after clean compiles everything" 0 "Compiling .*Data.Shape.Embedded" env FHC_SHARE=off "$fhc" build all
 if [ "$(cabal --numeric-version)" = 3.14.1.0 ]; then
     check "fhc plans without cabal" 1 "" test -d dist-newstyle/fhc/cabal/src
@@ -210,7 +232,7 @@ check "the shim builds with fhc" 0 "^Up to date$|^Build profile: .* -O0$" "$shim
 check "the shim leaves the rest to cabal" 0 "^cabal-install version" "$shim" --version
 mkdir "$tmp/same"; printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "cabal gets: $*"\n' >"$tmp/same/cabal"; chmod +x "$tmp/same/cabal"
 check "fhc's own cabal stands in for the same version" 0 "!cabal gets" env "PATH=$tmp/same:$PATH" "$fhc" path --store-dir
-check "the real cabal has the other commands" 0 "^cabal gets: list tar$" env "PATH=$tmp/same:$PATH" "$fhc" list tar
+check "the real cabal has the other commands" 0 "^cabal gets: user-config diff$" env "PATH=$tmp/same:$PATH" "$fhc" user-config diff
 
 # What fhc can't build goes to cabal: here a script that plans with the real one and otherwise only
 # says what it was asked.
@@ -224,12 +246,13 @@ check "cabal gets the sessions that editors ask for" 0 "^cabal gets: --builddir=
 check "cabal gets options fhc lacks" 0 "^cabal gets: build all --enable-profiling$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all --enable-profiling
 
 # Packages that no store has. One is a dependency of the other and has a loop of modules, C code, a splice, a program that the other
-# needs while it is compiled, a data file, and asks for optimization, in its .cabal file and in a module.
-mkdir -p "$tmp/packages/rope-1.0/"{src/Rope,cbits,data,tool} "$tmp/packages/knot-1.0" "$tmp/packages/tie"; cd "$tmp/packages" || exit 1
-printf 'BSD\n' | tee rope-1.0/LICENSE >knot-1.0/LICENSE
+# needs while it is compiled, a data file, assembler code with options, and asks for optimization, in its .cabal file and in a module.
+# It needs a third one, which cabal's store has.
+mkdir -p "$tmp/packages/rope-1.0/"{src/Rope,cbits,data,tool} "$tmp/packages/knot-1.0" "$tmp/packages/tie" "$tmp/packages/strand-1.0" "$tmp/strands"; cd "$tmp/packages" || exit 1
+printf 'BSD\n' | tee rope-1.0/LICENSE strand-1.0/LICENSE >knot-1.0/LICENSE
 printf 'forty-two\n' >rope-1.0/data/word.txt
 cat >rope-1.0/rope.cabal <<'END'
-cabal-version: 2.4
+cabal-version: 3.0
 name: rope
 version: 1.0
 license: BSD-3-Clause
@@ -241,8 +264,11 @@ library
   exposed-modules: Rope, Rope.Knot
   other-modules: Rope.End, Rope.Table, Paths_rope
   autogen-modules: Paths_rope
-  build-depends: base, template-haskell
+  build-depends: base, template-haskell, strand
   c-sources: cbits/rope.c
+  if arch(aarch64)
+    asm-sources: cbits/four.S
+    asm-options: -DFOUR=4
   include-dirs: cbits
   install-includes: rope.h
   ghc-options: -O2
@@ -253,8 +279,9 @@ executable twice
   build-depends: base
   default-language: Haskell2010
 END
-printf '#define ROPE 40\nint rope(int);\n' >rope-1.0/cbits/rope.h
-printf '#include "rope.h"\nint rope(int n) { return ROPE + n; }\n' >rope-1.0/cbits/rope.c
+printf '#define ROPE 36\nint rope(int);\nint four(void);\n' >rope-1.0/cbits/rope.h
+printf '#include "rope.h"\n#ifndef __aarch64__\nint four(void) { return 4; }\n#endif\nint rope(int n) { return ROPE + four() + n; }\n' >rope-1.0/cbits/rope.c
+printf '#ifdef __APPLE__\n#define four _four\n#endif\n\t.text\n\t.globl four\n\t.p2align 2\nfour:\n\tmov w0, #FOUR\n\tret\n' >rope-1.0/cbits/four.S
 cat >rope-1.0/src/Rope.hs <<'END'
 {-# LANGUAGE ForeignFunctionInterface, TemplateHaskell #-}
 module Rope (rope, word, table) where
@@ -266,7 +293,7 @@ word = getDataFileName "word.txt" >>= fmap (head . lines) . readFile
 table :: [Int]
 table = $(squares 3)
 END
-printf 'module Rope.Knot where\nimport {-# SOURCE #-} Rope.End\ndata Knot = Knot End | Loose\nknots :: Knot -> Int\nknots Loose = 0\nknots (Knot e) = 1 + ends e\n' >rope-1.0/src/Rope/Knot.hs
+printf 'module Rope.Knot where\nimport {-# SOURCE #-} Rope.End\nimport Strand\ndata Knot = Knot End | Loose\nknots :: Knot -> Int\nknots Loose = none\nknots (Knot e) = 1 + ends e\n' >rope-1.0/src/Rope/Knot.hs
 printf 'module Rope.End where\nimport Rope.Knot\ndata End = End Knot\nends :: End -> Int\nends (End k) = knots k\n' >rope-1.0/src/Rope/End.hs
 printf 'module Rope.End where\ndata End\nends :: End -> Int\n' >rope-1.0/src/Rope/End.hs-boot
 printf '{-# OPTIONS_GHC -O2 -ddump-simpl #-}\nmodule Rope.Table where\nimport Language.Haskell.TH\nsquares :: Integer -> Q Exp\nsquares n = pure (ListE [LitE (IntegerL (i * i)) | i <- [1 .. n]])\n' >rope-1.0/src/Rope/Table.hs
@@ -286,8 +313,13 @@ END
 printf '{-# OPTIONS_GHC -F -pgmF twice #-}\nmodule Knot (knot, word, table) where\nimport Rope\nimport Rope.Knot\nknot :: Int\nknot = knots Loose + @ rope 1\n' >knot-1.0/Knot.hs
 # Without the variable macOS adds a file `._rope.cabal`.
 pack() { for p in "$@"; do COPYFILE_DISABLE=1 tar czf $p.tar.gz $p; done; }
-pack rope-1.0 knot-1.0
-printf 'packages: tie, rope-1.0.tar.gz, knot-1.0.tar.gz\n' >cabal.project
+printf 'cabal-version: 2.4\nname: strand\nversion: 1.0\nlicense: BSD-3-Clause\nlicense-file: LICENSE\nlibrary\n  exposed-modules: Strand\n  build-depends: base\n  default-language: Haskell2010\n' >strand-1.0/strand.cabal
+printf 'module Strand where\nnone :: Int\nnone = 0\n' >strand-1.0/Strand.hs
+pack rope-1.0 knot-1.0 strand-1.0
+printf 'packages: ., ../packages/strand-1.0.tar.gz\n' >../strands/cabal.project
+printf 'cabal-version: 2.4\nname: strands\nversion: 1\nlibrary\n  build-depends: base, strand\n  default-language: Haskell2010\n' >../strands/strands.cabal
+(cd ../strands && FHC_PACKAGES=cabal "$fhc" build all >log 2>&1) || { echo "FAILED  cabal builds a package for its store"; cat ../strands/log; }
+printf 'packages: strand-1.0.tar.gz, tie, rope-1.0.tar.gz, knot-1.0.tar.gz\n' >cabal.project
 printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Tie.hs\n  build-depends: base, knot\n  default-language: Haskell2010\n' >tie/tie.cabal
 printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
 "$fhc" build all -v2 >log 2>&1
@@ -300,6 +332,10 @@ check "another build finds them in the store" 0 "!Building 3" "$fhc" build all
 printf 'knots :: Knot -> String\n' >>rope-1.0/src/Rope/Knot.hs; pack rope-1.0
 check "a package that doesn't compile is an error" 1 "error: \[GHC-[0-9]+\]" "$fhc" build all
 check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all
+printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot -> Int\nknots Loose = none\n' >rope-1.0/src/Rope/Knot.hs
+sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
+# GHC names its copy of the text that the module's own preprocessor made.
+check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error: \[GHC-39999\]" "$fhc" build all
 cd "$tmp/project" || exit 1
 
 # A build must not take the whole machine. Here it gets 1 GB: one module has a splice that never stops, and one has more white space
@@ -329,3 +365,4 @@ echo "-- changed" >>src/Large.hs; echo "-- changed" >>src/Larger.hs
 check "and at once in the next build, never by GHC" 0 "!compiled again|GHC compiles" large
 "$fhc" clean; unset FHC_MEMORY; cd "$tmp/project" || exit 1
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
+}

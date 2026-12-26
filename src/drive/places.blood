@@ -1,0 +1,140 @@
+namespace fhc.drive
+
+// fhc keeps what it makes below `dist-newstyle/fhc`. People, scripts and agents know where cabal puts things, so they find
+// programs, test logs, the plan and the sources of packages from git there, too.
+
+/// The project's build directory as cabal knows it. fhc's own is in it.
+fn Project.cabal_dir(p: Project) -> str { std.path.parent(p.state) catch { NotFound => "/" } }
+
+/// Where cabal puts a program, a test suite or a benchmark.
+pub fn Unit.cabal_program(u: Unit) -> str { "${u.place}/build/${u.name()}/${u.name()}" }
+
+/// Where cabal writes what a test suite says.
+fn Unit.cabal_log(u: Unit) -> str { "${u.place}/test/${u.package.name}-${u.package.version}-${u.name()}.log" }
+
+/// Puts links to those of these programs that are there where cabal puts the programs themselves.
+pub fn Build.offer_programs(b: Build, programs: Vec<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    for i in programs {
+        let u = b.plan.units[i]
+        let ours = b.setup.program(u)
+        let place = u.cabal_program()
+        if (std.sys.Fs.read_link(place) ?? "") == ours || !exists(ours) { continue }
+        u.have_cabal_build_again()
+        let aside = "$place.${std.sys.Process.pid()}"
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(place) catch { NotFound => "/" })?
+            std.sys.Fs.symlink(ours, aside)?
+            std.sys.Fs.rename(aside, place)?
+        } catch { std.sys.IoError { .. } => b.report.detail("$place can't be written") }
+    }
+}
+
+/// Makes the original cabal build its program again if somebody uses it later. Cabal goes by its own notes, and GHC links again
+/// only if an object file is newer than the program, which is now fhc's.
+fn Unit.have_cabal_build_again(u: Unit) needs { std.sys.Fs } {
+    std.sys.Fs.remove("${u.place}/cache/build") catch { _ => () }
+    let dir = "${u.place}/build/${u.name()}/${u.name()}-tmp"
+    // Such as `Main.o` and `Main.dyn_o`.
+    let objects = [e.name.clone() for e in std.sys.Fs.list(dir) catch { _ => [] } if e.kind == .File && e.name.ends_with("o")]
+    let main = [o.clone() for o in objects if o.starts_with("Main.")]
+    for o in if main.is_empty() { objects } else { main } { std.sys.Fs.remove("$dir/$o") catch { _ => () } }
+}
+
+/// Removes the links to programs and the sources, and directories that hold nothing else.
+fn Project.clear_places(p: Project) needs { std.sys.Fs } {
+    let gone: Vec<str> = []
+    for k in git_packages("${p.state}/$UNPACKED") {
+        let path = "${p.cabal_dir()}/src/${k.id}"
+        std.sys.Fs.remove_tree(path) catch { _ => () }
+        gone.push(path)
+    }
+    let units: Vec<Unit> = if stored("${p.state}/plan.json") is .Some(plan) { plan.units.clone() } else { [] }
+    for u in units {
+        let path = u.cabal_program()
+        if !(std.sys.Fs.read_link(path) ?? "").starts_with("${p.state}/") { continue }
+        std.sys.Fs.remove(path) catch { _ => () }
+        gone.push(path)
+    }
+    for path in gone {
+        let dir = path.clone()
+        loop {
+            dir = std.path.parent(dir) catch { NotFound => break }
+            if dir == p.cabal_dir() { break }
+            let rest = std.sys.Fs.list(dir) catch { _ => break }
+            if !rest.is_empty() { break }
+            std.sys.Fs.remove_tree(dir) catch { _ => break }
+        }
+    }
+}
+
+/// Takes the plan that was made in fhc's build directory, puts it where cabal keeps a project's plan, with cabal's paths in it,
+/// and returns it.
+fn Project.offer_plan(p: Project, text: str) -> str needs { std.sys.Fs } {
+    let theirs = text.replace("\"${p.state}/cabal/", "\"${p.cabal_dir()}/")
+    let dir = "${p.cabal_dir()}/cache"
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    std.sys.Fs.write_atomic("$dir/plan.json", theirs) catch { _ => () }
+    theirs
+}
+
+// ---- Sources of packages from git ----
+
+/// A package that the project takes from a repository: the archive with its files, and how old that is.
+@derive(std.Json, std.Eq)
+struct GitPackage { id: str, archive: str, age: i64 = 0 }
+
+/// The files for the packages that the planning process has found, and for those in `dist-newstyle/src` that fhc has put there.
+const FROM_GIT: str = "from-git.json"
+const UNPACKED: str = "unpacked.json"
+
+fn git_packages(file: str) -> Vec<GitPackage> needs { std.sys.Fs } {
+    let all: Vec<GitPackage> = std.json.decode(std.sys.Fs.read_text(file) ?? "") catch { _ => [] }
+    all
+}
+
+/// Has another process unpack the packages from git after a new plan. Cabal has the whole repositories in `dist-newstyle/src`, and people look for a
+/// dependency's code there.
+fn Build.offer_sources(b: Build) needs { std.sys.Fs, std.sys.Process } {
+    let file = "${b.project.state}/$FROM_GIT"
+    if !exists(file) { return }
+    if git_packages(file).is_empty() && !exists("${b.project.state}/$UNPACKED") {
+        std.sys.Fs.remove(file) catch { _ => () }
+        return
+    }
+    start_aside("/usr/bin/nice", ["-n", "10", std.sys.Process.self_path() ?? "", "--unpack", b.project.state.clone()], b.project.root)
+}
+
+/// `fhc --unpack STATE`: each package goes to a directory `NAME-VERSION`, as when cabal itself unpacks one. It never gets the name of a checkout:
+/// cabal would run `git reset --hard` in it, and without a repository there git takes the one around it, the project's.
+pub fn unpack_process(state: str) -> u8 needs { Machine } {
+    let mine = "$state/$FROM_GIT.${std.sys.Process.pid()}"
+    // Of two such processes one gets the file.
+    std.sys.Fs.rename("$state/$FROM_GIT", mine) catch { _ => { return 0 } }
+    let wanted = git_packages(mine)
+    std.sys.Fs.remove(mine) catch { _ => () }
+    let known = git_packages("$state/$UNPACKED")
+    let to = "${std.path.parent(state) catch { NotFound => "/" }}/src"
+    let there: Vec<GitPackage> = []
+    for w in wanted {
+        let .Some(archive) = look(w.archive) else { continue }
+        let now = GitPackage { id: w.id.clone(), archive: w.archive.clone(), age: archive.modified.ns }
+        let is_there = exists("$to/${w.id}")
+        // What fhc didn't unpack stays as it is.
+        if is_there && !known.any({ k => k.id == w.id }) { continue }
+        if !is_there || !known.contains(now) {
+            let aside = "$to/.${w.id}.${std.sys.Process.pid()}"
+            let why = try {
+                fhc.cabal.unpack_archive(std.sys.Fs.read(w.archive)?, aside, w.id)?
+                if is_there { std.sys.Fs.remove_tree("$to/${w.id}")? }
+                std.sys.Fs.rename("$aside/${w.id}", "$to/${w.id}")?
+                ""
+            } catch { fhc.cabal.BadTar { text } => text, std.sys.IoError { path, .. } => path }
+            std.sys.Fs.remove_tree(aside) catch { _ => () }
+            if why != "" { continue }
+        }
+        there.push(move now)
+    }
+    for k in known { if !wanted.any({ w => w.id == k.id }) { std.sys.Fs.remove_tree("$to/${k.id}") catch { _ => () } } }
+    std.sys.Fs.write_atomic("$state/$UNPACKED", std.json.encode(there)) catch { _ => () }
+    0
+}
