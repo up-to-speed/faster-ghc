@@ -100,7 +100,7 @@ data Run = Run
   , stg :: Maybe Stg.Program, cmm :: [Cmm.Seen CmmGroup], raw :: [Cmm.Seen RawCmmGroup] }
 
 stageNames :: [String]
-stageNames = ["ps", "rn", "tc", "generated", "deriving", "solve", "dsraw", "ds", "simpl", "checks", "lookups", "iface", "tidy", "prep", "stg0", "stg", "cmm", "rawcmm"]
+stageNames = ["ps", "rn", "tc", "generated", "deriving", "solve", "dsraw", "ds", "passes", "simpl", "checks", "lookups", "iface", "tidy", "prep", "stg0", "stg", "cmm", "rawcmm"]
 
 new :: [String] -> FilePath -> [String] -> IO Tap
 new s d e = Tap s d e <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Nothing
@@ -139,13 +139,13 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       modifyIORef' (written tap) (f :)
     -- What the front end and the passes over Core make. The plugin is there only if somebody asks.
     watched
-      | any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "simpl", "checks", "lookups", "iface"] =
+      | any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "passes", "simpl", "checks", "lookups", "iface"] =
           -- Otherwise a plugin makes every module unsafe, and safe ones can't import it.
           env { hsc_dflags = gopt_set (hsc_dflags env) Opt_PluginTrustworthy
               , hsc_plugins = (hsc_plugins env) { staticPlugins = StaticPlugin (PluginWithArgs plugin []) : staticPlugins (hsc_plugins env) } }
       | otherwise = env
     plugin = defaultPlugin
-      { installCoreToDos = \_ todos -> return (if any wants ["ds", "simpl", "checks", "lookups", "iface"] then [see "ds"] ++ todos ++ [see "simpl"] else todos)
+      { installCoreToDos = \_ todos -> return (if any wants ["ds", "simpl", "checks", "lookups", "iface"] then [see "ds"] ++ parts todos ++ [see "simpl"] else parts todos)
       , parsedResultAction = \_ sm r -> do
           liftIO $ tree "ps" sm $ \f _ -> Syntax.writeParsed f (ms_mod sm) (hpm_module (parsedResultModule r))
           return r
@@ -223,6 +223,17 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       env <- getHscEnv
       when (s == "simpl") $ liftIO $ output (mg_module g) "lookups" $ \f -> Lookups.writeLookups env f g
       when (s == "simpl" && wants "iface") $ liftIO $ writeIORef (guts tap) (Just g)
+      return g
+    -- With the stage `passes`: `M.p00`, `M.p01`, .. are what each pass of the optimiser gets, and the last one what the last pass makes.
+    parts todos
+      | wants "passes" = let ps = flat todos in concat [ [input i p, p] | (i, p) <- zip [0 ..] ps ] ++ [input (length ps) CoreDoNothing]
+      | otherwise = todos
+    flat = concatMap $ \case { CoreDoPasses ps -> flat ps; CoreDoNothing -> []; p -> [p] }
+    input :: Int -> CoreToDo -> CoreToDo
+    input i p = CoreDoPluginPass ("stages: before pass " ++ show i) $ \g -> do
+      flags <- getDynFlags
+      eps <- getHscEnv >>= liftIO . hscEPS
+      liftIO $ output' (mg_module g) ("p" ++ [ '0' | i < 10 ] ++ show i) "passes" $ \f -> Core.writePass f p flags (moduleEnvKeys (eps_PIT eps)) g
       return g
     backEnd pipe e src loc action usual = case action of
       HscRecomp {} | any wants ["tidy", "prep", "stg0"] -> Backend.compile (writeIORef (kept tap) . Just) pipe e src loc action

@@ -9,7 +9,7 @@
 -- A declaration is written in full if it is at most `reach` steps (5) from the program. One further away has only its name and kind,
 -- as if nothing had looked at it yet.
 module Core
-  ( writeGuts, writeCgGuts, prepKnows, writeBuiltin
+  ( writeGuts, writePass, writeCgGuts, prepKnows, writeBuiltin
   , Env (out, reach, live, home), newEnv, metas, holes, settle, fronts, wiredIn, ty, co, var, tycon, datacon, class_, patsyn, axiom, expr, instance_, famInstance, thing, near, avail, fixity
   , pragma, source, activation, big, str, nameOf, b_, w, n_, each
   ) where
@@ -43,6 +43,10 @@ import GHC.Core.ConLike (ConLike (..))
 import GHC.Core.Coercion.Axiom
 import GHC.Core.DataCon
 import GHC.Core.FamInstEnv
+import GHC.Core.Opt.Monad (FloatOutSwitches (..))
+import GHC.Core.Opt.Pipeline.Types (CoreToDo (..))
+import GHC.Core.Opt.Simplify (SimplifyOpts (..))
+import GHC.Core.Opt.Simplify.Env (FloatEnable (..), SimplMode (..))
 import GHC.Core.InstEnv
 import GHC.Core.PatSyn
 import GHC.Core.RoughMap (RoughMatchTc (..))
@@ -80,6 +84,7 @@ import GHC.Types.Unique
 import GHC.Types.Var
 import GHC.Tc.Utils.TcType (MetaDetails (..), MetaInfo (..), TcLevel (..), TcTyVarDetails (..), isMetaTyVar)
 import GHC.Unit.Module
+import GHC.Unit.Module.Deps (dep_orphs)
 import GHC.Unit.Module.ModGuts
 
 import Language.Haskell.Syntax.Basic (FieldLabelString (..))
@@ -101,6 +106,7 @@ data Env = Env
     -- ^ Whether the module is still being type checked: then a local variable is known by its unique, and the type checker's own variables and holes are
     -- written with their levels and with the values they have when they are first written.
   , home :: !(Maybe Module)  -- ^ A module whose declarations are always written in full.
+  , local :: !Int  -- ^ With `home`: how far from the program variables with local names are written in full.
   , types, coercions :: Shared
   , tycons, datacons, classes, patsyns, axioms, vars :: Rows
   , varIds :: IORef (IM.IntMap [(StableName Var, Int)])
@@ -120,7 +126,7 @@ data Place = forall a. Place (StableName a)
 data Rows = Rows (IORef (M.Map Word64 (Int, Int))) (IORef (IM.IntMap BB.Builder))
 
 newEnv :: Out -> IO Env
-newEnv o = Env o 5 0 False False Nothing <$> shared <*> shared <*> rows <*> rows <*> rows <*> rows <*> rows <*> rows <*> newIORef IM.empty <*> newIORef []
+newEnv o = Env o 5 0 False False Nothing 0 <$> shared <*> shared <*> rows <*> rows <*> rows <*> rows <*> rows <*> rows <*> newIORef IM.empty <*> newIORef []
   <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
   where
     shared = Shared <$> newIORef M.empty <*> newIORef mempty <*> newIORef IM.empty
@@ -135,7 +141,10 @@ holes e = readIORef (openHoles e) >>= filterM (fmap isNothing . readIORef . ch_r
 
 -- | Whether a declaration is so far from the program that only its name and its kind are written.
 far_ :: Env -> Int -> Name -> Bool
-far_ e more n = level e > reach e + more && (isNothing (home e) || nameModule_maybe n /= home e)
+far_ e more n = case (home e, nameModule_maybe n) of
+  (Nothing, _) -> level e > reach e + more
+  (_, Nothing) -> level e > max (local e) (reach e) + more
+  (h, m) -> level e > reach e + more && h /= m
 
 -- | The number of a node, whose text `write` makes.
 node :: Env -> Shared -> a -> (Env -> IO ()) -> IO Int
@@ -912,7 +921,7 @@ usual =
 others =
   [ Opt_EnableRewriteRules, Opt_CoreConstantFolding, Opt_CallArity, Opt_Exitification, Opt_Strictness, Opt_FullLaziness, Opt_Specialise, Opt_FloatIn, Opt_CSE
   , Opt_SpecConstr, Opt_LiberateCase, Opt_LateDmdAnal, Opt_LateSpecialise, Opt_StaticArgumentTransformation, Opt_CaseMerge, Opt_CaseFolding
-  , Opt_NumConstantFolding, Opt_ExcessPrecision, Opt_PedanticBottoms, Opt_DictsCheap, Opt_DictsStrict ]
+  , Opt_NumConstantFolding, Opt_ExcessPrecision, Opt_PedanticBottoms, Opt_DictsCheap, Opt_DictsStrict, Opt_WorkerWrapper, Opt_CprAnal, Opt_CrossModuleSpecialise ]
 
 -- | What the desugarer or the simplifier made, with the flags that differ from those of @-O0@, and GHC's unique counter when that is written.
 writeGuts :: FilePath -> String -> DynFlags -> FamInstEnv -> ModGuts -> IO ()
@@ -933,12 +942,65 @@ writeGuts path stage flags away g = do
   w e "\nknownfaminsts" >> each e (famInstance e) known
   f <- fronts e
   -- Only now has all been looked at that the next stage may look at, and reading interfaces takes numbers.
+  changedFlags e flags
+  w e "\ncounter" >> uniqueCounter >>= word o
+  finish o path stage f
+
+-- | Those of the flags that differ from what they are with @-O0@.
+changedFlags :: Env -> DynFlags -> IO ()
+changedFlags e flags = do
   let changed = [ '-' : drop 4 (show f) | f <- usual, not (gopt f flags) ] ++ [ '+' : drop 4 (show f) | f <- others, gopt f flags ]
         ++ [ "+StaticPointers" | xopt StaticPointers flags ] ++ [ "+Strict" | xopt Strict flags ]
         ++ [ "+RebindableSyntax" | xopt RebindableSyntax flags ] ++ [ "+LinearTypes" | xopt LinearTypes flags ]
-  w e "\nflags" >> each e (con o . BB.string7) changed >> mapM_ (int o) [simplPhases flags, maxSimplIterations flags, simplTickFactor flags]
+  w e "\nflags" >> each e (con (out e) . BB.string7) changed >> mapM_ (n_ e) [simplPhases flags, maxSimplIterations flags, simplTickFactor flags]
+
+-- | The program before a pass of the optimiser, and which pass that is. What other modules declare is only named: whoever reads this has their
+-- interface files. `opened` says which of them GHC had read by then, because only their rules are known.
+writePass :: FilePath -> CoreToDo -> DynFlags -> [Module] -> ModGuts -> IO ()
+writePass path pass flags read_ g = do
+  o <- newOut
+  e <- (\x -> x { reach = 0, home = Just (mg_module g), local = 5 }) <$> newEnv o
+  w e "module" >> module_ o (mg_module g)
+  w e "\nbinds" >> n_ e (length (mg_binds g)) >> mapM_ (bind e) (mg_binds g)
+  w e "\ntycons" >> each e (tycon e) (mg_tcs g)
+  w e "\ninsts" >> each e (instance_ e) (mg_insts g)
+  w e "\nfaminsts" >> each e (famInstance e) (mg_fam_insts g)
+  w e "\npatsyns" >> each e (patsyn e) (mg_patsyns g)
+  w e "\nrules" >> each e (rule e) (mg_rules g)
+  w e "\nforeign" >> stubs e (mg_foreign g)
+  w e "\nknownfaminsts" >> each e (famInstance e) []
+  w e "\nopened" >> each e (module_ o) read_
+  w e "\norphans" >> each e (module_ o) (dep_orphs (mg_deps g))
+  w e "\npass" >> passWords e pass
+  wiredIn e
+  f <- fronts e
+  changedFlags e flags
   w e "\ncounter" >> uniqueCounter >>= word o
-  finish o path stage f
+  finish o path "pass" f
+
+-- | A pass and its parameters.
+passWords :: Env -> CoreToDo -> IO ()
+passWords e = \case
+  CoreDoSimplify x -> do
+    let m = so_mode x
+    w e "Simplify"
+    case sm_phase m of { InitialPhase -> w e "Initial"; Phase n -> w e "Phase" >> n_ e n; FinalPhase -> w e "Final" }
+    n_ e (so_iterations x)
+    mapM_ (b_ e) [ sm_rules m, sm_inline m, sm_eta_expand m, sm_cast_swizzle m, sm_case_case m, sm_pre_inline m, sm_do_eta_reduction m, sm_case_folding m, sm_case_merge m ]
+    w e (case sm_float_enable m of { FloatDisabled -> "Disabled"; FloatNestedOnly -> "NestedOnly"; FloatEnabled -> "Enabled" })
+  CoreDoFloatInwards -> w e "FloatInwards"
+  CoreDoFloatOutwards s -> w e "FloatOutwards" >> n_ e (fromMaybe (-1) (floatOutLambdas s)) >> mapM_ (b_ e) [floatOutConstants s, floatOutOverSatApps s, floatToTopLevelOnly s]
+  CoreLiberateCase -> w e "LiberateCase"
+  CoreDoStaticArgs -> w e "StaticArgs"
+  CoreDoCallArity -> w e "CallArity"
+  CoreDoExitify -> w e "Exitify"
+  CoreDoDemand before -> w e "Demand" >> b_ e before
+  CoreDoCpr -> w e "Cpr"
+  CoreDoWorkerWrapper -> w e "WorkerWrapper"
+  CoreDoSpecialising -> w e "Specialise"
+  CoreDoSpecConstr -> w e "SpecConstr"
+  CoreCSE -> w e "CSE"
+  _ -> w e "End"
 
 -- | What tidying or CorePrep made, GHC's unique counter when the next stage got it, where that stage read an interface and how many numbers
 -- that took, and what it knows by name.
