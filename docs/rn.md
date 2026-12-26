@@ -43,8 +43,10 @@ tree of every module we tried is GHC's: 1,347 of 1,348 of Hackage, 1,072 of 1,07
 
 ## Errors
 
-**An error is a place, not a text.** The first one ends the module (`fails { Stop }`), and GHC compiles the module again and words it. What we haven't ported fails with
-`tc.lacks("what")`: the module is GHC's too, but nobody says that it is wrong. Never accept a module that GHC refuses.
+**The renamer notes an error and goes on,** as GHC's does: `tc.rn_err(why, error)` keeps what the message needs (`RnErr` in `msg/rn_errors.blood`), and the lookup answers with an
+unbound name. A module with errors ends where GHC ends it: after the imports, or after all declarations are renamed. [messages.md](messages.md) says how the text is made.
+
+What we haven't ported fails with `tc.lacks("what")`, and an error without a text with `tc.err("TcRnX")`. GHC compiles such a module again. Never accept a module that GHC refuses.
 
 ## Warnings
 

@@ -75,13 +75,17 @@ module are of these kinds:
 - **What the solver can't solve** (`reportUnsolved`): types that don't match, too many or too few arguments, missing, ambiguous and overlapping instances, type families without
   an equation, `TypeError` and `Unsatisfiable`, implicit parameters, representations that aren't fixed. Variables and constructors that aren't in scope in an expression belong
   here, too, because GHC takes them for holes.
+- **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
+  without a binding, extensions that aren't on, operators without a clear precedence, `do` blocks with a wrong last statement, names used at the wrong stage of a splice. The texts are
+  in `msg/rn_errors.blood`, "Perhaps you meant .." and the other suggestions in `msg/unbound.blood`.
 - **Warnings that `-Werror` makes errors.**
 
-Still with GHC: parse errors, missing modules and imports, types, classes and qualified names that aren't in scope, wrong declarations, and typed holes (`_`).
+Still with GHC: parse errors, missing modules, wrong declarations of types, classes and instances, and typed holes (`_`).
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
-Warnings are lost then, as with GHC. **All other errors stop the module at once,** with `fail tc.err("TcRnX")`. Such a stop isn't told, and GHC compiles the module again.
+Warnings are lost then, as with GHC. The renamer does the same with `tc.rn_err(why, error)`: a name that isn't in scope becomes an unbound name, and the declarations after it are
+renamed as well. **All other errors stop the module at once,** with `fail tc.err("TcRnX")`. Such a stop isn't told, and GHC compiles the module again.
 
 Two rules keep a list of errors complete:
 

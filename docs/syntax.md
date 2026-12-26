@@ -36,6 +36,8 @@ After a change:
 | make a list | `let b = t.base()`, then `t.push(x)` for each, then `t.list<HsExpr>(b)` |
 | a part of a list | `l.take(n)`, `l.drop(n)` |
 
+A field of type `Span` that the form doesn't name is a second place of the node. GHC's dumps don't have it, so the reader takes the node's own place and the printer leaves it out.
+
 The accessor of `HsLocalBinds` is `t.local_binds(..)`: GHC's name in snake case without `Hs`. A renamed module is an `RnModule`, a checked one a
 `TcModule` (`module.blood`).
 

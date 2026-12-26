@@ -14,7 +14,7 @@ from pathlib import Path
 # `Printer.<snake>` in output.blood.
 KNOWN = {
     'bool': 'false', 'u32': '0', 'u64': '0',
-    'Str': 'Str {}', 'LStr': 'LStr {}', 'DotField': 'DotField {}', 'DotDot': 'DotDot {}',
+    'Str': 'Str {}', 'Span': 'Span {}', 'LStr': 'LStr {}', 'DotField': 'DotField {}', 'DotDot': 'DotDot {}',
     'NameId': 'NameId {}', 'NameSet': 'NameSet {}', 'IdP': 'IdP {}', 'LId': 'LId {}', 'Rdr': 'Rdr {}', 'FieldOcc': 'FieldOcc {}',
     'FieldGre': 'FieldGre {}', 'ConLikeName': 'ConLikeName {}', 'IdPair': 'IdPair {}', 'MaybeRole': 'MaybeRole {}',
     'Ty': 'Ty {}', 'Tys': 'Tys {}', 'Scaled': 'Scaled {}', 'Co': 'Co {}', 'Var': 'Var {}', 'Vars': 'Vars {}', 'TyCon': 'TyCon {}',
@@ -214,6 +214,9 @@ class Gen:
                     f'    {node} {{ id: (t.{a}_nodes.len() - 1).to_u32() }}', '}', '']
         return '\n'.join(out)
 
+    def has_place(self, t):
+        return any(ty == 'Span' for _, _, fs in [(0, 0, t.fields)] + t.variants for _, ty in fs)
+
     def default_node(self, t):
         if t.kind == 'struct':
             return f'{t.name} {{ ' + ', '.join(f'{f}: {self.default(x)}' for f, x in t.fields) + ' }'
@@ -270,7 +273,8 @@ class Gen:
         top = {x[1] for x in items if x[0] == 'field'}
         late = {f for f, _ in fields if f not in top}
         out = [f'{pad}let {f}: {ty} = {self.default(ty)}' for f, ty in fields if f in late and f in used]
-        rest = {f: self.default(ty) for f, ty in fields if f not in used}
+        # The dump has no place but a node's own, so that stands for the others.
+        rest = {f: 'span' if ty == 'Span' else self.default(ty) for f, ty in fields if f not in used}
         out += self.steps(items, types, late, pad)
         inits = ', '.join(f if f not in rest else f'{f}: {rest[f]}' for f, _ in fields)
         return out + [f'{pad}{make}' + (f' {{ {inits} }}' if fields else '')]
@@ -283,13 +287,13 @@ class Gen:
                 a = accessor(t.node)
                 none = ''.join(f' || r.none("{w}", {n.count("_")})' for w, n in re.findall(r'(\w{2,})((?: _)*)', t.none or ''))
                 out += [f'pub fn Reading.{fn}(mut r: Reading) -> {t.node} {{', f'    if r.absent(){none} {{ return {t.node} {{}} }}',
-                        '    let span = r.span()', f'    let node = r.{fn}_node()', f'    r.s.hs.add_{a.rstrip("_")}(span, node)', '}', '']
+                        '    let span = r.span()', f'    let node = r.{fn}_node({"span" if self.has_place(t) else ""})', f'    r.s.hs.add_{a.rstrip("_")}(span, node)', '}', '']
                 name = f'priv fn Reading.{fn}_node'
             else:
                 name = f'pub fn Reading.{fn}'
-            out += [f'{name}(mut r: Reading) -> {t.name} {{']
+            out += [f'{name}(mut r: Reading{", span: Span" if t.node and self.has_place(t) else ""}) -> {t.name} {{']
             if not t.node:
-                out += ['    let _ = r.span()']
+                out += [f'    let {"span" if self.has_place(t) else "_"} = r.span()']
             if t.kind == 'struct':
                 out += self.build(parse_form(t.form), t.fields, t.name, '    ', t.name)
             else:
@@ -355,7 +359,7 @@ class Gen:
             else:
                 out += ['    match n {']
                 for v, _, fs in t.variants:
-                    pat = f'.{v}' + (' { ' + ', '.join(f for f, _ in fs) + ' }' if fs else '')
+                    pat = f'.{v}' + (' { ' + ', '.join([f for f, ty in fs if ty != 'Span'] + ['..'] * any(ty == 'Span' for _, ty in fs)) + ' }' if fs else '')
                     out += [f'        {pat} => {{', f'            p.open("{v}")'] + self.shows(fs, '', '            ') + ['            p.close(s)', '        }']
                 out += ['    }']
             out += ['}', '']
@@ -368,7 +372,7 @@ class Gen:
         return '\n'.join(out)
 
     def shows(self, fields, base, pad):
-        return [f'{pad}p.field(s, "{f}")\n{pad}p.{self.fn(ty)}(s, {base}{f})' for f, ty in fields]
+        return [f'{pad}p.field(s, "{f}")\n{pad}p.{self.fn(ty)}(s, {base}{f})' for f, ty in fields if ty != 'Span']
 
 
 HEAD = '// Made by tools/gen_tree.py from tree.blood; do not edit.'
