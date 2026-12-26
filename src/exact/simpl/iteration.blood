@@ -22,7 +22,7 @@ priv enum SimplStep {
 
 /// `simplLazyBind` after it has simplified the right side. The environments are places in `Simplifier.envs`.
 @derive(Copy)
-struct LazyBind { top: bool, rec: bool, old: Var, old_env: u32, new: Var, env: u32, tvs: Vars, k: u32 }
+struct LazyBind { top: bool, rec: bool, old: Var, old_env: u32, new: Var, env: u32, tvs: Vars, k: u32, rhs: Expr, before: u64, plain: bool }
 
 /// What to do with an expression once it is done. `acc` are the floats so far of what the expression is a part of.
 @derive(Copy)
@@ -75,7 +75,7 @@ priv fn FromWhat.body(from: FromWhat, env: SimplEnv, e: Expr, k: u32) -> SimplSt
 /// `simplTopBinds`
 fn Simplifier.top_binds(mut z: Simplifier, mut s: Store, from: SimplEnv, binds: [Bind]) -> (SimplFloats, SimplEnv) {
     let env = from
-    for b in binds { env = z.rec_binders(mut s, env, s.bind_vars(b), .None) }
+    for b in binds { env = if b.rec { z.group_binders(mut s, env, b) } else { z.rec_binders(mut s, env, s.bind_vars(b), .None) } }
     let floats = env.no_floats()
     for b in binds {
         let c = BindContext.Let { top: true, rec: b.rec }
@@ -102,8 +102,11 @@ priv fn Simplifier.rec_bind(mut z: Simplifier, mut s: Store, from: SimplEnv, c: 
         new.push(v)
     }
     // `enterRecGroupRHSs`
-    let rec_ids = env.rec_ids
-    for v in new { env.rec_ids = s.add_to_set(env.rec_ids, v) }
+    let (rec_ids, group) = (env.rec_ids, z.group)
+    for v in new {
+        env.rec_ids = s.add_to_set(env.rec_ids, v)
+        z.group = z.group.wrapping_add((s.unique(v) ^ (s.unique(v) >> 31)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
     let floats = env.no_floats()
     for i in 0..pairs.len() {
         let (f, next) = z.rec_or_top_pair(mut s, env, c, pairs[i].v, new[i], pairs[i].rhs)
@@ -111,6 +114,7 @@ priv fn Simplifier.rec_bind(mut z: Simplifier, mut s: Store, from: SimplEnv, c: 
         env = next
     }
     env.rec_ids = rec_ids
+    z.group = group
     (z.mk_rec_floats(mut s, floats), env)
 }
 
@@ -126,11 +130,38 @@ priv fn Simplifier.rec_or_top_pair(mut z: Simplifier, mut s: Store, env: SimplEn
             z.complete_bind(mut s, c, old, env, new, e, env)
         }
         .Let { top, rec } => {
+            if s.same_var(old, new) { if z.kept(mut s, env, Pair { v: old, rhs }, top, rec) is .Some(bind) { return z.mk_float_bind(mut s, env, bind) } }
             let (b, step) = z.begin_lazy_bind(mut s, top, rec, old, env, new, env, rhs, env)
             let (f, e) = z.run(mut s, step)
             z.finish_lazy_bind(mut s, b, f, e)
         }
     }
+}
+
+/// What a round before made of a binding, if this one would do the same.
+priv fn Simplifier.kept(mut z: Simplifier, mut s: Store, env: SimplEnv, p: Pair, top: bool, rec: bool) -> Option<Bind> {
+    let at = z.again.find(p)
+    if at == 0 { return .None }
+    let k = z.again.kept[at.to_u64()]
+    if k.top == top && k.rec == rec && k.depth == env.depth && k.group == z.group && k.mode == env.mode && z.again.is_current(mut s, env, k) { .Some(k.bind) } else { .None }
+}
+
+/// Counts what makes a difference to what comes later: ticks and new names.
+priv fn Simplifier.effects(z: Simplifier, s: Store) -> u64 { z.ticks + s.uniques.core_names }
+
+/// `simplRecBndrs`. Binders that are what they were in the round before are the same `Var`s again, for `Again.is_current`.
+priv fn Simplifier.group_binders(mut z: Simplifier, mut s: Store, env: SimplEnv, b: Bind) -> SimplEnv {
+    let out = env
+    for p in s.pairs_of(b) {
+        let (next, v) = z.id_binder(mut s, out, p.v, .None)
+        out = next
+        let at = z.again.find(p)
+        if at != 0 {
+            let old = z.again.kept[at.to_u64()].inside
+            if s.is_same_var_data(v, old) { out.in_scope = s.add_to_set(out.in_scope, old) }
+        }
+    }
+    out
 }
 
 /// The first part of `simplLazyBind`: how to simplify the right side.
@@ -161,7 +192,7 @@ priv fn Simplifier.begin_lazy_bind(mut z: Simplifier, mut s: Store, top: bool, r
     let ty = z.type_of(body_env, body)
     let k = z.rhs_stop(mut s, ty, rec, s.id_info(old).demand)
     let old_at = z.save(old_env)
-    let b = LazyBind { top, rec, old, old_env: old_at, new, env: z.save(env), tvs: s.add_vars(new_tvs), k }
+    let b = LazyBind { top, rec, old, old_env: old_at, new, env: z.save(env), tvs: s.add_vars(new_tvs), k, rhs, before: z.effects(s), plain: rhs_env.depth == old_env.depth && rhs_env.mode == old_env.mode }
     (b, .Eval { env: body_env, e: body, k })
 }
 
@@ -183,8 +214,13 @@ priv fn Simplifier.finish_lazy_bind(mut z: Simplifier, mut s: Store, b: LazyBind
     }
     let env1 = env.within(floats.in_scope)
     let rhs = z.rebuild_lam(mut s, env1, b.tvs, e, b.k)
-    let (f, env2) = z.complete_bind(mut s, .Let { top: b.top, rec: b.rec }, b.old, z.envs[b.old_env.to_u64()], b.new, rhs, env1)
-    (z.add_floats(floats, f), env2)
+    let old_env = z.envs[b.old_env.to_u64()]
+    let (f, env2) = z.complete_bind(mut s, .Let { top: b.top, rec: b.rec }, b.old, old_env, b.new, rhs, env1)
+    let all = z.add_floats(floats, f)
+    if b.plain && z.effects(s) == b.before && s.same_var(b.old, b.new) && all.joins == 0 { if z.ropes[all.lets.binds.to_u64()] is .One { bind } {
+        z.again.keep(s, Kept { from: Pair { v: b.old, rhs: b.rhs }, inside: b.new, bind, mode: env.mode, top: b.top, rec: b.rec, depth: old_env.depth, group: z.group })
+    } }
+    (all, env2)
 }
 
 /// `completeBind`
@@ -415,7 +451,7 @@ priv fn Simplifier.eval(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, e
                     .Some(joins) => z.eval_joins(mut s, mut acc, env, true, joins, body, k)
                     .None => {
                         // `simplRecE`
-                        let env1 = z.rec_binders(mut s, env, s.bind_vars(bind), .None)
+                        let env1 = z.group_binders(mut s, env, bind)
                         let (f, env2) = z.rec_bind(mut s, env1, .Let { top: false, rec: true }, pairs)
                         acc = z.add_floats(acc, f)
                         .Eval { env: env2, e: body, k }
@@ -618,6 +654,13 @@ priv fn Simplifier.eval_let(mut z: Simplifier, mut s: Store, mut acc: SimplFloat
         let at = z.save(env)
         return .Eval { env: rhs_env.within(env.in_scope), e: rhs, k: z.cont(.StrictBind { dup: .No, from, binder: v, body, env: at, next: k }) }
     }
+    if from is .Let && !s.in_set(env.in_scope, v) { if z.kept(mut s, env, Pair { v, rhs }, false, false) is .Some(bind) {
+        // `subst_id_bndr`
+        let inner = if env.ids.root == 0 { env } else { SimplEnv { ids: s.maps.delete(env.ids, s.unique(v)), ..env } }
+        let (f, next) = z.mk_float_bind(mut s, inner, bind)
+        acc = z.add_floats(acc, f)
+        return from.body(next, body, k)
+    } }
     let (env1, v1) = z.binder(mut s, env, v)
     let (env2, v2) = z.add_bndr_rules(mut s, env1, v, v1, .Let { top: false, rec: false })
     let (bind, step) = z.begin_lazy_bind(mut s, false, false, v, env, v2, env2, rhs, rhs_env)

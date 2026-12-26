@@ -105,9 +105,10 @@ The simplifier takes a quarter to a third of GHC's time, the simple optimiser an
 | `GHC.Driver.Session` | 18 | 76 | 374 | 9 | 22 |
 | `GHC.Core.Opt.Simplify.Iteration` | 2 | 8 | 22 | 1 | 2 |
 
-Rounds 2 to 4 of the simplifier cost as much as the first and change next to nothing: 64 of 68,903 steps in `GHC.Driver.Session`. The next gain is to keep the result of a
-top-level binding from the round before. That is right if the round before changed nothing in it, took no unique number and renamed nothing, if its input is the
-same again with its occurrence info, and if everything it mentions has the same information as before.
+**Bindings that didn't change are taken over** (`simpl/again.blood`). GHC simplifies the whole program up to four times, as long as anything changes, and rounds 3 and 4 make
+almost only what was there before. A binding, at the top or nested, is kept if simplifying it took no tick and no new name. A later round takes the result over if the occurrence analyser finds
+the same binding again (`Again.compare`), and if each free variable is still the very same `Var`, with the same unfolding and arity (`Again.is_current`). A recursive group gets the `Var`s of
+the round before if nothing about them has changed. Steps of the four rounds on Cubix's 20 most expensive modules, in millions: 2.66, 2.51, 2.31 and 0.46 before, now 2.66, 2.37, 0.86 and 0.25.
 
 Templates of unfoldings that were read from interface files are analysed when somebody asks for them (`s.unfolding_template(u)`), as GHC does: most never are.
 
