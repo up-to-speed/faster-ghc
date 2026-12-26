@@ -2,6 +2,8 @@
 ///
 /// When code has changed that a module's splices run, and nothing else that the module was compiled from, the server can answer the same messages again. If the
 /// answers are the same too, so is all that the compiler would make of the module, except for the hashes of that code in its interface (`rehashed_iface`).
+///
+/// That goes for a change in the declarations of other modules too (`IfaceChange`), if the splices haven't asked about them and left no name to scope that has changed.
 namespace fhc.exact.core
 
 pub struct SpliceRecord {
@@ -9,6 +11,11 @@ pub struct SpliceRecord {
     /// What the splices printed
     pub printed: str = ""
     turns: Vec<SpliceTurn> = []
+    /// The server's questions about the program, one after another, and whether one is about a module as a whole: that one doesn't say what it is about
+    questions: Vec<u8> = []
+    whole: bool = false
+    /// The names in what splices gave that mean whatever is in scope, and some that only look like it
+    loose: Set<str> = Set.new()
 }
 
 /// A message to the server, with its length in front, and two hashes of the next one from it
@@ -26,6 +33,51 @@ fn SpliceRecord.add(mut r: SpliceRecord, message: [u8], answer: fhc.th.In) {
     let t = SpliceTurn { message: [], answer: hashes_of(answer) }
     t.message.push_bytes(message)
     r.turns.push(move t)
+    let bytes = answer.data.view_of()
+    let question = answer.question()
+    r.whole = r.whole || question == REIFY_MODULE
+    if question == 0 { add_loose_names(bytes, mut r.loose) } else { r.questions.push_bytes(bytes) }
+}
+
+/// Whether questions have this name. Its length is in front of it, or, in a question about a text, a dot.
+priv fn asked_about(questions: [u8], name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    loop (from: u64 = 0) {
+        let at = std.bytes.find(questions, from, questions.len(), name)
+        if at + name.len() > questions.len() { return false }
+        if at > 0 && (questions[at - 1] == '.' || questions[at - 1].to_u64() == name.len() & 127 || name.len() > 127) { return true }
+        continue(at + 1)
+    }
+}
+
+/// Adds the names that a message from the server leaves to scope, those without a unique and a module (`PLAIN`, `QUALIFIED`), and what looks like one.
+priv fn add_loose_names(bytes: [u8], mut names: Set<str>) {
+    loop (from: u64 = 0) {
+        // A name that comes for the first time is a 0, the text with its length in front, and the kind.
+        let at = std.bytes.find_byte(bytes, from, bytes.len(), 0)
+        if at + 3 >= bytes.len() { return }
+        let (len, start) = if bytes[at + 1] < 128 { (bytes[at + 1].to_u64(), at + 2) } else { ((bytes[at + 1] & 127).to_u64() | bytes[at + 2].to_u64() << 7, at + 3) }
+        if len > 0 && start + len < bytes.len() && bytes[start + len] <= fhc.th.QUALIFIED && is_name(bytes[start..start + len]) { names.insert(std.text.from_utf8_lossy(bytes[start..start + len])) }
+        continue(at + 1)
+    }
+}
+
+/// Whether this can be a name: letters and digits, or symbols.
+priv fn is_name(text: [u8]) -> bool {
+    let words = 0u64
+    for b in text {
+        if b <= ' ' || b == 127 { return false }
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '\'' || b >= 128 { words += 1 }
+    }
+    words == text.len() || words == 0
+}
+
+/// The first name among those that have changed that the splices asked about or left to scope.
+pub fn SpliceRecord.asks_about(r: SpliceRecord, c: IfaceChange) -> Option<str> {
+    for list in [c.old.view_of(), c.moved.view_of(), c.classes.view_of()] {
+        for n in list { if r.loose.contains(n) || asked_about(r.questions, std.bytes.of_str(n)) { return .Some(n.clone()) } }
+    }
+    if r.whole { .Some("a module") } else { .None }
 }
 
 priv fn hashes_of(i: fhc.th.In) -> (u64, u64) { (std.hash.xxh64(i.data.view_of(), 0), std.hash.xxh64(i.data.view_of(), 0x9e3779b97f4a7c15)) }
@@ -42,6 +94,12 @@ pub fn SpliceRecord.encode(r: SpliceRecord) -> Vec<u8> {
     for text in [r.module_.unit.clone(), r.module_.name.clone(), r.module_.file.clone(), r.printed.clone()] { o.string(text) }
     o.number(r.module_.exts.len())
     for x in r.module_.exts { o.number(x.to_u64()) }
+    o.text(r.questions)
+    o.byte(if r.whole { 1 } else { 0 })
+    let loose = r.loose.items()
+    loose.sort()
+    o.number(loose.len())
+    for n in loose { o.string(n) }
     o.number(r.turns.len())
     for t in r.turns {
         o.text(t.message)
@@ -65,6 +123,10 @@ pub fn SpliceRecord.decode(bytes: [u8]) -> Option<SpliceRecord> {
     let printed = i.text()
     m.exts = [ i.small() for _ in 0..i.count() ]
     let r = SpliceRecord { module_: move m, printed: move printed }
+    let questions = i.part()
+    r.questions.push_bytes(i.bytes_of(questions))
+    r.whole = i.flag()
+    for _ in 0..i.count() { r.loose.insert(i.text()) }
     for _ in 0..i.count() {
         let p = i.part()
         let t = SpliceTurn { message: [], answer: (0, 0) }
@@ -113,4 +175,41 @@ test "splices give the same again or they don't" {
     let with_two = provide { Echo(2) } { again.holds() catch { NoSplice { .. } => true } }
     assert with_one && !with_two
     assert SpliceRecord.decode(bytes[..bytes.len() - 1]) is .None && SpliceRecord.decode([]) is .None
+}
+
+test "names that splices ask about or leave to scope" {
+    let r = SpliceRecord.none()
+    // A result: `foo` and `M.bar` stand for what is in scope, `baz` has a unique, and `Text` belongs to a module.
+    let o = fhc.th.Out.new()
+    for (name, kind) in [("foo", fhc.th.PLAIN), ("bar", fhc.th.QUALIFIED), ("baz", fhc.th.UNIQUE), ("Text", fhc.th.GLOBAL_TYPE), ("<+>", fhc.th.PLAIN)] {
+        o.number(0)
+        o.string(name)
+        o.byte(kind)
+        if kind == fhc.th.UNIQUE { o.number(7) } else if kind != fhc.th.PLAIN { o.string("M") }
+    }
+    r.add([], in_of(mut o))
+    for n in ["foo", "bar", "<+>"] { assert r.loose.contains(n) && r.asks_about(IfaceChange { old: [n.clone()] }) == .Some(n.clone()) }
+    for n in ["baz", "Text", "M", "fo", ""] { assert !r.loose.contains(n) }
+    assert r.questions.is_empty() && r.asks_about(IfaceChange { old: ["baz"], moved: ["Text"], classes: ["Show"] }) is .None
+    // A question about `Text`
+    let q = fhc.th.Out.new()
+    q.byte(2)
+    q.byte(2)
+    q.number(0)
+    q.string("Text")
+    q.byte(fhc.th.GLOBAL_TYPE)
+    r.add([], in_of(mut q))
+    assert r.asks_about(IfaceChange { classes: ["Show", "Text"] }) == .Some("Text") && r.asks_about(IfaceChange { classes: ["Show"] }) is .None && !r.whole
+    let m = fhc.th.Out.new()
+    m.byte(2)
+    m.byte(REIFY_MODULE)
+    r.add([], in_of(mut m))
+    assert r.asks_about(IfaceChange {}) is .Some(_)
+}
+
+/// A message as it arrives.
+priv fn in_of(mut o: fhc.th.Out) -> fhc.th.In {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(o.finish()[4..])
+    fhc.th.In.new(move data)
 }

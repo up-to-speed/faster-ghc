@@ -79,6 +79,51 @@ warned() { "$fhc" build all >"$tmp/out" 2>&1 && ! grep "^GHC compiles" "$tmp/out
 check "a warning needs no GHC, and has the path from the project's directory" 0 "^ropes/strands/Ropes/Strand.hs:[0-9]+:7: warning: \[GHC-40910\] \[-Wunused-matches\]$" warned
 sed -i '' '1s/^{-# OPTIONS_GHC -Wunused-matches #-} //; $d' ropes/strands/Ropes/Strand.hs
 
+# What is new in an interface concerns only the modules that see it. The others get its hashes, so their interface files are those of a build from nothing.
+cat >ropes/src/Ropes/Asked.hs <<'END'
+module Ropes.Asked where
+data Asked = Asked Int
+another :: Int
+another = 5
+END
+cat >ropes/src/Ropes/Asks.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+-- | Its splices use names that don't stand here.
+module Ropes.Asks (count, five) where
+import Language.Haskell.TH
+import Language.Haskell.TH.Syntax (lift)
+import Ropes.Asked
+import Ropes.Table
+count, five :: Int
+count = $(do Just n <- lookupTypeName ("As" ++ "ked"); TyConI (DataD _ _ _ _ cs _) <- reify n; lift (length cs))
+five = $(varE (mkName ("ano" ++ "ther")))
+END
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Asks ()/' ropes/src/Ropes.hs
+"$fhc" build all >"$tmp/out" 2>&1
+# The modules that a build compiles
+compiled() { "$fhc" build all -v2 >"$tmp/out" 2>&1; code=$?; grep -o '\] Compiling [A-Za-z.]*' "$tmp/out" | sed 's/.* //' | sort | tr '\n' ' '; [ $code = 0 ] || cat "$tmp/out"; return $code; }
+sed -i '' 's/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
+check "a new function concerns only its module" 0 "^Ropes.Table $" compiled
+printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Asked.hs
+check "also if splices ask about another name there" 0 "^Ropes.Asked $" compiled
+printf '\nunseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Macros.hs; sed -i '' 's/(ropeLength)/(ropeLength, unseen)/' ropes/src/Ropes/Macros.hs
+check "one that exports the whole module is compiled, and those that import that one aren't" 0 "^Ropes Ropes.Macros $" compiled
+sed -i '' 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
+check "a changed type concerns those that use it" 0 "^Climb Ropes Ropes.End (Ropes.End )?Ropes.Knot $" compiled
+keep seen; "$fhc" clean; "$fhc" build all >"$tmp/out" 2>&1; keep anew
+for f in $(cd "$tmp/anew" && find . -name '*.dyn_hi*' | sort); do cmp "$tmp/seen/$f" "$tmp/anew/$f" || echo "$f differs"; done >"$tmp/differ" 2>&1
+check "the interface files are those of a build from nothing" 0 "" bash -c "cat '$tmp/differ'; test ! -s '$tmp/differ'"
+sed -i '' 's/^data Asked = .*/& | More/' ropes/src/Ropes/Asked.hs
+check "a splice that asks about a type sees that it has changed" 0 "^Ropes.Asked Ropes.Asks $" compiled
+sed -i '' 's/unseen)/unseen, another)/' ropes/src/Ropes/Table.hs; printf 'another :: Int\nanother = 1\n' >>ropes/src/Ropes/Table.hs
+check "a name that a splice makes can become ambiguous" 1 "Ambiguous occurrence" compiled
+sed -i '' 's/, another)/)/' ropes/src/Ropes/Table.hs
+check "and be right again" 0 "" compiled
+sed -i '' 's/; import Ropes.Asks ()//' ropes/src/Ropes.hs; rm ropes/src/Ropes/Ask*.hs
+sed -i '' 's/(table, unseen)/(table)/; /^unseen/d; /^another/d' ropes/src/Ropes/Table.hs
+sed -i '' 's/, unseen)/)/; /^unseen/d' ropes/src/Ropes/Macros.hs; sed -i '' '$d' ropes/src/Ropes/Macros.hs; sed -i '' 's/ | Tight$//' ropes/src/Ropes/Knot.hs
+for f in Table Macros Knot; do cmp "$here/exact/ropes/src/Ropes/$f.hs" ropes/src/Ropes/$f.hs || { echo "FAILED  $f.hs isn't what it was"; failures=$((failures + 1)); }; done
+
 mkdir ropes/src/Extra; echo "module Extra.More where" >ropes/src/Extra/More.hs
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Extra.More ()/' ropes/src/Ropes.hs
 check "a new module is compiled" 0 "Compiling Extra.More" "$fhc" build all

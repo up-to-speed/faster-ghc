@@ -1,5 +1,5 @@
 {-# OPTIONS_GHC -O #-}
--- | Only GHC can optimize.
+-- | Only GHC can optimize, no other compiler. The test adds a function to "Ropes.Table" that has the name of a word here.
 module Ropes.Fast (sumTo) where
 
 import Ropes.Table ()

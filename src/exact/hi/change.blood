@@ -1,0 +1,339 @@
+/// What is different in a new version of a module's interface, as far as other modules can see it.
+///
+/// GHC compiles a module again if something that it uses has another fingerprint, but also whenever a module that it imports has another export list. Most of the time
+/// that changes nothing: somebody has added a function to a module that many import. So this gives the names. A module that uses no declaration that has changed, and
+/// mentions no name that has come into the export list or gone from it, would come out the same, except for some hashes in its interface (`rehashed_iface`).
+namespace fhc.exact.core
+
+@derive(std.Json)
+pub struct IfaceChange {
+    /// Whether something has changed that goes by no name, such as instances of other modules' classes for other modules' types, or nobody knows what. It concerns every
+    /// module that reaches this one.
+    pub all: bool = false
+    /// Whether the export list is another one, and whether that concerns all modules that import this one, even those that mention none of the names.
+    pub exports: bool = false
+    pub importers: bool = false
+    /// The names whose declarations are gone or not what they were. What belongs together is here together, a type with its constructors for example.
+    pub old: Vec<str> = []
+    /// The names that are new in the export list or gone from it, with all that belongs to the same type.
+    pub moved: Vec<str> = []
+    /// The classes of which the module has other instances. Only splices can ask for those without using a name from `old`.
+    pub classes: Vec<str> = []
+    /// The hashes that other interfaces have of the new version, `mi_mod_hash` and `mi_exp_hash`, each as two numbers
+    pub mod_hash: str = ""
+    pub exp_hash: str = ""
+}
+
+/// A change about which nobody knows anything.
+pub fn IfaceChange.unknown() -> IfaceChange { IfaceChange { all: true, exports: true, importers: true } }
+
+/// Adds what has changed after this.
+pub fn IfaceChange.add(mut c: IfaceChange, later: IfaceChange) {
+    c.all = c.all || later.all
+    c.exports = c.exports || later.exports
+    c.importers = c.importers || later.importers
+    c.old.append_cloned(later.old)
+    c.moved.append_cloned(later.moved)
+    c.classes.append_cloned(later.classes)
+    c.mod_hash = later.mod_hash.clone()
+    c.exp_hash = later.exp_hash.clone()
+}
+
+/// What other modules can see of an interface.
+priv struct IfaceView {
+    /// What goes by no name
+    frame: Vec<u8>
+    /// The packages that the module imports from. They count for the hash of its export list, but others don't depend on them.
+    packages: Vec<u8>
+    /// The declarations, by the kind and the text of their names
+    decls: Map<str, ViewDecl>
+    /// What the module exports: by the name that the others belong to, all of them
+    exports: Map<str, ViewExport>
+    /// By class, the instances
+    classes: Map<str, Vec<u8>>
+    mod_hash: Fingerprint
+    exp_hash: Fingerprint
+}
+
+priv struct ViewDecl { hash: Fingerprint, names: Vec<str> }
+
+/// `names` are those that stand in the list, with their module and kind, and `words` how a text mentions them and the name that they belong to.
+priv struct ViewExport { names: Vec<str>, words: Vec<str> }
+
+/// Whether a module can take this name from scope without mentioning it, with `RebindableSyntax`, `QualifiedDo` or `OverloadedLabels`.
+priv fn is_unmentioned(name: str) -> bool {
+    for n in [
+        ">>=", ">>", "return", "fail", "mfix", "join", "fmap", "<*>", "<$$>", "ifThenElse", "fromInteger", "fromRational", "fromString", "fromLabel", "fromList", "fromListN", "toList", "enumFrom"
+        "enumFromThen", "enumFromTo", "enumFromThenTo", "negate", "-", "==", ">=", "arr", "first", "app", "|||", "loop", "getField", "setField", "mzip", "mgroupWith"
+    ] { if n == name { return true } }
+    false
+}
+
+/// Compares two versions of a module's interface file. If one can't be read, everything may have changed.
+pub fn IfaceChange.between(old: [u8], new: [u8], unit: str, name: str) -> IfaceChange {
+    let c = IfaceChange.unknown()
+    let .Some(a) = IfaceView.of(old, unit, name) else { return c }
+    let .Some(b) = IfaceView.of(new, unit, name) else { return c }
+    c.all = a.frame != b.frame
+    c.mod_hash = as_numbers(b.mod_hash)
+    c.exp_hash = as_numbers(b.exp_hash)
+    let names = Set.new<str>()
+    for (key, d) in a.decls.entries() {
+        if b.decls.lookup(key) is .Some(e) && e.hash == d.hash { continue }
+        for n in d.names { names.insert(n.clone()) }
+    }
+    c.old = names.items()
+    c.old.sort()
+    let classes = Set.new<str>()
+    a.note_classes(b, mut classes)
+    b.note_classes(a, mut classes)
+    c.classes = classes.items()
+    c.classes.sort()
+    let moved = Set.new<str>()
+    c.importers = a.note_exports(b, mut moved) || b.note_exports(a, mut moved)
+    c.exports = !moved.is_empty()
+    c.moved = moved.items()
+    c.moved.sort()
+    for n in c.moved { c.importers = c.importers || is_unmentioned(n) }
+    // There must be something, and what has no name concerns everybody. A new declaration that isn't exported concerns nobody.
+    if !c.exports && c.old.is_empty() && c.classes.is_empty() && a.decls.len() == b.decls.len() && a.packages == b.packages { c.all = true }
+    c
+}
+
+/// Notes the classes of which the other version has other instances.
+priv fn IfaceView.note_classes(v: IfaceView, other: IfaceView, mut classes: Set<str>) {
+    for (class, instances) in v.classes.entries() {
+        if other.classes.lookup(class) is .Some(others) && others == instances { continue }
+        classes.insert(class.clone())
+    }
+}
+
+/// Notes what the other version doesn't export, with everything that belongs to the same type in both. Says whether that can concern a module that mentions none of it.
+/// It can when a constructor comes or goes, such as that of a newtype, because then `coerce` can do more or less with its type. If the type itself has changed, too, then all
+/// that use it are compiled again anyway.
+priv fn IfaceView.note_exports(v: IfaceView, other: IfaceView, mut moved: Set<str>) -> bool {
+    let silent = false
+    for (key, e) in v.exports.entries() {
+        let others = other.exports.lookup(key)
+        let decl = v.decls.lookup(key)
+        let changed = if decl is .Some(d) { !(other.decls.lookup(key) is .Some(x) && x.hash == d.hash) } else { false }
+        for n in e.names {
+            if others is .Some(o) && o.names.contains(n) { continue }
+            for w in e.words { moved.insert(w.clone()) }
+            if others is .Some(o) { for w in o.words { moved.insert(w.clone()) } }
+            if n.starts_with(FIELD) {
+                // `C{..}` mentions only the constructor.
+                if decl is .Some(d) { for w in d.names { moved.insert(w.clone()) } } else { silent = true }
+            }
+            silent = silent || n.starts_with(CONSTRUCTOR) && !changed
+        }
+    }
+    silent
+}
+
+/// How the names of record fields and of constructors start in `ViewExport.names` (`space_order`)
+priv const FIELD: str = "1 "
+priv const CONSTRUCTOR: str = "2 "
+
+priv fn IfaceView.of(bytes: [u8], unit: str, name: str) -> Option<IfaceView> {
+    let s = Store.new()
+    let me = ModId { id: s.names.module_id(s.intern(unit).id, s.intern(name).id) }
+    let file = s.add_iface_file(me, bytes)
+    if s.read_iface_file(file) != "" { return .None }
+    let f = s.hi.files[file.to_u64()]
+    let o = HiOut.new(.Literal)
+    o.bool(f.orphan)
+    o.bool(f.finsts)
+    o.byte(f.trust)
+    o.bool(f.trust_pkg)
+    o.fingerprint(f.orphan_hash)
+    let r = f.payload
+    r.at = s.hi_deps_at(f).trusted_pkgs
+    s.hi.copy_dependencies_trusted_pkgs(s.names, mut r, mut o)
+    s.hi.copy_dependencies_sig_mods(s.names, mut r, mut o)
+    s.hi.copy_dependencies_boot_mods(s.names, mut r, mut o)
+    s.hi.copy_dependencies_orphs(s.names, mut r, mut o)
+    s.hi.copy_dependencies_finsts(s.names, mut r, mut o)
+    r.at = f.warns
+    s.hi.copy_mod_iface_warns(s.names, mut r, mut o)
+    r.at = f.anns
+    s.hi.copy_mod_iface_anns(s.names, mut r, mut o)
+    // Two modules with instances of a family that contradict each other are an error in all modules that see both.
+    r.at = f.fam_insts
+    s.hi.copy_mod_iface_fam_insts(s.names, mut r, mut o)
+    r.at = f.rules
+    s.hi.copy_mod_iface_rules(s.names, mut r, mut o)
+    r.at = f.complete
+    s.hi.copy_mod_iface_complete(s.names, mut r, mut o)
+    let v = IfaceView { frame: std.mem.take(mut o.bytes), packages: [], decls: Map.new(), exports: Map.new(), classes: Map.new(), mod_hash: f.mod_hash, exp_hash: f.exp_hash }
+    o.restart(.Literal)
+    r.at = f.deps
+    s.hi.skip_dependencies_direct_mods(mut r)
+    s.hi.copy_dependencies_direct_pkgs(s.names, mut r, mut o)
+    v.packages.push_bytes(o.bytes)
+
+    let names: Vec<Vec<str>> = []
+    for i in f.first_decl..f.first_decl + f.n_decls { names.push([s.word_of(s.hi.decls[i.to_u64()].name)]) }
+    for i in f.first_implicit..f.first_implicit + f.n_implicits {
+        let id = s.hi.names[i.to_u64()]
+        // The names of annotated things are among these too.
+        if s.hi.place(id) is .Some(p) && p.file == file { names[(p.decl - f.first_decl).to_u64()].push(s.word_of(id)) }
+    }
+    for i in 0..f.n_decls {
+        let d = s.hi.decls[(f.first_decl + i).to_u64()]
+        v.decls.insert(s.kind_and_name(d.name), ViewDecl { hash: d.hash, names: names[i.to_u64()].clone() })
+    }
+    for a in s.iface_exports(me) {
+        let e = ViewExport { names: [], words: if a.parent.id == 0 { [] } else { [s.word_of(a.parent.id)] } }
+        for id in s.words[a.names.from.to_u64()..a.names.from.to_u64() + a.names.len.to_u64()].to_vec() {
+            e.names.push(s.kind_and_name(id))
+            e.words.push(s.word_of(id))
+        }
+        v.exports.insert(s.kind_and_name(s.avail_name(a).id), e)
+    }
+    r.at = f.insts
+    for _ in 0..s.hi.count(mut r) {
+        let q = r
+        let class = s.word_of(s.hi_name(mut q).id)
+        o.restart(.Literal)
+        s.hi.copy_iface_cls_inst(s.names, mut r, mut o)
+        let all = v.classes.get_cloned(class) ?? []
+        all.push_bytes(o.bytes)
+        v.classes.insert(class, all)
+    }
+    if r.bad { .None } else { .Some(move v) }
+}
+
+/// How a module's text mentions a name: a record field by its label.
+priv fn Store.word_of(s: Store, name: u32) -> str {
+    let n = s.names.names[name.to_u64()]
+    std.text.from_utf8_lossy(s.names.text_of(if n.space is .Field { s.hi.field_parts(n.occ).1 } else { n.occ }))
+}
+
+/// `KIND unit:Module.name`
+priv fn Store.kind_and_name(s: Store, name: u32) -> str {
+    let n = s.names.names[name.to_u64()]
+    let m = s.names.modules[n.module_.to_u64()]
+    "${space_order(n.space)} ${std.text.from_utf8_lossy(s.names.text_of(m.unit))}:${std.text.from_utf8_lossy(s.names.text_of(m.name))}.${std.text.from_utf8_lossy(s.names.text_of(n.occ))}"
+}
+
+priv fn as_numbers(f: Fingerprint) -> str { "${f.a} ${f.b}" }
+
+priv fn from_numbers(text: str) -> Option<Fingerprint> {
+    let words = text.split(" ")
+    if words.len() != 2 { return .None }
+    let a = std.num.parse_u64(words[0]) catch { _ => return .None }
+    let b = std.num.parse_u64(words[1]) catch { _ => return .None }
+    .Some(Fingerprint { a, b })
+}
+
+/// Why a module can't stay as it is.
+pub struct Affected { pub why: str }
+
+/// The interface file of a module as GHC writes it when others have changed below it, but nothing that this one uses. `changed` says by `unit:Module` what is different in
+/// those. `ran_splices` is whether somebody looks after the module's splices (`SpliceRecord`): what they ask for isn't in an interface file.
+pub fn unaffected_iface(bytes: [u8], unit: str, name: str, changed: Map<str, IfaceChange>, ran_splices: bool) -> Vec<u8> fails { Affected } {
+    let s = Store.new()
+    let me = ModId { id: s.names.module_id(s.intern(unit).id, s.intern(name).id) }
+    let file = s.add_iface_file(me, bytes)
+    if s.read_iface_file(file) != "" { fail Affected { why: "its interface can't be used" } }
+    let f = s.hi.files[file.to_u64()]
+    if f.used_th && !ran_splices { fail Affected { why: "nobody knows what its splices said" } }
+    let r = f.payload
+    r.at = f.usages
+    let o = HiOut.new(.Kept)
+    let count = s.hi.count(mut r)
+    o.count(count)
+    for _ in 0..count {
+        let start = r
+        let tag = s.hi.byte(mut r)
+        let of = match tag {
+            0 | 3 => {
+                let m = s.hi_module(mut r)
+                s.full_module(m)
+            }
+            1 | 4 => {
+                let m = std.text.from_utf8_lossy(s.names.text_of(s.hi.fs(mut r).id))
+                "${std.text.from_utf8_lossy(s.names.text_of(s.hi.fs(mut r).id))}:$m"
+            }
+            _ => ""
+        }
+        let c = changed.lookup(of)
+        if of == "" || c is .None {
+            r = start
+            s.hi.skip_usage(mut r)
+            s.hi.copy_raw(start.at, r.at, mut o)
+            continue
+        }
+        let .Some(c) = c else { continue }
+        let .Some(mod_hash) = from_numbers(c.mod_hash) else { fail Affected { why: "nobody knows what has changed in $of" } }
+        let .Some(exp_hash) = from_numbers(c.exp_hash) else { fail Affected { why: "nobody knows what has changed in $of" } }
+        if tag > 1 { fail Affected { why: "it depends on all of $of" } }
+        s.hi.copy_raw(start.at, r.at, mut o)
+        let _ = s.hi.fingerprint(mut r)
+        o.fingerprint(mod_hash)
+        let from = r.at
+        if tag == 0 {
+            // GHC notes no names for modules of other units.
+            if !c.old.is_empty() { fail Affected { why: "it uses $of, where ${c.old[0]} has changed" } }
+        } else {
+            let imported = s.hi.byte(mut r) != 0
+            o.bool(imported)
+            if imported {
+                let _ = s.hi.fingerprint(mut r)
+                o.fingerprint(exp_hash)
+            }
+            from = r.at
+            for _ in 0..s.hi.count(mut r) {
+                let occ = s.hi_occ_name(mut r)
+                let _ = s.hi.fingerprint(mut r)
+                let word = std.text.from_utf8_lossy(s.names.text_of(if occ.space is .Field { s.hi.field_parts(occ.text.id).1 } else { occ.text.id }))
+                if c.old.contains(word) { fail Affected { why: "it uses $word, which has changed in $of" } }
+            }
+        }
+        // Whether the module has to be safe.
+        r.at += 1
+        s.hi.copy_raw(from, r.at, mut o)
+    }
+    if r.bad { fail Affected { why: "its interface can't be read" } }
+    if o.bytes == s.hi.bytes[f.usages.to_u64()..r.at.to_u64()] { return bytes.to_vec() }
+    f.usages = s.hi.bytes.len().to_u32()
+    s.hi.bytes.push_bytes(o.bytes)
+    let .Some(new) = s.write_kept(mut f) else { fail Affected { why: "its interface can't be written again" } }
+    new
+}
+
+/// The first of these names that a text has as a word of its own. What only looks like it counts too, a word in a comment for example.
+pub fn mentioned(text: [u8], names: Vec<str>) -> Option<str> {
+    for n in names { if has_word(text, std.bytes.of_str(n)) { return .Some(n.clone()) } }
+    .None
+}
+
+priv fn has_word(text: [u8], word: [u8]) -> bool {
+    if word.len() == 0 { return false }
+    let symbol = is_symbol(word[0])
+    loop (from: u64 = 0) {
+        let at = std.bytes.find(text, from, text.len(), word)
+        if at + word.len() > text.len() { return false }
+        let before = if at == 0 { ' ' } else { text[at - 1] }
+        let after = if at + word.len() == text.len() { ' ' } else { text[at + word.len()] }
+        // In front there can be a quote for a splice, and a module's name with a dot. Letters that aren't ASCII count as the end of a word.
+        let longer = if symbol { is_symbol(before) && before != '.' || is_symbol(after) } else { is_letter(before) || is_letter(after) || after == '\'' }
+        if !longer { return true }
+        continue(at + 1)
+    }
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+priv fn is_symbol(c: u8) -> bool { std.bytes.find_byte(std.bytes.of_str(SYMBOLS), 0, SYMBOLS.len(), c) < SYMBOLS.len() }
+
+/// The characters of operators.
+priv const SYMBOLS: str = "!#$$%&*+./<=>?@\\^|-~:"
+
+test "names in a text" {
+    let text = std.bytes.of_str("f = g' . M.h <$$> ''T ++ x `M.op` a:&:b M.+ 1")
+    for n in ["f", "g'", "h", "T", "x", "op", ":&:", "<$$>", "++", "+"] { assert mentioned(text, [n.clone()]) == .Some(n.clone()) }
+    for n in ["g", "o", "p", "&", "<$$", ":", "$$", "M.h1", ""] { assert mentioned(text, [n.clone()]) is .None }
+    assert mentioned(text, ["nothing", "T"]) is .Some(_) && mentioned(text, []) is .None && mentioned([], ["T"]) is .None
+}

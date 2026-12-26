@@ -70,6 +70,15 @@ project from the fast compiler, the module from the exact one.
 interfaces of all modules it reaches through imports, and for the object files of the modules whose code its
 splices ran. Files that CPP and splices read are checked by time and size, then by hash.
 
+**A module that doesn't see what is new in an interface stays as it is** (`src/drive/stay.blood`). When an interface comes out different, fhc notes which declarations
+aren't what they were and which names have come into the export list or left it (`src/exact/hi/change.blood`). A module is compiled again if its interface file says
+that it uses one of these declarations, if its text mentions one of these names, or if its splices asked about one of either. For all others only the hashes in the interface file change, to
+those that GHC would write now. A change without a name, for example an instance for another module's type, concerns every module that reaches it. GHC compares the
+declarations too, but compiles every module again that imports one with a new export list.
+
+An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone. Such a module
+isn't shared with other folders.
+
 **If only code has changed that a module's splices ran, the splices run again before the module does.** The exact compiler keeps what they said to the process
 that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
 same, the compiler would do the same as before, so if all of them are, the module's files stay, but for the hashes of that code in its interface. Otherwise the

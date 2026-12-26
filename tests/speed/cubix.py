@@ -8,12 +8,12 @@ in FHC_CACHE for fhc, in the store given with --store for the real cabal.
   --cabal FILE      the real cabal, with --store DIR for its packages
   --ways LIST       who compiles: exact, fast, ghc (behind fhc), cabal (cabal and GHC alone); default: exact
   --commands LIST   build, sui, examples, bench, tests; default: all
-  --steps LIST      first, nothing, function, type, leaf; default: all. Without `first`, what is built already stays
+  --steps LIST      first, nothing, function, added, type, leaf; default: all. Without `first`, what is built already stays
   --rounds N        how often each change is made; default 3
   --out FILE        also writes each measurement there, a line of JSON
 
-A change is one that people make: `function` changes the body of a function in Cubix.Language.Info, which most modules import directly or not; `type` changes a
-field of a type there; `leaf` adds a function to a module that few or none import. Each is another change every time, so nothing is found in a cache.
+A change is one that people make: `function` changes the body of a function in Cubix.Language.Info, which most modules import directly or not; `added` adds a
+function there and exports it; `type` changes a field of a type there; `leaf` adds a function to a module that few or none import. Each is another change every time, so nothing is found in a cache.
 
 For each it prints the time, the processor time of all processes, and the most memory that they had at the same time, looked at ten times a second."""
 import ctypes
@@ -38,7 +38,7 @@ COMMANDS = {
     'bench': (['cubix-benchmarks:mainbench'], 'cubix-benchmarks/benchmarks/Benchmarks.hs'),
     'tests': (['cubix:test:unit-tests', 'cubix:test:cfg-test', '--project-file=cabal.project', '--ghc-options=-O0 -j +RTS -A256m -n2m -RTS'], 'test/Cubix/Language/Java/ParseSpec.hs'),
 }
-STEPS = ['first', 'nothing', 'function', 'type', 'leaf']
+STEPS = ['first', 'nothing', 'function', 'added', 'type', 'leaf']
 
 # ---- Processes ----
 
@@ -179,6 +179,10 @@ class Sources:
         text = self.read(CORE)
         if step == 'function':
             text, done = re.subn(r'(?m)^ppLabel \(Label n\) = .*$', 'ppLabel (Label n) = show (n + %d - %d)' % (n, n), text)
+        elif step == 'added':
+            text = re.sub(r'(?m)^ *, forCubixPy\d+\n', '', text).split('\n-- For cubix.py\n')[0].rstrip('\n')
+            text, done = re.subn(r'(?m)^( *), ppLabel\b', lambda m: '%s, forCubixPy%d\n%s' % (m[1], n, m[0]), text)
+            text += '\n\n-- For cubix.py\nforCubixPy%d :: Int -> Int\nforCubixPy%d n = n + 1\n' % (n, n)
         else:
             kind = 'Word' if '_attrTag   :: !Int' in text else 'Int'
             text = re.sub(r'(?m)^ *, _attrTag .*\n', '', text)

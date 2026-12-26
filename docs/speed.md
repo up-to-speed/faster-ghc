@@ -28,7 +28,7 @@ Cubix (commit aaa3090), with the commands that its own instructions name. Both b
 | Function added to a module that no other one imports | 7.2 s | 0.2 s |
 | Nothing changed | 0.19 s | 0.009 s |
 
-After a change in `Cubix.Language.Info` both compile the 24 modules again whose splices may use it. `gen-mod` and the tests give the same results as with cabal.
+cabal also compiles the 24 modules again whose splices may use `Cubix.Language.Info`. `gen-mod` and the tests give the same results as with cabal.
 All of this was measured on Dec 26 with a charger too weak for the processors' full speed; with a strong one both programs take less. `tests/speed/cubix.py`
 makes the same changes and measures again.
 
@@ -113,7 +113,9 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
   module's interface is there (`tell_early` in `src/drive/own_worker.blood`), and then makes the code while other modules go on. A module with splices waits
   for an object file only when a splice needs it.
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
-- **The hash of an interface decides who is compiled again.** After a change inside a function nobody is.
+- **Only modules that see what is new in an interface are compiled again** (`src/drive/stay.blood`), not all that import it, and nobody is after a change inside a
+  function. A new function in `Cubix.Language.Info` concerns 7 of Cubix's 138 modules instead of 83, and the build takes 0.43 s instead of 1.08. A new field in a type there
+  concerns 1 instead of 83, and the build takes 0.27 s instead of 1.09.
 - **If only code has changed that a module's splices ran, the splices run again and not the compiler** (`src/exact/th/record.blood`).
   A change in a function of `Cubix.Language.Info` concerns the splices of 26 modules. They give the same as before, so none of these modules is compiled.
 - **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
