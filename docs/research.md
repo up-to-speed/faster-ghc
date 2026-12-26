@@ -55,8 +55,9 @@ the order of some tables. So even GHC doesn't write the same object files twice,
 The numbers are the hard part. GHC takes one whenever it makes a name, and because it is lazy, it often does so long after the line of code that asks for it. To get the same
 object file, the port has to read each declaration of each interface file at the same moment as GHC.
 
-[exact.md](exact.md) has the state of each stage. In short: of 1,348 modules from Hackage, all but 10 compile, and all of these have GHC's interface file but for 3 that depend on
-one of the 10. Of 1,336 object files, 1,327 are GHC's in every byte, and 9 differ only in numbers of local labels.
+**Every module that doesn't ask for `-O` itself now has GHC's files.** That was checked on GHC's own compiler (804 interfaces, 744 objects), on the 34 other packages that come with
+GHC (1,066 and 1,042) and on 144 packages from Hackage (1,338 and 1,336). Left are 8 modules of the compiler, 6 of the other packages and 7 from Hackage: GHC compiles those, most of
+them because they switch `-O` or `-O2` on. [exact.md](exact.md) has the state of each stage.
 
 ## Blood is ready for this, with some care
 

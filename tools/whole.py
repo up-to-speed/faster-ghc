@@ -96,11 +96,13 @@ def order(ghc, place, args):
                 p = r.strip('"') + '/' + m.replace('.', '/') + '.hi'
                 if os.path.exists(p): names.append(m); paths.append(p); break
         units.append({'id': unit(i), 'package': d.get('package-name', d['name']), 'offers': [{'name': n, 'unit': unit(u) if u else '', 'module_': m} for n, u, m in offers], 'depends': [], 'names': names, 'files': paths})
-    for i in named:
+    # GHC makes these for all packages that it can see.
+    for i in direct:
         d = known[i]; n = d.get('package-name', d['name']).replace('-', '_'); v = d['version']; a, b, c = (v.split('.') + ['0', '0'])[:3]
         macros.append('#define VERSION_%s "%s"\n#define MIN_VERSION_%s(major1,major2,minor) (\\\n  (major1) <  %s || \\\n  (major1) == %s && (major2) <  %s || \\\n  (major1) == %s && (major2) == %s && (minor) <= %s)\n\n' % (n, v, n, a, a, b, a, b, c))
     with tempfile.TemporaryDirectory() as t:
-        subprocess.run([ghc, '-M', '-dep-suffix', '', '-dep-makefile', t + '/m', '-O0'] + files + options + ['-v0', '-outputdir', t + '/o'], check=True)
+        if subprocess.run([ghc, '-M', '-dep-suffix', '', '-dep-makefile', t + '/m', '-O0'] + files + options + ['-v0', '-outputdir', t + '/o']).returncode:
+            sys.exit('whole.py: `ghc -M` with these arguments failed')
         text = open(t + '/m').read().replace('\\\n', ' '); root = t + '/o/'
     source = {}; needs = {}
     for x in text.split('\n'):

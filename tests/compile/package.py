@@ -3,7 +3,7 @@
 
 GHC-ARGS are the source files and the options with which `ghc --make` compiles the package. OUT keeps what is slow to make: OUT/o with what `ghc -O0 -c` writes
 for each module in a process of its own, and OUT/order.json (`tools/whole.py`). A run that was stopped goes on where it was. GHC names the compiler."""
-import json, os, re, subprocess, sys, threading, types
+import json, os, re, shutil, subprocess, sys, types
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 whole = types.ModuleType('whole'); exec(compile(open(ROOT + '/tools/whole.py').read(), 'whole.py', 'exec'), whole.__dict__)
@@ -35,7 +35,10 @@ def main():
         elif a[0] == '--show': pass_on += a[:2]; a = a[2:]
         else: pass_on.append(a[0]); a = a[1:]
     out = os.path.abspath(a[0]); os.makedirs(out + '/o', exist_ok=True)
-    file = out + '/order.json'
+    file = out + '/order.json'; said = out + '/args.json'
+    # With other arguments GHC's files are others, too.
+    if os.path.exists(said) and json.load(open(said)) != args: shutil.rmtree(out + '/o'); os.remove(file) if os.path.exists(file) else None; os.makedirs(out + '/o')
+    json.dump(args, open(said, 'w'))
     if not os.path.exists(file): json.dump(whole.order(GHC, out + '/o', args), open(file, 'w'))
     o = json.load(open(file)); place = ['-outputdir', out + '/o']
     # Once only: each of them adds a directory for C headers, which are part of the hash of the flags.
