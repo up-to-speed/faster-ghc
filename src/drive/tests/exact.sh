@@ -98,7 +98,13 @@ check "and gets its value" 0 "" one_total
 sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices of other packages" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total
-# GHC can't do this for several packages at once.
-sed -i '' 's/Ropes.Knot as Ropes.Again,//' ropes/ropes.cabal; sed -i '' 's/Ropes.Again/Ropes.Knot/; s/^module Climb/{-# OPTIONS_GHC -O #-}\nmodule Climb/' climb/src/Climb.hs
-check "GHC compiles the whole project if it has to compile such a module" 0 "^GHC compiles this project: the splices in climb/src/Climb.hs may need ropes" "$fhc" build all
+sed -i '' 's/^module Climb/{-# OPTIONS_GHC -O #-}\nmodule Climb/' climb/src/Climb.hs
+check "GHC compiles such a module alone if it has to" 0 "^GHC compiles climb/src/Climb.hs: " "$fhc" build all
+check "and gets the value too" 0 "" one_total
+sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
+check "changed code reaches the splices that GHC runs" 0 "Compiling Climb" "$fhc" build all
+check "which get the new value" 0 "" one_total
+
+sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
+check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
