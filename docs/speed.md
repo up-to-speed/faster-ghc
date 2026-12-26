@@ -109,8 +109,9 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
   module's interface is there (`tell_early` in `src/drive/own_worker.blood`), and then makes the code while other modules go on. Only a module with splices waits
   for object files.
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
-- **The hash of an interface decides who is compiled again.** After a change inside a function nobody is. Modules with splices also
-  depend on the object files that their splices ran.
+- **The hash of an interface decides who is compiled again.** After a change inside a function nobody is.
+- **If only code has changed that a module's splices ran, the splices run again and not the compiler** (`src/exact/th/record.blood`).
+  A change in a function of `Cubix.Language.Info` concerns the splices of 26 modules. They give the same as before, so none of these modules is compiled.
 - **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
   project's splices needed last time.
 - **Modules of a package run their splices at the same time.** They share that process's directory and environment, so both must be the

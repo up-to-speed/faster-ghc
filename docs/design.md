@@ -65,6 +65,11 @@ the exact one.
 interfaces of all modules it reaches through imports, and for the object files of the modules whose code its
 splices ran. Files that CPP and splices read are checked by time and size, then by hash.
 
+**If only code has changed that a module's splices ran, the splices run again before the module does.** The exact compiler keeps what they said to the process
+that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
+same, the compiler would do the same as before, so if all of them are, the module's files stay, but for the hashes of that code in its interface. Otherwise the
+module is compiled.
+
 **Splices run in one process for each project** (`helper/Splice.hs`). It stays between builds, with the
 packages' libraries loaded. A package that is being built has a process of its own, which ends with the build.
 

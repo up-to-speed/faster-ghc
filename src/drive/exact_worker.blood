@@ -129,6 +129,7 @@ fn ExactWork.compile(mut w: ExactWork, t: Task) -> Answer needs { Machine, Mappe
         w.units[me.unit].how_file = ""
     }
     let u = w.units[me.unit].clone()
+    if t.again is .Some(again) { return w.splice_again(t, again, me, u)? }
     let (reached, boots) = (Vec.new<u32>(), Vec.new<u32>())
     for i in t.imports { reached.push(w.held_file(i.number)?) }
     for number in t.boots { boots.push(w.held_file(number)?) }
@@ -145,7 +146,8 @@ fn ExactWork.compile(mut w: ExactWork, t: Task) -> Answer needs { Machine, Mappe
         unconverted: if me.text == me.file { .None } else { .Some(std.sys.Fs.read(me.file)?) } }
     let task = fhc.exact.core.SessionModule { unit: me.unit, name: me.name.clone(), source: how, reached: move reached, boots: move boots, self_boot: move self_boot }
     let facts: Option<fhc.exact.core.IfaceFacts> = .None
-    let compiled = if can_have_splices(u.how.options, text) { w.with_splices(t, me, u, task, move text, { m => facts = me.announce(m, u.how.warn) })? } else {
+    let record: Option<fhc.exact.core.SpliceRecord> = .None
+    let compiled = if can_have_splices(u.how.options, text) { w.with_splices(t, me, u, task, move text, mut record, { m => facts = me.announce(m, u.how.warn) })? } else {
         provide { fhc.exact.core.SpliceHost.None } { try w.session.compile(task, move text, { m => facts = me.announce(m, u.how.warn) }) }
     }
     let made = match move compiled {
@@ -185,14 +187,22 @@ fn ExactWork.compile(mut w: ExactWork, t: Task) -> Answer needs { Machine, Mappe
     if !facts.files.is_empty() {
         for i in t.imports {
             let home = w.home(i.number)?
-            if !home.boot { objects.insert(within(u.dir, if home.unit == me.unit { object_for_ghc(u.how.options, home) } else { home.object.clone() }), i.number) }
+            if !home.boot { objects.insert(within(u.dir, me.path_to(u, home)), i.number) }
         }
     }
     let (ran, files) = what_was_read(facts.files, u.dir, objects)
+    let kept = ""
+    if t.record && record is .Some(r) && !r.is_empty() {
+        let r = r.clone()
+        r.printed = made.printed.clone()
+        let bytes = r.encode()
+        put_bytes(record_of(me.iface), bytes)?
+        kept = digest(bytes)
+    }
     let messages = if u.how.warn { shown_warnings(made.messages) } else { [] }
     messages.append_move(said)
     Answer {
-        ok: true, lacks: "", messages, printed: made.printed.clone(), files, ran, source, iface: digest(facts.outside), object: digest(made.object), abi: facts.abi.clone()
+        ok: true, lacks: "", messages, printed: made.printed.clone(), files, ran, source, iface: digest(facts.outside), object: digest(made.object), abi: facts.abi.clone(), links: digest(facts.links), record: kept
         laps: "$laps us", apart: if made.did_io { "its splices do input or output" } else if made.stub.header.len() > 0 { "it has a C header" } else { "" }, flags: made.flags.clone()
     }
 }
@@ -225,14 +235,14 @@ fn Home.announce(me: Home, m: fhc.exact.core.CompiledModule, warn: bool) -> Opti
     let .Some(facts) = fhc.exact.core.IfaceFacts.of(m.iface) else { return .None }
     let written = try put_bytes(me.iface, m.iface)
     if written is .Err(_) { return .None }
-    tell_early(digest(facts.outside), facts.abi)
+    tell_early(digest(facts.outside), facts.abi, digest(facts.links))
     .Some(facts)
 }
 
-/// Compiles a module, and has a server run its splices.
-fn ExactWork.with_splices(
-    mut w: ExactWork, t: Task, me: Home, u: ExactUnit, move m: fhc.exact.core.SessionModule, move text: Vec<u8>, early: |fhc.exact.core.CompiledModule| -> ()
-) -> Result<fhc.exact.core.CompiledModule, fhc.exact.core.NotCompiled> needs { Machine } fails { Broken, std.sys.IoError } {
+/// What the splices of a module run with, their server, and where it listened when it ran the last splice.
+struct SpliceStart { line: fhc.exact.core.SpliceLine, splicer: Splicer, socket: str }
+
+fn ExactWork.start_splices(mut w: ExactWork, t: Task, me: Home, u: ExactUnit) -> SpliceStart needs { Machine } fails { Broken, std.sys.IoError } {
     let code = std.mem.replace(mut w.code, .None) ?? SpliceCode.new(w.kept)
     code.read(w.splices)?
     let loose = LooseCode { homes: [], own: Map.new(), others: Map.new(), coming: Map.new(), units: [], unfinished: [] }
@@ -243,7 +253,7 @@ fn ExactWork.with_splices(
         if home.boot || home.unit != me.unit && code.places.contains(unit) { continue }
         let missing = t.later && i.object == ""
         loose.homes.push(fhc.th.Code { prefix: "${symbol_prefix(unit)}${symbol_prefix(home.name)}", path: home.object.clone(), version: if missing { 0 } else { i.version() } })
-        let for_ghc = if home.unit == me.unit { object_for_ghc(u.how.options, home) } else { home.object.clone() }
+        let for_ghc = me.path_to(u, home)
         if missing {
             loose.coming.insert(home.object.clone(), i.number)
             loose.coming.insert(for_ghc.clone(), i.number)
@@ -262,27 +272,87 @@ fn ExactWork.with_splices(
         code.server = splicer.state.clone()
         code.socket = ""
     }
-    let line = std.sync.Shared.new_mutex(code.line(u.how, u.dir, move loose))
-    let made = provide { SpliceServerOf(splicer, code.socket), fhc.exact.core.SpliceHost.Process(line) } { try w.session.compile(m, move text, early) }
-    let (waited, held) = (0u64, 0u64)
-    std.sync.Shared.release_with(move line, |move l: std.sync.Mutex<fhc.exact.core.SpliceLine>| {
-        let (socket, digests, for_server, for_code) = std.sync.Mutex.into_inner(move l).finish()
-        if socket != "" { code.socket = move socket }
-        code.digests = move digests
-        waited = for_server
-        held = for_code
-    })
+    let start = SpliceStart { line: code.line(u.how, u.dir, move loose), splicer: move splicer, socket: code.socket.clone() }
     w.code = .Some(move code)
+    start
+}
+
+/// Hangs up. Keeps what the next module with splices can use.
+fn ExactWork.end_splices(mut w: ExactWork, move line: std.sync.Shared<std.sync.Mutex<fhc.exact.core.SpliceLine>>) -> fhc.exact.core.SpliceEnd needs { std.sys.Fs, std.sys.Env } {
+    let code = std.mem.replace(mut w.code, .None) ?? SpliceCode.new(w.kept)
+    let end = fhc.exact.core.SpliceEnd.none()
+    std.sync.Shared.release_with(move line, |move l: std.sync.Mutex<fhc.exact.core.SpliceLine>| { end = std.sync.Mutex.into_inner(move l).finish() })
+    if end.socket != "" { code.socket = end.socket.clone() }
+    code.digests = std.mem.take(mut end.digests)
+    w.code = .Some(move code)
+    end
+}
+
+/// Compiles a module, and has a server run its splices. `record` gets what they said.
+fn ExactWork.with_splices(
+    mut w: ExactWork, t: Task, me: Home, u: ExactUnit, move m: fhc.exact.core.SessionModule, move text: Vec<u8>, mut record: Option<fhc.exact.core.SpliceRecord>, early: |fhc.exact.core.CompiledModule| -> ()
+) -> Result<fhc.exact.core.CompiledModule, fhc.exact.core.NotCompiled> needs { Machine } fails { Broken, std.sys.IoError } {
+    let SpliceStart { line, splicer, socket } = w.start_splices(t, me, u)?
+    let shared = std.sync.Shared.new_mutex(move line)
+    let made = provide { SpliceServerOf(splicer, socket), fhc.exact.core.SpliceHost.Process(shared) } { try w.session.compile(m, move text, early) }
+    let end = w.end_splices(move shared)
     match move made {
         .Ok(m) => {
             let m = move m
-            m.laps.push(("of that waiting for splices", waited))
-            if t.later { m.laps.push(("and for code", held)) }
+            m.laps.push(("of that waiting for splices", end.waited))
+            if t.later { m.laps.push(("and for code", end.held)) }
+            record = .Some(move end.record)
             .Ok(move m)
         }
         .Err(e) => .Err(move e)
     }
 }
+
+/// Has the server run a module's splices again. If they give the same with the code that has changed, the module's interface gets the hashes of that code.
+fn ExactWork.splice_again(mut w: ExactWork, t: Task, again: Again, me: Home, u: ExactUnit) -> Answer needs { Machine, Mapper } fails { Broken, std.sys.IoError } {
+    let since = std.perf.now_ns()
+    let bytes = std.sys.Fs.read(record_of(me.iface))?
+    let kept: Option<fhc.exact.core.SpliceRecord> = if digest(bytes) == again.record { fhc.exact.core.SpliceRecord.decode(bytes) } else { .None }
+    let .Some(record) = kept else { return Answer.refuse("nobody knows what its splices said") }
+    // Only code that has changed or is still being made can have another hash.
+    let changed: Vec<(u32, str)> = []
+    for had in again.code { for i in t.imports { if i.number == had.number && i.object != had.object { changed.push((i.number, me.path_to(u, w.home(i.number)?))) } } }
+    work_in(u.dir)?
+    let SpliceStart { line, splicer, socket } = w.start_splices(t, me, u)?
+    let shared = std.sync.Shared.new_mutex(move line)
+    let hashes: Map<str, fhc.exact.core.Fingerprint> = Map.new()
+    let holds = provide { SpliceServerOf(splicer, socket), fhc.exact.core.SpliceHost.Process(shared) } {
+        try {
+            let same = record.holds()?
+            if same { for (_, path) in changed { hashes.insert(path.clone(), fhc.exact.core.SpliceHost.digest(path)?) } }
+            same
+        }
+    }
+    let end = w.end_splices(move shared)
+    match holds {
+        .Ok(true) => {}
+        .Ok(false) => return Answer.refuse("its splices give something else now")
+        .Err(fhc.exact.core.NoSplice { why }) => return Answer.refuse(why)
+    }
+    let found = 0u64
+    let new = fhc.exact.core.rehashed_iface(std.sys.Fs.read(me.iface)?, u.id, me.name, { path =>
+        let hash = hashes.get_cloned(path)
+        if hash is .Some(_) { found += 1 }
+        hash
+    })
+    let .Some(new) = new else { return Answer.refuse("its interface can't be read again") }
+    if found != hashes.len() { return Answer.refuse("its interface doesn't name the code that its splices needed") }
+    put_bytes(me.iface, new)?
+    let a = Answer.refuse("")
+    a.ok = true
+    a.same = true
+    a.printed = record.printed.clone()
+    a.laps = "splices give the same again ${(std.perf.now_ns() - since) / 1000}, of that waiting for splices ${end.waited / 1000}, and for code ${end.held / 1000} us"
+    a
+}
+
+/// The path of another module's object file as the interface of this one has it. `u` is the unit of this one.
+fn Home.path_to(me: Home, u: ExactUnit, other: Home) -> str { if other.unit == me.unit { object_for_ghc(u.how.options, other) } else { other.object.clone() } }
 
 /// The path of a module's object file as GHC has it, which puts it into the interfaces of modules whose splices need it.
 fn object_for_ghc(options: Vec<str>, m: Home) -> str {

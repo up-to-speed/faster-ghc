@@ -30,7 +30,7 @@ check() {
     fi
 }
 # The interface and object files that a build left, in a folder of their own.
-keep() { rm -rf "$tmp/$1"; mkdir "$tmp/$1"; (cd $out && find . -name '*.dyn_*' -type f | cpio -pdm --quiet "$tmp/$1"); }
+keep() { rm -rf "$tmp/$1"; mkdir "$tmp/$1"; (cd $out && find . -name '*.dyn_*' ! -name '*.splices' -type f | cpio -pdm --quiet "$tmp/$1"); }
 # compare KEPT PATTERN COMMAND: runs a command on each of GHC's files $1 and the one in KEPT, $2. There have to be as many of both.
 compare() {
     local one=$1 pattern=$2 files
@@ -57,7 +57,15 @@ at_once() { "$fhc" build all >"$tmp/out" && grep "Compiling Ropes.Fast" "$tmp/ou
 check "GHC gets its modules at once when only their imports have changed" 0 "" at_once
 sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
 check "changed code reaches the splices that run it" 0 "Compiling Ropes.Spliced" "$fhc" build all
-sed -i '' 's/i \* i \* i/i * i/; s/(table, other)/(table)/; /^other = ()$/d' ropes/src/Ropes/Table.hs
+sed -i '' 's/i \* i \* i/i * i * i + 0/' ropes/src/Ropes/Table.hs
+same_again() { "$fhc" build all -v2 >"$tmp/out" 2>&1 && ! grep "Compiling Ropes.Spliced" "$tmp/out" && cat "$tmp/out"; }
+check "a module whose splices give the same with changed code isn't compiled" 0 "Ropes.Spliced: splices give the same again" same_again
+keep same; "$fhc" clean; "$fhc" build all >"$tmp/out" 2>&1
+check "its files are what they would be otherwise" 0 "" bash -c "for f in dyn_hi dyn_o; do cmp '$tmp/same/ropes-0.3-inplace/Ropes/Spliced.'\$f $out/ropes-0.3-inplace/Ropes/Spliced.\$f || exit 1; done"
+sed -i '' 's/+ 0/+ 0 + 0/; s/^import Language.Haskell.TH$/&; import Ropes.Literate ()/' ropes/src/Ropes/Table.hs
+check "it is if that code may need other modules now" 0 "Compiling Ropes.Spliced" "$fhc" build all
+check "whose code its interface names" 0 "^1$" grep -ac "Ropes/Literate.dyn_o" $out/ropes-0.3-inplace/Ropes/Spliced.dyn_hi
+sed -i '' 's/; import Ropes.Literate ()//; s/i \* i \* i + 0 + 0/i * i/; s/(table, other)/(table)/; /^other = ()$/d' ropes/src/Ropes/Table.hs
 sed -i '' 's/LENGTH 40/LENGTH 42/' ropes/include/length.h
 check "a changed header reaches CPP" 0 "Compiling Ropes.Macros" "$fhc" build all
 sed -i '' 's/LENGTH 42/LENGTH 40/' ropes/include/length.h
