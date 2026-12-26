@@ -1,0 +1,34 @@
+#!/bin/sh
+# build.sh TREE HADRIAN PLACE ARGS..: builds GHC 9.8.4 with Hadrian and our tools.
+#
+# TREE     a configured GHC tree, whose configuration names the real tools
+# HADRIAN  the program
+# PLACE    a directory of its own for what this keeps: the tools' caches, the commands (commands.jsonl), Hadrian's output (build.log)
+# ARGS     targets and options for Hadrian, such as `-j8 --flavour=quickest _build/stage0/bin/ghc`
+#
+# GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS the directory with our programs `ghc` and `ghc-pkg`. With ORIGINAL=1 the real GHC does all the work.
+# WITHOUT is an option that no `ghc` gets to see, such as -haddock.
+set -e
+tree=$(cd "$1" && pwd -P); hadrian=$2; place=$3; shift 3
+mkdir -p "$place/home" "$place/bin"
+place=$(cd "$place" && pwd -P)
+real=$(dirname "$(dirname "$GHC")")
+config=$tree/hadrian/cfg/system.config
+printf '#!/bin/sh\nexec %s/ghc-pkg --global-package-db %s/lib/ghc-9.8.4/lib/package.conf.d "$@"\n' "$OURS" "$real" > "$place/bin/ghc-pkg"
+program=$OURS/ghc; pkg=$place/bin/ghc-pkg
+if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/bin/ghc-pkg; fi
+if [ -n "$WITHOUT" ]; then
+    printf '#!/bin/sh\nfor a; do shift; [ "$a" = "%s" ] || set -- "$@" "$a"; done\nexec %s "$@"\n' "$WITHOUT" "$program" > "$place/bin/ghc"
+    chmod +x "$place/bin/ghc"
+    program=$place/bin/ghc
+fi
+chmod +x "$place/bin/ghc-pkg"
+cp "$config" "$place/system.config"
+trap 'cp "$place/system.config" "$config"' EXIT
+trap 'exit 1' INT TERM
+sed -e "s|^system-ghc *=.*|system-ghc = $program|" -e "s|^system-ghc-pkg *=.*|system-ghc-pkg = $pkg|" "$place/system.config" > "$config"
+tools=$(sed -n 's|^ar *= *\(.*\)/ar$|\1|p' "$place/system.config" 2>/dev/null || true)
+env -i HOME="$place/home" LANG=en_US.UTF-8 PATH="$real/bin:$tools:/usr/bin:/bin:/usr/sbin:/sbin" hadrian_datadir="$tree/hadrian" shake_datadir="$SHAKE_DATA" \
+    FHC_GHC="$GHC" FHC_CACHE="$place/cache" FHC_GHC_LOG="$place/commands.jsonl" FHC_GHC_WHY=1 \
+    "$hadrian" --directory "$tree" "$@" > "$place/build.log" 2>&1 || { code=$?; tail -30 "$place/build.log"; echo "exit $code"; exit $code; }
+tail -4 "$place/build.log"

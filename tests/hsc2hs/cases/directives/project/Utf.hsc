@@ -1,0 +1,5 @@
+﻿module Utf where
+-- é€
+x = "é"
+#include <errno.h>
+y = #const EINTR -- ��

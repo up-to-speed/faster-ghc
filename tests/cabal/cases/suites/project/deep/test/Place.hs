@@ -1,0 +1,2 @@
+-- run: pwd
+main = return ()

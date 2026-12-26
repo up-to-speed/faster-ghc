@@ -1,0 +1,4 @@
+{- cabal:
+
+-}
+main = pure ()

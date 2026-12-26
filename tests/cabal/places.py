@@ -1,0 +1,80 @@
+"""Where the tests of cabal find programs, and the homes they use instead of the user's.
+
+The environment can name other programs: CABAL (the original), OURS (the program to test), MOCK (the stand-in for GHC's
+tools) and GHC. Everything the tests write goes to CABAL_TEST_WORK, by default out/.cabal in this tree.
+"""
+import fcntl, hashlib, os, shutil, subprocess, sys
+
+sys.dont_write_bytecode = True
+# Without links in the path: the answers were recorded that way.
+HERE = os.path.dirname(os.path.realpath(__file__))
+TREE = os.path.dirname(os.path.dirname(HERE))
+CABAL = os.environ.get("CABAL", "/nix/store/dbq2gilicj3idjzfav8csyrn3jpvsk0r-cabal-install-3.14.1.0/bin/cabal")
+GHC = os.environ.get("GHC", "/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc")
+OURS = os.environ.get("OURS", TREE + "/out/cabal")
+MOCK = os.environ.get("MOCK", TREE + "/out/mock")
+WORK = os.environ.get("CABAL_TEST_WORK", TREE + "/out/.cabal")
+
+# nix wraps the original in a script that changes PATH.
+inner = os.path.join(os.path.dirname(os.path.realpath(CABAL)), ".cabal-wrapped")
+if os.path.exists(inner): CABAL = inner
+
+USERS = os.path.expanduser("~/.cache/cabal/packages/hackage.haskell.org")
+INDEX = ".cache/cabal/packages/hackage.haskell.org"
+# The answers were recorded with an index of this size. Only ever something is added to it.
+INDEX_SIZE = 1047488000
+
+def clone(a, b):
+    os.makedirs(os.path.dirname(b), exist_ok=True)
+    subprocess.run(["/bin/cp", "-cp", a, b], check=True)
+
+def make_home(home, url="http://hackage.haskell.org/", archives=()):
+    """A home directory with cabal's own default configuration and a copy of the package index, which takes no room on the
+    disk. The copy comes from the user's cache, which is only read. ARCHIVES (NAME-VERSION) come from there or from Hackage."""
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    subprocess.run([CABAL, "user-config", "init"], env={"HOME": home, "PATH": "/usr/bin:/bin"}, stdout=subprocess.DEVNULL, check=True)
+    config = home + "/.config/cabal/config"
+    text = open(config).read()
+    assert "  url: http://hackage.haskell.org/" in text
+    open(config, "w").write(text.replace("  url: http://hackage.haskell.org/", "  url: " + url))
+    for f in ("01-index.tar", "01-index.cache", "01-index.tar.gz", "01-index.tar.idx", "01-index.timestamp", "mirrors.json", "root.json", "snapshot.json", "timestamp.json"):
+        clone(os.path.join(USERS, f), os.path.join(home, INDEX, f))
+    tar = os.path.join(home, INDEX, "01-index.tar")
+    if os.path.getsize(tar) != INDEX_SIZE:
+        with open(tar, "r+b") as f:
+            f.truncate(INDEX_SIZE - 1024)
+            f.seek(0, 2)
+            f.write(bytes(1024))
+        # Our program makes these anew.
+        for f in ("01-index.cache", "01-index.tar.idx"): os.remove(os.path.join(home, INDEX, f))
+    for a in archives: archive(home, a)
+    return home
+
+def archive(home, name):
+    """Puts a package's archive into a home's cache."""
+    n, v = name.rsplit("-", 1)
+    to = os.path.join(home, INDEX, n, v, name + ".tar.gz")
+    if os.path.exists(to): return
+    users = os.path.join(USERS, n, v, name + ".tar.gz")
+    if os.path.exists(users): return clone(users, to)
+    os.makedirs(os.path.dirname(to), exist_ok=True)
+    subprocess.run(["curl", "-sSfL", "-o", to, "https://hackage.haskell.org/package/%s/%s.tar.gz" % (name, name)], check=True)
+
+def home():
+    """The home that most tests use. It has no archives, so a program that wants to build a package from Hackage fails."""
+    h = WORK + "/home"
+    os.makedirs(WORK, exist_ok=True)
+    with open(WORK + "/home.lock", "w") as lock:
+        # run.sh starts several tests at once. The first one makes the home.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.exists(h + "/done"):
+            make_home(h)
+            open(h + "/done", "w").close()
+    return h
+
+def environment(home, tools=()):
+    """What the programs may know: nothing of the user's."""
+    return {"HOME": home, "PATH": ":".join([*tools, "/usr/bin", "/bin"])}
+
+def digest(data): return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()[:16]
