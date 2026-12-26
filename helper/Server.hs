@@ -822,7 +822,8 @@ relativeLocations memory graph = do
         _ -> ms
   modifyIORef' (sources memory) (Map.union (Map.fromList [(r, f) | (r, [f]) <- Map.toList uses]))
   pure (mapMG fix graph)
-  where nubDirs = Set.toList . Set.fromList . concat
+  -- A package's directory may lie in that of another one, so the longest comes first.
+  where nubDirs = Set.toDescList . Set.fromList . concat
 
 -- | The nearest directory above a file that holds a @.cabal@ file.
 packageDir :: FilePath -> IO [FilePath]
