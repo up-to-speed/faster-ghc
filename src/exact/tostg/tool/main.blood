@@ -1,0 +1,223 @@
+/// Works on the dumps of `tools/oracle/stages --stage tidy,prep,stg0,stg`:
+///
+///     tostg prep FILE.tidy..    Makes what CorePrep makes of each and compares it with FILE.prep.
+///     tostg stg0 FILE.prep..    Makes the STG of each and compares it with FILE.stg0.
+///     tostg stg FILE.prep..     Makes what GHC generates code from and compares it with FILE.stg.
+///     tostg stg --from-tidy FILE.tidy..   The same (also with `stg0`), but from what CorePrep starts with.
+///     tostg stg0 -v FILE.prep.. The same, and shows the first binding of a file that differs; with `--all` every one.
+///     tostg print [--details] FILE..   Writes STG (`FILE.stg0`, `FILE.stg`) as text.
+///
+/// Files of other stages are skipped. A top-level binding is right when all that `fhc.exact.stg` says about it is what GHC's functions say.
+namespace fhc.exact.tostg.tool
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: tostg prep|stg0|stg|print FILE..")
+            return 2
+        }
+        let options = Options {}
+        let total = Total {}
+        for i in 1..args.len() {
+            if args[i] == "--details" {
+                options.details = true
+                continue
+            }
+            if args[i] == "-v" || args[i] == "--all" {
+                options.verbose = true
+                options.all = args[i] == "--all"
+                continue
+            }
+            if args[i] == "--from-tidy" {
+                options.from_tidy = true
+                continue
+            }
+            let input = if options.from_tidy || args[0] == "prep" { ".tidy" } else { ".prep" }
+            if args[0] != "print" && !args[i].ends_with(input) { continue }
+            try {
+                match args[0] {
+                    "prep" => check_prep(args[i], options, mut total)?
+                    "stg0" | "stg" => check(args[i], args[0], options, mut total)?
+                    "print" => print(args[i], options)?
+                    _ => {
+                        std.sys.Stdio.eprintln("tostg: no command ${args[0]}")
+                        return 2
+                    }
+                }
+            } catch {
+                fhc.exact.BadDump { at, why } => {
+                    std.sys.Stdio.eprintln("${args[i]}:$at: $why")
+                    total.unread += 1
+                }
+                _ => ?
+            }
+        }
+        total.report()?
+        if total.unread == 0 && total.right == total.bindings { 0 } else { 1 }
+    }
+}
+
+@derive(Copy)
+struct Options { verbose: bool = false, all: bool = false, details: bool = false, from_tidy: bool = false }
+
+/// What all files had together.
+struct Total {
+    files: u64 = 0
+    unread: u64 = 0
+    bindings: u64 = 0
+    right: u64 = 0
+    /// Files with something that isn't ported.
+    refused: u64 = 0
+}
+
+fn Total.report(t: Total) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if t.files == 0 { return }
+    std.sys.Stdio.write_out("${t.right} of ${t.bindings} bindings in ${t.files} modules are GHC's\n")?
+    if t.refused != 0 { std.sys.Stdio.write_out("${t.refused} modules have something that isn't ported\n")? }
+}
+
+fn print(path: str, options: Options) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let d = open_stg(path, if path.ends_with(".stg0") { "stg0" } else { "stg" })?
+    let p = fhc.exact.stg.Printer.new(.Exact, options.details)
+    p.program(d.names, d.program)
+    std.sys.Stdio.write_out(std.text.from_utf8_lossy(p.out))?
+}
+
+fn open_stg(path: str, stage: str) -> fhc.exact.stg.Dump needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let bytes = std.sys.Fs.read(path)?
+    fhc.exact.stg.Dump.open(move bytes, stage)?
+}
+
+/// Our CoreToStg of a module, from GHC's CorePrep or from ours.
+fn from_prep(path: str) -> fhc.exact.tostg.ToStg needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let bytes = std.sys.Fs.read(path)?
+    let tidy = path.ends_with(".tidy")
+    let d = fhc.exact.core.Dump.read(move bytes, if tidy { "tidy" } else { "prep" })?
+    if tidy { prepare(mut d) }
+    let fhc.exact.core.Dump { store, guts, .. } = move d
+    let t = fhc.exact.tostg.ToStg.new(move store)
+    t.program(guts.binds, guts.tycons)
+    t
+}
+
+/// Runs our CorePrep on a `tidy` dump, with GHC's numbers.
+pub fn prepare(mut d: fhc.exact.core.Dump) {
+    d.guts.binds = fhc.exact.tostg.core_prep(mut d.store, d.guts.binds, d.guts.tycons)
+    // GHC took some numbers in the middle, when it read an interface.
+    let (at, moved) = d.gap
+    if moved != 0 {
+        for i in 0..d.store.names.names.len() {
+            let u = d.store.names.names[i].unique
+            if fhc.exact.unique_tag(u) == 's' && fhc.exact.unique_key(u) > at { d.store.names.names[i].unique = u + moved }
+        }
+        d.store.uniques.counter += moved
+    }
+}
+
+/// Compares our CorePrep with GHC's, a top-level binding at a time, and then where the counter was at the end.
+fn check_prep(path: str, options: Options, mut total: Total) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let bytes = std.sys.Fs.read(path)?
+    let ours = fhc.exact.core.Dump.read(move bytes, "tidy")?
+    prepare(mut ours)
+    let bytes2 = std.sys.Fs.read(path.replace(".tidy", ".prep"))?
+    let ghc = fhc.exact.core.Dump.read(move bytes2, "prep")?
+    if ours.store.refused != "" {
+        std.sys.Stdio.write_out("$path: ${ours.store.refused}\n")?
+        total.refused += 1
+    }
+    let n = std.num.max(ours.guts.binds.len(), ghc.guts.binds.len())
+    let right = 0u64
+    let shown = !options.verbose
+    for i in 0..n {
+        let a = if i < ours.guts.binds.len() { core_text(ours.store, ours.guts.binds[i]) } else { [] }
+        let b = if i < ghc.guts.binds.len() { core_text(ghc.store, ghc.guts.binds[i]) } else { [] }
+        if a == b {
+            right += 1
+        } else if !shown {
+            shown = !options.all
+            std.sys.Stdio.write_out("$path, binding ${i + 1} of $n:\n")?
+            show_difference(a, b)?
+        }
+    }
+    if ours.store.uniques.counter == ghc.store.uniques.counter {
+        right += 1
+    } else if options.verbose {
+        std.sys.Stdio.write_out("$path: the counter is at ${ours.store.uniques.counter} and should be at ${ghc.store.uniques.counter}\n")?
+    }
+    if right != n + 1 { std.sys.Stdio.write_out("$path: $right of ${n + 1} bindings are GHC's\n")? }
+    total.files += 1
+    total.bindings += n + 1
+    total.right += right
+}
+
+/// A binding with all details and with GHC's numbers.
+fn core_text(s: fhc.exact.core.Store, b: fhc.exact.core.Bind) -> Vec<u8> {
+    let p = fhc.exact.core.Printer.new()
+    p.uniques = true
+    if b.rec { p.text("rec\n") }
+    for i in b.pairs.from..b.pairs.from + b.pairs.len {
+        p.pair(s, s.pairs[i.to_u64()])
+        p.text("\n")
+    }
+    p.done()
+}
+
+/// Works out what a module is at `stage` and compares it with GHC's.
+fn check(path: str, stage: str, options: Options, mut total: Total) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let t = from_prep(path)?
+    if stage == "stg" { t.stg_to_stg() }
+    let d = open_stg(path.replace(".prep", ".$stage").replace(".tidy", ".$stage"), stage)?
+    if t.s.refused != "" {
+        std.sys.Stdio.write_out("$path: ${t.s.refused}\n")?
+        total.refused += 1
+    }
+    compare(path, t.s.names, t.m, d.names, d.program, options, mut total)?
+}
+
+/// Compares our program with GHC's, a top-level binding at a time and then the types they declare.
+fn compare(
+    path: str, names: fhc.exact.Names, ours: fhc.exact.stg.Module, ghc_names: fhc.exact.Names, ghc: fhc.exact.stg.Module, options: Options, mut total: Total
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (a, b) = (fhc.exact.stg.Printer.new(.Exact, true), fhc.exact.stg.Printer.new(.Exact, true))
+    let n = std.num.max(ours.tops.len(), ghc.tops.len())
+    let right = 0u64
+    let shown = !options.verbose
+    for i in 0..n + 1 {
+        a.clear()
+        b.clear()
+        if i < ours.tops.len() { a.top(names, ours, i) }
+        if i < ghc.tops.len() { b.top(ghc_names, ghc, i) }
+        if i == n {
+            a.declared(names, ours)
+            b.declared(ghc_names, ghc)
+        }
+        if a.out == b.out {
+            right += 1
+        } else if !shown {
+            shown = !options.all
+            std.sys.Stdio.write_out("$path, binding ${i + 1} of $n:\n")?
+            show_difference(a.out, b.out)?
+        }
+    }
+    if right != n + 1 { std.sys.Stdio.write_out("$path: $right of ${n + 1} bindings are GHC's\n")? }
+    total.files += 1
+    total.bindings += n + 1
+    total.right += right
+}
+
+/// Writes the first line that differs, ours before GHC's, from a little before the difference.
+fn show_difference(a: [u8], b: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let at = 0u64
+    while at < a.len() && at < b.len() && a[at] == b[at] { at += 1 }
+    let from = at
+    while from > 0 && a[from - 1] != 10 && at - from < 160 { from -= 1 }
+    for text in [a, b] {
+        let to = from
+        while to < text.len() && text[to] != 10 && to < at + 160 { to += 1 }
+        std.sys.Stdio.write_out("  ")?
+        std.sys.Stdio.write_out(std.text.from_utf8_lossy(text[from..to]))?
+        std.sys.Stdio.write_out("\n")?
+    }
+}

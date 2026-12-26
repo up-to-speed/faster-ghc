@@ -1,0 +1,355 @@
+/// The pattern-match checker's solver: adds constraints to a `Nabla`, and finds out whether anything is left in it.
+///
+/// Functions that may find a contradiction give nothing then, as GHC's do in `MaybeT DsM`.
+///
+/// Ported from GHC.HsToCore.Pmc.Solver.
+namespace fhc.exact.core
+
+/// `PhiCt`: a constraint. Those on types (`PhiTyCt`) are given apart from the others.
+@derive(Copy)
+enum PhiCt {
+    /// `PhiCoreCt`: x is this expression.
+    Core { x: Var, e: Expr }
+    /// `PhiConCt`: x is this constructor of these arguments, and brings `preds`.
+    Con { x: Var, con: PmAltCon, tvs: Vars, preds: Tys, args: Vars }
+    /// `PhiNotConCt`
+    NotCon { x: Var, con: PmAltCon }
+    /// `PhiBotCt`: x diverges.
+    Bot { x: Var }
+    /// `PhiNotBotCt`
+    NotBot { x: Var }
+}
+
+/// How deep the test for inhabitants goes into arguments (`initFuel`).
+const PM_FUEL: u32 = 4
+
+/// `addPhiCtNablas`
+fn Tc.add_phi_ct(mut tc: Tc, l: Nablas, ct: PhiCt) -> Nablas fails { Stop } {
+    let out: Vec<Nabla> = []
+    for i in 0..l.len {
+        let d = tc.ds.pm.nabla(l, i)
+        // Without constraints on types, `addPhiCts` begins with this one.
+        if tc.add_phi_tm_ct(d, ct)? is .Some(new) { if tc.inhabitation_test(PM_FUEL, d.types, new)? is .Some(left) { out.push(left) } }
+    }
+    tc.ds.pm.add_nablas(out)
+}
+
+/// `addPhiCtsNablas`, for constraints on types only.
+fn Tc.add_phi_ty_cts(mut tc: Tc, l: Nablas, preds: Tys) -> Nablas fails { Stop } {
+    let out: Vec<Nabla> = []
+    for i in 0..l.len { if tc.add_phi_tys(tc.ds.pm.nabla(l, i), preds)? is .Some(new) { out.push(new) } }
+    tc.ds.pm.add_nablas(out)
+}
+
+/// `addPhiCts`, for constraints on types only.
+priv fn Tc.add_phi_tys(mut tc: Tc, d: Nabla, preds: Tys) -> Option<Nabla> fails { Stop } {
+    let new = tc.add_ty_cts(d, preds)? ?? return .None
+    tc.inhabitation_test(PM_FUEL, d.types, new)?
+}
+
+/// `addTyCts` and `tyOracle`
+priv fn Tc.add_ty_cts(mut tc: Tc, d: Nabla, preds: Tys) -> Option<Nabla> fails { Stop } {
+    if preds.len == 0 { return .Some(d) }
+    let evs: Vec<Var> = []
+    let text = tc.s.intern("pm_")
+    // `nameTyCt`. GHC writes the number into the name, which nobody sees.
+    for i in 0..preds.len { evs.push(tc.pm_local(text, tc.s.ty_at(preds, i))) }
+    for i in 0..preds.len { tc.look_at_type(tc.s.ty_at(preds, i)) }
+    let old = tc.ds.pm.ty_states[d.types.to_u64()]
+    let inerts = tc.tc_check_givens(old.inerts, tc.s.add_vars(evs))? ?? return .None
+    tc.ds.pm.ty_states.push(TyState { n: old.n + 1, inerts })
+    .Some(Nabla { types: (tc.ds.pm.ty_states.len() - 1).to_u32(), ..d })
+}
+
+/// `mkPmId`
+fn Tc.mk_pm_id(mut tc: Tc, ty: Ty) -> Var {
+    let v = tc.pm_local(tc.s.intern("pm"), ty)
+    if tc.s.is_unread_synonym(ty) { tc.ds.pm.unread.push(v) }
+    v
+}
+
+/// GHC looks at this variable. If `mk_pm_id` made it, the first look asks whether its type is one of coercions, and reads what a synonym means.
+fn Tc.look_at_pm_id(mut tc: Tc, v: Var) {
+    let i = 0u64
+    while i < tc.ds.pm.unread.len() {
+        let x = tc.ds.pm.unread[i]
+        let ty = tc.s.var_type(x)
+        if !tc.s.same_var(x, v) && tc.s.is_unread_synonym(ty) {
+            i += 1
+            continue
+        }
+        // This one, or one whose synonym something has read by now
+        let last = tc.ds.pm.unread.pop() ?? x
+        if i < tc.ds.pm.unread.len() { tc.ds.pm.unread[i] = last }
+        tc.s.look_through_synonym(ty)
+    }
+}
+
+priv fn Tc.pm_local(mut tc: Tc, text: Str, ty: Ty) -> Var {
+    let name = tc.s.mk_internal_name(tc.ds_unique(), OccName { space: .Var, text }, Span {})
+    tc.s.mk_local_id_or_co_var(name, tc.s.wired.many_ty, ty)
+}
+
+/// `addPhiTmCt`
+fn Tc.add_phi_tm_ct(mut tc: Tc, d: Nabla, ct: PhiCt) -> Option<Nabla> fails { Stop } {
+    match ct {
+        .Core { x, e } => tc.add_core_ct(d, x, e)?
+        .Con { x, con, tvs, preds, args } => {
+            let typed = tc.add_ty_cts(d, preds)? ?? return .None
+            let now = tc.add_con_ct(typed, x, con, tvs, args)? ?? return .None
+            for v in tc.filter_unlifted_fields(con, args) { now = tc.add_not_bot_ct(now, v) ?? return .None }
+            .Some(now)
+        }
+        .NotCon { x, con } => tc.add_not_con_ct(d, x, con)
+        .Bot { x } => tc.add_bot_ct(d, x)
+        .NotBot { x } => tc.add_not_bot_ct(d, x)
+    }
+}
+
+/// `filterUnliftedFields`: the arguments that are never thunks.
+fn Tc.filter_unlifted_fields(mut tc: Tc, con: PmAltCon, args: Vars) -> Vec<Var> {
+    let out: Vec<Var> = []
+    let c = match con { .Con { con } => con, .Lit { .. } => return out }
+    for i in 0..args.len {
+        let v = tc.s.var_at(args, i)
+        let strict = tc.s.con_like_field_is_strict(c, i)
+        // `idType arg`, or `addNotBotCt` for a strict one
+        tc.look_at_pm_id(v)
+        if !strict {
+            let ty = tc.s.var_type(v)
+            tc.look_at_head(ty)
+            strict = tc.s.definitely_unlifted_type(ty)
+        }
+        if strict { out.push(v) }
+    }
+    out
+}
+
+// ---- Facts about divergence ----
+
+/// `addBotCt`
+fn Tc.add_bot_ct(mut tc: Tc, d: Nabla, x: Var) -> Option<Nabla> {
+    let (y, info) = tc.pm_info_nt(d, x)
+    match info.bot {
+        .IsNotBot => .None
+        .IsBot => .Some(d)
+        .MaybeBot => {
+            let ty = tc.s.var_type(x)
+            tc.look_at_head(ty)
+            if tc.s.definitely_unlifted_type(ty) { return .None }
+            .Some(tc.pm_set_info(d, y, VarInfo { bot: .IsBot, ..info }))
+        }
+    }
+}
+
+/// `addNotBotCt`
+priv fn Tc.add_not_bot_ct(mut tc: Tc, d: Nabla, x: Var) -> Option<Nabla> {
+    let (y, info) = tc.pm_info_nt(d, x)
+    match info.bot {
+        .IsBot => .None
+        .IsNotBot => .Some(d)
+        .MaybeBot => .Some(tc.pm_mark_dirty(y, tc.pm_set_info(d, y, VarInfo { bot: .IsNotBot, ..info })))
+    }
+}
+
+// ---- Facts about constructors ----
+
+/// `addNotConCt`
+fn Tc.add_not_con_ct(mut tc: Tc, d: Nabla, x: Var, con: PmAltCon) -> Option<Nabla> {
+    if tc.s.is_newtype_alt_con(con) { return .None }
+    let info = tc.pm_info(d, x)
+    let implied = false
+    for a in tc.ds.pm.solution_list(info.pos) {
+        match tc.s.eq_alt_con(a.con, con) {
+            .Equal => return .None
+            .Disjoint => implied = true
+            .PossiblyOverlap => {}
+        }
+    }
+    if !implied && !tc.s.has_required_theta(con) { info.neg = tc.extend_alt_con_set(info.neg, con) }
+    info.bot = .IsNotBot
+    if tc.mark_matched(con, info.rest) is .Some(rest) {
+        info.rest = rest
+        return .Some(tc.pm_mark_dirty(info.v, tc.pm_set_info(d, info.v, info)))
+    }
+    .Some(tc.pm_set_info(d, info.v, info))
+}
+
+/// `hasRequiredTheta`
+priv fn Store.has_required_theta(mut s: Store, con: PmAltCon) -> bool { match con { .Con { con: .PatSyn { ps } } => s.patsyn(ps).req_theta.len > 0, _ => false } }
+
+/// `addConCt`
+fn Tc.add_con_ct(mut tc: Tc, d: Nabla, x: Var, con: PmAltCon, tvs: Vars, args: Vars) -> Option<Nabla> fails { Stop } {
+    let info = tc.pm_info(d, x)
+    if tc.in_alt_con_set(con, info.neg) { return .None }
+    let known = tc.ds.pm.solution_list(info.pos)
+    let same = known.len()
+    for i in 0..known.len() {
+        match tc.s.eq_alt_con(con, known[i].con) {
+            .Disjoint => return .None
+            .Equal => if same == known.len() { same = i }
+            .PossiblyOverlap => {}
+        }
+    }
+    if same < known.len() {
+        // The same constructor again: the arguments are the same.
+        let old = known[same]
+        for i in 0..tvs.len {
+            tc.look_at_var(tc.s.var_at(tvs, i))
+            tc.look_at_var(tc.s.var_at(old.tvs, i))
+        }
+        let preds = tc.equate_tys(tc.s.mk_ty_var_tys(tvs), tc.s.mk_ty_var_tys(old.tvs))
+        let now = tc.add_phi_tys(d, preds)? ?? return .None
+        for i in 0..args.len { now = tc.add_var_ct(now, tc.s.var_at(args, i), tc.s.var_at(old.ids, i))? ?? return .None }
+        return .Some(now)
+    }
+    let bot = info.bot
+    info.pos = tc.ds.pm.cons_solution(AltConApp { con, tvs, ids: args }, info.pos)
+    if args.len == 1 && tc.s.is_newtype_alt_con(con) {
+        // What is known about divergence is known about the argument then.
+        info.bot = .MaybeBot
+        let now = tc.pm_set_info(d, x, info)
+        return match bot { .MaybeBot => .Some(now), .IsBot => tc.add_bot_ct(now, tc.s.var_at(args, 0)), .IsNotBot => tc.add_not_bot_ct(now, tc.s.var_at(args, 0)) }
+    }
+    info.bot = .IsNotBot
+    .Some(tc.pm_set_info(d, x, info))
+}
+
+/// `equateTys`
+priv fn Tc.equate_tys(mut tc: Tc, a: Tys, b: Tys) -> Tys {
+    let preds: Vec<Ty> = []
+    for i in 0..a.len {
+        let (t, u) = (tc.s.ty_at(a, i), tc.s.ty_at(b, i))
+        if !tc.s.eq_type(t, u) { preds.push(tc.s.mk_prim_eq_pred(t, u)) }
+    }
+    tc.s.add_tys(preds)
+}
+
+/// `addVarCt`: x is y. What is known about x is added to y.
+priv fn Tc.add_var_ct(mut tc: Tc, d: Nabla, x: Var, y: Var) -> Option<Nabla> fails { Stop } {
+    // `equateUSDFM`
+    let (from, at) = tc.pm_entry(d.facts, x)
+    let (to, there) = tc.pm_entry(d.facts, y)
+    if tc.s.same_var(from, to) { return .Some(d) }
+    if there == 0 { return .Some(tc.pm_set_alias(d, to, from)) }
+    let now = tc.pm_set_alias(d, from, to)
+    if at == 0 { return .Some(now) }
+    let info = tc.ds.pm.infos[at.to_u64()]
+    for a in tc.ds.pm.solution_list(info.pos) { now = tc.add_con_ct(now, y, a.con, a.tvs, a.ids)? ?? return .None }
+    for con in tc.alt_con_set_items(info.neg) { now = tc.add_not_con_ct(now, y, con) ?? return .None }
+    .Some(now)
+}
+
+/// `set_indirect`
+priv fn Tc.pm_set_alias(mut tc: Tc, d: Nabla, a: Var, b: Var) -> Nabla { Nabla { facts: tc.s.maps.dinsert(d.facts, tc.s.unique(a), b.id * 2 + 1), ..d } }
+
+// ---- Expressions ----
+
+/// What `addCoreCt` has still to do. Long strings are deeply nested expressions, so it keeps a list instead of calling itself.
+@derive(Copy)
+priv enum CoreWork {
+    /// `core_expr x e`
+    Expr { x: Var, e: Expr }
+    /// `bind_expr e`, whose variable is for `slot`.
+    Bind { e: Expr, slot: u64 }
+    /// `pm_alt_con_app`: `args` begins at `slot`.
+    App { x: Var, con: DataCon, tvs: Vars, slot: u64, arity: u32 }
+}
+
+/// `addCoreCt`
+priv fn Tc.add_core_ct(mut tc: Tc, d: Nabla, x: Var, e: Expr) -> Option<Nabla> fails { Stop } {
+    let now = d
+    let slots: Vec<Var> = []
+    let todo: Vec<CoreWork> = [.Expr { x, e: tc.s.simple_opt_expr(tc.ds.flags.simple_opts(), e) }]
+    while true {
+        let work = todo.pop() catch { _ => break }
+        match work {
+            .App { x, con, tvs, slot, arity } => {
+                let args = tc.s.add_vars(slots[slot..slot + arity.to_u64()])
+                now = tc.add_con_ct(now, x, .Con { con: .Data { con } }, tvs, args)? ?? return .None
+            }
+            .Bind { e, slot } => {
+                let v = tc.mk_pm_id(tc.s.expr_type(e))
+                slots[slot] = v
+                now = tc.pm_core_expr(now, v, e, mut todo, mut slots)? ?? return .None
+            }
+            .Expr { x, e } => now = tc.pm_core_expr(now, x, e, mut todo, mut slots)? ?? return .None
+        }
+    }
+    .Some(now)
+}
+
+/// `core_expr`
+priv fn Tc.pm_core_expr(mut tc: Tc, d: Nabla, x: Var, from: Expr, mut todo: Vec<CoreWork>, mut slots: Vec<Var>) -> Option<Nabla> fails { Stop } {
+    let e = from
+    while true { match tc.s.expr(e) { .Cast { e: inner, .. } | .Tick { e: inner, .. } => e = inner, _ => break } }
+    if tc.s.core_expr_as_pm_lit(e) is .Some(lit) {
+        if lit.value is .Str { s: text } && tc.s.is_string(tc.s.expr_type(e)) {
+            // A string is the list of its characters.
+            let chars = tc.pm_chars(text)
+            if chars.len() == 0 {
+                let nil = tc.s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY)
+                return tc.pm_data_con_app(d, x, nil, [], mut todo, mut slots)?
+            }
+            let items: Vec<Expr> = []
+            for c in chars { items.push(tc.s.mk_char_expr(c)) }
+            todo.push(.Expr { x, e: tc.s.mk_list_expr(tc.s.wired.char_ty, items) })
+            return .Some(d)
+        }
+        // `pm_lit`
+        let now = tc.add_not_bot_ct(d, x) ?? return .None
+        return tc.add_con_ct(now, x, .Lit { lit }, Vars {}, Vars {})?
+    }
+    if tc.s.expr_is_con_app(InScopeEnv { in_scope: Scope { expr: e }, phase: .None, unfold: false }, e) is .Some(app) {
+        if app.floats.is_empty() { return tc.pm_data_con_app(d, x, app.con, app.args, mut todo, mut slots)? }
+    }
+    if tc.s.expr(e) is .Var { v } { return tc.add_var_ct(d, x, v)? }
+    // `equate_with_similar_expr`
+    let (rep, now) = tc.represent_core_expr(d, e)
+    tc.add_var_ct(now, x, rep)?
+}
+
+/// `data_con_app`, up to the arguments. `args` are those for the existential variables and the others.
+priv fn Tc.pm_data_con_app(
+    mut tc: Tc, d: Nabla, x: Var, con: DataCon, args: [Expr], mut todo: Vec<CoreWork>, mut slots: Vec<Var>
+) -> Option<Nabla> fails { Stop } {
+    let data = tc.s.datacon_args(con)
+    let now = if tc.s.is_new_data_con(con) { d } else { tc.add_not_bot_ct(d, x) ?? return .None }
+    let tvs = data.ex_tcvs
+    let preds = Tys {}
+    if tvs.len > 0 {
+        let us = tc.ds_unique_supply()
+        let u = Subst { in_scope: Scope.of(tc.s.exprs_free_vars(args)) }
+        let new: Vec<Var> = []
+        let tys: Vec<Ty> = []
+        for i in 0..tvs.len {
+            let (next, v) = tc.s.clone_ty_var_bndr(u, tc.s.var_at(tvs, i), tc.s.uniques.take(mut us))
+            u = next
+            new.push(v)
+            tys.push(match tc.s.expr(args[i.to_u64()]) { .Type { ty } => ty, .Coercion { co } => tc.s.mk_coercion_ty(co), _ => Ty {} })
+        }
+        tvs = tc.s.add_vars(new)
+        preds = tc.equate_tys(tc.s.mk_ty_var_tys(tvs), tc.s.add_tys(tys))
+    }
+    now = tc.add_phi_tys(now, preds)? ?? return .None
+    let slot = slots.len()
+    let arity = data.source_arity
+    todo.push(.App { x, con, tvs, slot, arity })
+    for _ in 0..arity { slots.push(Var {}) }
+    // The last arguments are the fields of the source; the first one is next.
+    for i in 0..arity.to_u64() { todo.push(.Bind { e: args[args.len() - 1 - i], slot: slot + arity.to_u64() - 1 - i }) }
+    .Some(now)
+}
+
+/// `unpackFS`
+fn Tc.pm_chars(tc: Tc, text: Str) -> Vec<u32> {
+    let bytes = tc.s.names.text_of(text.id)
+    let out: Vec<u32> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let (c, size) = first_char(bytes[at..])
+        out.push(c)
+        at += size
+    }
+    out
+}

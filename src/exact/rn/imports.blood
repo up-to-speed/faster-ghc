@@ -1,0 +1,456 @@
+/// Imports.
+///
+/// Ported from GHC.Rename.Names (`rnImports`, `filterImports`, `calculateAvails`), GHC.Tc.Types (`plusImportAvails`) and GHC.Tc.Module
+/// (`mkPrelImports`).
+namespace fhc.exact.core
+
+/// `mkPrelImports`: the import of `Prelude` that a module has without writing it, or 0. `span` is where the module's header has its name.
+pub fn Tc.prelude_import(mut tc: Tc, span: Span, imports: Seq<ImportDecl>) -> ImportDecl {
+    let prelude = tc.s.intern("Prelude")
+    if !tc.xopt(.ImplicitPrelude) || tc.s.names.modules[tc.gbl.module_.id.to_u64()].name == prelude.id { return ImportDecl {} }
+    for i in 0..imports.len {
+        let d = tc.s.hs.import_decl(tc.s.hs.at(imports, i))
+        if d.name.s != prelude { continue }
+        match d.package {
+            .Raw { name, .. } => if tc.text_is(name, b"base") { return ImportDecl {} }
+            _ => return ImportDecl {}
+        }
+    }
+    let d = ImportDeclData {
+        text: Str {}, implicit: true, name: LStr { s: prelude, span }, package: .None, source: .NotBoot, safe: false, qualified: .NotQualified
+        as_: LStr {}, list: .All
+    }
+    tc.s.hs.add_import_decl(span, d)
+}
+
+/// `rnImports`: puts what is imported into the environment, and fills `Rn.imports` and `Rn.rn_imports`. `first` is an import before the others, or 0.
+pub fn Tc.rn_imports(mut tc: Tc, first: ImportDecl, imports: Seq<ImportDecl>) fails { Stop } {
+    let sets = ImportSets { mods: Map.new(), direct: Map.new(), boot: Map.new(), pkgs: Map.new(), trust: Map.new(), finsts: Map.new() }
+    let new: Vec<ImportDecl> = []
+    // Those with `SOURCE` come last.
+    for source in [BootInterface.NotBoot, BootInterface.IsBoot] {
+        if first.id != 0 && source == .NotBoot { new.push(tc.rn_import_decl(first, mut sets)?) }
+        for i in 0..imports.len {
+            let d = tc.s.hs.at(imports, i)
+            if tc.s.hs.import_decl(d).source == source { new.push(tc.rn_import_decl(d, mut sets)?) }
+        }
+    }
+    tc.rn.rn_imports = tc.s.hs.list(new[..])
+    // `unionListsOrd`: a module's place is that in the last list that has it. The interfaces are read in this order.
+    let seen: Map<u32, bool> = Map.new()
+    let orphs: Vec<ModId> = []
+    for i in 0..tc.rn.imports.orphs.len() {
+        let m = tc.rn.imports.orphs[tc.rn.imports.orphs.len() - 1 - i]
+        if seen.contains(m.id) { continue }
+        seen.insert(m.id, true)
+        orphs.push(m)
+    }
+    orphs.reverse()
+    tc.rn.imports.orphs = move orphs
+    // `implicitPackageDeps`
+    let th = tc.s.intern("template-haskell")
+    if tc.xopt(.TemplateHaskellQuotes) && !(sets.pkgs.get(th.id) ?? false) { tc.rn.imports.dep_direct_pkgs.push(th) }
+    // `clobberSourceImports`: a module that is imported itself, too, isn't known by its `hs-boot` file only.
+    for i in 0..tc.rn.imports.boot_mods.len() {
+        let x = tc.rn.imports.boot_mods[i]
+        if x.boot {
+            match sets.direct.get_cloned(dep_key(x)) {
+                .Some { value } => tc.rn.imports.boot_mods[i] = tc.rn.imports.direct_dep_mods[value]
+                .None => {}
+            }
+        }
+    }
+    // `tcRnImports` sets `eps_is_boot`: from now on the `hs-boot` files of these modules count, or not.
+    for i in 0..tc.rn.imports.boot_mods.len() {
+        let x = tc.rn.imports.boot_mods[i]
+        tc.s.choose_iface_file(ModId { id: tc.s.names.module_id(x.unit.id, x.name.id) }, x.boot)
+    }
+}
+
+/// What `Rn.imports` has already: places in its lists, by module or by package.
+struct ImportSets {
+    mods: Map<u32, u64>
+    direct: Map<u64, u64>
+    boot: Map<u64, u64>
+    pkgs: Map<u32, bool>
+    trust: Map<u32, bool>
+    finsts: Map<u32, bool>
+}
+
+fn dep_key(x: DepModule) -> u64 { x.unit.id.to_u64() << 32 | x.name.id.to_u64() }
+
+/// `rnImportDecl`
+fn Tc.rn_import_decl(mut tc: Tc, d: ImportDecl, mut sets: ImportSets) -> ImportDecl fails { Stop } {
+    let span = tc.s.hs.import_decl_span(d)
+    let x = tc.s.hs.import_decl(d)
+    let outer = tc.enter(span)
+    let package = Str {}
+    if x.package is .Raw { name, .. } {
+        if !tc.xopt(.PackageImports) { fail tc.err("TcRnPackageImportsDisabled") }
+        package = name
+    }
+    let found = match tc.rn.finder.modules.get_cloned(package.id.to_u64() << 32 | x.name.s.id.to_u64()) {
+        .Some { value } => value
+        .None => fail tc.err("Could not load module")
+    }
+    let m = found.module_
+    let me = tc.s.names.modules[tc.gbl.module_.id.to_u64()]
+    if x.name.s.id == me.name && !(found.package is .Other { .. }) { fail tc.err("TcRnSelfImport") }
+    let qualified = x.qualified != .NotQualified
+    if !(x.list is .Exactly { .. }) && !x.implicit && !qualified { tc.warn_of("missing-import-lists", span, .NoExplicitImportList { module_: x.name.s }) }
+    tc.s.choose_iface_file(m, x.source == .IsBoot)
+    if m != tc.s.hi.prim_module && !(tc.s.iface(m) is .Some(_)) { fail tc.err("Could not find module") }
+    if x.safe && (tc.rn.safe_mode == 0 || tc.rn.safe_mode == 5) { fail tc.err("TcRnSafeImportsDisabled") }
+    let as_ = if x.as_.s.id != 0 { x.as_.s } else { x.name.s }
+    tc.rn.imp_decls.push(ImpDeclData { module_: m, as_, qualified, span })
+    let list = tc.filter_imports((tc.rn.imp_decls.len() - 1).to_u32(), m, x.source == .IsBoot, x.list)?
+    // `safeDirectImpsReq`, `safeImplicitImpsReq`
+    let safe = x.safe || tc.rn.safe_mode == 3
+    tc.calculate_avails(m, safe, x.source, mut sets)
+    for w in tc.s.iface_warns(m) {
+        if w.occ.text.id == 0 && !w.export { tc.warn_category(w.category, .DeprecatedModule { module_: x.name.s, text: tc.s.pragma_text(w) }) }
+    }
+    if !qualified && !(x.list is .Exactly { .. }) && tc.text_is(Str { id: tc.s.names.modules[m.id.to_u64()].name }, b"Data.List") {
+        tc.warn_of("compat-unqualified-imports", x.name.span, .CompatUnqualifiedImport { module_: x.name.s })
+    }
+    tc.leave(outer)
+    tc.s.hs.add_import_decl(span, ImportDeclData { package: found.package, safe, list, ..x })
+}
+
+/// `calculateAvails` and `plusImportAvails`: adds what importing `m` means to `Rn.imports`.
+fn Tc.calculate_avails(mut tc: Tc, m: ModId, safe: bool, source: BootInterface, mut sets: ImportSets) {
+    let deps = tc.s.iface_deps(m)
+    let (orphan, has_finsts, trust, trust_pkg) = match tc.s.iface(m) {
+        .Some(f) => (f.orphan, f.finsts, f.trust, f.trust_pkg)
+        .None => (false, false, 0u8, false)
+    }
+    let name = tc.s.names.modules[m.id.to_u64()]
+    let is_home = name.unit == tc.s.names.modules[tc.gbl.module_.id.to_u64()].unit
+    match sets.mods.get_cloned(m.id) {
+        .Some { value } => {
+            if tc.rn.imports.mods[value].safe != safe { tc.rn.imports.mods[value].mixed = true }
+            if safe { tc.rn.imports.mods[value].safe = true }
+        }
+        .None => {
+            sets.mods.insert(m.id, tc.rn.imports.mods.len())
+            tc.rn.imports.mods.push(ImportedMod { module_: m, safe })
+        }
+    }
+    if orphan { tc.rn.imports.orphs.push(m) }
+    for x in deps.orphs { tc.rn.imports.orphs.push(x) }
+    if has_finsts { add_module(m, mut sets.finsts, mut tc.rn.imports.finsts) }
+    for x in deps.finsts { add_module(x, mut sets.finsts, mut tc.rn.imports.finsts) }
+    if safe {
+        for p in deps.trusted_pkgs {
+            if !sets.trust.contains(p.id) {
+                sets.trust.insert(p.id, true)
+                tc.rn.imports.trust_pkgs.push(p)
+            }
+        }
+    }
+    let me = DepModule { unit: Str { id: name.unit }, name: Str { id: name.name }, boot: source == .IsBoot }
+    if is_home {
+        if trust == 2 || trust_pkg { tc.rn.imports.trust_own_pkg = true }
+        add_dep_module(me, mut sets.direct, mut tc.rn.imports.direct_dep_mods)
+        for x in deps.boot_mods { add_dep_module(x, mut sets.boot, mut tc.rn.imports.boot_mods) }
+    } else if !sets.pkgs.contains(name.unit) {
+        sets.pkgs.insert(name.unit, true)
+        tc.rn.imports.dep_direct_pkgs.push(Str { id: name.unit })
+    }
+    if source == .IsBoot { add_dep_module(me, mut sets.boot, mut tc.rn.imports.boot_mods) }
+}
+
+fn add_module(m: ModId, mut seen: Map<u32, bool>, mut out: Vec<ModId>) {
+    if seen.contains(m.id) { return }
+    seen.insert(m.id, true)
+    out.push(m)
+}
+
+/// `plusModDeps`: what isn't an `hs-boot` file wins.
+fn add_dep_module(x: DepModule, mut seen: Map<u64, u64>, mut out: Vec<DepModule>) {
+    match seen.get_cloned(dep_key(x)) {
+        .Some { value } => if out[value].boot { out[value] = x }
+        .None => {
+            seen.insert(dep_key(x), out.len())
+            out.push(x)
+        }
+    }
+}
+
+// ---- Import lists ----
+
+/// `ImpOccItem`: something that a module exports under a text that the import list has. `avail` is where in its exports.
+@derive(Copy)
+struct ImpOcc { gre: Gre, avail: u64, is_parent: bool, has_kids: bool }
+
+/// `filterImports`: adds what an import with this list brings to the environment, and renames the list. `decl` is its place in `Rn.imp_decls`, and `boot` says
+/// that it imports an `hs-boot` file.
+fn Tc.filter_imports(mut tc: Tc, decl: u32, m: ModId, boot: bool, list: ImportList) -> ImportList fails { Stop } {
+    let avails = tc.s.iface_exports(m)
+    let whole = tc.add_imp_spec(ImpSpecData { decl, item: .All })
+    tc.rn.words.push(whole.id)
+    let whole_list = fhc.exact.List { from: (tc.rn.words.len() - 1).to_u32(), len: 1 }
+    let hiding = list is .EverythingBut { .. }
+    let items = match list {
+        .All => {
+            tc.import_avails(avails, whole_list, false)
+            return .All
+        }
+        .Exactly { items } | .EverythingBut { items } => items
+    }
+    let env = tc.import_occ_env(avails, items)
+    let new: Vec<IE> = []
+    let hidden: Vec<NameId> = []
+    for i in 0..items.len {
+        let item = tc.s.hs.at(items, i)
+        let span = tc.s.hs.ie_span(item)
+        let outer = tc.enter(span)
+        for x in tc.lookup_ie(item, m, boot, tc.rn.imp_decls[decl.to_u64()].qualified, hiding, avails, env)? {
+            new.push(tc.s.hs.add_ie(span, x.ie))
+            if hiding {
+                for g in x.gres { hidden.push(tc.gre(g).name) }
+                continue
+            }
+            // `gresFromIE`
+            let all = x.ie is .All { .. }
+            let implied = fhc.exact.List {}
+            for k in 0..x.gres.len() {
+                if k < 2 {
+                    let spec = tc.add_imp_spec(ImpSpecData { decl, item: .Some { explicit: !all || k == 0, span } })
+                    tc.rn.words.push(spec.id)
+                    implied = fhc.exact.List { from: (tc.rn.words.len() - 1).to_u32(), len: 1 }
+                }
+                let g = x.gres[k]
+                tc.rn.gres[g.id.to_u64()].imports = implied
+                tc.extend_global_rdr_env(g)
+            }
+        }
+        tc.leave(outer)
+    }
+    if !hiding { return .Exactly { items: tc.s.hs.list(new[..]) } }
+    tc.rn.node_of.reset()
+    for n in hidden { tc.rn.node_of.set(n, 1) }
+    tc.import_avails(avails, whole_list, true)
+    .EverythingBut { items: tc.s.hs.list(new[..]) }
+}
+
+/// `gresFromAvails`: adds everything that a module exports, but with `hiding` nothing that `Rn.node_of` knows.
+fn Tc.import_avails(mut tc: Tc, avails: [Avail], imports: fhc.exact.List, hiding: bool) {
+    for a in avails {
+        for i in a.names.from..a.names.from + a.names.len {
+            let name = NameId { id: tc.s.words[i.to_u64()] }
+            if hiding && tc.rn.node_of.get(name) != 0 { continue }
+            let parent = if name == a.parent { NameId {} } else { a.parent }
+            let g = tc.add_gre(GreData { name, parent, local: false, imports, info: .Imported })
+            tc.extend_global_rdr_env(g)
+        }
+    }
+}
+
+/// `mkImportOccEnv`, only for the texts that a list has: they are the keys.
+fn Tc.import_occ_env(mut tc: Tc, avails: [Avail], items: Seq<IE>) -> Map<u32, Vec<ImpOcc>> {
+    let env: Map<u32, Vec<ImpOcc>> = Map.new()
+    for i in 0..items.len {
+        let l = tc.s.hs.ie_name_id(tc.s.hs.ie(tc.s.hs.at(items, i)))
+        if !l.id.is_none() { env.insert(tc.env_text(tc.rdr_occ(l.id.rdr())).id, []) }
+    }
+    for k in 0..avails.len() {
+        let a = avails[k]
+        for i in a.names.from..a.names.from + a.names.len {
+            let name = NameId { id: tc.s.words[i.to_u64()] }
+            let text = tc.env_text(tc.occ_of(name)).id
+            if !env.contains(text) { continue }
+            let is_parent = name == a.parent
+            let gre = tc.add_gre(GreData { name, parent: if is_parent { NameId {} } else { a.parent }, local: false, imports: fhc.exact.List {}, info: .Imported })
+            let new = ImpOcc { gre, avail: k, is_parent, has_kids: a.parent.id != 0 && !(is_parent && a.names.len == 1) }
+            let l = env.get(text) ?? []
+            let old = l.len()
+            for j in 0..l.len() { if tc.gre(l[j].gre).name == name { old = j } }
+            if old == l.len() { l.push(new) } else { l[old] = tc.combine_imp_occs(new, l[old]) }
+            env.insert(text, move l)
+        }
+    }
+    env
+}
+
+/// `combine` of `mkImportOccEnv`
+fn Tc.combine_imp_occs(mut tc: Tc, a: ImpOcc, b: ImpOcc) -> ImpOcc {
+    if (a.is_parent || b.is_parent) && !tc.is_rec_fld_gre(a.gre) {
+        let gre = tc.plus_gre(a.gre, b.gre)
+        return if a.is_parent { ImpOcc { gre, ..a } } else { ImpOcc { gre, ..b } }
+    }
+    if a.has_kids { a } else { b }
+}
+
+/// `imp_bundled`: what is exported together with it, without itself.
+fn Tc.imp_bundled(mut tc: Tc, x: ImpOcc, avails: [Avail]) -> Vec<Gre> {
+    let out: Vec<Gre> = []
+    if !x.has_kids { return move out }
+    let a = avails[x.avail]
+    let me = tc.gre(x.gre).name
+    for i in 0..a.names.len {
+        let name = NameId { id: tc.s.words[(a.names.from + i).to_u64()] }
+        if i == 0 && x.is_parent && name == me { continue }
+        let parent = if name == a.parent { NameId {} } else { a.parent }
+        out.push(tc.add_gre(GreData { name, parent, local: false, imports: fhc.exact.List {}, info: .Imported }))
+    }
+    out
+}
+
+/// A renamed item of an import list, with what it imports.
+struct FoundIE { ie: IENode, gres: Vec<Gre> }
+
+/// `lookup_lie`, `lookup_ie`, for an import of `m`
+fn Tc.lookup_ie(
+    mut tc: Tc, item: IE, m: ModId, boot: bool, qualified: bool, hiding: bool, avails: [Avail], env: Map<u32, Vec<ImpOcc>>
+) -> Vec<FoundIE> fails { Stop } {
+    let x = tc.s.hs.ie(item)
+    let module_ = Str { id: tc.s.names.modules[m.id.to_u64()].name }
+    // The item that `hiding` can't find
+    let lost = item
+    let l = tc.s.hs.ie_name_id(x)
+    if l.id.is_none() { fail tc.err("ImportLookupIllegal") }
+    if tc.s.hs.rdr(l.id.rdr()) is .Qual { .. } { fail tc.err("ImportLookupQualified") }
+    let occ = tc.rdr_occ(l.id.rdr())
+    let found = tc.lookup_imp_occ(occ, env)
+    let out: Vec<FoundIE> = []
+    match x {
+        .Var { name, .. } => for f in found {
+            out.push(FoundIE { ie: .Var { warning: WarningText {}, name: tc.replace_ie_name(name, tc.gre(f.gre).name) }, gres: [f.gre] })
+        }
+        .All { name, .. } => if found.len() > 0 {
+            let f = found[0]
+            let gres: Vec<Gre> = [f.gre]
+            for g in tc.imp_bundled(f, avails) { gres.push(g) }
+            if gres.len() == 1 { tc.warn_importing("dodgy-imports", .DodgyImport { parent: f.gre }) } else if !qualified {
+                tc.warn_importing("missing-import-lists", .MissingImportList { item })
+            }
+            out.push(FoundIE { ie: .All { warning: WarningText {}, name: tc.replace_ie_name(name, tc.gre(f.gre).name) }, gres })
+        }
+        .Abs { name, .. } => {
+            // `hiding (T)` means the constructor `T` as well.
+            if hiding { for f in tc.lookup_imp_occ(OccName { space: .Data, text: occ.text }, env) { found.push(f) } }
+            for f in found {
+                out.push(FoundIE { ie: .Abs { warning: WarningText {}, name: tc.replace_ie_name(name, tc.gre(f.gre).name) }, gres: [f.gre] })
+            }
+        }
+        .With { name, wildcard, subs, .. } => if found.len() > 0 {
+            let f = found[0]
+            let kids = tc.imp_bundled(f, avails)
+            let gres: Vec<Gre> = [f.gre]
+            let new_subs: Vec<IEName> = []
+            let missing: Vec<IEName> = []
+            for i in 0..subs.len {
+                // `lookupChildren`
+                let sub = tc.s.hs.at(subs, i)
+                let s = tc.s.hs.ie_name_lid(sub)
+                let text = tc.env_text(tc.rdr_occ(s.id.rdr()))
+                let mine: Vec<Gre> = []
+                let fields = 0u64
+                for g in kids {
+                    if tc.env_text(tc.occ_of(tc.gre(g).name)) != text { continue }
+                    mine.push(g)
+                    if tc.is_rec_fld_gre(g) { fields += 1 }
+                }
+                if mine.len() == 0 || fields != mine.len() && mine.len() > 1 {
+                    missing.push(sub)
+                    continue
+                }
+                for g in mine {
+                    new_subs.push(tc.ie_post_rn(tc.gre(g).name, tc.s.hs.ie_name_span(sub)))
+                    gres.push(g)
+                }
+            }
+            if missing.len() > 0 {
+                found = []
+                if hiding { lost = tc.s.hs.add_ie(tc.lcl.span, .With { warning: WarningText {}, name, wildcard, subs: tc.s.hs.list(missing[..]) }) }
+            } else {
+                let new_name = tc.replace_ie_name(name, tc.gre(f.gre).name)
+                out.push(FoundIE { ie: .With { warning: WarningText {}, name: new_name, wildcard, subs: tc.s.hs.list(new_subs[..]) }, gres })
+            }
+        }
+        .Module { .. } | .Doc | .Missing => fail tc.err("ImportLookupIllegal")
+    }
+    if found.len() == 0 {
+        // Hiding what isn't there is only worth a warning.
+        if !hiding { fail tc.err("TcRnImportLookup") }
+        if lost == item && x is .With { name, .. } { lost = tc.s.hs.add_ie(tc.lcl.span, .Abs { warning: WarningText {}, name }) }
+        tc.warn_importing("dodgy-imports", .DodgyHiding { module_, boot, item: lost, why: tc.why_not_hidden(occ, avails) })
+    }
+    if !hiding && tc.gbl.warnings.any_custom() {
+        // `mk_depr_export_warning`: exports that the module warns about. What `T(..)` brings besides `T` isn't mentioned here.
+        for w in tc.s.iface_warns(m) {
+            if !w.export { continue }
+            for f in out {
+                for k in 0..f.gres.len() {
+                    let n = tc.gre(f.gres[k]).name
+                    if n != w.name || k > 0 && x is .All { .. } { continue }
+                    tc.warn_category(w.category, .PragmaWarning { occ: tc.occ_of(n), text: tc.s.pragma_text(w), from: module_, defined: Str {} })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Notes a warning about an item of an import list. While GHC reads the imports nothing is in scope yet, and names in the text show it.
+fn Tc.warn_importing(mut tc: Tc, flag: str, move msg: Msg) { tc.warnings.push(Warning { flag: flag.clone(), span: tc.lcl.span, msg: move msg, scope: 0 }) }
+
+/// `badImportItemErr`: what the module has instead of the item `occ`, which hides nothing
+fn Tc.why_not_hidden(mut tc: Tc, occ: OccName, avails: [Avail]) -> NotHidden {
+    let text = tc.env_text(occ)
+    let is_var = false
+    let parent = NameId {}
+    for a in avails {
+        for i in a.names.from..a.names.from + a.names.len {
+            let found = tc.occ_of(NameId { id: tc.s.words[i.to_u64()] })
+            if tc.env_text(found) != text { continue }
+            if a.parent.id == 0 { if found.space is .Var | .Field { is_var = true } } else if found.space is .TcCls { return .IsType } else if found.space is .Data && parent.id == 0 {
+                parent = a.parent
+            }
+            break
+        }
+    }
+    if is_var { .IsVar } else if parent.id != 0 { .IsCon { of: tc.occ_of(parent) } } else { .NotExported }
+}
+
+/// `lookup_names`: what an item of an import list can mean.
+fn Tc.lookup_imp_occ(mut tc: Tc, occ: OccName, env: Map<u32, Vec<ImpOcc>>) -> Vec<ImpOcc> {
+    let out: Vec<ImpOcc> = []
+    for x in env.get(tc.env_text(occ).id) ?? [] { if tc.gre_is_relevant(WhichGres.fos(.Normal), occ, x.gre) { out.push(x) } }
+    out
+}
+
+/// The name of an item: 0 for modules and documentation.
+pub fn Tree.ie_name_id(t: Tree, x: IENode) -> LId {
+    match x {
+        .Var { name, .. } | .Abs { name, .. } | .All { name, .. } | .With { name, .. } => t.ie_name_lid(name)
+        _ => LId {}
+    }
+}
+
+/// `lieWrappedName`
+pub fn Tree.ie_name_lid(t: Tree, x: IEName) -> LId {
+    match t.ie_name(x) {
+        .Plain { name } | .Pattern { name } | .Type { name } => name
+        .Missing => LId {}
+    }
+}
+
+/// `replaceLWrappedName`
+pub fn Tc.replace_ie_name(mut tc: Tc, x: IEName, n: NameId) -> IEName {
+    let new: IENameNode = match tc.s.hs.ie_name(x) {
+        .Plain { name } => .Plain { name: LId.of(n.idp(), name.span) }
+        .Pattern { name } => .Pattern { name: LId.of(n.idp(), name.span) }
+        .Type { name } => .Type { name: LId.of(n.idp(), name.span) }
+        .Missing => .Missing
+    }
+    tc.s.hs.add_ie_name(tc.s.hs.ie_name_span(x), new)
+}
+
+/// `to_ie_post_rn`
+pub fn Tc.ie_post_rn(mut tc: Tc, n: NameId, span: Span) -> IEName {
+    let name = LId.of(n.idp(), span)
+    let occ = tc.occ_of(n)
+    tc.s.hs.add_ie_name(span, if occ.space is .TcCls && tc.is_sym_occ(occ) { .Type { name } } else { .Plain { name } })
+}

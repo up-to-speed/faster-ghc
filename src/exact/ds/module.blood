@@ -1,0 +1,123 @@
+/// The desugarer for a whole module.
+///
+/// Ported from GHC.HsToCore. Left out: ticks for `-fhpc`, `-prof`, `-g` and GHCi. What `deSugar` does after `simpleOptPgm` is done elsewhere: that
+/// pass is src/exact/simpl/simple_opt.blood, and usages and documentation go into the interface file.
+namespace fhc.exact.core
+
+/// `deSugar` until just before `simpleOptPgm`: the stage `dsraw`. `tc.gbl.module_` and `tc.ds.flags` must be set, and `tc.gbl.keep`, to which the
+/// type checker's splices may have added, is what `m.keep` was in GHC.
+pub fn Tc.de_sugar(mut tc: Tc, m: TcModule) -> ModGuts fails { Stop } {
+    let guts = ModGuts.empty()
+    tc.start_pmc()
+    guts.module_ = tc.gbl.module_
+    guts.flags = tc.ds.flags
+    let ev_binds = tc.ds_tc_ev_binds(m.ev_binds)?
+    let core_pairs = tc.ds_top_l_hs_binds(m.binds)?
+    tc.patch_magic_defns(mut core_pairs)
+    let (spec_pairs, rules) = tc.ds_imp_specs(m.imp_specs)?
+    let (stubs, all) = tc.ds_foreigns(m.foreigns)?
+    for i in 0..m.rules.len { if tc.ds_rule(tc.s.hs.at(m.rules, i))? is .Some(r) { rules.push(r) } }
+    // GHC appends the code for `-fhpc` even if there is none.
+    stubs.any = true
+    guts.foreign = move stubs
+    for p in core_pairs { all.push(p) }
+    for p in spec_pairs { all.push(p) }
+
+    // `addExportFlagsAndRules`: rules for functions of this module go to these, the last one first.
+    let by_name: Map<u64, Vec<u32>> = Map.new()
+    for r in rules {
+        let at = tc.s.add_rule(r)
+        let (local, fun) = match r { .Rule { local, fun, .. } => (local, fun), .Builtin { fun, .. } => (false, fun) }
+        if !local {
+            guts.rules.push(at)
+            continue
+        }
+        let key = tc.s.name_unique(fun)
+        let known = by_name.get_cloned(key) ?? []
+        known.insert(0, at) catch { _ => {} }
+        by_name.insert(key, known)
+    }
+    for i in 0..all.len() {
+        let v = all[i].v
+        let key = tc.s.unique(v)
+        if tc.s.maps.has(m.exports.map, key) || tc.s.maps.has(m.keep.map, key) || tc.s.maps.has(tc.gbl.keep.map, key) { v = tc.s.set_id_exported(v) }
+        if by_name.get_cloned(key) is .Some(l) { v = tc.s.add_id_specialisations(v, l) }
+        all[i].v = v
+    }
+
+    // `combineEvBinds`: everything becomes one group, except coercion variables.
+    for b in ev_binds {
+        let pairs = tc.s.pairs_of(b)
+        if !b.rec && !tc.s.is_id(pairs[0].v) {
+            guts.binds.push(b)
+            continue
+        }
+        for p in all { pairs.push(p) }
+        all = pairs
+    }
+    guts.binds.push(tc.s.rec(all))
+    for t in m.tycons { guts.tycons.push(t) }
+    for i in m.insts { guts.insts.push(i) }
+    for i in m.fam_insts { guts.fam_insts.push(i) }
+    for p in m.patsyns { guts.patsyns.push(p) }
+    guts
+}
+
+/// `patchMagicDefns`: `unsafeCoerce#`, whose unfolding can't be written in Haskell.
+priv fn Tc.patch_magic_defns(mut tc: Tc, mut pairs: Vec<Pair>) {
+    let m = tc.s.names.modules[tc.gbl.module_.id.to_u64()]
+    if !(tc.s.names.text_of(m.name) == b"Unsafe.Coerce") || !(tc.s.names.text_of(m.unit) == b"base") { return }
+    for i in 0..pairs.len() {
+        let v = pairs[i].v
+        if tc.s.unique(v) == fhc.exact.builtin.UNSAFE_COERCE_PRIM_ID_KEY { pairs[i].v = tc.s.mk_unsafe_coerce_prim(tc.s.var_name(v)) }
+    }
+}
+
+/// `mkUnsafeCoercePrimPair`: the function without its right-hand side, which stays as it is.
+priv fn Store.mk_unsafe_coerce_prim(mut s: Store, name: NameId) -> Var {
+    let proof = s.mk_var(s.known_id(fhc.exact.builtin.UNSAFE_EQUALITY_PROOF_ID_KEY))
+    let equality = s.known_tycon(fhc.exact.builtin.UNSAFE_EQUALITY_TYCON_KEY)
+    let con = s.tycon_single_data_con(equality)
+    let rep = s.wired.runtime_rep_ty
+    let many = s.wired.many_ty
+    // `runtimeRep1TyVar`, `runtimeRep2TyVar`, `openAlphaTyVar`, `openBetaTyVar`
+    let r1 = s.mk_template_ty_var(16, rep)
+    let r2 = s.mk_template_ty_var(17, rep)
+    let r1_ty = s.mk_ty_var_ty(r1)
+    let r2_ty = s.mk_ty_var_ty(r2)
+    let type1 = s.mk_type_app(r1_ty)
+    let type2 = s.mk_type_app(r2_ty)
+    let alpha = s.mk_template_ty_var(0, type1)
+    let beta = s.mk_template_ty_var(1, type2)
+    let a = s.mk_ty_var_ty(alpha)
+    let b = s.mk_ty_var_ty(beta)
+
+    // `UnsafeRefl :: (b ~# a) -> UnsafeEquality a b`: the arguments are swapped.
+    let args1 = s.add_tys([rep, r2_ty, r1_ty])
+    let rr_ty = s.mk_nom_prim_eq_pred(rep, r1_ty, r2_ty)
+    let x = s.mk_template_local(1, many, a)
+    let rr = s.mk_template_local(2, many, rr_ty)
+    let rr_co = s.mk_co_var_co(rr)
+    let alpha_co = s.mk_ty_con_app_co(.Nominal, s.wired.type_, s.add_cos([rr_co]))
+    let cast_a = s.mk_cast_ty(a, alpha_co)
+    let args2 = s.add_tys([type2, b, cast_a])
+    let ab_ty = s.mk_nom_prim_eq_pred(type2, cast_a, b)
+    let ab = s.mk_template_local(3, many, ab_ty)
+    let ab_co = s.mk_co_var_co(ab)
+    let left = s.mk_grefl_co(.Representational, a, alpha_co)
+    let right = s.mk_sub_co(ab_co)
+    let x_co = s.mk_trans_co(left, right)
+
+    let body = s.mk_cast(s.mk_var(x), x_co)
+    for (args, co_var) in [(args2, ab), (args1, rr)] {
+        let scrut = s.mk_ty_apps(proof, args)
+        let binder = s.mk_wild_val_binder(many, s.mk_ty_con_app(equality, args))
+        body = s.mk_single_alt_case(scrut, binder, .Data { con }, s.add_vars([co_var]), body)
+    }
+    let rhs = s.mk_lams_of([r1, r2, alpha, beta, x], body)
+    let ty = s.mk_vis_fun_ty_many(a, b)
+    for v in [beta, alpha, r2, r1] { ty = s.mk_for_all_ty(v, .Specified, ty) }
+    let id = s.mk_exported_local_id(.Vanilla, name, ty)
+    let unfolding = s.add_unfolding(s.mk_compulsory_unfolding(rhs))
+    s.set_id_info(id, IdInfo { arity: 1, may_have_cafs: false, unfolding, inline: s.default_inline(.Inline, .Always, false) })
+}

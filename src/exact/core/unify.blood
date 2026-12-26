@@ -1,0 +1,455 @@
+/// Matching and unifying types; whether two types can ever be the same.
+///
+/// Ported from GHC.Core.Unify. `flattenTys` is in `flatten.blood`.
+namespace fhc.exact.core
+
+/// `BindFun`: which variables may stand for something.
+@derive(Copy)
+pub enum BindFun {
+    /// `alwaysBindFun`
+    Always
+    /// `matchBindFun`: these.
+    Only { vars: fhc.exact.Map64 }
+    /// All but these.
+    AllBut { vars: fhc.exact.Map64 }
+    /// `instanceBindFun`: all but the skolems of an instance that is being checked, which stand for types nobody knows.
+    NotOverlappable
+    /// That of `mightEqualLater`: `any` for all types, `vars` only for type variables.
+    AnyOrVars { any: fhc.exact.Map64, vars: fhc.exact.Map64 }
+}
+
+/// `UnifyResult`. The substitution isn't applied to itself yet: `Store.ni_fix_subst` does that. In GHC that happens when somebody looks at it, and it
+/// has no end for some types, such as those with coercion variables about what is substituted. So call it only where GHC looks.
+@derive(Copy)
+pub enum UnifyResult { Unifiable { subst: Unfixed }, MaybeApart { reason: MaybeApartReason, subst: Unfixed }, SurelyApart }
+
+/// What unifying found for the type variables, which can mention each other.
+@derive(Copy)
+pub struct Unfixed { in_scope: Scope, tvs: fhc.exact.Map64 }
+
+@derive(Copy, Eq, Show)
+pub enum MaybeApartReason { TypeFamily, Infinite, TypeVsConstraint }
+
+/// `UMState`, with the reason why the types may be apart.
+priv struct Unifier {
+    bind: BindFun
+    /// `um_unif`: variables of both sides may be bound, not only those of the first.
+    both: bool
+    /// `um_inj_tf`
+    inj_tf: bool
+    tvs: fhc.exact.Map64
+    cvs: fhc.exact.Map64
+    apart: Option<MaybeApartReason>
+}
+
+/// `UMEnv`: what is bound around.
+@derive(Copy)
+priv struct UnifyEnv { rn: RnEnv2, skols: fhc.exact.Map64 }
+
+// ---- Matching ----
+
+/// `tcMatchTy`: the substitution that makes the first type the second, if there is one.
+pub fn Store.tc_match_ty(mut s: Store, a: Ty, b: Ty) -> Option<Subst> { s.tc_match_tys(s.add_tys([a]), s.add_tys([b])) }
+
+/// `tcMatchTyKi`
+pub fn Store.tc_match_ty_ki(mut s: Store, a: Ty, b: Ty) -> Option<Subst> { s.tc_match_ty_kis(s.add_tys([a]), s.add_tys([b])) }
+
+/// `tcMatchTys`
+pub fn Store.tc_match_tys(mut s: Store, a: Tys, b: Tys) -> Option<Subst> { s.match_from_nothing(false, a, b) }
+
+/// `tcMatchTyKis`
+pub fn Store.tc_match_ty_kis(mut s: Store, a: Tys, b: Tys) -> Option<Subst> { s.match_from_nothing(true, a, b) }
+
+priv fn Store.match_from_nothing(mut s: Store, kinds: bool, a: Tys, b: Tys) -> Option<Subst> {
+    let in_scope = s.maps.plus(s.ty_co_vars_of_types(a), s.ty_co_vars_of_types(b))
+    s.tc_match_tys_x_bm(.Always, kinds, Subst { in_scope: Scope.of(in_scope) }, a, b)
+}
+
+/// `tcMatchTyX`
+pub fn Store.tc_match_ty_x(mut s: Store, u: Subst, a: Ty, b: Ty) -> Option<Subst> { s.tc_match_tys_x_bm(.Always, false, u, s.add_tys([a]), s.add_tys([b])) }
+
+/// `tcMatchTysX`
+pub fn Store.tc_match_tys_x(mut s: Store, u: Subst, a: Tys, b: Tys) -> Option<Subst> { s.tc_match_tys_x_bm(.Always, false, u, a, b) }
+
+/// `tcMatchTyKisX`
+pub fn Store.tc_match_ty_kis_x(mut s: Store, u: Subst, a: Tys, b: Tys) -> Option<Subst> { s.tc_match_tys_x_bm(.Always, true, u, a, b) }
+
+/// `tc_match_tys_x`, `tcMatchTyX_BM`
+pub fn Store.tc_match_tys_x_bm(mut s: Store, bind: BindFun, kinds: bool, u: Subst, a: Tys, b: Tys) -> Option<Subst> {
+    let m = Unifier { bind, both: false, inj_tf: false, tvs: u.tvs, cvs: u.cvs, apart: .None }
+    if !s.tc_unify_tys(mut m, kinds, RnEnv2 { in_scope: u.in_scope }, a, b) || !(m.apart is .None) { return .None }
+    .Some(Subst { in_scope: u.in_scope, ids: u.ids, tvs: m.tvs, cvs: m.cvs })
+}
+
+/// `ruleMatchTyKiX`: the bindings of type variables with those that make the template the target.
+pub fn Store.rule_match_ty_ki_x(mut s: Store, vars: fhc.exact.Map64, rn: RnEnv2, tvs: fhc.exact.Map64, template: Ty, target: Ty) -> Option<fhc.exact.Map64> {
+    let m = Unifier { bind: .Only { vars }, both: false, inj_tf: false, tvs, cvs: fhc.exact.Map64 {}, apart: .None }
+    if !s.tc_unify_tys(mut m, true, rn, s.add_tys([template]), s.add_tys([target])) || !(m.apart is .None) { return .None }
+    .Some(m.tvs)
+}
+
+// ---- Unifying ----
+
+/// How many types and coercions `ni_fix_subst` may make.
+const MOST_NEW_NODES: u64 = 10_000_000
+
+/// `typesCantMatch`, `typesAreApart` for one pair
+pub fn Store.types_are_apart(mut s: Store, a: Ty, b: Ty) -> bool { s.tc_unify_tys_fg(.Always, s.add_tys([a]), s.add_tys([b])) is .SurelyApart }
+
+/// `tcUnifyTys`
+pub fn Store.tc_unify_tys_maybe(mut s: Store, bind: BindFun, a: Tys, b: Tys) -> Option<Subst> {
+    match s.tc_unify_tys_fg(bind, a, b) { .Unifiable { subst } => .Some(s.ni_fix_subst(subst)), _ => .None }
+}
+
+/// `tcUnifyTyKis`
+pub fn Store.tc_unify_ty_kis_maybe(mut s: Store, bind: BindFun, a: Tys, b: Tys) -> Option<Subst> {
+    match s.tc_unify_ty_kis_fg(bind, a, b) { .Unifiable { subst } => .Some(s.ni_fix_subst(subst)), _ => .None }
+}
+
+/// `tcUnifyTysFG`
+pub fn Store.tc_unify_tys_fg(mut s: Store, bind: BindFun, a: Tys, b: Tys) -> UnifyResult { s.unify_from_nothing(bind, false, a, b) }
+
+/// `tcUnifyTyKisFG`
+pub fn Store.tc_unify_ty_kis_fg(mut s: Store, bind: BindFun, a: Tys, b: Tys) -> UnifyResult { s.unify_from_nothing(bind, true, a, b) }
+
+priv fn Store.unify_from_nothing(mut s: Store, bind: BindFun, kinds: bool, a: Tys, b: Tys) -> UnifyResult {
+    let in_scope = Scope.of(s.maps.plus(s.ty_co_vars_of_types(a), s.ty_co_vars_of_types(b)))
+    let m = Unifier { bind, both: true, inj_tf: false, tvs: fhc.exact.Map64 {}, cvs: fhc.exact.Map64 {}, apart: .None }
+    if !s.tc_unify_tys(mut m, kinds, RnEnv2 { in_scope }, a, b) { return .SurelyApart }
+    let subst = Unfixed { in_scope, tvs: m.tvs }
+    match m.apart { .Some(reason) => .MaybeApart { reason, subst }, .None => .Unifiable { subst } }
+}
+
+/// `tcUnifyTyWithTFs`: looks through injective type families. With `both`, variables of both types may be bound.
+pub fn Store.tc_unify_ty_with_tfs(mut s: Store, both: bool, in_scope: Scope, a: Ty, b: Ty) -> Option<Subst> {
+    let m = Unifier { bind: .Always, both, inj_tf: true, tvs: fhc.exact.Map64 {}, cvs: fhc.exact.Map64 {}, apart: .None }
+    if !s.tc_unify_tys(mut m, false, RnEnv2 { in_scope }, s.add_tys([a]), s.add_tys([b])) { return .None }
+    .Some(if both { s.ni_fix_subst(Unfixed { in_scope, tvs: m.tvs }) } else { Subst { in_scope, tvs: m.tvs } })
+}
+
+/// `tc_unify_tys`: false if the types are surely apart.
+priv fn Store.tc_unify_tys(mut s: Store, mut m: Unifier, kinds: bool, rn: RnEnv2, a: Tys, b: Tys) -> bool {
+    let env = UnifyEnv { rn, skols: fhc.exact.Map64 {} }
+    if kinds && !s.unify_tys(mut m, env, s.kinds_of(a), s.kinds_of(b)) { return false }
+    s.unify_tys(mut m, env, a, b)
+}
+
+priv fn Store.kinds_of(mut s: Store, l: Tys) -> Tys {
+    let base = s.stack.len()
+    for i in 0..l.len { s.stack.push(s.type_kind(s.ty_at(l, i)).id) }
+    s.pop_tys(base)
+}
+
+/// `niFixSubst`: applies a substitution to itself until nothing changes.
+pub fn Store.ni_fix_subst(mut s: Store, from: Unfixed) -> Subst {
+    let in_scope = from.in_scope
+    let tvs = from.tvs
+    let before = s.types.len() + s.cos.len()
+    let rounds = 0u64
+    while true {
+        let keys: Vec<u64> = []
+        let items: Vec<u32> = []
+        s.maps.keys(tvs, mut keys)
+        s.maps.values(tvs, mut items)
+        // The order of the walk is `nonDetEltsUFM`'s, from the first to the last.
+        let base = s.stack.len()
+        for i in 0..items.len() { s.stack.push(items[i]) }
+        let range = s.ty_co_vars_of_types_list(s.pop_tys(base))
+        let free: Vec<Var> = []
+        let done = true
+        for i in 0..range.len {
+            let v = s.var_at(range, i)
+            if s.in_set(tvs, v) { done = false } else { free.push(v) }
+        }
+        let u = Subst { in_scope, tvs }
+        let order = s.scoped_sort(s.add_vars(free))
+        for i in 0..order.len {
+            let v = s.var_at(order, i)
+            let new = s.set_var_type(v, s.subst_ty(u, s.var_type(v)))
+            u = s.extend_tv_subst(u, v, s.mk_ty_var_ty(new))
+        }
+        if done { return u }
+        // If it ends at all, each round deals with one more variable.
+        rounds += 1
+        if rounds > keys.len() + 10 || s.types.len() + s.cos.len() - before > MOST_NEW_NODES {
+            s.panic("niFixSubst: no end")
+            return u
+        }
+        for i in 0..keys.len() { tvs = s.maps.insert(tvs, keys[i], s.subst_ty(u, Ty { id: items[i] }).id) }
+    }
+    Subst { in_scope, tvs }
+}
+
+/// `maybeApart`
+priv fn Unifier.maybe(mut m: Unifier, r: MaybeApartReason) {
+    m.apart = match m.apart { .Some(.Infinite) => .Some(.Infinite), _ => .Some(r) }
+}
+
+/// `unify_tys`
+priv fn Store.unify_tys(mut s: Store, mut m: Unifier, env: UnifyEnv, a: Tys, b: Tys) -> bool {
+    for i in 0..std.num.min(a.len, b.len) { if !s.unify_ty(mut m, env, s.ty_at(a, i), s.ty_at(b, i), Co {}) { return false } }
+    a.len == b.len
+}
+
+/// `mkTransCo` where 0 is a reflexive coercion.
+priv fn Store.trans_or_refl(mut s: Store, a: Co, b: Co) -> Co { if a.id == 0 { b } else if b.id == 0 { a } else { s.mk_trans_co(a, b) } }
+
+priv fn Store.sym_or_refl(mut s: Store, a: Co) -> Co { if a.id == 0 { a } else { s.mk_sym_co(a) } }
+
+priv fn Store.cast_or_not(mut s: Store, t: Ty, co: Co) -> Ty { if co.id == 0 { t } else { s.mk_cast_ty(t, co) } }
+
+/// `unify_ty`. `kco` goes from the kind of `a` to that of `b`; 0 is the reflexive one.
+priv fn Store.unify_ty(mut s: Store, mut m: Unifier, env: UnifyEnv, a: Ty, b: Ty, kco: Co) -> bool {
+    match (s.ty(a), s.ty(b)) {
+        (.ConApp { tc: tc1, args: l1 }, .ConApp { tc: tc2, args: l2 }) => if l1.len == 0 && l2.len == 0 && s.same_tycon(tc1, tc2) { return true }
+        _ => {}
+    }
+    let a2 = s.core_view(a)
+    if a2.id != 0 { return s.unify_ty(mut m, env, a2, b, kco) }
+    let b2 = s.core_view(b)
+    if b2.id != 0 { return s.unify_ty(mut m, env, a, b2, kco) }
+    match s.ty(a) {
+        .Cast { ty, co } => {
+            let k = if m.both { co } else { s.subst_co(Subst { in_scope: env.rn.in_scope, tvs: m.tvs, cvs: m.cvs }, co) }
+            return s.unify_ty(mut m, env, ty, b, s.trans_or_refl(k, kco))
+        }
+        _ => {}
+    }
+    match s.ty(b) { .Cast { ty, co } => return s.unify_ty(mut m, env, a, ty, s.trans_or_refl(kco, s.mk_sym_co(co))), _ => {} }
+    match s.ty(a) { .Var { v } => return s.unify_var(mut m, env, v, b, kco), _ => {} }
+    match s.ty(b) { .Var { v } => if m.both { return s.unify_var(mut m, swap_env(env), v, a, s.sym_or_refl(kco)) }, _ => {} }
+    let app1 = s.split_ty_con_app(a)
+    let app2 = s.split_ty_con_app(b)
+    let fam1 = s.is_sat_ty_fam_app(app1)
+    let fam2 = s.is_sat_ty_fam_app(app2)
+    if fam1 && fam2 { match (app1, app2) {
+        (.Some((tc1, l1)), .Some((tc2, l2))) => if s.same_tycon(tc1, tc2) { return s.unify_families(mut m, env, tc1, l1, l2) }
+        _ => {}
+    } }
+    if fam1 {
+        m.maybe(.TypeFamily)
+        return true
+    }
+    if fam2 {
+        if m.both { m.maybe(.TypeFamily) }
+        return m.both
+    }
+    let over1 = match app1 { .Some((tc, _)) => s.is_type_family_tycon(tc), .None => false }
+    let over2 = match app2 { .Some((tc, _)) => s.is_type_family_tycon(tc), .None => false }
+    if over1 || over2 {
+        match (s.tc_split_app_ty_no_view(a), s.tc_split_app_ty_no_view(b)) {
+            (.Some((f1, x1)), .Some((f2, x2))) => return s.unify_ty_app(mut m, env, f1, x1, f2, x2)
+            _ => return false
+        }
+    }
+    match (app1, app2) {
+        (.Some((tc1, l1)), .Some((tc2, l2))) => {
+            if s.same_tycon(tc1, tc2) { return s.unify_tys(mut m, env, l1, l2) }
+            let type1 = s.has_key(tc1, fhc.exact.builtin.TYPE_TYCON_KEY)
+            let type2 = s.has_key(tc2, fhc.exact.builtin.TYPE_TYCON_KEY)
+            if type1 && s.has_key(tc2, fhc.exact.builtin.CONSTRAINT_TYCON_KEY) || type2 && s.has_key(tc1, fhc.exact.builtin.CONSTRAINT_TYCON_KEY) {
+                m.maybe(.TypeVsConstraint)
+                return true
+            }
+        }
+        _ => {}
+    }
+    if s.ty(a) is .Fun { .. } && s.ty(b) is .Fun { .. } {
+        m.maybe(.TypeVsConstraint)
+        return true
+    }
+    match s.ty(a) {
+        .App { fun, arg } => match s.tc_split_app_ty_no_view(b) { .Some((f2, x2)) => return s.unify_ty_app(mut m, env, fun, arg, f2, x2), .None => {} }
+        _ => {}
+    }
+    match s.ty(b) {
+        .App { fun, arg } => match s.tc_split_app_ty_no_view(a) { .Some((f1, x1)) => return s.unify_ty_app(mut m, env, f1, x1, fun, arg), .None => {} }
+        _ => {}
+    }
+    match (s.ty(a), s.ty(b)) {
+        (.Num { .. }, .Num { .. }) | (.Str { .. }, .Str { .. }) | (.Char { .. }, .Char { .. }) => s.eq_type(a, b)
+        (.ForAll { v: v1, body: body1, .. }, .ForAll { v: v2, body: body2, .. }) => {
+            if !s.unify_ty(mut m, env, s.var_type(v1), s.var_type(v2), Co {}) { return false }
+            let (rn, v) = s.rn_bndr2_var(env.rn, v1, v2)
+            s.unify_ty(mut m, UnifyEnv { rn, skols: s.add_to_set(env.skols, v) }, body1, body2, kco)
+        }
+        (.Coercion { co: co1 }, .Coercion { co: co2 }) => {
+            match s.co(co1) {
+                .Var { v } => if !m.both && !s.in_set(m.cvs, v) {
+                    let rhs = co2
+                    if kco.id != 0 {
+                        let (_, l, r) = s.decompose_fun_co(kco)
+                        rhs = s.mk_trans_co(s.mk_trans_co(l, co2), s.mk_sym_co(r))
+                    }
+                    if s.may_bind(m, env, v, Ty {}) {
+                        if !s.no_skolems(env, s.ty_co_vars_of_co(co2)) { return false }
+                        let key = s.unique(v)
+                        m.cvs = s.maps.insert(m.cvs, key, rhs.id)
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Two applications of one type family.
+priv fn Store.unify_families(mut s: Store, mut m: Unifier, env: UnifyEnv, tc: TyCon, l1: Tys, l2: Tys) -> bool {
+    let inj = s.tycon_injectivity(tc)
+    let split = s.partition_by_list(inj, l1)
+    let other = s.partition_by_list(inj, l2)
+    let ((inj1, rest1), (inj2, rest2)) = (split, other)
+    if !s.unify_tys(mut m, env, inj1, inj2) { return false }
+    if m.inj_tf { return true }
+    // `don'tBeSoSure`
+    let (tvs, cvs, apart) = (m.tvs, m.cvs, m.apart)
+    if !s.unify_tys(mut m, env, rest1, rest2) {
+        m.tvs = tvs
+        m.cvs = cvs
+        m.apart = apart
+        m.maybe(.TypeFamily)
+    }
+    true
+}
+
+/// `partitionByList`: the types whose word isn't 0, and the others. Without words all are others.
+priv fn Store.partition_by_list(mut s: Store, words: fhc.exact.List, l: Tys) -> (Tys, Tys) {
+    if words.len == 0 { return (Tys {}, l) }
+    let yes: Vec<Ty> = []
+    let no: Vec<Ty> = []
+    for i in 0..l.len {
+        let t = s.ty_at(l, i)
+        if i < words.len && s.words[(words.from + i).to_u64()] != 0 { yes.push(t) } else { no.push(t) }
+    }
+    (s.add_tys(yes), s.add_tys(no))
+}
+
+/// `isSatTyFamApp`
+priv fn Store.is_sat_ty_fam_app(mut s: Store, app: Option<(TyCon, Tys)>) -> bool {
+    match app { .Some((tc, l)) => s.is_type_family_tycon(tc) && l.len <= s.tycon_arity(tc), .None => false }
+}
+
+/// `unify_ty_app`, for one argument on each side: GHC goes down as far as both are applications, then compares the functions'
+/// kinds, the functions, and the arguments from the first to the last.
+priv fn Store.unify_ty_app(mut s: Store, mut m: Unifier, env: UnifyEnv, fun1: Ty, arg1: Ty, fun2: Ty, arg2: Ty) -> bool {
+    let (f1, f2) = (fun1, fun2)
+    let args1: Vec<Ty> = [arg1]
+    let args2: Vec<Ty> = [arg2]
+    while true { match (s.split_app_ty_no_view(f1), s.split_app_ty_no_view(f2)) {
+        (.Some((g1, x1)), .Some((g2, x2))) => {
+            args1.push(x1)
+            args2.push(x2)
+            f1 = g1
+            f2 = g2
+        }
+        _ => break
+    } }
+    if !s.unify_ty(mut m, env, s.type_kind(f1), s.type_kind(f2), Co {}) { return false }
+    if !s.unify_ty(mut m, env, f1, f2, Co {}) { return false }
+    args1.reverse()
+    args2.reverse()
+    s.unify_tys(mut m, env, s.add_tys(args1), s.add_tys(args2))
+}
+
+/// `umSwapRn`
+priv fn swap_env(env: UnifyEnv) -> UnifyEnv { UnifyEnv { rn: RnEnv2 { left: env.rn.right, right: env.rn.left, in_scope: env.rn.in_scope }, skols: env.skols } }
+
+/// `tvBindFlag`: whether `v` may stand for `t`.
+priv fn Store.may_bind(mut s: Store, m: Unifier, env: UnifyEnv, v: Var, t: Ty) -> bool {
+    if s.in_set(env.skols, v) { return false }
+    match m.bind {
+        .Always => true
+        .Only { vars } => s.in_set(vars, v)
+        .AllBut { vars } => !s.in_set(vars, v)
+        .NotOverlappable => !s.is_overlappable_ty_var(v)
+        .AnyOrVars { any, vars } => {
+            if s.in_set(any, v) { return true }
+            if !s.in_set(vars, v) { return false }
+            let w = s.get_ty_var(t)
+            w.id != 0 && (!s.is_meta_ty_var(w) || s.is_ty_var_ty_var(w))
+        }
+    }
+}
+
+/// `checkRnEnv`: whether none of these is bound inside the types.
+priv fn Store.no_skolems(s: Store, env: UnifyEnv, set: fhc.exact.Map64) -> bool { env.skols.root == 0 || s.maps.disjoint(set, env.skols) }
+
+/// `uVar`
+priv fn Store.unify_var(mut s: Store, mut m: Unifier, env: UnifyEnv, v: Var, t: Ty, kco: Co) -> bool {
+    let v1 = s.rn_occ_l(env.rn, v)
+    let known = Ty { id: s.maps.get(m.tvs, s.unique(v1)) }
+    if known.id == 0 { return s.unify_unrefined(mut m, env, v1, t, t, kco) }
+    if m.both { return s.unify_ty(mut m, env, known, t, kco) }
+    s.tc_eq_type(s.cast_or_not(known, kco), t)
+}
+
+/// `uUnrefined`: `t2` is `t` without synonyms around.
+priv fn Store.unify_unrefined(mut s: Store, mut m: Unifier, env: UnifyEnv, v1: Var, t: Ty, t2: Ty, kco: Co) -> bool {
+    let view = s.core_view(t2)
+    if view.id != 0 { return s.unify_unrefined(mut m, env, v1, t, view, kco) }
+    let rhs1 = s.cast_or_not(t, s.sym_or_refl(kco))
+    match s.ty(t2) {
+        .Var { v } => {
+            let v2 = s.rn_occ_r(env.rn, v)
+            if s.same_var(v1, v2) && m.both { return true }
+            let known = Ty { id: s.maps.get(m.tvs, s.unique(v)) }
+            if known.id != 0 && m.both { return s.unify_unrefined(mut m, env, v1, known, known, kco) }
+            if s.may_bind(m, env, v1, rhs1) { return s.bind_var(mut m, env, v1, rhs1) }
+            if m.both {
+                let rhs2 = s.cast_or_not(s.mk_ty_var_ty(v1), kco)
+                if s.may_bind(m, env, v2, rhs2) { return s.bind_var(mut m, swap_env(env), v, rhs2) }
+            }
+            s.same_var(v1, v2)
+        }
+        _ => if s.may_bind(m, env, v1, rhs1) { s.bind_var(mut m, env, v1, rhs1) } else { false }
+    }
+}
+
+/// `bindTv`
+priv fn Store.bind_var(mut s: Store, mut m: Unifier, env: UnifyEnv, v: Var, t: Ty) -> bool {
+    let free = s.ty_co_vars_of_type(t)
+    if !s.no_skolems(env, free) { return false }
+    if m.both && s.occurs_after(m, v, free) { m.maybe(.Infinite) } else {
+        let key = s.unique(v)
+        m.tvs = s.maps.insert(m.tvs, key, t.id)
+    }
+    true
+}
+
+/// `occursCheck`: whether a variable is in what these stand for (`niSubstTvSet`).
+priv fn Store.occurs_after(mut s: Store, m: Unifier, v: Var, set: fhc.exact.Map64) -> bool {
+    let l = s.set_items(set)
+    for i in 0..l.len {
+        let w = s.var_at(l, i)
+        let known = Ty { id: s.maps.get(m.tvs, s.unique(w)) }
+        if known.id != 0 { if s.occurs_after(m, v, s.ty_co_vars_of_type(known)) { return true } } else if s.same_var(w, v) { return true }
+    }
+    false
+}
+
+/// `dataConCannotMatch`: whether a constructor surely can't make a value of its type with these arguments.
+pub fn Store.data_con_cannot_match(mut s: Store, tys: Tys, con: DataCon) -> bool {
+    let d = s.datacon_context(con)
+    if s.name_unique(d.name) == fhc.exact.builtin.UNSAFE_REFL_DATACON_KEY { return false }
+    if d.eq_tvs.len == 0 && d.other_theta.len == 0 { return false }
+    let vars = true
+    for i in 0..tys.len { if !s.is_ty_var_ty(s.ty_at(tys, i)) { vars = false } }
+    if vars { return false }
+    let theta = s.data_con_inst_theta(con, tys)
+    for i in 0..theta.len {
+        let (a, b) = match s.classify_pred_type(s.ty_at(theta, i)) {
+            .Eq { rel: .NomEq, lhs, rhs } => (lhs, rhs)
+            .Class { class_, tys: args } => {
+                let tc = s.class(class_).tycon
+                if args.len == 3 && s.has_key(tc, fhc.exact.builtin.EQ_TYCON_KEY) { (s.ty_at(args, 1), s.ty_at(args, 2)) } else {
+                    if args.len == 4 && s.has_key(tc, fhc.exact.builtin.HEQ_TYCON_KEY) { (s.ty_at(args, 2), s.ty_at(args, 3)) } else { continue }
+                }
+            }
+            _ => continue
+        }
+        if s.types_are_apart(a, b) { return true }
+    }
+    false
+}

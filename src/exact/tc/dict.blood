@@ -1,0 +1,390 @@
+/// Class constraints in the solver, and quantified constraints that are used like instances.
+///
+/// Ported from GHC.Tc.Solver.Dict, with `evCallStack` of GHC.Tc.Types.EvTerm. `shortCutSolver` isn't there: it only runs with `-O`.
+namespace fhc.exact.core
+
+/// `solveDictNC`
+pub fn Tc.solve_dict_nc(mut tc: Tc, ev: Ev, c: Class, tys: Tys) -> Progress fails { Stop } {
+    let d = tc.can_dict_ct(ev, c, tys)
+    tc.solve_dict(tc.add_ct(.Dict { d }))?
+}
+
+/// `solveDict`
+pub fn Tc.solve_dict(mut tc: Tc, c: Ct) -> Progress fails { Stop } {
+    let d = tc.dict_ct(c)
+    if tc.s.is_equality_class(d.class_) { return tc.solve_equality_dict(d) }
+    if tc.try_inert_dicts(c) { return .Done }
+    if tc.try_instances(c)? { return .Done }
+    if tc.local_fun_dep_improvement(d) || tc.top_fun_dep_improvement(d) { return .Again { c } }
+    if tc.solve_loopy_superclass(d) { return .Done }
+    tc.add_inert_dict(c)
+    .Done
+}
+
+/// `canDictCt`
+priv fn Tc.can_dict_ct(mut tc: Tc, ev: Ev, c: Class, tys: Tys) -> DictCt {
+    let d = tc.ev(ev)
+    if tc.is_given(ev) {
+        let scs = tc.mk_strict_superclasses(tc.gbl.limits.givens_fuel, ev, Vars {}, Tys {}, c, tys)
+        tc.emit_work(scs[..])
+        return DictCt { ev, class_: c, tys, fuel: 0 }
+    }
+    if tc.s.is_call_stack_pred(c, tys) is .Some(name) && tc.is_push_call_stack_origin(tc.loc(d.loc).origin) {
+        let loc = tc.set_loc_origin(d.loc, tc.add_origin(.IPOcc { name }))
+        let new = tc.new_wanted_ev_var_nc(loc, d.rewriters, d.pred)
+        tc.solve_pushed_call(ev, tc.origin_text(tc.loc(d.loc).origin), tc.loc_span(d.loc), tc.ev_expr(new))
+        return DictCt { ev: new, class_: c, tys, fuel: 0 }
+    }
+    DictCt { ev, class_: c, tys, fuel: if tc.s.class(c).superclass_sels.len > 0 { tc.gbl.limits.wanteds_fuel } else { 0 } }
+}
+
+/// `updInertDicts`
+priv fn Tc.add_inert_dict(mut tc: Tc, c: Ct) {
+    let d = tc.dict_ct(c)
+    if tc.is_given(d.ev) && d.tys.len == 2 && tc.s.is_ip_class(d.class_) { return tc.hide_ip(c) }
+    let dicts = tc.inert_dicts()
+    tc.tcs.inerts.cans.dict_map = tc.add_dict(dicts, c)
+}
+
+// ---- Call stacks ----
+
+/// `solveCallStack` with `EvCsPushCall name at rest`; `rest` is evidence for `IP "callStack" CallStack`.
+priv fn Tc.solve_pushed_call(mut tc: Tc, ev: Ev, name: Str, at: Span, rest: Expr) {
+    tc.s.open_known([fhc.exact.builtin.SRC_LOC_DATACON_KEY, fhc.exact.builtin.EMPTY_CALL_STACK_KEY, fhc.exact.builtin.PUSH_CALL_STACK_KEY
+        fhc.exact.builtin.UNPACK_C_STRING_ID_KEY, fhc.exact.builtin.UNPACK_C_STRING_UTF8_ID_KEY][..])
+    let here = tc.s.names.modules[tc.gbl.module_.id.to_u64()]
+    let stack = tc.s.new_ev_term(.PushCall { unit: Str { id: here.unit }, module_: Str { id: here.name }, name, at: at.id, rest, pred: tc.ev(ev).pred })
+    tc.s.unread_stacks += 1
+    tc.set_ev_bind_if_wanted(ev, true, stack)
+}
+
+/// `solveCallStack` with `EvCsEmpty`
+pub fn Tc.solve_empty_call_stack(mut tc: Tc, ev: Ev) {
+    tc.s.open_known([fhc.exact.builtin.SRC_LOC_DATACON_KEY, fhc.exact.builtin.EMPTY_CALL_STACK_KEY, fhc.exact.builtin.PUSH_CALL_STACK_KEY][..])
+    let stack = tc.s.new_ev_term(.EmptyCallStack { pred: tc.ev(ev).pred })
+    tc.s.unread_stacks += 1
+    tc.set_ev_bind_if_wanted(ev, true, stack)
+}
+
+/// `lookupId` and the like, whose result nobody looks at yet: only opens the interface files of these names.
+fn Store.open_known(mut s: Store, keys: [u64]) { for k in keys { let _ = s.place_of(s.known_name(k)) } }
+
+// ---- Equality classes ----
+
+/// `solveEqualityDict`
+priv fn Tc.solve_equality_dict(mut tc: Tc, d: DictCt) -> Progress {
+    let e = tc.ev(d.ev)
+    if e.dest is .Given { v } {
+        let sel = tc.s.var_at(tc.s.class(d.class_).superclass_sels, 0)
+        let pred = tc.s.class_method_inst_ty(sel, d.tys)
+        let proof = tc.s.mk_app(tc.s.mk_ty_apps(tc.s.mk_var(sel), d.tys), tc.s.mk_var(v))
+        let given = tc.new_given_ev_var(e.loc, pred, tc.s.ev_expr_term(proof))
+        return .Again { c: tc.mk_non_canonical(given) }
+    }
+    let (con, role, a, b) = tc.s.match_equality_inst(d.class_, d.tys)
+    let run = tc.begin_unifier(d.ev, role)
+    let co = tc.u_type(run.env, a, b)
+    let _ = tc.end_unifier(run)
+    let proof = tc.s.add_expr(.Coercion { co })
+    tc.set_wanted_ev_term(e.dest, true, tc.s.ev_data_con_app(con, d.tys, [proof][..]))
+    .Done
+}
+
+// ---- Constraints that are known already ----
+
+/// `tryInertDicts`: whether an inert constraint solves this one.
+priv fn Tc.try_inert_dicts(mut tc: Tc, c: Ct) -> bool {
+    let d = tc.dict_ct(c)
+    let loc = tc.ev(d.ev).loc
+    let inert = tc.lookup_inert_dict(loc, d.class_, d.tys)
+    if inert.id == 0 { return false }
+    let old = tc.ct_ev(inert)
+    if tc.prohibited_superclass_solve(tc.ev(old).loc, loc) { return false }
+    if tc.keep_inert(inert, c) {
+        tc.set_ev_bind_if_wanted(d.ev, true, tc.ev_term(old))
+        return true
+    }
+    tc.set_ev_bind_if_wanted(old, true, tc.ev_term(d.ev))
+    let dicts = tc.inert_dicts()
+    tc.tcs.inerts.cans.dict_map = tc.del_dict(dicts, d)
+    false
+}
+
+/// `tryLastResortProhibitedSuperClass`: whether a superclass of an instance declaration is solved by a given constraint that GHC only takes with a
+/// warning, because the instance could then loop.
+priv fn Tc.solve_loopy_superclass(mut tc: Tc, d: DictCt) -> bool {
+    let loc = tc.ev(d.ev).loc
+    if !(tc.origin(tc.loc(loc).origin) is .Sc { qc: _, naked } && naked) { return false }
+    let inert = tc.lookup_inert_dict(loc, d.class_, d.tys)
+    if inert.id == 0 || !tc.is_given_ct(inert) { return false }
+    tc.set_ev_bind_if_wanted(d.ev, true, tc.ev_term(tc.ct_ev(inert)))
+    tc.warn_of("loopy-superclass-solve", tc.loc_span(loc), .LoopySuperclassSolve { pred: tc.ev(d.ev).pred, loc })
+    true
+}
+
+// ---- Instances ----
+
+/// `tryInstances`: whether an instance, or a constraint that an instance solved before, solves this one.
+priv fn Tc.try_instances(mut tc: Tc, c: Ct) -> bool fails { Stop } {
+    let d = tc.dict_ct(c)
+    if tc.is_given(d.ev) { return false }
+    let loc = tc.ev(d.ev).loc
+    let solved = tc.lookup_solved_dict(loc, d.class_, d.tys)
+    if solved.id != 0 {
+        tc.set_ev_bind_if_wanted(d.ev, true, tc.ev_term(tc.ct_ev(solved)))
+        return true
+    }
+    if tc.match_class_inst(d.class_, d.tys, loc)? is .One { theta, how, canonical, what } {
+        tc.insert_safe_overlap_failure(what, c)
+        tc.upd_solved_dicts(what, c)
+        let _ = tc.choose_instance(d.ev, theta, how, canonical, what)?
+        return true
+    }
+    false
+}
+
+/// `chooseInstance`, for an instance that matches: solves the constraint with new ones for the instance's context. The result is always `Done`.
+pub fn Tc.choose_instance(mut tc: Tc, ev: Ev, theta: Tys, how: MkEv, canonical: bool, what: InstanceWhat) -> Progress fails { Stop } {
+    let work = tc.ev(ev)
+    // `checkInstanceOK`
+    tc.check_well_staged_dfun(work.loc, what)?
+    let loc = tc.bump_loc_depth(work.loc)
+    if tc.origin(tc.loc(loc).origin) is .Sc { qc, naked } && naked { loc = tc.set_loc_origin(loc, tc.add_origin(.Sc { qc, naked: false })) }
+    tc.check_reduction_depth(loc)?
+    let args: Vec<Expr> = []
+    let fresh: Vec<Ev> = []
+    for i in 0..theta.len {
+        let (new, is_fresh) = tc.new_solver_wanted(loc, work.rewriters, tc.s.ty_at(theta, i))
+        args.push(tc.ev_expr(new))
+        if is_fresh { fresh.push(new) }
+    }
+    let term = tc.mk_ev(how, args[..])
+    tc.set_ev_bind_if_wanted(ev, canonical, term)
+    tc.emit_work_nc(fresh[..])
+    .Done
+}
+
+/// `matchClassInst`
+priv fn Tc.match_class_inst(mut tc: Tc, c: Class, tys: Tys, loc: Loc) -> ClsInstResult fails { Stop } {
+    if !tc.xopt(.IncoherentInstances) && !tc.s.is_c_tuple_class(c) && !tc.no_matchable_given_dicts(loc, c, tys) { return .NotSure }
+    let local = tc.match_local_inst(tc.s.mk_class_pred(c, tys), loc)
+    if local is .None { tc.match_global_inst(c, tys)? } else { local }
+}
+
+/// `InstDFun`: a quantified constraint, instantiated.
+@derive(Copy)
+priv struct LocalInst { dfun: Var, tys: Tys, theta: Tys }
+
+/// `matchLocalInst`: looks for a quantified constraint among the inert ones that solves `pred`.
+pub fn Tc.match_local_inst(mut tc: Tc, pred: Ty, loc: Loc) -> ClsInstResult {
+    if tc.tcs.inerts.cans.insts.id == 0 { return .None }
+    let free = tc.s.ty_co_vars_of_type(pred)
+    let matches: Vec<(Var, Tys)> = []
+    let unifs: Vec<(Var, Tys)> = []
+    for c in tc.ct_items(tc.tcs.inerts.cans.insts) {
+        let q = match tc.ct(c) { .Quant { q } => q, _ => continue }
+        let dfun = tc.ev_id(q.ev)
+        let own = tc.s.var_set(q.tvs)
+        let scope = Scope.of(tc.s.maps.plus(own, free))
+        let base = tc.s.stack.len()
+        if tc.s.rule_match_ty_ki_x(own, RnEnv2 { in_scope: scope }, fhc.exact.Map64 {}, q.pred, pred) is .Some(found) {
+            for i in 0..q.tvs.len { tc.s.stack.push(tc.s.maps.get(found, tc.s.unique(tc.s.var_at(q.tvs, i)))) }
+            matches.push((dfun, tc.s.pop_tys(base)))
+        } else if tc.might_equal_later_subst(q.pred, tc.ev(q.ev).loc, pred, loc) is .Some(found) {
+            let u = tc.s.ni_fix_subst(found)
+            for i in 0..q.tvs.len { tc.s.stack.push(tc.s.lookup_ty_var(u, tc.s.var_at(q.tvs, i)).id) }
+            unifs.push((dfun, tc.s.pop_tys(base)))
+        }
+    }
+    if matches.len() == 0 && unifs.len() == 0 { return .None }
+    let sure = tc.local_insts(matches[..])
+    let maybe = tc.local_insts(unifs[..])
+    // `dominatingMatch`
+    for i in 0..sure.len() {
+        let theta = sure[i].theta
+        let best = true
+        for j in 0..sure.len() { if best && i != j && !tc.s.implied_by_scs(theta, sure[j].theta) { best = false } }
+        if !best { continue }
+        for u in maybe { if best && !tc.s.implied_by_scs(theta, u.theta) { best = false } }
+        // Only the first match that dominates the others counts.
+        if !best { return .NotSure }
+        return .One { theta, how: .DFun { dfun: sure[i].dfun, tys: sure[i].tys }, canonical: true, what: .Local }
+    }
+    .NotSure
+}
+
+/// `mk_instDFun` for each
+priv fn Tc.local_insts(mut tc: Tc, l: [(Var, Tys)]) -> Vec<LocalInst> {
+    let out: Vec<LocalInst> = []
+    for (dfun, found) in l {
+        let (tys, theta) = tc.inst_d_fun_type(dfun, found)
+        out.push(LocalInst { dfun, tys, theta })
+    }
+    out
+}
+
+/// `impliedBySCs`: whether each constraint of `a` is one of `b` or a superclass of one.
+priv fn Store.implied_by_scs(mut s: Store, a: Tys, b: Tys) -> bool {
+    // As much of `c2_expanded` as somebody looked at
+    let have: Vec<Ty> = []
+    let left = SuperClasses {}
+    let next = 0u32
+    for i in 0..a.len {
+        let p = s.ty_at(a, i)
+        let k = 0u64
+        while true {
+            if k == have.len() {
+                let more = s.next_super_class(mut left)
+                if more.id == 0 {
+                    if next == b.len { return false }
+                    more = s.ty_at(b, next)
+                    next += 1
+                    left = SuperClasses { of: more }
+                }
+                have.push(more)
+            }
+            if s.tc_eq_type(p, have[k]) { break }
+            k += 1
+        }
+    }
+    true
+}
+
+// ---- Functional dependencies ----
+
+/// `doLocalFunDepImprovement`: whether a variable of the constraint was unified.
+priv fn Tc.local_fun_dep_improvement(mut tc: Tc, d: DictCt) -> bool {
+    if tc.s.class(d.class_).fundeps.len == 0 { return false }
+    let work = tc.ev(d.ev)
+    let at = tc.loc(work.loc)
+    let any = false
+    for c in tc.dicts_of_class(d.class_) {
+        let inert = tc.ev(tc.ct_ev(c))
+        if tc.is_given(d.ev) && tc.is_given_ct(c) { continue }
+        let there = tc.loc(inert.loc)
+        let origin = tc.add_origin(.FunDep1 { pred1: work.pred, origin1: at.origin, span1: at.env.span, pred2: inert.pred, origin2: there.origin, span2: there.env.span })
+        let loc = tc.add_loc(LocData { origin, env: at.env, level: at.level, depth: std.num.max(at.depth, there.depth) })
+        let eqns = tc.s.improve_from_another(loc, inert.rewriters, inert.pred, work.pred)
+        if tc.emit_fun_dep_wanteds(d.ev, eqns[..]) { any = true }
+    }
+    any
+}
+
+/// `doTopFunDepImprovement`: whether a variable of the constraint was unified.
+priv fn Tc.top_fun_dep_improvement(mut tc: Tc, d: DictCt) -> bool {
+    if tc.is_given(d.ev) || tc.s.class(d.class_).fundeps.len == 0 { return false }
+    let eqns = tc.improve_from_inst_env(tc.ev(d.ev).loc, d.class_, d.tys)
+    tc.emit_fun_dep_wanteds(d.ev, eqns[..])
+}
+
+// ---- Superclasses ----
+
+/// `makeSuperClasses`: the superclasses of constraints that still have fuel.
+pub fn Tc.make_super_classes(mut tc: Tc, l: [Ct]) -> Vec<Ct> {
+    let out: Vec<Ct> = []
+    for c in l {
+        match tc.ct(c) {
+            .Dict { d } => out.append_move(tc.mk_strict_superclasses(d.fuel, d.ev, Vars {}, Tys {}, d.class_, d.tys))
+            .Quant { q } => {
+                let (tvs, theta, class_, tys) = tc.s.tc_split_d_fun_ty(tc.ev(q.ev).pred)
+                out.append_move(tc.mk_strict_superclasses(q.fuel, q.ev, tvs, theta, class_, tys))
+            }
+            _ => tc.s.panic("makeSuperClasses")
+        }
+    }
+    out
+}
+
+/// `mkStrictSuperClasses`: the superclasses of a constraint, without itself. It holds for all `tvs` under `theta`.
+pub fn Tc.mk_strict_superclasses(mut tc: Tc, fuel: u32, ev: Ev, tvs: Vars, theta: Tys, c: Class, tys: Tys) -> Vec<Ct> {
+    let out: Vec<Ct> = []
+    let seen = tc.s.maps.insert(fhc.exact.Map64 {}, tc.s.name_unique(tc.s.class(c).name), 1)
+    tc.add_strict_superclasses(fuel - 1, seen, ev, tvs, theta, c, tys, mut out)
+    out
+}
+
+/// `mk_strict_superclasses`
+priv fn Tc.add_strict_superclasses(mut tc: Tc, fuel: u32, seen: fhc.exact.Map64, ev: Ev, tvs: Vars, theta: Tys, c: Class, tys: Tys, mut out: Vec<Ct>) {
+    if tc.s.is_equality_class(c) { return }
+    let d = tc.ev(ev)
+    if d.dest is .Given { v } {
+        let sels = tc.s.class(c).superclass_sels
+        if sels.len == 0 { return }
+        let loc = if tc.s.is_c_tuple_class(c) { d.loc } else { tc.superclass_loc(d.loc, c, tys) }
+        let plain = tvs.len == 0 && theta.len == 0
+        // `mkTemplateLocals theta`
+        let many = tc.s.wired.many_ty
+        let base = tc.s.stack.len()
+        for i in 0..theta.len { tc.s.stack.push(tc.s.mk_template_local((i + 1).to_u64(), many, tc.s.ty_at(theta, i)).id) }
+        let dicts = tc.s.pop_vars(base)
+        for i in 0..sels.len {
+            let sel = tc.s.var_at(sels, i)
+            let pred = tc.s.class_method_inst_ty(sel, tys)
+            if !plain && tc.s.is_unlifted_type(pred) { continue }
+            // GHC takes the number of the evidence before it looks at the superclass.
+            let unique = tc.new_unique()
+            // `mk_given_desc`
+            let (sc_tvs, rho) = tc.s.split_for_all_ty_co_vars(pred)
+            let (_, sc_theta, inner) = tc.s.split_fun_tys(rho)
+            let all_tvs = tc.s.append_vars(tvs, sc_tvs)
+            let all_theta = tc.s.append_tys(theta, sc_theta)
+            let whole = if all_tvs.len == 0 && all_theta.len == 0 { inner } else { tc.s.mk_flagged_sigma_ty(.Inferred, all_tvs, all_theta, inner) }
+            let dict = tc.s.mk_var_apps(tc.s.mk_var_apps(tc.s.mk_var(v), tvs), dicts)
+            let body = tc.s.mk_var_apps(tc.s.mk_app(tc.s.mk_ty_apps(tc.s.mk_var(sel), tys), dict), sc_tvs)
+            let e = tc.s.mk_lams(all_tvs, tc.s.mk_lams(dicts, body))
+            let given = tc.given_ev_var_numbered(unique, loc, whole, tc.s.ev_expr_term(e))
+            tc.add_superclasses(fuel, seen, given, tvs, theta, pred, mut out)
+        }
+        return
+    }
+    let closed = true
+    for i in 0..tys.len { if closed && !tc.s.no_free_vars(tc.s.ty_at(tys, i)) { closed = false } }
+    if closed { return }
+    let n = tc.s.class(c).superclasses.len
+    if n == 0 { return }
+    let loc = tc.set_loc_origin(d.loc, tc.add_origin(.WantedSuperclass { pred: d.pred, origin: tc.loc(d.loc).origin }))
+    for i in 0..n {
+        let pred = tc.s.imm_super_class(c, tys, i)
+        let new = tc.new_solver_wanted_nc(loc, d.rewriters, pred)
+        tc.add_superclasses(fuel, seen, new, Vars {}, Tys {}, pred, mut out)
+    }
+}
+
+/// `sc_loc`: where the superclasses of a given constraint come from. Those of an instance's own context that aren't smaller than its head can't be used
+/// for the instance's superclasses.
+priv fn Tc.superclass_loc(mut tc: Tc, loc: Loc, c: Class, tys: Tys) -> Loc {
+    let info = SkolInfo {}
+    let depth = 1u32
+    let blocked = false
+    match tc.origin(tc.loc(loc).origin) {
+        .Given { info: x } => info = x
+        .GivenSC { info: x, depth: n, blocked: b } => {
+            info = x
+            depth = n + 1
+            blocked = b
+        }
+        _ => tc.s.panic("Given constraint without given origin")
+    }
+    if !blocked && tc.skol_info(info) is .Inst { qc: _, size } { blocked = !tc.s.lt_paterson_size(tc.s.p_size_class_pred(fhc.exact.Map64 {}, c, tys), size) }
+    tc.set_loc_origin(loc, tc.add_origin(.GivenSC { info, depth, blocked }))
+}
+
+/// `mk_superclasses` and `mk_superclasses_of`
+priv fn Tc.add_superclasses(mut tc: Tc, fuel: u32, seen: fhc.exact.Map64, ev: Ev, tvs: Vars, theta: Tys, pred: Ty, mut out: Vec<Ct>) {
+    let (c, tys) = match tc.s.classify_pred_type(pred) {
+        .Class { class_, tys } => (class_, tys)
+        _ => {
+            out.push(tc.mk_non_canonical(ev))
+            return
+        }
+    }
+    let key = tc.s.name_unique(tc.s.class(c).name)
+    let looped = !tc.s.is_c_tuple_class(c) && tc.s.maps.has(seen, key)
+    let left = if looped { fuel } else { 0 }
+    if tvs.len == 0 && theta.len == 0 {
+        out.push(tc.add_ct(.Dict { d: DictCt { ev, class_: c, tys, fuel: left } }))
+    } else {
+        out.push(tc.add_ct(.Quant { q: QcInst { ev, tvs, pred: tc.s.mk_class_pred(c, tys), fuel: left } }))
+    }
+    if !looped { tc.add_strict_superclasses(fuel, tc.s.maps.insert(seen, key, 1), ev, tvs, theta, c, tys, mut out) }
+}

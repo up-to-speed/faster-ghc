@@ -1,0 +1,398 @@
+/// Procedures from lists of statements, and the passing of arguments and results.
+///
+/// Ported from GHC.Cmm.Graph and GHC.Cmm.CallConv, for arm64: six registers for words and pointers, four for floats, four
+/// for doubles.
+namespace fhc.exact.stgcmm
+
+// ---- Passing arguments ----
+
+/// `Convention`
+@derive(Copy, Eq)
+enum Convention {
+    NativeDirectCall
+    /// With the closure in `R1`.
+    NativeNodeCall
+    NativeReturn
+    /// Everything on the stack except the closure.
+    Slow
+    GC
+}
+
+/// `Transfer`
+@derive(Copy, Eq)
+enum Transfer { Call, JumpRet, Jump, Ret }
+
+/// `ParamLocation`
+@derive(Copy)
+enum Where { Reg { reg: fhc.exact.cmm.GlobalReg }, Stack { offset: i32 } }
+
+/// An argument: its place in the list that has it, and where it goes.
+@derive(Copy)
+struct Param { arg: u64, at: Where }
+
+/// `AvailRegs`: the next register of each kind and the last there is.
+@derive(Copy)
+struct AvailRegs { word: u8, last_word: u8, float: u8, last_float: u8, double: u8, last_double: u8 }
+
+fn avail_regs(conv: Convention, args: u64) -> AvailRegs {
+    match conv {
+        .NativeNodeCall => AvailRegs { word: 1, last_word: 6, float: 1, last_float: 4, double: 1, last_double: 4 }
+        .NativeDirectCall => AvailRegs { word: 2, last_word: 6, float: 1, last_float: 4, double: 1, last_double: 4 }
+        .NativeReturn if args != 1 => AvailRegs { word: 1, last_word: 6, float: 1, last_float: 4, double: 1, last_double: 4 }
+        .NativeReturn | .GC => AvailRegs { word: 1, last_word: 10, float: 1, last_float: 6, double: 1, last_double: 6 }
+        .Slow => AvailRegs { word: 1, last_word: 1, float: 1, last_float: 0, double: 1, last_double: 0 }
+    }
+}
+
+/// `assignArgumentsPos`: adds where each argument goes. The first that finds no register goes on the stack, with all after it.
+/// The result is the end of the stack arguments, which start at `offset`, and the number of those in registers.
+fn assign_arguments(mut params: Vec<Param>, offset: i32, conv: Convention, types: [fhc.exact.cmm.Type]) -> (i32, u64) {
+    let regs = avail_regs(conv, types.len())
+    let i = 0u64
+    let first = params.len()
+    while i < types.len() {
+        let t = types[i]
+        if t.cat == .Float && t.width == .W32 {
+            if regs.float > regs.last_float { break }
+            params.push(Param { arg: i, at: .Reg { reg: .Float { n: regs.float } } })
+            regs.float += 1
+        } else if t.cat == .Float {
+            if regs.double > regs.last_double { break }
+            params.push(Param { arg: i, at: .Reg { reg: .Double { n: regs.double } } })
+            regs.double += 1
+        } else {
+            if regs.word > regs.last_word { break }
+            params.push(Param { arg: i, at: .Reg { reg: .Vanilla { n: regs.word } } })
+            regs.word += 1
+        }
+        i += 1
+    }
+    // Those in registers come out backwards.
+    let (low, high) = (first, params.len())
+    while low + 1 < high {
+        high -= 1
+        let x = params[low]
+        params[low] = params[high]
+        params[high] = x
+        low += 1
+    }
+    (assign_stack(mut params, offset, types, i), i)
+}
+
+/// `assignStack` for the arguments from `first` on: the last one is nearest to the start.
+fn assign_stack(mut params: Vec<Param>, offset: i32, types: [fhc.exact.cmm.Type], first: u64) -> i32 {
+    let end = offset
+    for i in first..types.len() { end += stack_size(types[i]) }
+    let at = end
+    for i in first..types.len() {
+        params.push(Param { arg: i, at: .Stack { offset: at } })
+        at -= stack_size(types[i])
+    }
+    end
+}
+
+/// The bytes a value takes on the stack: whole words.
+fn stack_size(t: fhc.exact.cmm.Type) -> i32 { ((t.whole_width().bytes() + 7) & ~7u32).to_i32() }
+
+/// `copyIn`: where a procedure or return point finds its arguments.
+struct CopyIn { params: Vec<Param>, extra: u64, size: i32, in_regs: u64 }
+
+/// The first half of `copyInOflow`: where the arguments are. `args` and `extra` are ranges of `Group.locals`; `extra` is always on
+/// the stack.
+fn Gen.arguments(c: Gen, conv: Convention, args: fhc.exact.List, extra: fhc.exact.List) -> CopyIn {
+    let types: Vec<fhc.exact.cmm.Type> = []
+    for i in extra.from..extra.from + extra.len { types.push(c.g.locals[i.to_u64()].type_) }
+    let params: Vec<Param> = []
+    let start = assign_stack(mut params, 8, types, 0)
+    let extras = params.len()
+    types.clear()
+    for i in args.from..args.from + args.len { types.push(c.g.locals[i.to_u64()].type_) }
+    let (size, in_regs) = assign_arguments(mut params, start, conv, types)
+    CopyIn { params, extra: extras, size, in_regs }
+}
+
+/// The registers among the arguments (`live`), a range of `Group.globals`.
+fn Gen.argument_regs(mut c: Gen, in_: CopyIn) -> fhc.exact.List {
+    let from = c.g.globals.len()
+    for i in in_.extra..in_.params.len() {
+        if in_.params[i].at is .Reg { reg } { c.g.globals.push(reg) }
+    }
+    list_since(from, c.g.globals.len())
+}
+
+/// The second half of `copyInOflow`: the statements that put the arguments into their registers.
+fn Gen.copy_in(mut c: Gen, area: fhc.exact.cmm.Area, in_: CopyIn, args: fhc.exact.List, extra: fhc.exact.List) {
+    // `assign_regs` looks at the arguments up to the first that finds no register.
+    let assigned = std.num.min(args.len.to_u64(), in_.in_regs + 1)
+    for i in 0..assigned { c.look_with_piece(c.g.locals[args.from.to_u64() + i].unique) }
+    for i in 0..in_.params.len() {
+        let p = in_.params[i]
+        let list = if i < in_.extra { extra } else { args }
+        let reg = c.g.locals[list.from.to_u64() + p.arg]
+        let t = reg.type_
+        let small = t.width.bits() < 64
+        let value = match p.at {
+            .Reg { reg: global } => {
+                if small && t.cat != .Float {
+                    let whole = c.g.expr(.Reg { reg: .Global { reg: global, type_: fhc.exact.cmm.Type { cat: t.cat, width: .W64 } } })
+                    c.g.op1(.XXConv { from: .W64, to: t.width }, whole)
+                } else {
+                    c.g.expr(.Reg { reg: .Global { reg: global, type_: t } })
+                }
+            }
+            .Stack { offset } => {
+                let slot = c.g.expr(.StackSlot { area, offset })
+                if small && t.cat == .Bits {
+                    let whole = c.g.expr(.Load { addr: slot, type_: fhc.exact.cmm.b_word(), align: .Natural })
+                    c.g.op1(.XXConv { from: .W64, to: t.width }, whole)
+                } else {
+                    c.g.expr(.Load { addr: slot, type_: t, align: .Natural })
+                }
+            }
+        }
+        c.mk_middle(.Assign { reg: .Local { reg }, value })
+    }
+}
+
+/// `copyOutOflow`: the statements that put `args` where the code they go to expects them, and `extra` on the stack. Both are lists
+/// of expressions in `Group.words`. The result is the size of the stack part, and the registers used (`Group.globals`).
+fn Gen.copy_out(mut c: Gen, conv: Convention, transfer: Transfer, area: fhc.exact.cmm.Area, args: fhc.exact.List, upd_frame: i32, extra: fhc.exact.List) -> (i32, fhc.exact.List) {
+    let start = upd_frame
+    let ret: u64 = 0
+    if area is .Young { block } {
+        // The field of `Young` is strict.
+        c.look_with_piece(block)
+        start = if transfer == .Call || transfer == .JumpRet { 8 } else { 0 }
+        if transfer == .Call { ret = block }
+    }
+    let params: Vec<Param> = []
+    let extra_params: Vec<Param> = []
+    let types = c.types_of(extra)
+    let end = assign_stack(mut extra_params, start, types, 0)
+    types = c.types_of(args)
+    let (size, in_regs) = assign_arguments(mut params, end, conv, types)
+    // `assign_regs` looks at the arguments up to the first that finds no register.
+    let assigned = std.num.min(args.len.to_u64(), in_regs + 1)
+    for i in 0..assigned { c.look_at_type(c.g.words[args.from.to_u64() + i]) }
+    let from = c.g.globals.len()
+    if ret != 0 {
+        let slot = c.g.expr(.StackSlot { area, offset: 8 })
+        let value = c.g.expr(.Lit { lit: .Block { id: ret } })
+        c.mk_store(slot, value)
+    }
+    for p in params { c.pass(area, p, c.g.words[args.from.to_u64() + p.arg]) }
+    for p in extra_params { c.pass(area, p, c.g.words[extra.from.to_u64() + p.arg]) }
+    (size, list_since(from, c.g.globals.len()))
+}
+
+/// Puts one argument in its place.
+fn Gen.pass(mut c: Gen, area: fhc.exact.cmm.Area, p: Param, value: u32) {
+    let t = c.g.expr_type(c.labels, value)
+    match p.at {
+        .Reg { reg } => {
+            c.g.globals.push(reg)
+            if reg is .Vanilla { .. } && t.width.bits() < 64 {
+                let whole = c.g.op1(.XXConv { from: t.width, to: .W64 }, value)
+                c.mk_assign(.Global { reg, type_: fhc.exact.cmm.b_word() }, whole)
+            } else {
+                c.mk_assign(.Global { reg, type_: t }, value)
+            }
+        }
+        .Stack { offset } => {
+            let slot = c.g.expr(.StackSlot { area, offset })
+            let whole = if t.cat == .Bits && t.width.bits() < 64 { c.g.op1(.XXConv { from: t.width, to: .W64 }, value) } else { value }
+            c.mk_store(slot, whole)
+        }
+    }
+}
+
+fn Gen.types_of(c: Gen, exprs: fhc.exact.List) -> Vec<fhc.exact.cmm.Type> {
+    let types: Vec<fhc.exact.cmm.Type> = []
+    for e in c.g.items(exprs) { types.push(c.g.expr_type(c.labels, e)) }
+    types
+}
+
+// ---- Calls ----
+
+/// `toCall`
+fn Gen.to_call(mut c: Gen, target: u32, cont: u64, upd_frame: i32, ret_args: i32, args: i32, regs: fhc.exact.List) {
+    c.mk_last(.Call { target, cont, regs, args, ret_args, ret_off: upd_frame })
+}
+
+/// `mkJumpExtra`, `mkJump` without `extra`
+fn Gen.mk_jump(mut c: Gen, conv: Convention, target: u32, args: fhc.exact.List, upd_frame: i32, extra: fhc.exact.List) {
+    let (size, regs) = c.copy_out(conv, .Jump, .Old, args, upd_frame, extra)
+    c.to_call(target, 0, upd_frame, 0, size, regs)
+}
+
+/// `mkReturn`
+fn Gen.mk_return(mut c: Gen, target: u32, results: fhc.exact.List, upd_frame: i32) {
+    let (size, regs) = c.copy_out(.NativeReturn, .Ret, .Old, results, upd_frame, fhc.exact.List {})
+    c.to_call(target, 0, upd_frame, 0, size, regs)
+}
+
+/// `mkCallReturnsTo`; with `transfer` `JumpRet` it is `mkJumpReturnsTo`.
+fn Gen.mk_call_returns_to(
+    mut c: Gen, transfer: Transfer, target: u32, conv: Convention, args: fhc.exact.List, ret: u64, ret_off: i32, upd_frame: i32, extra: fhc.exact.List
+) {
+    let (size, regs) = c.copy_out(conv, transfer, .Young { block: ret }, args, upd_frame, extra)
+    c.to_call(target, ret, upd_frame, ret_off, size, regs)
+}
+
+/// `emit =<< mkCall ..`. `results` is a range of `Group.locals`.
+fn Gen.mk_call(mut c: Gen, target: u32, conv: Convention, ret_conv: Convention, results: fhc.exact.List, args: fhc.exact.List, upd_frame: i32) {
+    let none = fhc.exact.List {}
+    let k = c.unique()
+    let in_ = c.arguments(ret_conv, results, none)
+    c.mk_call_returns_to(.Call, target, conv, args, k, in_.size, upd_frame, none)
+    c.mk_label(k)
+    c.copy_in(.Young { block: k }, in_, results, none)
+}
+
+// ---- Procedures ----
+
+/// `emitProcWithStackFrame`: a procedure that starts with its arguments, a range of `Group.locals`.
+fn Gen.emit_proc_with_convention(mut c: Gen, conv: Convention, info: Option<fhc.exact.cmm.InfoTable>, label: fhc.exact.cmm.Label, args: fhc.exact.List, body: Code) {
+    let none = fhc.exact.List {}
+    let in_ = c.arguments(conv, args, none)
+    let live = c.argument_regs(in_)
+    let before = c.start()
+    c.copy_in(.Old, in_, args, none)
+    c.append(body)
+    let code = c.finish(before)
+    c.emit_proc(info, label, live, code, in_.size)
+}
+
+/// `emitProc`
+fn Gen.emit_proc(mut c: Gen, info: Option<fhc.exact.cmm.InfoTable>, label: fhc.exact.cmm.Label, live: fhc.exact.List, code: Code, arg_space: i32) {
+    let entry = c.unique()
+    let graph = c.flatten(entry, code)
+    let from = c.g.infos.len()
+    if info is .Some(table) { c.g.infos.push(fhc.exact.cmm.ProcInfo { block: entry, table }) }
+    let infos = list_since(from, c.g.infos.len())
+    c.emit_decl(.Proc { infos, arg_space, do_layout: true, label, live, graph })
+}
+
+/// A block that `flatten` hasn't finished: its label, and where its statements start in `Gen.open`. `id` is 0 after the end of
+/// a block.
+@derive(Copy)
+struct OpenBlock { id: u64, from: u64 }
+
+/// `flattenCmmAGraph`: the blocks of a procedure in the order in which GHC writes them, and the uniques it looks at meanwhile.
+///
+/// The latter needs some care, because the lists are lazy. Take one list, from `getCode` or of a whole procedure, and in it the runs
+/// of consecutive items that were added with `appOL`:
+/// - When GHC evaluates the list, it evaluates the run at its end, if the last item belongs to one: all items of the run, first to last.
+///   That is when it looks at the types of arguments, for example. An item that is a list itself is evaluated in the same way.
+/// - When GHC goes through the list (`fromOL`), it evaluates all its runs, last to first, before it gets the first item.
+/// It looks at a block's label when the block is finished and goes into the map of blocks (`addBlock`).
+fn Gen.flatten(mut c: Gen, entry: u64, code: Code) -> fhc.exact.cmm.Graph {
+    let first_block = c.g.blocks.len()
+    let first_look = c.g.looks.len()
+    c.open.clear()
+    let b = OpenBlock { id: entry, from: 0 }
+    // `blockConcat` asks for the entry's label before it asks for the blocks.
+    c.g.looks.push(entry)
+    c.walk_list(code.last, false)
+    while true {
+        let at = c.walk.pop() ?? END
+        if at == END || at == 0 {
+            // `flatten1 []`: the end of the procedure or of a `CgFork`.
+            if b.id != 0 { c.close_block(b, .Branch { to: b.id }) }
+            if at == END { break }
+            b = c.outer.pop() ?? b
+            continue
+        }
+        match c.cells[at.to_u64()].what {
+            .Nothing | .Look { .. } => {}
+            .Middle { node } => if b.id != 0 { c.open.push(node) }
+            .Compared { node } => if b.id != 0 && !assigns_itself(c.g, node) { c.open.push(node) }
+            .Last { last } => {
+                if b.id != 0 { c.close_block(b, c.lasts[last.to_u64()]) }
+                b.id = 0
+            }
+            .Label { id } => {
+                if b.id != 0 { c.close_block(b, .Branch { to: id }) }
+                b = OpenBlock { id, from: c.open.len() }
+            }
+            .Fork { id, code: inner } => {
+                c.outer.push(b)
+                c.walk.push(0)
+                b = OpenBlock { id, from: c.open.len() }
+                c.walk_list(inner.last, false)
+            }
+            .Nested { code: inner } => c.walk_list(inner.last, true)
+        }
+    }
+    fhc.exact.cmm.Graph { entry, blocks: list_since(first_block, c.g.blocks.len()), looks: list_since(first_look, c.g.looks.len()) }
+}
+
+/// What comes instead of a cell when `Gen.walk` is empty.
+const END: u32 = std.u32.MAX
+
+/// `fromOL`: puts the items of a list on `walk`, the first on top. `evaluated`: GHC has evaluated the list before.
+fn Gen.walk_list(mut c: Gen, last: u32, evaluated: bool) {
+    let at = last
+    let done = evaluated
+    while at != 0 {
+        if !done { c.evaluate(at) }
+        c.walk.push(at)
+        let cell = c.cells[at.to_u64()]
+        done = cell.appended
+        at = cell.before
+    }
+}
+
+/// What GHC looks at when it evaluates the list up to this item.
+fn Gen.evaluate(mut c: Gen, last: u32) {
+    c.push_run(last)
+    while c.run.len() > 0 {
+        let at = c.run.pop() ?? 0
+        match c.cells[at.to_u64()].what {
+            .Look { unique } => c.g.looks.push(unique)
+            .Compared { node } => c.look_at_assign(node)
+            .Nested { code } => c.push_run(code.last)
+            _ => {}
+        }
+    }
+}
+
+fn Gen.push_run(mut c: Gen, last: u32) {
+    let at = last
+    while at != 0 && c.cells[at.to_u64()].appended {
+        c.run.push(at)
+        at = c.cells[at.to_u64()].before
+    }
+}
+
+/// `mkAssign l r`: looks at `r`, and if it is a register, at `l` too, for the comparison.
+fn Gen.look_at_assign(mut c: Gen, node: fhc.exact.cmm.Node) {
+    if node is .Assign { reg, value } {
+        let e = value
+        while c.g.at(e) is .Load { addr, .. } { e = addr }
+        match c.g.at(e) {
+            .Reg { reg: other } | .RegOff { reg: other, .. } => if other is .Local { reg: r } { c.g.looks.push(r.unique) }
+            .Lit { lit } => if lit is .Block { id } { c.g.looks.push(id) } else if c.g.ask_of(lit) != 0 { c.g.looks.push(c.g.ask_of(lit)) }
+            _ => {}
+        }
+        if c.g.at(value) is .Reg { .. } {
+            if reg is .Local { reg: r } { c.g.looks.push(r.unique) }
+        }
+    }
+}
+
+/// Whether both sides are the same register.
+fn assigns_itself(g: fhc.exact.cmm.Group, node: fhc.exact.cmm.Node) -> bool {
+    if node is .Assign { reg, value } {
+        if g.at(value) is .Reg { reg: other } { return reg.same(other) }
+    }
+    false
+}
+
+fn Gen.close_block(mut c: Gen, b: OpenBlock, last: fhc.exact.cmm.Last) {
+    c.g.looks.push(b.id)
+    let from = c.g.nodes.len()
+    for i in b.from..c.open.len() { c.g.nodes.push(c.open[i]) }
+    c.open.truncate(b.from)
+    c.g.blocks.push(fhc.exact.cmm.Block { id: b.id, middle: list_since(from, c.g.nodes.len()), last })
+}

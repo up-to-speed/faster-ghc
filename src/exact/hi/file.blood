@@ -1,0 +1,351 @@
+/// GHC's interface files: their bytes, and how numbers, strings and names are stored in them.
+///
+/// Files stay as they are, one after the other in `Hi.bytes`. A `HiAt` goes over the bytes of one. What a declaration says is read from there
+/// when something asks for it (`decl.blood`), and only then made into Core data.
+///
+/// Ported from GHC.Utils.Binary and GHC.Iface.Binary.
+namespace fhc.exact.core
+
+/// `hiVersion`
+pub const HI_VERSION: str = "9084"
+
+pub struct Hi {
+    pub bytes: Vec<u8>
+    /// The dictionaries of all files, as `Str` ids, and their symbol tables, as `NameId`s.
+    pub strs: Vec<u32>
+    pub names: Vec<u32>
+    pub files: Vec<HiFile>
+    /// The file of each module, by `ModId` (`set_module_file`), and whether there are files that their module doesn't use now (`HiFile.away`).
+    pub by_module: Map<u32, u32>
+    priv some_away: bool = false
+    /// The modules that this module reaches in two ways, with both of their files (`Store.offer_boot_file`).
+    twofold: Map<u32, HiTwofold>
+    /// Where names are declared (`place`, `set_place`): for a `NameId` an index into `places`, or 0. Only names of files whose tables were read are here.
+    priv place_of: Vec<u32>
+    priv places: Vec<HiPlaceRow>
+    /// The declarations of those files.
+    pub decls: Vec<HiDecl>
+    /// Fingerprints of what names stand for that something asked for already (`mi_hash_fn`), by `NameId`.
+    priv hashes: Map<u32, Fingerprint>
+    /// Unfoldings that nothing asked for yet.
+    pub unfoldings: Vec<HiUnfolding>
+    /// The names of record fields, by constructor and label, and those two by name (`constructor << 32 | label`).
+    priv field_occs: Map<u64, u32>
+    priv field_parts: Map<u32, u64>
+    /// Fixities by `NameId`: those of the modules in which something asked for one, and of GHC.Prim.
+    priv fixities: Map<u32, Fixity>
+    /// GHC.Prim, which has no file, and what it exports.
+    priv prim_module: ModId
+    /// The files that are open, in the order in which that happened.
+    pub opened: Vec<u32>
+    /// What the `TyNode.Later`s of the store will be.
+    pub later: Vec<LaterTy>
+    /// What was read when, if `tracing`.
+    pub events: Vec<HiEvent>
+    pub tracing: bool = false
+    /// The event at which to crash, counted from 1, to see what causes it.
+    pub stop_at: u64 = 0
+    /// For the test that writes declarations again: keeps unfoldings as the files have them, where GHC runs its occurrence analyser over them.
+    pub as_written: bool
+    priv prim_exports: Vec<Avail>
+    /// The module whose `hs-boot` file `add_self_boot` added, and the name under which the store has that file's declarations; 0 if there is none.
+    pub boot_of: ModId = ModId {}
+    pub self_boot: ModId = ModId {}
+    /// The name of the second copy (`own_boot.blood`), and the uniques of the module's own type constructors that are checked already.
+    boot_again: ModId = ModId {}
+    own_known: Set<u64>
+    /// Whether a type constructor of `self_boot` and the one of `boot_of` with the same name count as the same: while the two are compared.
+    pub twins: bool = false
+    /// If this isn't 0, nothing is read of the files before this one (`Store.iface_ahead`). Then `missed` says that something wanted to.
+    frozen: u32 = 0
+    missed: bool = false
+
+    // What `forget` needs (reuse.blood).
+    priv kept: HiKept = HiKept {}
+    /// The files whose tables were read since `keep`, and the modules that got a file, with the file they had before.
+    priv new_tables: Vec<u32>
+    priv new_modules: Vec<(u32, Option<u32>)>
+}
+
+/// The file of a module proper, and that of its `hs-boot` file.
+@derive(Copy)
+struct HiTwofold { proper: u32, boot: u32 }
+
+/// The place of a name's declaration, and the row that the name had before.
+@derive(Copy)
+priv struct HiPlaceRow { name: u32, before: u32, place: HiPlace }
+
+/// Where a name is declared: in the file that its module has now, if it has two.
+@inline
+pub fn Hi.place(h: Hi, name: u32) -> Option<HiPlace> {
+    let row = if name.to_u64() < h.place_of.len() { h.place_of[name.to_u64()] } else { 0 }
+    if h.some_away { while row != 0 && h.files[h.places[row.to_u64()].place.file.to_u64()].away { row = h.places[row.to_u64()].before } }
+    if row == 0 { .None } else { .Some(h.places[row.to_u64()].place) }
+}
+
+/// Makes this a module's file from now on, or lets it have none.
+fn Hi.set_module_file(mut h: Hi, module_: u32, file: Option<u32>) {
+    if h.by_module.get_cloned(module_) is .Some(old) {
+        h.files[old.to_u64()].away = true
+        h.some_away = true
+    }
+    match file {
+        .Some(new) => {
+            h.files[new.to_u64()].away = false
+            h.by_module.insert(module_, new)
+        }
+        .None => { let _ = h.by_module.remove(module_) }
+    }
+}
+
+fn Hi.set_place(mut h: Hi, name: u32, place: HiPlace) {
+    while h.place_of.len() <= name.to_u64() { h.place_of.push(0) }
+    h.places.push(HiPlaceRow { name, before: h.place_of[name.to_u64()], place })
+    h.place_of[name.to_u64()] = (h.places.len() - 1).to_u32()
+}
+
+/// A place in a file, with where that file and its tables start.
+@derive(Copy)
+pub struct HiAt {
+    pub at: u32
+    pub start: u32
+    pub strs: u32
+    pub names: u32
+    /// Something was wrong: what follows is nonsense.
+    pub bad: bool = false
+}
+
+pub fn Hi.new() -> Hi {
+    Hi {
+        bytes: [], strs: [], names: [], files: [], by_module: Map.new(), twofold: Map.new(), own_known: Set.new(), place_of: [], places: [HiPlaceRow { name: 0, before: 0, place: HiPlace { file: 0, at: 0 } }], decls: []
+        hashes: Map.new(), unfoldings: [], field_occs: Map.new(), field_parts: Map.new(), fixities: Map.new(), prim_module: ModId {}, opened: [], later: [], events: []
+        as_written: false, prim_exports: [], new_tables: [], new_modules: []
+    }
+}
+
+// ---- Numbers ----
+
+@inline
+fn Hi.byte(h: Hi, mut r: HiAt) -> u8 {
+    let x = h.bytes[r.at.to_u64()]
+    r.at += 1
+    x
+}
+
+fn Hi.bool(h: Hi, mut r: HiAt) -> bool { h.byte(mut r) != 0 }
+
+/// `getULEB128`: `Word16` to `Word64`, `Char`.
+@inline
+fn Hi.word(h: Hi, mut r: HiAt) -> u64 {
+    let b = h.bytes[r.at.to_u64()]
+    r.at += 1
+    if b < 0x80 { return b.to_u64() }
+    let x = (b & 0x7f).to_u64()
+    let shift = 7u64
+    while b >= 0x80 {
+        b = h.bytes[r.at.to_u64()]
+        r.at += 1
+        if shift < 64 { x = x | ((b & 0x7f).to_u64() << shift) }
+        shift += 7
+    }
+    x
+}
+
+/// `getSLEB128`: `Int16` to `Int64`, `Int`.
+fn Hi.int(h: Hi, mut r: HiAt) -> i64 {
+    let x = 0u64
+    let shift = 0u64
+    let b = 0x80u8
+    while b >= 0x80 {
+        b = h.bytes[r.at.to_u64()]
+        r.at += 1
+        if shift < 64 { x = x | ((b & 0x7f).to_u64() << shift) }
+        shift += 7
+    }
+    if b & 0x40 != 0 && shift < 64 { x = x | (std.u64.MAX << shift) }
+    x.to_i64()
+}
+
+/// The length of a list.
+fn Hi.count(h: Hi, mut r: HiAt) -> u32 {
+    let n = h.int(mut r)
+    if n >= 0 && n <= h.bytes.len().to_i64() { return n.to_u32() }
+    r.bad = true
+    0
+}
+
+/// `Bin a`: a place in the file.
+fn Hi.pointer(h: Hi, mut r: HiAt) -> u32 { r.start + h.fixed32(mut r) }
+
+/// `FixedLengthEncoding Word32`
+fn Hi.fixed32(h: Hi, mut r: HiAt) -> u32 {
+    let at = r.at.to_u64()
+    r.at += 4
+    (h.bytes[at].to_u32() << 24 | h.bytes[at + 1].to_u32() << 16 | h.bytes[at + 2].to_u32() << 8 | h.bytes[at + 3].to_u32())
+}
+
+/// `lazyGet`, without looking at the value: where it starts. Goes on behind it.
+fn Hi.lazy(h: Hi, mut r: HiAt) -> HiAt {
+    let end = h.pointer(mut r)
+    let start = r
+    r.at = end
+    start
+}
+
+fn Hi.fingerprint(h: Hi, mut r: HiAt) -> Fingerprint { Fingerprint { a: h.word(mut r), b: h.word(mut r) } }
+
+/// `Fingerprint`: an MD5 sum.
+@derive(Copy, Eq)
+pub struct Fingerprint { pub a: u64 = 0, pub b: u64 = 0 }
+
+// ---- Strings and names ----
+
+/// `FastString`
+fn Hi.fs(h: Hi, mut r: HiAt) -> Str { Str { id: h.strs[r.strs.to_u64() + h.word(mut r)] } }
+
+/// `String`: a list of characters, here as UTF-8.
+fn Hi.string(h: Hi, mut r: HiAt) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..h.count(mut r) { push_utf8(mut out, h.word(mut r).to_u32()) }
+    out
+}
+
+fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xc0 | c >> 6).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | c >> 12).to_u8())
+        out.push((0x80 | c >> 6 & 0x3f).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    } else {
+        out.push((0xf0 | c >> 18).to_u8())
+        out.push((0x80 | c >> 12 & 0x3f).to_u8())
+        out.push((0x80 | c >> 6 & 0x3f).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    }
+}
+
+/// `getSymtabName`: a name of the symbol table, or one that GHC knows by its unique.
+fn Store.hi_name(mut s: Store, mut r: HiAt) -> NameId {
+    let i = s.hi.word(mut r)
+    if i & 0x8000_0000 == 0 { return NameId { id: s.hi.names[r.names.to_u64() + i] } }
+    let known = s.known_name(known_unique(i))
+    if known.id == 0 { r.bad = true }
+    if s.hi.boot_of.id != 0 { s.copied_name(known, r.names) } else { known }
+}
+
+/// `putName` stores the unique of a name that GHC knows in 30 bits.
+fn known_unique(i: u64) -> u64 { (i >> 22 & 0xff) << 56 | i & 0x3f_ffff }
+
+// ---- Skipping ----
+
+@inline
+fn Hi.skip_number(h: Hi, mut r: HiAt) {
+    while h.bytes[r.at.to_u64()] >= 0x80 { r.at += 1 }
+    r.at += 1
+}
+
+fn Hi.skip_integer(h: Hi, mut r: HiAt) {
+    if h.byte(mut r) == 0 { h.skip_number(mut r) } else {
+        let n = h.count(mut r)
+        r.at += n
+    }
+}
+
+fn Hi.skip_bytes(h: Hi, mut r: HiAt) {
+    let n = h.count(mut r)
+    r.at += n
+}
+
+/// A list whose items are a byte each, such as roles.
+fn Hi.skip_roles(h: Hi, mut r: HiAt) {
+    let n = h.count(mut r)
+    r.at += n
+}
+
+fn Hi.skip_lazy(h: Hi, mut r: HiAt) { r.at = h.pointer(mut r) }
+
+/// A tag that no variant of the type has.
+@cold
+fn HiAt.unknown(mut r: HiAt, _type: str) { r.bad = true }
+
+// ---- Showing ----
+
+/// A new line for an item of a list, `d` levels deep.
+fn hi_line(mut o: Vec<u8>, d: u32) {
+    o.push('\n')
+    for _ in 0..d { o.push_str("  ") }
+}
+
+fn Hi.enter_lazy(h: Hi, mut r: HiAt) { let _ = h.pointer(mut r) }
+
+fn Hi.show_byte(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) { o.push_u64(h.byte(mut r).to_u64()) }
+
+fn Hi.show_bool(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) { o.push_str(if h.byte(mut r) == 0 { "False" } else { "True" }) }
+
+fn Hi.show_int(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) { push_i64(mut o, h.int(mut r)) }
+
+fn push_i64(mut o: Vec<u8>, x: i64) {
+    if x < 0 {
+        o.push('-')
+        o.push_u64((~x).to_u64() + 1)
+    } else { o.push_u64(x.to_u64()) }
+}
+
+fn Hi.show_word(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) {
+    let x = h.word(mut r)
+    for i in 0..16u64 { o.push(hex_digit(x >> (60 - 4 * i) & 15)) }
+}
+
+fn Hi.show_char(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) { push_utf8(mut o, h.word(mut r).to_u32()) }
+
+fn Hi.show_integer(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) {
+    let kind = h.byte(mut r)
+    if kind == 0 { push_i64(mut o, h.int(mut r)) } else {
+        o.push_str(if kind == 1 { "-0x" } else { "0x" })
+        let n = h.count(mut r)
+        for i in 0..n {
+            let x = h.bytes[(r.at + n - 1 - i).to_u64()]
+            o.push(hex_digit((x >> 4).to_u64()))
+            o.push(hex_digit((x & 15).to_u64()))
+        }
+        r.at += n
+    }
+}
+
+fn Hi.show_fs(h: Hi, n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) {
+    o.push('"')
+    o.push_bytes(n.text_of(h.fs(mut r).id))
+    o.push('"')
+}
+
+fn Hi.show_bytes(h: Hi, _n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) {
+    let n = h.count(mut r)
+    o.push('"')
+    for i in 0..n {
+        let b = h.bytes[(r.at + i).to_u64()]
+        if b >= ' ' && b < 0x7f && b != '"' && b != '\\' { o.push(b) } else {
+            o.push('\\')
+            o.push(hex_digit((b >> 4).to_u64()))
+            o.push(hex_digit((b & 15).to_u64()))
+        }
+    }
+    o.push('"')
+    r.at += n
+}
+
+fn Hi.show_name(h: Hi, n: fhc.exact.Names, mut r: HiAt, mut o: Vec<u8>) {
+    let i = h.word(mut r)
+    let id = if i & 0x8000_0000 == 0 { h.names[r.names.to_u64() + i] } else { n.known_name(known_unique(i)) }
+    if id == 0 { return fhc.exact.push_unique(mut o, known_unique(i)) }
+    let name = n.names[id.to_u64()]
+    let m = n.modules[name.module_.to_u64()]
+    o.push_bytes(n.text_of(m.unit))
+    o.push(':')
+    o.push_bytes(n.text_of(m.name))
+    o.push(match name.space { .Var => '.', .Field => '_', .Data => '^', .TyVar => '~', .TcCls => '#' })
+    o.push_bytes(n.text_of(name.occ))
+}
+
+priv fn hex_digit(x: u64) -> u8 { std.text.byte("0123456789abcdef", x) }

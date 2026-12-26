@@ -1,0 +1,217 @@
+/// Turns info tables into the words that precede a block's code.
+///
+/// Ported from GHC.Cmm.Info, GHC.Data.Bitmap and `rtsClosureType` in GHC.Runtime.Heap.Layout. Left out: profiling.
+namespace fhc.exact.cmm
+
+// Closure types, from rts/storage/ClosureTypes.h.
+const CONSTR: u32 = 1
+const CONSTR_1_0: u32 = 2
+const CONSTR_NOCAF: u32 = 7
+const FUN: u32 = 8
+const FUN_1_0: u32 = 9
+const FUN_STATIC: u32 = 14
+const THUNK: u32 = 15
+const THUNK_1_0: u32 = 16
+const THUNK_STATIC: u32 = 21
+const THUNK_SELECTOR: u32 = 22
+const IND_STATIC: u32 = 28
+const RET_SMALL: u32 = 30
+const RET_BIG: u32 = 31
+const BLACKHOLE: u32 = 38
+const STACK: u32 = 53
+
+/// `mAX_SMALL_BITMAP_SIZE`: longer liveness lists don't fit in the info table.
+const MAX_SMALL_BITMAP: u32 = 58
+const BITMAP_BITS_SHIFT: u64 = 6
+
+// ---- Asking about layouts ----
+
+/// `isStaticRep`
+pub fn Group.is_static(g: Group, rep: u32) -> bool {
+    match g.reps[rep.to_u64()] {
+        .Heap { static_, .. } => static_
+        .Rts { rep: inner, .. } => g.is_static(inner)
+        _ => false
+    }
+}
+
+/// `isThunkRep`
+pub fn Group.is_thunk(g: Group, rep: u32) -> bool {
+    if g.reps[rep.to_u64()] is .Heap { kind, .. } { kind is .Thunk | .ThunkSelector { .. } | .BlackHole | .IndStatic } else { false }
+}
+
+/// `isFunRep`
+pub fn Group.is_fun(g: Group, rep: u32) -> bool {
+    if g.reps[rep.to_u64()] is .Heap { kind: .Fun { .. }, .. } { true } else { false }
+}
+
+/// `staticClosureNeedsLink`: whether a static closure has a field that links it to others during garbage collection.
+fn Group.needs_link(g: Group, rep: u32, has_srt: bool) -> bool {
+    if g.reps[rep.to_u64()] is .Heap { ptrs, kind: .Constr { .. }, .. } { return ptrs != 0 }
+    has_srt
+}
+
+/// `rtsClosureType`
+fn closure_type(static_: bool, ptrs: u32, nonptrs: u32, kind: HeapKind) -> u32 {
+    // The types for small closures: _1_0, _0_1, _2_0, _1_1, _0_2.
+    let small: u32 = match (ptrs, nonptrs) {
+        (1, 0) => 0
+        (0, 1) => 1
+        (2, 0) => 2
+        (1, 1) => 3
+        (0, 2) => 4
+        _ => 5
+    }
+    match kind {
+        .Constr { .. } => if small < 5 { CONSTR_1_0 + small } else if ptrs == 0 { CONSTR_NOCAF } else { CONSTR }
+        .Fun { .. } => if static_ { FUN_STATIC } else if small < 5 { FUN_1_0 + small } else { FUN }
+        .Thunk => if static_ { THUNK_STATIC } else if small < 5 { THUNK_1_0 + small } else { THUNK }
+        .ThunkSelector { .. } => THUNK_SELECTOR
+        .BlackHole => BLACKHOLE
+        .IndStatic => IND_STATIC
+    }
+}
+
+// ---- Raw info tables ----
+
+/// `mkInfoTable`: adds a declaration to the group with raw info tables, after the declarations the tables need.
+/// `supply` is the group's.
+pub fn mk_info_table(mut g: Group, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, decl: Decl) {
+    if decl is .Proc { infos, label, live, graph, .. } {
+        let from = g.raw_infos.len().to_u32()
+        for i in infos.from..infos.from + infos.len {
+            let info = g.infos[i.to_u64()]
+            let items = g.info_contents(mut labels, mut uniques, mut supply, info.table)
+            g.raw_infos.push(RawInfo { block: info.block, label: info.table.label, items })
+        }
+        g.decls.push(.RawProc { infos: fhc.exact.List { from, len: infos.len }, label, live, graph })
+    } else {
+        g.decls.push(decl)
+    }
+}
+
+fn small_int(value: u64, width: Width) -> Lit { .Int { value: fhc.exact.Int.of_u64(value), width } }
+
+/// `mkInfoTableContents` and `makeRelativeRefTo`: the table's words, as a range of `statics`.
+fn Group.info_contents(mut g: Group, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, t: InfoTable) -> fhc.exact.List {
+    let rep = g.reps[t.rep.to_u64()]
+    let forced: Option<u32> = .None
+    if rep is .Rts { tag, rep: inner } {
+        forced = .Some(tag)
+        rep = g.reps[inner.to_u64()]
+    }
+    let here = t.label
+    // `mkSRTLit`: arm64 has room for the offset of the SRT in the table itself.
+    let srt: Lit = if t.srt.id == 0 { small_int(0, .W32) } else { .LabelDiffOff { label: t.srt, minus: here, offset: 0, width: .W32 } }
+    let layout = small_int(0, .W64)
+    let type_ = 0u32
+    // `extra_bits`, at most three.
+    let extra: [Lit; 3] = [layout; 3]
+    let extras = 0u64
+    match rep {
+        .Stack { live } => {
+            layout = g.liveness_bits(mut labels, mut uniques, mut supply, live)
+            type_ = if live.len > MAX_SMALL_BITMAP { RET_BIG } else { RET_SMALL }
+        }
+        .Heap { static_, ptrs, nonptrs, kind } => {
+            layout = small_int(ptrs.to_u64() | (nonptrs.to_u64() << 32), .W64)
+            type_ = closure_type(static_, ptrs, nonptrs, kind)
+            match kind {
+                .Constr { tag, text } => {
+                    // `newStringLit`. A description never contains a zero byte.
+                    let string = labels.of(.StringLit { unique: uniques.take(mut supply) })
+                    let items = g.raw_static(.String { text })
+                    g.decls.push(.Data { section: Section { kind: .CString, label: string }, statics: .Raw { label: string, items } })
+                    srt = small_int(tag.to_u64(), .W32)
+                    extra[0] = .Label(string)
+                    extras = 1
+                }
+                .ThunkSelector { offset } => {
+                    srt = small_int(0, .W32)
+                    layout = small_int(offset.to_u64(), .W64)
+                }
+                .Fun { arity, args } => {
+                    match args {
+                        .Spec { kind: k } => {
+                            extra[0] = small_int(k.to_u64() | (arity.to_u64() << 32), .W64)
+                            extras = 1
+                        }
+                        .Gen { live } => {
+                            // ARG_GEN is 0, ARG_GEN_BIG is 1.
+                            let k: u64 = if live.len > MAX_SMALL_BITMAP { 1 } else { 0 }
+                            extra[0] = small_int(k | (arity.to_u64() << 32), .W64)
+                            extra[1] = g.liveness_bits(mut labels, mut uniques, mut supply, live)
+                            extra[2] = .Label(labels.slow_entry(here))
+                            extras = 3
+                        }
+                        .Unknown => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Only a hand-written table for something the runtime system keeps to itself has another layout.
+        .ArrayPtrs { .. } | .SmallArrayPtrs { .. } | .ArrayWords { .. } | .Rts { .. } => {}
+    }
+    if forced is .Some(tag) { type_ = tag }
+
+    let from = g.statics.len().to_u32()
+    while extras > 0 {
+        extras -= 1
+        g.statics.push(.Lit { lit: relative_to(here, extra[extras]) })
+    }
+    g.statics.push(.Lit { lit: relative_to(here, layout) })
+    g.statics.push(.Lit { lit: small_int(type_.to_u64(), .W32) })
+    g.statics.push(.Lit { lit: srt })
+    fhc.exact.List { from, len: g.statics.len().to_u32() - from }
+}
+
+/// A list of one static.
+fn Group.raw_static(mut g: Group, s: Static) -> fhc.exact.List {
+    g.statics.push(s)
+    fhc.exact.List { from: (g.statics.len() - 1).to_u32(), len: 1 }
+}
+
+/// `makeRelativeRefTo`
+fn relative_to(here: Label, lit: Lit) -> Lit {
+    match lit {
+        .Label { label } => .LabelDiffOff { label, minus: here, offset: 0, width: .W64 }
+        .LabelOff { label, offset } => .LabelDiffOff { label, minus: here, offset, width: .W64 }
+        _ => lit
+    }
+}
+
+/// `toSlowEntryLbl`
+fn Labels.slow_entry(mut l: Labels, label: Label) -> Label {
+    match l.info(label) {
+        .Id { name, caf, .. } => l.of(.Id { name, caf, part: .Slow })
+        _ => label
+    }
+}
+
+/// `mkLivenessBits`: the length of a liveness list and its bits in one word, or a label for them.
+fn Group.liveness_bits(mut g: Group, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, live: fhc.exact.List) -> Lit {
+    if live.len <= MAX_SMALL_BITMAP {
+        return small_int(live.len.to_u64() | (g.bitmap(live, 0) << BITMAP_BITS_SHIFT), .W64)
+    }
+    let label = labels.of(.LargeBitmap { unique: uniques.take(mut supply) })
+    let from = g.statics.len().to_u32()
+    g.statics.push(.Lit { lit: small_int(live.len.to_u64(), .W64) })
+    let at = 0u32
+    while at < live.len {
+        let word = g.bitmap(live, at)
+        g.statics.push(.Lit { lit: small_int(word, .W64) })
+        at += 64
+    }
+    let items = fhc.exact.List { from, len: g.statics.len().to_u32() - from }
+    g.decls.push(.Data { section: Section { kind: .ReadOnlyData, label }, statics: .Raw { label, items } })
+    .Label(label)
+}
+
+/// `chunkToBitmap` for the 64 items from `at` on.
+fn Group.bitmap(g: Group, live: fhc.exact.List, at: u32) -> u64 {
+    let bits = 0u64
+    let n = std.num.min(live.len - at, 64)
+    for i in 0..n { if g.words[(live.from + at + i).to_u64()] != 0 { bits = bits | (1u64 << i.to_u64()) } }
+    bits
+}

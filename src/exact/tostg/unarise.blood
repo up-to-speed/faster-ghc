@@ -1,0 +1,758 @@
+/// Takes unboxed tuples and sums apart: afterwards every variable and every argument is one value, and `case` and results use unboxed
+/// tuples only.
+///
+/// The program is changed in place. A stack of steps keeps GHC's order, on which the numbers of new variables depend.
+///
+/// Ported from GHC.Stg.Unarise, and `getCasts` of GHC.Builtin.PrimOps.Casts.
+namespace fhc.exact.tostg
+
+/// `UnariseVal`: what a variable has become.
+@derive(Copy)
+priv enum Value {
+    /// `MultiVal`: these arguments, a range of `m.args`.
+    Multi { args: fhc.exact.List }
+    Unary { arg: fhc.exact.stg.Arg }
+}
+
+/// What is still to do. Results go to the same places of `m.exprs` and `m.alts` unless a step says otherwise.
+@derive(Copy)
+priv enum Step {
+    /// `unariseExpr` of what is at `from`; the result goes to `to`.
+    Expr { from: u32, to: u32 }
+    /// `unariseRhs`, for an entry of `m.rhss`.
+    Rhs { item: u32 }
+    /// `unariseAlts` of the `case` at a place.
+    Alts { at: u32 }
+    /// `unariseAlt`, for an entry of `m.alts`.
+    Alt { alt: u32 }
+    /// `unariseSumAlt`: `args` holds the sum without its tag.
+    SumAlt { alt: u32, args: fhc.exact.List, first: bool }
+    /// GHC evaluates the finished expression at this place.
+    Look { at: u32 }
+}
+
+/// An operation that turns `input` into `var`.
+@derive(Copy)
+priv struct Cast { input: fhc.exact.stg.Arg, step: CastStep, var: u32 }
+
+pub struct Unarise {
+    /// `UnariseEnv`, by names: 1 + index into `values`, or 0. Nothing has to be taken out again when a variable goes out of scope, but the
+    /// parameters of constructors' workers share their names, so a binder forgets what was there.
+    rho: Vec<u32>
+    values: Vec<Value>
+    us: fhc.exact.Supply
+    steps: Vec<Step>
+    casts: Vec<Cast>
+    /// The variables of all casts. GHC looks at some of their numbers late.
+    waiting: Vec<u32>
+    /// Rows of `m.cons` for the unboxed tuples by size, and of `m.vars` for `void#`, for parameters without a value, and for what fills
+    /// unused places of a sum; 0 while there is none.
+    tuples: Vec<u32>
+    void: u32
+    void_param: u32
+    absent: u32
+}
+
+pub fn Unarise.new() -> Unarise {
+    Unarise { rho: [], values: [], us: fhc.exact.Supply.none(), steps: [], casts: [], waiting: [], tuples: [], void: 0, void_param: 0, absent: 0 }
+}
+
+/// `unarise`
+pub fn ToStg.unarise(mut t: ToStg) {
+    t.un.us = t.s.uniques.supply('g')
+    for i in 0..t.m.tops.len() {
+        match t.m.tops[i] {
+            .Bind { bind } => {
+                t.push_rhss(bind)
+                while t.un.steps.len() > 0 {
+                    let step = t.un.steps[t.un.steps.len() - 1]
+                    t.un.steps.truncate(t.un.steps.len() - 1)
+                    match step {
+                        .Expr { from, to } => t.unarise_expr(from, to)
+                        .Rhs { item } => t.unarise_rhs(item)
+                        .Alts { at } => t.unarise_alts(at)
+                        .Alt { alt } => {
+                            t.m.alts[alt.to_u64()].vars = t.binders(t.m.alts[alt.to_u64()].vars, true)
+                            t.push_body(alt)
+                        }
+                        .SumAlt { alt, args, first } => t.unarise_sum_alt(alt, args, first)
+                        .Look { at } => t.look_at_case(at)
+                    }
+                }
+            }
+            .String { .. } => {}
+        }
+    }
+    t.look_at_casts()
+}
+
+/// The right-hand sides of a binding, the first one on top.
+priv fn ToStg.push_rhss(mut t: ToStg, bind: u32) {
+    let l = t.m.binds[bind.to_u64()].items
+    for i in 0..l.len { t.un.steps.push(.Rhs(l.from + l.len - 1 - i)) }
+}
+
+/// The body of an alternative, which GHC evaluates as soon as it is done.
+priv fn ToStg.push_body(mut t: ToStg, alt: u32) {
+    let body = t.m.alts[alt.to_u64()].body
+    t.un.steps.push(.Look(body))
+    t.un.steps.push(.Expr { from: body, to: body })
+}
+
+priv fn ToStg.unarise_rhs(mut t: ToStg, item: u32) {
+    let i = item.to_u64()
+    match t.m.rhss[i].rhs {
+        .Closure { free, update, params, body } => {
+            t.m.rhss[i].rhs = .Closure { free, update, params: t.binders(params, false), body }
+            t.un.steps.push(.Expr { from: body, to: body })
+        }
+        .Con { con, args } => t.m.rhss[i].rhs = .Con { con, args: t.con_args(args) }
+    }
+}
+
+// ---- What variables have become ----
+
+/// `lookupRho`
+priv fn ToStg.value(t: ToStg, var: u32) -> Option<Value> {
+    let name = t.m.vars[var.to_u64()].name.to_u64()
+    if name >= t.un.rho.len() || t.un.rho[name] == 0 { return .None }
+    .Some(t.un.values[(t.un.rho[name] - 1).to_u64()])
+}
+
+/// `extendRho`
+priv fn ToStg.becomes(mut t: ToStg, var: u32, value: Value) {
+    let name = t.m.vars[var.to_u64()].name
+    let _ = entry(mut t.un.rho, name)
+    t.un.values.push(value)
+    t.un.rho[name.to_u64()] = t.un.values.len().to_u32()
+}
+
+/// `typePrimRep` of a variable's type.
+priv fn ToStg.reps_of(t: ToStg, var: u32) -> Vec<fhc.exact.stg.Rep> {
+    let v = t.m.vars[var.to_u64()]
+    if v.multi == 0 { return [v.rep] }
+    let l = t.m.multis[v.multi.to_u64()].reps
+    t.m.reps[l.from.to_u64()..l.from.to_u64() + l.len.to_u64()].to_vec()
+}
+
+priv fn ToStg.is_sum(t: ToStg, var: u32) -> bool {
+    let v = t.m.vars[var.to_u64()]
+    v.multi != 0 && t.m.multis[v.multi.to_u64()].sum
+}
+
+/// A new variable, such as `mkUnarisedId` makes.
+priv fn ToStg.fresh(mut t: ToStg, text: str, unique: u64, rep: fhc.exact.stg.Rep) -> u32 {
+    let occ = t.s.intern(text).id
+    let name = t.s.names.add(fhc.exact.Name { unique, module_: 0, occ, space: .Var, sort: .System })
+    t.add_var(fhc.exact.stg.Var { name, rep }, fhc.exact.core.Var {})
+}
+
+/// `getUniqueM`
+priv fn ToStg.next_unique(mut t: ToStg) -> u64 { t.s.uniques.take(mut t.un.us) }
+
+/// `getUniqueSupplyM`
+priv fn ToStg.next_supply(mut t: ToStg) -> fhc.exact.Supply {
+    let (mine, rest) = t.s.uniques.split(t.un.us)
+    t.un.us = rest
+    mine
+}
+
+/// `unariseConArgBinders` (`fields`), `unariseFunArgBinders`: the variables that a pattern or a function binds instead of these.
+priv fn ToStg.binders(mut t: ToStg, vars: fhc.exact.List, fields: bool) -> fhc.exact.List {
+    let same = true
+    for i in vars.from..vars.from + vars.len {
+        let v = t.m.vars[t.m.words[i.to_u64()].to_u64()]
+        // `extendRhoWithoutValue`
+        if v.name.to_u64() < t.un.rho.len() { t.un.rho[v.name.to_u64()] = 0 }
+        if v.multi != 0 { same = false }
+    }
+    if same { return vars }
+    let base = t.stack.len()
+    for i in vars.from..vars.from + vars.len { t.push_binder(t.m.words[i.to_u64()], fields) }
+    t.pop(base)
+}
+
+/// `unariseArgBinder`: puts the variables that stand for `var` on the stack.
+priv fn ToStg.push_binder(mut t: ToStg, var: u32, field: bool) {
+    let v = t.m.vars[var.to_u64()]
+    if v.multi == 0 {
+        t.stack.push(var)
+        return
+    }
+    let reps = t.reps_of(var)
+    let from = t.stack.len()
+    for r in reps {
+        let new = t.fresh("us", t.next_unique(), r)
+        t.stack.push(new)
+    }
+    t.becomes(var, .Multi(t.vars_as_args(from)))
+    if reps.len() == 0 && !field { t.stack.push(t.void_param()) }
+}
+
+/// The variables on the stack from `from` on, as arguments.
+priv fn ToStg.vars_as_args(mut t: ToStg, from: u64) -> fhc.exact.List {
+    let args = fhc.exact.List { from: t.m.args.len().to_u32(), len: (t.stack.len() - from).to_u32() }
+    for i in from..t.stack.len() { t.m.args.push(.Var(t.stack[i])) }
+    args
+}
+
+/// `voidArgId`, the parameter of a function that takes nothing.
+priv fn ToStg.void_param(mut t: ToStg) -> u32 {
+    if t.un.void_param == 0 {
+        t.un.void_param = t.fresh("void", fhc.exact.builtin.VOID_ARG_ID_KEY, .Void)
+        t.m.vars[t.un.void_param.to_u64()].multi = t.m.multis.len().to_u32()
+        t.m.multis.push(fhc.exact.stg.Multi { sum: false, reps: fhc.exact.List {} })
+    }
+    t.un.void_param
+}
+
+// ---- Arguments ----
+
+/// `voidArg`
+priv fn ToStg.void_arg(mut t: ToStg) -> fhc.exact.stg.Arg {
+    if t.un.void == 0 { t.un.void = t.unit_var(fhc.exact.builtin.VOID_PRIM_ID_KEY, "void#") }
+    .Var(t.un.void)
+}
+
+/// `unariseFunArgs`: a function gets something for every argument.
+priv fn ToStg.fun_args(mut t: ToStg, args: fhc.exact.List) -> fhc.exact.List { t.new_args(args, false) }
+
+/// `unariseConArgs`: void arguments of a constructor go away.
+priv fn ToStg.con_args(mut t: ToStg, args: fhc.exact.List) -> fhc.exact.List { t.new_args(args, true) }
+
+priv fn ToStg.new_args(mut t: ToStg, args: fhc.exact.List, fields: bool) -> fhc.exact.List {
+    let same = true
+    for i in args.from..args.from + args.len {
+        match t.m.args[i.to_u64()] {
+            .Var { id } => if t.value(id) is .Some(_) || (fields && t.m.vars[id.to_u64()].rep is .Void) { same = false }
+            .Lit { lit: .MultiRubbish { .. } } => same = false
+            .Lit { .. } => {}
+        }
+    }
+    if same { return args }
+    let new: Vec<fhc.exact.stg.Arg> = []
+    for i in args.from..args.from + args.len {
+        let a = t.m.args[i.to_u64()]
+        let before = new.len()
+        match a {
+            .Var { id } => match t.value(id) {
+                .Some(.Multi { args: parts }) => for k in parts.from..parts.from + parts.len { new.push(t.m.args[k.to_u64()]) }
+                .Some(.Unary { arg }) => {
+                    new.push(arg)
+                    continue
+                }
+                .None => {
+                    if fields && t.m.vars[id.to_u64()].rep is .Void { continue }
+                    new.push(a)
+                    continue
+                }
+            }
+            .Lit { lit: .MultiRubbish { reps } } => for k in reps.from..reps.from + reps.len { new.push(.Lit(.Rubbish(t.m.reps[k.to_u64()]))) }
+            .Lit { .. } => new.push(a)
+        }
+        if new.len() == before && !fields { new.push(t.void_arg()) }
+    }
+    t.add_args(new)
+}
+
+fn ToStg.add_args(mut t: ToStg, args: [fhc.exact.stg.Arg]) -> fhc.exact.List {
+    let from = t.m.args.len().to_u32()
+    for a in args { t.m.args.push(a) }
+    fhc.exact.List { from, len: args.len().to_u32() }
+}
+
+/// `typePrimRep1 . stgArgType`
+priv fn ToStg.arg_rep(t: ToStg, a: fhc.exact.stg.Arg) -> fhc.exact.stg.Rep { match a { .Var { id } => t.m.vars[id.to_u64()].rep, .Lit { lit } => lit.rep() } }
+
+/// `mkTuple`
+priv fn ToStg.tuple(mut t: ToStg, args: fhc.exact.List) -> fhc.exact.stg.Expr { .ConApp { con: t.tuple_con(args.len), args, slots: fhc.exact.List {} } }
+
+/// `tupleDataCon Unboxed n`: a row of `m.cons`. It is made from names, because nothing else about it matters now.
+priv fn ToStg.tuple_con(mut t: ToStg, n: u32) -> u32 {
+    let made = entry(mut t.un.tuples, n)
+    if made != 0 { return made }
+    let (con, tc) = (fhc.exact.make_unique('8', (3 * n).to_u64()), fhc.exact.make_unique('5', (2 * n).to_u64()))
+    let none = fhc.exact.List {}
+    t.m.tycons.push(fhc.exact.stg.TyCon { name: t.s.known_name(tc).id, size: 1, enumeration: n == 0 })
+    t.m.cons.push(fhc.exact.stg.DataCon {
+        name: t.s.known_name(con).id, worker: t.s.known_name(con + 1).id, tag: 1, tycon: (t.m.tycons.len() - 1).to_u32(), arity: n, fields: none, strict: none
+        kind: .UnboxedTuple
+    })
+    t.un.tuples[n.to_u64()] = (t.m.cons.len() - 1).to_u32()
+    t.un.tuples[n.to_u64()]
+}
+
+// ---- Expressions ----
+
+/// `unariseExpr`
+priv fn ToStg.unarise_expr(mut t: ToStg, from: u32, to: u32) {
+    let e = t.m.exprs[from.to_u64()]
+    match e {
+        .Missing | .Lit { .. } => t.m.exprs[to.to_u64()] = e
+        .App { fun, args } => t.m.exprs[to.to_u64()] = if args.len == 0 {
+            match t.value(fun) {
+                .Some(.Multi { args: parts }) => t.tuple(parts)
+                .Some(.Unary { arg: .Var { id } }) => .App { fun: id, args }
+                .Some(.Unary { arg: .Lit { lit } }) => .Lit(lit)
+                .None => e
+            }
+        } else {
+            let f = match t.value(fun) {
+                .Some(.Unary { arg: .Var { id } }) => id
+                .None => fun
+                _ => {
+                    t.s.panic("unariseExpr - app2")
+                    fun
+                }
+            }
+            .App { fun: f, args: t.fun_args(args) }
+        }
+        .ConApp { con, args, slots } => {
+            if t.m.cons[con.to_u64()].kind is .Ordinary {
+                t.m.exprs[to.to_u64()] = .ConApp { con, args: t.con_args(args), slots }
+                return
+            }
+            let parts = t.unboxed_args(con, args, slots)
+            let inner = t.put_casts(to)
+            t.m.exprs[inner.to_u64()] = t.tuple(parts)
+        }
+        .OpApp { op, args, results, tycon } => t.m.exprs[to.to_u64()] = .OpApp { op, args: t.fun_args(args), results, tycon }
+        .Case { scrut, binder, alts, .. } => {
+            match t.m.exprs[scrut.to_u64()] {
+                .App { fun, args } => if args.len == 0 { match t.value(fun) {
+                    .Some(.Multi { args: parts }) => return t.elim_case(parts, binder, alts, to)
+                    _ => {}
+                } }
+                .ConApp { con, args, slots } => if !(t.m.cons[con.to_u64()].kind is .Ordinary) {
+                    let parts = t.unboxed_args(con, args, slots)
+                    return t.elim_case(parts, binder, alts, t.put_casts(to))
+                }
+                .Lit { lit: .MultiRubbish { reps } } => {
+                    let parts: Vec<fhc.exact.stg.Arg> = []
+                    for k in reps.from..reps.from + reps.len { parts.push(.Lit(.Rubbish(t.m.reps[k.to_u64()]))) }
+                    return t.elim_case(t.add_args(parts), binder, alts, to)
+                }
+                _ => {}
+            }
+            t.m.exprs[to.to_u64()] = e
+            t.un.steps.push(.Alts(to))
+            t.un.steps.push(.Expr { from: scrut, to: scrut })
+        }
+        .Let { bind, body } | .LetNoEscape { bind, body } => {
+            t.m.exprs[to.to_u64()] = e
+            t.un.steps.push(.Expr { from: body, to: body })
+            t.push_rhss(bind)
+        }
+    }
+}
+
+/// `elimCase`: a `case` on a tuple or sum whose parts are there already.
+priv fn ToStg.elim_case(mut t: ToStg, args: fhc.exact.List, binder: u32, alts: fhc.exact.List, to: u32) {
+    t.becomes(binder, .Multi(args))
+    if alts.len == 1 {
+        let a = t.m.alts[alts.from.to_u64()]
+        let place = to
+        if !t.is_sum(binder) {
+            t.tuple_parts(a.vars, args)
+        } else if a.vars.len == 1 {
+            // GHC doesn't leave out the tag here.
+            t.sum_value(t.m.words[a.vars.from.to_u64()], args)
+            place = t.put_casts(to)
+        }
+        t.un.steps.push(.Expr { from: a.body, to: place })
+        return
+    }
+    if !t.is_sum(binder) || args.len == 0 {
+        t.s.panic("elimCase - unhandled case")
+        return
+    }
+    let tag = t.fresh("tag", t.next_unique(), .Int)
+    let scrut = t.m.add(match t.m.args[args.from.to_u64()] { .Var { id } => .App { fun: id, args: fhc.exact.List {} }, .Lit { lit } => .Lit(lit) })
+    t.m.exprs[to.to_u64()] = .Case { scrut, binder: tag, type_: .Prim(.Int), alts }
+    t.push_sum_alts(alts, fhc.exact.List { from: args.from + 1, len: args.len - 1 })
+}
+
+/// `mapTupleIdBinders`: the variables that a pattern gives to the parts of a tuple.
+priv fn ToStg.tuple_parts(mut t: ToStg, vars: fhc.exact.List, args: fhc.exact.List) {
+    let at = args.from
+    for i in vars.from..vars.from + vars.len {
+        let v = t.m.words[i.to_u64()]
+        let n = t.reps_of(v).len().to_u32()
+        t.becomes(v, if n == 1 { .Unary(t.m.args[at.to_u64()]) } else { .Multi(fhc.exact.List { from: at, len: n }) })
+        at += n
+    }
+}
+
+// ---- Alternatives ----
+
+/// `unariseAlts`, for a `case` whose scrutinee is done.
+priv fn ToStg.unarise_alts(mut t: ToStg, at: u32) {
+    let (scrut, binder, type_, alts) = match t.m.exprs[at.to_u64()] { .Case { scrut, binder, type_, alts } => (scrut, binder, type_, alts), _ => return }
+    let n = match type_ { .MultiVal { n } => n, _ => 0 }
+    if !(type_ is .MultiVal { .. }) || t.m.vars[binder.to_u64()].multi == 0 {
+        for i in 0..alts.len { t.un.steps.push(.Alt(alts.from + alts.len - 1 - i)) }
+        return
+    }
+    let first = alts.from.to_u64()
+    let whole = alts.len == 1 && t.m.alts[first].con is .Default
+    if whole {
+        // The binder stands for the whole.
+        let base = t.stack.len()
+        t.push_binder(binder, true)
+        let parts = t.pop(base)
+        t.m.alts[first].con = .Data(t.tuple_con(if t.is_sum(binder) { parts.len } else { n }))
+        t.m.alts[first].vars = parts
+        let body = t.m.alts[first].body
+        if !t.is_sum(binder) { t.un.steps.push(.Look(body)) }
+        t.un.steps.push(.Expr { from: body, to: body })
+        return
+    }
+    if !t.is_sum(binder) {
+        if alts.len != 1 {
+            t.s.panic("unariseExpr: strange multi val alts")
+            return
+        }
+        let parts = t.binders(t.m.alts[first].vars, true)
+        let base = t.stack.len()
+        for i in parts.from..parts.from + parts.len { t.stack.push(t.m.words[i.to_u64()]) }
+        t.becomes(binder, .Multi(t.vars_as_args(base)))
+        t.stack.truncate(base)
+        t.m.alts[first].con = .Data(t.tuple_con(n))
+        t.m.alts[first].vars = parts
+        t.push_body(alts.from)
+        return
+    }
+    let base = t.stack.len()
+    t.push_binder(binder, true)
+    let args = t.vars_as_args(base)
+    let parts = t.pop(base)
+    let tag = t.m.words[parts.from.to_u64()]
+    let of = t.m.add(.App { fun: tag, args: fhc.exact.List {} })
+    let inner = t.m.add(.Case { scrut: of, binder: tag, type_: .Prim(.Int), alts })
+    let new = t.m.alts.len().to_u32()
+    t.m.alts.push(fhc.exact.stg.Alt { con: .Data(t.tuple_con(parts.len)), vars: parts, body: inner })
+    t.m.exprs[at.to_u64()] = .Case { scrut, binder, type_, alts: fhc.exact.List { from: new, len: 1 } }
+    t.push_sum_alts(alts, fhc.exact.List { from: args.from + 1, len: args.len - 1 })
+}
+
+/// `unariseSumAlts`: alternatives for the constructors of a sum become alternatives for its tag. `args` is the rest of the sum.
+priv fn ToStg.push_sum_alts(mut t: ToStg, alts: fhc.exact.List, args: fhc.exact.List) {
+    for i in 0..alts.len { t.un.steps.push(.SumAlt { alt: alts.from + alts.len - 1 - i, args, first: i + 1 == alts.len }) }
+}
+
+/// `unariseSumAlt`, and `mkDefaultLitAlt` for the first one.
+priv fn ToStg.unarise_sum_alt(mut t: ToStg, alt: u32, args: fhc.exact.List, first: bool) {
+    let a = t.m.alts[alt.to_u64()]
+    let (outer, to) = (a.body, a.body)
+    match a.con {
+        .Default => {}
+        .Data { con } => {
+            if a.vars.len != 1 { return t.s.panic("unariseSumAlt2") }
+            t.sum_value(t.m.words[a.vars.from.to_u64()], args)
+            if t.un.casts.len() > 0 {
+                outer = t.m.add(.Missing)
+                to = t.put_casts(outer)
+            }
+            a.con = if first { .Default } else { .Lit(number(.Int, t.m.cons[con.to_u64()].tag)) }
+        }
+        .Lit { .. } => return t.s.panic("unariseSumAlt3")
+    }
+    t.m.alts[alt.to_u64()] = fhc.exact.stg.Alt { con: a.con, vars: fhc.exact.List {}, body: outer }
+    t.un.steps.push(.Expr { from: a.body, to })
+}
+
+priv fn number(kind: fhc.exact.stg.Rep, value: u32) -> fhc.exact.stg.Lit { .Number { kind, value: fhc.exact.Int.of_u64(value.to_u64()) } }
+
+// ---- Sums ----
+
+/// `unariseUbxSumOrTupleArgs`: the values that an unboxed tuple or sum is held in. The casts this needs are left in `casts`.
+priv fn ToStg.unboxed_args(mut t: ToStg, con: u32, args: fhc.exact.List, slots: fhc.exact.List) -> fhc.exact.List {
+    let supply = t.next_supply()
+    let fields = t.con_args(args)
+    if t.m.cons[con.to_u64()].kind is .UnboxedTuple { return fields }
+    // `mkUbxSum`
+    let have: Vec<fhc.exact.core.Slot> = []
+    for i in slots.from..slots.from + slots.len { have.push(fhc.exact.core.Slot.of(t.m.reps[i.to_u64()])) }
+    let layout = t.layout(have, fields)
+    let out: Vec<fhc.exact.stg.Arg> = [.Lit(number(.Int, t.m.cons[con.to_u64()].tag))]
+    for i in 0..have.len() {
+        let k = 0u64
+        while k < layout.len() && layout[k].to_u64() != i { k += 1 }
+        if k == layout.len() {
+            out.push(t.filler(have[i]))
+            continue
+        }
+        let a = t.m.args[fields.from.to_u64() + k]
+        let (from, to) = (t.arg_rep(a), have[i].rep())
+        if from != to {
+            // Nothing looks at the numbers of these variables until the free variable pass does.
+            let (mine, rest) = t.s.uniques.split_later(supply)
+            supply = rest
+            a = t.cast(a, from, to, mine)
+        }
+        out.push(a)
+    }
+    t.add_args(out)
+}
+
+/// `layoutUbxSum`: for each value of a list the slot it goes to.
+priv fn ToStg.layout(mut t: ToStg, slots: [fhc.exact.core.Slot], values: fhc.exact.List) -> Vec<u32> {
+    let needed: Vec<fhc.exact.core.Slot> = []
+    for i in values.from..values.from + values.len { needed.push(fhc.exact.core.Slot.of(t.arg_rep(t.m.args[i.to_u64()]))) }
+    if fhc.exact.core.layout_ubx_sum(slots, needed) is .Some(layout) { return layout }
+    t.s.panic("layoutUbxSum")
+    []
+}
+
+/// `ubxSumRubbishArg`: what a slot holds that the alternative doesn't use.
+priv fn ToStg.filler(mut t: ToStg, slot: fhc.exact.core.Slot) -> fhc.exact.stg.Arg {
+    match slot {
+        .PtrLifted | .PtrUnlifted => {
+            if t.un.absent == 0 { t.un.absent = t.wired_var(fhc.exact.builtin.ABSENT_SUM_FIELD_ERROR_ID_KEY, "GHC.Prim.Panic", "absentSumFieldError", .Lifted) }
+            .Var(t.un.absent)
+        }
+        .Word => .Lit(number(.Word, 0))
+        .Word64 => .Lit(number(.Word64, 0))
+        .Float => .Lit(.Float { bits: 0, zero: true })
+        .Double => .Lit(.Double { bits: 0, zero: true })
+        .Vec { .. } => .Lit(.Rubbish(slot.rep()))
+    }
+}
+
+/// `mapSumIdBinders`: `var`, which a pattern gives to the field of a sum, becomes the values of `args` that hold the field. The casts this needs
+/// are left in `casts`.
+priv fn ToStg.sum_value(mut t: ToStg, var: u32, args: fhc.exact.List) {
+    let supply = t.next_supply()
+    let reps = t.reps_of(var)
+    let (have, needed): (Vec<fhc.exact.core.Slot>, Vec<fhc.exact.core.Slot>) = ([], [])
+    for i in args.from..args.from + args.len {
+        let a = t.m.args[i.to_u64()]
+        match a { .Var { id } => t.look_at(id), _ => {} }
+        have.push(fhc.exact.core.Slot.of(t.arg_rep(a)))
+    }
+    for r in reps { needed.push(fhc.exact.core.Slot.of(r)) }
+    let layout = match fhc.exact.core.layout_ubx_sum(have, needed) {
+        .Some(layout) => layout
+        .None => return t.s.panic("layoutUbxSum")
+    }
+    // One number for each part comes before those for the casts.
+    let supplies: Vec<fhc.exact.Supply> = []
+    for i in layout {
+        match t.m.args[(args.from + i).to_u64()] {
+            .Var { .. } => {
+                let (mine, rest) = t.s.uniques.split(supply)
+                supplies.push(mine)
+                supply = rest
+            }
+            .Lit { .. } => return t.s.panic("mapSumIdBinders: a literal")
+        }
+    }
+    let parts: Vec<fhc.exact.stg.Arg> = []
+    for k in 0..layout.len() {
+        let a = t.m.args[(args.from + layout[k]).to_u64()]
+        parts.push(t.cast(a, t.arg_rep(a), reps[k], supplies[k]))
+    }
+    for c in t.un.casts.clone() { t.look_at(c.var) }
+    t.becomes(var, if parts.len() == 1 { .Unary(parts[0]) } else { .Multi(t.add_args(parts)) })
+}
+
+// ---- Casts ----
+
+/// `getCasts`: the operations that turn a value held as `from` into one held as `to`.
+fn get_casts(from: fhc.exact.stg.Rep, to: fhc.exact.stg.Rep) -> Vec<CastStep> {
+    let out: Vec<CastStep> = []
+    if from == to { return out }
+    if to is .Float { return [CastStep { op: .DoubleToFloatOp, to, any: false }] }
+    if to is .Double { return [CastStep { op: .FloatToDoubleOp, to, any: false }] }
+    let at = from
+    if to is .Addr {
+        if is_word(at) { at = push_sign(mut out, at, at is .Word) }
+        if !(at is .Int) {
+            out.push(CastStep { op: to_machine(at), to: .Int, any: false })
+        }
+        out.push(CastStep { op: .IntToAddrOp, to, any: false })
+        return out
+    }
+    if at is .Addr {
+        out.push(CastStep { op: .AddrToIntOp, to: .Int, any: false })
+        at = .Int
+        if is_word(to) { at = push_sign(mut out, at, true) }
+    } else if is_word(at) != is_word(to) {
+        at = push_sign(mut out, at, false)
+    }
+    if at == to { return out }
+    // Between two sizes a value goes through a whole word.
+    if !(at is .Int | .Word) { out.push(CastStep { op: to_machine(at), to: if is_word(at) { .Word } else { .Int }, any: false }) }
+    if !(to is .Int | .Word) { out.push(CastStep { op: from_machine(to), to, any: true }) }
+    out
+}
+
+/// One operation of `getCasts`. `any` when GHC gives the result a type made from the representation, and not `Int#` or the like.
+@derive(Copy, Eq, Show)
+pub struct CastStep { op: fhc.exact.builtin.PrimOp, to: fhc.exact.stg.Rep, any: bool }
+
+fn is_word(r: fhc.exact.stg.Rep) -> bool { r is .Word | .Word8 | .Word16 | .Word32 | .Word64 }
+
+/// `wordToIntRep`, `intToWordRep`: signed to unsigned or back, at the same size. `known` when GHC names the result's type.
+fn push_sign(mut out: Vec<CastStep>, from: fhc.exact.stg.Rep, known: bool) -> fhc.exact.stg.Rep {
+    let (op, to): (fhc.exact.builtin.PrimOp, fhc.exact.stg.Rep) = match from {
+        .Word => (.WordToIntOp, .Int)
+        .Word8 => (.Word8ToInt8Op, .Int8)
+        .Word16 => (.Word16ToInt16Op, .Int16)
+        .Word32 => (.Word32ToInt32Op, .Int32)
+        .Word64 => (.Word64ToInt64Op, .Int64)
+        .Int8 => (.Int8ToWord8Op, .Word8)
+        .Int16 => (.Int16ToWord16Op, .Word16)
+        .Int32 => (.Int32ToWord32Op, .Word32)
+        .Int64 => (.Int64ToWord64Op, .Word64)
+        _ => (.IntToWordOp, .Word)
+    }
+    out.push(CastStep { op, to, any: !known })
+    to
+}
+
+/// `intToMachineInt`, `wordToMachineWord`
+fn to_machine(from: fhc.exact.stg.Rep) -> fhc.exact.builtin.PrimOp {
+    match from {
+        .Int8 => .Int8ToIntOp
+        .Int16 => .Int16ToIntOp
+        .Int32 => .Int32ToIntOp
+        .Int64 => .Int64ToIntOp
+        .Word8 => .Word8ToWordOp
+        .Word16 => .Word16ToWordOp
+        .Word32 => .Word32ToWordOp
+        _ => .Word64ToWordOp
+    }
+}
+
+/// `intFromMachineInt`, `wordFromMachineWord`
+fn from_machine(to: fhc.exact.stg.Rep) -> fhc.exact.builtin.PrimOp {
+    match to {
+        .Int8 => .IntToInt8Op
+        .Int16 => .IntToInt16Op
+        .Int32 => .IntToInt32Op
+        .Int64 => .IntToInt64Op
+        .Word8 => .WordToWord8Op
+        .Word16 => .WordToWord16Op
+        .Word32 => .WordToWord32Op
+        _ => .WordToWord64Op
+    }
+}
+
+/// Notes the casts that turn an argument into one held as `to`. Their variables take their numbers from the right branches of `supply`.
+priv fn ToStg.cast(mut t: ToStg, a: fhc.exact.stg.Arg, from: fhc.exact.stg.Rep, to: fhc.exact.stg.Rep, supply: fhc.exact.Supply) -> fhc.exact.stg.Arg {
+    let input = a
+    let node = supply
+    for step in get_casts(from, to) {
+        let own = node
+        let var = t.fresh("cst_sum", t.s.uniques.take_later(mut own), step.to)
+        let (_, right) = t.s.uniques.split_later(node)
+        node = right
+        t.un.waiting.push(var)
+        t.un.casts.push(Cast { input, step, var })
+        input = .Var(var)
+    }
+    input
+}
+
+/// `castArgRename`: puts the casts noted last around what goes to `to`. Returns the place inside them.
+priv fn ToStg.put_casts(mut t: ToStg, to: u32) -> u32 {
+    let at = to
+    for c in std.mem.take(mut t.un.casts) {
+        let rep = c.step.to
+        let args = t.add_args([c.input])
+        let op = fhc.exact.builtin.PRIM_OPS.len()
+        for i in 0..fhc.exact.builtin.PRIM_OPS.len() { if fhc.exact.builtin.PRIM_OPS[i].op == c.step.op { op = i } }
+        let scrut = t.m.add(.OpApp { op: .Prim(op.to_u32()), args, results: t.reps([rep]), tycon: t.cast_tycon(c.step) })
+        let body = t.m.add(.Missing)
+        t.m.alts.push(fhc.exact.stg.Alt { con: .Default, vars: fhc.exact.List {}, body })
+        t.m.exprs[at.to_u64()] = .Case { scrut, binder: c.var, type_: .Prim(rep), alts: fhc.exact.List { from: (t.m.alts.len() - 1).to_u32(), len: 1 } }
+        at = body
+    }
+    at
+}
+
+/// The type constructor of a cast's result: `primRepToType` makes types of `Any`.
+priv fn ToStg.cast_tycon(mut t: ToStg, step: CastStep) -> u32 {
+    let (key, module_, text) = if step.any { (fhc.exact.builtin.ANY_TYCON_KEY, "GHC.Types", "Any") } else { match step.to {
+        .Int => (fhc.exact.builtin.INT_PRIM_TYCON_KEY, "GHC.Prim", "Int#")
+        .Word => (fhc.exact.builtin.WORD_PRIM_TYCON_KEY, "GHC.Prim", "Word#")
+        .Float => (fhc.exact.builtin.FLOAT_PRIM_TYCON_KEY, "GHC.Prim", "Float#")
+        .Double => (fhc.exact.builtin.DOUBLE_PRIM_TYCON_KEY, "GHC.Prim", "Double#")
+        _ => (fhc.exact.builtin.ADDR_PRIM_TYCON_KEY, "GHC.Prim", "Addr#")
+    } }
+    t.m.tycons.push(fhc.exact.stg.TyCon { name: t.wired_name(key, module_, text, .TcCls), size: 0, enumeration: false })
+    (t.m.tycons.len() - 1).to_u32()
+}
+
+// ---- Numbers that wait ----
+
+/// Gives a variable its number if it has none yet.
+priv fn ToStg.look_at(mut t: ToStg, var: u32) {
+    let name = t.m.vars[var.to_u64()].name.to_u64()
+    let unique = t.s.names.names[name].unique
+    if fhc.exact.is_later(unique) { t.s.names.names[name].unique = t.s.uniques.look(unique) }
+}
+
+/// GHC evaluates this expression: if it is a cast, the cast's variable gets its number.
+priv fn ToStg.look_at_case(mut t: ToStg, at: u32) { match t.m.exprs[at.to_u64()] { .Case { binder, .. } => t.look_at(binder), _ => {} } }
+
+/// What is left waits for the free variable pass. This goes through the program in the order in which that pass evaluates it.
+priv fn ToStg.look_at_casts(mut t: ToStg) {
+    let left = false
+    for v in t.un.waiting { if fhc.exact.is_later(t.s.names.names[t.m.vars[v.to_u64()].name.to_u64()].unique) { left = true } }
+    if !left { return }
+    for i in 0..t.m.tops.len() {
+        match t.m.tops[t.m.tops.len() - 1 - i] {
+            .Bind { bind } => {
+                let l = t.m.binds[bind.to_u64()].items
+                for k in l.from..l.from + l.len { match t.m.rhss[k.to_u64()].rhs { .Closure { body, .. } => t.look_below(body), .Con { .. } => {} } }
+            }
+            .String { .. } => {}
+        }
+    }
+}
+
+/// `exprFVs`, as far as order goes: `top_fvs` is asked for, and `plusUFM` evaluates its second argument first.
+priv fn ToStg.look_below(mut t: ToStg, e: u32) {
+    // An expression comes twice: when the pass first gets to it, and for what is in it.
+    let work: Vec<(u32, bool)> = [(e, false)]
+    while work.len() > 0 {
+        let (at, inside) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if !inside {
+            work.push((at, true))
+            let e = at
+            loop {
+                t.look_at_case(e)
+                match t.m.exprs[e.to_u64()] { .Case { scrut, .. } => e = scrut, _ => break }
+            }
+            continue
+        }
+        match t.m.exprs[at.to_u64()] {
+            .Case { scrut, alts, .. } => {
+                work.push((scrut, true))
+                for i in 0..alts.len { work.push((t.m.alts[(alts.from + alts.len - 1 - i).to_u64()].body, false)) }
+            }
+            .Let { bind, body } | .LetNoEscape { bind, body } => {
+                let l = t.m.binds[bind.to_u64()].items
+                for i in 0..l.len { match t.m.rhss[(l.from + l.len - 1 - i).to_u64()].rhs { .Closure { body: inner, .. } => work.push((inner, false)), .Con { .. } => {} } }
+                work.push((body, false))
+            }
+            _ => {}
+        }
+    }
+}
+
+test "casts go through whole words" {
+    assert get_casts(.Int, .Word) == [CastStep { op: .IntToWordOp, to: .Word, any: true }]
+    assert get_casts(.Word8, .Word) == [CastStep { op: .Word8ToWordOp, to: .Word, any: false }]
+    assert get_casts(.Word64, .Int32) == [
+        CastStep { op: .Word64ToInt64Op, to: .Int64, any: true }, CastStep { op: .Int64ToIntOp, to: .Int, any: false }
+        CastStep { op: .IntToInt32Op, to: .Int32, any: true }
+    ]
+    assert get_casts(.Addr, .Word) == [CastStep { op: .AddrToIntOp, to: .Int, any: false }, CastStep { op: .IntToWordOp, to: .Word, any: false }]
+    assert get_casts(.Word8, .Addr) == [
+        CastStep { op: .Word8ToInt8Op, to: .Int8, any: true }, CastStep { op: .Int8ToIntOp, to: .Int, any: false }, CastStep { op: .IntToAddrOp, to: .Addr, any: false }
+    ]
+}

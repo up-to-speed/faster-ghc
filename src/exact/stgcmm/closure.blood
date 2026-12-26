@@ -1,0 +1,465 @@
+/// What is known about closures: how they are laid out, called and labelled.
+///
+/// Ported from GHC.StgToCmm.{Closure, ArgRep}, the parts of GHC.StgToCmm.Layout about layout, GHC.Runtime.Heap.Layout and
+/// `primRepCmmType` in GHC.Cmm.Utils. Left out: profiling, and eager black holes' labels for it.
+namespace fhc.exact.stgcmm
+
+// ---- Sizes, for 64-bit machines without profiling ----
+
+/// Words in front of a closure's fields (`fixedHdrSizeW`).
+const HEADER_WORDS: i64 = 1
+/// The same for a thunk, which has a word for the lock (`thunkHdrSize`).
+const THUNK_HEADER_WORDS: i64 = 2
+/// `arrWordsHdrSize`, `arrPtrsHdrSize`, `smallArrPtrsHdrSize`, in bytes.
+const ARR_WORDS_HEADER: i64 = 16
+const ARR_PTRS_HEADER: i64 = 24
+const SMALL_ARR_PTRS_HEADER: i64 = 16
+/// `mAX_PTR_TAG`
+const MAX_PTR_TAG: i64 = 7
+/// `pc_MAX_SPEC_SELECTEE_SIZE`
+const MAX_SELECTEE: i64 = 15
+
+// ---- How values are held ----
+
+/// `primRepCmmType`. A void one has none, and nothing asks for it.
+fn rep_type(rep: fhc.exact.stg.Rep) -> fhc.exact.cmm.Type {
+    match rep {
+        .Boxed | .Lifted | .Unlifted => fhc.exact.cmm.gc_word()
+        .Int8 | .Word8 => fhc.exact.cmm.cmm_bits(.W8)
+        .Int16 | .Word16 => fhc.exact.cmm.cmm_bits(.W16)
+        .Int32 | .Word32 => fhc.exact.cmm.cmm_bits(.W32)
+        .Float => fhc.exact.cmm.cmm_float(.W32)
+        .Double => fhc.exact.cmm.cmm_float(.W64)
+        .Vec { lanes, elem } => vec_type(lanes, elem)
+        .Void | .Int64 | .Int | .Word64 | .Word | .Addr => fhc.exact.cmm.b_word()
+    }
+}
+
+/// `vec n (primElemRepCmmType elem)`
+fn vec_type(lanes: u8, elem: u8) -> fhc.exact.cmm.Type {
+    let width: fhc.exact.cmm.Width = match elem {
+        0 | 4 => .W8
+        1 | 5 => .W16
+        2 | 6 | 8 => .W32
+        _ => .W64
+    }
+    fhc.exact.cmm.Type { cat: if elem >= 8 { .Float } else { .Bits }, width, lanes }
+}
+
+/// `primRepForeignHint`
+fn rep_hint(rep: fhc.exact.stg.Rep) -> fhc.exact.cmm.Hint {
+    match rep {
+        .Boxed | .Lifted | .Unlifted | .Addr => .Addr
+        .Int | .Int8 | .Int16 | .Int32 | .Int64 => .Signed
+        _ => .None
+    }
+}
+
+fn is_boxed(rep: fhc.exact.stg.Rep) -> bool { rep is .Boxed | .Lifted | .Unlifted }
+
+/// `primRepSizeB`
+fn rep_bytes(rep: fhc.exact.stg.Rep) -> i64 { if rep is .Void { 0 } else { rep_type(rep).whole_width().bytes().to_i64() } }
+
+/// `ArgRep`: the kinds of arguments that the runtime system's generic application code tells apart.
+@derive(Copy, Eq)
+enum ArgRep { P, N, V, F, D, V16, V32, V64 }
+
+/// `toArgRep`
+fn arg_rep(rep: fhc.exact.stg.Rep) -> ArgRep {
+    match rep {
+        .Void => .V
+        .Boxed | .Lifted | .Unlifted => .P
+        .Float => .F
+        .Double => .D
+        .Vec { .. } => {
+            let bytes = rep_bytes(rep)
+            if bytes == 16 { .V16 } else if bytes == 32 { .V32 } else { .V64 }
+        }
+        _ => .N
+    }
+}
+
+/// `argPrimRep`
+fn Gen.rep_of_arg(c: Gen, arg: fhc.exact.stg.Arg) -> fhc.exact.stg.Rep {
+    match arg {
+        .Var { id } => c.program.vars[id.to_u64()].rep
+        .Lit { lit } => lit.rep()
+    }
+}
+
+// ---- LambdaFormInfo ----
+
+/// `mkLFArgument`
+fn lf_argument(v: fhc.exact.stg.Var) -> fhc.exact.stg.LfInfo {
+    if v.rep is .Lifted { .Unknown { may_be_function: v.may_be_function } } else { .Unlifted }
+}
+
+/// `importedIdLFInfo`
+fn Gen.imported_lf_info(c: Gen, v: fhc.exact.stg.Var) -> fhc.exact.stg.LfInfo {
+    if v.lf != 0 { return c.program.lf_infos[v.lf.to_u64()] }
+    if v.rep_arity > 0 { return .ReEntrant { top: true, arity: v.rep_arity, no_free: true, args: .Unknown } }
+    lf_argument(v)
+}
+
+/// `mkClosureLFInfo`. `free` says whether the closure has free variables that aren't void.
+fn Gen.closure_lf_info(mut c: Gen, var: u32, top: bool, free: bool, update: fhc.exact.stg.Update, params: fhc.exact.List) -> fhc.exact.stg.LfInfo {
+    if params.len == 0 {
+        let may_be_function = c.program.vars[var.to_u64()].may_be_function
+        return .Thunk { top, no_free: !free, updatable: update == .Updatable, form: .NonStandard, may_be_function }
+    }
+    .ReEntrant { top, arity: params.len, no_free: !free, args: c.arg_descr(params) }
+}
+
+/// `mkArgDescr`: a pattern the runtime system knows, or one bit for each word.
+fn Gen.arg_descr(mut c: Gen, params: fhc.exact.List) -> fhc.exact.cmm.ArgDescr {
+    let from = c.g.words.len()
+    let code = 0u32
+    let count = 0u64
+    let plain = true
+    let pointers = true
+    for i in params.from.to_u64()..params.from.to_u64() + params.len.to_u64() {
+        let rep = c.program.vars[c.program.words[i].to_u64()].rep
+        if rep is .Void { continue }
+        count += 1
+        match arg_rep(rep) {
+            .P => {
+                code = code * 2 + 1
+                c.g.words.push(0)
+            }
+            .N => {
+                code = code * 2
+                pointers = false
+                c.g.words.push(1)
+            }
+            _ => {
+                plain = false
+                for _word in 0..rep_bytes(rep).to_u64() / 8 + (if rep is .Float { 1 } else { 0 }) { c.g.words.push(1) }
+            }
+        }
+        if count >= 32 { code = 0 }
+    }
+    let kind = 0u32
+    if count == 0 {
+        kind = ARG_NONE
+    } else if plain && count <= 3 {
+        kind = if count == 1 { ARG_N } else if count == 2 { ARG_NN } else { ARG_NNN }
+        kind += code
+    } else if plain && pointers && count <= 6 {
+        kind = ARG_PPPP + count.to_u32() - 4
+    } else if count == 1 {
+        let rep = c.only_rep(params)
+        kind = match arg_rep(rep) {
+            .F => ARG_F
+            .D => ARG_D
+            .V16 => ARG_V16
+            .V32 => ARG_V16 + 1
+            _ => ARG_V16 + 2
+        }
+    }
+    if kind != 0 {
+        c.g.words.truncate(from)
+        return .Spec { kind }
+    }
+    .Gen { live: list_since(from, c.g.words.len()) }
+}
+
+// The numbers of argument patterns in `rts/storage/FunTypes.h`. `N` and `P` count like binary digits.
+const ARG_NONE: u32 = 3
+const ARG_N: u32 = 4
+const ARG_F: u32 = 6
+const ARG_D: u32 = 7
+const ARG_V16: u32 = 9
+const ARG_NN: u32 = 12
+const ARG_NNN: u32 = 16
+const ARG_PPPP: u32 = 24
+
+/// The rep of the only parameter that isn't void.
+fn Gen.only_rep(c: Gen, params: fhc.exact.List) -> fhc.exact.stg.Rep {
+    for i in params.from.to_u64()..params.from.to_u64() + params.len.to_u64() {
+        let rep = c.program.vars[c.program.words[i].to_u64()].rep
+        if !(rep is .Void) { return rep }
+    }
+    .Void
+}
+
+/// `tagForCon`
+fn Gen.tag_for_con(c: Gen, con: u32) -> i64 { std.num.min(c.program.cons[con.to_u64()].tag.to_i64(), MAX_PTR_TAG) }
+
+/// `lfDynTag`
+fn Gen.tag_of(c: Gen, lf: fhc.exact.stg.LfInfo) -> i64 {
+    match lf {
+        .Con { con } => c.tag_for_con(con)
+        .ReEntrant { arity, .. } => if arity.to_i64() <= MAX_PTR_TAG { arity.to_i64() } else { 0 }
+        _ => 0
+    }
+}
+
+fn is_thunk(lf: fhc.exact.stg.LfInfo) -> bool { lf is .Thunk { .. } }
+
+/// `lfUpdatable`
+fn is_updatable(lf: fhc.exact.stg.LfInfo) -> bool { if lf is .Thunk { updatable, .. } { updatable } else { false } }
+
+/// `nodeMustPointToIt`: whether the closure's code needs its address in `R1`.
+fn node_must_point(lf: fhc.exact.stg.LfInfo) -> bool {
+    match lf {
+        .ReEntrant { top, no_free, .. } => !no_free || !top
+        .Thunk { top, no_free, updatable, form: .NonStandard, .. } => !no_free || !top || updatable
+        .Thunk { .. } | .Con { .. } | .Unknown { .. } => true
+        .Unlifted | .LetNoEscape => false
+    }
+}
+
+// ---- How to call something ----
+
+/// `CallMethod`
+@derive(Copy)
+enum CallMethod {
+    EnterIt
+    /// To a join point or to the start of the function itself.
+    JumpToIt { block: u64, args: fhc.exact.List }
+    ReturnIt
+    /// It is known to be evaluated and tagged.
+    InferedReturnIt
+    SlowCall
+    DirectEntry { label: fhc.exact.cmm.Label, arity: u32 }
+}
+
+/// `getCallMethod`
+fn Gen.call_method(mut c: Gen, var: u32, info: Info, args: u32) -> CallMethod {
+    let v = c.program.vars[var.to_u64()]
+    if c.options.loopification && c.self_loop.name == v.name && c.self_loop.name != 0 && c.self_loop.arity == args {
+        return .JumpToIt { block: c.self_loop.header, args: c.self_loop.args }
+    }
+    if info.lf is .Unknown { .. } | .Thunk { .. } { c.look_at_lf_now(var) }
+    match info.lf {
+        .ReEntrant { arity, .. } => {
+            if args == 0 {
+                .ReturnIt
+            } else if args < arity {
+                .SlowCall
+            } else {
+                .DirectEntry { label: c.info_label(v.name, v.caf), arity }
+            }
+        }
+        .Unlifted | .Con { .. } => .ReturnIt
+        .Thunk { updatable, form, may_be_function, .. } => {
+            if args == 0 && c.is_tagged(v) { return .InferedReturnIt }
+            if may_be_function { return .SlowCall }
+            if updatable || form is .Selector { .. } { return .EnterIt }
+            let label = if form is .Ap { arity } { c.labels.of(.Rts { label: .ApInfo { updatable, arity } }) } else { c.info_label(v.name, v.caf) }
+            .DirectEntry { label, arity: 0 }
+        }
+        .Unknown { may_be_function } => {
+            if args == 0 && c.is_tagged(v) { return .InferedReturnIt }
+            if may_be_function { .SlowCall } else { .EnterIt }
+        }
+        .LetNoEscape => {
+            if info.at is .Join { block, args: regs } { return .JumpToIt { block, args: regs } }
+            c.refuse("a join point without a label")
+            .EnterIt
+        }
+    }
+}
+
+/// GHC needs what is known about a variable's closure, and that needs `mightBeFunTy` for its type.
+fn Gen.look_at_lf_now(mut c: Gen, var: u32) { c.look_now(c.program.vars[var.to_u64()].ask) }
+
+/// `isTaggedSig` of the variable's tag signature.
+fn Gen.is_tagged(c: Gen, v: fhc.exact.stg.Var) -> bool { v.tag != 0 && c.program.tags[v.tag.to_u64()] is .Proper | .Tagged }
+
+// ---- Labels ----
+
+/// `mkInfoTableLabel`, which `enterIdLabel` gives too when info tables are next to the code.
+fn Gen.info_label(mut c: Gen, name: u32, caf: bool) -> fhc.exact.cmm.Label {
+    let external = c.names.names[name.to_u64()].is_external()
+    c.labels.of(.Id { name, caf, part: if external { .InfoTable } else { .LocalInfoTable } })
+}
+
+/// `mkClosureLabel`
+fn Gen.closure_label(mut c: Gen, name: u32, caf: bool) -> fhc.exact.cmm.Label { c.labels.of(.Id { name, caf, part: .Closure }) }
+
+/// `toEntryLbl`, `toSlowEntryLbl`, `toInfoLbl`, `toClosureLbl`, as far as labels of closures' info tables go.
+fn Gen.entry_label(mut c: Gen, info: fhc.exact.cmm.Label) -> fhc.exact.cmm.Label {
+    if c.labels.info(info) is .Id { name, caf, part } {
+        let to: fhc.exact.cmm.IdPart = match part {
+            .LocalInfoTable => .LocalEntry
+            .ConInfoTable => .ConEntry
+            _ => .Entry
+        }
+        return c.labels.of(.Id { name, caf, part: to })
+    }
+    info
+}
+
+/// A label for the runtime system's `text`, as `mkCmmCodeLabel` and its like make them.
+fn Gen.cmm_label(mut c: Gen, text: str, part: fhc.exact.cmm.CmmPart) -> fhc.exact.cmm.Label {
+    let id = c.names.str(std.bytes.of_str(text))
+    c.labels.of(.Cmm { unit: c.facts.rts_unit, extern_: true, text: id, part })
+}
+
+/// `mkLblExpr`
+fn Gen.label_expr(mut c: Gen, label: fhc.exact.cmm.Label) -> u32 { c.g.expr(.Lit { lit: .Label { label } }) }
+
+// ---- Layout ----
+
+/// `ClosureHeader`
+@derive(Copy, Eq)
+enum Header { None, Std, Thunk }
+
+fn Header.words(h: Header) -> i64 {
+    match h {
+        .None => 0
+        .Std => HEADER_WORDS
+        .Thunk => THUNK_HEADER_WORDS
+    }
+}
+
+/// A field of a closure: its place in the list of things to lay out, and its offset in bytes. Padding has no thing.
+@derive(Copy)
+struct Field { thing: u32, offset: i64, padding: i64 = 0 }
+
+/// `mkVirtHeapOffsetsWithPadding`: the fields in the order in which they are laid out, pointers first.
+struct FieldList { words: i64, pointers: i64, fields: Vec<Field> }
+
+fn lay_out(header: Header, reps: [fhc.exact.stg.Rep], padded: bool) -> FieldList {
+    let start = header.words() * 8
+    let fields: Vec<Field> = []
+    let at = 0i64
+    let pointers = 0i64
+    for i in 0..reps.len() {
+        if is_boxed(reps[i]) {
+            fields.push(Field { thing: i.to_u32(), offset: start + at })
+            at += 8
+            pointers += 1
+        }
+    }
+    for i in 0..reps.len() {
+        if is_boxed(reps[i]) || reps[i] is .Void { continue }
+        let size = rep_bytes(reps[i])
+        let align = std.num.min(size, 8)
+        let from = (at + align - 1) / align * align
+        if padded && from != at { fields.push(Field { thing: 0, offset: start + at, padding: from - at }) }
+        fields.push(Field { thing: i.to_u32(), offset: start + from })
+        at = from + size
+    }
+    let words = (at + 7) / 8
+    if padded && words * 8 != at { fields.push(Field { thing: 0, offset: start + at, padding: words * 8 - at }) }
+    FieldList { words, pointers, fields }
+}
+
+/// `mkHeapRep`: with room to spare if the closure would be smaller than the smallest one.
+fn Gen.heap_rep(mut c: Gen, static_: bool, pointers: i64, others: i64, kind: fhc.exact.cmm.HeapKind) -> u32 {
+    let header = if kind is .Constr { .. } | .Fun { .. } { HEADER_WORDS } else { THUNK_HEADER_WORDS }
+    let slop = if static_ { 0 } else { std.num.max(0, HEADER_WORDS + 1 - (header + pointers + others)) }
+    c.rep(.Heap { static_, ptrs: pointers.to_u32(), nonptrs: (others + slop).to_u32(), kind })
+}
+
+fn Gen.rep(mut c: Gen, rep: fhc.exact.cmm.Rep) -> u32 {
+    c.g.reps.push(rep)
+    (c.g.reps.len() - 1).to_u32()
+}
+
+/// `heapClosureSizeW`
+fn Gen.closure_words(c: Gen, rep: u32) -> i64 {
+    match c.g.reps[rep.to_u64()] {
+        .Heap { ptrs, nonptrs, kind, .. } => {
+            let header = if kind is .Constr { .. } | .Fun { .. } { HEADER_WORDS } else { THUNK_HEADER_WORDS }
+            header + ptrs.to_i64() + nonptrs.to_i64()
+        }
+        .ArrayPtrs { ptrs, cards } => 3 + ptrs.to_i64() + cards.to_i64()
+        .SmallArrayPtrs { ptrs } => 2 + ptrs.to_i64()
+        .ArrayWords { words } => 2 + words.to_i64()
+        _ => 0
+    }
+}
+
+/// `ClosureInfo`
+@derive(Copy)
+struct ClosureInfo { var: u32, lf: fhc.exact.stg.LfInfo, label: fhc.exact.cmm.Label, rep: u32, static_: bool }
+
+/// `mkClosureInfo`
+fn Gen.closure_info(mut c: Gen, static_: bool, var: u32, lf: fhc.exact.stg.LfInfo, words: i64, pointers: i64) -> ClosureInfo {
+    let v = c.program.vars[var.to_u64()]
+    let kind: fhc.exact.cmm.HeapKind = match lf {
+        .ReEntrant { arity, args, .. } => .Fun { arity, args }
+        .Thunk { form: .Selector { offset }, .. } => .ThunkSelector { offset }
+        _ => .Thunk
+    }
+    let label = match lf {
+        .Thunk { updatable, form: .Selector { offset }, .. } => c.labels.of(.Rts { label: .SelectorInfo { updatable, offset } })
+        .Thunk { updatable, form: .Ap { arity }, .. } => c.labels.of(.Rts { label: .ApInfo { updatable, arity } })
+        _ => c.info_label(v.name, v.caf)
+    }
+    ClosureInfo { var, lf, label, rep: c.heap_rep(static_, pointers, words - pointers, kind), static_ }
+}
+
+/// `mkCmmInfo`
+fn Gen.info_table(c: Gen, cl: ClosureInfo) -> fhc.exact.cmm.InfoTable {
+    let v = c.program.vars[cl.var.to_u64()]
+    fhc.exact.cmm.InfoTable { label: cl.label, rep: cl.rep, closure: if cl.static_ { v.name } else { 0 }, closure_caf: cl.static_ && v.caf }
+}
+
+/// `mkDataConInfoTable`
+fn Gen.con_info_table(mut c: Gen, con: u32, static_: bool, pointers: i64, others: i64) -> fhc.exact.cmm.InfoTable {
+    let d = c.program.cons[con.to_u64()]
+    let label = c.labels.of(.Id { name: d.name, caf: false, part: .ConInfoTable })
+    let kind: fhc.exact.cmm.HeapKind = .Constr { tag: d.tag - 1, text: c.con_identity(con) }
+    fhc.exact.cmm.InfoTable { label, rep: c.heap_rep(static_, pointers, others, kind) }
+}
+
+/// `dataConIdentity`: `unit:Module.Con`, a string id.
+fn Gen.con_identity(mut c: Gen, con: u32) -> u32 {
+    let known = c.facts.con_text[con.to_u64()]
+    if known != 0 { return known }
+    let name = c.names.names[c.program.cons[con.to_u64()].name.to_u64()]
+    let m = c.names.modules[name.module_.to_u64()]
+    let text: Vec<u8> = []
+    text.push_bytes(c.names.text_of(m.unit))
+    text.push(':')
+    text.push_bytes(c.names.text_of(m.name))
+    text.push('.')
+    text.push_bytes(c.names.text_of(name.occ))
+    let id = c.names.str(text)
+    c.facts.con_text[con.to_u64()] = id
+    id
+}
+
+// ---- Things GHC knows by name ----
+
+/// What the generator looks up once for the whole module.
+struct Facts {
+    /// String id of the runtime system's unit.
+    rts_unit: u32
+    /// For each constructor its `dataConIdentity`, when it was asked for.
+    con_text: Vec<u32>
+    /// The names of the constructors `I#` and `C#`, or 0.
+    int_con: u32
+    char_con: u32
+    /// `unpackCString#` and `unpackCStringUtf8#`, or 0.
+    unpack: u32
+    unpack_utf8: u32
+}
+
+fn Facts.new(mut names: fhc.exact.Names, program: fhc.exact.stg.Module) -> Facts {
+    let unit = names.str(b"ghc-prim")
+    let (i, ch) = (names.str(b"I#"), names.str(b"C#"))
+    let (plain, utf8) = (names.str(b"unpackCString#"), names.str(b"unpackCStringUtf8#"))
+    let types = names.str(b"GHC.Types")
+    let types_module = names.module_id(unit, types)
+    let cstring = names.str(b"GHC.CString")
+    let cstring_module = names.module_id(unit, cstring)
+    let f = Facts {
+        rts_unit: names.str(b"rts"), con_text: Vec.filled<u32>(program.cons.len(), 0), int_con: 0, char_con: 0, unpack: 0, unpack_utf8: 0
+    }
+    for c in program.cons {
+        let n = names.names[c.name.to_u64()]
+        if n.module_ == types_module && n.occ == i { f.int_con = c.name }
+        if n.module_ == types_module && n.occ == ch { f.char_con = c.name }
+    }
+    for v in program.vars {
+        let n = names.names[v.name.to_u64()]
+        if n.module_ == cstring_module && n.occ == plain { f.unpack = v.name }
+        if n.module_ == cstring_module && n.occ == utf8 { f.unpack_utf8 = v.name }
+    }
+    f
+}

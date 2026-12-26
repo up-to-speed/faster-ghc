@@ -1,0 +1,222 @@
+/// Types from interface files that nothing has looked at yet, and the order in which things are read.
+///
+/// GHC reads the main parts of a declaration at once, and each of the others (`forkM`) when something first looks at it. Reading a type also reads the
+/// declarations of all type constructors in it, which may open their interface files. That gives numbers to names, by which GHC sorts some things in the
+/// object file. So the same happens here at the same time.
+///
+/// Ported from GHC.IfaceToCore and GHC.Tc.Utils.Monad (`forkM`).
+namespace fhc.exact.core
+
+/// What a `TyNode.Later` will be.
+@derive(Copy)
+pub enum LaterTy {
+    /// The type at a place in an interface file. `scope` are the variables that can occur in it.
+    Read { file: u32, at: u32, scope: Vars, fork: Fork }
+    /// `dcRepType`, `dataConWrapperType` and `dcOrigResTy`
+    Worker { con: DataCon }
+    WrapperType { con: DataCon }
+    Result { con: DataCon }
+    /// The part of a promoted constructor's kind after the `forall`s
+    PromotedBody { con: DataCon }
+    /// The type of the selector of a superclass or method, by its place in the dictionary.
+    Selector { class_: Class, index: u32 }
+    /// `exprType`, for the type of a `case` (`coreAltsType` in `tcIfaceExpr`)
+    OfExpr { e: Expr }
+    /// The type of an imported function
+    OfId { name: NameId }
+    /// `mkTyConTy` of an imported type constructor
+    TyConTy { name: NameId }
+    /// `snd (tcSplitAppTy ty)`
+    LastArg { ty: Ty }
+    /// `instantiateMethod`: the type of a method at these arguments of its class
+    Method { sel: Var, tys: Tys }
+    /// `mkSpecSigmaTy`
+    Sigma { tvs: Vars, theta: Tys, body: Ty }
+    /// `mkCoerceClassMethEqn`, one side: the type of a method, at these arguments of its class, for an instance with the variables `tvs`
+    Coerced { sel: Var, class_: Class, tvs: Vars, tys: Tys }
+    /// `newTyConInstRhs`: what a newtype at these arguments stands for
+    Inside { tc: TyCon, args: Tys }
+    /// `typeKind`
+    KindOf { ty: Ty }
+    /// Something is looking at it.
+    Busy
+}
+
+/// A part that GHC reads in a `forkM` of its own, and the name with which its trace calls it.
+@derive(Copy)
+pub struct Fork { pub kind: ForkKind, pub name: NameId }
+
+@derive(Copy, Eq)
+pub enum ForkKind { Decl, Con, ConArgs, ClassOp, DefaultType, Superclass, Synonym, Branches, DFun, Axiom, PatSyn, Assoc, Unfolding, Open, Note }
+
+/// A type that `l` describes.
+fn Store.later_ty(mut s: Store, l: LaterTy) -> Ty {
+    let of = s.hi.later.len().to_u32()
+    s.hi.later.push(l)
+    s.add_ty(.Later { of })
+}
+
+/// The type that a `case` with alternatives will have once somebody looks at it: that of its first alternative.
+pub fn Store.later_case_ty(mut s: Store, alts: fhc.exact.List) -> Ty { s.later_ty(.OfExpr { e: s.alts[alts.from.to_u64()].rhs }) }
+
+/// Whether nothing has looked at a type yet.
+pub fn Store.is_later(s: Store, t: Ty) -> bool { s.types[t.id.to_u64()] is .Later { .. } }
+
+/// What a type is, without looking: for showing it. Nothing is there of a type that isn't read yet.
+pub fn Store.seen_ty(s: Store, t: Ty) -> TyNode { match s.types[t.id.to_u64()] { .Later { .. } => .Missing, node => node } }
+
+/// Leaves the type here for later, whose `scope` has everything that is in scope.
+fn Store.hi_type_later(mut s: Store, mut l: IfLcl, scope: Vars, fork: Fork) -> Ty {
+    let at = l.r.at
+    s.hi.skip_iface_type(mut l.r)
+    s.later_ty(.Read { file: l.file, at, scope, fork })
+}
+
+/// The first look at a type.
+@cold
+fn Store.look_at(mut s: Store, t: Ty) -> TyNode {
+    let at = t.id.to_u64()
+    if s.hi.frozen != 0 {
+        s.hi.missed = true
+        return .Missing
+    }
+    if s.types[at] is .Later { of } {
+        let what = s.hi.later[of.to_u64()]
+        s.hi.later[of.to_u64()] = .Busy
+        let new = match what {
+            .Read { file, at: from, scope, fork } => {
+                s.begin_fork(fork)
+                let l = s.hi_at(file, from, scope)
+                let new = s.hi_type(mut l)
+                if l.r.bad { s.panic("a damaged type in the interface of ${s.shown_module(l.module_)}") }
+                new
+            }
+            .Worker { con } => s.data_con_rep_type(con)
+            .WrapperType { con } => s.data_con_wrapper_type(con)
+            .Result { con } => s.data_con_orig_res(con)
+            .PromotedBody { con } => {
+                let d = s.datacon_args(con)
+                let t = d.orig_res
+                for i in 0..d.orig_args.len { t = s.mk_fun_ty(.TT, s.wired.many_ty, s.ty_at(d.orig_args, d.orig_args.len - 1 - i), t) }
+                t
+            }
+            .Selector { class_, index } => s.selector_type(class_, index)
+            .OfExpr { e } => s.expr_type(e)
+            .OfId { name } => s.var_type(s.global_id(name))
+            .TyConTy { name } => match s.thing_of(name) {
+                .Some(.TyCon { tc }) => s.mk_ty_con_ty(tc)
+                _ => {
+                    s.panic("no type constructor ${s.shown_name(name)}")
+                    s.wired.lifted_type_kind
+                }
+            }
+            .LastArg { ty } => match s.split_app_ty(ty) {
+                .Some((_, arg)) => arg
+                .None => {
+                    s.panic("tcSplitAppTy")
+                    s.wired.lifted_type_kind
+                }
+            }
+            .Method { sel, tys } => s.instantiate_method(sel, tys)
+            .Sigma { tvs, theta, body } => s.mk_flagged_sigma_ty(.Specified, tvs, theta, body)
+            .Coerced { sel, class_, tvs, tys } => s.coerced_method_ty(sel, class_, tvs, tys)
+            .Inside { tc, args } => s.new_ty_con_inst_rhs(tc, args)
+            .KindOf { ty } => s.type_kind(ty)
+            .Busy => {
+                s.panic("a type that needs itself")
+                s.wired.lifted_type_kind
+            }
+        }
+        let _ = s.ty(new)
+        s.types[at] = s.types[new.id.to_u64()]
+        s.ty_flags[at] = s.ty_flags[new.id.to_u64()]
+    }
+    s.types[at]
+}
+
+/// A place in an interface file where these variables are in scope.
+fn Store.hi_at(mut s: Store, file: u32, at: u32, scope: Vars) -> IfLcl {
+    let f = s.hi.files[file.to_u64()]
+    let r = f.payload
+    r.at = at
+    let l = IfLcl.new(r, f.module_, file)
+    for i in 0..scope.len { s.hi_extend(mut l, s.var_at(scope, i)) }
+    l
+}
+
+/// For tests: looks at everything in the store that something could look at later. What this reads may bring more; that stays unread.
+pub fn Store.look_at_all(mut s: Store) {
+    s.look_at_late_ids()
+    for id in 1..s.tycons.len().to_u32() {
+        let tc = TyCon { id }
+        if s.tycons[id.to_u64()].details is .Synonym { .. } {
+            s.syn_facts(tc)
+        }
+        if s.tycons[id.to_u64()].details is .Family { .. } {
+            let _ = s.fam_flavour(tc)
+        }
+        if s.tycons[id.to_u64()].details is .Alg { .. } { let _ = s.tc_has_fixed_runtime_rep(tc) }
+    }
+    for i in 0..s.class_ops.len() { let _ = s.is_terminating_op(s.class_ops[i].sel) }
+    for i in 0..s.classes.len() { for k in 0..s.classes[i].superclass_sels.len { let _ = s.is_terminating_op(s.var_at(s.classes[i].superclass_sels, k)) } }
+    for i in 1..s.fam_insts.len() {
+        let con = s.data_fam_inst_rep_ty_con(FamInst { id: i.to_u32() })
+        s.fam_insts[i].rep_tycon = con
+    }
+    for i in 0..s.types.len() { let _ = s.ty(Ty { id: i.to_u32() }) }
+    for i in 0..s.cos.len() { s.look_at_co(Co { id: i.to_u32() }) }
+}
+
+// ---- The order of all this ----
+
+/// Something that happened to an interface file, for comparison with GHC's `-ddump-if-trace`.
+@derive(Copy)
+pub struct HiEvent { pub fork: Fork, pub module_: ModId, pub text: Str = Str {}, pub counter: u64 }
+
+fn Store.begin_fork(mut s: Store, fork: Fork) { if s.hi.tracing { s.note_event(HiEvent { fork, module_: ModId {}, counter: s.uniques.counter }) } }
+
+fn Store.note_opened(mut s: Store, m: ModId) {
+    if s.hi.tracing { s.note_event(HiEvent { fork: Fork { kind: .Open, name: NameId {} }, module_: m, counter: s.uniques.counter }) }
+}
+
+/// `traceTc`, without what GHC prints: that the compiler is at a place where GHC writes this message. With the counter of unique numbers on both sides one finds the
+/// first place where they part.
+pub fn Store.trace_tc(mut s: Store, text: str) {
+    if s.hi.tracing { s.note_event(HiEvent { fork: Fork { kind: .Note, name: NameId {} }, module_: ModId {}, text: s.intern(text), counter: s.uniques.counter }) }
+}
+
+priv fn Store.note_event(mut s: Store, e: HiEvent) {
+    s.hi.events.push(e)
+    // A crash, because a development build then shows how it got here.
+    assert s.hi.events.len() != s.hi.stop_at
+}
+
+pub fn Store.count_events(s: Store) -> u64 { s.hi.events.len() }
+
+/// Adds events again that have been noted before, with their counters moved.
+pub fn Store.repeat_events(mut s: Store, from: u64, len: u64, by: i64) {
+    for i in from..from + len {
+        let e = s.hi.events[i]
+        e.counter = (e.counter.to_i64() + by).to_u64()
+        s.hi.events.push(e)
+    }
+}
+
+/// Makes these events notes without a text.
+pub fn Store.drop_events(mut s: Store, from: u64, len: u64) { for i in from..from + len { s.hi.events[i].fork = Fork { kind: .Note, name: NameId {} } } }
+
+/// One line per event, as `out/events.py` writes GHC's: the counter of unique numbers, what happened, and to what.
+pub fn Store.shown_events(s: Store) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.hi.events {
+        if e.fork.kind is .Note && e.text.id == 0 { continue }
+        let kind = match e.fork.kind {
+            .Decl => "decl", .Con => "con", .ConArgs => "args", .ClassOp => "op", .DefaultType => "dm", .Superclass => "super", .Synonym => "synonym"
+            .Branches => "branches", .DFun => "dfun", .Axiom => "axiom", .PatSyn => "patsyn", .Assoc => "assoc", .Unfolding => "unfolding", .Open => "open"
+            .Note => "note"
+        }
+        let name = if e.fork.kind is .Open { s.shown_module(e.module_) } else if e.fork.kind is .Note { std.text.from_utf8_lossy(s.names.text_of(e.text.id)) } else { std.text.from_utf8_lossy(s.names.text_of(s.occ_fs(e.fork.name).id)) }
+        out.push("${e.counter} $kind $name")
+    }
+    move out
+}

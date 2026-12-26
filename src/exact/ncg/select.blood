@@ -1,0 +1,1112 @@
+/// Instruction selection: from Cmm to arm64 instructions on virtual registers.
+///
+/// The code comes out in GHC's order, and temporaries get their uniques in GHC's order, because the
+/// register allocator's choices depend on both. GHC first makes an expression's code and then picks the
+/// register for the result; here the register is reserved before (`slot`), so that the code can be
+/// written straight away, and gets its unique when GHC would take one (`fill`).
+///
+/// Ported from GHC.CmmToAsm.AArch64.CodeGen, GHC.CmmToAsm.Monad and GHC.CmmToAsm.CPrim.
+namespace fhc.exact.ncg
+
+/// Where a value is. `fixed`: it already was in a register (`Fixed`), so nothing has been written to
+/// the one the caller offered.
+@derive(Copy)
+struct Value { fixed: bool, format: Format, reg: u32 }
+
+/// An argument of a C call: its register, and the range of its code.
+@derive(Copy)
+struct Arg { reg: u32, format: Format, signed: bool, from: u64, len: u64 }
+
+fn any(format: Format, dst: u32) -> Value { Value { fixed: false, format, reg: dst } }
+
+// ---- Types ----
+
+/// `cmmTypeFormat`
+fn Ncg.format(mut n: Ncg, t: fhc.exact.cmm.Type) -> Format {
+    if t.lanes != 0 { n.refuse("vectors need the LLVM code generator") }
+    if t.cat == .Float { if t.width == .W32 { .FF32 } else { .FF64 } } else { n.int_format(t.width) }
+}
+
+/// `intFormat`
+fn Ncg.int_format(mut n: Ncg, w: fhc.exact.cmm.Width) -> Format {
+    match w {
+        .W8 => .II8
+        .W16 => .II16
+        .W32 => .II32
+        .W64 => .II64
+        _ => {
+            n.refuse("an integer of more than 64 bits")
+            .II64
+        }
+    }
+}
+
+/// `floatFormat`
+fn float_format(w: fhc.exact.cmm.Width) -> Format { if w == .W32 { .FF32 } else { .FF64 } }
+
+/// Cmm's width as one of the assembler's.
+fn narrow(w: fhc.exact.cmm.Width) -> fhc.exact.asm.Width {
+    match w {
+        .W8 => .W8
+        .W16 => .W16
+        .W32 => .W32
+        _ => .W64
+    }
+}
+
+/// `opRegWidth`: the width of the register an operation on `w` bits uses.
+fn op_width(w: fhc.exact.cmm.Width) -> fhc.exact.asm.Width { if w == .W64 { .W64 } else { .W32 } }
+
+// ---- Registers ----
+
+/// Reserves a virtual register.
+fn Ncg.slot(mut n: Ncg) -> u32 {
+    n.vregs.push(VReg { unique: 0, float: false })
+    fhc.exact.asm.FIRST_VIRTUAL + (n.vregs.len() - 1).to_u32()
+}
+
+/// Undoes `slot` for a register nobody used, unless another one has been made since.
+fn Ncg.give_back(mut n: Ncg, reg: u32) {
+    let last = n.vregs.len() - 1
+    if reg == fhc.exact.asm.FIRST_VIRTUAL + last.to_u32() { n.vregs.truncate(last) }
+}
+
+/// Gives a reserved register its unique and its class.
+fn Ncg.fill(mut n: Ncg, reg: u32, format: Format) {
+    let unique = n.uniques.take(mut n.supply)
+    n.vregs[(reg - fhc.exact.asm.FIRST_VIRTUAL).to_u64()] = VReg { unique, float: format.is_float() }
+}
+
+/// `getNewRegNat`
+fn Ncg.temp(mut n: Ncg, format: Format) -> u32 {
+    let reg = n.slot()
+    n.fill(reg, format)
+    reg
+}
+
+/// `getRegisterReg`
+fn Ncg.register(mut n: Ncg, reg: fhc.exact.cmm.Reg) -> u32 {
+    match reg {
+        .Local { reg: r } => {
+            let known = n.locals.get(r.unique)
+            if known != NO_REG { return known }
+            let new = n.slot()
+            n.vregs[(new - fhc.exact.asm.FIRST_VIRTUAL).to_u64()] = VReg { unique: r.unique, float: r.type_.is_float() }
+            n.locals.set(r.unique, new)
+            new
+        }
+        .Global { reg: r, .. } => {
+            if real_reg(r) is .Some(number) { return number }
+            n.refuse("an STG register that has no machine register")
+            0
+        }
+    }
+}
+
+/// `getSomeReg`
+fn Ncg.some(mut n: Ncg, e: u32) -> Value {
+    let dst = n.slot()
+    let v = n.eval(e, dst)
+    if v.fixed { n.give_back(dst) } else { n.fill(dst, v.format) }
+    v
+}
+
+/// `getFloatReg`
+fn Ncg.some_float(mut n: Ncg, e: u32) -> Value {
+    let dst = n.slot()
+    let v = n.eval(e, dst)
+    if v.fixed {
+        n.give_back(dst)
+        return v
+    }
+    let format: Format = match v.format {
+        .FF32 | .II32 => .FF32
+        .FF64 | .II64 => .FF64
+        _ => {
+            n.refuse("a small integer where a floating point number should be")
+            .FF64
+        }
+    }
+    n.fill(dst, format)
+    any(format, dst)
+}
+
+fn op(w: fhc.exact.asm.Width, reg: u32) -> fhc.exact.asm.Operand { .Reg { width: w, reg } }
+
+fn imm(value: i64) -> fhc.exact.asm.Operand { .Imm { value } }
+
+fn Ncg.push(mut n: Ncg, i: Ins) { n.ins.push(i) }
+
+// ---- Expressions ----
+
+/// `getRegister`: writes the code for `e`, with its value in `dst` unless it is in a register already.
+fn Ncg.eval(mut n: Ncg, e: u32, dst: u32) -> Value {
+    match n.g.at(e) {
+        .Lit { lit } => n.literal(lit, dst)
+        .Load { addr, type_, .. } => {
+            let format = n.format(type_)
+            let from = n.address_mode(format.width(), addr)
+            n.push(ins2(.Ldr, op(format.width(), dst), from))
+            any(format, dst)
+        }
+        .Reg { reg } => {
+            let format = n.format(reg.type_of())
+            Value { fixed: true, format, reg: n.register(reg) }
+        }
+        .RegOff { reg, offset } => {
+            let w = reg.width()
+            let by = n.g.expr(fhc.exact.cmm.int_lit(offset, w))
+            if fits(fhc.exact.Int.of_i64(offset), 12) {
+                let x = n.g.expr(.Reg { reg })
+                return n.binary(.Add { w }, x, by, dst)
+            }
+            let off = n.some(by).reg
+            let base = n.register(reg)
+            n.push(ins3(.Add, op(narrow(w), dst), op(narrow(w), base), op(narrow(w), off)))
+            let format = n.int_format(w)
+            any(format, dst)
+        }
+        .MachOp { op: o, args } => {
+            let count = args.len
+            let at = args.from.to_u64()
+            if count == 1 { return n.unary(o, n.g.words[at], dst) }
+            if count == 2 { return n.binary(o, n.g.words[at], n.g.words[at + 1], dst) }
+            if count == 3 { return n.ternary(o, n.g.words[at], n.g.words[at + 1], n.g.words[at + 2], dst) }
+            n.refuse("an operation without arguments")
+            any(.II64, dst)
+        }
+        .StackSlot { .. } | .Missing => {
+            n.refuse("a stack slot without a place")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// `isNbitEncodeable`
+fn fits(i: fhc.exact.Int, bits: u32) -> bool {
+    let half = 1i64 << (bits - 1).to_i64()
+    i.fits_i64() && i.to_i64() >= -half && i.to_i64() < half
+}
+
+/// Sixteen of the number's bits.
+fn half(i: u64, which: u64) -> i64 { ((i >> (16 * which)) & 0xFFFF).to_i64() }
+
+/// `mov` and `movk` for the lowest `count` halves of `bits`.
+fn Ncg.halves(mut n: Ncg, w: fhc.exact.asm.Width, dst: u32, bits: u64, count: u64) {
+    n.push(ins2(.Mov, op(w, dst), imm(half(bits, 0))))
+    for i in 1..count {
+        n.push(ins2(.Movk, op(w, dst), .ImmShift { value: half(bits, i).to_i32(), shift: .Lsl, by: (16 * i).to_u8() }))
+    }
+}
+
+fn Ncg.literal(mut n: Ncg, lit: fhc.exact.cmm.Lit, dst: u32) -> Value {
+    match lit {
+        .Int { value, width } => {
+            let format = n.int_format(width)
+            if width is .W8 | .W16 {
+                n.push(ins2(.Mov, op(narrow(width), dst), imm(value.narrow_u(width.bits()).to_i64())))
+            } else if fits(value, 16) && !value.is_negative() {
+                n.push(ins2(.Mov, op(.W16, dst), imm(value.to_i64())))
+            } else if (fits(value, 32) && !value.is_negative()) || width == .W32 {
+                n.halves(.W32, dst, value.lo, 2)
+            } else {
+                n.halves(.W64, dst, value.lo, 4)
+            }
+            any(format, dst)
+        }
+        .Float { bits, zero, width } => {
+            let format = float_format(width)
+            let w = format.width()
+            if width != .W32 && width != .W64 { n.refuse("a floating point literal of this width") }
+            if zero {
+                n.push(ins2(.Mov, op(w, dst), op(w, fhc.exact.asm.ZERO)))
+            } else {
+                let t = n.temp(if w == .W32 { .II32 } else { .II64 })
+                n.halves(w, t, bits, if w == .W32 { 2 } else { 4 })
+                n.push(ins2(.Mov, op(w, dst), op(w, t)))
+            }
+            any(format, dst)
+        }
+        .Label { label } => {
+            let from = n.label_operand(label, 0)
+            n.push(ins2(.Ldr, op(.W64, dst), from))
+            any(.II64, dst)
+        }
+        .LabelOff { label, offset } => {
+            if fits(fhc.exact.Int.of_i64(offset), 12) {
+                let from = n.label_operand(label, offset)
+                n.push(ins2(.Ldr, op(.W64, dst), from))
+                return any(.II64, dst)
+            }
+            let from = n.label_operand(label, 0)
+            let by = n.g.expr(fhc.exact.cmm.int_lit(offset, .W64))
+            let off = n.some(by).reg
+            n.push(ins2(.Ldr, op(.W64, dst), from))
+            n.push(ins3(.Add, op(.W64, dst), op(.W64, dst), op(.W64, off)))
+            any(.II64, dst)
+        }
+        .Vec { .. } | .LabelDiffOff { .. } | .Block { .. } | .HighStackMark => {
+            n.refuse("a literal that can't be in an expression")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// `OpImm (ImmCLbl label)` or, with a distance, `OpImm (ImmIndex label by)`. Foreign labels and the ones
+/// `prepared` has marked go through the global offset table.
+fn Ncg.label_operand(n: Ncg, label: fhc.exact.cmm.Label, by: i64) -> fhc.exact.asm.Operand {
+    let to = n.symbol(label)
+    if to != label || n.labels.is_foreign(label) {
+        return if by == 0 { .Got { label: to.id } } else { .GotOff { label: to.id, by: by.to_i32() } }
+    }
+    if by == 0 { .Label { label: to.id } } else { .LabelOff { label: to.id, by: by.to_i32() } }
+}
+
+/// The label behind a `DynamicLinkerLabel`, whose name it is printed with.
+fn Ncg.symbol(n: Ncg, label: fhc.exact.cmm.Label) -> fhc.exact.cmm.Label {
+    if n.labels.info(label) is .DynamicLinker { base, .. } { base } else { label }
+}
+
+/// An operation with one argument.
+fn Ncg.unary(mut n: Ncg, o: fhc.exact.cmm.MachOp, x: u32, dst: u32) -> Value {
+    let mark = n.ins.len()
+    let r = n.some(x).reg
+    match o {
+        .Not { w } => {
+            let wide = op_width(w)
+            n.push(ins2(.Mvn, op(wide, dst), op(wide, r)))
+            n.truncate(w, dst)
+            let format = n.int_format(w)
+            any(format, dst)
+        }
+        .SNeg { w } => {
+            let wide = op_width(w)
+            let extended = n.sign_extended(w, r)
+            n.push(ins2(.Neg, op(wide, dst), op(wide, extended)))
+            n.truncate(w, dst)
+            let format = n.int_format(w)
+            any(format, dst)
+        }
+        .FNeg { w } => {
+            n.push(ins2(.Neg, op(narrow(w), dst), op(narrow(w), r)))
+            any(float_format(w), dst)
+        }
+        .SFConv { from, to } => {
+            n.push(ins2(.Scvtf, op(narrow(to), dst), op(narrow(from), r)))
+            any(float_format(to), dst)
+        }
+        .FSConv { from, to } => {
+            n.push(ins2(.Fcvtzs, op(narrow(to), dst), op(narrow(from), r)))
+            let format = n.int_format(to)
+            any(format, dst)
+        }
+        .UUConv { from, to } => {
+            let (small, big) = if from < to { (from, to) } else { (to, from) }
+            n.push(ins4(.Ubfm, op(narrow(big), dst), op(narrow(big), r), imm(0), imm(small.bits().to_i64() - 1)))
+            let format = n.int_format(to)
+            any(format, dst)
+        }
+        .SSConv { from, to } => {
+            let (small, big) = if from < to { (from, to) } else { (to, from) }
+            let wide = op_width(big)
+            n.push(ins4(.Sbfm, op(wide, dst), op(wide, r), imm(0), imm(small.bits().to_i64() - 1)))
+            n.truncate_from(wide, to, dst)
+            let format = n.int_format(to)
+            any(format, dst)
+        }
+        .FFConv { from, to } => {
+            n.push(ins2(.Fcvt, op(narrow(to), dst), op(narrow(from), r)))
+            any(float_format(to), dst)
+        }
+        .XXConv { to, .. } => {
+            // GHC makes the argument's code a second time and throws the first away.
+            n.ins.truncate(mark)
+            let v = n.eval(x, dst)
+            let format = n.int_format(to)
+            Value { fixed: v.fixed, format, reg: v.reg }
+        }
+        _ => {
+            n.refuse("an operation the native code generator doesn't know")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// `truncateReg`: clears the bits of `r` above `w`, after an operation that was done on `op_width(w)`.
+fn Ncg.truncate(mut n: Ncg, w: fhc.exact.cmm.Width, r: u32) { n.truncate_from(op_width(w), w, r) }
+
+fn Ncg.truncate_from(mut n: Ncg, wide: fhc.exact.asm.Width, w: fhc.exact.cmm.Width, r: u32) {
+    if wide == .W64 || w == .W32 { return }
+    n.push(ins4(.Ubfm, op(wide, r), op(wide, r), imm(0), imm(w.bits().to_i64() - 1)))
+}
+
+/// `signExtendReg`: the register with the value of `r` as a signed number of `op_width(w)`.
+fn Ncg.sign_extended(mut n: Ncg, w: fhc.exact.cmm.Width, r: u32) -> u32 {
+    if w is .W32 | .W64 { return r }
+    let new = n.temp(.II64)
+    n.push(ins2(if w == .W8 { .Sxtb } else { .Sxth }, op(.W32, new), op(.W32, r)))
+    new
+}
+
+/// The register and the width of `e` if it is just a register.
+fn Ncg.plain_reg(mut n: Ncg, e: u32) -> Option<fhc.exact.asm.Operand> {
+    if n.g.at(e) is .Reg { reg } {
+        let format = n.format(reg.type_of())
+        return .Some(op(format.width(), n.register(reg)))
+    }
+    .None
+}
+
+/// An operation with two arguments.
+fn Ncg.binary(mut n: Ncg, o: fhc.exact.cmm.MachOp, x: u32, y: u32, dst: u32) -> Value {
+    if n.g.at(y) is .Lit { lit: .Int { value, width } } {
+        if n.with_literal(o, x, value, width, dst) is .Some(v) { return v }
+    }
+    match o {
+        .Add { w } => n.integer(false, w, x, y, dst, .Add)
+        .Sub { w } => n.integer(false, w, x, y, dst, .Sub)
+        .Mul { w } => n.integer(true, w, x, y, dst, .Mul)
+        .SQuot { w } => n.integer(true, w, x, y, dst, .Sdiv)
+        .UQuot { w } => {
+            if w is .W8 | .W16 { return n.extended(if w == .W8 { .Uxtb } else { .Uxth }, true, .Udiv, w, x, y, dst) }
+            n.integer(false, w, x, y, dst, .Udiv)
+        }
+        .SRem { w } => n.remainder(true, w, x, y, dst)
+        .URem { w } => n.remainder(false, w, x, y, dst)
+        .SMulMayOflo { w } => n.mul_may_overflow(w, x, y, dst)
+        .Eq { w } => n.equality(w, x, y, dst, .Eq)
+        .Ne { w } => n.equality(w, x, y, dst, .Ne)
+        .SGe { w } => n.comparison(true, w, x, y, dst, .Sge)
+        .SLe { w } => n.comparison(true, w, x, y, dst, .Sle)
+        .SGt { w } => n.comparison(true, w, x, y, dst, .Sgt)
+        .SLt { w } => n.comparison(true, w, x, y, dst, .Slt)
+        .UGe { w } => n.comparison(false, w, x, y, dst, .Uge)
+        .ULe { w } => n.comparison(false, w, x, y, dst, .Ule)
+        .UGt { w } => n.comparison(false, w, x, y, dst, .Ugt)
+        .ULt { w } => n.comparison(false, w, x, y, dst, .Ult)
+        .FAdd { w } => n.floating(w, x, y, dst, .Add)
+        .FSub { w } => n.floating(w, x, y, dst, .Sub)
+        .FMul { w } => n.floating(w, x, y, dst, .Mul)
+        .FQuot { w } => n.floating(w, x, y, dst, .Sdiv)
+        .FEq { w } => n.float_comparison(w, x, y, dst, .Eq)
+        .FNe { w } => n.float_comparison(w, x, y, dst, .Ne)
+        .FGe { w } => n.float_comparison(w, x, y, dst, .Oge)
+        .FLe { w } => n.float_comparison(w, x, y, dst, .Ole)
+        .FGt { w } => n.float_comparison(w, x, y, dst, .Ogt)
+        .FLt { w } => n.float_comparison(w, x, y, dst, .Olt)
+        .And { w } => n.bitwise(w, x, y, dst, .And)
+        .Or { w } => n.bitwise(w, x, y, dst, .Orr)
+        .Xor { w } => n.bitwise(w, x, y, dst, .Eor)
+        .Shl { w } => n.integer(false, w, x, y, dst, .Lsl)
+        // For 8 and 16 bits GHC uses `asr` for the unsigned shift too; the bits above are clear.
+        .UShr { w } => {
+            if w is .W8 | .W16 { return n.extended(if w == .W8 { .Uxtb } else { .Uxth }, false, .Asr, w, x, y, dst) }
+            n.integer(false, w, x, y, dst, .Lsr)
+        }
+        .SShr { w } => {
+            if w is .W8 | .W16 { return n.extended(if w == .W8 { .Sxtb } else { .Sxth }, false, .Asr, w, x, y, dst) }
+            n.integer(true, w, x, y, dst, .Asr)
+        }
+        _ => {
+            n.refuse("an operation the native code generator doesn't know")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// The forms of an operation whose second argument is the number `i`.
+fn Ncg.with_literal(
+    mut n: Ncg, o: fhc.exact.cmm.MachOp, x: u32, i: fhc.exact.Int, lit_width: fhc.exact.cmm.Width, dst: u32
+) -> Option<Value> {
+    match o {
+        .Add { w } | .Sub { w } => {
+            let adds = o is .Add { .. }
+            if i.is_negative() {
+                let y = n.g.expr(.Lit { lit: .Int { value: i.neg(), width: lit_width } })
+                return .Some(n.binary(if adds { .Sub { w } } else { .Add { w } }, x, y, dst))
+            }
+            if i.is_zero() {
+                if n.g.at(x) is .Reg { reg: .Global { .. } } { return .Some(n.eval(x, dst)) }
+                return .None
+            }
+            if !(w is .W32 | .W64) || !i.lt(fhc.exact.Int.of_i64(4096)) { return .None }
+            let r = n.plain_reg(x)?
+            n.push(ins3(if adds { .Add } else { .Sub }, op(narrow(w), dst), r, imm(i.to_i64())))
+            let format = n.int_format(w)
+            .Some(any(format, dst))
+        }
+        .Shl { w } => {
+            if w is .W8 | .W16 || !shifts_by(i, w) { return .None }
+            .Some(n.shifted(.Lsl, w, x, i, dst))
+        }
+        .SShr { w } => {
+            if !shifts_by(i, w) { return .None }
+            .Some(n.shifted(if w is .W8 | .W16 { .Sbfx } else { .Asr }, w, x, i, dst))
+        }
+        .UShr { w } => {
+            if !shifts_by(i, w) { return .None }
+            .Some(n.shifted(if w is .W8 | .W16 { .Ubfx } else { .Lsr }, w, x, i, dst))
+        }
+        .And { w } | .Or { w } => {
+            if !is_bitmask(i) { return .None }
+            let r = n.plain_reg(x)?
+            n.push(ins3(if o is .And { .. } { .And } else { .Orr }, op(narrow(w), dst), r, imm(i.to_i64())))
+            let format = n.int_format(w)
+            .Some(any(format, dst))
+        }
+        _ => .None
+    }
+}
+
+fn shifts_by(i: fhc.exact.Int, w: fhc.exact.cmm.Width) -> bool {
+    !i.is_negative() && i.lt(fhc.exact.Int.of_i64(w.bits().to_i64()))
+}
+
+/// A shift by a constant: a shift instruction, or for 8 and 16 bits one that extracts a bit field.
+fn Ncg.shifted(mut n: Ncg, o: Op, w: fhc.exact.cmm.Width, x: u32, i: fhc.exact.Int, dst: u32) -> Value {
+    let r = n.some(x).reg
+    let (d, a) = (op(narrow(w), dst), op(narrow(w), r))
+    if o is .Sbfx | .Ubfx {
+        n.push(ins4(o, d, a, imm(i.to_i64()), imm(w.bits().to_i64() - i.to_i64())))
+    } else {
+        n.push(ins3(o, d, a, imm(i.to_i64())))
+    }
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+/// `isAArch64Bitmask`: whether the number is a run of ones, repeated every 8, 16, 32 or 64 bits.
+fn is_bitmask(i: fhc.exact.Int) -> bool {
+    if i.hi != 0 || i.lo == 0 || i.lo == std.u64.MAX { return false }
+    let bits = 64u64
+    while bits >= 8 {
+        let part = if bits == 64 { i.lo } else { i.lo & ((1u64 << bits) - 1) }
+        let ones = part.popcount() + part.leading_zeros() + part.trailing_zeros() == 64
+        let whole = part
+        let filled = bits
+        while filled < 64 {
+            whole = whole | whole << filled
+            filled = filled * 2
+        }
+        if part != 0 && ones && whole == i.lo { return true }
+        bits = bits / 2
+    }
+    false
+}
+
+/// Extends the arguments of an operation on 8 or 16 bits in place.
+fn Ncg.extended(mut n: Ncg, extend: Op, both: bool, o: Op, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32) -> Value {
+    let a = op(narrow(w), n.some(x).reg)
+    let b = op(narrow(w), n.some(y).reg)
+    n.push(ins2(extend, a, a))
+    if both { n.push(ins2(extend, b, b)) }
+    n.push(ins3(o, op(narrow(w), dst), a, b))
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+/// The arguments of `intOp`: both in registers, sign-extended if the operation is signed.
+fn Ncg.int_args(mut n: Ncg, signed: bool, w: fhc.exact.cmm.Width, x: u32, y: u32) -> (fhc.exact.asm.Operand, fhc.exact.asm.Operand) {
+    let a = n.some(x)
+    let b = n.some(y)
+    if a.format.is_float() || b.format.is_float() { n.refuse("floating point arguments of an integer operation") }
+    let wide = op_width(w)
+    if !signed { return (op(wide, a.reg), op(wide, b.reg)) }
+    let a_wide = n.sign_extended(w, a.reg)
+    let b_wide = n.sign_extended(w, b.reg)
+    (op(wide, a_wide), op(wide, b_wide))
+}
+
+/// `intOp` with one instruction.
+fn Ncg.integer(mut n: Ncg, signed: bool, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, o: Op) -> Value {
+    let (a, b) = n.int_args(signed, w, x, y)
+    n.push(ins3(o, op(op_width(w), dst), a, b))
+    n.truncate(w, dst)
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+fn Ncg.remainder(mut n: Ncg, signed: bool, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32) -> Value {
+    let format = n.int_format(w)
+    let quotient = op(narrow(w), n.temp(format))
+    let (a, b) = n.int_args(signed, w, x, y)
+    n.push(ins3(if signed { .Sdiv } else { .Udiv }, quotient, a, b))
+    n.push(ins4(.Msub, op(op_width(w), dst), quotient, b, a))
+    n.truncate(w, dst)
+    any(format, dst)
+}
+
+fn Ncg.comparison(
+    mut n: Ncg, signed: bool, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, cond: fhc.exact.asm.Cond
+) -> Value {
+    let (a, b) = n.int_args(signed, w, x, y)
+    n.push(ins2(.Cmp, a, b))
+    n.push(cset(op(op_width(w), dst), cond))
+    n.truncate(w, dst)
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+/// The arguments of `bitOp`.
+fn Ncg.bit_args(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32) -> (fhc.exact.asm.Operand, fhc.exact.asm.Operand) {
+    let a = n.some(x)
+    let b = n.some(y)
+    if a.format.is_float() != b.format.is_float() { n.refuse("a bit operation on a floating point number and an integer") }
+    (op(narrow(w), a.reg), op(narrow(w), b.reg))
+}
+
+fn Ncg.bitwise(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, o: Op) -> Value {
+    let (a, b) = n.bit_args(w, x, y)
+    n.push(ins3(o, op(narrow(w), dst), a, b))
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+fn Ncg.equality(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, cond: fhc.exact.asm.Cond) -> Value {
+    let (a, b) = n.bit_args(w, x, y)
+    n.push(ins2(.Cmp, a, b))
+    n.push(cset(op(narrow(w), dst), cond))
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+/// The arguments of `floatOp` and `floatCond`.
+fn Ncg.float_args(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32) -> (fhc.exact.asm.Operand, fhc.exact.asm.Operand) {
+    let a = n.some_float(x)
+    let b = n.some_float(y)
+    if !a.format.is_float() || !b.format.is_float() { n.refuse("integer arguments of a floating point operation") }
+    (op(narrow(w), a.reg), op(narrow(w), b.reg))
+}
+
+fn Ncg.floating(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, o: Op) -> Value {
+    let (a, b) = n.float_args(w, x, y)
+    n.push(ins3(o, op(narrow(w), dst), a, b))
+    any(float_format(w), dst)
+}
+
+fn Ncg.float_comparison(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32, cond: fhc.exact.asm.Cond) -> Value {
+    let (a, b) = n.float_args(w, x, y)
+    n.push(ins2(.Cmp, a, b))
+    n.push(cset(op(narrow(w), dst), cond))
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+/// `do_mul_may_oflo`
+fn Ncg.mul_may_overflow(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32) -> Value {
+    let a = n.some(x).reg
+    let b = n.some(y).reg
+    if w == .W64 {
+        let lo = n.temp(.II64)
+        let hi = n.temp(.II64)
+        n.push(ins3(.Mul, op(.W64, lo), op(.W64, a), op(.W64, b)))
+        n.push(ins3(.Smulh, op(.W64, hi), op(.W64, a), op(.W64, b)))
+        n.push(ins2(.Cmp, op(.W64, hi), .RegShift { width: .W64, shift: .Asr, by: 63, reg: lo }))
+        n.push(cset(op(.W64, dst), .Ne))
+        return any(.II64, dst)
+    }
+    if w == .W32 {
+        let t1 = n.temp(.II64)
+        let t2 = n.temp(.II64)
+        n.push(ins3(.Smull, op(.W64, t1), op(.W32, a), op(.W32, b)))
+        n.push(ins3(.Asr, op(.W64, t2), op(.W64, t1), imm(31)))
+        n.push(ins2(.Cmp, op(.W32, t2), .RegShift { width: .W32, shift: .Asr, by: 31, reg: t1 }))
+        n.push(cset(op(.W32, dst), .Ne))
+        return any(.II32, dst)
+    }
+    let t1 = n.temp(.II32)
+    let t2 = n.temp(.II32)
+    let extend: Op = if w == .W8 { .Sxtb } else { .Sxth }
+    let bits = w.bits().to_i64()
+    n.push(ins2(extend, op(.W32, t1), op(.W32, a)))
+    n.push(ins2(extend, op(.W32, t2), op(.W32, b)))
+    n.push(ins3(.Mul, op(.W32, t1), op(.W32, t1), op(.W32, t2)))
+    n.push(ins4(.Sbfx, op(.W64, t2), op(.W64, t1), imm(bits - 1), imm(1)))
+    n.push(ins4(.Ubfx, op(.W32, t1), op(.W32, t1), imm(bits), imm(bits)))
+    n.push(ins2(.Cmp, op(.W32, t1), .RegExt { width: .W32, ext: if w == .W8 { .Uxtb } else { .Uxth }, by: 0, reg: t2 }))
+    n.push(cset(op(narrow(w), dst), .Ne))
+    let format = n.int_format(w)
+    any(format, dst)
+}
+
+fn Ncg.ternary(mut n: Ncg, o: fhc.exact.cmm.MachOp, x: u32, y: u32, z: u32, dst: u32) -> Value {
+    if o is .Fma { sign, w } {
+        let a = n.some_float(x).reg
+        let b = n.some_float(y).reg
+        let c = n.some_float(z).reg
+        let i = ins4(.Fma, op(narrow(w), dst), op(narrow(w), a), op(narrow(w), b), op(narrow(w), c))
+        i.sign = match sign {
+            .MAdd => .FmAdd
+            .MSub => .FnmSub
+            .NMAdd => .FmSub
+            .NMSub => .FnmAdd
+        }
+        n.push(i)
+        return any(float_format(w), dst)
+    }
+    n.refuse("an operation the native code generator doesn't know")
+    any(.II64, dst)
+}
+
+/// `getAmode`: the address `e` as an operand of a load or store of `w` bits.
+fn Ncg.address_mode(mut n: Ncg, w: fhc.exact.asm.Width, e: u32) -> fhc.exact.asm.Operand {
+    match n.g.at(e) {
+        .RegOff { reg, offset } => {
+            let near = offset >= -256 && offset <= 255
+            let words = w == .W32 && offset >= 0 && offset <= 16380 && offset % 4 == 0
+            let doubles = w == .W64 && offset >= 0 && offset <= 32760 && offset % 8 == 0
+            if near || words || doubles { return .AddrImm { base: n.register(reg), by: offset.to_i32() } }
+        }
+        .MachOp { op: o, args } => {
+            if o is .Add { .. } | .Sub { .. } {
+                let (x, y) = (n.g.items(args)[0], n.g.items(args)[1])
+                if n.g.at(y) is .Lit { lit: .Int { value, .. } } {
+                    let by = if o is .Add { .. } { value } else { value.neg() }
+                    if by.fits_i64() && by.to_i64() >= -256 && by.to_i64() <= 255 {
+                        return .AddrImm { base: n.some(x).reg, by: by.to_i32() }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    .Addr { base: n.some(e).reg }
+}
+
+fn fhc.exact.Int.to_i32(i: fhc.exact.Int) -> i32 { i.to_i64().to_i32() }
+
+// ---- Statements ----
+
+/// `cmmTopCodeGen` for a procedure: fills `ins`, `blocks` and `vregs`.
+fn Ncg.select(mut n: Ncg, infos: fhc.exact.List, graph: fhc.exact.cmm.Graph) {
+    n.ins.clear()
+    n.blocks.clear()
+    n.block_of.clear()
+    n.vregs.clear()
+    n.locals.clear()
+    let first = graph.blocks.from.to_u64()
+    let count = graph.blocks.len.to_u64()
+    if count == 0 { return }
+    // The entry comes first, the others follow by unique.
+    n.block_of.set(graph.entry, 0)
+    let next = 1u32
+    for i in 0..count {
+        let id = n.g.blocks[first + i].id
+        if id == graph.entry { continue }
+        n.block_of.set(id, next)
+        next += 1
+    }
+    for _i in 0..next { n.blocks.push(Block { from: 0, len: 0, info: 0 }) }
+    for i in 0..infos.len {
+        let at = (infos.from + i).to_u64()
+        let b = n.block_of.get(n.g.raw_infos[at].block)
+        if b != NO_REG { n.blocks[b.to_u64()].info = at.to_u32() + 1 }
+    }
+    // GHC makes a block's code when it needs it, which is in the order of the list.
+    for i in 0..count { if n.g.blocks[first + i].id == graph.entry { n.block(0, n.g.blocks[first + i]) } }
+    for i in 0..count {
+        let b = n.g.blocks[first + i]
+        if b.id != graph.entry { n.block(n.block_of.get(b.id), b) }
+    }
+}
+
+/// `basicBlockCodeGen`
+fn Ncg.block(mut n: Ncg, number: u32, b: fhc.exact.cmm.Block) {
+    let from = n.ins.len()
+    for i in 0..b.middle.len.to_u64() { n.statement(n.g.nodes[b.middle.from.to_u64() + i]) }
+    n.last(b.last)
+    n.blocks[number.to_u64()].from = from.to_u32()
+    n.blocks[number.to_u64()].len = (n.ins.len() - from).to_u32()
+}
+
+/// `cmmStmtConFold`, then `stmtToInstrs`, for a statement in the middle of a block.
+fn Ncg.statement(mut n: Ncg, s: fhc.exact.cmm.Node) {
+    match s {
+        .Comment { .. } | .Tick | .Unwind => {}
+        .Assign { reg, value } => {
+            if reg is .Global { reg: r, .. } && in_table(r) {
+                let addr = n.table_address(r)
+                n.store(addr, value)
+                return
+            }
+            let from = n.prepared(value)
+            if n.g.at(from) is .Reg { reg: r } && r.same(reg) { return }
+            let dst = n.register(reg)
+            let v = n.eval(from, dst)
+            if v.fixed { n.push(ins2(.Mov, op(v.format.width(), dst), op(v.format.width(), v.reg))) }
+        }
+        .Store { addr, value, .. } => n.store(addr, value)
+        .UnsafeCall { target, results, args } => n.call(target, results, args)
+    }
+}
+
+/// `assignMem_IntCode`
+fn Ncg.store(mut n: Ncg, addr: u32, value: u32) {
+    let to = n.prepared(addr)
+    let from = n.prepared(value)
+    let format = n.format(n.g.expr_type(n.labels, from))
+    let r = n.some(from).reg
+    let place = n.address_mode(format.width(), to)
+    n.push(ins2(.Str, op(format.width(), r), place))
+}
+
+/// How a block ends.
+fn Ncg.last(mut n: Ncg, s: fhc.exact.cmm.Last) {
+    match s {
+        .Branch { to } => n.branch(to)
+        .CondBranch { cond, yes, no, .. } => {
+            let e = n.prepared(cond)
+            if n.g.at(e) is .Lit { lit: .Int { value, .. } } {
+                n.branch(if value.is_zero() { no } else { yes })
+                return
+            }
+            n.conditional(e, yes)
+            n.branch(no)
+        }
+        .Switch { on, targets } => n.switch(on, targets)
+        .Call { target, .. } => {
+            let e = n.prepared(target)
+            if n.g.at(e) is .Lit { lit: .Label { label } } {
+                n.push(jump(.J, .Always, .Label { label: n.symbol(label).id }))
+                return
+            }
+            let r = n.some(e).reg
+            n.push(jump(.J, .Always, .Reg { reg: r }))
+        }
+        .ForeignCall { .. } => n.refuse("a safe foreign call that hasn't been taken apart")
+    }
+}
+
+fn Ncg.target(mut n: Ncg, unique: u64) -> fhc.exact.asm.Target {
+    let block = n.block_of.get(unique)
+    if block == NO_REG { n.refuse("a jump to a block that isn't in the procedure") }
+    .Block { block }
+}
+
+fn Ncg.branch(mut n: Ncg, to: u64) { n.push(jump(.B, .Always, n.target(to))) }
+
+/// `genCondJump`
+fn Ncg.conditional(mut n: Ncg, e: u32, yes: u64) {
+    let to = n.target(yes)
+    if n.g.at(e) is .MachOp { op: o, args } {
+        if args.len == 2 {
+            let (x, y) = (n.g.items(args)[0], n.g.items(args)[1])
+            let zero = if n.g.at(y) is .Lit { lit: .Int { value, .. } } { value.is_zero() } else { false }
+            match o {
+                .Eq { w } => if zero { n.jump_if_zero(w, x, .Cbz, to) } else { n.compare_and_jump(w, true, x, y, .Eq, to) }
+                .Ne { w } => if zero { n.jump_if_zero(w, x, .Cbnz, to) } else { n.compare_and_jump(w, true, x, y, .Ne, to) }
+                .SGt { w } => n.compare_and_jump(w, true, x, y, .Sgt, to)
+                .SGe { w } => n.compare_and_jump(w, true, x, y, .Sge, to)
+                .SLt { w } => n.compare_and_jump(w, true, x, y, .Slt, to)
+                .SLe { w } => n.compare_and_jump(w, true, x, y, .Sle, to)
+                .UGt { w } => n.compare_and_jump(w, false, x, y, .Ugt, to)
+                .UGe { w } => n.compare_and_jump(w, false, x, y, .Uge, to)
+                .ULt { w } => n.compare_and_jump(w, false, x, y, .Ult, to)
+                .ULe { w } => n.compare_and_jump(w, false, x, y, .Ule, to)
+                .FEq { w } => n.compare_floats_and_jump(w, x, y, .Eq, to)
+                .FNe { w } => n.compare_floats_and_jump(w, x, y, .Ne, to)
+                .FGt { w } => n.compare_floats_and_jump(w, x, y, .Ogt, to)
+                .FGe { w } => n.compare_floats_and_jump(w, x, y, .Oge, to)
+                .FLt { w } => n.compare_floats_and_jump(w, x, y, .Olt, to)
+                .FLe { w } => n.compare_floats_and_jump(w, x, y, .Ole, to)
+                _ => n.refuse("a condition that isn't a comparison")
+            }
+            return
+        }
+    }
+    n.refuse("a condition that isn't a comparison")
+}
+
+fn Ncg.jump_if_zero(mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, o: Op, to: fhc.exact.asm.Target) {
+    let r = n.some(x).reg
+    n.push(zero_jump(o, op(narrow(w), r), to))
+}
+
+fn Ncg.compare_and_jump(
+    mut n: Ncg, w: fhc.exact.cmm.Width, signed: bool, x: u32, y: u32, cond: fhc.exact.asm.Cond, to: fhc.exact.asm.Target
+) {
+    let a = op(narrow(w), n.some(x).reg)
+    let b = op(narrow(w), n.some(y).reg)
+    if w is .W8 | .W16 {
+        let extend: Op = if w == .W8 { if signed { .Sxtb } else { .Uxtb } } else if signed { .Sxth } else { .Uxth }
+        n.push(ins2(extend, a, a))
+        n.push(ins2(extend, b, b))
+    }
+    n.push(ins2(.Cmp, a, b))
+    n.push(jump(.Bcond, cond, to))
+}
+
+fn Ncg.compare_floats_and_jump(
+    mut n: Ncg, w: fhc.exact.cmm.Width, x: u32, y: u32, cond: fhc.exact.asm.Cond, to: fhc.exact.asm.Target
+) {
+    let a = op(narrow(w), n.some_float(x).reg)
+    let b = op(narrow(w), n.some_float(y).reg)
+    n.push(ins2(.Cmp, a, b))
+    n.push(jump(.Bcond, cond, to))
+}
+
+/// `genSwitch`: one comparison for each case, the last case first.
+fn Ncg.switch(mut n: Ncg, on: u32, targets: fhc.exact.cmm.SwitchTargets) {
+    let e = n.prepared(on)
+    let v = n.some(e)
+    let w = v.format.width()
+    let width: fhc.exact.cmm.Width = match v.format {
+        .II8 => .W8
+        .II16 => .W16
+        .II32 | .FF32 => .W32
+        _ => .W64
+    }
+    let mark = n.ins.len()
+    n.args.clear()
+    for i in 0..targets.cases.len.to_u64() {
+        let c = n.g.cases[targets.cases.from.to_u64() + i]
+        let from = n.ins.len()
+        let key = n.g.expr(.Lit { lit: .Int { value: c.value, width } })
+        let k = n.some(key).reg
+        n.push(ins2(.Cmp, op(w, v.reg), op(w, k)))
+        n.push(jump(.Bcond, .Eq, n.target(c.to)))
+        n.args.push(Arg { reg: 0, format: .II64, signed: false, from: from - mark, len: n.ins.len() - from })
+    }
+    n.set_aside(mark)
+    let i = n.args.len()
+    while i > 0 {
+        i -= 1
+        n.bring_back(n.args[i])
+    }
+    if targets.default != 0 { n.branch(targets.default) }
+}
+
+/// Moves the instructions from `mark` on to `spare`.
+fn Ncg.set_aside(mut n: Ncg, mark: u64) {
+    n.spare.clear()
+    for i in mark..n.ins.len() { n.spare.push(n.ins[i]) }
+    n.ins.truncate(mark)
+}
+
+/// Appends the part of `spare` that is the code of `a`.
+fn Ncg.bring_back(mut n: Ncg, a: Arg) { for i in a.from..a.from + a.len { n.ins.push(n.spare[i]) } }
+
+// ---- C calls ----
+
+/// `genCCall`
+fn Ncg.call(mut n: Ncg, target: u32, results: fhc.exact.List, args: fhc.exact.List) {
+    match n.g.targets[target.to_u64()] {
+        .Foreign { fun, args: hints, .. } => {
+            let e = n.prepared(fun)
+            if n.g.at(e) is .Lit { lit: .Label { label } } {
+                n.c_call(.Label { label: n.symbol(label).id }, hints, results, args)
+            } else {
+                let r = n.some(e).reg
+                n.c_call(.Reg { reg: r }, hints, results, args)
+            }
+        }
+        .Prim { op: o } => n.primitive(o, results, args)
+    }
+}
+
+/// Calls the function `name` of C.
+fn Ncg.c_function(mut n: Ncg, name: str, results: fhc.exact.List, args: fhc.exact.List) {
+    let label = n.labels.c_function(mut n.names, name)
+    n.c_call(.Label { label: label.id }, fhc.exact.List {}, results, args)
+}
+
+fn Ncg.c_call(mut n: Ncg, to: fhc.exact.asm.Target, hints: fhc.exact.List, results: fhc.exact.List, args: fhc.exact.List) {
+    let mark = n.ins.len()
+    n.args.clear()
+    for i in 0..args.len.to_u64() {
+        let from = n.ins.len()
+        let e = n.prepared(n.g.items(args)[i])
+        let v = n.some(e)
+        let signed = i < hints.len.to_u64() && n.g.items(hints)[i] == fhc.exact.cmm.Hint.Signed.code()
+        n.args.push(Arg { reg: v.reg, format: v.format, signed, from: from - mark, len: n.ins.len() - from })
+    }
+    n.set_aside(mark)
+
+    // The arguments that go on the stack, and how much of it they take.
+    let (gp, fp) = (0u32, 0u32)
+    let space = 0i64
+    let on_stack: Vec<(u64, i64)> = []
+    for i in 0..n.args.len() {
+        let a = n.args[i]
+        if a.format.is_float() && fp < 8 {
+            fp += 1
+        } else if !a.format.is_float() && gp < 8 {
+            gp += 1
+        } else {
+            let size = a.format.width().bytes().to_i64()
+            if space % size != 0 { space += size - space % size }
+            on_stack.push((i, space))
+            space += size
+        }
+    }
+    // In words, and an even number of them.
+    let words = (space + 7) / 8
+    if words % 2 == 1 { words += 1 }
+
+    let sp = op(.W64, fhc.exact.asm.SP)
+    n.push(ins0(.Push))
+    if words > 0 { n.push(ins3(.Sub, sp, sp, imm(8 * words))) }
+    n.push(delta((-8 * words - 16).to_i32()))
+    // GHC puts the code for each argument on the stack in front of all code before it.
+    let k = on_stack.len()
+    while k > 0 {
+        k -= 1
+        let (i, at) = on_stack[k]
+        let a = n.args[i]
+        n.bring_back(a)
+        n.push(ins2(.Str, op(a.format.width(), a.reg), .AddrImm { base: fhc.exact.asm.SP, by: at.to_i32() }))
+    }
+    gp = 0
+    fp = 0
+    for i in 0..n.args.len() {
+        let a = n.args[i]
+        let w = a.format.width()
+        if a.format.is_float() {
+            if fp == 8 { continue }
+            n.bring_back(a)
+            n.push(kept_move(op(w, fhc.exact.asm.FIRST_FLOAT + fp), op(w, a.reg)))
+            fp += 1
+        } else {
+            if gp == 8 { continue }
+            n.bring_back(a)
+            if a.signed && w is .W8 | .W16 {
+                n.push(ins2(if w == .W8 { .Sxtb } else { .Sxth }, op(.W64, gp), op(w, a.reg)))
+            } else {
+                n.push(kept_move(op(w, gp), op(w, a.reg)))
+            }
+            gp += 1
+        }
+    }
+    let bl = jump(.Bl, .Always, to)
+    let passed = ((1u64 << gp.to_u64()) - 1) | ((1u64 << fp.to_u64()) - 1) << fhc.exact.asm.FIRST_FLOAT.to_u64()
+    bl.ops[0] = imm(passed.to_i64())
+    n.push(bl)
+    gp = 0
+    fp = 0
+    for i in 0..results.len.to_u64() {
+        let r = n.g.locals[results.from.to_u64() + i]
+        let format = n.format(r.type_)
+        let w = format.width()
+        let dst = n.register(.Local { reg: r })
+        if format.is_float() {
+            n.push(ins2(.Mov, op(w, dst), op(w, fhc.exact.asm.FIRST_FLOAT + fp)))
+            fp += 1
+        } else {
+            n.push(ins2(.Mov, op(w, dst), op(w, gp)))
+            gp += 1
+        }
+    }
+    if gp > 8 || fp > 8 { n.refuse("a C call with too many results") }
+    if words > 0 { n.push(ins3(.Add, sp, sp, imm(8 * words))) }
+    n.push(ins0(.Pop))
+    n.push(delta(0))
+}
+
+/// A move that is printed even if both registers turn out to be the same.
+fn kept_move(d: fhc.exact.asm.Operand, s: fhc.exact.asm.Operand) -> Ins {
+    let i = ins2(.Mov, d, s)
+    i.kept = true
+    i
+}
+
+/// `genCCall` for a `PrimTarget`: an instruction for some, a C function for most.
+fn Ncg.primitive(mut n: Ncg, o: fhc.exact.cmm.Callish, results: fhc.exact.List, args: fhc.exact.List) {
+    match o {
+        .Math { fun, double } => {
+            if fun == .Fabs && args.len == 1 && results.len == 1 {
+                let w: fhc.exact.asm.Width = if double { .W64 } else { .W32 }
+                let e = n.prepared(n.g.items(args)[0])
+                let r = n.some_float(e).reg
+                let dst = n.register(.Local { reg: n.g.locals[results.from.to_u64()] })
+                n.push(ins2(.Fabs, op(w, dst), op(w, r)))
+                return
+            }
+            let name = math_name(fun)
+            let single = "${name}f"
+            n.c_function(if double { name } else { single }, results, args)
+        }
+        .UFConv { w } => n.c_function(if w == .W32 { "hs_word2float32" } else { "hs_word2float64" }, results, args)
+        .ReadBarrier | .WriteBarrier => n.push(ins0(.DmbSy))
+        .Touch | .PrefetchData { .. } => {}
+        .Memcpy { .. } => n.c_function("memcpy", results, args)
+        .Memset { .. } => n.c_function("memset", results, args)
+        .Memmove { .. } => n.c_function("memmove", results, args)
+        .Memcmp { .. } => n.c_function("memcmp", results, args)
+        .SuspendThread => n.c_function("suspendThread", results, args)
+        .ResumeThread => n.c_function("resumeThread", results, args)
+        .PopCnt { w } => n.sized_function("hs_popcnt", w, results, args)
+        .Pdep { w } => n.sized_function("hs_pdep", w, results, args)
+        .Pext { w } => n.sized_function("hs_pext", w, results, args)
+        .Clz { w } => n.sized_function("hs_clz", w, results, args)
+        .Ctz { w } => n.sized_function("hs_ctz", w, results, args)
+        .BSwap { w } => n.sized_function("hs_bswap", w, results, args)
+        .BRev { w } => n.sized_function("hs_bitrev", w, results, args)
+        .Cmpxchg { w } => n.sized_function("hs_cmpxchg", w, results, args)
+        .Xchg { w } => n.sized_function("hs_xchg", w, results, args)
+        .AtomicRMW { w, op: change } => {
+            let name = match change {
+                .Add => "hs_atomic_add"
+                .Sub => "hs_atomic_sub"
+                .And => "hs_atomic_and"
+                .Nand => "hs_atomic_nand"
+                .Or => "hs_atomic_or"
+                .Xor => "hs_atomic_xor"
+            }
+            n.sized_function(name, w, results, args)
+        }
+        .AtomicRead { w, order } => {
+            if args.len != 1 || results.len != 1 {
+                n.refuse("an atomic read with the wrong arguments")
+                return
+            }
+            let e = n.prepared(n.g.items(args)[0])
+            let from = n.some(e).reg
+            let dst = n.register(.Local { reg: n.g.locals[results.from.to_u64()] })
+            n.push(ins2(if order == .Relaxed { .Ldr } else { .Ldar }, op(narrow(w), dst), .Addr { base: from }))
+        }
+        .AtomicWrite { w, order } => {
+            if args.len != 2 {
+                n.refuse("an atomic write with the wrong arguments")
+                return
+            }
+            let to = n.prepared(n.g.items(args)[0])
+            let value = n.prepared(n.g.items(args)[1])
+            let p = n.some(to).reg
+            let v = n.some(value).reg
+            n.push(ins2(if order == .Relaxed { .Str } else { .Stlr }, op(narrow(w), v), .Addr { base: p }))
+        }
+        _ => n.refuse("a primitive operation GHC should have replaced before")
+    }
+}
+
+/// Calls one of the functions that come in one variant for each width.
+fn Ncg.sized_function(mut n: Ncg, name: str, w: fhc.exact.cmm.Width, results: fhc.exact.List, args: fhc.exact.List) {
+    let bits = w.bits()
+    if bits > 64 { n.refuse("a primitive operation on more than 64 bits") }
+    let sized = "$name$bits"
+    n.c_function(sized, results, args)
+}
+
+fn math_name(fun: fhc.exact.cmm.MathFun) -> str {
+    match fun {
+        .Pwr => "pow"
+        .Sin => "sin"
+        .Cos => "cos"
+        .Tan => "tan"
+        .Sinh => "sinh"
+        .Cosh => "cosh"
+        .Tanh => "tanh"
+        .Asin => "asin"
+        .Acos => "acos"
+        .Atan => "atan"
+        .Asinh => "asinh"
+        .Acosh => "acosh"
+        .Atanh => "atanh"
+        .Log => "log"
+        .Log1P => "log1p"
+        .Exp => "exp"
+        .ExpM1 => "expm1"
+        .Fabs => "fabs"
+        .Sqrt => "sqrt"
+    }
+}

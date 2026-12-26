@@ -1,0 +1,746 @@
+/// The state of STG to Cmm, what it knows about variables, and the code it is putting together.
+///
+/// GHC runs a closure's body in the middle of the code that allocates the closure. Here the body waits in `Gen.waiting`
+/// until that code is done, so nested closures don't nest calls. Its uniques come from a branch of the supply of its own
+/// and its procedures go where GHC has them (`Tops`), so nobody can tell.
+///
+/// Ported from GHC.StgToCmm.{Monad, Env, Sequel}.
+namespace fhc.exact.stgcmm
+
+// ---- Code ----
+
+/// `CmmAGraph`: a list of statements, labels and pieces of code that belong elsewhere. A piece is used once.
+///
+/// GHC adds to the end of the list in two ways, which decide when it looks at uniques (`Gen.flatten`):
+/// - `emitAssign`, `emitStore`, `emitLabel` and `emitOutOfLine` use `snocOL`. Here these are functions `emit_..`.
+/// - `emit`, for what `mkAssign`, `mkBranch` and the like make, uses `appOL`. Here these are functions `mk_..`.
+@derive(Copy)
+struct Code { first: u32 = 0, last: u32 = 0 }
+
+/// `CgStmt`, and the other things a list can have
+@derive(Copy)
+enum What {
+    Nothing
+    /// `CgStmt`
+    Middle { node: fhc.exact.cmm.Node }
+    /// A statement from `mkAssign`, or nothing if both sides are the same register. GHC compares them when it evaluates the piece.
+    Compared { node: fhc.exact.cmm.Node }
+    /// GHC looks at the unique when it evaluates the piece.
+    Look { unique: u64 }
+    /// `CgLast`: index into `Gen.lasts`
+    Last { last: u32 }
+    /// `CgLabel`
+    Label { id: u64 }
+    /// `CgFork`: code out of the way, which starts with the label `id`.
+    Fork { id: u64, code: Code }
+    /// A list made on its own (`getCode`) and appended.
+    Nested { code: Code }
+}
+
+/// An item of a list and the one before it. `appended`: with `appOL`, not with `snocOL`.
+@derive(Copy)
+struct Cell { before: u32, appended: bool, what: What }
+
+// ---- Declarations ----
+
+/// An item of a list of declarations (`cgs_tops`) and the one before it. It is a declaration, or another list if `list` isn't 0. Such
+/// a list was added with `appOL`, the declaration with `snocOL`: what `Code` says about that goes for these lists too.
+@derive(Copy)
+struct Top { before: u32, decl: u32, list: u32 }
+
+/// `last` is 0 when it is empty. `looks`: the last of the uniques that GHC looks at when it runs the code generator for the closure or
+/// join point whose list this is (an item of `Gen.run_looks`). It does so when it evaluates the list.
+@derive(Copy)
+struct TopList { last: u32 = 0, looks: u32 = 0 }
+
+/// Something in a list of uniques that GHC looks at while it runs the code generator, and the item before it.
+@derive(Copy)
+struct RunLook { before: u32, what: RunWhat }
+
+/// A thunk whose size GHC works out when it needs `virtHp`, and the one allocated before it: `ask` says what it then has to read, because
+/// the form of a thunk says whether it may be a function.
+@derive(Copy)
+struct SizeLook { before: u32, ask: u64 }
+
+/// GHC doesn't run all code in one go. `getHeapUsage` runs its code when something needs the result or the state after it. Something does
+/// need the results of the alternatives of a `case`, but not that of a single one that isn't chosen by a constructor or literal. So the
+/// code of that one runs later than all that comes after it, until something needs the state.
+@derive(Copy)
+enum RunWhat {
+    Look { unique: u64 }
+    /// The list of an alternative.
+    Part { last: u32 }
+    /// The list of code that runs when something needs the state after it.
+    Later { last: u32 }
+    /// All before something needed the state.
+    Now { last: u32 }
+}
+
+// ---- What is known about a variable ----
+
+/// `CgLoc`
+@derive(Copy)
+enum Place {
+    /// A static closure or string.
+    Static { label: fhc.exact.cmm.Label, offset: i64 }
+    Reg { reg: fhc.exact.cmm.LocalReg }
+    /// `LneLoc`: a join point and the registers of its arguments, a range of `Group.locals`.
+    Join { block: u64, args: fhc.exact.List }
+}
+
+/// `CgIdInfo`
+@derive(Copy)
+struct Info { lf: fhc.exact.stg.LfInfo, at: Place }
+
+/// A change to undo at the end of a scope.
+@derive(Copy)
+struct Undo { name: u32, old: u32 }
+
+// ---- What to do with results ----
+
+/// `Sequel`
+@derive(Copy)
+enum Sequel {
+    Return
+    /// Put the results into these registers, a range of `Group.locals`, and go on. `adjust`: give back the heap that isn't
+    /// used yet.
+    AssignTo { regs: fhc.exact.List, adjust: bool }
+}
+
+/// `ReturnKind`
+@derive(Copy)
+enum Returned {
+    /// `AssignedDirectly`
+    Directly
+    /// `ReturnedTo`: after a call that returns to `block`, with `offset` bytes of results on the stack.
+    To { block: u64, offset: i32 }
+}
+
+/// `SelfLoopInfo`: the function whose body this is, for calls of itself in tail position.
+@derive(Copy)
+struct SelfLoop { name: u32, arity: u32, args: fhc.exact.List, header: u64 }
+
+// ---- The generator ----
+
+/// What the real heap pointer is, in words, inside a heap check whose size isn't known yet (GHC ties a knot there).
+/// `end_heap_check` replaces it in all expressions made with it.
+const UNKNOWN_HP: i64 = 1 << 40
+
+/// An expression `Hp + n` made while the real heap pointer was unknown. If `cell` isn't 0, it is that of the statement
+/// `Hp = Hp + n`, which goes when `n` is 0.
+@derive(Copy)
+struct Pending { expr: u32, cell: u32 }
+
+/// STG to Cmm for one module.
+///
+///     let c = fhc.exact.stgcmm.Gen.new(move names, module_, options, move program)
+///     while c.next() { /* c.g is the next group, unless c.refused says why not */ }
+pub struct Gen {
+    pub names: fhc.exact.Names
+    pub labels: fhc.exact.cmm.Labels
+    pub uniques: fhc.exact.Uniques
+    pub program: fhc.exact.stg.Module
+    pub options: fhc.exact.stg.Options
+    /// Index into `names.modules`.
+    pub module_: u32
+    /// The group `next` made.
+    pub g: fhc.exact.cmm.Group
+    /// How many groups `next` has made.
+    pub made: u64 = 0
+
+    // `CgState`
+    /// `cgs_uniqs`
+    pub supply: fhc.exact.Supply
+    priv code: Code = Code {}
+    priv virt_hp: i64 = 0
+    priv real_hp: i64 = 0
+
+    // `FCodeState`
+    priv sequel: Sequel = .Return
+    priv self_loop: SelfLoop
+    /// `fcs_upframeoffset`
+    priv upd_frame: i32 = 8
+
+    priv cells: Vec<Cell>
+    priv lasts: Vec<fhc.exact.cmm.Last>
+    priv pending: Vec<Pending>
+    priv decls: Vec<fhc.exact.cmm.Decl>
+    priv tops: Vec<Top>
+    priv top_lists: Vec<TopList>
+    /// The list that new declarations go to.
+    priv top_list: u64 = 0
+    /// The list of the closure or join point whose code this is.
+    priv run_list: u64 = 0
+    priv run_looks: Vec<RunLook>
+    /// What `virtHp` is the sum of: the last of the thunks (items of `size_looks`) since the last heap check.
+    priv sizes: u32 = 0
+    priv size_looks: Vec<SizeLook>
+
+    /// `cgs_binds`: for each name an index into `infos`, or 0.
+    priv binds: Vec<u32>
+    priv infos: Vec<Info>
+    priv undo: Vec<Undo>
+
+    priv waiting: Vec<Waiting>
+    /// The free variables of the closures in `waiting`.
+    priv waiting_fvs: Vec<FreeVar>
+    priv frames: Vec<Frame>
+    /// Code of alternatives, a stack.
+    priv alt_codes: Vec<Code>
+
+    priv facts: Facts
+    // For `flatten`.
+    priv open: Vec<fhc.exact.cmm.Node>
+    priv outer: Vec<OpenBlock>
+    priv walk: Vec<u32>
+    priv run: Vec<u32>
+    /// What `next` makes, in order.
+    priv work: Vec<Work>
+    /// The first thing in this group that isn't ported.
+    pub refused: str = ""
+}
+
+pub fn Gen.new(move names: fhc.exact.Names, module_: u32, options: fhc.exact.stg.Options, move program: fhc.exact.stg.Module) -> Gen {
+    let uniques = fhc.exact.Uniques.new()
+    let supply = uniques.supply('c')
+    let labels = fhc.exact.cmm.Labels.new()
+    let facts = Facts.new(mut names, program)
+    let work = work_for(program)
+    let c = Gen {
+        binds: Vec.filled<u32>(names.names.len(), 0), names, labels, uniques, program, options, module_, g: fhc.exact.cmm.Group.new()
+        supply, self_loop: no_self_loop(), cells: [], lasts: [], pending: [], decls: [], tops: [], top_lists: [], run_looks: [], size_looks: [], infos: [], undo: []
+        waiting: [], waiting_fvs: [], frames: [], alt_codes: [], facts, open: [], outer: [], walk: [], run: [], work
+    }
+    c.cells.push(Cell { before: 0, appended: false, what: .Nothing })
+    c.tops.push(Top { before: 0, decl: 0, list: 0 })
+    c.run_looks.push(RunLook { before: 0, what: .Look { unique: 0 } })
+    c.size_looks.push(SizeLook { before: 0, ask: 0 })
+    c.infos.push(Info { lf: .Unlifted, at: .Static { label: fhc.exact.cmm.Label {}, offset: 0 } })
+    c
+}
+
+fn no_self_loop() -> SelfLoop { SelfLoop { name: 0, arity: 0, args: fhc.exact.List {}, header: 0 } }
+
+/// Says that something in this group isn't ported. The group is then wrong, and the module goes to GHC.
+@cold
+fn Gen.refuse(mut c: Gen, why: str) { if c.refused == "" { c.refused = why.clone() } }
+
+// ---- Uniques ----
+
+/// `newUnique`, `newBlockId`
+fn Gen.unique(mut c: Gen) -> u64 { c.uniques.take_later(mut c.supply) }
+
+/// `newUniqSupply`
+fn Gen.new_supply(mut c: Gen) -> fhc.exact.Supply {
+    let (left, right) = c.uniques.split_later(c.supply)
+    c.supply = left
+    right
+}
+
+/// `newTemp`
+fn Gen.temp(mut c: Gen, type_: fhc.exact.cmm.Type) -> fhc.exact.cmm.LocalReg {
+    fhc.exact.cmm.LocalReg { unique: c.unique(), type_ }
+}
+
+// ---- Emitting code ----
+
+fn Gen.push(mut c: Gen, what: What, appended: bool) -> u32 {
+    let cell = c.cells.len().to_u32()
+    c.cells.push(Cell { before: c.code.last, appended, what })
+    if c.code.first == 0 { c.code.first = cell }
+    c.code.last = cell
+    cell
+}
+
+/// `emit` of a piece that has its own list.
+fn Gen.append(mut c: Gen, code: Code) { if code.first != 0 { let _ = c.push(.Nested { code }, true) } }
+
+/// Goes on with code that was made ahead of what comes before it. For GHC it is one list.
+fn Gen.go_on_with(mut c: Gen, code: Code) {
+    if code.first == 0 { return }
+    if c.code.first == 0 {
+        c.code = code
+    } else {
+        c.cells[code.first.to_u64()].before = c.code.last
+        c.code.last = code.last
+    }
+}
+
+/// The code so far, which starts again empty: for `getCode`, together with putting the old code back.
+fn Gen.start(mut c: Gen) -> Code {
+    let before = c.code
+    c.code = Code {}
+    before
+}
+
+/// The code since `start`, whose result comes back.
+fn Gen.finish(mut c: Gen, before: Code) -> Code {
+    let code = c.code
+    c.code = before
+    code
+}
+
+/// `emitCgStmt` for a statement
+fn Gen.emit_node(mut c: Gen, node: fhc.exact.cmm.Node) { let _ = c.push(.Middle { node }, false) }
+
+/// `emitAssign`
+fn Gen.emit_assign(mut c: Gen, reg: fhc.exact.cmm.Reg, value: u32) { c.emit_node(.Assign { reg, value }) }
+
+/// `emitStore`
+fn Gen.emit_store(mut c: Gen, addr: u32, value: u32) { c.emit_node(.Store { addr, value, align: .Natural }) }
+
+/// `emitLabel`
+fn Gen.emit_label(mut c: Gen, id: u64) { let _ = c.push(.Label { id }, false) }
+
+/// `emitOutOfLine`
+fn Gen.emit_out_of_line(mut c: Gen, id: u64, code: Code) { let _ = c.push(.Fork { id, code }, false) }
+
+/// `mkMiddle`
+fn Gen.mk_middle(mut c: Gen, node: fhc.exact.cmm.Node) { let _ = c.push(.Middle { node }, true) }
+
+/// `mkAssign`: nothing if both sides are the same register.
+fn Gen.mk_assign(mut c: Gen, reg: fhc.exact.cmm.Reg, value: u32) { let _ = c.push(.Compared { node: .Assign { reg, value } }, true) }
+
+/// `mkStore`
+fn Gen.mk_store(mut c: Gen, addr: u32, value: u32) { c.mk_middle(.Store { addr, value, align: .Natural }) }
+
+/// `mkLabel`
+fn Gen.mk_label(mut c: Gen, id: u64) { let _ = c.push(.Label { id }, true) }
+
+/// `outOfLine`
+fn Gen.mk_out_of_line(mut c: Gen, id: u64, code: Code) { let _ = c.push(.Fork { id, code }, true) }
+
+/// `mkLast`
+fn Gen.mk_last(mut c: Gen, last: fhc.exact.cmm.Last) {
+    let id = c.lasts.len().to_u32()
+    c.lasts.push(last)
+    let _ = c.push(.Last { last: id }, true)
+}
+
+/// `mkBranch`
+fn Gen.mk_branch(mut c: Gen, to: u64) { c.mk_last(.Branch { to }) }
+
+/// `mkCbranch`
+fn Gen.mk_cbranch(mut c: Gen, cond: u32, yes: u64, no: u64, likely: fhc.exact.cmm.Likely) {
+    c.mk_last(.CondBranch { cond, yes, no, likely })
+}
+
+/// `emit =<< mkCmmIfThenElse' ..`. Both pieces were made before.
+fn Gen.emit_if(mut c: Gen, cond: u32, then_: Code, else_: Code, likely: fhc.exact.cmm.Likely) {
+    let end = c.unique()
+    let yes = c.unique()
+    let no = c.unique()
+    let (on, first, second, guess) = (cond, then_, else_, likely)
+    if likely == .No {
+        if c.g.at(cond) is .MachOp { op, args } {
+            if op.invert_comparison() is .Some(inverse) {
+                on = c.g.expr(.MachOp { op: inverse, args })
+                first = else_
+                second = then_
+                guess = .Yes
+            }
+        }
+        // GHC looks at the condition to find out which piece comes first.
+        c.look_at_head(cond)
+    }
+    c.mk_cbranch(on, yes, no, guess)
+    c.mk_label(yes)
+    c.append(first)
+    c.mk_branch(end)
+    c.mk_label(no)
+    c.append(second)
+    c.mk_label(end)
+}
+
+/// `emit =<< mkCmmIfGoto' ..`
+fn Gen.emit_if_goto(mut c: Gen, cond: u32, to: u64, likely: fhc.exact.cmm.Likely) {
+    let end = c.unique()
+    c.mk_cbranch(cond, to, end, likely)
+    c.mk_label(end)
+}
+
+/// `emit =<< mkCmmIfThen' ..`
+fn Gen.emit_if_then(mut c: Gen, cond: u32, then_: Code, likely: fhc.exact.cmm.Likely) {
+    let end = c.unique()
+    let yes = c.unique()
+    c.mk_cbranch(cond, yes, end, likely)
+    c.mk_label(yes)
+    c.append(then_)
+    c.mk_label(end)
+}
+
+// ---- When GHC looks at an expression ----
+
+/// GHC evaluates an expression with a piece of code, up to its constructor, whose fields are strict.
+fn Gen.look_at_head(mut c: Gen, e: u32) {
+    match c.g.at(e) {
+        .Reg { reg } | .RegOff { reg, .. } => if reg is .Local { reg: r } { c.look_with_piece(r.unique) }
+        .Load { addr, .. } => c.look_at_head(addr)
+        .Lit { lit } => c.look_with_piece(if lit is .Block { id } { id } else { c.g.ask_of(lit) })
+        _ => {}
+    }
+}
+
+/// GHC needs the type of an expression (`cmmExprType`) with a piece of code. The type of a label depends on what it is a label of, and
+/// for a string that takes the whole of it.
+fn Gen.look_at_type(mut c: Gen, e: u32) {
+    match c.g.at(e) {
+        .Lit { lit } => match lit {
+            .Label { label } | .LabelOff { label, .. } => if c.g.ask_of(lit) != 0 { c.look_at_head(e) } else if c.labels.info(label) is .StringLit { unique } { c.look_with_piece(unique) }
+            _ => c.look_at_head(e)
+        }
+        .MachOp { op, args } => match op {
+            .Add { .. } | .Sub { .. } | .And { .. } | .Or { .. } | .Xor { .. } => c.look_at_type(c.g.words[args.from.to_u64()])
+            _ => {}
+        }
+        _ => c.look_at_head(e)
+    }
+}
+
+fn Gen.look_with_piece(mut c: Gen, unique: u64) { if fhc.exact.is_waiting(unique) { let _ = c.push(.Look { unique }, true) } }
+
+// ---- Declarations of the group ----
+
+/// `emitDecl`
+fn Gen.emit_decl(mut c: Gen, decl: fhc.exact.cmm.Decl) {
+    c.decls.push(decl)
+    c.add_top((c.decls.len() - 1).to_u32(), 0)
+}
+
+fn Gen.add_top(mut c: Gen, decl: u32, list: u32) {
+    let before = c.top_lists[c.top_list].last
+    c.top_lists[c.top_list].last = c.tops.len().to_u32()
+    c.tops.push(Top { before, decl, list })
+}
+
+/// Adds a list to the current one: the declarations of code that GHC runs with a state of its own.
+fn Gen.new_tops(mut c: Gen) -> u64 {
+    let list = c.top_lists.len()
+    c.top_lists.push(TopList {})
+    c.add_top(0, list.to_u32())
+    list
+}
+
+/// GHC looks at the unique while it runs the code generator, before there is any graph.
+fn Gen.look_now(mut c: Gen, unique: u64) {
+    if fhc.exact.is_waiting(unique) { c.add_run_look(.Look { unique }) }
+}
+
+fn Gen.add_run_look(mut c: Gen, what: RunWhat) {
+    c.run_looks.push(RunLook { before: c.top_lists[c.run_list].looks, what })
+    c.top_lists[c.run_list].looks = (c.run_looks.len() - 1).to_u32()
+}
+
+/// Starts a list for the part or code that comes next. The result is the list so far, to go on with after it.
+fn Gen.start_run_looks(mut c: Gen) -> u32 {
+    let looks = c.top_lists[c.run_list].looks
+    c.top_lists[c.run_list].looks = 0
+    looks
+}
+
+/// Goes on with the list `looks`. The result is the list since `start_run_looks`.
+fn Gen.end_run_looks(mut c: Gen, looks: u32) -> u32 {
+    let last = c.top_lists[c.run_list].looks
+    c.top_lists[c.run_list].looks = looks
+    last
+}
+
+/// What comes next needs the state.
+fn Gen.need_state(mut c: Gen) {
+    let last = c.top_lists[c.run_list].looks
+    if last == 0 { return }
+    if c.run_looks[last.to_u64()].what is .Part { .. } | .Later { .. } {
+        c.top_lists[c.run_list].looks = 0
+        c.add_run_look(.Now { last })
+    }
+}
+
+/// The size of a new thunk is part of `virtHp`.
+fn Gen.add_size(mut c: Gen, ask: u64) {
+    if ask == 0 { return }
+    c.size_looks.push(SizeLook { before: c.sizes, ask })
+    c.sizes = (c.size_looks.len() - 1).to_u32()
+}
+
+/// The thunks of the list `Gen.sizes` down to `until`, the first one first.
+fn Gen.sizes_since(c: Gen, until: u32) -> Vec<u64> {
+    let asks: Vec<u64> = []
+    let at = c.sizes
+    while at != until && at != 0 {
+        asks.push(c.size_looks[at.to_u64()].ask)
+        at = c.size_looks[at.to_u64()].before
+    }
+    asks.reverse()
+    asks
+}
+
+/// GHC needs `virtHp` while it runs the code generator.
+fn Gen.look_at_sizes_now(mut c: Gen) { for ask in c.sizes_since(0) { c.look_now(ask) } }
+
+/// The same for an expression whose constructor GHC needs.
+fn Gen.look_at_head_now(mut c: Gen, e: u32) {
+    match c.g.at(e) {
+        .Reg { reg } | .RegOff { reg, .. } => if reg is .Local { reg: r } { c.look_now(r.unique) }
+        .Load { addr, .. } => c.look_at_head_now(addr)
+        .Lit { lit } => c.look_now(c.g.ask_of(lit))
+        _ => {}
+    }
+}
+
+/// Puts all declarations into the group, in GHC's order. The first pass goes through the list, and builds the graph of a procedure before
+/// it asks for the next. What GHC looks at in between is put in front of the next procedure's looks.
+fn Gen.collect_tops(mut c: Gen) {
+    let of_graphs = std.mem.take(mut c.g.looks)
+    let from = 0u64
+    // What GHC looks at when it runs the code generator for the binding itself: the arguments in static closures.
+    c.add_run_looks(c.top_lists[0].looks)
+    c.walk.clear()
+    c.walk_tops(0, false)
+    while c.walk.len() > 0 {
+        let top = c.tops[(c.walk.pop() ?? 0).to_u64()]
+        if top.list != 0 {
+            c.walk_tops(top.list.to_u64(), true)
+            continue
+        }
+        let decl = c.decls[top.decl.to_u64()]
+        if decl is .Proc { infos, arg_space, do_layout, label, live, graph } {
+            for i in graph.looks.from..graph.looks.from + graph.looks.len { c.g.looks.push(of_graphs[i.to_u64()]) }
+            let new = fhc.exact.cmm.Graph { entry: graph.entry, blocks: graph.blocks, looks: list_since(from, c.g.looks.len()) }
+            decl = .Proc { infos, arg_space, do_layout, label, live, graph: new }
+            from = c.g.looks.len()
+        }
+        c.g.decls.push(decl)
+    }
+    c.g.last_looks = list_since(from, c.g.looks.len())
+}
+
+/// `walk_list` for a list of declarations
+fn Gen.walk_tops(mut c: Gen, list: u64, evaluated: bool) {
+    let at = c.top_lists[list].last
+    let done = evaluated
+    while at != 0 {
+        if !done { c.evaluate_tops(at) }
+        c.walk.push(at)
+        let top = c.tops[at.to_u64()]
+        done = top.list != 0
+        at = top.before
+    }
+}
+
+/// `evaluate` for a list of declarations: runs the code generator for closures and join points.
+fn Gen.evaluate_tops(mut c: Gen, last: u32) {
+    c.push_run_of_tops(last)
+    while c.run.len() > 0 {
+        let list = c.top_lists[c.tops[(c.run.pop() ?? 0).to_u64()].list.to_u64()]
+        c.add_run_looks(list.looks)
+        c.push_run_of_tops(list.last)
+    }
+}
+
+/// Something to do for `add_run_looks`: put a unique into the group, or what GHC looks at when it runs the code of a list, when it needs the
+/// state after that, or both.
+@derive(Copy)
+enum RunTask { Look { unique: u64 }, Run { last: u32 }, State { last: u32 }, All { last: u32 } }
+
+/// Puts the uniques of a list of `run_looks` into the group, in GHC's order.
+fn Gen.add_run_looks(mut c: Gen, last: u32) {
+    if last == 0 { return }
+    let tasks: Vec<RunTask> = []
+    tasks.push(.All { last })
+    while tasks.len() > 0 {
+        let task = tasks[tasks.len() - 1]
+        tasks.truncate(tasks.len() - 1)
+        // The first item goes on top.
+        match task {
+            .Look { unique } => c.g.looks.push(unique)
+            .All { last: list } => {
+                tasks.push(.State { last: list })
+                tasks.push(.Run { last: list })
+            }
+            .Run { last: list } => {
+                let at = list
+                while at != 0 {
+                    match c.run_looks[at.to_u64()].what {
+                        .Look { unique } => tasks.push(.Look { unique })
+                        .Part { last: part } => tasks.push(.Run { last: part })
+                        .Now { last: part } => tasks.push(.All { last: part })
+                        .Later { .. } => {}
+                    }
+                    at = c.run_looks[at.to_u64()].before
+                }
+            }
+            .State { last: list } => {
+                let at = list
+                while at != 0 {
+                    match c.run_looks[at.to_u64()].what {
+                        .Part { last: part } => tasks.push(.State { last: part })
+                        .Later { last: part } => tasks.push(.All { last: part })
+                        .Look { .. } | .Now { .. } => {}
+                    }
+                    at = c.run_looks[at.to_u64()].before
+                }
+            }
+        }
+    }
+}
+
+fn Gen.push_run_of_tops(mut c: Gen, last: u32) {
+    let at = last
+    while at != 0 && c.tops[at.to_u64()].list != 0 {
+        c.run.push(at)
+        at = c.tops[at.to_u64()].before
+    }
+}
+
+// ---- Variables ----
+
+/// `addBindC`
+fn Gen.bind(mut c: Gen, var: u32, info: Info) {
+    let name = c.program.vars[var.to_u64()].name
+    c.undo.push(Undo { name, old: c.binds[name.to_u64()] })
+    c.binds[name.to_u64()] = c.infos.len().to_u32()
+    c.infos.push(info)
+}
+
+/// Forgets what `bind` said since `undo` had this length.
+fn Gen.unbind(mut c: Gen, mark: u64) {
+    c.infos.truncate(c.infos.len() - (c.undo.len() - mark))
+    while c.undo.len() > mark {
+        let u = c.undo[c.undo.len() - 1]
+        c.undo.truncate(c.undo.len() - 1)
+        c.binds[u.name.to_u64()] = u.old
+    }
+}
+
+/// `getCgIdInfo`
+fn Gen.info(mut c: Gen, var: u32) -> Info {
+    let v = c.program.vars[var.to_u64()]
+    let at = c.binds[v.name.to_u64()]
+    if at != 0 { return c.infos[at.to_u64()] }
+    if !c.names.names[v.name.to_u64()].is_external() {
+        c.refuse("a variable that isn't in scope")
+        return c.infos[0]
+    }
+    let boxed = v.rep is .Boxed | .Lifted | .Unlifted
+    let label = c.labels.of(.Id { name: v.name, caf: boxed && v.caf, part: if boxed { .Closure } else { .Bytes } })
+    let lf = c.imported_lf_info(v)
+    if v.ask != 0 && lf is .Unknown { .. } && v.lf == 0 { let _ = c.g.asks.insert(label.id, v.ask) }
+    static_info(label, lf, c.tag_of(lf))
+}
+
+/// `litIdInfo` for a label: `tag` is `lfDynTag lf`.
+fn static_info(label: fhc.exact.cmm.Label, lf: fhc.exact.stg.LfInfo, tag: i64) -> Info { Info { lf, at: .Static { label, offset: tag } } }
+
+/// `idToReg`: the register of a local variable.
+fn Gen.reg_of(c: Gen, var: u32) -> fhc.exact.cmm.LocalReg {
+    let v = c.program.vars[var.to_u64()]
+    fhc.exact.cmm.LocalReg { unique: c.names.names[v.name.to_u64()].unique, type_: rep_type(v.rep) }
+}
+
+/// `bindToReg`
+fn Gen.bind_to_reg(mut c: Gen, var: u32, lf: fhc.exact.stg.LfInfo) -> fhc.exact.cmm.LocalReg {
+    let reg = c.reg_of(var)
+    c.bind(var, Info { lf, at: .Reg { reg } })
+    reg
+}
+
+/// `bindArgToReg`
+fn Gen.bind_arg(mut c: Gen, var: u32) -> fhc.exact.cmm.LocalReg { c.bind_to_reg(var, lf_argument(c.program.vars[var.to_u64()])) }
+
+/// `bindArgsToRegs` for those that aren't void: their registers, a range of `Group.locals`. `vars` is a range of `Module.words`.
+fn Gen.bind_args(mut c: Gen, vars: fhc.exact.List) -> fhc.exact.List {
+    let from = c.g.locals.len()
+    for i in vars.from.to_u64()..vars.from.to_u64() + vars.len.to_u64() {
+        let var = c.program.words[i]
+        if c.is_void(var) { continue }
+        let reg = c.bind_arg(var)
+        c.g.locals.push(reg)
+    }
+    list_since(from, c.g.locals.len())
+}
+
+/// `isZeroBitTy (idType id)`
+fn Gen.is_void(c: Gen, var: u32) -> bool { c.program.vars[var.to_u64()].rep is .Void }
+
+/// `idInfoToAmode`
+fn Gen.amode(mut c: Gen, info: Info) -> u32 {
+    match info.at {
+        .Static { label, offset } => c.g.expr(.Lit { lit: fhc.exact.cmm.cmm_label_off(label, offset) })
+        .Reg { reg } => c.g.expr(.Reg { reg: .Local { reg } })
+        .Join { .. } => {
+            c.refuse("a join point used as a value")
+            0
+        }
+    }
+}
+
+/// The list from `from` to before `to`.
+fn list_since(from: u64, to: u64) -> fhc.exact.List { fhc.exact.List { from: from.to_u32(), len: (to - from).to_u32() } }
+
+// ---- Heap ----
+
+/// `getHpRelOffset`: the address of a word of the heap that is being filled.
+fn Gen.hp_rel(mut c: Gen, virt: i64) -> u32 {
+    let e = c.g.expr(fhc.exact.cmm.cmm_reg_off(hp(), (virt - c.real_hp) * 8))
+    if c.real_hp == UNKNOWN_HP { c.pending.push(Pending { expr: e, cell: 0 }) }
+    e
+}
+
+/// `cmmOffsetB`
+fn Gen.offset(mut c: Gen, e: u32, by: i64) -> u32 {
+    if by == 0 { return e }
+    let moved = c.g.cmm_offset(c.labels, e, by)
+    if c.g.at(e) is .RegOff { offset, .. } {
+        if is_pending(offset) { c.pending.push(Pending { expr: moved, cell: 0 }) }
+    }
+    moved
+}
+
+/// Whether an offset from `Hp` was made with `UNKNOWN_HP`.
+fn is_pending(offset: i64) -> bool { offset < -4 * UNKNOWN_HP }
+
+/// `adjustHpBackwards`: gives back the heap that isn't used yet.
+fn Gen.adjust_hp_backwards(mut c: Gen) {
+    if c.real_hp == UNKNOWN_HP {
+        let e = c.g.expr(.RegOff { reg: hp(), offset: (c.virt_hp - c.real_hp) * 8 })
+        c.mk_assign(hp(), e)
+        c.pending.push(Pending { expr: e, cell: c.code.last })
+    } else if c.virt_hp != c.real_hp {
+        let e = c.g.expr(.RegOff { reg: hp(), offset: (c.virt_hp - c.real_hp) * 8 })
+        c.mk_assign(hp(), e)
+    }
+    c.real_hp = c.virt_hp
+}
+
+/// Puts the size of a heap check into what was made since `pending` had the length `mark`.
+fn Gen.settle_hp(mut c: Gen, mark: u64, high_water: i64) {
+    for i in mark..c.pending.len() {
+        let p = c.pending[i]
+        if c.g.at(p.expr) is .RegOff { reg, offset } {
+            let known = offset + (UNKNOWN_HP - high_water) * 8
+            c.g.exprs[p.expr.to_u64()] = fhc.exact.cmm.cmm_reg_off(reg, known)
+            if known == 0 && p.cell != 0 { c.cells[p.cell.to_u64()].what = .Nothing }
+        }
+    }
+    c.pending.truncate(mark)
+}
+
+// ---- Global registers ----
+
+/// `spReg`, `hpReg`, `nodeReg` and the others, with the types GHC gives them there.
+fn global_reg(reg: fhc.exact.cmm.GlobalReg) -> fhc.exact.cmm.Reg {
+    let type_ = if reg is .Hp | .Vanilla { .. } { fhc.exact.cmm.gc_word() } else { fhc.exact.cmm.b_word() }
+    .Global { reg, type_ }
+}
+
+/// `hpReg`
+fn hp() -> fhc.exact.cmm.Reg { global_reg(.Hp) }
+
+/// An expression that is just a register of the STG machine.
+fn Gen.global(mut c: Gen, reg: fhc.exact.cmm.GlobalReg) -> u32 { c.g.expr(.Reg { reg: global_reg(reg) }) }
+
+/// `CmmReg nodeReg`
+fn Gen.node(mut c: Gen) -> u32 { c.global(.Vanilla { n: 1 }) }
+
+/// `CmmReg (CmmLocal reg)`
+fn Gen.local(mut c: Gen, reg: fhc.exact.cmm.LocalReg) -> u32 { c.g.expr(.Reg { reg: .Local { reg } }) }

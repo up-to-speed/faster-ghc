@@ -1,0 +1,487 @@
+/// Checking pattern synonyms.
+///
+/// `pattern P x <- (x, True)` becomes a function that matches (`$mP`), and if it goes both ways one that builds (`$bP`).
+///
+/// Ported from GHC.Tc.TyCl.PatSyn.
+namespace fhc.exact.core
+
+/// `tcPatSynDecl`: the matcher goes to `out`, the synonym and its field selectors to the global environment.
+fn Tc.tc_pat_syn_decl(mut tc: Tc, span: Span, bind: PatSynBind, sigs: fhc.exact.Map64, prags: PragEnv, mut out: Vec<HsBind>) fails { Stop } {
+    let outer = tc.enter(span)
+    let d = tc.s.hs.pat_syn_bind(bind)
+    tc.push_ctxt(.PatSyn { name: d.name.id.name() })
+    let sig = tc.sig_of(sigs, d.name.id.name())
+    match tc.sig_node(sig) {
+        .Missing => tc.tc_infer_pat_syn_decl(d, prags, mut out)?
+        .PatSyn { sig: info } => tc.tc_check_pat_syn_decl(d, info, prags, mut out)?
+        _ => tc.s.panic("tcPatSynDecl")
+    }
+    tc.leave(outer)
+}
+
+/// `collectPatSynArgInfo`: the variables that are the synonym's arguments.
+priv fn Tree.pat_syn_args(t: Tree, args: PatSynArgs) -> Vec<LId> {
+    match args {
+        .Prefix { vars } => [t.at(vars, i) for i in 0..vars.len]
+        .Infix { left, right } => [left, right]
+        .Rec { fields } => [t.pat_syn_field(t.at(fields, i)).v for i in 0..fields.len]
+    }
+}
+
+/// What `tc_patsyn_finish` gets: the variables, constraints and evidence that a match needs (`req`) and those it provides (`prov`). `ex_tys` are what the
+/// existential variables are in the pattern.
+struct PatSynParts {
+    pat: HsPat
+    univ: Binders
+    req_theta: Tys
+    req_binds: EvBinds
+    req_dicts: Vars
+    ex: Binders
+    ex_tys: Tys
+    prov_theta: Tys
+    prov_evs: Vec<EvTerm>
+    args: Vec<HsExpr>
+    arg_tys: Tys
+    pat_ty: Ty
+}
+
+/// `tcInferPatSynDecl`: without a signature.
+priv fn Tc.tc_infer_pat_syn_decl(mut tc: Tc, d: PatSynBindData, prags: PragEnv, mut out: Vec<HsBind>) fails { Stop } {
+    let e = tc.begin_level()
+    let mark = tc.pat_mark()
+    let (pat, exp_ty) = tc.begin_infer_pat(.PatSynArg, tc.match_ctxt_of(.PatSyn), d.pat)?
+    let args: Vec<Var> = []
+    for a in tc.s.hs.pat_syn_args(d.args) { args.push(tc.tc_lookup_id(a.id.name())?) }
+    tc.end_pats(mark)
+    let pat_ty = tc.read_exp_type(exp_ty)
+    let level = e.level()
+    let wanted = tc.end_level(e)
+    let ex: Vec<Var> = []
+    let dicts: Vec<Var> = []
+    tc.collect_ex(pat, mut ex, mut dicts)
+    let ex_tvs = tc.s.add_vars(ex[..])
+    let names: Vec<NameId> = [d.name.id.name()]
+    let taus: Vec<Ty> = [pat_ty]
+    for a in args {
+        names.push(tc.s.var_name(a))
+        taus.push(tc.s.mk_flagged_for_all_tys(ex_tvs, .Specified, tc.s.var_type(a)))
+    }
+    let capture = tc.begin_capture()
+    let r = tc.simplify_infer(level, .NoRestrictions, [], tc.s.hs.list(names[..]), tc.s.add_tys(taus[..]), wanted)?
+    let residual = tc.end_capture(capture)
+    let said = tc.begin_group()
+    let top_binds = tc.simplify_top(residual)?
+    tc.end_group(said)
+    tc.add_top_ev_binds(tc.s.hs.bag_of(top_binds))
+
+    let preds = tc.s.stack.len()
+    for i in 0..dicts.len() {
+        dicts[i] = tc.s.zonk_id(dicts[i])
+        tc.s.stack.push(tc.s.var_type(dicts[i]).id)
+    }
+    let prov_theta: Vec<Ty> = []
+    let prov_evs: Vec<EvTerm> = []
+    for i in tc.s.mk_minimal_by_scs(tc.s.pop_tys(preds)) {
+        if tc.s.mk_prov_evidence(dicts[i.to_u64()]) is .Some((pred, ev)) {
+            prov_theta.push(pred)
+            prov_evs.push(ev)
+        }
+    }
+    let arg_tys: Vec<Ty> = []
+    let arg_exprs: Vec<HsExpr> = []
+    for a in args {
+        let v = tc.s.zonk_id(a)
+        arg_tys.push(tc.s.var_type(v))
+        arg_exprs.push(tc.s.nl_hs_var(v))
+    }
+    // `dependentArgErr`: types can't mention coercions that the pattern binds.
+    let all_tys = arg_tys.clone()
+    for v in dicts { all_tys.push(tc.s.var_type(v)) }
+    let free: Vec<u32> = []
+    tc.s.maps.values(tc.s.ty_co_vars_of_types(tc.s.add_tys(all_tys[..])), mut free)
+    for v in free { if tc.s.is_id(Var { id: v }) { fail tc.err("TcRnPatSynEscapedCoercion") } }
+    let theta = tc.s.add_tys(prov_theta[..])
+    let open = tc.candidate_q_ty_vars_of_types(theta)?
+    tc.do_not_quantify_ty_vars(open)?
+    let parts = PatSynParts {
+        pat, univ: tc.flagged(r.tvs, .Inferred), req_theta: tc.s.var_types(r.given), req_binds: r.binds, req_dicts: r.given
+        ex: tc.flagged(ex_tvs, .Inferred), ex_tys: tc.s.mk_ty_var_tys(ex_tvs), prov_theta: theta, prov_evs
+        args: arg_exprs, arg_tys: tc.s.add_tys(arg_tys[..]), pat_ty
+    }
+    tc.tc_patsyn_finish(d, true, parts, prags, mut out)?
+}
+
+/// `mkTyVarBinders`
+priv fn Tc.flagged(mut tc: Tc, tvs: Vars, vis: Vis) -> Binders {
+    let all = [Binder { v: tc.s.var_at(tvs, i), vis } for i in 0..tvs.len]
+    tc.s.add_binders(all[..])
+}
+
+/// `mkProvEvidence`: an equality is provided in its boxed form. A representational one between types of different kinds has none.
+priv fn Store.mk_prov_evidence(mut s: Store, v: Var) -> Option<(Ty, EvTerm)> {
+    let pred = s.var_type(v)
+    let arg = s.mk_var(v)
+    let (rel, a, b) = match s.classify_pred_type(pred) { .Eq { rel, lhs, rhs } => (rel, lhs, rhs), _ => return .Some((pred, s.ev_expr_term(arg))) }
+    let (k1, k2) = (s.type_kind(a), s.type_kind(b))
+    let same = s.eq_type(k1, k2)
+    if rel is .ReprEq && !same { return .None }
+    let (con, data, tys) = if !same { (fhc.exact.builtin.HEQ_TYCON_KEY, fhc.exact.builtin.HEQ_DATACON_KEY, s.add_tys([k1, k2, a, b])) } else if rel is .ReprEq {
+        (fhc.exact.builtin.COERCIBLE_TYCON_KEY, fhc.exact.builtin.COERCIBLE_DATACON_KEY, s.add_tys([k1, a, b]))
+    } else { (fhc.exact.builtin.EQ_TYCON_KEY, fhc.exact.builtin.EQ_DATACON_KEY, s.add_tys([k1, a, b])) }
+    let c = s.known_class(con)
+    .Some((s.mk_class_pred(c, tys), s.ev_data_con_app(s.known_datacon(data), tys, [arg])))
+}
+
+/// `tcCheckPatSynDecl`: with a signature.
+priv fn Tc.tc_check_pat_syn_decl(mut tc: Tc, d: PatSynBindData, sig: TcPatSynInfo, prags: PragEnv, mut out: Vec<HsBind>) fails { Stop } {
+    let name = d.name.id.name()
+    let names = tc.s.hs.pat_syn_args(d.args)
+    // `tcSplitFunTysN`
+    let arg_tys: Vec<Ty> = []
+    let pat_ty = sig.body
+    for _ in names {
+        match tc.s.tc_split_fun_ty(pat_ty) {
+            .Some((arg, res)) => {
+                if !tc.s.is_many_ty(arg.mult) { fail tc.err("TcRnLinearPatSyn") }
+                arg_tys.push(arg.ty)
+                pat_ty = res
+            }
+            .None => fail tc.err("TcRnPatSynArityMismatch")
+        }
+    }
+    let in_result = tc.s.ty_co_vars_of_type(pat_ty)
+    for i in 0..sig.ex.len { if tc.s.in_set(in_result, tc.s.binder_at(sig.ex, i).v) { fail tc.err("TcRnPatSynExistentialInResult") } }
+    // The variables without a `forall` are universal if the result or a required constraint needs them.
+    let seeds = tc.s.maps.plus(in_result, tc.s.ty_co_vars_of_types(sig.req))
+    for i in 0..sig.univ.len {
+        let v = tc.s.binder_at(sig.univ, i).v
+        seeds = tc.s.maps.insert(seeds, tc.s.unique(v), v.id)
+    }
+    let fixed = tc.s.close_over_kinds(seeds)
+    let univ: Vec<Binder> = []
+    let ex: Vec<Binder> = []
+    for i in 0..sig.implicit.len {
+        let b = tc.s.binder_at(sig.implicit, i)
+        if tc.s.in_set(fixed, b.v) { univ.push(b) } else { ex.push(b) }
+    }
+    let univ_bndrs = tc.s.append_binders(tc.s.add_binders(univ[..]), sig.univ)
+    let ex_bndrs = tc.s.append_binders(tc.s.add_binders(ex[..]), sig.ex)
+    let info = tc.mk_skolem_info(.SigType { ctxt: .PatSyn { name } })
+    let (u0, skol_univ) = tc.skolemise_tv_bndrs(info, Subst {}, univ_bndrs)
+    let (u, skol_ex) = tc.skolemise_tv_bndrs(info, u0, ex_bndrs)
+    let req_theta = tc.s.subst_tys(u0, sig.req)
+    let prov_theta = tc.s.subst_tys(u, sig.prov)
+    let skol_args = tc.s.subst_tys(u, tc.s.add_tys(arg_tys[..]))
+    let skol_pat_ty = tc.s.subst_ty(u, pat_ty)
+    let req_dicts = tc.new_ev_vars(req_theta)
+
+    let e = tc.begin_level()
+    let univ_names = [tc.s.var_name(tc.s.binder_at(univ_bndrs, i).v) for i in 0..univ_bndrs.len]
+    let univ_tvs = tc.s.binder_vars(skol_univ)
+    tc.tc_extend_name_ty_var_env(tc.s.hs.list(univ_names[..]), univ_tvs)
+    let mark = tc.pat_mark()
+    let pat = tc.begin_check_pat(tc.match_ctxt_of(.PatSyn), d.pat, Scaled { mult: tc.s.wired.many_ty, ty: skol_pat_ty })?
+    let inst = Subst {}
+    for i in 0..univ_tvs.len { inst = tc.s.extend_in_scope(inst, tc.s.var_at(univ_tvs, i)) }
+    let ex_metas: Vec<Var> = []
+    for i in 0..skol_ex.len {
+        let (next, tv) = tc.new_meta_ty_var_x(inst, tc.s.binder_at(skol_ex, i).v)
+        inst = next
+        ex_metas.push(tv)
+    }
+    let origin = tc.add_origin(.ProvCtxt { name })
+    let wanted_theta = tc.s.subst_tys(inst, prov_theta)
+    let prov_evs = [tc.emit_wanted(origin, tc.s.ty_at(wanted_theta, i)) for i in 0..wanted_theta.len]
+    let args: Vec<HsExpr> = []
+    for i in 0..names.len() {
+        // `tc_arg`
+        let arg = names[i].id.name()
+        let outer = tc.enter(tc.span_of(arg))
+        let v = tc.tc_lookup_id(arg)?
+        let wanted_ty = tc.s.subst_ty(inst, tc.s.ty_at(skol_args, i.to_u32()))
+        let wrap = tc.tc_sub_type_sigma(tc.add_origin(.OccurrenceOf { name: tc.s.var_name(v) }), .GenSig, tc.s.var_type(v), wanted_ty)
+        args.push(tc.s.mk_hs_wrap(wrap, tc.s.nl_hs_var(v)))
+        tc.leave(outer)
+    }
+    tc.end_pats(mark)
+    let level = e.level()
+    let wanted = tc.end_level(e)
+    let (implics, binds) = tc.build_implication_for(level, info, univ_tvs, req_dicts, wanted)
+    tc.simplify_top_implic(implics)?
+    let ex_tys = tc.s.mk_ty_var_tys(tc.s.add_vars(ex_metas[..]))
+    let parts = PatSynParts {
+        pat, univ: skol_univ, req_theta, req_binds: binds, req_dicts, ex: skol_ex, ex_tys, prov_theta, prov_evs, args, arg_tys: skol_args, pat_ty: skol_pat_ty
+    }
+    tc.tc_patsyn_finish(d, false, parts, prags, mut out)?
+}
+
+/// `skolemiseTvBndrsX`: skolems that keep the names of the variables.
+priv fn Tc.skolemise_tv_bndrs(mut tc: Tc, info: SkolInfo, u: Subst, l: Binders) -> (Subst, Binders) {
+    let all: Vec<Binder> = []
+    let subst = u
+    for i in 0..l.len {
+        let b = tc.s.binder_at(l, i)
+        let kind = tc.s.subst_ty(subst, tc.s.var_type(b.v))
+        let v = tc.mk_tc_ty_var(tc.s.var_name(b.v), kind, .Skolem { info: info.id, level: tc.lcl.level + 1, overlappable: false })
+        subst = tc.s.extend_tv_subst_with_clone(subst, b.v, v)
+        all.push(Binder { v, vis: b.vis })
+    }
+    (subst, tc.s.add_binders(all[..]))
+}
+
+/// `tc_patsyn_finish`
+priv fn Tc.tc_patsyn_finish(mut tc: Tc, d: PatSynBindData, inferred: bool, move p: PatSynParts, prags: PragEnv, mut out: Vec<HsBind>) fails { Stop } {
+    let name = d.name.id.name()
+    let fields = tc.lookup_constructor_fields(name)
+    let (z1, univ1) = tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), p.univ)
+    let req1 = tc.s.map_tys(z1, p.req_theta)
+    let (z2, ex1) = tc.s.zonk_ty_var_binders(z1, p.ex)
+    let prov1 = tc.s.map_tys(z2, p.prov_theta)
+    let pat_ty1 = tc.s.map_ty(z2, p.pat_ty)
+    let args1 = tc.s.map_tys(z2, p.arg_tys)
+    let (t1, univ) = tc.s.tidy_binders(TidyEnv {}, univ1)
+    let (t2, ex) = tc.s.tidy_binders(t1, ex1)
+    // The matcher binds the variables with their new names, so the last zonking puts these into its body. (The names in a signature stay.)
+    if inferred {
+        for i in 0..univ.len {
+            let old = tc.s.var_name(tc.s.binder_at(p.univ, i).v)
+            let new = tc.s.var_name(tc.s.binder_at(univ, i).v)
+            tc.s.names.names[old.id.to_u64()] = tc.s.names.names[new.id.to_u64()]
+        }
+    }
+    p.univ = univ
+    p.ex = ex
+    p.req_theta = tc.s.tidy_types(t2, req1)
+    p.prov_theta = tc.s.tidy_types(t2, prov1)
+    p.arg_tys = tc.s.tidy_types(t2, args1)
+    p.pat_ty = tc.s.tidy_type(t2, pat_ty1)
+    let (matcher, matcher_ty, matcher_void) = tc.tc_pat_syn_matcher(d.name, p, prags, mut out)
+    let (builder, builder_ty, builder_void) = if d.dir is .Uni { (NameId {}, Ty {}, false) } else { tc.mk_pat_syn_builder(name, p) }
+    let made = PatSynData {
+        name, args: p.arg_tys, infix: d.args is .Infix { .. }, fields, univ, req_theta: p.req_theta, ex, prov_theta: p.prov_theta, result: p.pat_ty
+        matcher, matcher_ty, matcher_void, builder, builder_ty, builder_void
+    }
+    tc.s.patsyns.push(made)
+    let ps = PatSyn { id: (tc.s.patsyns.len() - 1).to_u32() }
+    tc.tc_extend_global_env([.PatSyn { ps }])
+    // `mkPatSynRecSelBinds`
+    let selectors = [tc.mk_one_record_selector([.PatSyn { ps }], ps.id, true, tc.s.words[(fields.from + i).to_u64()], tc.xopt(.FieldSelectors)) for i in 0..fields.len]
+    tc.tc_rec_sel_binds(selectors[..])?
+}
+
+/// `tcPatSynMatcher`:
+///
+/// ```
+/// $mP :: forall {rep} {r :: TYPE rep} univ. req => t -> (forall ex. prov => args -> r) -> ((# #) -> r) -> r
+/// $mP scrut cont fail = case scrut of { pat -> cont dicts args; _ -> fail (# #) }
+/// ```
+priv fn Tc.tc_pat_syn_matcher(mut tc: Tc, l: LId, p: PatSynParts, prags: PragEnv, mut out: Vec<HsBind>) -> (NameId, Ty, bool) {
+    let name = l.id.name()
+    let many = tc.s.wired.many_ty
+    let rr_name = tc.new_name_at(OccName { space: .TyVar, text: tc.s.intern("rep") }, l.span)
+    let tv_name = tc.new_name_at(OccName { space: .TyVar, text: tc.s.intern("r") }, l.span)
+    let rr = tc.s.mk_ty_var(rr_name, tc.s.wired.runtime_rep_ty)
+    let res = tc.s.mk_ty_var(tv_name, tc.s.mk_type_app(tc.s.mk_ty_var_ty(rr)))
+    let res_ty = tc.s.mk_ty_var_ty(res)
+    let unit_ty = tc.s.unboxed_unit_ty()
+    let unit_con = tc.s.tuple_data_con(.Unboxed, 0)
+    // A pattern of an unlifted type without arguments: the continuation still has to be a function.
+    let is_unlifted = p.args.len() == 0 && p.prov_evs.len() == 0
+    let cont_tys = if is_unlifted { tc.s.add_tys([unit_ty]) } else { p.arg_tys }
+    let ex_tvs = tc.s.binder_vars(p.ex)
+    let cont_ty = tc.s.mk_flagged_sigma_ty(.Inferred, ex_tvs, p.prov_theta, tc.s.mk_vis_fun_tys_many(cont_tys, res_ty))
+    let fail_ty = tc.s.mk_vis_fun_ty_many(unit_ty, res_ty)
+    let matcher_name = tc.new_implicit_binder(name, "$$m")
+    let scrut = tc.new_sys_local_id("scrut", many, p.pat_ty)
+    let cont = tc.new_sys_local_id("cont", many, cont_ty)
+    let fail_ = tc.new_sys_local_id("fail", many, fail_ty)
+    let arg_tys = tc.s.add_tys([p.pat_ty, cont_ty, fail_ty])
+    let tvs = tc.s.append_vars(tc.s.add_vars([rr, res]), tc.s.binder_vars(p.univ))
+    let sigma = tc.s.mk_flagged_sigma_ty(.Inferred, tvs, p.req_theta, tc.s.mk_vis_fun_tys_many(arg_tys, res_ty))
+    let matcher = tc.s.mk_exported_local_id(.Vanilla, matcher_name, sigma)
+
+    let inst = tc.s.wp_compose(tc.s.mk_wp_ev_apps(p.prov_evs[..]), tc.s.mk_wp_ty_apps(p.ex_tys))
+    let cont_e = tc.s.mk_hs_wrap(inst, tc.s.nl_hs_var(cont))
+    if is_unlifted { cont_e = tc.s.nl_hs_app(cont_e, tc.s.nl_hs_data_con(unit_con)) } else { for a in p.args { cont_e = tc.s.nl_hs_app(cont_e, a) } }
+    let alts: Vec<Match> = [tc.s.mk_hs_case_alt(p.pat, cont_e)]
+    if !tc.is_irrefutable_tc_pat(tc.xopt(.Strict), p.pat) {
+        let wild = tc.s.hs.add_pat(Span {}, .Wild { ty: p.pat_ty })
+        alts.push(tc.s.mk_hs_case_alt(wild, tc.s.nl_hs_app(tc.s.nl_hs_var(fail_), tc.s.nl_hs_data_con(unit_con))))
+    }
+    let span = tc.s.hs.pat_span(p.pat)
+    let cases = tc.generated_matches_of(span, alts[..], tc.s.add_tys([p.pat_ty]), res_ty)
+    let body = tc.s.hs.add_expr(span, .Case { ctxt: tc.match_ctxt_of(.PatSyn), scrut: tc.s.nl_hs_var(scrut), matches: cases })
+    let let_body = tc.expr_at(span, tc.s.mk_hs_wrap(tc.s.mk_wp_let(p.req_binds), body))
+    let pats = [tc.s.nl_var_pat(scrut), tc.s.nl_var_pat(cont), tc.s.nl_var_pat(fail_)]
+    let lam_match = tc.s.mk_simple_match(tc.match_ctxt_of(.Lambda), pats[..], let_body)
+    let lam = tc.s.hs.add_expr(Span {}, .Lam { matches: tc.generated_matches_of(Span {}, [lam_match], arg_tys, res_ty) })
+    // `mkHsLams`
+    let lams = tc.s.mk_hs_wrap(tc.s.wp_compose(tc.s.mk_wp_ty_lams(tvs), tc.s.mk_wp_ev_lams(p.req_dicts)), lam)
+    let one = tc.s.mk_match(tc.s.mk_prefix_fun_rhs(LId.of(name.idp(), l.span)), [], lams)
+    let matches = tc.generated_matches_of(Span {}, [one], Tys {}, res_ty)
+    let own_prags = [tc.add_inline_prag_arity(p.req_theta.len + 3, sig) for sig in tc.lookup_prag_env(prags, name)]
+    let v = tc.add_inline_prags(matcher, own_prags[..])
+    out.push(tc.s.hs.add_bind(Span {}, .Fun { fun: LId.of(v.idp(), l.span), matches, fvs: NameSet {}, wrap: Wrapper {}, scc: SccMark {} }))
+    (matcher_name, sigma, is_unlifted)
+}
+
+/// A checked `MatchGroup` that nobody checks for completeness.
+priv fn Tc.generated_matches_of(mut tc: Tc, span: Span, alts: [Match], tys: Tys, res_ty: Ty) -> MatchGroup {
+    let arg_tys = [Scaled { mult: tc.s.wired.many_ty, ty: tc.s.ty_at(tys, i) } for i in 0..tys.len]
+    tc.s.hs.add_match_group(span, MatchGroupData { alts: tc.s.hs.list(alts), origin: .Generated { check: .SkipPmc }, arg_tys: tc.s.hs.list(arg_tys[..]), res_ty })
+}
+
+/// `mkPatSynBuilder`
+priv fn Tc.mk_pat_syn_builder(mut tc: Tc, name: NameId, p: PatSynParts) -> (NameId, Ty, bool) {
+    let builder = tc.new_implicit_binder(name, "$$b")
+    let theta = tc.s.append_tys(p.req_theta, p.prov_theta)
+    let needs_void = tc.s.is_unlifted_type(p.pat_ty) && p.arg_tys.len == 0 && theta.len == 0
+    let tau = tc.s.mk_invis_fun_tys(theta, tc.s.mk_vis_fun_tys_many(p.arg_tys, p.pat_ty))
+    let sigma = tc.s.mk_for_all_tys(p.univ, tc.s.mk_for_all_tys(p.ex, tau))
+    if needs_void { sigma = tc.s.mk_vis_fun_ty_many(tc.s.unboxed_unit_ty(), sigma) }
+    (builder, sigma, needs_void)
+}
+
+/// `tcPatSynBuilderBind`: the function that builds, once all bindings of the module are checked.
+fn Tc.tc_pat_syn_builder_bind(mut tc: Tc, prags: PragEnv, bind: PatSynBind) -> Vec<HsBind> fails { Stop } {
+    let d = tc.s.hs.pat_syn_bind(bind)
+    let name = d.name.id.name()
+    let args = tc.s.hs.pat_syn_args(d.args)
+    let group = match d.dir {
+        .Uni => return []
+        .Explicit { matches } => matches
+        .Implicit => {
+            let vars = fhc.exact.Map64 {}
+            for a in args { vars = tc.s.maps.insert(vars, tc.unique_of(a.id.name()), 1) }
+            let body = tc.pat_to_expr(vars, d.pat)?
+            let pats = [tc.s.hs.add_pat(a.span, .Var { v: a }) for a in args]
+            let one = tc.s.mk_match(tc.s.mk_prefix_fun_rhs(d.name), pats[..], body)
+            tc.s.hs.add_match_group(Span {}, MatchGroupData { alts: tc.s.hs.list([one]), origin: .Generated { check: .SkipPmc } })
+        }
+    }
+    let ps = tc.s.patsyn(tc.tc_lookup_pat_syn(name)?)
+    if ps.builder.id == 0 { return [] }
+    let builder = tc.s.mk_exported_local_id(.Vanilla, ps.builder, ps.builder_ty)
+    let arity = ps.req_theta.len + ps.prov_theta.len + ps.args.len + if ps.builder_void { 1 } else { 0 }
+    let own_prags = [tc.add_inline_prag_arity(arity, sig) for sig in tc.lookup_prag_env(prags, name)]
+    let v = tc.add_inline_prags(builder, own_prags[..])
+    if ps.builder_void {
+        // `add_dummy_arg`
+        let g = tc.s.hs.match_group(group)
+        if g.alts.len != 1 { tc.s.panic("add_dummy_arg") }
+        let first = tc.s.hs.at(g.alts, 0)
+        let m = tc.s.hs.match_(first)
+        let pats: Vec<HsPat> = [tc.gen_plain_wild_pat()]
+        for i in 0..m.pats.len { pats.push(tc.s.hs.at(m.pats, i)) }
+        m.pats = tc.s.hs.list(pats[..])
+        g.alts = tc.s.hs.list([tc.s.hs.add_match(tc.s.hs.match__span(first), m)])
+        group = tc.s.hs.add_match_group(tc.s.hs.match_group_span(group), g)
+    }
+    let fun = LId.of(tc.s.var_name(v).idp(), d.name.span)
+    let b = tc.s.hs.add_bind(Span {}, .Fun { fun, matches: group, fvs: NameSet {}, wrap: Wrapper {}, scc: SccMark {} })
+    let sig = tc.complete_sig_from_id(.PatSyn { name }, v)
+    let out: Vec<HsBind> = []
+    let _ = tc.tc_poly_check(PragEnv {}, sig, b, mut out)?
+    out
+}
+
+/// `nlWildPatName`
+priv fn Tc.gen_plain_wild_pat(mut tc: Tc) -> HsPat { tc.s.hs.add_pat(Span {}, .Wild { ty: Ty {} }) }
+
+/// `tcPatToExpr`: the expression that builds what the pattern matches; `vars` are the synonym's arguments.
+priv fn Tc.pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, pat: HsPat) -> HsExpr fails { Stop } {
+    let span = tc.s.hs.pat_span(pat)
+    let node: HsExprNode = match tc.s.hs.pat(pat) {
+        .Con { con, args, .. } => match args {
+            .Prefix { pats, .. } => return tc.con_pat_to_expr(vars, span, con, [tc.s.hs.at(pats, i) for i in 0..pats.len][..])?
+            .Infix { left, right } => return tc.con_pat_to_expr(vars, span, con, [left, right])?
+            .Rec { fields } => {
+                let d = tc.s.hs.record_pats(fields)
+                let all: Vec<RecordExpr> = []
+                for i in 0..d.fields.len {
+                    let x = tc.s.hs.at(d.fields, i)
+                    let f = tc.s.hs.record_pat(x)
+                    let e = tc.pat_to_expr(vars, f.pat)?
+                    all.push(tc.s.hs.add_record_expr(tc.s.hs.record_pat_span(x), RecordExprData { field: f.field, e, pun: f.pun }))
+                }
+                let new = tc.s.hs.add_record_exprs(tc.s.hs.record_pats_span(fields), RecordExprsData { fields: tc.s.hs.list(all[..]), dotdot: d.dotdot })
+                .RecordCon { con_expr: HsExpr {}, con, fields: new }
+            }
+        }
+        .Sig { pat: inner, .. } | .Expanded { expanded: inner, .. } => return tc.pat_expr_at(span, tc.pat_to_expr(vars, inner)?)
+        .Splice { result, .. } => {
+            if result.id == 0 { tc.s.panic("tcPatToExpr: invalid nested splice") }
+            return tc.pat_expr_at(span, tc.pat_to_expr(vars, result)?)
+        }
+        .Var { v } => {
+            if !tc.s.maps.has(vars, tc.unique_of(v.id.name())) { fail tc.err_at(tc.s.hs.pat_span(pat), "TcRnPatSynInvalidRhs") }
+            .Var { v }
+        }
+        .Par { pat: inner } => .Par { e: tc.pat_to_expr(vars, inner)? }
+        .List { pats, .. } => .List { ty: Ty {}, items: tc.pats_to_exprs(vars, pats)? }
+        .Tuple { pats, boxed, .. } => {
+            let l = tc.pats_to_exprs(vars, pats)?
+            let all = [tc.s.hs.add_tup_arg(Span {}, .Present { e: tc.s.hs.at(l, i) }) for i in 0..l.len]
+            .Tuple { args: tc.s.hs.list(all[..]), boxed }
+        }
+        .Sum { pat: inner, alt, arity, .. } => .Sum { tys: Tys {}, alt, arity, e: tc.pat_expr_at(Span {}, tc.pat_to_expr(vars, inner)?) }
+        .Lit { lit } => .Lit { lit }
+        .N { lit, neg, .. } => {
+            if neg.id == 0 { .OverLit { lit } } else {
+                let e = tc.s.hs.add_expr(Span {}, .OverLit { lit })
+                .App { fun: tc.s.hs.syntax_expr(neg).e, arg: tc.s.parenthesize_hs_expr(APP_PREC, e) }
+            }
+        }
+        .View { inverse, pat: inner, .. } => {
+            if inverse.id == 0 { fail tc.err_at(span, "TcRnPatSynInvalidRhs") }
+            let arg = tc.pat_expr_at(tc.generated_span(), tc.pat_to_expr(vars, inner)?)
+            .App { fun: tc.wrap_gen_span(tc.s.hs.expr(inverse)), arg }
+        }
+        _ => fail tc.err_at(span, "TcRnPatSynInvalidRhs")
+    }
+    tc.s.hs.add_expr(span, node)
+}
+
+/// A copy of the expression at another place: patterns around it leave nothing but theirs.
+priv fn Tc.pat_expr_at(mut tc: Tc, span: Span, e: HsExpr) -> HsExpr { tc.s.hs.add_expr(span, tc.s.hs.expr(e)) }
+
+priv fn Tc.pats_to_exprs(mut tc: Tc, vars: fhc.exact.Map64, pats: Seq<HsPat>) -> Seq<HsExpr> fails { Stop } {
+    let all: Vec<HsExpr> = []
+    for i in 0..pats.len { all.push(tc.pat_to_expr(vars, tc.s.hs.at(pats, i))?) }
+    tc.s.hs.list(all[..])
+}
+
+/// `mkPrefixConExpr`
+priv fn Tc.con_pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, span: Span, con: LId, pats: [HsPat]) -> HsExpr fails { Stop } {
+    let args: Vec<HsExpr> = []
+    for p in pats { args.push(tc.pat_to_expr(vars, p)?) }
+    let e = tc.s.hs.add_expr(con.span, .Var { v: con })
+    for a in args { e = tc.s.hs.add_expr(tc.combine_spans(tc.s.hs.expr_span(e), tc.s.hs.expr_span(a)), .App { fun: e, arg: a }) }
+    tc.pat_expr_at(span, e)
+}
+
+/// `tcCollectEx`: the existential variables and the evidence that the constructors of a checked pattern bind.
+priv fn Tc.collect_ex(tc: Tc, pat: HsPat, mut tvs: Vec<Var>, mut dicts: Vec<Var>) {
+    match tc.s.hs.pat(pat) {
+        .Lazy { pat } | .As { pat, .. } | .Par { pat } | .Bang { pat } | .Sum { pat, .. } | .View { pat, .. } | .Sig { pat, .. } | .Co { pat, .. } => tc.collect_ex(pat, mut tvs, mut dicts)
+        .Expanded { expanded, .. } => tc.collect_ex(expanded, mut tvs, mut dicts)
+        .List { pats, .. } | .Tuple { pats, .. } => for i in 0..pats.len { tc.collect_ex(tc.s.hs.at(pats, i), mut tvs, mut dicts) }
+        .Con { tc: x, args, .. } => {
+            let d = tc.s.hs.con_pat_tc(x)
+            for i in 0..d.tvs.len { tvs.push(tc.s.var_at(d.tvs, i)) }
+            for i in 0..d.dicts.len { dicts.push(tc.s.var_at(d.dicts, i)) }
+            match args {
+                .Prefix { pats, .. } => for i in 0..pats.len { tc.collect_ex(tc.s.hs.at(pats, i), mut tvs, mut dicts) }
+                .Infix { left, right } => {
+                    tc.collect_ex(left, mut tvs, mut dicts)
+                    tc.collect_ex(right, mut tvs, mut dicts)
+                }
+                .Rec { fields } => {
+                    let l = tc.s.hs.record_pats(fields).fields
+                    for i in 0..l.len { tc.collect_ex(tc.s.hs.record_pat(tc.s.hs.at(l, i)).pat, mut tvs, mut dicts) }
+                }
+            }
+        }
+        _ => {}
+    }
+}

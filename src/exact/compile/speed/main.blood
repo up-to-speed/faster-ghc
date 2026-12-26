@@ -1,0 +1,192 @@
+/// `compilespeed BUILTIN INDEX HOMES --source LIST [OPTIONS] DUMP.iface..`: how long the exact compiler takes for whole modules, from the source to the
+/// object and the interface file, by stage.
+///
+/// The arguments are those of compiletool (`src/exact/compile/tool`). Each module is compiled `-r N` times (default 5), and the fastest run counts. Reading
+/// files comes before and isn't measured. Instructions are the steadiest number. `--modules` prints each module, `--digest FILE` writes a checksum of both files
+/// for each: compare those of two builds of this program. `--front` ends after the type checker, and the last line counts only the renamer and the type checker.
+///
+/// `--one-store` compiles all modules one after the other in one store, as fhc's worker does; without it each has a store of its own. The checksums must be the
+/// same. Here `-r` compiles every module so many times in a row, and only the first time reads what the interface files say.
+namespace fhc.exact.core.compilespeed
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel, fhc.exact.core.SpliceHost.None } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: compilespeed BUILTIN INDEX HOMES --source LIST [--header PATH] [-r N] [--modules] [--one-store] [--front] [--digest FILE] DUMP.iface..")
+            return 2u8
+        }
+        let f = fhc.exact.core.rntool.Files.new(move std.sys.Fs.read(args[0])?)
+        f.read_index(std.text.from_utf8_lossy(std.sys.Fs.read(args[1])?))
+        f.read_homes(std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?))
+        let r = Runs { times: 5, header: "", modules: false, front: false, digest: "", stages: [], total: 0, count: 0, lines: 0, failed: 0, cost: fhc.speed.Cost {}, shared: Shared.none() }
+        let digest = ""
+        let hw = std.perf.HwCounters.open()
+        defer hw.close()
+        let i = 3u64
+        while i < args.len() {
+            let a = args[i].clone()
+            i += 1
+            match a {
+                "--modules" => r.modules = true
+                "--front" => r.front = true
+                "--one-store" => {
+                    let s = f.initial() catch { fhc.exact.BadDump { at, why } => {
+                        std.sys.Stdio.eprintln("${args[0]}: $at: $why")
+                        return 2u8
+                    } }
+                    let start = s.start_of_all()
+                    r.shared = Shared { on: true, s: move s, start: move start, there: Map.new() }
+                }
+                "--source" | "--header" | "-r" | "--digest" => {
+                    let value = if i < args.len() { args[i].clone() } else { "" }
+                    i += 1
+                    if a == "--source" { f.read_sources(std.text.from_utf8_lossy(std.sys.Fs.read(value)?)) }
+                    if a == "--header" { r.header = value.clone() }
+                    if a == "--digest" { digest = value.clone() }
+                    if a == "-r" { r.times = std.num.parse_u64(value) catch { _ => 5u64 } }
+                }
+                _ => if a.ends_with(".iface") { r.module_(hw, f, a[..a.len() - 6].clone())? }
+            }
+        }
+        for (stage, ns) in r.stages { std.sys.Stdio.write_out("${ms(ns)}  $stage\n")? }
+        std.sys.Stdio.write_out("${ms(r.total)}  all: ${r.count} modules, ${r.lines} lines, ${r.failed} not compiled\n")?
+        let c = r.cost
+        std.sys.Stdio.write_out("${c.instructions / 1_000_000} million instructions, ${c.cycles / 1_000_000} million cycles, ${c.allocations / 1000} thousand allocations\n")?
+        if digest != "" { std.sys.Fs.write_atomic(digest, r.digest)? }
+        0u8
+    }
+}
+
+/// What was measured, added up over all modules
+priv struct Runs {
+    times: u64
+    header: str
+    modules: bool
+    front: bool
+    digest: str
+    stages: Vec<(str, u64)>
+    total: u64
+    count: u64
+    lines: u64
+    failed: u64
+    cost: fhc.speed.Cost
+    shared: Shared
+}
+
+/// The store of `--one-store`, and which files it has
+priv struct Shared { on: bool, s: fhc.exact.core.Store, start: fhc.exact.core.StoreStart, there: Map<u32, str> }
+
+priv fn Shared.none() -> Shared {
+    let s = fhc.exact.core.Store.new()
+    let start = s.start_of_all()
+    Shared { on: false, s: move s, start: move start, there: Map.new() }
+}
+
+/// Compiles a module. Afterwards the store is in `s` again, whatever happened.
+priv fn compile(
+    mut s: fhc.exact.core.Store, d: fhc.exact.core.NewIfaceDump, source: fhc.exact.core.ModuleSource, move text: Vec<u8>
+) -> fhc.exact.core.CompiledModule needs { fhc.exact.core.SpliceHost, std.sys.Fs } fails { fhc.exact.core.NotCompiled } {
+    let m = fhc.exact.core.start_module(mut s, source, move text)?
+    let tree = m.front.tree
+    fhc.exact.core.rntool.fill_finder(mut m.front.tc, d, tree)
+    let ended = try fhc.exact.core.finish_module(mut m)
+    s = m.store()
+    ended?
+}
+
+/// The first part of `compile`: parses, renames and checks a module. `cost` is that of renaming and checking.
+priv fn check_only(
+    mut s: fhc.exact.core.Store, d: fhc.exact.core.NewIfaceDump, source: fhc.exact.core.ModuleSource, move text: Vec<u8>, hw: std.perf.HwCounters, mut cost: fhc.speed.Cost
+) -> fhc.exact.core.CompiledModule needs { fhc.exact.core.SpliceHost, std.sys.Fs } fails { fhc.exact.core.NotCompiled } {
+    let start = std.perf.now_ns()
+    let m = fhc.exact.core.start_module(mut s, source, move text)?
+    let tree = m.front.tree
+    fhc.exact.core.rntool.fill_finder(mut m.front.tc, d, tree)
+    let parsed = std.perf.now_ns()
+    let before = fhc.speed.now(hw)
+    let ended = try m.front.tc.tc_rn_module(tree)
+    cost = fhc.speed.since(hw, before)
+    let end = std.perf.now_ns()
+    if ended is .Err(e) { fail fhc.exact.core.NotCompiled { stage: "type checker", why: e.why.clone() } }
+    s = m.store()
+    fhc.exact.core.CompiledModule { object: [], iface: [], stub: fhc.exact.core.StubFiles {}, opened: [], laps: [("parser", parsed - start), ("type checker", end - parsed)] }
+}
+
+/// Milliseconds, right aligned
+priv fn ms(ns: u64) -> str {
+    let thousandths = "${ns / 1000 % 1000 + 1000}"
+    let text = "${ns / 1_000_000}.${thousandths[1..]} ms"
+    let out = ""
+    for _ in text.len()..14 { out = "$out " }
+    "$out$text"
+}
+
+priv fn Runs.module_(mut r: Runs, hw: std.perf.HwCounters, f: fhc.exact.core.rntool.Files, path: str) needs { fhc.exact.core.SpliceHost, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let line = f.source_of(path)
+    if line.len() < 2 { return }
+    try {
+        let d = fhc.exact.core.NewIfaceDump.read(move std.sys.Fs.read("$path.iface")?)?
+        let one = r.shared.on
+        let ready = if one { fhc.exact.core.Store.new() } else { f.store(d)? }
+        if one {
+            r.shared.start.renew(mut r.shared.s)
+            f.add_files(mut r.shared.s, mut r.shared.there, d)?
+            r.shared.s.keep()
+        }
+        let text = std.sys.Fs.read(line[1])?
+        let best: Vec<(str, u64)> = []
+        let fastest = std.u64.MAX
+        let cost = fhc.speed.Cost {}
+        let opened = 0u64
+        let sum = ""
+        for _ in 0..r.times {
+            let start = std.perf.now_ns()
+            if one { r.shared.start.renew(mut r.shared.s) }
+            let s = if one { std.mem.replace(mut r.shared.s, fhc.exact.core.Store.new()) } else { ready.clone() }
+            if one { f.add_boot(mut s, d)? }
+            let copied = std.perf.now_ns()
+            let source = fhc.exact.core.ModuleSource {
+                path: line[1].clone(), boot: d.new.source == 1, options: [x.clone() for x in line[2..]], version_header: r.header.clone()
+            }
+            let own_text = text.clone()
+            let before = fhc.speed.now(hw)
+            let c = fhc.speed.Cost {}
+            let ended = if r.front { try check_only(mut s, d, source, move own_text, hw, mut c) } else { try compile(mut s, d, source, move own_text) }
+            let end = std.perf.now_ns()
+            if !r.front { c = fhc.speed.since(hw, before) }
+            if one { r.shared.s = move s }
+            let made = ended?
+            if end - copied >= fastest { continue }
+            fastest = end - copied
+            cost = c
+            best = [(if one { "the store made ready" } else { "a copy of the store" }, copied - start)]
+            for (stage, ns) in made.laps { best.push((stage.clone(), ns)) }
+            opened = made.opened.len()
+            let a = fhc.exact.core.md5_of(made.object)
+            let b = fhc.exact.core.md5_of(made.iface)
+            sum = "${a.a} ${a.b} ${b.a} ${b.b}"
+        }
+        r.count += 1
+        r.total += fastest
+        r.cost.instructions += cost.instructions
+        r.cost.cycles += cost.cycles
+        r.cost.allocations += cost.allocations
+        let lines = std.bytes.count_byte(text, '\n')
+        r.lines += lines
+        r.digest = "${r.digest}$path $sum\n"
+        for i in 0..best.len() {
+            if i == r.stages.len() { r.stages.push((best[i].0.clone(), 0)) }
+            r.stages[i].1 += best[i].1
+        }
+        if r.modules { std.sys.Stdio.write_out("${ms(fastest)}  $lines lines, $opened interfaces: $path\n")? }
+    } catch {
+        fhc.exact.BadDump { at, why } => std.sys.Stdio.eprintln("$path: $at: $why")
+        fhc.exact.core.NotCompiled { stage, why, .. } => {
+            r.failed += 1
+            r.digest = "${r.digest}$path $stage $why\n"
+        }
+        _ => ?
+    }
+}

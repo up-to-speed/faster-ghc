@@ -1,0 +1,132 @@
+/// The host that has a process run splices: `helper/Splice.hs`.
+namespace fhc.exact.core
+
+/// Finds the server for `SpliceHost.Process`.
+pub service SpliceServer {
+    /// The socket where it listens. Starts it if need be, so somebody asks only when a splice is about to run.
+    fn socket() -> str fails { NoSplice };
+}
+
+/// What the splices of one module run with. Whoever compiles the module makes this for `SpliceHost.Process`, and ends it afterwards.
+pub struct SpliceLine {
+    /// The server, and the code that it may load. The socket is empty until a splice runs.
+    pub site: fhc.th.Site
+    pub units: Vec<SpliceUnit>
+    /// By module of the same unit: its object file, as GHC names it
+    pub objects: Map<str, str>
+    /// By object file: the module, if its unit is another one and has no library yet
+    pub loose: Map<str, str>
+    /// The hashes of libraries. They stay the same, so the next module can have them too.
+    pub digests: Map<str, Fingerprint>
+    /// A folder where other processes find these hashes. Empty for none.
+    pub kept: str
+    client: Option<fhc.th.Client>
+    /// How long the module waited for the server, in nanoseconds
+    waited: u64
+}
+
+pub fn SpliceLine.new(move site: fhc.th.Site, move units: Vec<SpliceUnit>, move objects: Map<str, str>, move loose: Map<str, str>, move digests: Map<str, Fingerprint>, kept: str) -> SpliceLine {
+    SpliceLine { site, units, objects, loose, digests, kept: kept.clone(), client: .None, waited: 0 }
+}
+
+/// Hangs up, and gives back the socket, the hashes of libraries and how long the module waited for the server, in nanoseconds.
+pub fn SpliceLine.finish(move l: SpliceLine) -> (str, Map<str, Fingerprint>, u64) needs { std.sys.Fs } {
+    let SpliceLine { site, digests, client, waited, .. } = move l
+    match move client {
+        .Some(c) => c.close()
+        .None => {}
+    }
+    (site.socket.clone(), digests, waited)
+}
+
+pub layer SpliceHost.Process(line: std.sync.Shared<std.sync.Mutex<SpliceLine>>): SpliceHost needs { std.sys.Fs, std.sys.Unix, SpliceServer } {
+    fn begin(m: SpliceModule) fails { NoSplice } {
+        let why = std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.begin(m) })
+        if why != "" { fail NoSplice { why } }
+    }
+    fn ask(message: [u8]) -> fhc.th.In fails { NoSplice } {
+        match std.sync.Shared.with_mutex<SpliceLine, Result<fhc.th.In, fhc.th.Gone>>(line, |mut l: SpliceLine| -> Result<fhc.th.In, fhc.th.Gone> { l.ask(message) }) {
+            .Ok(i) => i
+            .Err(e) => fail NoSplice { why: e.why.clone() }
+        }
+    }
+    fn units() -> Vec<SpliceUnit> fails { NoSplice } {
+        std.sync.Shared.with_mutex<SpliceLine, Vec<SpliceUnit>>(line, |mut l: SpliceLine| -> Vec<SpliceUnit> { std.mem.take(mut l.units) })
+    }
+    fn object_of(module_: str) -> str fails { NoSplice } {
+        let path = std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.objects.get(module_) ?? "" })
+        if path == "" { fail NoSplice { why: "a splice that needs $module_, which has no object file" } }
+        path
+    }
+    fn loose_module(path: str) -> str { std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.loose.get(path) ?? "" }) }
+    fn digest(path: str) -> Fingerprint fails { NoSplice } {
+        let known = std.sync.Shared.with_mutex<SpliceLine, Option<Fingerprint>>(line, |mut l: SpliceLine| -> Option<Fingerprint> { l.digests.get_cloned(path) })
+        if known is .Some(d) { return d }
+        // Object files change from build to build, libraries of packages don't.
+        let is_library = path.ends_with(".dylib") || path.ends_with(".so")
+        let kept = if is_library { std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.kept.clone() }) } else { "" }
+        let d = file_digest(path, kept) catch { std.sys.IoError { .. } => fail NoSplice { why: "a splice that needs $path, which can't be read" } }
+        std.sync.Shared.with_mutex<SpliceLine, ()>(line, |mut l: SpliceLine| -> () { if is_library { l.digests.insert(path.clone(), d) } })
+        d
+    }
+}
+
+/// The hash of a file, from the folder `kept` if somebody has read the file since it changed. The libraries that a splice needs can have 100 MB.
+priv fn file_digest(path: str, kept: str) -> Fingerprint needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kept == "" { return md5_of(std.sys.Fs.read(path)?) }
+    let seen = std.sys.Fs.stat(path)?
+    let of = md5_of(std.bytes.of_str("$path ${seen.modified.ns} ${seen.len}"))
+    let file = "$kept/${of.a}-${of.b}$KEPT_DIGEST"
+    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+    let words = [ std.num.parse_u64(w) ?? 0 for w in text.split_whitespace() ]
+    if words.len() == 3 && words[2] == (words[0] ^ words[1]) { return Fingerprint { a: words[0], b: words[1] } }
+    let d = md5_of(std.sys.Fs.read(path)?)
+    std.sys.Fs.write_atomic(file, "${d.a} ${d.b} ${d.a ^ d.b}") catch { _ => () }
+    d
+}
+
+/// What the names of files with such hashes end in
+pub const KEPT_DIGEST: str = ".digest"
+
+test "hashes of files are kept until the file changes" {
+    provide { std.sys.MemFs } {
+        try {
+            std.sys.Fs.make_dir_all("/kept")?
+            std.sys.Fs.make_dir_all("/lib")?
+            std.sys.Fs.write_atomic("/lib/a.so", "one")?
+            let first = file_digest("/lib/a.so", "/kept")?
+            assert first == md5_of(std.bytes.of_str("one")) && file_digest("/lib/a.so", "/kept")? == first
+            assert std.sys.Fs.list("/kept")?.len() == 1
+            std.sys.Fs.write_atomic("/lib/a.so", "other")?
+            assert file_digest("/lib/a.so", "/kept")? == md5_of(std.bytes.of_str("other")) && file_digest("/lib/a.so", "")? == file_digest("/lib/a.so", "/kept")?
+        } catch { std.sys.IoError { path, .. } => { assert path == "" } }
+    }
+}
+
+/// Opens the connection. Says what went wrong, or nothing.
+priv fn SpliceLine.begin(mut l: SpliceLine, m: SpliceModule) -> str needs { std.sys.Fs, std.sys.Unix, SpliceServer } {
+    l.site.socket = SpliceServer.socket() catch { NoSplice { why } => return why }
+    let c = fhc.th.Client.open_exactly(l.site, m.unit, m.name, m.file, m.exts) catch { fhc.th.Gone { why } => return why }
+    l.hold(move c)
+    ""
+}
+
+priv fn SpliceLine.hold(mut l: SpliceLine, move c: fhc.th.Client) needs { std.sys.Fs } {
+    match std.mem.replace(mut l.client, .Some(move c)) {
+        .Some(old) => old.close()
+        .None => {}
+    }
+}
+
+priv fn SpliceLine.ask(mut l: SpliceLine, message: [u8]) -> Result<fhc.th.In, fhc.th.Gone> needs { std.sys.Fs } {
+    match std.mem.replace(mut l.client, .None) {
+        .None => .Err(fhc.th.Gone { why: "no connection" })
+        .Some(c) => {
+            let since = std.perf.now_ns()
+            let i = try c.ask(l.site, message)
+            l.waited += std.perf.now_ns() - since
+            l.hold(move c)
+            i
+        }
+    }
+}

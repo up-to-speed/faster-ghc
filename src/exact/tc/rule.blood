@@ -1,0 +1,197 @@
+/// Checking rewrite rules and `default` declarations.
+///
+/// Ported from GHC.Tc.Gen.Rule and GHC.Tc.Gen.Default.
+namespace fhc.exact.core
+
+/// `tcRules`
+pub fn Tc.tc_rules(mut tc: Tc, decls: Seq<RuleDecls>) -> Seq<RuleDecls> fails { Stop } {
+    let all: Vec<RuleDecls> = []
+    for i in 0..decls.len {
+        let group = tc.s.hs.at(decls, i)
+        let outer = tc.enter(tc.s.hs.rule_decls_span(group))
+        let d = tc.s.hs.rule_decls(group)
+        let rules: Vec<RuleDecl> = []
+        for k in 0..d.rules.len {
+            let rule = tc.s.hs.at(d.rules, k)
+            let place = tc.enter(tc.s.hs.rule_decl_span(rule))
+            let checked = tc.tc_rule(tc.s.hs.rule_decl(rule))?
+            rules.push(tc.s.hs.add_rule_decl(tc.s.hs.rule_decl_span(rule), checked))
+            tc.leave(place)
+        }
+        d.rules = tc.s.hs.list(rules[..])
+        all.push(tc.s.hs.add_rule_decls(tc.s.hs.rule_decls_span(group), d))
+        tc.leave(outer)
+    }
+    tc.s.hs.list(all[..])
+}
+
+/// `tcRule`: the rule holds for all values that satisfy the constraints of its left side, so it abstracts over those that `simplifyRule` finds.
+priv fn Tc.tc_rule(mut tc: Tc, d: RuleDeclData) -> RuleDeclData fails { Stop } {
+    tc.push_ctxt(.Rule { name: d.name })
+    let info = tc.mk_skolem_info(.Rule { name: d.name })
+    // `pushTcLevelM`, `generateRuleConstraints`
+    let outer = tc.lcl
+    tc.lcl.level += 1
+    let level = tc.lcl.level
+    let inside = tc.lcl
+    let of_bndrs = tc.begin_capture()
+    let (tvs, ids) = tc.tc_rule_bndrs(d)?
+    let wanted = tc.end_capture(of_bndrs)
+    tc.lcl = inside
+    let names = [tc.s.var_name(tc.s.var_at(tvs, i)) for i in 0..tvs.len]
+    tc.tc_extend_name_ty_var_env(tc.s.hs.list(names[..]), tvs)
+    tc.tc_extend_id_env(ids)
+    let of_lhs = tc.begin_capture()
+    tc.rule_vars.push(tc.s.vars.len())
+    let (lhs, rule_ty) = tc.tc_infer_rho(d.lhs)?
+    tc.rule_vars.push(tc.s.vars.len())
+    let of_rhs = tc.end_capture(of_lhs)
+    wanted = tc.and_wc(wanted, of_rhs)
+    let rhs_capture = tc.begin_capture()
+    let rhs = tc.tc_mono_expr(d.rhs, rule_ty.check())?
+    let rhs_wanted = tc.end_capture(rhs_capture)
+    tc.lcl = outer
+
+    // `simplifyRule`: solve copies of the constraints, only to learn what types they fix.
+    let lhs_copy = tc.clone_wc(wanted)
+    let rhs_copy = tc.clone_wc(rhs_wanted)
+    tc.lcl.level = level
+    let run = tc.begin_tcs(tc.new_tc_ev_binds())
+    let lhs_left = tc.solve_wanteds(lhs_copy)?
+    let _ = tc.solve_wanteds(rhs_copy)?
+    let dont_default = tc.non_defaultable_vars(lhs_left)
+    tc.end_tcs(run)
+    tc.lcl = outer
+    let quant: Vec<Ct> = []
+    let residual = tc.float_rule_quant_cts(fhc.exact.Map64 {}, tc.zonk_wc(wanted), mut quant)
+    let evs: Vec<Var> = []
+    for c in quant {
+        let ev = tc.ev(tc.ct_ev(c))
+        evs.push(match ev.dest {
+            .Var { v } => v
+            .Hole { hole } => {
+                let v = tc.new_ev_var(ev.pred)
+                tc.fill_coercion_hole(hole, tc.s.mk_co_var_co(v))
+                v
+            }
+            .Given { v } => v
+        })
+    }
+    let lhs_evs = tc.s.add_vars(evs[..])
+
+    let tpl_ids = tc.s.append_vars(lhs_evs, ids)
+    let types: Vec<Ty> = [rule_ty]
+    for i in 0..tpl_ids.len { types.push(tc.s.var_type(tc.s.var_at(tpl_ids, i))) }
+    let free = tc.candidate_q_ty_vars_of_types(tc.s.add_tys(types[..]))?
+    free.kvs = tc.s.maps.dminus(free.kvs, fhc.exact.DMap { map: dont_default, next: 0 })
+    free.tvs = tc.s.maps.dminus(free.tvs, fhc.exact.DMap { map: dont_default, next: 0 })
+    let qtvs = tc.quantify_ty_vars(info, .NonStandard, free)?
+    let (lhs_implic, lhs_binds) = tc.build_implication_for(level, info, qtvs, lhs_evs, residual)
+    let (rhs_implic, rhs_binds) = tc.build_implication_for(level, info, qtvs, lhs_evs, rhs_wanted)
+    tc.emit_implications(tc.s.hs.join(lhs_implic, rhs_implic))
+    let vars: Vec<RuleBndr> = []
+    let all = tc.s.append_vars(qtvs, tpl_ids)
+    for i in 0..all.len { vars.push(tc.s.hs.add_rule_bndr(Span {}, RuleBndrData { v: LId.of(tc.s.var_at(all, i).idp(), Span {}) })) }
+    // `mkHsDictLet`
+    let lhs_let = tc.s.mk_wp_let(lhs_binds)
+    let rhs_let = tc.s.mk_wp_let(rhs_binds)
+    RuleDeclData { vars: tc.s.hs.list(vars[..]), lhs: tc.s.mk_hs_wrap(lhs_let, lhs), rhs: tc.s.mk_hs_wrap(rhs_let, rhs), ..d }
+}
+
+/// `tcRuleBndrs`: the variables that the binders bring into scope, those for types and those for values.
+priv fn Tc.tc_rule_bndrs(mut tc: Tc, d: RuleDeclData) -> (Vars, Vars) fails { Stop } {
+    let outer = tc.lcl
+    let first = Vars {}
+    if d.tvs.len > 0 {
+        let info = tc.mk_skolem_info(.Rule { name: d.name })
+        first = tc.bind_explicit_tk_bndrs(info, d.tvs)?
+    }
+    let tvs: Vec<Var> = []
+    let ids: Vec<Var> = []
+    for i in 0..d.vars.len {
+        let b = tc.s.hs.rule_bndr(tc.s.hs.at(d.vars, i))
+        let name = b.v.id.name()
+        if b.sig.id == 0 {
+            let ty = tc.new_open_flexi_ty_var_ty()
+            ids.push(tc.s.mk_local_id(name, tc.s.wired.many_ty, ty))
+            continue
+        }
+        let sig = tc.tc_hs_pat_sig_type(.RuleSig { rule: d.name, name }, .Sig, b.sig, .Open)?
+        ids.push(tc.s.mk_local_id(name, tc.s.wired.many_ty, sig.ty))
+        for k in 0..sig.tvs.len { tvs.push(tc.s.var_at(sig.tvs, k)) }
+        tc.tc_extend_name_ty_var_env(sig.names, sig.tvs)
+    }
+    tc.lcl = outer
+    (tc.s.append_vars(first, tc.s.add_vars(tvs[..])), tc.s.add_vars(ids[..]))
+}
+
+/// `getRuleQuantCts`: takes the constraints out that don't mention a variable bound inside, and are no equalities or have a type family on one side.
+priv fn Tc.float_rule_quant_cts(mut tc: Tc, skols: fhc.exact.Map64, w: Wanted, mut out: Vec<Ct>) -> Wanted {
+    let left: Vec<Ct> = []
+    for c in tc.bag_items(w.simple) { if tc.is_rule_quant_ct(skols, c) { out.push(c) } else { left.push(c) } }
+    let implics: Vec<Implic> = []
+    let old = tc.s.hs.elems(w.implics)
+    for i in 0..old.len {
+        let d = tc.implic(tc.s.hs.at(old, i))
+        let inner = skols
+        for k in 0..d.skols.len { inner = tc.s.add_to_set(inner, tc.s.var_at(d.skols, k)) }
+        d.wanted = tc.float_rule_quant_cts(inner, d.wanted, mut out)
+        implics.push(tc.add_implic(d))
+    }
+    Wanted { simple: tc.bag_of_cts(left[..]), implics: tc.s.hs.bag_of(tc.s.hs.list(implics[..])), errors: w.errors }
+}
+
+priv fn Tc.is_rule_quant_ct(mut tc: Tc, skols: fhc.exact.Map64, c: Ct) -> bool {
+    let pred = tc.ct_pred(c)
+    if tc.s.classify_pred_type(pred) is .Eq { lhs, rhs, .. } {
+        if tc.s.tc_eq_type(lhs, rhs) || !(tc.s.is_type_fun_app(lhs) || tc.s.is_type_fun_app(rhs)) { return false }
+    }
+    tc.s.maps.disjoint(tc.s.ty_co_vars_of_type(pred), skols)
+}
+
+priv fn Store.is_type_fun_app(mut s: Store, t: Ty) -> bool {
+    let con = s.ty_con_app_ty_con(t)
+    con.id != 0 && s.is_type_family_tycon(con)
+}
+
+// ---- Default declarations ----
+
+/// `tcDefaults`: the types that ambiguous variables may become (`tcg_default`).
+pub fn Tc.tc_defaults(mut tc: Tc, decls: Seq<DefaultDecl>) -> Option<Tys> fails { Stop } {
+    if decls.len == 0 { return tc.gbl.default }
+    let decl = tc.s.hs.at(decls, 0)
+    let outer = tc.enter(tc.s.hs.default_decl_span(decl))
+    if decls.len > 1 { fail tc.err("TcRnMultipleDefaultDeclarations") }
+    tc.push_ctxt(.DefaultDecl)
+    let types = tc.s.hs.default_decl(decl).tys
+    let classes: Vec<Class> = []
+    let all: Vec<Ty> = []
+    if types.len > 0 {
+        classes.push(tc.s.known_class(fhc.exact.builtin.NUM_CLASS_KEY))
+        if tc.xopt(.OverloadedStrings) { classes.push(tc.s.known_class(fhc.exact.builtin.IS_STRING_CLASS_KEY)) }
+        if tc.xopt(.ExtendedDefaultRules) {
+            for key in [fhc.exact.builtin.SHOW_CLASS_KEY, fhc.exact.builtin.EQ_CLASS_KEY, fhc.exact.builtin.ORD_CLASS_KEY, fhc.exact.builtin.FOLDABLE_CLASS_KEY, fhc.exact.builtin.TRAVERSABLE_CLASS_KEY] {
+                classes.push(tc.s.known_class(key))
+            }
+        }
+    }
+    for i in 0..types.len {
+        // `tc_default_ty`
+        let lie = tc.begin_capture()
+        let inferred = tc.tc_infer_lhs_type_of(tc.s.hs.at(types, i))?
+        tc.end_solve_equalities(lie)?
+        let ty = tc.s.zonk_tc_type_to_type(inferred)
+        tc.check_valid_type(.DefaultDecl, ty)?
+        let ok = false
+        for c in classes {
+            let tvs = tc.s.class(c).tvs
+            if tvs.len != 1 || !tc.s.tc_eq_type(tc.s.var_type(tc.s.var_at(tvs, 0)), tc.s.type_kind(ty)) { continue }
+            let pred = tc.s.mk_class_pred(c, tc.s.add_tys([ty]))
+            if tc.simplify_default(tc.s.add_tys([pred]))? { ok = true }
+        }
+        if !ok { fail tc.err("TcRnBadDefaultType") }
+        all.push(ty)
+    }
+    tc.leave(outer)
+    .Some(tc.s.add_tys(all[..]))
+}

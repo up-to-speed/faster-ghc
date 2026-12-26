@@ -1,0 +1,1241 @@
+/// Occurrence analysis: how often and where every binder occurs. Drops bindings that nothing uses, sorts recursive ones into groups and
+/// picks the loop breakers, and finds out which local functions are join points.
+///
+/// Ported from GHC.Core.Opt.OccurAnal. The order of evaluation is ours: nothing here takes unique numbers.
+namespace fhc.exact.core
+
+/// Which unfoldings or rules count as active (`occ_unf_act`, `occ_rule_act`).
+@derive(Copy)
+pub enum Active { All, None, In { phase: Phase } }
+
+/// `OccEnv`
+@derive(Copy)
+struct OccEnv {
+    context: OccContext = .Vanilla
+    /// `occ_one_shots`: a range of `Store.words`, 1 for `OneShotLam`.
+    one_shots: fhc.exact.List = fhc.exact.List {}
+    /// `occ_bs_env`: the variables a case around has looked at. A value is an index into `OccurAnal.swaps`.
+    swaps: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `occ_bs_rng`
+    swapped_in: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+/// `OccEncl`
+@derive(Copy, Eq)
+enum OccContext { Rhs, Scrut, Vanilla }
+
+/// The case binder that stands for a variable, and the coercion it needs or 0.
+@derive(Copy)
+priv struct BinderSwap { v: Var, co: Co }
+
+/// `ImpRuleEdges`: a rule for an imported function, the variables in its arguments and those of its right side.
+@derive(Copy)
+priv struct ImportedRule { act: Activation, keys: Uses, rhs: Uses }
+
+/// What is left to do when the analysis of the last part of an expression is done. `node` is the expression.
+@derive(Copy)
+priv enum OccFrame {
+    Lam { node: Expr, v: Var }
+    TyLam { node: Expr, v: Var }
+    /// `adjustNonRecRhs Nothing`, after a row of lambdas.
+    EndLams
+    Cast { node: Expr, co: Co, lams: bool, many: bool }
+    /// A call of a variable: `head` is the use of the variable, `uses` those of the arguments before the last.
+    Call { node: Expr, fun: Expr, head: Uses, uses: Uses, in_lam: bool }
+    /// A call of something else, with its uses.
+    Apply { node: Expr, fun: Expr, uses: Uses }
+    RunRw { node: Expr }
+    Let { bind: Bind, env: OccEnv }
+    /// The alternatives before the last are in `OccurAnal.alts`, from `from` on.
+    Case { scrut: Expr, scrut_uses: Uses, binder: Var, ty: Ty, from: u64, uses: Uses, last: Alt }
+    Tick { node: Expr, tick: Tick }
+}
+
+/// `WithUsageDetails`, `WithTailUsageDetails`: `lams` is the number of lambdas the uses assume.
+@derive(Copy)
+struct Analysed { e: Expr, uses: Uses, lams: u32 }
+
+struct OccurAnal {
+    uses: UseMaps
+    unfoldings: Active
+    rules: Active
+    imported: Vec<ImportedRule>
+    swaps: Vec<BinderSwap>
+    frames: Vec<OccFrame>
+    alts: Vec<Alt>
+    spine: Vec<Expr>
+    /// The bindings made, the last one of the program first.
+    made: Vec<Bind>
+    graph: fhc.exact.Digraph
+}
+
+fn OccurAnal.new(unfoldings: Active, rules: Active) -> OccurAnal {
+    OccurAnal {
+        uses: UseMaps.new(), unfoldings, rules, imported: [], swaps: [BinderSwap { v: Var {}, co: Co {} }], frames: [], alts: [], spine: [], made: []
+        graph: fhc.exact.Digraph.new()
+    }
+}
+
+/// `occurAnalyseExpr`
+pub fn Store.occur_analyse_expr(mut s: Store, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Lit { .. } | .Type { .. } | .Coercion { .. } => return e
+        .Var { v } => {
+            s.look_at_id(v)
+            return e
+        }
+        _ => {}
+    }
+    let a = OccurAnal.new(.All, .All)
+    let r = a.run(mut s, OccEnv {}, e, false)
+    if a.uses.overflow { s.panic("a variable with too many occurrences") }
+    r.e
+}
+
+/// `occurAnalysePgm`. `imported` are the rules for functions of other modules.
+pub fn Store.occur_analyse_pgm(mut s: Store, unfoldings: Active, rules: Active, imported: [u32], binds: [Bind]) -> Vec<Bind> {
+    let a = OccurAnal.new(unfoldings, rules)
+    if s.late.is_waiting() { s.find_late() }
+    for r in imported { a.note_imported(mut s, r) }
+    let in_rules = s.rules_free_vars(imported)
+    let first = a.add_vars(mut s, Uses {}, in_rules)
+    let uses = first
+    let i = binds.len()
+    while i > 0 {
+        i -= 1
+        uses = a.bind(mut s, OccEnv {}, true, binds[i], uses)
+    }
+    if !uses.is_empty() {
+        // "Glomming": something is used before its binding. All bindings become one group.
+        a.made.clear()
+        let pairs: Vec<Pair> = []
+        for b in binds { for i in 0..b.pairs.len { pairs.push(s.pairs[(b.pairs.from + i).to_u64()]) } }
+        let _ = a.rec_bind(mut s, OccEnv {}, true, pairs, first)
+    }
+    if s.late.is_waiting() { s.end_late() }
+    s.late.expansions.clear()
+    if a.uses.overflow { s.panic("a variable with too many occurrences") }
+    a.made.reverse()
+    let made: Vec<Bind> = []
+    std.mem.swap(mut made, mut a.made)
+    made
+}
+
+// ---- Expressions ----
+
+/// `occAnal`, or `occAnalLamTail` if `lams0`. What is last in an expression is analysed in this loop, so that long chains need no stack.
+fn OccurAnal.run(mut a: OccurAnal, mut s: Store, env0: OccEnv, e0: Expr, lams0: bool) -> Analysed {
+    let base = a.frames.len()
+    let env = env0
+    let e = e0
+    let lams = lams0
+    let out = Analysed { e, uses: Uses {}, lams: 0 }
+    while true {
+        match s.expr(e) {
+            .Lam { v, body } => {
+                if !lams {
+                    a.frames.push(.EndLams)
+                    lams = true
+                }
+                if s.is_ty_var(v) { a.frames.push(.TyLam { node: e, v }) } else {
+                    let bound = v
+                    let shots = env.one_shots
+                    if shots.len > 0 {
+                        if s.words[shots.from.to_u64()] != 0 { bound = s.set_id_one_shot(v, true) }
+                        shots = fhc.exact.List { from: shots.from + 1, len: shots.len - 1 }
+                    }
+                    env.context = .Vanilla
+                    env.one_shots = shots
+                    a.frames.push(.Lam { node: e, v: bound })
+                }
+                env = env.in_scope(mut s, v)
+                e = body
+                continue
+            }
+            .Cast { e: x, co } => {
+                a.frames.push(.Cast { node: e, co, lams, many: lams && env.context is .Rhs && s.expr(x) is .Var { .. } })
+                e = x
+                continue
+            }
+            .Let { bind, body } => {
+                a.frames.push(.Let { bind, env })
+                env.context = .Vanilla
+                for i in 0..bind.pairs.len { env = env.in_scope(mut s, s.pairs[(bind.pairs.from + i).to_u64()].v) }
+                e = body
+                lams = false
+                continue
+            }
+            .Case { scrut, binder, ty, alts } => {
+                let interesting = alts.len > 1 || alts.len == 1 && !(s.alts[alts.from.to_u64()].con is .Default)
+                let scrut_env = OccEnv { context: if interesting { .Scrut } else { .Vanilla }, one_shots: fhc.exact.List {}, ..env }
+                let r = a.run(mut s, scrut_env, scrut, false)
+                env.context = .Vanilla
+                env = env.in_scope(mut s, binder)
+                env = a.add_swap(mut s, env, r.e, binder)
+                if alts.len > 0 {
+                    let from = a.alts.len()
+                    let uses = Uses {}
+                    for i in 0..alts.len - 1 {
+                        let alt = s.alts[(alts.from + i).to_u64()]
+                        s.look_at_late_alt(alts.from + i)
+                        let inner = env.all_in_scope(mut s, alt.vars)
+                        let x = a.run(mut s, inner, alt.rhs, false)
+                        let (left, vars) = a.tag_lam_binders(mut s, x.uses, alt.vars)
+                        uses = a.uses.either(left, uses)
+                        a.alts.push(Alt { con: alt.con, vars, rhs: x.e })
+                    }
+                    let last = s.alts[(alts.from + alts.len - 1).to_u64()]
+                    a.frames.push(.Case { scrut: r.e, scrut_uses: r.uses, binder, ty, from, uses, last })
+                    s.look_at_late_alt(alts.from + alts.len - 1)
+                    env = env.all_in_scope(mut s, last.vars)
+                    e = last.rhs
+                    lams = false
+                    continue
+                }
+                let (uses, v) = a.tag_lam_binder(mut s, Uses {}, binder)
+                out = Analysed { e: s.add_expr(.Case { scrut: r.e, binder: v, ty, alts }), uses: a.uses.both(r.uses.all_non_tail(), uses), lams: 0 }
+            }
+            .App { .. } => {
+                s.force_expr(e)
+                let (inner, arg, tail) = a.args(mut s, env, e)
+                env = inner
+                e = arg
+                lams = tail
+                continue
+            }
+            .Var { v } => {
+                s.look_at_info(v)
+                let (fun, w) = a.swapped(mut s, env, v)
+                out = Analysed { e: if fun.id == 0 { e } else { fun }, uses: a.one_use(s, w, env.context is .Scrut, 0), lams: 0 }
+            }
+            .Tick { tick, e: x } => {
+                a.frames.push(.Tick { node: e, tick })
+                e = x
+                lams = false
+                continue
+            }
+            .Type { ty } => { out = Analysed { e, uses: a.add_co_vars(mut s, Uses {}, ty), lams: 0 } }
+            .Coercion { co } => { out = Analysed { e, uses: a.add_co_vars_co(mut s, Uses {}, co), lams: 0 } }
+            .Lit { .. } | .Missing => { out = Analysed { e, uses: Uses {}, lams: 0 } }
+        }
+        while a.frames.len() > base {
+            let f = a.frames[a.frames.len() - 1]
+            a.frames.truncate(a.frames.len() - 1)
+            out = a.finish(mut s, f, out)
+        }
+        return out
+    }
+    out
+}
+
+/// `idDmdSig`: often this is the first look at a function. And GHC knows the `IdInfo` of a constructor only once it has read the types of the constructor's
+/// arguments.
+pub fn Store.look_at_info(mut s: Store, v: Var) {
+    s.look_at_id(v)
+    if s.id_details(v) is .DataConWork { con } { let _ = s.datacon_args(con) }
+}
+
+/// `occAnalApp`, up to the last argument. Pushes the frame for it, and returns the argument with its environment and whether to go through
+/// its lambdas as those of a right side.
+priv fn OccurAnal.args(mut a: OccurAnal, mut s: Store, env: OccEnv, e: Expr) -> (OccEnv, Expr, bool) {
+    let from = a.spine.len()
+    let head = e
+    let val_args = 0u32
+    while true {
+        match s.expr(head) {
+            .App { fun, arg } => {
+                if !(s.expr(arg) is .Type { .. }) { val_args += 1 }
+                a.spine.push(head)
+                head = fun
+            }
+            _ => break
+        }
+    }
+    let n = a.spine.len() - from
+    let fun = head
+    let head_uses = Uses {}
+    let in_lam = false
+    let shots: Vec<fhc.exact.List> = []
+    let called = false
+    match s.expr(head) {
+        .Var { v } => {
+            if n == 3 && s.unique(v) == fhc.exact.builtin.RUN_RW_KEY {
+                let arg = s.app_arg(e)
+                a.spine.truncate(from)
+                a.frames.push(.RunRw { node: e })
+                return (env, arg, true)
+            }
+            called = true
+            s.look_at_info(v)
+            let (swapped, w) = a.swapped(mut s, env, v)
+            if swapped.id != 0 { fun = swapped }
+            head_uses = a.one_use(s, w, env.context is .Scrut || val_args > 0, n.to_u32())
+            in_lam = env.context is .Rhs && s.is_expandable_app(v, val_args)
+            let sig = s.id_info(v).dmd_sig
+            if sig != 0 {
+                let guaranteed = val_args
+                for i in 0..env.one_shots.len {
+                    if s.words[(env.one_shots.from + i).to_u64()] == 0 { break }
+                    guaranteed += 1
+                }
+                shots = s.args_one_shots(sig, guaranteed)
+            }
+        }
+        _ => {
+            // `addAppCtxt`
+            let inner = env
+            if val_args > 0 {
+                let from = s.words.len().to_u32()
+                for _ in 0..val_args { s.words.push(1) }
+                for i in 0..env.one_shots.len { s.words.push(s.words[(env.one_shots.from + i).to_u64()]) }
+                inner.one_shots = fhc.exact.List { from, len: val_args + env.one_shots.len }
+                inner.context = .Vanilla
+            }
+            let r = a.run(mut s, inner, head, false)
+            fun = r.e
+            head_uses = r.uses
+        }
+    }
+    let uses = Uses {}
+    let k = 0u64
+    let i = n
+    while true {
+        i -= 1
+        let node = a.spine[from + i]
+        let arg = s.app_arg(node)
+        let arg_env = env
+        if !(s.expr(arg) is .Type { .. }) {
+            // `valArgCtxt`
+            arg_env.context = .Vanilla
+            arg_env.one_shots = if k < shots.len() { shots[k] } else { fhc.exact.List {} }
+            k += 1
+        }
+        if i == 0 {
+            a.spine.truncate(from)
+            a.frames.push(if called { .Call { node, fun, head: head_uses, uses, in_lam } } else { .Apply { node, fun, uses: a.uses.both(head_uses, uses) } })
+            return (arg_env, arg, false)
+        }
+        let r = a.run(mut s, arg_env, arg, false)
+        uses = a.uses.both(uses, r.uses)
+        fun = s.app_again(node, fun, r.e)
+    }
+    (env, e, false)
+}
+
+/// Completes an expression whose last part is analysed.
+priv fn OccurAnal.finish(mut a: OccurAnal, mut s: Store, f: OccFrame, r: Analysed) -> Analysed {
+    match f {
+        .TyLam { node, v } => Analysed { e: s.lam_again(node, v, r.e), uses: r.uses, lams: r.lams + 1 }
+        .Lam { node, v } => {
+            let (uses, tagged) = a.tag_lam_binder(mut s, r.uses, v)
+            Analysed { e: s.lam_again(node, tagged, r.e), uses, lams: r.lams + 1 }
+        }
+        .EndLams => Analysed { e: r.e, uses: s.adjust_tail_usage(.None, r), lams: 0 }
+        .Cast { node, co, lams, many } => {
+            let uses = a.add_co_vars_co(mut s, r.uses, co)
+            if many { uses = uses.all_many() }
+            Analysed { e: if s.cast_inner(node) == r.e { node } else { s.add_expr(.Cast { e: r.e, co }) }, uses: uses.all_non_tail(), lams: if lams { r.lams } else { 0 } }
+        }
+        .Call { node, fun, head, uses, in_lam } => {
+            let all = a.uses.both(uses, r.uses)
+            if in_lam { all = all.all_inside_lam() }
+            Analysed { e: s.app_again(node, fun, r.e), uses: a.uses.both(head, all.all_non_tail()), lams: 0 }
+        }
+        .Apply { node, fun, uses } => Analysed { e: s.app_again(node, fun, r.e), uses: a.uses.both(uses, r.uses).all_non_tail(), lams: 0 }
+        .RunRw { node } => {
+            let (rhs, uses) = s.adjust_non_rec_rhs(.Some(1), r)
+            Analysed { e: s.app_again(node, s.app_fun(node), rhs), uses, lams: 0 }
+        }
+        .Let { bind, env } => {
+            let from = a.made.len()
+            let uses = a.bind(mut s, env, false, bind, r.uses)
+            let e = r.e
+            for i in from..a.made.len() { e = s.add_expr(.Let { bind: a.made[i], body: e }) }
+            a.made.truncate(from)
+            Analysed { e, uses, lams: 0 }
+        }
+        .Case { scrut, scrut_uses, binder, ty, from, uses, last } => {
+            let (left, vars) = a.tag_lam_binders(mut s, r.uses, last.vars)
+            let all = a.uses.either(left, uses)
+            a.alts.push(Alt { con: last.con, vars, rhs: r.e })
+            let alts = s.add_alts(a.alts[from..])
+            a.alts.truncate(from)
+            let (out, v) = a.tag_lam_binder(mut s, all, binder)
+            Analysed { e: s.add_expr(.Case { scrut, binder: v, ty, alts }), uses: a.uses.both(scrut_uses.all_non_tail(), out), lams: 0 }
+        }
+        .Tick { node, tick } => {
+            // Floatable ticks between a function and its arguments (`collectArgsTicks`) come only with `-g`, breakpoints only in GHCi.
+            let uses = if tick is .Source { .. } { r.uses } else if tickish_soft_scope(tick) { r.uses.all_non_tail() } else { r.uses.all_inside_lam().all_non_tail() }
+            Analysed { e: s.add_expr(.Tick { tick, e: r.e }), uses, lams: 0 }
+        }
+    }
+}
+
+/// An application again, with parts that may have changed.
+priv fn Store.app_again(mut s: Store, node: Expr, fun: Expr, arg: Expr) -> Expr {
+    match s.expr(node) {
+        .App { fun: f, arg: x } if f == fun && x == arg => node
+        _ => s.add_expr(.App { fun, arg })
+    }
+}
+
+priv fn Store.lam_again(mut s: Store, node: Expr, v: Var, body: Expr) -> Expr {
+    match s.expr(node) {
+        .Lam { v: w, body: x } if w == v && x == body => node
+        _ => s.add_expr(.Lam { v, body })
+    }
+}
+
+priv fn Store.app_fun(s: Store, e: Expr) -> Expr { match s.expr(e) { .App { fun, .. } => fun, _ => e } }
+
+priv fn Store.app_arg(s: Store, e: Expr) -> Expr { match s.expr(e) { .App { arg, .. } => arg, _ => e } }
+
+priv fn Store.cast_inner(s: Store, e: Expr) -> Expr { match s.expr(e) { .Cast { e: x, .. } => x, _ => e } }
+
+/// `isOneShotFun`
+priv fn Store.is_one_shot_fun(mut s: Store, e: Expr) -> bool {
+    let at = e
+    while true {
+        match s.expr(at) {
+            .Lam { v, body } => {
+                if !s.is_one_shot_bndr(v) { return false }
+                at = body
+            }
+            .Cast { e: x, .. } => { at = x }
+            _ => break
+        }
+    }
+    true
+}
+
+/// `zapLambdaBndrs`: for a function with fewer arguments than lambdas, what is known about their binders because all of them get arguments no
+/// longer holds.
+pub fn Store.zap_lambda_bndrs(mut s: Store, fun: Expr, args: u32) -> Expr {
+    let around = Around.new()
+    let e = fun
+    let n = args
+    while n > 0 {
+        match s.expr(e) {
+            .Cast { e: x, co } => {
+                around.frames.push(.Cast { co })
+                e = x
+            }
+            .Lam { v, body } => {
+                around.frames.push(.Lam { v: if s.is_ty_var(v) { v } else { s.zap_lam_id_info(v) } })
+                e = body
+                n -= 1
+            }
+            _ => return fun
+        }
+    }
+    if s.is_one_shot_fun(e) { fun } else { s.close(mut around, e) }
+}
+
+// ---- The environment ----
+
+/// `addOneInScope`
+priv fn OccEnv.in_scope(env: OccEnv, mut s: Store, v: Var) -> OccEnv {
+    if env.swaps.is_empty() { return env }
+    let u = s.unique(v)
+    if s.maps.has(env.swapped_in, u) { return OccEnv { swaps: fhc.exact.Map64 {}, swapped_in: fhc.exact.Map64 {}, ..env } }
+    OccEnv { swaps: s.maps.delete(env.swaps, u), ..env }
+}
+
+/// `addInScope`
+priv fn OccEnv.all_in_scope(env: OccEnv, mut s: Store, vars: Vars) -> OccEnv {
+    let out = env
+    for i in 0..vars.len { out = out.in_scope(mut s, s.var_at(vars, i)) }
+    out
+}
+
+/// `rhsCtxt`
+priv fn OccEnv.rhs(env: OccEnv) -> OccEnv { OccEnv { context: .Rhs, one_shots: fhc.exact.List {}, ..env } }
+
+/// `scrutBinderSwap_maybe`: the variable that a scrutinee is, and the coercion from the case binder's type to its, or 0.
+pub fn Store.scrut_binder_swap(mut s: Store, scrut: Expr) -> Option<(Var, Co)> {
+    let e = s.strip_ticks(scrut)
+    match s.expr(e) {
+        .Var { v } => .Some((v, Co {}))
+        .Cast { e: x, co } => match s.expr(x) {
+            .Var { v } => if s.is_dict_id(v) { .None } else { .Some((v, s.mk_sym_co(co))) }
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `addBndrSwap`
+priv fn OccurAnal.add_swap(mut a: OccurAnal, mut s: Store, env: OccEnv, scrut: Expr, binder: Var) -> OccEnv {
+    let (v, co) = match s.scrut_binder_swap(scrut) { .Some(x) => x, .None => return env }
+    if s.same_var(v, binder) { return env }
+    let by = s.set_id_occ(binder, NO_OCC)
+    let at = a.swaps.len().to_u32()
+    a.swaps.push(BinderSwap { v: by, co })
+    let around = s.maps.insert(env.swapped_in, s.unique(by), by.id)
+    if co.id != 0 { around = s.maps.plus(around, s.ty_co_vars_of_co(co)) }
+    OccEnv { swaps: s.maps.insert(env.swaps, s.unique(v), at), swapped_in: around, ..env }
+}
+
+/// `lookupBndrSwap`: what to put for a variable, or 0 if it stays, and the variable that is used then.
+priv fn OccurAnal.swapped(mut a: OccurAnal, mut s: Store, env: OccEnv, v: Var) -> (Expr, Var) {
+    if env.swaps.is_empty() { return (Expr {}, v) }
+    let at = s.maps.get(env.swaps, s.unique(v))
+    if at == 0 { return (Expr {}, v) }
+    let by = a.swaps[at.to_u64()]
+    let (fun, w) = a.swapped(mut s, env, by.v)
+    let e = if fun.id == 0 { s.mk_var(by.v) } else { fun }
+    (if by.co.id == 0 { e } else { s.mk_cast(e, by.co) }, w)
+}
+
+// ---- Uses ----
+
+/// `mkOneOcc`
+priv fn OccurAnal.one_use(mut a: OccurAnal, s: Store, v: Var, interesting: bool, args: u32) -> Uses {
+    if s.is_local_id(v) { a.uses.once(s.unique(v), interesting, args) } else { Uses {} }
+}
+
+/// `addManyOccs`
+priv fn OccurAnal.add_vars(mut a: OccurAnal, mut s: Store, uses: Uses, set: fhc.exact.Map64) -> Uses {
+    if set.is_empty() { return uses }
+    let vars: Vec<u32> = []
+    s.maps.values(set, mut vars)
+    let out = uses
+    for id in vars { if s.is_id(Var { id }) { out = a.uses.put(out, s.unique(Var { id }), MANY) } }
+    out
+}
+
+priv fn OccurAnal.add_co_vars(mut a: OccurAnal, mut s: Store, uses: Uses, t: Ty) -> Uses {
+    if s.has_no_co_vars(t) { return uses }
+    let set = s.co_vars_of_type(t)
+    a.add_vars(mut s, uses, set)
+}
+
+priv fn OccurAnal.add_co_vars_co(mut a: OccurAnal, mut s: Store, uses: Uses, c: Co) -> Uses {
+    if s.has_no_co_vars_co(c) { return uses }
+    let set = s.co_vars_of_co(c)
+    a.add_vars(mut s, uses, set)
+}
+
+/// `addLamCoVarOccs`
+priv fn OccurAnal.add_lam_co_vars(mut a: OccurAnal, mut s: Store, uses: Uses, vars: Vars) -> Uses {
+    let out = uses
+    for i in 0..vars.len { out = a.add_co_vars(mut s, out, s.var_type(s.var_at(vars, i))) }
+    out
+}
+
+/// `delDetailsList`
+priv fn OccurAnal.drop_all(mut a: OccurAnal, s: Store, uses: Uses, vars: Vars) -> Uses {
+    let out = uses
+    for i in 0..vars.len { out = a.uses.drop(out, s.unique(s.var_at(vars, i))) }
+    out
+}
+
+/// `usedIn`
+priv fn OccurAnal.is_used(a: OccurAnal, s: Store, v: Var, uses: Uses) -> bool { s.is_exported_id(v) || a.uses.has(uses, s.unique(v)) }
+
+/// `adjustTailUsage`
+priv fn Store.adjust_tail_usage(mut s: Store, join: Option<u32>, r: Analysed) -> Uses {
+    let uses = if s.is_one_shot_fun(r.e) { r.uses } else { r.uses.all_inside_lam() }
+    if join is .Some(n) && n == r.lams { uses } else { uses.all_non_tail() }
+}
+
+/// `adjustTailArity`
+priv fn adjust_tail_arity(join: Option<u32>, lams: u32, uses: Uses) -> Uses { if join is .Some(n) && n == lams { uses } else { uses.all_non_tail() } }
+
+/// `adjustNonRecRhs`
+priv fn Store.adjust_non_rec_rhs(mut s: Store, join: Option<u32>, r: Analysed) -> (Expr, Uses) {
+    let out = r
+    if join is .Some(n) { out.e = s.mark_join_one_shots(n, r.e) }
+    (out.e, s.adjust_tail_usage(join, out))
+}
+
+/// `markNonRecJoinOneShots`: a join point that isn't recursive runs once.
+priv fn Store.mark_join_one_shots(mut s: Store, join: u32, rhs: Expr) -> Expr {
+    let vars: Vec<Var> = []
+    let same = true
+    let e = rhs
+    while vars.len() < join.to_u64() {
+        match s.expr(e) {
+            .Lam { v, body } => {
+                let w = if s.is_id(v) { s.set_id_one_shot(v, true) } else { v }
+                if w != v { same = false }
+                vars.push(w)
+                e = body
+            }
+            _ => break
+        }
+    }
+    if same { return rhs }
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        e = s.add_expr(.Lam { v: vars[i], body: e })
+    }
+    e
+}
+
+/// `markNonRecUnfoldingOneShots`
+priv fn Store.mark_unfolding_one_shots(mut s: Store, join: Option<u32>, at: u32) -> u32 {
+    if at <= EVALD { return at }
+    let n = match join { .Some(n) => n, .None => return at }
+    match s.unfolding(at) {
+        .Core { template, source, top, cache, guidance, .. } if source.is_stable() => {
+            let e = s.mark_join_one_shots(n, template)
+            if e == template { at } else { s.push_unfolding(.Core { template: e, source, top, cache, guidance, raw: false }) }
+        }
+        _ => at
+    }
+}
+
+priv fn Store.push_unfolding(mut s: Store, u: Unfolding) -> u32 {
+    s.unfoldings.push(u)
+    s.unfoldings.len().to_u32() - 1
+}
+
+// ---- Binders ----
+
+/// `setBinderOcc`
+priv fn Store.set_binder_occ(mut s: Store, v: Var, occ: Occ) -> Var {
+    if s.is_ty_var(v) { return v }
+    if s.is_exported_id(v) { return if s.id_occ(v) is .Many { .. } { v } else { s.set_id_occ(v, NO_OCC) } }
+    s.set_id_occ(v, occ)
+}
+
+/// `tagLamBinder`
+priv fn OccurAnal.tag_lam_binder(mut a: OccurAnal, mut s: Store, uses: Uses, v: Var) -> (Uses, Var) {
+    let u = s.unique(v)
+    let tagged = s.set_binder_occ(v, a.uses.occ(uses, u).zap_tail())
+    let left = a.uses.drop(uses, u)
+    if s.is_id(v) {
+        // `idUnfoldingVars`
+        let at = s.id_info(v).unfolding
+        if at > EVALD {
+            let set = s.unfolding_vars(s.unfolding(at))
+            left = a.add_vars(mut s, left, set)
+        }
+    }
+    (left, tagged)
+}
+
+/// `tagLamBinders`: from the last to the first.
+priv fn OccurAnal.tag_lam_binders(mut a: OccurAnal, mut s: Store, uses: Uses, vars: Vars) -> (Uses, Vars) {
+    if vars.len == 0 { return (uses, vars) }
+    let out: Vec<Var> = []
+    let left = uses
+    let same = true
+    let i = vars.len
+    while i > 0 {
+        i -= 1
+        let v = s.var_at(vars, i)
+        let (x, w) = a.tag_lam_binder(mut s, left, v)
+        left = x
+        if w != v { same = false }
+        out.push(w)
+    }
+    if same { return (left, vars) }
+    out.reverse()
+    (left, s.add_vars(out))
+}
+
+/// `tagNonRecBinder`
+priv fn OccurAnal.tag_non_rec_binder(mut a: OccurAnal, mut s: Store, top: bool, uses: Uses, v: Var) -> (Uses, Var) {
+    let occ = a.uses.occ(uses, s.unique(v))
+    if !a.decide_join_points(mut s, top, uses, [v]) { occ = occ.zap_tail() }
+    let tagged = s.set_binder_occ(v, occ)
+    (a.uses.drop(uses, s.unique(v)), tagged)
+}
+
+/// `decideJoinPointHood`: whether all of these are only tail-called, always with the same number of arguments.
+priv fn OccurAnal.decide_join_points(a: OccurAnal, mut s: Store, top: bool, uses: Uses, vars: [Var]) -> bool {
+    if top { return false }
+    for v in vars {
+        let arity = match a.uses.occ(uses, s.unique(v)).tail_call() { .Some(n) => n, .None => return false }
+        let info = s.id_info(v)
+        for i in 0..info.rules.len {
+            match s.rules[s.words[(info.rules.from + i).to_u64()].to_u64()] {
+                .Builtin { .. } => return false
+                .Rule { args, .. } => if args.len != arity { return false }
+            }
+        }
+        if info.unfolding > EVALD {
+            match s.unfolding(info.unfolding) {
+                .Core { template, source, .. } => if source.is_stable() && arity > s.join_rhs_arity(template) { return false }
+                .DFun { .. } => return false
+                _ => {}
+            }
+        }
+        if !s.is_valid_join_point_type(arity, s.var_type(v)) { return false }
+    }
+    true
+}
+
+/// `joinRhsArity`
+pub fn Store.join_rhs_arity(s: Store, rhs: Expr) -> u32 {
+    let n = 0u32
+    let e = rhs
+    while true { match s.expr(e) {
+        .Lam { body, .. } => {
+            n += 1
+            e = body
+        }
+        _ => break
+    } }
+    n
+}
+
+/// `willBeJoinId_maybe`
+pub fn Store.will_be_join_id(s: Store, v: Var) -> Option<u32> {
+    if s.is_id(v) { if s.id_occ(v).tail_call() is .Some(n) { return .Some(n) } }
+    s.join_arity(v)
+}
+
+// ---- Bindings ----
+
+/// `occAnalBind`: adds what stays of a binding to `made`, the last group first, and returns the uses of the whole.
+priv fn OccurAnal.bind(mut a: OccurAnal, mut s: Store, env: OccEnv, top: bool, b: Bind, body: Uses) -> Uses {
+    if !b.rec { return a.non_rec_bind(mut s, env, top, b, body) }
+    let pairs = s.pairs_of(b)
+    a.rec_bind(mut s, env, top, pairs, body)
+}
+
+/// `occAnalNonRecBind`
+priv fn OccurAnal.non_rec_bind(mut a: OccurAnal, mut s: Store, env: OccEnv, top: bool, b: Bind, body: Uses) -> Uses {
+    let p = s.pairs[b.pairs.from.to_u64()]
+    let v = p.v
+    if s.is_ty_var(v) {
+        a.made.push(b)
+        return body
+    }
+    if !a.is_used(s, v, body) { return body }
+    let (left, tagged) = a.tag_non_rec_binder(mut s, top, body, v)
+    let join = s.will_be_join_id(tagged)
+    let info = s.id_info(v)
+    let at = s.id_unfolding_at(v)
+    let mark = a.uses.mark()
+    // A binding that is sure to be inlined at its only occurrence keeps that place's context.
+    let certainly_inline = s.id_occ(tagged) is .One { in_lam: false, branches: 1, .. } && s.id_activation(v) is .Always
+        && (at <= EVALD || !is_stable_unfolding(s.unfolding(at)))
+    let rhs_env = if !(join is .None) || certainly_inline { env } else { env.rhs() }
+    rhs_env.one_shots = s.arg_one_shots(info.demand)
+    let right = s.right_side(p)
+    let r = a.run(mut s, rhs_env, right, true)
+    let (rhs, uses) = s.adjust_non_rec_rhs(join, r)
+    let out = tagged
+    if at > EVALD {
+        let u = a.unfolding(mut s, rhs_env, at)
+        uses = a.uses.both(uses, adjust_tail_arity(join, u.lams, u.uses))
+        at = s.mark_unfolding_one_shots(join, u.at)
+    }
+    out = s.set_id_unfolding(out, at)
+    if info.rules.len > 0 {
+        let rules = a.rules_of(mut s, rhs_env, info.rules)
+        for r in rules { uses = a.uses.both(uses, a.uses.both(r.lhs, adjust_tail_arity(join, r.args, r.rhs))) }
+        out = s.set_id_rules(out, s.rule_list(info.rules, rules))
+    }
+    uses = a.add_imported(s, uses, v)
+    if top { uses = a.uses.keep_only(mark, uses) }
+    a.made.push(s.non_rec(out, rhs))
+    a.uses.both(left, uses)
+}
+
+/// An unfolding that is analysed: `at` is its place in `Store.unfoldings`.
+@derive(Copy)
+priv struct UnfoldingUses { at: u32, lams: u32, uses: Uses }
+
+/// `occAnalUnfolding`. The variables of unfoldings that aren't stable don't count.
+priv fn OccurAnal.unfolding(mut a: OccurAnal, mut s: Store, env: OccEnv, at: u32) -> UnfoldingUses {
+    match s.unfolding(at) {
+        .Core { template, source, top, cache, guidance, .. } if source.is_stable() => {
+            let r = a.run(mut s, env, template, true)
+            let new = at
+            if !env.swaps.is_empty() && r.e != template { new = s.push_unfolding(.Core { template: r.e, source, top, cache, guidance, raw: false }) }
+            UnfoldingUses { at: new, lams: r.lams, uses: r.uses.all_many() }
+        }
+        .DFun { binders, con, args } => {
+            let inner = env.all_in_scope(mut s, binders)
+            let (uses, new) = a.list(mut s, inner, args)
+            UnfoldingUses { at: s.push_unfolding(.DFun { binders, con, args: new }), lams: 0, uses: a.drop_all(s, a.add_lam_co_vars(mut s, uses, binders), binders) }
+        }
+        _ => UnfoldingUses { at, lams: 0, uses: Uses {} }
+    }
+}
+
+/// `occAnalList`, for a range of `Store.words`.
+priv fn OccurAnal.list(mut a: OccurAnal, mut s: Store, env: OccEnv, l: fhc.exact.List) -> (Uses, fhc.exact.List) {
+    let uses = Uses {}
+    let out: Vec<u32> = []
+    for i in 0..l.len {
+        let r = a.run(mut s, env, Expr { id: s.words[(l.from + i).to_u64()] }, false)
+        uses = a.uses.both(uses, r.uses)
+        out.push(r.e.id)
+    }
+    (uses, s.add_words(out))
+}
+
+/// What a rule uses: `lhs`, and `rhs` under `args` arguments. `rule` is the rule, analysed.
+@derive(Copy)
+priv struct RuleUses { rule: u32, act: Activation, lhs: Uses, rhs: Uses, args: u32 }
+
+/// `occAnalRules`
+priv fn OccurAnal.rules_of(mut a: OccurAnal, mut s: Store, env: OccEnv, rules: fhc.exact.List) -> Vec<RuleUses> {
+    let out: Vec<RuleUses> = []
+    for i in 0..rules.len {
+        let id = s.words[(rules.from + i).to_u64()]
+        match s.rules[id.to_u64()] {
+            .Rule { name, act, fun, rough, binders, args, rhs, auto, origin, orphan, local } => {
+                let inner = env.all_in_scope(mut s, binders)
+                let (lhs, new_args) = a.list(mut s, inner, args)
+                let r = a.run(mut s, inner, rhs, false)
+                let new = id
+                if !env.swaps.is_empty() {
+                    new = s.add_rule(.Rule { name, act, fun, rough, binders, args: new_args, rhs: r.e, auto, origin, orphan, local })
+                }
+                let lhs_uses = a.add_lam_co_vars(mut s, a.drop_all(s, lhs, binders).all_many().all_non_tail(), binders)
+                out.push(RuleUses { rule: new, act, lhs: lhs_uses, rhs: a.drop_all(s, r.uses, binders).all_many(), args: args.len })
+            }
+            .Builtin { .. } => out.push(RuleUses { rule: id, act: .Always, lhs: Uses {}, rhs: Uses {}, args: 0 })
+        }
+    }
+    out
+}
+
+/// `mkRuleInfo`
+priv fn Store.rule_list(mut s: Store, old: fhc.exact.List, rules: [RuleUses]) -> fhc.exact.List {
+    let same = true
+    let out: Vec<u32> = []
+    for r in rules {
+        if s.words[old.from.to_u64() + out.len()] != r.rule { same = false }
+        out.push(r.rule)
+    }
+    if same { old } else { s.add_words(out) }
+}
+
+// ---- Rules for imported functions ----
+
+/// One entry of `imp_rule_edges`.
+priv fn OccurAnal.note_imported(mut a: OccurAnal, mut s: Store, rule: u32) {
+    match s.rules[rule.to_u64()] {
+        .Rule { act, binders, args, rhs, .. } => {
+            let list: Vec<Expr> = []
+            for i in s.items(args) { list.push(Expr { id: i }) }
+            let in_args = s.exprs_free_ids(list)
+            let in_rhs = s.expr_free_ids(rhs)
+            let keys = a.add_vars(mut s, Uses {}, in_args)
+            let right = a.add_vars(mut s, Uses {}, in_rhs)
+            keys = a.drop_all(s, keys, binders)
+            right = a.drop_all(s, right, binders)
+            a.imported.push(ImportedRule { act, keys, rhs: right })
+        }
+        .Builtin { .. } => {}
+    }
+}
+
+/// `impRulesScopeUsage` of the rules that mention `v` in their arguments.
+priv fn OccurAnal.add_imported(mut a: OccurAnal, s: Store, uses: Uses, v: Var) -> Uses {
+    let out = uses
+    for i in 0..a.imported.len() {
+        let r = a.imported[i]
+        if a.uses.has(r.keys, s.unique(v)) { out = a.uses.both(out, r.rhs) }
+    }
+    out
+}
+
+/// `occ_rule_act`
+priv fn OccurAnal.is_rule_active(a: OccurAnal, act: Activation) -> bool { match a.rules { .All => true, .None => false, .In { phase } => phase.is_active(act) } }
+
+/// `occ_unf_act`: `activeUnfolding`
+priv fn OccurAnal.is_unfolding_active(a: OccurAnal, mut s: Store, v: Var) -> bool {
+    match a.unfoldings {
+        .All => true
+        .None => false
+        .In { phase } => phase.is_active(s.id_activation(v)) || s.is_compulsory_at(s.id_info(v).unfolding)
+    }
+}
+
+// ---- Recursive bindings ----
+
+/// `NodeDetails`. Sets of variables of the group have their place in it, from 1, as values.
+@derive(Copy)
+priv struct NodeDetails {
+    v: Var
+    rhs: Expr
+    lams: u32
+    uses: Uses
+    /// The variables of the group that it uses at all; `node_dependencies`.
+    scope: Uses
+    /// Those that inlining it brings.
+    inl: Uses
+    simple: bool
+    weak: Uses
+    /// Those on the right of its active rules.
+    active_rules: Uses
+}
+
+/// `occAnalRecBind`
+priv fn OccurAnal.rec_bind(mut a: OccurAnal, mut s: Store, env0: OccEnv, top: bool, pairs: [Pair], body: Uses) -> Uses {
+    let group = Uses {}
+    let env = env0
+    let n = 0u32
+    for p in pairs {
+        n += 1
+        group = a.uses.put(group, s.unique(p.v), n)
+        env = env.in_scope(mut s, p.v)
+    }
+    let nodes: Vec<NodeDetails> = []
+    for p in pairs { nodes.push(a.make_node(mut s, env, top, group, p)) }
+
+    a.graph.clear()
+    let edges: Vec<UseLeaf> = []
+    for x in nodes {
+        a.graph.vertex()
+        edges.clear()
+        a.uses.entries(x.scope, mut edges)
+        for l in edges { a.graph.edge(l.value - 1) }
+    }
+    a.graph.components()
+    let parts: Vec<(fhc.exact.List, bool)> = []
+    for l in a.graph.parts { parts.push((l, a.graph.is_cyclic(l))) }
+    let members = a.graph.members.clone()
+
+    let uses = body
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let (l, cyclic) = parts[i]
+        uses = a.component(mut s, top, nodes, members[l.from.to_u64()..(l.from + l.len).to_u64()], cyclic, uses)
+    }
+    uses
+}
+
+/// `makeNode`
+priv fn OccurAnal.make_node(mut a: OccurAnal, mut s: Store, env: OccEnv, top: bool, group: Uses, p: Pair) -> NodeDetails {
+    let mark = a.uses.mark()
+    let info = s.id_info(p.v)
+    let rhs_env = env.rhs()
+    let right = s.right_side(p)
+    let r = a.run(mut s, rhs_env, right, true)
+    let v = p.v
+    let inl_uses = r.uses
+    // `realIdUnfolding`
+    if info.unfolding > EVALD {
+        let u = a.unfolding(mut s, rhs_env, info.unfolding)
+        inl_uses = a.uses.both(inl_uses, adjust_tail_arity(.Some(r.lams), u.lams, u.uses))
+        v = s.set_id_unfolding(v, u.at)
+    }
+    let imported = false
+    for x in a.imported { if a.uses.has(x.keys, s.unique(v)) { imported = true } }
+    if info.rules.len == 0 && !imported {
+        if top { inl_uses = a.uses.keep_only(mark, inl_uses) }
+        let scope = a.uses.common(group, inl_uses)
+        return NodeDetails { v, rhs: r.e, lams: r.lams, uses: inl_uses, scope, inl: scope, simple: true, weak: Uses {}, active_rules: Uses {} }
+    }
+
+    let uses = inl_uses
+    let weak = Uses {}
+    let active = Uses {}
+    let rules = a.rules_of(mut s, rhs_env, info.rules)
+    for x in rules {
+        let rule_uses = adjust_tail_arity(.Some(r.lams), x.args, x.rhs)
+        uses = a.uses.both(uses, a.uses.both(x.lhs, rule_uses))
+        let used = a.uses.common(group, rule_uses)
+        weak = a.uses.join_sets(weak, used)
+        if a.is_rule_active(x.act) { active = a.uses.join_sets(active, used) }
+    }
+    if info.rules.len > 0 { v = s.set_id_rules(v, s.rule_list(info.rules, rules)) }
+    for i in 0..a.imported.len() {
+        let x = a.imported[i]
+        if !a.uses.has(x.keys, s.unique(v)) { continue }
+        uses = a.uses.both(uses, x.rhs)
+        if a.is_rule_active(x.act) { active = a.uses.join_sets(active, a.uses.common(group, x.rhs)) }
+    }
+    NodeDetails {
+        v, rhs: r.e, lams: r.lams, uses, scope: a.uses.common(group, uses), inl: a.uses.common(group, inl_uses), simple: false, weak, active_rules: active
+    }
+}
+
+/// `occAnalRec`, for one strongly connected component: `members` are places in `nodes`.
+priv fn OccurAnal.component(mut a: OccurAnal, mut s: Store, top: bool, nodes: [NodeDetails], members: [u32], cyclic: bool, body: Uses) -> Uses {
+    let used = false
+    for m in members { if a.is_used(s, nodes[m.to_u64()].v, body) { used = true } }
+    if !used { return body }
+
+    if !cyclic {
+        let x = nodes[members[0].to_u64()]
+        let (left, tagged) = a.tag_non_rec_binder(mut s, top, body, x.v)
+        let join = s.will_be_join_id(tagged)
+        let (rhs, uses) = s.adjust_non_rec_rhs(join, Analysed { e: x.rhs, uses: x.uses, lams: x.lams })
+        let v = s.set_id_unfolding(tagged, s.mark_unfolding_one_shots(join, s.id_unfolding_at(tagged)))
+        a.made.push(s.non_rec(v, rhs))
+        return a.uses.both(left, uses)
+    }
+
+    let (left, vars) = a.tag_rec_binders(mut s, top, body, nodes, members)
+    let breakers = Breakers { all: [], weak: Uses {}, place: [], pairs: [] }
+    let simple = true
+    for m in members {
+        let x = nodes[m.to_u64()]
+        if !x.simple { simple = false }
+        breakers.weak = a.uses.join_sets(breakers.weak, x.weak)
+    }
+    let closure = if simple { let none: Vec<(u32, Uses)> = []; move none } else { a.rule_closure(nodes, members) }
+    let i = 0u64
+    for m in members {
+        let x = nodes[m.to_u64()]
+        let deps = a.extend_fvs(closure, x.inl)
+        let score = a.node_score(mut s, vars[i], a.uses.has(deps, s.unique(x.v)), x)
+        breakers.all.push(LoopBreakerNode { member: m, v: vars[i], rhs: x.rhs, score, deps })
+        i += 1
+    }
+    a.break_loops(mut s, mut breakers, simple)
+    a.made.push(s.rec(breakers.pairs))
+    left
+}
+
+/// `tagRecBinders`
+priv fn OccurAnal.tag_rec_binders(mut a: OccurAnal, mut s: Store, top: bool, body: Uses, nodes: [NodeDetails], members: [u32]) -> (Uses, Vec<Var>) {
+    let binders: Vec<Var> = []
+    for m in members { binders.push(nodes[m.to_u64()].v) }
+    let joins: Vec<Option<u32>> = []
+    if !top {
+        let all = body
+        for m in members {
+            let x = nodes[m.to_u64()]
+            all = a.uses.both(all, adjust_tail_arity(.Some(s.join_rhs_arity(x.rhs)), x.lams, x.uses))
+        }
+        if a.decide_join_points(mut s, top, all, binders) { for v in binders { joins.push(a.uses.occ(all, s.unique(v)).tail_call()) } }
+    }
+    let uses = body
+    let i = 0u64
+    for m in members {
+        let x = nodes[m.to_u64()]
+        let join: Option<u32> = if i < joins.len() { joins[i] } else { .None }
+        uses = a.uses.both(uses, s.adjust_tail_usage(join, Analysed { e: x.rhs, uses: x.uses, lams: x.lams }))
+        i += 1
+    }
+    let out: Vec<Var> = []
+    let left = uses
+    for v in binders {
+        out.push(s.set_binder_occ(v, a.uses.occ(uses, s.unique(v))))
+        left = a.uses.drop(left, s.unique(v))
+    }
+    (left, move out)
+}
+
+/// `rule_fv_env`: for each member with active rules, which variables these rules can bring in, one after the other (`transClosureFV`).
+priv fn OccurAnal.rule_closure(mut a: OccurAnal, nodes: [NodeDetails], members: [u32]) -> Vec<(u32, Uses)> {
+    let env: Vec<(u32, Uses)> = []
+    for m in members {
+        let x = nodes[m.to_u64()]
+        if !x.active_rules.is_empty() { env.push((m + 1, x.active_rules)) }
+    }
+    while true {
+        let next: Vec<(u32, Uses)> = []
+        let same = true
+        for (m, set) in env {
+            let more = a.extend_fvs(env, set)
+            if !a.uses.within(more, set) { same = false }
+            next.push((m, more))
+        }
+        if same { break }
+        env = move next
+    }
+    env
+}
+
+/// `extendFvs_`: a set and what the rules of its members bring in. `env` has places in the group, from 1.
+priv fn OccurAnal.extend_fvs(mut a: OccurAnal, env: [(u32, Uses)], set: Uses) -> Uses {
+    if env.len() == 0 { return set }
+    let list: Vec<UseLeaf> = []
+    a.uses.entries(set, mut list)
+    let out = set
+    for l in list { for (m, more) in env { if m == l.value { out = a.uses.join_sets(out, more) } } }
+    out
+}
+
+// ---- Loop breakers ----
+
+/// `NodeScore`: the lowest breaks the loop.
+@derive(Copy)
+priv struct NodeScore { rank: u32, size: u32, was_breaker: bool }
+
+/// `SimpleNodeDetails`. `member` is the place in the group, from 0; `deps` has places from 1 as values.
+@derive(Copy)
+priv struct LoopBreakerNode { member: u32, v: Var, rhs: Expr, score: NodeScore, deps: Uses }
+
+priv struct Breakers {
+    all: Vec<LoopBreakerNode>
+    weak: Uses
+    /// For each member of the group, its vertex + 1 in the graph under work, or 0.
+    place: Vec<u32>
+    pairs: Vec<Pair>
+}
+
+/// What is left to do, the first on top. Nodes are places in `Breakers.all`.
+priv enum BreakTask {
+    /// `loopBreakNodes`
+    Sort { depth: u32, nodes: Vec<u32> }
+    /// `reOrderNodes`
+    Break { depth: u32, nodes: Vec<u32> }
+    /// `mk_loop_breaker`, `mk_non_loop_breaker`
+    Done { node: u32, breaker: bool }
+}
+
+/// `loopBreakNodes`, or `reOrderNodes` if all are simple.
+priv fn OccurAnal.break_loops(mut a: OccurAnal, mut s: Store, mut b: Breakers, simple: bool) {
+    let first: Vec<u32> = []
+    let most = 0u32
+    for i in 0..b.all.len() {
+        first.push(i.to_u32())
+        most = std.num.max(most, b.all[i].member)
+    }
+    for _ in 0..most + 1 { b.place.push(0) }
+    let tasks: Vec<BreakTask> = []
+    tasks.push(if simple { .Break { depth: 0, nodes: move first } } else { .Sort { depth: 0, nodes: move first } })
+    while tasks.len() > 0 {
+        let t = tasks.pop() catch { _ => break }
+        match t {
+            .Done { node, breaker } => {
+                let x = b.all[node.to_u64()]
+                let (tail, always) = match s.id_occ(x.v).tail_call() { .Some(n) => (n, true), .None => (0u32, false) }
+                let v = x.v
+                if breaker || a.uses.has(b.weak, s.unique(v)) { v = s.set_id_occ(v, .LoopBreaker { rules_only: !breaker, tail, always }) }
+                b.pairs.push(Pair { v, rhs: x.rhs })
+            }
+            .Sort { depth, nodes } => {
+                a.graph.clear()
+                let i = 0u32
+                for n in nodes {
+                    i += 1
+                    b.place[b.all[n.to_u64()].member.to_u64()] = i
+                }
+                let edges: Vec<UseLeaf> = []
+                for n in nodes {
+                    a.graph.vertex()
+                    edges.clear()
+                    a.uses.entries(b.all[n.to_u64()].deps, mut edges)
+                    for l in edges {
+                        if l.value.to_u64() > b.place.len() { continue }
+                        let to = b.place[(l.value - 1).to_u64()]
+                        if to != 0 { a.graph.edge(to - 1) }
+                    }
+                }
+                for n in nodes { b.place[b.all[n.to_u64()].member.to_u64()] = 0 }
+                a.graph.components()
+                let k = a.graph.parts.len()
+                while k > 0 {
+                    k -= 1
+                    let l = a.graph.parts[k]
+                    if a.graph.is_cyclic(l) {
+                        let part: Vec<u32> = []
+                        for j in l.from..l.from + l.len { part.push(nodes[a.graph.members[j.to_u64()].to_u64()]) }
+                        tasks.push(.Break { depth, nodes: move part })
+                    } else { tasks.push(.Done { node: nodes[a.graph.members[l.from.to_u64()].to_u64()], breaker: false }) }
+                }
+            }
+            .Break { depth, nodes } => {
+                if nodes.len() == 1 {
+                    tasks.push(.Done { node: nodes[0], breaker: true })
+                    continue
+                }
+                let approximate = depth >= 2
+                let (chosen, others) = b.choose(approximate, nodes)
+                // `chosen` has the last one first, as the tasks need it.
+                for c in chosen { tasks.push(.Done { node: c, breaker: true }) }
+                others.reverse()
+                tasks.push(.Sort { depth: if approximate { 0 } else { depth + 1 }, nodes: move others })
+            }
+        }
+    }
+}
+
+/// `chooseLoopBreaker`: the nodes to break the loop at and the others, both in the opposite of GHC's order.
+priv fn Breakers.choose(b: Breakers, approximate: bool, nodes: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let best = b.all[nodes[0].to_u64()].score
+    let chosen: Vec<u32> = [nodes[0]]
+    let others: Vec<u32> = []
+    for i in 1..nodes.len() {
+        let n = nodes[i]
+        let score = b.all[n.to_u64()].score
+        if approximate && score.rank == best.rank { chosen.push(n) } else if score.is_better_breaker(best) {
+            for c in chosen { others.push(c) }
+            chosen.clear()
+            chosen.push(n)
+            best = score
+        } else { others.push(n) }
+    }
+    (move chosen, move others)
+}
+
+/// `betterLB`
+priv fn NodeScore.is_better_breaker(x: NodeScore, than: NodeScore) -> bool {
+    if x.rank != than.rank { return x.rank < than.rank }
+    if x.size != than.size { return x.size > than.size }
+    x.was_breaker
+}
+
+/// `nodeScore`: how bad it would be not to inline this one. `v` is its binder with what the group says about it.
+priv fn OccurAnal.node_score(a: OccurAnal, mut s: Store, v: Var, uses_itself: bool, x: NodeDetails) -> NodeScore {
+    if !s.is_id(x.v) { return NodeScore { rank: 100, size: 0, was_breaker: false } }
+    if uses_itself || !a.is_unfolding_active(mut s, x.v) { return NodeScore { rank: 0, size: 0, was_breaker: true } }
+    let was_breaker = s.id_occ(x.v).is_strong_loop_breaker()
+    let old = s.real_id_unfolding(x.v)
+    let rhs = match old { .Core { template, source, .. } if source.is_stable() => template, _ => x.rhs }
+    let rank = if s.expr_is_trivial(rhs) { 10u32 } else {
+        match old {
+            .DFun { args, .. } => return NodeScore { rank: 9, size: args.len, was_breaker }
+            .Core { guidance: .When { .. }, .. } => 6u32
+            _ => if s.is_con_app(rhs) { 5u32 } else if is_stable_unfolding(old) && can_unfold(old) { 3u32 } else if s.id_occ(v) is .One { .. } { 2u32 } else if can_unfold(old) { 1u32 } else {
+                return NodeScore { rank: 0, size: 0, was_breaker }
+            }
+        }
+    }
+    let size = match old { .Core { guidance: .IfGoodArgs { size, .. }, .. } => size, _ => s.cheap_expr_size(0, rhs) }
+    NodeScore { rank, size, was_breaker }
+}
+
+/// `is_con_app`
+priv fn Store.is_con_app(s: Store, rhs: Expr) -> bool {
+    let e = rhs
+    while true {
+        match s.expr(e) {
+            .Var { v } => return s.is_con_like_id(v)
+            .App { fun, .. } => { e = fun }
+            .Lam { body, .. } | .Let { body, .. } => { e = body }
+            .Tick { e: x, .. } => { e = x }
+            _ => return false
+        }
+    }
+    false
+}
+
+const MOST_EXPR_SIZE: u32 = 20
+
+/// `cheapExprSize`, its `go1`.
+priv fn Store.cheap_expr_size(s: Store, n: u32, e: Expr) -> u32 {
+    match s.expr(e) {
+        .Var { .. } | .Lit { .. } => n + 1
+        .Type { .. } | .Coercion { .. } | .Missing => n
+        .Tick { e: x, .. } | .Cast { e: x, .. } => s.cheap_expr_size(n, x)
+        .App { fun, arg } => {
+            let m = s.cheap_expr_size(n, fun)
+            if m >= MOST_EXPR_SIZE { m } else { s.cheap_expr_size(m, arg) }
+        }
+        .Lam { v, body } => if s.is_ty_var(v) { s.cheap_expr_size(n, body) } else if n + 1 >= MOST_EXPR_SIZE { n + 1 } else { s.cheap_expr_size(n + 1, body) }
+        .Let { bind, body } => {
+            let m = s.cheap_expr_size(n, body)
+            for i in 0..bind.pairs.len {
+                if m >= MOST_EXPR_SIZE { break }
+                m = s.cheap_expr_size(m, s.pairs[(bind.pairs.from + i).to_u64()].rhs)
+            }
+            m
+        }
+        .Case { scrut, alts, .. } => {
+            let m = s.cheap_expr_size(n, scrut)
+            for i in 0..alts.len {
+                if m >= MOST_EXPR_SIZE { break }
+                m = s.cheap_expr_size(m, s.alts[(alts.from + i).to_u64()].rhs)
+            }
+            m
+        }
+    }
+}

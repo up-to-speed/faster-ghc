@@ -1,0 +1,513 @@
+/// What needs the whole group of type constructors: circles of synonyms and classes, roles. And what comes with type constructors: default methods, record selectors.
+///
+/// Ported from GHC.Tc.TyCl.Utils.
+namespace fhc.exact.core
+
+// ---- Circles of synonyms ----
+
+/// The search of `checkSynCycles`. `seen`: 1 for a synonym that is being looked at, 2 for one that is done.
+struct SynSearch { seen: fhc.exact.Map64, order: Vec<TyCon> }
+
+/// `checkSynCycles`. The right sides of `syns` are known, nothing else. Gives them in an order in which each comes after those that it mentions.
+fn Tc.check_syn_cycles(mut tc: Tc, syns: [TyCon]) -> Vec<TyCon> fails { Stop } {
+    let w = SynSearch { seen: fhc.exact.Map64 {}, order: [] }
+    for con in syns { tc.visit_synonym(mut w, con)? }
+    let own = fhc.exact.Map64 {}
+    for con in syns { own = tc.s.maps.insert(own, tc.s.tycon_unique(con), 1) }
+    let out: Vec<TyCon> = []
+    for con in w.order { if tc.s.maps.has(own, tc.s.tycon_unique(con)) { out.push(con) } }
+    out
+}
+
+/// `go`
+priv fn Tc.visit_synonym(mut tc: Tc, mut w: SynSearch, con: TyCon) fails { Stop } {
+    let key = tc.s.tycon_unique(con)
+    let state = tc.s.maps.get(w.seen, key)
+    if state == 2 { return }
+    if state == 1 { fail tc.err("TcRnTypeSynonymCycle") }
+    let name = tc.s.names.names[tc.s.tycons[con.id.to_u64()].name.id.to_u64()]
+    // Synonyms of other packages are fine.
+    if name.module_ == 0 || tc.s.names.modules[name.module_.to_u64()].unit != tc.s.names.modules[tc.gbl.module_.id.to_u64()].unit { return }
+    if tc.s.tycon_details(con) is .Synonym { rhs, .. } {
+        w.seen = tc.s.maps.insert(w.seen, key, 1)
+        let mentioned: Vec<TyCon> = []
+        tc.s.add_synonyms(mut mentioned, rhs)
+        // `nonDetNameEnvElts`
+        mentioned.sort_by(|a, b| tc.s.tycon_unique(a).cmp(tc.s.tycon_unique(b)))
+        for m in mentioned { tc.visit_synonym(mut w, m)? }
+        w.seen = tc.s.maps.insert(w.seen, key, 2)
+        w.order.push(con)
+    }
+}
+
+/// `synonymTyConsOfType`: the synonyms that a type mentions, without looking into them.
+fn Store.add_synonyms(mut s: Store, mut out: Vec<TyCon>, t: Ty) {
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => {}
+        .ConApp { tc, args } => {
+            if s.is_type_synonym_tycon(tc) { out.push(tc) }
+            for i in 0..args.len { s.add_synonyms(mut out, s.ty_at(args, i)) }
+        }
+        .App { fun, arg } => {
+            s.add_synonyms(mut out, fun)
+            s.add_synonyms(mut out, arg)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.add_synonyms(mut out, mult)
+            s.add_synonyms(mut out, arg)
+            s.add_synonyms(mut out, res)
+        }
+        .ForAll { body, .. } => s.add_synonyms(mut out, body)
+        // A coercion can't mention a synonym of its own group: see the note on cycles through coercions in GHC.
+        .Cast { ty, .. } => s.add_synonyms(mut out, ty)
+        .Coercion { .. } => {}
+    }
+}
+
+// ---- Circles of classes ----
+
+/// `checkClassCycles`: whether the class may be its own superclass.
+fn Tc.check_class_cycles(mut tc: Tc, c: Class) -> bool {
+    let seen = tc.s.maps.insert(fhc.exact.Map64 {}, tc.s.class_unique(c), 1)
+    tc.class_reaches(seen, c, tc.s.mk_ty_var_tys(tc.s.class(c).tvs), 0)
+}
+
+priv fn Tc.class_reaches(mut tc: Tc, seen: fhc.exact.Map64, c: Class, tys: Tys, depth: u32) -> bool {
+    for i in 0..tc.s.class(c).superclasses.len {
+        // `go_pred`
+        let pred = tc.s.imm_super_class(c, tys, i)
+        match tc.s.tc_split_ty_con_app(pred) {
+            .Some((con, args)) => {
+                if tc.s.is_family_tycon(con) { return true }
+                let sup = tc.s.tycon_class(con)
+                if sup.id == 0 { continue }
+                let key = tc.s.class_unique(sup)
+                if tc.s.maps.has(seen, key) { return true }
+                let inner = if tc.s.is_c_tuple_class(sup) { seen } else { tc.s.maps.insert(seen, key, 1) }
+                if tc.class_reaches(inner, sup, args, depth + 1) { return true }
+            }
+            .None => if tc.s.has_ty_var_head(pred) { return true }
+        }
+    }
+    false
+}
+
+fn Store.class_unique(mut s: Store, c: Class) -> u64 { s.name_unique(s.class(c).name) }
+
+// ---- Roles ----
+
+/// The type constructor whose roles are being inferred, and the places of its parameters, plus one, by unique.
+struct RoleWork { con: TyCon, at: fhc.exact.Map64, changed: bool }
+
+/// `inferRoles`, for type constructors that have everything but their roles: only `initialRoleEnv`, the rest waits (`Store.tycon_roles`).
+fn Tc.infer_roles(mut tc: Tc, annots: fhc.exact.Map64, cons: [TyCon]) {
+    // The environment is the type constructors themselves.
+    let work: Vec<TyCon> = []
+    for con in cons {
+        let d = tc.s.tycon(con)
+        if d.details is .Family { .. } { continue }
+        let is_class = tc.s.is_class_tycon(con)
+        let default: Role = if is_class { .Nominal } else if tc.gbl.is_boot && tc.s.is_abstract_tycon(con) { .Representational } else { .Phantom }
+        let visible = 0u32
+        for i in 0..d.binders.len { if tc.s.binder_at(d.binders, i).vis is .Anon | .Required { visible += 1 } }
+        let annot = tc.s.maps.get(annots, tc.s.tycon_unique(con))
+        let given: Seq<MaybeRole> = if annot == 0 { Seq {} } else { tc.s.hs.role_annot(RoleAnnot { id: annot }).roles }
+        let words: Vec<u32> = []
+        let next = 0u32
+        for i in 0..d.binders.len {
+            let role: Role = .Nominal
+            if tc.s.binder_at(d.binders, i).vis is .Anon | .Required {
+                role = default
+                if given.len == visible { if tc.s.hs.at(given, next).role() is .Some(r) { role = r } }
+                next += 1
+            }
+            words.push(role.code())
+        }
+        tc.s.tycons[con.id.to_u64()].roles = tc.s.add_words(words)
+        work.push(con)
+    }
+    tc.s.late_roles.add(move work)
+}
+
+/// `irGroup`: a role only ever goes down, so this ends.
+fn Store.infer_group_roles(mut s: Store, group: [TyCon]) {
+    let changed = true
+    while changed {
+        changed = false
+        for con in group { if s.infer_tycon_roles(con) { changed = true } }
+    }
+}
+
+/// `irTyCon`: whether a role changed.
+priv fn Store.infer_tycon_roles(mut s: Store, con: TyCon) -> bool {
+    let d = s.tycon(con)
+    let w = RoleWork { con, at: fhc.exact.Map64 {}, changed: false }
+    match d.details {
+        .Alg { stupid_theta, .. } => {
+            let all_nominal = true
+            for i in 0..d.roles.len { if !(s.role_at(d.roles, i) is .Nominal) { all_nominal = false } }
+            if all_nominal { return false }
+            s.enter_role_params(mut w, d.binders)
+            for i in 0..stupid_theta.len { s.ir_type(mut w, fhc.exact.Map64 {}, s.ty_at(stupid_theta, i)) }
+            let c = s.tycon_class(con)
+            if c.id != 0 {
+                // `irClass`: where an associated family has a parameter of the class.
+                let of = s.var_set(s.class(c).tvs)
+                let ats = s.class(c).ats
+                for i in 0..ats.len {
+                    let tvs = s.tycon_ty_vars(s.assoc_types[(ats.from + i).to_u64()].tycon)
+                    for k in 0..tvs.len { if s.in_set(of, s.var_at(tvs, k)) { s.update_role(mut w, .Nominal, s.var_at(tvs, k)) } }
+                }
+            }
+            let cons = s.tycon_data_cons(con)
+            for i in 0..cons.len { s.ir_data_con(mut w, DataCon { id: s.words[(cons.from + i).to_u64()] }) }
+        }
+        .Synonym { rhs, .. } => {
+            s.enter_role_params(mut w, d.binders)
+            s.ir_type(mut w, fhc.exact.Map64 {}, rhs)
+        }
+        _ => {}
+    }
+    w.changed
+}
+
+/// `irTcTyVars`
+priv fn Store.enter_role_params(mut s: Store, mut w: RoleWork, binders: Binders) {
+    for i in 0..binders.len {
+        let v = s.binder_at(binders, i).v
+        s.mark_nominal(mut w, fhc.exact.Map64 {}, s.var_type(v))
+        w.at = s.maps.insert(w.at, s.unique(v), i + 1)
+    }
+}
+
+/// `irDataCon`
+priv fn Store.ir_data_con(mut s: Store, mut w: RoleWork, con: DataCon) {
+    let d = s.datacon_args(con)
+    let outer = w.at
+    w.at = fhc.exact.Map64 {}
+    for i in 0..d.univ_tvs.len { w.at = s.maps.insert(w.at, s.unique(s.var_at(d.univ_tvs, i)), i + 1) }
+    // `irExTyVars`
+    let local = fhc.exact.Map64 {}
+    for i in 0..d.ex_tcvs.len {
+        let v = s.var_at(d.ex_tcvs, i)
+        s.mark_nominal(mut w, local, s.var_type(v))
+        local = s.maps.insert(local, s.unique(v), v.id)
+    }
+    let preds = s.eq_spec_preds(d.eq_tvs, d.eq_tys)
+    for l in [preds, d.other_theta, d.orig_args] { for i in 0..l.len { s.ir_type(mut w, local, s.ty_at(l, i)) } }
+    for i in 0..d.ex_tcvs.len { s.mark_nominal(mut w, local, s.var_type(s.var_at(d.ex_tcvs, i))) }
+    for i in 0..d.orig_mults.len { s.mark_nominal(mut w, local, s.ty_at(d.orig_mults, i)) }
+    w.at = outer
+}
+
+/// `irType`; `local` holds variables that are bound around the type.
+priv fn Store.ir_type(mut s: Store, mut w: RoleWork, local: fhc.exact.Map64, t: Ty) {
+    let view = s.core_view(t)
+    if view.id != 0 { return s.ir_type(mut w, local, view) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => {}
+        .Var { v } => if !s.maps.has(local, s.unique(v)) { s.update_role(mut w, .Representational, v) }
+        .App { fun, arg } => {
+            s.ir_type(mut w, local, fun)
+            s.mark_nominal(mut w, local, arg)
+        }
+        .ConApp { tc, args } => {
+            let roles = s.tycon_roles(tc)
+            for i in 0..args.len {
+                match s.role_at(roles, i) {
+                    .Phantom => {}
+                    .Nominal => s.mark_nominal(mut w, local, s.ty_at(args, i))
+                    .Representational => s.ir_type(mut w, local, s.ty_at(args, i))
+                }
+            }
+        }
+        .ForAll { v, body, .. } => {
+            s.mark_nominal(mut w, local, s.var_type(v))
+            s.ir_type(mut w, s.maps.insert(local, s.unique(v), v.id), body)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.mark_nominal(mut w, local, mult)
+            s.ir_type(mut w, local, arg)
+            s.ir_type(mut w, local, res)
+        }
+        .Cast { ty, .. } => s.ir_type(mut w, local, ty)
+    }
+}
+
+/// `markNominal`
+priv fn Store.mark_nominal(mut s: Store, mut w: RoleWork, local: fhc.exact.Map64, t: Ty) {
+    let view = s.core_view(t)
+    if view.id != 0 { return s.mark_nominal(mut w, local, view) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => {}
+        .Var { v } => if !s.maps.has(local, s.unique(v)) { s.update_role(mut w, .Nominal, v) }
+        .App { fun, arg } => {
+            s.mark_nominal(mut w, local, fun)
+            s.mark_nominal(mut w, local, arg)
+        }
+        .ConApp { args, .. } => for i in 0..args.len { s.mark_nominal(mut w, local, s.ty_at(args, i)) }
+        .ForAll { v, body, .. } => {
+            // `tyCoFVsBndr`: all variables of the binder's kind count, also those of synonyms in it.
+            let free = s.ty_co_vars_of_type_list(s.var_type(v))
+            for i in 0..free.len { if !s.maps.has(local, s.unique(s.var_at(free, i))) { s.update_role(mut w, .Nominal, s.var_at(free, i)) } }
+            s.mark_nominal(mut w, s.maps.insert(local, s.unique(v), v.id), body)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.mark_nominal(mut w, local, mult)
+            s.mark_nominal(mut w, local, arg)
+            s.mark_nominal(mut w, local, res)
+        }
+        .Cast { ty, .. } => s.mark_nominal(mut w, local, ty)
+    }
+}
+
+/// `updateRole`
+priv fn Store.update_role(mut s: Store, mut w: RoleWork, role: Role, v: Var) {
+    let at = s.maps.get(w.at, s.unique(v))
+    if at == 0 {
+        s.panic("updateRole")
+        return
+    }
+    let word = (s.tycons[w.con.id.to_u64()].roles.from + at - 1).to_u64()
+    if role.code() < s.words[word] {
+        s.words[word] = role.code()
+        w.changed = true
+    }
+}
+
+// ---- What comes with type constructors ----
+
+/// A record selector whose binding is still to be checked.
+@derive(Copy)
+pub struct RecSelBind { pub v: Var, pub bind: HsBind }
+
+/// `addTyConsToGblEnv`: makes the type constructors of a group known, with their constructors, default methods and record selectors.
+fn Tc.add_ty_cons_to_gbl_env(mut tc: Tc, cons: [TyCon]) fails { Stop } {
+    let things: Vec<Thing> = []
+    let implicit: Vec<Thing> = []
+    for con in cons {
+        things.push(.TyCon { tc: con })
+        tc.s.implicit_ty_con_things(con, mut implicit)
+    }
+    for x in things { tc.s.know_own(x) }
+    for x in implicit { tc.s.know_own(x) }
+    tc.tc_extend_global_env(things[..])
+    // `mkDefaultMethodIds`
+    let methods: Vec<Thing> = []
+    for con in cons {
+        let c = tc.s.tycon_class(con)
+        if c.id == 0 { continue }
+        let ops = tc.s.class(c).ops
+        for i in 0..ops.len {
+            let op = tc.s.class_ops[(ops.from + i).to_u64()]
+            if op.default.id != 0 { methods.push(.Id { v: tc.s.mk_exported_local_id(.Vanilla, op.default, tc.s.mk_default_method_type(c, op)) }) }
+        }
+    }
+    tc.tc_extend_global_env_implicit(methods[..])
+    // `mkRecSelBinds`
+    let selectors: Vec<RecSelBind> = []
+    for con in cons {
+        let fields = match tc.s.tycon_details(con) { .Alg { fields, .. } => fields, _ => fhc.exact.List {} }
+        if fields.len == 0 { continue }
+        let all: Vec<ConLike> = []
+        for id in tc.s.items(tc.s.tycon_data_cons(con)) { all.push(.Data { con: DataCon { id } }) }
+        for i in 0..fields.len {
+            let field = tc.s.words[(fields.from + i).to_u64()]
+            selectors.push(tc.mk_one_record_selector(all[..], con.id, false, field, true))
+        }
+    }
+    tc.tc_rec_sel_binds(selectors[..])?
+    tc.tc_ty_th_binders(implicit[..])
+}
+
+/// `tcRecSelBinds`: checks the bindings of record selectors and adds them to the module's. It gives no warnings.
+pub fn Tc.tc_rec_sel_binds(mut tc: Tc, selectors: [RecSelBind]) fails { Stop } {
+    let sigs: Vec<Sig> = []
+    let groups: Vec<BindGroup> = []
+    for x in selectors {
+        let v = x.v
+        tc.s.add_thing(.Id { v })
+        let span = tc.s.name_span(tc.s.var_name(v))
+        sigs.push(tc.s.hs.add_sig(span, .Id { v }))
+        groups.push(tc.s.hs.add_bind_group(Span {}, BindGroupData { recursive: .NonRecursive, binds: tc.s.hs.list([x.bind]) }))
+    }
+    let exts = tc.gbl.exts
+    let said = tc.begin_group()
+    tc.gbl.exts = exts.with_only(.ImpredicativeTypes)
+    let (new, _) = tc.tc_val_binds(true, tc.s.hs.list(groups[..]), tc.s.hs.list(sigs[..]))?
+    tc.gbl.exts = exts
+    tc.drop_group(said)
+    tc.add_typechecked_binds(new)
+}
+
+/// `addTypecheckedBinds`
+pub fn Tc.add_typechecked_binds(mut tc: Tc, groups: Seq<BindGroup>) {
+    if tc.gbl.is_boot { return }
+    let binds: Bag<HsBind> = Bag {}
+    for i in 0..groups.len {
+        let part = tc.s.hs.bag_of(tc.s.hs.bind_group(tc.s.hs.at(groups, i)).binds)
+        binds = tc.s.hs.join(binds, part)
+    }
+    tc.add_first(binds)
+}
+
+/// Puts bindings before those that the module has, and what is unread in them too.
+fn Tc.add_first(mut tc: Tc, binds: Bag<HsBind>) {
+    tc.gbl.binds = tc.s.hs.join(binds, tc.gbl.binds)
+    let n = tc.unread.len()
+    if tc.unread_placed > 0 && tc.unread_placed < n {
+        let all = [tc.unread[i] for i in tc.unread_placed..n]
+        for i in 0..tc.unread_placed { all.push(tc.unread[i]) }
+        tc.unread = all
+    }
+    tc.unread_placed = n
+}
+
+/// Puts bindings after those that the module has.
+fn Tc.add_last(mut tc: Tc, binds: Bag<HsBind>) {
+    tc.gbl.binds = tc.s.hs.join(tc.gbl.binds, binds)
+    tc.unread_placed = tc.unread.len()
+}
+
+/// `implicitTyConThings`, `implicitClassThings`, `implicitCoTyCon`
+pub fn Store.implicit_ty_con_things(mut s: Store, con: TyCon, mut out: Vec<Thing>) {
+    let c = s.tycon_class(con)
+    if c.id != 0 {
+        let d = s.class(c)
+        for i in 0..d.ats.len { out.push(.TyCon { tc: s.assoc_types[(d.ats.from + i).to_u64()].tycon }) }
+        for i in 0..d.superclass_sels.len { out.push(.Id { v: s.var_at(d.superclass_sels, i) }) }
+        for i in 0..d.ops.len { out.push(.Id { v: s.class_ops[(d.ops.from + i).to_u64()].sel }) }
+    }
+    let co = s.new_tycon_co(con)
+    if co.id == 0 { co = s.closed_family_axiom(con) }
+    if co.id != 0 { out.push(.Axiom { ax: co }) }
+    let type_data = s.is_type_data_tycon(con)
+    let cons = s.tycon_data_cons(con)
+    for i in 0..cons.len {
+        let con = DataCon { id: s.words[(cons.from + i).to_u64()] }
+        if type_data {
+            out.push(.TyCon { tc: s.promote_data_con(con) })
+            continue
+        }
+        out.push(.DataCon { con })
+        let d = s.datacon(con)
+        out.push(.Id { v: d.work_id })
+        if d.rep is .Wrapped { wrap_id, .. } { out.push(.Id { v: wrap_id }) }
+    }
+}
+
+/// `mkDefaultMethodType`
+pub fn Store.mk_default_method_type(mut s: Store, c: Class, op: ClassOp) -> Ty {
+    if op.default_ty.id == 0 { return s.var_type(op.sel) }
+    let binders = s.tycon(s.class(c).tycon).binders
+    let all: Vec<Binder> = []
+    for i in 0..binders.len {
+        // `tyConInvisTVBinders`
+        let b = s.binder_at(binders, i)
+        all.push(Binder { v: b.v, vis: if b.vis is .Inferred { .Inferred } else { .Specified } })
+    }
+    let pred = s.mk_class_pred(c, s.mk_ty_var_tys(s.binder_vars(binders)))
+    let body = s.mk_invis_fun_ty(pred, op.default_ty)
+    s.mk_for_all_tys(s.add_binders(all[..]), body)
+}
+
+// ---- Record selectors ----
+
+/// `mkOneRecordSelector`: the selector of a field, as a renamed binding. `parent` is a type constructor's id or a pattern synonym's; `has_selector` is false with
+/// `NoFieldSelectors`.
+pub fn Tc.mk_one_record_selector(mut tc: Tc, cons: [ConLike], parent: u32, of_patsyn: bool, field: u32, has_selector: bool) -> RecSelBind {
+    let f = tc.s.fields[field.to_u64()]
+    let span = tc.span_of(f.selector)
+    let with: Vec<ConLike> = []
+    for con in cons { if tc.s.con_like_field_type(con, f.label).id != 0 { with.push(con) } }
+    let first = with[0]
+    let field_ty = tc.s.con_like_field_type(first, f.label)
+    let (binders, stupid_theta, req_theta, data_ty) = match first {
+        .Data { con } => {
+            let d = tc.s.datacon(con)
+            (d.user_tv_binders, d.stupid_theta, Tys {}, d.orig_res)
+        }
+        .PatSyn { ps } => {
+            let d = tc.s.patsyn(ps)
+            (tc.s.append_binders(d.univ, d.ex), Tys {}, d.req_theta, d.result)
+        }
+    }
+    let field_tvs = tc.s.ty_co_vars_of_type(field_ty)
+    let data_tvs = tc.s.ty_co_vars_of_type(data_ty)
+    let sel_tvs = tc.s.maps.plus(field_tvs, data_tvs)
+    let of_sel: Vec<Binder> = []
+    for i in 0..binders.len { if tc.s.in_set(sel_tvs, tc.s.binder_at(binders, i).v) { of_sel.push(tc.s.binder_at(binders, i)) } }
+    let scoping = match first {
+        .Data { .. } => tc.s.maps.within(field_tvs, data_tvs)
+        .PatSyn { ps } => tc.s.maps.within(field_tvs, tc.s.var_set(tc.s.binder_vars(tc.s.patsyn(ps).univ)))
+    }
+    let naughty = !scoping || !has_selector
+    let unit = tc.s.mk_ty_con_ty(tc.s.tuple_tycon(.Boxed, 0))
+    let ty = if naughty { unit } else {
+        let t = tc.s.mk_fun_ty(.TT, tc.s.wired.many_ty, data_ty, field_ty)
+        t = tc.s.tc_mk_phi_ty(req_theta, t, false)
+        t = tc.s.tc_mk_phi_ty(stupid_theta, t, false)
+        tc.s.mk_for_all_tys(tc.s.add_binders(of_sel[..]), t)
+    }
+    let v = tc.s.mk_exported_local_id(.RecSel { parent, of_patsyn, field, naughty }, f.selector, ty)
+    let fun = LId.of(f.selector.idp(), span)
+    let ctxt = tc.s.hs.add_match_ctxt(Span {}, .FunRhs { fun, fixity: .Prefix, strict: .None })
+    let alts: Vec<Match> = []
+    if naughty {
+        let e = tc.s.hs.add_expr(tc.generated_span(), .Tuple { args: tc.s.hs.list([]), boxed: .Boxed })
+        alts.push(tc.simple_match(tc.generated_span(), ctxt, [], e))
+    } else {
+        // `mkBuiltinUnique 1`
+        let var_name = tc.s.mk_internal_name(fhc.exact.make_unique('B', 1), tc.occ_of(f.selector), span)
+        for con in with {
+            // `mk_match`
+            let pat = tc.s.hs.add_pat(span, .Var { v: LId.of(var_name.idp(), span) })
+            let label = tc.mk_rdr_unqual(tc.occ_of(f.selector))
+            let one = tc.s.hs.add_record_pat(Span {}, RecordPatData { field: FieldOcc { sel: f.selector.idp(), label, span }, pat, pun: false })
+            let fields = tc.s.hs.add_record_pats(Span {}, RecordPatsData { fields: tc.s.hs.list([one]), dotdot: DotDot {} })
+            let con_name = tc.s.con_like_name(con)
+            let whole = tc.s.hs.add_pat(span, .Con { tc: ConPatTc {}, con: LId.of(con_name.idp(), span), args: .Rec { fields } })
+            let e = tc.s.hs.add_expr(span, .Var { v: LId.of(var_name.idp(), span) })
+            alts.push(tc.simple_match(span, ctxt, [whole], e))
+        }
+        // `dealt_with`
+        let all = true
+        for con in cons {
+            // Nobody can tell what a pattern synonym matches.
+            let dealt_with = match con {
+                .PatSyn { .. } => false
+                .Data { con: c } => tc.s.con_like_field_type(con, f.label).id != 0 || tc.s.data_con_cannot_match(tc.s.data_con_res_rep_ty_args(c), c)
+            }
+            all = all && dealt_with
+        }
+        if !all {
+            let gen = tc.generated_span()
+            let case_ctxt = tc.s.hs.add_match_ctxt(Span {}, .Case)
+            let text = tc.gen_lhs_lit(.StringPrim { value: f.label, text: Str {} })
+            let error = tc.s.known_name(fhc.exact.builtin.REC_SEL_ERROR_ID_KEY)
+            let wild = tc.gen_wild_pat()
+            alts.push(tc.simple_match(gen, case_ctxt, [wild], tc.gen_lhs_app(tc.gen_hs_var(error), text)))
+        }
+    }
+    let matches = tc.s.hs.add_match_group(Span {}, MatchGroupData { alts: tc.s.hs.list(alts[..]), origin: .Generated { check: .SkipPmc } })
+    let bind = tc.s.hs.add_bind(span, .Fun { fun, matches, fvs: NameSet {}, wrap: Wrapper {}, scc: SccMark {} })
+    RecSelBind { v, bind }
+}
+
+/// `mkSimpleMatch`
+priv fn Tc.simple_match(mut tc: Tc, span: Span, ctxt: MatchCtxt, pats: [HsPat], e: HsExpr) -> Match {
+    let rhs = tc.s.hs.add_grhs(span, GrhsData { guards: tc.s.hs.list([]), body: e })
+    tc.s.hs.add_match(span, MatchData { ctxt, pats: tc.s.hs.list(pats), rhs: Grhss { alts: tc.s.hs.list([rhs]), binds: HsLocalBinds {} } })
+}
+
+/// `conLikeFieldType`: 0 if the constructor doesn't have the field.
+pub fn Store.con_like_field_type(mut s: Store, con: ConLike, label: Str) -> Ty {
+    match con {
+        .Data { con } => s.data_con_field_type(con, label)
+        .PatSyn { ps } => {
+            let d = s.patsyn(ps)
+            for i in 0..d.fields.len { if s.field_at(d.fields, i).label == label { return s.ty_at(d.args, i) } }
+            Ty {}
+        }
+    }
+}

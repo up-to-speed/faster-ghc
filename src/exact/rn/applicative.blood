@@ -1,0 +1,467 @@
+/// `ApplicativeDo`: finds the statements of a `do` that don't need each other's results.
+///
+/// Ported from GHC.Rename.Expr.
+namespace fhc.exact.core
+
+/// `StmtTree`. `One` is a place in `Ado.stmts`, the others are places in `Ado.trees`.
+enum StmtTree {
+    One { at: u64 }
+    Bind { before: u64, after: u64 }
+    /// These don't depend on each other.
+    Applicative { parts: Vec<u64> }
+}
+
+@derive(Copy, Eq)
+enum AdoKind { Let, Bind, StrictBind, Body, Other }
+
+/// A statement of the `do`.
+struct AdoStmt {
+    stmt: Stmt
+    kind: AdoKind
+    /// Its uses, as in `RnStmt`.
+    from: u32
+    to: u32
+    /// The places of the earlier statements whose names it uses.
+    needs: Vec<u64>
+}
+
+struct Ado {
+    /// All but the last.
+    stmts: Vec<AdoStmt>
+    trees: Vec<StmtTree>
+    /// `MonadNames`
+    return_: NameId
+    pure_: NameId
+    ctxt: StmtCtxt
+    flavour: DoFlavour
+}
+
+/// `postProcessStmtsForApplicativeDo`, after the scope of the statements has ended.
+pub fn Tc.post_process_stmts(mut tc: Tc, flavour: DoFlavour, done: StmtsDone) -> Seq<Stmt> fails { Stop } {
+    if done.stmts.len() == 0 || !(flavour is .Do { .. }) || !tc.xopt(.ApplicativeDo) || tc.in_bracket() { return tc.stmts_of(done) }
+    tc.rearrange_for_applicative_do(flavour, done.stmts)?
+}
+
+/// `rearrangeForApplicativeDo`
+fn Tc.rearrange_for_applicative_do(mut tc: Tc, flavour: DoFlavour, all: Vec<RnStmt>) -> Seq<Stmt> fails { Stop } {
+    let ctxt = tc.s.hs.add_stmt_ctxt(Span {}, .Do { flavour })
+    // GHC doesn't count these as uses.
+    let u = tc.begin_uses()
+    let return_ = tc.lookup_qualified_do_name(ctxt, tc.known(fhc.exact.builtin.RETURN_M_CLASS_OP_KEY))?
+    let pure_ = tc.lookup_qualified_do_name(ctxt, tc.known(fhc.exact.builtin.PURE_A_CLASS_OP_KEY))?
+    tc.drop_uses(u)
+    let a = Ado { stmts: [], trees: [], return_, pure_, ctxt, flavour }
+    let last = all[all.len() - 1]
+    let tail: Vec<Stmt> = [last.stmt]
+    if all.len() == 1 {
+        let _ = tc.need_join(a, mut tail, tc.nl_hs_var(pure_))
+        return tc.s.hs.list(tail[..])
+    }
+    // The place of the statement that binds a name, plus 1.
+    tc.rn.node_of.reset()
+    for i in 0..all.len() - 1 {
+        let names: Vec<NameId> = []
+        tc.s.hs.collect_stmt_binders(all[i].stmt, mut names)
+        for n in names { tc.rn.node_of.set(n, i.to_u32() + 1) }
+    }
+    for i in 0..all.len() - 1 {
+        let x = all[i]
+        let needs: Vec<u64> = []
+        for at in x.from.to_u64()..x.to.to_u64() {
+            let node = tc.rn.node_of.get(tc.rn.uses[at]).to_u64()
+            if node != 0 && node != i + 1 { needs.push(node - 1) }
+        }
+        let kind: AdoKind = match tc.s.hs.stmt(x.stmt) {
+            .Let { .. } => .Let
+            .Bind { pat, .. } => if tc.s.hs.is_strict_pattern(pat) { .StrictBind } else { .Bind }
+            .Body { .. } => .Body
+            _ => .Other
+        }
+        a.stmts.push(AdoStmt { stmt: x.stmt, kind, from: x.from, to: x.to, needs })
+    }
+    let top = if tc.rn.optimal_ado { a.tree_optimal() } else { a.tree_heuristic(0, a.stmts.len()) }
+    let tail_fvs = tc.name_set(tc.rn.uses[last.from.to_u64()..last.to.to_u64()].to_vec()[..])
+    tc.tree_to_stmts(a, top, mut tail, tail_fvs)?
+    let base = tc.s.hs.base()
+    while tail.len() > 0 { tc.s.hs.push(tail.pop() ?? break) }
+    tc.s.hs.seq(base)
+}
+
+fn Ado.tree(mut a: Ado, move x: StmtTree) -> u64 {
+    a.trees.push(x)
+    a.trees.len() - 1
+}
+
+/// `segments` of the statements from `lo` to before `hi`: where each ends.
+fn Ado.segments(a: Ado, lo: u64, hi: u64) -> Vec<u64> {
+    // Where they start, the last one first.
+    let starts: Vec<u64> = []
+    let i = hi
+    while i > lo {
+        i -= 1
+        // The earliest statement that those of this segment need.
+        let first = a.first_need(i, lo)
+        while i > lo && (first < i || a.stmts[i - 1].kind == .StrictBind) {
+            i -= 1
+            let next = a.first_need(i, lo)
+            if next < first { first = next }
+        }
+        starts.push(i)
+    }
+    // `merge`: a segment of only `let`s goes with the next one.
+    let ends: Vec<u64> = []
+    let k = starts.len()
+    while k > 0 {
+        k -= 1
+        let end = if k == 0 { hi } else { starts[k - 1] }
+        let all_lets = true
+        for j in starts[k]..end { if a.stmts[j].kind != .Let { all_lets = false } }
+        if !all_lets || k == 0 { ends.push(end) }
+    }
+    ends
+}
+
+/// The first statement from `lo` on that statement `i` needs; if there is none, a number after all.
+fn Ado.first_need(a: Ado, i: u64, lo: u64) -> u64 {
+    let first = a.stmts.len()
+    for x in a.stmts[i].needs { if x >= lo && x < first { first = x } }
+    first
+}
+
+/// `mkStmtTreeHeuristic` of the statements from `lo` to before `hi`
+fn Ado.tree_heuristic(mut a: Ado, lo: u64, hi: u64) -> u64 {
+    if hi - lo == 1 { return a.tree(.One { at: lo }) }
+    let ends = a.segments(lo, hi)
+    if ends.len() == 1 { return a.split(lo, hi) }
+    let parts: Vec<u64> = []
+    let from = lo
+    for end in ends {
+        parts.push(a.split(from, end))
+        from = end
+    }
+    a.tree(.Applicative { parts })
+}
+
+fn Ado.split(mut a: Ado, lo: u64, hi: u64) -> u64 {
+    if hi - lo == 1 { return a.tree(.One { at: lo }) }
+    let mid = a.split_segment(lo, hi)
+    let before = a.tree_heuristic(lo, mid)
+    let after = a.tree_heuristic(mid, hi)
+    a.tree(.Bind { before, after })
+}
+
+/// `splitSegment`: where to divide. It may first move `let`s to the front.
+fn Ado.split_segment(mut a: Ado, lo: u64, hi: u64) -> u64 {
+    if hi - lo == 2 { return lo + 1 }
+    // `slurpIndependentStmts`
+    let lets: Vec<u64> = []
+    let binds: Vec<u64> = []
+    let i = lo
+    while i < hi {
+        let kind = a.stmts[i].kind
+        if kind != .Let && kind != .Bind { break }
+        let depends = false
+        for x in a.stmts[i].needs { if binds.contains(x) { depends = true } }
+        if depends { break }
+        if kind == .Let { lets.push(i) } else { binds.push(i) }
+        i += 1
+    }
+    if binds.len() < 2 { return lo + 1 }
+    if lets.len() == 0 { return i }
+    // The `let`s, then the others.
+    let order = lets.clone()
+    for x in binds { order.push(x) }
+    let new_place: Vec<u64> = []
+    for _ in lo..i { new_place.push(0) }
+    for k in 0..order.len() { new_place[order[k] - lo] = lo + k }
+    let moved: Vec<AdoStmt> = []
+    for x in order { moved.push(a.stmts[x].clone()) }
+    for k in 0..moved.len() { a.stmts[lo + k] = moved[k].clone() }
+    for k in lo..hi {
+        for j in 0..a.stmts[k].needs.len() {
+            let x = a.stmts[k].needs[j]
+            if x >= lo && x < i { a.stmts[k].needs[j] = new_place[x - lo] }
+        }
+    }
+    lo + lets.len()
+}
+
+/// A tree and its cost.
+@derive(Copy)
+struct Costed { tree: u64, cost: u64 }
+
+/// `mkStmtTreeOptimal`
+fn Ado.tree_optimal(mut a: Ado) -> u64 {
+    let n = a.stmts.len()
+    // For the statements from `lo` to `hi`, at `lo * n + hi`. Shorter ones come first.
+    let table: Vec<Costed> = []
+    for _ in 0..n * n { table.push(Costed { tree: 0, cost: 0 }) }
+    for len in 0..n {
+        for lo in 0..n - len {
+            let hi = lo + len
+            table[lo * n + hi] = if len == 0 { Costed { tree: a.tree(.One { at: lo }), cost: 1 } } else {
+                let ends = a.segments(lo, hi + 1)
+                if ends.len() == 1 { a.split_optimal(table, lo, hi) } else {
+                    let parts: Vec<u64> = []
+                    let from = lo
+                    let cost: u64 = 0
+                    for end in ends {
+                        let x = a.split_optimal(table, from, end - 1)
+                        parts.push(x.tree)
+                        if x.cost > cost { cost = x.cost }
+                        from = end
+                    }
+                    Costed { tree: a.tree(.Applicative { parts }), cost }
+                }
+            }
+        }
+    }
+    table[n - 1].tree
+}
+
+fn Ado.split_optimal(mut a: Ado, table: Vec<Costed>, lo: u64, hi: u64) -> Costed {
+    let n = a.stmts.len()
+    if hi == lo { return table[lo * n + lo] }
+    let left = table[lo * n + hi - 1]
+    let right = table[(lo + 1) * n + hi]
+    let before = left
+    let after = table[hi * n + hi]
+    if hi - lo > 1 {
+        if left.cost > right.cost {
+            before = table[lo * n + lo]
+            after = right
+        } else if left.cost == right.cost {
+            // The first of the cheapest.
+            let best: u64 = 0
+            for k in lo..hi {
+                let x = table[lo * n + k]
+                let y = table[(k + 1) * n + hi]
+                if best == 0 || x.cost + y.cost < best {
+                    best = x.cost + y.cost
+                    before = x
+                    after = y
+                }
+            }
+        }
+    }
+    Costed { tree: a.tree(.Bind { before: before.tree, after: after.tree }), cost: before.cost + after.cost }
+}
+
+/// `flattenStmtTree`
+fn Ado.flatten(a: Ado, tree: u64, mut out: Vec<u64>) {
+    match a.trees[tree] {
+        .One { at } => out.push(at)
+        .Bind { before, after } => {
+            a.flatten(before, mut out)
+            a.flatten(after, mut out)
+        }
+        .Applicative { parts } => for x in parts { a.flatten(x, mut out) }
+    }
+}
+
+/// `stmtTreeToStmts`: puts the statements of `tree` before `tail`, whose last statement comes first.
+fn Tc.tree_to_stmts(mut tc: Tc, a: Ado, tree: u64, mut tail: Vec<Stmt>, tail_fvs: NameSet) fails { Stop } {
+    match a.trees[tree] {
+        .One { at } => {
+            let x = a.stmts[at].stmt
+            if a.stmts[at].kind == .Let {
+                if tail.len() > 0 { let _ = tc.need_join(a, mut tail, tc.nl_hs_var(a.pure_)) }
+                tail.push(x)
+                return
+            }
+            if (a.stmts[at].kind == .Bind || a.stmts[at].kind == .Body) && !tc.need_join(a, mut tail, HsExpr {}) {
+                let arg = tc.applicative_arg_one(x)
+                return tc.push_applicative_stmt(a, [arg], false, mut tail)?
+            }
+            tail.push(x)
+        }
+        .Bind { before, after } => {
+            tc.tree_to_stmts(a, after, mut tail, tail_fvs)?
+            let places: Vec<u64> = []
+            a.flatten(after, mut places)
+            let fvs = tail_fvs
+            for i in places {
+                let uses = tc.rn.uses[a.stmts[i].from.to_u64()..a.stmts[i].to.to_u64()].to_vec()
+                let set = tc.name_set(uses[..])
+                fvs = tc.plus_name_set(fvs, set)
+            }
+            tc.tree_to_stmts(a, before, mut tail, fvs)?
+        }
+        .Applicative { parts } => {
+            let args: Vec<ApplicativeArgData> = []
+            let refutable = false
+            for x in parts {
+                let arg = tc.stmt_tree_arg(a, x, tail_fvs)?
+                // `hasRefutablePattern`
+                if arg.last.id == 0 && !arg.is_body && !tc.s.hs.is_irrefutable_hs_pat(tc.xopt(.Strict), arg.pat) { refutable = true }
+                args.push(arg)
+            }
+            let need = refutable || tc.need_join(a, mut tail, HsExpr {})
+            tc.push_applicative_stmt(a, args, need, mut tail)?
+        }
+    }
+}
+
+/// `ApplicativeArgOne` of a `Bind` or `Body`
+fn Tc.applicative_arg_one(mut tc: Tc, x: Stmt) -> ApplicativeArgData {
+    match tc.s.hs.stmt(x) {
+        .Bind { pat, body, fail_, .. } => ApplicativeArgData { op: SyntaxExpr {}, pat, e: body, fail_ }
+        .Body { body, .. } => ApplicativeArgData { op: SyntaxExpr {}, pat: tc.s.hs.add_pat(Span {}, .Wild { ty: Ty {} }), e: body, is_body: true }
+        _ => {
+            tc.s.panic("stmtTreeArg")
+            ApplicativeArgData { op: SyntaxExpr {}, pat: HsPat {} }
+        }
+    }
+}
+
+/// `stmtTreeArg`
+fn Tc.stmt_tree_arg(mut tc: Tc, a: Ado, tree: u64, tail_fvs: NameSet) -> ApplicativeArgData fails { Stop } {
+    if a.trees[tree] is .One { at } { if a.stmts[at].kind is .Bind | .StrictBind | .Body { return tc.applicative_arg_one(a.stmts[at].stmt) } }
+    let places: Vec<u64> = []
+    a.flatten(tree, mut places)
+    let bound: Vec<NameId> = []
+    for i in places { tc.s.hs.collect_stmt_binders(a.stmts[i].stmt, mut bound) }
+    let set = tc.common_name_set(tc.name_set(bound[..]), tail_fvs)
+    let names = tc.name_set_elems_stable(set)
+    let pats: Vec<HsPat> = []
+    let vars: Vec<HsExpr> = []
+    for n in names {
+        pats.push(tc.s.hs.add_pat(Span {}, .Var { v: LId.of(n.idp(), Span {}) }))
+        vars.push(tc.nl_hs_var(n))
+    }
+    let pat = tc.big_pat_tuple(move pats)
+    let tuple = tc.big_tuple(move vars)
+    let stmts: Vec<Stmt> = []
+    tc.tree_to_stmts(a, tree, mut stmts, set)?
+    let last = tuple
+    if !(tc.s.hs.stmt(stmts[0]) is .Applicative { .. }) {
+        let u = tc.begin_uses()
+        let ret = tc.lookup_qualified_do_expr(a.ctxt, tc.known(fhc.exact.builtin.PURE_A_CLASS_OP_KEY))?
+        tc.drop_uses(u)
+        last = tc.s.hs.add_expr(Span {}, .App { fun: ret, arg: tuple })
+    }
+    let base = tc.s.hs.base()
+    while stmts.len() > 0 { tc.s.hs.push(stmts.pop() ?? break) }
+    ApplicativeArgData { op: SyntaxExpr {}, pat, stmts: tc.s.hs.seq(base), last, flavour: a.flavour }
+}
+
+/// `mAX_TUPLE_SIZE`
+const MAX_TUPLE: u64 = 64
+
+/// `mkBigLHsVarTup`
+fn Tc.big_tuple(mut tc: Tc, move all: Vec<HsExpr>) -> HsExpr {
+    let items = all
+    while items.len() > MAX_TUPLE {
+        let next: Vec<HsExpr> = []
+        let from: u64 = 0
+        while from < items.len() {
+            let to = std.num.min(from + MAX_TUPLE, items.len())
+            next.push(tc.small_tuple(items[from..to]))
+            from = to
+        }
+        items = next
+    }
+    tc.small_tuple(items[..])
+}
+
+/// `mkLHsTupleExpr`
+fn Tc.small_tuple(mut tc: Tc, items: [HsExpr]) -> HsExpr {
+    if items.len() == 1 { return items[0] }
+    let base = tc.s.hs.base()
+    for e in items { tc.s.hs.push(tc.s.hs.add_tup_arg(Span {}, .Present { e })) }
+    let args: Seq<TupArg> = tc.s.hs.seq(base)
+    tc.s.hs.add_expr(Span {}, .Tuple { args, boxed: .Boxed })
+}
+
+/// `mkBigLHsVarPatTup`
+fn Tc.big_pat_tuple(mut tc: Tc, move all: Vec<HsPat>) -> HsPat {
+    let items = all
+    while items.len() > MAX_TUPLE {
+        let next: Vec<HsPat> = []
+        let from: u64 = 0
+        while from < items.len() {
+            let to = std.num.min(from + MAX_TUPLE, items.len())
+            next.push(tc.small_pat_tuple(items[from..to]))
+            from = to
+        }
+        items = next
+    }
+    tc.small_pat_tuple(items[..])
+}
+
+/// `mkLHsPatTup`
+fn Tc.small_pat_tuple(mut tc: Tc, items: [HsPat]) -> HsPat {
+    if items.len() == 1 { return items[0] }
+    tc.s.hs.add_pat(Span {}, .Tuple { tys: Tys {}, pats: tc.s.hs.list(items), boxed: .Boxed })
+}
+
+/// `mkApplicativeStmt`, put before `tail`
+fn Tc.push_applicative_stmt(mut tc: Tc, a: Ado, args: [ApplicativeArgData], need_join: bool, mut tail: Vec<Stmt>) fails { Stop } {
+    let fmap = tc.lookup_qualified_do_stmt_name(a.ctxt, fhc.exact.builtin.FMAP_CLASS_OP_KEY)?
+    let ap = tc.lookup_qualified_do_stmt_name(a.ctxt, fhc.exact.builtin.AP_A_CLASS_OP_KEY)?
+    let join = if need_join { tc.lookup_qualified_do_stmt_name(a.ctxt, fhc.exact.builtin.JOIN_M_ID_KEY)? } else { SyntaxExpr {} }
+    let base = tc.s.hs.base()
+    for i in 0..args.len() { tc.s.hs.push(tc.s.hs.add_applicative_arg(Span {}, ApplicativeArgData { op: if i == 0 { fmap } else { ap }, ..args[i] })) }
+    let args: Seq<ApplicativeArg> = tc.s.hs.seq(base)
+    tail.push(tc.s.hs.add_stmt(Span {}, .Applicative { ty: Ty {}, args, join }))
+}
+
+/// `needJoin`: if `tail` is only `return e`, takes the `return` away (or makes it `pure_` if that is given) and says no.
+fn Tc.need_join(mut tc: Tc, a: Ado, mut tail: Vec<Stmt>, pure_: HsExpr) -> bool {
+    if tail.len() == 0 { return false }
+    if tail.len() == 1 {
+        if tc.s.hs.stmt(tail[0]) is .Last { body, ret, .. } {
+            let x = tc.is_return_app(a, body, pure_)
+            if x.e.id != 0 {
+                tail[0] = tc.s.hs.add_stmt(tc.s.hs.stmt_span(tail[0]), .Last { body: x.e, no_return: x.no_return, ret })
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `(e, no_return)`; `e` is 0 if there is no `return`.
+@derive(Copy)
+struct ReturnApp { e: HsExpr, no_return: MaybeBool }
+
+/// `isReturnApp`
+fn Tc.is_return_app(mut tc: Tc, a: Ado, e: HsExpr, pure_: HsExpr) -> ReturnApp {
+    let span = tc.s.hs.expr_span(e)
+    match tc.s.hs.expr(e) {
+        .Par { e } => tc.is_return_app(a, e, pure_)
+        .OpApp { left, op, right, fixity } => {
+            if !tc.is_return(a, left) || !tc.is_dollar(op) { return ReturnApp { e: HsExpr {}, no_return: .Nothing } }
+            if pure_.id == 0 { return ReturnApp { e: right, no_return: .JustTrue } }
+            let new = tc.s.hs.add_expr(tc.s.hs.expr_span(left), tc.s.hs.expr(pure_))
+            ReturnApp { e: tc.s.hs.add_expr(span, .OpApp { left: new, op, right, fixity }), no_return: .Nothing }
+        }
+        .App { fun, arg } => {
+            if !tc.is_return(a, fun) { return ReturnApp { e: HsExpr {}, no_return: .Nothing } }
+            if pure_.id == 0 { return ReturnApp { e: arg, no_return: .JustFalse } }
+            let new = tc.s.hs.add_expr(tc.s.hs.expr_span(fun), tc.s.hs.expr(pure_))
+            ReturnApp { e: tc.s.hs.add_expr(span, .App { fun: new, arg }), no_return: .Nothing }
+        }
+        _ => ReturnApp { e: HsExpr {}, no_return: .Nothing }
+    }
+}
+
+/// The variable that an expression is, through parentheses and type arguments; 0 if it isn't one.
+fn Tc.var_below(tc: Tc, e: HsExpr) -> NameId {
+    match tc.s.hs.expr(e) {
+        .Par { e } => tc.var_below(e)
+        .AppType { fun, .. } => tc.var_below(fun)
+        .Var { v } => v.id.name()
+        _ => NameId {}
+    }
+}
+
+fn Tc.is_return(tc: Tc, a: Ado, e: HsExpr) -> bool {
+    let n = tc.var_below(e)
+    n.id != 0 && (n == a.return_ || n == a.pure_)
+}
+
+fn Tc.is_dollar(tc: Tc, e: HsExpr) -> bool {
+    let n = tc.var_below(e)
+    n.id != 0 && tc.unique_of(n) == fhc.exact.builtin.DOLLAR_ID_KEY
+}

@@ -1,0 +1,541 @@
+/// Reading expressions and what is known about an Id from interface files.
+///
+/// Ported from GHC.IfaceToCore.
+namespace fhc.exact.core
+
+/// `tcIfaceExpr`
+pub fn Store.hi_expr(mut s: Store, mut l: IfLcl) -> Expr {
+    match s.hi.byte(mut l.r) {
+        0 => {
+            let v = s.hi_id_occ(mut l)
+            s.mk_var(v)
+        }
+        1 => {
+            let ty = s.hi_type(mut l)
+            s.add_expr(.Type { ty })
+        }
+        2 => {
+            let co = s.hi_co(mut l)
+            s.add_expr(.Coercion { co })
+        }
+        3 => {
+            let sort = s.hi_tuple_sort(mut l)
+            let parts: Vec<Expr> = []
+            for _ in 0..s.hi.count(mut l.r) { parts.push(s.hi_expr(mut l)) }
+            if sort is .Unboxed { return s.mk_core_unboxed_tuple(parts) }
+            let con = s.tycon_single_data_con(s.tuple_tycon(sort, parts.len().to_u32()))
+            let fun = s.mk_var(s.data_con_work_id(con))
+            let tys = s.expr_types(parts)
+            for i in 0..tys.len { fun = s.mk_app(fun, s.add_expr(.Type { ty: s.ty_at(tys, i) })) }
+            s.mk_apps(fun, parts)
+        }
+        4 => {
+            let m = l.mark()
+            let v = s.hi_bndr(mut l)
+            let one_shot = s.hi.byte(mut l.r) == 1
+            let body = s.hi_expr(mut l)
+            l.back(m)
+            s.add_expr(.Lam { v: if one_shot { s.set_one_shot(v) } else { v }, body })
+        }
+        5 => {
+            let fun = s.hi_expr(mut l)
+            let arg = s.hi_expr(mut l)
+            s.mk_app(fun, arg)
+        }
+        6 => s.hi_case(mut l)
+        7 => s.hi_let(mut l)
+        8 => {
+            let tick: Option<Tick> = match s.hi.byte(mut l.r) {
+                0 => {
+                    let module_ = s.hi_module(mut l.r)
+                    .Some(.Hpc { module_, id: s.hi.int(mut l.r).to_u32() })
+                }
+                2 => {
+                    // Source notes are for `-g` only.
+                    l.r.at -= 1
+                    s.hi.skip_iface_tickish(mut l.r)
+                    .None
+                }
+                _ => {
+                    // Cost centres are only in interfaces made for profiling.
+                    l.r.bad = true
+                    .None
+                }
+            }
+            let e = s.hi_expr(mut l)
+            match tick { .Some(t) => s.add_expr(.Tick { tick: t, e }), .None => e }
+        }
+        9 => {
+            let lit = s.hi_literal(mut l)
+            s.add_expr(.Lit { lit })
+        }
+        10 => {
+            let call = s.hi_foreign_call(mut l)
+            let ty = s.hi_type(mut l)
+            let v = s.mk_fcall_id(s.uniques.next('a'), call, ty)
+            s.mk_var(v)
+        }
+        11 => {
+            let name = s.hi_name(mut l.r)
+            if l.r.bad { return Expr {} }
+            let v = s.global_id(name)
+            s.mk_var(v)
+        }
+        12 => {
+            let e = s.hi_expr(mut l)
+            let co = s.hi_co(mut l)
+            s.add_expr(.Cast { e, co })
+        }
+        13 => {
+            let scrut = s.hi_expr(mut l)
+            let ty = s.hi_type(mut l)
+            s.cast_bottom_expr(scrut, ty)
+        }
+        14 => {
+            let rep = s.hi_type(mut l)
+            s.add_expr(.Lit { lit: .Rubbish { constraint: false, rep } })
+        }
+        15 => {
+            let rep = s.hi_type(mut l)
+            s.add_expr(.Lit { lit: .Rubbish { constraint: true, rep } })
+        }
+        _ => {
+            l.r.bad = true
+            Expr {}
+        }
+    }
+}
+
+/// `setOneShotLambda`
+pub fn Store.set_one_shot(mut s: Store, v: Var) -> Var {
+    if !s.is_id(v) { return v }
+    let info = s.id_info(v)
+    info.one_shot = true
+    s.set_id_info(v, info)
+}
+
+/// `IfaceCase`, after its tag.
+priv fn Store.hi_case(mut s: Store, mut l: IfLcl) -> Expr {
+    let scrut = s.hi_expr(mut l)
+    let text = s.hi.fs(mut l.r)
+    if l.r.bad { return Expr {} }
+    let name = s.new_iface_name(.Var, text)
+    let scrut_ty = s.expr_type(scrut)
+    let binder = s.mk_local_id_or_co_var(name, s.wired.many_ty, scrut_ty)
+    let m = l.mark()
+    s.hi_extend(mut l, binder)
+    let alts: Vec<Alt> = []
+    let groups: Vec<Option<u32>> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let (alt, group) = s.hi_alt(mut l, scrut_ty)
+        alts.push(alt)
+        groups.push(group)
+    }
+    l.back(m)
+    if alts.len() == 0 || l.r.bad {
+        l.r.bad = true
+        return Expr {}
+    }
+    let made = s.add_alts(alts)
+    for i in 0..groups.len() { if groups[i] is .Some(g) { s.note_late_alt(made.from + i.to_u32(), g) } }
+    let ty = s.later_case_ty(made)
+    s.add_expr(.Case { scrut, binder, ty, alts: made })
+}
+
+/// `tcIfaceAlt`, and which group of late variables (core/late.blood) an alternative for a constructor has.
+priv fn Store.hi_alt(mut s: Store, mut l: IfLcl, scrut_ty: Ty) -> (Alt, Option<u32>) {
+    let kind = s.hi.byte(mut l.r)
+    if kind == 1 {
+        let name = s.hi_name(mut l.r)
+        let con = match s.thing_of(name) { .Some(.DataCon { con }) => con, _ => DataCon {} }
+        if con.id == 0 { l.r.bad = true }
+        let texts: Vec<Str> = []
+        for _ in 0..s.hi.count(mut l.r) { texts.push(s.hi.fs(mut l.r)) }
+        if l.r.bad { return (Alt { con: .Default, vars: Vars {}, rhs: Expr {} }, .None) }
+        let n = texts.len().to_u32()
+        // GHC takes the numbers of existential variables late, too, when a type variable or one of the others is looked at.
+        let ex = if n == 0 { 0 } else { s.datacon_header(con).ex_tcvs.len }
+        if n > 0 && n != ex + s.data_con_rep_arg_tys(con).len {
+            l.r.bad = true
+            return (Alt { con: .Default, vars: Vars {}, rhs: Expr {} }, .None)
+        }
+        let uniques = [s.uniques.next('a') for _ in 0..ex]
+        let (group, late) = s.late_alt(con, n - ex)
+        uniques.append_move(late)
+        let vars = if n == 0 { Vars {} } else {
+            let inst_tys = match s.split_ty_con_app(scrut_ty) { .Some((_, tys)) => tys, .None => Tys {} }
+            s.data_con_inst_pat(texts, uniques, s.wired.many_ty, con, inst_tys)
+        }
+        let m = l.mark()
+        l.waits.push(group)
+        for i in 0..vars.len { s.hi_extend(mut l, s.var_at(vars, i)) }
+        let rhs = s.hi_expr(mut l)
+        l.back(m)
+        return (Alt { con: .Data { con }, vars, rhs }, .Some(group))
+    }
+    let con: AltCon = if kind == 0 { .Default } else { .Lit { lit: s.hi_literal(mut l) } }
+    if s.hi.count(mut l.r) != 0 { l.r.bad = true }
+    (Alt { con, vars: Vars {}, rhs: s.hi_expr(mut l) }, .None)
+}
+
+/// `IfaceLet`, after its tag.
+priv fn Store.hi_let(mut s: Store, mut l: IfLcl) -> Expr {
+    let m = l.mark()
+    if s.hi.byte(mut l.r) == 0 {
+        let text = s.hi.fs(mut l.r)
+        let name = s.new_iface_name(.Var, text)
+        let ty = s.hi_type(mut l)
+        let info = s.hi_id_info(mut l, ty, false, false)
+        let v = s.mk_local_id(name, s.wired.many_ty, ty)
+        v = s.set_id_info(v, info)
+        v = s.hi_join_info(mut l, v)
+        let rhs = s.hi_expr(mut l)
+        s.hi_extend(mut l, v)
+        let body = s.hi_expr(mut l)
+        l.back(m)
+        return s.add_expr(.Let { bind: Bind { rec: false, pairs: s.add_pairs([Pair { v, rhs }]) }, body })
+    }
+    // The binders first: the right sides see all of them.
+    let n = s.hi.count(mut l.r)
+    let start = l.r.at
+    let vars: Vec<Var> = []
+    for _ in 0..n {
+        let text = s.hi.fs(mut l.r)
+        let name = s.new_iface_name(.Var, text)
+        let ty = s.hi_type(mut l)
+        for _ in 0..s.hi.count(mut l.r) { s.hi.skip_iface_info_item(mut l.r) }
+        let v = s.mk_local_id(name, s.wired.many_ty, ty)
+        vars.push(s.hi_join_info(mut l, v))
+        s.hi.skip_iface_expr(mut l.r)
+        if l.r.bad { return Expr {} }
+    }
+    for v in vars { s.hi_extend(mut l, v) }
+    l.r.at = start
+    let pairs: Vec<Pair> = []
+    for v in vars {
+        let _ = s.hi.fs(mut l.r)
+        s.hi.skip_iface_type(mut l.r)
+        let items = l.r
+        for _ in 0..s.hi.count(mut l.r) { s.hi.skip_iface_info_item(mut l.r) }
+        s.hi.skip_iface_join_info(mut l.r)
+        let rhs = s.hi_expr(mut l)
+        let next = l.r
+        l.r.at = items.at
+        let info = s.hi_id_info(mut l, s.var_type(v), false, false)
+        l.r.at = next.at
+        pairs.push(Pair { v: s.set_id_info(v, info), rhs })
+    }
+    let body = s.hi_expr(mut l)
+    l.back(m)
+    s.add_expr(.Let { bind: Bind { rec: true, pairs: s.add_pairs(pairs) }, body })
+}
+
+/// `asJoinId_maybe` with `tcJoinInfo`
+priv fn Store.hi_join_info(mut s: Store, mut l: IfLcl, v: Var) -> Var {
+    if s.hi.byte(mut l.r) == 0 { return v }
+    let arity = s.hi.int(mut l.r).to_u32()
+    let d = s.var(v)
+    d.sort = .Id { scope: .NotExported, details: .Join { arity, marks: fhc.exact.List {}, has_marks: false } }
+    s.add_var(d)
+}
+
+/// `Literal`
+fn Store.hi_literal(mut s: Store, mut l: IfLcl) -> Literal {
+    match s.hi.byte(mut l.r) {
+        0 => .Char { c: s.hi.word(mut l.r).to_u32() }
+        1 => {
+            let n = s.hi.count(mut l.r)
+            let from = l.r.at.to_u64()
+            l.r.at += n
+            .String { s: Str { id: s.names.str(s.hi.bytes[from..from + n.to_u64()]) } }
+        }
+        2 => .NullAddr
+        3 => {
+            let num = s.hi_integer(mut l)
+            .Float { num, den: s.hi_integer(mut l) }
+        }
+        4 => {
+            let num = s.hi_integer(mut l)
+            .Double { num, den: s.hi_integer(mut l) }
+        }
+        5 => {
+            let text = s.hi.fs(mut l.r)
+            let suffix = if s.hi.byte(mut l.r) == 0 { -1 } else { s.hi.int(mut l.r).to_i32() }
+            .Label { s: text, suffix, function: s.hi.byte(mut l.r) == 0 }
+        }
+        6 => {
+            let kind: NumKind = match s.hi.byte(mut l.r) {
+                0 => .BigNat
+                1 => .Int
+                2 => .Int8
+                3 => .Int16
+                4 => .Int32
+                5 => .Int64
+                6 => .Word
+                7 => .Word8
+                8 => .Word16
+                9 => .Word32
+                _ => .Word64
+            }
+            .Number { kind, value: s.hi_integer(mut l) }
+        }
+        _ => {
+            l.r.bad = true
+            .NullAddr
+        }
+    }
+}
+
+/// `ForeignCall`: an index into `Store.fcalls`.
+priv fn Store.hi_foreign_call(mut s: Store, mut l: IfLcl) -> u32 {
+    let source = Str {}
+    let target: fhc.exact.stg.CallTarget = if s.hi.byte(mut l.r) == 1 { .Dynamic } else {
+        source = s.hi_source_text(mut l)
+        let text = s.hi.fs(mut l.r).id
+        let unit = if s.hi.byte(mut l.r) == 0 { 0 } else { s.hi_unit(mut l.r) }
+        .Static { text, unit, function: s.hi.bool(mut l.r) }
+    }
+    let conv: fhc.exact.cmm.CConv = match s.hi.byte(mut l.r) { 0 => .CCall, 1 => .StdCall, 2 => .Prim, 3 => .CApi, _ => .JavaScript }
+    let safety: fhc.exact.stg.Safety = match s.hi.byte(mut l.r) { 0 => .Safe, 1 => .Interruptible, _ => .Unsafe }
+    s.fcalls.push(fhc.exact.stg.ForeignCall { conv, safety, target, args: fhc.exact.List {}, source: source.id })
+    (s.fcalls.len() - 1).to_u32()
+}
+
+// ---- What is known about an Id ----
+
+/// `tcIdInfo`, of an Id with this type. With `ignore_prags` only unfoldings that must be used are kept, and they are read when something asks
+/// for them.
+fn Store.hi_id_info(mut s: Store, mut l: IfLcl, ty: Ty, ignore_prags: bool, top: bool) -> IdInfo {
+    let info = IdInfo {}
+    // An `hs-boot` file: whoever writes a call of it into an interface forbids inlining (`toIfaceVar`).
+    if s.hi.files[l.file.to_u64()].source == 1 { info.unfolding = s.add_unfolding(.Boot) }
+    let bottoming = false
+    for _ in 0..s.hi.count(mut l.r) {
+        let start = l.r
+        let tag = s.hi.byte(mut l.r)
+        if ignore_prags {
+            if tag == 2 {
+                let breaker = s.hi.bool(mut l.r)
+                let at = l.r
+                // `IfCoreUnfold CompulsorySrc`
+                if s.hi.byte(mut l.r) == 0 && s.hi.byte(mut l.r) == 0 {
+                    s.hi.unfoldings.push(HiUnfolding { r: at, module_: l.module_, file: l.file, of: NameId {} })
+                    info.unfolding = s.add_unfolding(.Later { of: .Iface { at: (s.hi.unfoldings.len() - 1).to_u32() } })
+                    if breaker { info.occ = .LoopBreaker { rules_only: false, tail: 0, always: false } }
+                }
+            }
+            l.r.at = start.at
+            s.hi.skip_iface_info_item(mut l.r)
+            continue
+        }
+        match tag {
+            0 => { info.arity = s.hi.int(mut l.r).to_u32() }
+            1 => {
+                let from = l.r.at
+                // `isDeadEndSig`: anything but `topDiv`.
+                bottoming = s.hi.bytes[from.to_u64()] != 0
+                s.hi.skip_dmd_type(mut l.r)
+                info.dmd_sig = s.hi_encoded(from, l.r.at)
+            }
+            2 => {
+                if s.hi.bool(mut l.r) { info.occ = .LoopBreaker { rules_only: false, tail: 0, always: false } }
+                let u = s.hi_unfolding(mut l, ty, top && bottoming)
+                info.unfolding = s.add_unfolding(u)
+            }
+            3 => { info.inline = s.hi_pragma(mut l) }
+            4 => { info.may_have_cafs = false }
+            6 => {
+                let from = l.r.at
+                s.hi.skip_number(mut l.r)
+                s.hi.skip_cpr(mut l.r)
+                info.cpr = s.hi_encoded(from, l.r.at)
+            }
+            7 => { info.lf = s.hi_lf_info(mut l) }
+            8 => { info.tag_sig = s.hi_tag_info(mut l) }
+            _ => { l.r.bad = true }
+        }
+    }
+    info
+}
+
+/// Bytes of a file as `IdInfo` keeps them: an index into `Store.demands`.
+priv fn Store.hi_encoded(mut s: Store, from: u32, to: u32) -> u32 {
+    s.demands.push(Str { id: s.names.str(s.hi.bytes[from.to_u64()..to.to_u64()]) })
+    (s.demands.len() - 1).to_u32()
+}
+
+/// `tcLFInfo`: an index into `Store.lf_infos`.
+priv fn Store.hi_lf_info(mut s: Store, mut l: IfLcl) -> u32 {
+    let info: fhc.exact.stg.LfInfo = match s.hi.byte(mut l.r) {
+        0 => .ReEntrant { top: true, arity: s.hi.int(mut l.r).to_u32(), no_free: true, args: .Unknown }
+        1 => {
+            let updatable = s.hi.bool(mut l.r)
+            .Thunk { top: true, no_free: true, updatable, form: .NonStandard, may_be_function: s.hi.bool(mut l.r) }
+        }
+        2 => {
+            let name = s.hi_name(mut l.r)
+            .Con { con: s.datacon_named(name).id }
+        }
+        3 => .Unknown { may_be_function: s.hi.bool(mut l.r) }
+        _ => .Unlifted
+    }
+    s.lf_infos.push(info)
+    (s.lf_infos.len() - 1).to_u32()
+}
+
+/// `TagInfo`: an index into `Store.tags`.
+priv fn Store.hi_tag_info(mut s: Store, mut l: IfLcl) -> u32 {
+    match s.hi.byte(mut l.r) {
+        1 => fhc.exact.stg.TAG_DUNNO
+        2 => {
+            let parts: Vec<u32> = []
+            for _ in 0..s.hi.count(mut l.r) { parts.push(s.hi_tag_info(mut l)) }
+            let parts = s.add_words(parts)
+            s.tags.push(.Tuple { parts })
+            (s.tags.len() - 1).to_u32()
+        }
+        3 => fhc.exact.stg.TAG_PROPER
+        4 => fhc.exact.stg.TAG_TAGGED
+        _ => {
+            l.r.bad = true
+            0
+        }
+    }
+}
+
+/// `InlinePragma`: an index into `Store.inlines`.
+fn Store.hi_pragma(mut s: Store, mut l: IfLcl) -> u32 {
+    let text = s.hi_source_text(mut l)
+    let kind = s.hi.byte(mut l.r)
+    let spec_text = if kind > 0 { s.hi_source_text(mut l) } else { Str {} }
+    let spec: InlineSpec = match kind { 1 => .Inline, 2 => .Inlinable, 3 => .NoInline, 4 => .Opaque, _ => .None }
+    let sat = if s.hi.byte(mut l.r) == 0 { -1 } else { s.hi.int(mut l.r).to_i32() }
+    let act = s.hi_activation(mut l)
+    let conlike = s.hi.byte(mut l.r) == 1
+    if spec is .None && sat == -1 && act == .Always && !conlike { return 0 }
+    s.add_inline(InlinePragma { spec, sat, act, conlike, text, spec_text })
+}
+
+fn Store.hi_activation(mut s: Store, mut l: IfLcl) -> Activation {
+    match s.hi.byte(mut l.r) {
+        0 => .Never
+        1 => .FinalActive
+        2 => .Always
+        3 => {
+            let text = s.hi_source_text(mut l)
+            .BeforePhase { n: s.hi.int(mut l.r).to_u32(), text }
+        }
+        _ => {
+            let text = s.hi_source_text(mut l)
+            .ActiveAfter { n: s.hi.int(mut l.r).to_u32(), text }
+        }
+    }
+}
+
+/// `SourceText`; 0 for `NoSourceText`.
+fn Store.hi_source_text(mut s: Store, mut l: IfLcl) -> Str { if s.hi.byte(mut l.r) == 0 { Str {} } else { s.hi.fs(mut l.r) } }
+
+/// An unfolding in a file that nothing asked for yet: `IfaceUnfolding`.
+@derive(Copy)
+pub struct HiUnfolding { r: HiAt, module_: ModId, file: u32, of: NameId }
+
+/// `tcUnfolding`, for an Id with this type.
+fn Store.hi_unfolding(mut s: Store, mut l: IfLcl, ty: Ty, bottoming: bool) -> Unfolding {
+    if s.hi.byte(mut l.r) == 1 {
+        let m = l.mark()
+        let binders = s.hi_bndrs(mut l)
+        let ops: Vec<Expr> = []
+        for _ in 0..s.hi.count(mut l.r) { ops.push(s.hi_expr(mut l)) }
+        l.back(m)
+        return s.mk_dfun_unfolding(binders, s.class_data_con(s.dfun_class(ty)), ops)
+    }
+    let source: UnfoldingSource = match s.hi.byte(mut l.r) { 0 => .Compulsory, 1 => .StableUser, 2 => .StableSystem, _ => .Vanilla }
+    let bits = s.hi.byte(mut l.r)
+    let cache = UnfoldingCache { is_value: bits & 8 != 0, is_conlike: bits & 4 != 0, is_work_free: bits & 2 != 0, is_expandable: bits & 1 != 0 }
+    let when = s.hi.byte(mut l.r) == 1
+    let guidance: Guidance = if when { .When { arity: s.hi.int(mut l.r).to_u32(), unsat_ok: s.hi.bool(mut l.r), boring_ok: s.hi.bool(mut l.r) } } else { .Never }
+    let e = s.hi_expr(mut l)
+    if !when { guidance = s.calc_unfolding_guidance(bottoming, e) }
+    s.mk_core_unfolding(source, true, e, .Some(cache), guidance)
+}
+
+/// The class at the end of a dictionary function's type (`tcSplitDFunTy`).
+pub fn Store.dfun_class(mut s: Store, ty: Ty) -> Class {
+    let t = ty
+    while true { match s.ty(t) {
+        .ForAll { body, .. } => { t = body }
+        .Fun { res, .. } => { t = res }
+        _ => break
+    } }
+    match s.split_ty_con_app(t) { .Some((tc, _)) => s.tycon_class(tc), .None => Class {} }
+}
+
+// ---- Unfoldings that are made late ----
+
+/// `realIdUnfolding`: an unfolding, made now if nothing asked for it before.
+pub fn Store.unfolding(mut s: Store, at: u32) -> Unfolding {
+    let of = match s.unfoldings[at.to_u64()] { .Later { of: x } => x, u => return u }
+    if s.hi.frozen != 0 {
+        s.hi.missed = true
+        return .None
+    }
+    // Meanwhile there is none: GHC would loop if making it needed it.
+    s.unfoldings[at.to_u64()] = .None
+    let u: Unfolding = match of {
+        .Newtype { con } => s.mk_compulsory_unfolding(s.newtype_con_rhs(con))
+        .Wrapper { con, numbers } => {
+            let e = s.mk_data_con_wrap_rhs(con, numbers)
+            if s.is_new_tycon(s.datacon_header(con).rep_tycon) { s.mk_compulsory_unfolding(e) } else { s.mk_data_con_unfolding(e) }
+        }
+        .Selector { class_, index } => {
+            // `mkInlineUnfoldingWithArity`
+            let e = s.simple_opt_expr(DEFAULT_SIMPLE_OPTS, s.mk_dict_sel_rhs(class_, index))
+            s.mk_core_unfolding(.StableSystem, true, e, .None, .When { arity: 1, unsat_ok: false, boring_ok: s.inline_boring_ok(e) })
+        }
+        .Iface { at: i } => {
+            let x = s.hi.unfoldings[i.to_u64()]
+            s.begin_fork(Fork { kind: .Unfolding, name: x.of })
+            let l = IfLcl.new(x.r, x.module_, x.file)
+            let late = s.late.groups.len()
+            let made = s.hi_unfolding(mut l, Ty {}, false)
+            s.end_late_since(late)
+            if l.r.bad { s.panic("a damaged unfolding in ${s.shown_module(x.module_)}") }
+            made
+        }
+        // `mkUnfolding`
+        .Rhs { top, bottoming, e } => {
+            let guidance = s.calc_unfolding_guidance(top && bottoming, e)
+            .Core { template: e, source: .Vanilla, top, cache: s.unfolding_cache(e), guidance, raw: true }
+        }
+        .Written { how, source, opts, e } => match how {
+            .Compulsory => s.mk_compulsory_unfolding(s.simple_opt_expr(opts, e))
+            .Inlinable => s.mk_inlinable_unfolding(opts, source, e)
+            .Arity { arity } => s.mk_inline_unfolding_with_arity(opts, source, arity, e)
+            .NoArity => s.mk_inline_unfolding_no_arity(opts, source, e)
+        }
+    }
+    s.unfoldings[at.to_u64()] = u
+    u
+}
+
+/// Makes all unfoldings that are still to be made, and what synonyms say about their right sides, for printing.
+pub fn Store.force_unfoldings(mut s: Store) {
+    for i in 0..s.pairs.len() {
+        let rhs = s.right_side(s.pairs[i])
+        s.pairs[i].rhs = rhs
+    }
+    let at = 1u32
+    while at.to_u64() < s.tycons.len() {
+        if s.tycons[at.to_u64()].details is .Synonym { .. } { s.syn_facts(TyCon { id: at }) }
+        at += 1
+    }
+    let i = 0u32
+    while i.to_u64() < s.unfoldings.len() {
+        let u = s.unfolding(i)
+        if u is .Core { source, top, cache, guidance, raw: true, .. } {
+            let template = s.unfolding_template(u)
+            s.unfoldings[i.to_u64()] = .Core { template, source, top, cache, guidance, raw: false }
+        }
+        i += 1
+    }
+}

@@ -1,0 +1,295 @@
+/// Renaming and type checking a whole module.
+///
+/// What GHC keeps in `TcGblEnv` is in `tc.gbl` and `tc.rn` afterwards; `TcModule` has what the desugarer reads. GHC zonks a module's declarations
+/// before it looks for `main`, and `main` by itself; here one zonking at the end does for both.
+///
+/// Ported from GHC.Tc.Module. Left out: GHCi, plugins and Backpack. For the comparison with the module's own
+/// `hs-boot` file see `boot.blood`.
+namespace fhc.exact.core
+
+/// `tcRnModule`: needs the interface files of everything that the module imports, and where each import is (`tc.rn.finder`).
+pub fn Tc.tc_rn_module(mut tc: Tc, m: HsModule) -> TcModule needs { SpliceHost } fails { Stop } {
+    let from = tc.s.zonk_mark()
+    let x = tc.s.hs.module(m)
+    let span = tc.s.hs.module_span(m)
+    let outer = tc.enter(span)
+    // `tcHiBootIface`
+    if tc.s.hi.self_boot.id != 0 { let _ = tc.s.open_iface(tc.s.hi.self_boot) }
+    tc.rn_header(x, span)?
+    // `tcVisibleOrphanMods`: orphan instances of this module, and of those that the imports reach.
+    tc.s.add_visible_orphans(tc.gbl.module_)
+    for i in 0..tc.rn.imports.orphs.len() {
+        let orphan = tc.rn.imports.orphs[i]
+        tc.s.add_visible_orphans(orphan)
+    }
+    tc.check_fam_inst_consistency()?
+    if tc.gbl.is_boot { tc.tc_rn_hs_boot_decls(x)? } else { tc.tc_rn_src_decls(x, from)? }
+    tc.zonk_top(from)?
+    tc.know_top_ids()
+    for b in tc.check_hi_boot_iface()? { tc.gbl.binds = tc.s.hs.snoc(tc.gbl.binds, b) }
+    tc.report_unused_names()
+    tc.leave(outer)
+    tc.checked_module()
+}
+
+/// The part of `zonkTopDecls` that makes the module's functions things to look up. The desugarer looks up the functions that build with pattern synonyms.
+priv fn Tc.know_top_ids(mut tc: Tc) {
+    let all = tc.s.hs.elems(tc.gbl.binds)
+    for i in 0..all.len {
+        match tc.s.hs.bind(tc.s.hs.at(all, i)) {
+            .Abs { binds } => {
+                let exports = tc.s.hs.abs_binds(binds).exports
+                for k in 0..exports.len { tc.s.add_thing(.Id { v: tc.s.hs.abs_export(tc.s.hs.at(exports, k)).poly }) }
+            }
+            .Fun { fun, .. } => tc.s.add_thing(.Id { v: fun.id.var_() })
+            .Var { v, .. } => tc.s.add_thing(.Id { v: v.var_() })
+            _ => {}
+        }
+    }
+}
+
+/// What the desugarer needs of `tc.gbl`, in the order of GHC's lists.
+priv fn Tc.checked_module(mut tc: Tc) -> TcModule {
+    let out = TcModule.empty()
+    let evs = tc.s.hs.elems(tc.gbl.ev_binds)
+    out.ev_binds = tc.s.hs.add_ev_binds(Span {}, .Binds { binds: evs })
+    out.binds = tc.s.hs.elems(tc.gbl.binds)
+    out.rules = tc.s.hs.elems(tc.gbl.rules)
+    out.foreigns = tc.s.hs.elems(tc.gbl.foreigns)
+    out.imp_specs = tc.s.hs.elems(tc.gbl.imp_specs)
+    out.keep = tc.gbl.keep
+    let names: Vec<NameId> = []
+    for i in 0..tc.rn.exports.len() {
+        let a = tc.rn.exports[i]
+        for n in tc.s.avail_names(a) { names.push(n) }
+    }
+    out.exports = tc.name_set(names[..])
+    let n = tc.gbl.tcs.len()
+    for i in 0..n { out.tycons.push(tc.gbl.tcs[n - 1 - i]) }
+    let n = tc.gbl.insts.len()
+    for i in 0..n { out.insts.push(tc.gbl.insts[n - 1 - i]) }
+    let n = tc.gbl.fam_insts.len()
+    for i in 0..n { out.fam_insts.push(tc.gbl.fam_insts[n - 1 - i]) }
+    let n = tc.gbl.patsyns.len()
+    for i in 0..n { out.patsyns.push(tc.gbl.patsyns[n - 1 - i]) }
+    for x in tc.gbl.complete { out.complete.push(x) }
+    out
+}
+
+/// `tcRnSrcDecls`; `from` is where the module starts.
+priv fn Tc.tc_rn_src_decls(mut tc: Tc, m: HsModuleData, from: ZonkMark) needs { SpliceHost } fails { Stop } {
+    let lie = tc.tc_rn_groups(m.decls)?
+    let main_lie = tc.check_main_type()?
+    let evs = tc.simplify_top(tc.and_wc(lie, main_lie))?
+    tc.mk_typeable_binds()?
+    tc.add_top_ev_binds(tc.s.hs.bag_of(evs))
+    tc.look_at_unread(0, 0)
+    tc.run_typed_splices(from)?
+    tc.run_finalizers(from)?
+    tc.rn_exports(m.name.s.id != 0, m.exports, if tc.gbl.is_main { tc.gbl.main_fun } else { Str {} })?
+    let top = tc.begin_top_capture()
+    tc.check_main()?
+    let evs = tc.simplify_top(tc.end_top_capture(top))?
+    tc.add_top_ev_binds(tc.s.hs.bag_of(evs))
+}
+
+/// `tc_rn_src_decls`: renames and checks the declarations up to a splice, runs the splice, and goes on with what it gave.
+fn Tc.tc_rn_groups(mut tc: Tc, decls: Seq<HsDecl>) -> Wanted needs { SpliceHost } fails { Stop } {
+    let rest = decls
+    loop {
+        let g = tc.find_splice(rest)?
+        // The renamer's local environment ends with it.
+        let outer = tc.lcl
+        let said = tc.begin_group()
+        let group = tc.rn_src_decls(g.group)?
+        tc.end_group(said)
+        tc.lcl = outer
+        let top = tc.begin_top_capture()
+        tc.tc_top_src_decls(tc.s.hs.group(group))?
+        let lie = tc.end_top_capture(top)
+        if g.splice.id == 0 { return lie }
+        let evs = tc.simplify_top(lie)?
+        let more = tc.rn_top_splice_decls(tc.s.hs.splice_decl(g.splice).splice)?
+        tc.add_top_ev_binds(tc.s.hs.bag_of(evs))
+        let all: Vec<HsDecl> = []
+        for i in 0..more.len { all.push(tc.s.hs.at(more, i)) }
+        for i in 0..g.rest.len { all.push(tc.s.hs.at(g.rest, i)) }
+        rest = tc.s.hs.list(all[..])
+    }
+}
+
+/// `tcTopSrcDecls`
+pub fn Tc.tc_top_src_decls(mut tc: Tc, g: HsGroupData) needs { SpliceHost } fails { Stop } {
+    let (groups, sigs) = tc.renamed_binds(g.vals)
+    let insts = tc.tc_ty_cls_inst_decls(g.tycls, g.derivs, groups)?
+    let imports = tc.tc_foreign_imports(g.foreigns)?
+    for v in imports.ids { tc.s.add_thing(.Id { v }) }
+    tc.gbl.default = tc.tc_defaults(g.defaults)?
+    tc.tc_top_binds(groups, sigs)?
+    // The bindings outside of instances that derived code uses
+    let (derived, derived_sigs) = tc.renamed_binds(insts.binds)
+    let said = tc.begin_group()
+    tc.tc_top_binds(derived, derived_sigs)?
+    tc.drop_group(said)
+
+    // `tyClGroupTyClDecls`
+    let tycls: Vec<TyClDecl> = []
+    for i in 0..g.tycls.len {
+        let l = tc.s.hs.ty_cl_group(tc.s.hs.at(g.tycls, i)).tycls
+        for k in 0..l.len { tycls.push(tc.s.hs.at(l, k)) }
+    }
+    let methods = tc.tc_inst_decls2(tycls[..], insts.insts[..])?
+    let exports = tc.tc_foreign_exports(g.foreigns)?
+    tc.tc_annotations(g.anns)?
+    let rules = tc.tc_rules(g.rules)?
+    tc.note_unsigned(g.vals, sigs)
+
+    tc.add_last(methods)
+    let binds = tc.s.hs.bag_of(tc.s.hs.list(exports.binds[..]))
+    tc.add_last(binds)
+    for i in 0..rules.len {
+        let l = tc.s.hs.bag_of(tc.s.hs.rule_decls(tc.s.hs.at(rules, i)).rules)
+        tc.gbl.rules = tc.s.hs.join(tc.gbl.rules, l)
+    }
+    for l in [exports.decls[..], imports.decls[..]] {
+        let decls = tc.s.hs.bag_of(tc.s.hs.list(l))
+        tc.gbl.foreigns = tc.s.hs.join(tc.gbl.foreigns, decls)
+    }
+    for l in [imports.used[..], exports.used[..]] {
+        for n in l {
+            tc.use_name(n)
+            let gre = tc.lookup_gre_name(n)
+            if gre.id != 0 { tc.add_used_gre(.None, gre, .All) }
+        }
+    }
+}
+
+/// `sig_names`: adds what these bindings define without a signature.
+priv fn Tc.note_unsigned(mut tc: Tc, binds: HsValBinds, sigs: Seq<Sig>) {
+    let defined: Vec<NameId> = []
+    tc.s.hs.collect_val_binders(true, binds, mut defined)
+    let signed: Vec<NameId> = []
+    for i in 0..sigs.len {
+        match tc.s.hs.sig(tc.s.hs.at(sigs, i)) {
+            .Type { names, .. } | .PatSyn { names, .. } => for k in 0..names.len { signed.push(tc.s.hs.at(names, k).id.name()) }
+            _ => {}
+        }
+    }
+    let new = tc.minus_name_set(tc.name_set(defined[..]), tc.name_set(signed[..]))
+    tc.gbl.sigs = tc.plus_name_set(tc.gbl.sigs, new)
+}
+
+/// The groups and signatures of renamed bindings.
+priv fn Tc.renamed_binds(tc: Tc, x: HsValBinds) -> (Seq<BindGroup>, Seq<Sig>) {
+    if tc.s.hs.val_binds(x) is .Groups { groups, sigs } { (groups, sigs) } else { (Seq {}, Seq {}) }
+}
+
+/// `tcTyClsInstDecls`: types, classes and the heads of instances, the derived ones first.
+priv fn Tc.tc_ty_cls_inst_decls(mut tc: Tc, tycls: Seq<TyClGroup>, derivs: Seq<DerivDecl>, binds: Seq<BindGroup>) -> DerivResult needs { SpliceHost } fails { Stop } {
+    let outer = tc.lcl
+    for i in 0..tycls.len { tc.tc_add_data_fam_con_placeholders(tc.s.hs.ty_cl_group(tc.s.hs.at(tycls, i)).insts) }
+    // `getPatSynBinds`
+    let synonyms: Vec<NameId> = []
+    for i in 0..binds.len {
+        let l = tc.s.hs.bind_group(tc.s.hs.at(binds, i)).binds
+        for k in 0..l.len { if tc.s.hs.bind(tc.s.hs.at(l, k)) is .PatSyn { bind } { synonyms.push(tc.s.hs.pat_syn_bind(bind).name.id.name()) } }
+    }
+    tc.tc_add_pat_syn_placeholders(synonyms[..])
+    let written = tc.tc_ty_and_class_decls(tycls)?
+    // `tcInstDeclsDeriv`. That the constructors are bound at top level (`th_bndrs`) isn't known there yet: quotes in derived code don't keep them alive.
+    let bound = tc.lcl.th_bndrs
+    tc.lcl.th_bndrs = outer.th_bndrs
+    let all = tc.tc_deriving(written.derivs[..], derivs)?
+    for i in written.insts { all.insts.push(i) }
+    tc.lcl = outer
+    tc.lcl.th_bndrs = bound
+    all
+}
+
+// ---- hs-boot files ----
+
+/// `tcRnHsBootDecls`
+priv fn Tc.tc_rn_hs_boot_decls(mut tc: Tc, m: HsModuleData) needs { SpliceHost } fails { Stop } {
+    let first = tc.find_splice(m.decls)?
+    let outer = tc.lcl
+    let said = tc.begin_group()
+    let g = tc.s.hs.group(tc.rn_src_decls(first.group)?)
+    tc.end_group(said)
+    tc.lcl = outer
+    let top = tc.begin_top_capture()
+    // `rejectBootDecls`
+    if first.splice.id != 0 || g.foreigns.len > 0 || g.defaults.len > 0 || g.rules.len > 0 { fail tc.err("TcRnIllegalHsBootOrSigDecl") }
+    let (groups, sigs) = tc.renamed_binds(g.vals)
+    let _ = tc.tc_ty_cls_inst_decls(g.tycls, g.derivs, groups)?
+    tc.mk_typeable_binds()?
+    let ids = tc.tc_hs_boot_sigs(groups, sigs)?
+    for i in 0..ids.len { tc.s.add_thing(.Id { v: tc.s.var_at(ids, i) }) }
+    let _ = tc.end_top_capture(top)
+    tc.rn_exports(m.name.s.id != 0, m.exports, if tc.gbl.is_main { tc.gbl.main_fun } else { Str {} })?
+}
+
+// ---- The main function ----
+
+// GHC checks both uses of the main function in `checkConstraints` without skolems and givens (`setMainCtxt`), which adds nothing.
+
+/// `getMainOcc`
+priv fn Tc.main_occ(mut tc: Tc) -> OccName { OccName { space: .Var, text: if tc.gbl.main_fun.id != 0 { tc.gbl.main_fun } else { tc.s.intern("main") } } }
+
+/// `checkMainType`: what must hold so that this module's `main`, if there is one, has a type `IO t`. Solved together with the module's constraints, it
+/// can decide types that the module leaves open.
+priv fn Tc.check_main_type(mut tc: Tc) -> Wanted fails { Stop } {
+    if !tc.gbl.is_main { return Wanted {} }
+    let occ = tc.main_occ()
+    let found: Vec<Gre> = []
+    for g in tc.lookup_gre_occ(occ, .SameNameSpace) { if tc.gre(g).local { found.push(g) } }
+    if found.len() != 1 { return Wanted {} }
+    let name = tc.gre(found[0]).name
+    let v = tc.tc_lookup_id(name)?
+    let (io_ty, _) = tc.get_io_type()
+    let ty = tc.s.var_type(v)
+    let origin = tc.add_origin(.TypeEq { actual: ty, expected: io_ty, thing: .None, visible: true })
+    let top = tc.begin_top_capture()
+    let outer = tc.enter(tc.span_of(name))
+    tc.push_ctxt(.Main { name })
+    let _ = tc.tc_sub_type_sigma(origin, .FunSig { name, report: Span {} }, ty, io_ty)
+    tc.leave(outer)
+    tc.end_top_capture(top)
+}
+
+/// `checkMain`: the main module must export its main function, for which `:Main.main` is made.
+priv fn Tc.check_main(mut tc: Tc) fails { Stop } {
+    if !tc.gbl.is_main { return }
+    let occ = tc.main_occ()
+    let main = NameId {}
+    for i in 0..tc.rn.exports.len() {
+        let a = tc.rn.exports[i]
+        for n in tc.s.avail_names(a) { if tc.occ_of(n) == occ { main = n } }
+    }
+    if main.id == 0 { fail tc.err("TcRnMissingMain") }
+    // `generateMainBinding`
+    let (io_ty, res_ty) = tc.get_io_type()
+    let span = tc.span_of(main)
+    let outer = tc.enter(span)
+    tc.push_ctxt(.Main { name: main })
+    let expr = tc.tc_mono_expr(tc.s.hs.add_expr(span, .Var { v: LId.of(main.idp(), span) }), io_ty.check())?
+    tc.leave(outer)
+    let run = tc.s.known_id(fhc.exact.builtin.RUN_MAIN_KEY)
+    // `rOOT_MAIN` is in the unit `main`, whatever unit this module is in.
+    let root = tc.s.names.module_id(tc.s.intern("main").id, tc.s.intern(":Main").id)
+    let name = tc.s.names.add(fhc.exact.Name {
+        unique: fhc.exact.builtin.ROOT_MAIN_KEY, module_: root, occ: tc.s.intern("main").id, space: .Var, sort: .External, span: span.id
+    })
+    let v = tc.s.mk_exported_local_id(.Vanilla, NameId { id: name }, io_ty)
+    let rhs = tc.s.nl_hs_app(tc.s.nl_hs_ty_app(run, tc.s.add_tys([res_ty])), expr)
+    let bind = tc.s.hs.add_bind(tc.s.hs.expr_span(rhs), .Var { v: v.idp(), rhs })
+    tc.gbl.binds = tc.s.hs.snoc(tc.gbl.binds, bind)
+    tc.gbl.main = main
+    tc.use_name(main)
+}
+
+/// `getIOType`: `IO t`, and `t`.
+priv fn Tc.get_io_type(mut tc: Tc) -> (Ty, Ty) {
+    let con = tc.s.known_tycon(fhc.exact.builtin.IO_TYCON_KEY)
+    let res = tc.new_flexi_ty_var_ty(tc.s.wired.lifted_type_kind)
+    (tc.s.mk_ty_con_app(con, tc.s.add_tys([res])), res)
+}

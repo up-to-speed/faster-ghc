@@ -1,0 +1,890 @@
+/// The free variables of types and coercions, as sets and as lists.
+///
+/// Ported from GHC.Core.TyCo.FVs, GHC.Utils.FV.
+namespace fhc.exact.core
+
+// ---- What is known about each node ----
+
+/// The node surely has no free variables.
+pub const CLOSED: u8 = 1
+/// Substitution gives the node itself unless it changes a variable in it. Otherwise it may not: GHC rebuilds
+/// what it goes through with the functions that simplify, such as `mkCastTy`, which drops reflexive casts.
+pub const STABLE: u8 = 2
+/// No coercion variable occurs in the node, free or bound.
+pub const NO_CO_VARS: u8 = 4
+/// The node has no unification variable, no coercion hole and no type constructor whose kind is still open: solving constraints doesn't change it.
+pub const SETTLED: u8 = 8
+/// `SETTLED`, and it has no skolem and no `TcTyCon` either: nothing that only the type checker knows.
+pub const PLAIN: u8 = 16
+/// Comparing the type with itself (`tcEqType`) looks at nothing that isn't read yet, such as the right side of a synonym.
+pub const READ: u8 = 64
+/// `coreView` finds nothing: the node is no application of a synonym or of a type constructor that wasn't read yet. This says nothing about its parts.
+pub const NO_VIEW: u8 = 128
+/// Those that a node has if all its parts have them.
+const SHARED: u8 = 92
+/// All that depend on the parts. `zonk.blood` has one more bit.
+const ALL_FLAGS: u8 = 95
+
+/// Whether a type surely has no free variables. A `false` says nothing; `no_free_vars` decides.
+pub fn Store.is_closed(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & CLOSED != 0 }
+
+pub fn Store.is_closed_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & CLOSED != 0 }
+
+pub fn Store.is_stable(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & STABLE != 0 }
+
+pub fn Store.is_stable_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & STABLE != 0 }
+
+/// Whether every substitution leaves a type as it is.
+pub fn Store.is_fixed(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & (CLOSED | STABLE) == CLOSED | STABLE }
+
+pub fn Store.is_fixed_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & (CLOSED | STABLE) == CLOSED | STABLE }
+
+/// Whether a type surely has no coercion variables. A `false` says nothing.
+pub fn Store.has_no_co_vars(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & NO_CO_VARS != 0 }
+
+pub fn Store.has_no_co_vars_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & NO_CO_VARS != 0 }
+
+/// Whether zonking leaves a type as it is.
+pub fn Store.is_settled(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & (SETTLED | STABLE) == SETTLED | STABLE }
+
+pub fn Store.is_settled_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & (SETTLED | STABLE) == SETTLED | STABLE }
+
+/// Whether the last zonking leaves a type as it is.
+pub fn Store.is_plain(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & (PLAIN | STABLE) == PLAIN | STABLE }
+
+pub fn Store.is_plain_co(s: Store, c: Co) -> bool { s.co_flags[c.id.to_u64()] & (PLAIN | STABLE) == PLAIN | STABLE }
+
+/// The flags of a node whose parts have theirs.
+pub fn Store.ty_node_flags(mut s: Store, t: TyNode) -> u8 {
+    match t {
+        // Who goes over a type looks at all of it.
+        .Later { .. } => 0
+        .ConApp { tc, args } => {
+            let all = s.con_app_flags(tc, args)
+            if args.len > 0 && all & STABLE != 0 && s.has_short_form(tc, args) { all ^ STABLE } else { all }
+        }
+        _ => s.part_flags(t) | NO_VIEW
+    }
+}
+
+priv fn Store.part_flags(mut s: Store, t: TyNode) -> u8 {
+    match t {
+        .Missing | .Later { .. } | .ConApp { .. } | .Num { .. } | .Str { .. } | .Char { .. } => ALL_FLAGS
+        .Var { v } => s.var_flags(v) | STABLE
+        .App { fun, arg } => {
+            let all = s.flags_of(fun) & s.flags_of(arg)
+            if all & STABLE != 0 && s.ty(fun) is .ConApp { .. } | .Cast { .. } { all ^ STABLE } else { all }
+        }
+        .ForAll { v, body, .. } => {
+            let kind = s.flags_of(s.var_type(v))
+            let inside = s.flags_of(body)
+            let all = inside & kind & s.var_flags(v)
+            // A binder's kind is only substituted in if it has free variables.
+            if inside & STABLE != 0 && kind & (CLOSED | STABLE) != 0 { all |= STABLE }
+            if kind & CLOSED == 0 { return all }
+            if inside & CLOSED != 0 { return all | CLOSED }
+            let bound: Vec<u64> = [DO_NOT_READ, s.unique(v)]
+            if s.hits(mut bound, fhc.exact.Map64 {}, body) { all } else { all | CLOSED }
+        }
+        .Fun { mult, arg, res, .. } => s.flags_of(mult) & s.flags_of(arg) & s.flags_of(res)
+        .Cast { ty, co } => s.flags_of(ty) & s.flags_of_co(co) & (CLOSED | SHARED)
+        .Coercion { co } => s.flags_of_co(co)
+    }
+}
+
+/// The flags of an application that has no short form: what the type constructor and all arguments have.
+@inline
+fn Store.con_app_flags(s: Store, tc: TyCon, args: Tys) -> u8 {
+    let all = s.tycon_flags(tc) | CLOSED | STABLE
+    if args.len == 0 { return all | READ }
+    let from = args.from.to_u64()
+    for t in s.ty_items[from..from + args.len.to_u64()] { all &= s.ty_flags[t.id.to_u64()] | NO_VIEW }
+    all
+}
+
+pub fn Store.co_node_flags(s: Store, c: CoNode) -> u8 {
+    let all = match c {
+        .Missing => ALL_FLAGS
+        .Refl { ty } => s.flags_of(ty)
+        .GRefl { ty, co, .. } => s.flags_of(ty) & s.flags_of_co(co)
+        .TyConApp { tc, args, .. } => s.flags_of_cos(args) & (s.tycon_flags(tc) | CLOSED | STABLE)
+        .AxiomInst { args, .. } | .AxiomRule { args, .. } => s.flags_of_cos(args)
+        .App { fun, arg } => s.flags_of_co(fun) & s.flags_of_co(arg)
+        .ForAll { v, kind_co, body } => {
+            let kind = s.flags_of_co(kind_co)
+            let inside = s.flags_of_co(body)
+            let own = s.flags_of(s.var_type(v))
+            let closed = kind & inside & own & CLOSED
+            let stable = if inside & STABLE != 0 && kind & (CLOSED | STABLE) != 0 { STABLE } else { 0u8 }
+            kind & inside & own & s.var_flags(v) | closed | stable
+        }
+        .Fun { mult, arg, res, .. } => s.flags_of_co(mult) & s.flags_of_co(arg) & s.flags_of_co(res)
+        .Var { v } => s.var_flags(v) | STABLE
+        .Hole { .. } => 0
+        .Univ { prov, lhs, rhs, .. } => {
+            let p = match prov { .Phantom { co } | .ProofIrrel { co } => s.flags_of_co(co), .Plugin { .. } | .CorePrep { .. } => ALL_FLAGS }
+            p & s.flags_of(lhs) & s.flags_of(rhs) & (CLOSED | SHARED)
+        }
+        .Trans { first, second } => s.flags_of_co(first) & s.flags_of_co(second)
+        .Inst { co, arg } => s.flags_of_co(co) & s.flags_of_co(arg)
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.flags_of_co(co)
+    }
+    if all & STABLE != 0 && !s.is_simplest_co(c) { all ^ STABLE } else { all }
+}
+
+@inline
+priv fn Store.flags_of(s: Store, t: Ty) -> u8 { s.ty_flags[t.id.to_u64()] & ALL_FLAGS }
+
+@inline
+priv fn Store.flags_of_co(s: Store, c: Co) -> u8 { s.co_flags[c.id.to_u64()] & ALL_FLAGS }
+
+priv fn Store.flags_of_cos(s: Store, l: Cos) -> u8 {
+    let all = ALL_FLAGS
+    let from = l.from.to_u64()
+    for c in s.co_items[from..from + l.len.to_u64()] { all &= s.co_flags[c.id.to_u64()] }
+    all
+}
+
+/// The kind of a type variable doesn't count for `NO_CO_VARS`.
+priv fn Store.var_flags(s: Store, v: Var) -> u8 {
+    let kind = s.flags_of(s.var_type(v)) & (SETTLED | PLAIN)
+    match s.vars[v.id.to_u64()].sort {
+        .TyVar => kind | NO_CO_VARS | READ
+        .Skolem { .. } | .RuntimeUnk => kind & SETTLED | NO_CO_VARS | READ
+        .Meta { .. } => NO_CO_VARS | READ
+        .Id { .. } => kind | READ
+    }
+}
+
+priv fn Store.tycon_flags(s: Store, tc: TyCon) -> u8 {
+    match s.tycons[tc.id.to_u64()].details {
+        .Tc { poly, .. } => if poly { SETTLED | NO_CO_VARS | READ | NO_VIEW } else { NO_CO_VARS | READ | NO_VIEW }
+        .Synonym { rhs, .. } => SETTLED | PLAIN | NO_CO_VARS | s.ty_flags[rhs.id.to_u64()] & READ
+        .Unloaded => SETTLED | PLAIN | NO_CO_VARS
+        _ => SHARED | NO_VIEW
+    }
+}
+
+/// Whether the simplifying function for this kind of node returns the node as it is, if its parts are stable. When in doubt, no.
+priv fn Store.is_simplest_co(s: Store, c: CoNode) -> bool {
+    match c {
+        .Missing | .Var { .. } | .Refl { .. } | .AxiomInst { .. } | .AxiomRule { .. } => true
+        .GRefl { role, co, .. } => if co.id == 0 { !(role is .Nominal) } else { !s.is_grefl_co(co) }
+        .TyConApp { tc, args, .. } => {
+            let simple = match s.tycons[tc.id.to_u64()].details { .Synonym { .. } | .Unloaded => false, _ => s.arrow_of(tc).is_none() }
+            simple && !s.are_refl_cos(args)
+        }
+        .App { fun, .. } => !(s.co(fun) is .Refl { .. } | .GRefl { .. } | .TyConApp { .. })
+        .ForAll { kind_co, body, .. } => !(s.is_refl_co(body) && s.is_grefl_co(kind_co))
+        .Fun { mult, arg, res, .. } => !(s.is_refl_co(arg) && s.is_refl_co(res) && s.is_refl_co(mult))
+        .Sym { co } => {
+            let simple = match s.co(co) { .Sym { .. } => false, .Sub { co: inner } => !(s.co(inner) is .Sym { .. }), _ => true }
+            simple && !s.is_refl_co(co)
+        }
+        .Trans { first, second } => {
+            let merges = s.co(first) is .GRefl { .. } && s.co(second) is .GRefl { .. }
+            !s.is_refl_co(first) && !s.is_refl_co(second) && !merges
+        }
+        .Sel { co, .. } => !s.is_refl_co(co) && !(s.co(co) is .ForAll { .. } | .Fun { .. } | .TyConApp { .. } | .Sym { .. })
+        .LR { co, .. } => !s.is_refl_co(co)
+        .Inst { co, .. } => !(s.co(co) is .ForAll { .. })
+        .Sub { co } => !(s.co(co) is .Refl { .. } | .GRefl { .. } | .TyConApp { .. } | .Fun { .. })
+        .Univ { .. } | .Kind { .. } | .Hole { .. } => false
+    }
+}
+
+priv fn Store.are_refl_cos(s: Store, l: Cos) -> bool {
+    for i in 0..l.len { if !s.is_refl_co(s.co_at(l, i)) { return false } }
+    true
+}
+
+/// At the start of `bound`: a type that isn't read yet counts as one with a free variable. Making a type may not read others.
+const DO_NOT_READ: u64 = std.u64.MAX
+
+/// Whether a type has a free variable that is in `set`, or any at all if `set` is empty. `bound` holds the uniques of
+/// the binders around it. As in GHC this doesn't look at the kinds of free variables.
+priv fn Store.hits(mut s: Store, mut bound: Vec<u64>, set: fhc.exact.Map64, t: Ty) -> bool {
+    if s.is_closed(t) { return false }
+    if s.is_later(t) && bound.len() > 0 && bound[0] == DO_NOT_READ { return true }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => false
+        .Var { v } => s.hits_var(bound, set, v)
+        .App { fun, arg } => s.hits(mut bound, set, fun) || s.hits(mut bound, set, arg)
+        .ConApp { args, .. } => s.hits_in(mut bound, set, args)
+        .Fun { mult, arg, res, .. } => s.hits(mut bound, set, arg) || s.hits(mut bound, set, res) || s.hits(mut bound, set, mult)
+        .ForAll { v, body, .. } => {
+            if s.hits(mut bound, set, s.var_type(v)) { return true }
+            bound.push(s.unique(v))
+            let r = s.hits(mut bound, set, body)
+            bound.truncate(bound.len() - 1)
+            r
+        }
+        .Cast { ty, co } => s.hits(mut bound, set, ty) || s.hits_co(mut bound, set, co)
+        .Coercion { co } => s.hits_co(mut bound, set, co)
+    }
+}
+
+priv fn Store.hits_var(s: Store, bound: [u64], set: fhc.exact.Map64, v: Var) -> bool {
+    let u = s.unique(v)
+    for b in bound { if b == u { return false } }
+    set.root == 0 || s.maps.has(set, u)
+}
+
+priv fn Store.hits_in(mut s: Store, mut bound: Vec<u64>, set: fhc.exact.Map64, l: Tys) -> bool {
+    for i in 0..l.len { if s.hits(mut bound, set, s.ty_at(l, i)) { return true } }
+    false
+}
+
+priv fn Store.hits_cos(mut s: Store, mut bound: Vec<u64>, set: fhc.exact.Map64, l: Cos) -> bool {
+    for i in 0..l.len { if s.hits_co(mut bound, set, s.co_at(l, i)) { return true } }
+    false
+}
+
+priv fn Store.hits_co(mut s: Store, mut bound: Vec<u64>, set: fhc.exact.Map64, c: Co) -> bool {
+    if s.is_closed_co(c) { return false }
+    match s.co(c) {
+        .Missing | .Hole { .. } => false
+        .Refl { ty } => s.hits(mut bound, set, ty)
+        .GRefl { ty, co, .. } => s.hits(mut bound, set, ty) || s.hits_co(mut bound, set, co)
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => s.hits_cos(mut bound, set, args)
+        .App { fun, arg } => s.hits_co(mut bound, set, fun) || s.hits_co(mut bound, set, arg)
+        .ForAll { v, kind_co, body } => {
+            if s.hits_co(mut bound, set, kind_co) || s.hits(mut bound, set, s.var_type(v)) { return true }
+            bound.push(s.unique(v))
+            let r = s.hits_co(mut bound, set, body)
+            bound.truncate(bound.len() - 1)
+            r
+        }
+        .Fun { mult, arg, res, .. } => s.hits_co(mut bound, set, mult) || s.hits_co(mut bound, set, arg) || s.hits_co(mut bound, set, res)
+        .Var { v } => s.hits_var(bound, set, v)
+        .Univ { prov, lhs, rhs, .. } => {
+            let p = match prov { .Phantom { co } | .ProofIrrel { co } => s.hits_co(mut bound, set, co), .Plugin { .. } | .CorePrep { .. } => false }
+            p || s.hits(mut bound, set, lhs) || s.hits(mut bound, set, rhs)
+        }
+        .Trans { first, second } => s.hits_co(mut bound, set, first) || s.hits_co(mut bound, set, second)
+        .Inst { co, arg } => s.hits_co(mut bound, set, co) || s.hits_co(mut bound, set, arg)
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.hits_co(mut bound, set, co)
+    }
+}
+
+/// `noFreeVarsOfType`
+pub fn Store.no_free_vars(mut s: Store, t: Ty) -> bool {
+    if s.is_closed(t) { return true }
+    let bound: Vec<u64> = []
+    !s.hits(mut bound, fhc.exact.Map64 {}, t)
+}
+
+/// `noFreeVarsOfTypes`
+pub fn Store.no_free_vars_in(mut s: Store, l: Tys) -> bool {
+    for i in 0..l.len { if !s.no_free_vars(s.ty_at(l, i)) { return false } }
+    true
+}
+
+/// `noFreeVarsOfCo`
+pub fn Store.no_free_vars_co(mut s: Store, c: Co) -> bool {
+    if s.is_closed_co(c) { return true }
+    let bound: Vec<u64> = []
+    !s.hits_co(mut bound, fhc.exact.Map64 {}, c)
+}
+
+/// `anyFreeVarsOfType (`elemVarSet` set)`
+pub fn Store.any_free_vars_among(mut s: Store, t: Ty, set: fhc.exact.Map64) -> bool {
+    if set.root == 0 || s.is_closed(t) { return false }
+    let bound: Vec<u64> = []
+    s.hits(mut bound, set, t)
+}
+
+/// `anyFreeVarsOfCo (`elemVarSet` set)`
+pub fn Store.any_free_vars_among_co(mut s: Store, c: Co, set: fhc.exact.Map64) -> bool {
+    if set.root == 0 || s.is_closed_co(c) { return false }
+    let bound: Vec<u64> = []
+    s.hits_co(mut bound, set, c)
+}
+
+// ---- Holes ----
+
+/// `hasCoercionHoleTy`: whether there is a hole for an equality that comes from types of different kinds.
+pub fn Store.has_coercion_hole_ty(mut s: Store, t: Ty) -> bool {
+    if s.is_settled(t) { return false }
+    match s.ty(t) {
+        .App { fun, arg } => s.has_coercion_hole_ty(fun) || s.has_coercion_hole_ty(arg)
+        .ConApp { args, .. } => s.has_coercion_hole_tys(args)
+        .ForAll { v, body, .. } => s.has_coercion_hole_ty(s.var(v).ty) || s.has_coercion_hole_ty(body)
+        .Fun { mult, arg, res, .. } => s.has_coercion_hole_ty(mult) || s.has_coercion_hole_ty(arg) || s.has_coercion_hole_ty(res)
+        .Cast { ty, co } => s.has_coercion_hole_ty(ty) || s.has_coercion_hole_co(co)
+        .Coercion { co } => s.has_coercion_hole_co(co)
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => false
+    }
+}
+
+priv fn Store.has_coercion_hole_tys(mut s: Store, l: Tys) -> bool {
+    for i in 0..l.len { if s.has_coercion_hole_ty(s.ty_at(l, i)) { return true } }
+    false
+}
+
+/// `hasCoercionHoleCo`
+pub fn Store.has_coercion_hole_co(mut s: Store, c: Co) -> bool {
+    if c.id == 0 || s.is_settled_co(c) { return false }
+    match s.co(c) {
+        .Hole { hole } => s.holes[hole.to_u64()].hetero_kind
+        .Refl { ty } => s.has_coercion_hole_ty(ty)
+        .GRefl { ty, co, .. } => s.has_coercion_hole_ty(ty) || s.has_coercion_hole_co(co)
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => {
+            for i in 0..args.len { if s.has_coercion_hole_co(s.co_at(args, i)) { return true } }
+            false
+        }
+        .App { fun, arg } => s.has_coercion_hole_co(fun) || s.has_coercion_hole_co(arg)
+        .ForAll { v, kind_co, body } => s.has_coercion_hole_co(kind_co) || s.has_coercion_hole_ty(s.var(v).ty) || s.has_coercion_hole_co(body)
+        .Fun { mult, arg, res, .. } => s.has_coercion_hole_co(mult) || s.has_coercion_hole_co(arg) || s.has_coercion_hole_co(res)
+        .Univ { prov, lhs, rhs, .. } => {
+            let inner = match prov { .Phantom { co } | .ProofIrrel { co } => co, _ => Co {} }
+            s.has_coercion_hole_co(inner) || s.has_coercion_hole_ty(lhs) || s.has_coercion_hole_ty(rhs)
+        }
+        .Trans { first, second } => s.has_coercion_hole_co(first) || s.has_coercion_hole_co(second)
+        .Inst { co, arg } => s.has_coercion_hole_co(co) || s.has_coercion_hole_co(arg)
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.has_coercion_hole_co(co)
+        .Missing | .Var { .. } => false
+    }
+}
+
+// ---- Collecting ----
+
+@derive(Copy, Eq)
+enum Collect {
+    /// With the variables of the kinds of the variables found (`tyCoVarsOfType`).
+    Deep
+    /// Only the variables that occur themselves.
+    Shallow
+    /// Only coercion variables, with those of their types.
+    CoVars
+    /// As `Deep`, as a list in GHC's order (`tyCoFVsOfType`).
+    List
+}
+
+/// A walk goes from right to left, as GHC's does: of two versions of a variable the one met first stays.
+struct Walk {
+    how: Collect
+    /// The binders around in types, from `from` on.
+    bound: Vec<u64>
+    from: u64
+    /// The binders around in expressions.
+    scope: fhc.exact.Map64
+    /// Whether only Ids count, not type variables (`filterFV isLocalId`).
+    only_ids: bool
+    /// Whether global Ids count too (`exprSomeFreeVars`).
+    globals: bool
+    /// Whether only evidence counts, among the variables of expressions (`exprSomeFreeVars isEvVar`).
+    evidence: bool
+    found: fhc.exact.Map64
+    /// For `List`: the variables, the last one first.
+    list: Vec<Var>
+}
+
+fn Walk.new(how: Collect) -> Walk {
+    Walk { how, bound: [], from: 0, scope: fhc.exact.Map64 {}, only_ids: false, globals: false, evidence: false, found: fhc.exact.Map64 {}, list: [] }
+}
+
+/// Whether something around binds a variable with this unique.
+fn Store.is_bound(s: Store, w: Walk, u: u64) -> bool {
+    for i in w.from..w.bound.len() { if w.bound[i] == u { return true } }
+    w.scope.root != 0 && s.maps.has(w.scope, u)
+}
+
+/// The variables of a found variable's own type: there, nothing is bound.
+priv fn Store.walk_outside(mut s: Store, mut w: Walk, t: Ty) {
+    let (from, scope) = (w.from, w.scope)
+    w.from = w.bound.len()
+    w.scope = fhc.exact.Map64 {}
+    s.walk(mut w, t)
+    w.from = from
+    w.scope = scope
+}
+
+fn Store.found(mut s: Store, mut w: Walk, v: Var, u: u64) {
+    w.found = s.maps.insert(w.found, u, v.id)
+    if w.how is .List { w.list.push(v) }
+}
+
+fn Store.walk(mut s: Store, mut w: Walk, t: Ty) {
+    if s.is_closed(t) { return }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => {}
+        .Var { v } => {
+            if w.how is .CoVars || w.only_ids { return }
+            let u = s.unique(v)
+            if s.is_bound(w, u) || s.maps.has(w.found, u) { return }
+            s.found(mut w, v, u)
+            if !(w.how is .Shallow) { s.walk_outside(mut w, s.var_type(v)) }
+        }
+        .App { fun, arg } => {
+            s.walk(mut w, arg)
+            s.walk(mut w, fun)
+        }
+        .ConApp { args, .. } => s.walk_all(mut w, args)
+        .Fun { mult, arg, res, .. } => {
+            s.walk(mut w, res)
+            s.walk(mut w, arg)
+            s.walk(mut w, mult)
+        }
+        .ForAll { v, body, .. } => {
+            w.bound.push(s.unique(v))
+            s.walk(mut w, body)
+            w.bound.truncate(w.bound.len() - 1)
+            s.walk(mut w, s.var_type(v))
+        }
+        .Cast { ty, co } => {
+            s.walk_co(mut w, co)
+            s.walk(mut w, ty)
+        }
+        .Coercion { co } => s.walk_co(mut w, co)
+    }
+}
+
+fn Store.walk_all(mut s: Store, mut w: Walk, l: Tys) {
+    for i in 0..l.len { s.walk(mut w, s.ty_at(l, l.len - 1 - i)) }
+}
+
+fn Store.walk_cos(mut s: Store, mut w: Walk, l: Cos) {
+    for i in 0..l.len { s.walk_co(mut w, s.co_at(l, l.len - 1 - i)) }
+}
+
+fn Store.walk_co_var(mut s: Store, mut w: Walk, v: Var) {
+    let u = s.unique(v)
+    if w.how is .List {
+        // `tyCoFVsOfCoVar`: the type under the same binders, then the variable.
+        s.walk(mut w, s.var_type(v))
+        if !s.is_bound(w, u) && !s.maps.has(w.found, u) { s.found(mut w, v, u) }
+        return
+    }
+    if s.is_bound(w, u) || s.maps.has(w.found, u) { return }
+    s.found(mut w, v, u)
+    if !(w.how is .Shallow) { s.walk_outside(mut w, s.var_type(v)) }
+}
+
+fn Store.walk_co(mut s: Store, mut w: Walk, c: Co) {
+    if s.is_closed_co(c) { return }
+    match s.co(c) {
+        .Missing => {}
+        .Hole { hole } => if !(w.how is .Shallow) { s.walk_co_var(mut w, s.holes[hole.to_u64()].var) }
+        .Refl { ty } => s.walk(mut w, ty)
+        .GRefl { ty, co, .. } => {
+            s.walk_co(mut w, co)
+            s.walk(mut w, ty)
+        }
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => s.walk_cos(mut w, args)
+        .App { fun, arg } => {
+            s.walk_co(mut w, arg)
+            s.walk_co(mut w, fun)
+        }
+        .ForAll { v, kind_co, body } => {
+            if w.how is .List { s.walk_co(mut w, kind_co) }
+            w.bound.push(s.unique(v))
+            s.walk_co(mut w, body)
+            w.bound.truncate(w.bound.len() - 1)
+            s.walk(mut w, s.var_type(v))
+            if !(w.how is .List) { s.walk_co(mut w, kind_co) }
+        }
+        .Fun { mult, arg, res, .. } => {
+            if w.how is .List { s.walk_co(mut w, mult) }
+            s.walk_co(mut w, res)
+            s.walk_co(mut w, arg)
+            if !(w.how is .List) { s.walk_co(mut w, mult) }
+        }
+        .Var { v } => s.walk_co_var(mut w, v)
+        .Univ { prov, lhs, rhs, .. } => {
+            s.walk(mut w, rhs)
+            s.walk(mut w, lhs)
+            match prov { .Phantom { co } | .ProofIrrel { co } => s.walk_co(mut w, co), .Plugin { .. } | .CorePrep { .. } => {} }
+        }
+        .Trans { first, second } => {
+            s.walk_co(mut w, second)
+            s.walk_co(mut w, first)
+        }
+        .Inst { co, arg } => {
+            s.walk_co(mut w, arg)
+            s.walk_co(mut w, co)
+        }
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.walk_co(mut w, co)
+    }
+}
+
+/// `tyCoVarsOfType`
+pub fn Store.ty_co_vars_of_type(mut s: Store, t: Ty) -> fhc.exact.Map64 {
+    if s.is_closed(t) { return fhc.exact.Map64 {} }
+    let w = Walk.new(.Deep)
+    s.walk(mut w, t)
+    w.found
+}
+
+/// `tyCoVarsOfTypes`
+pub fn Store.ty_co_vars_of_types(mut s: Store, l: Tys) -> fhc.exact.Map64 {
+    let w = Walk.new(.Deep)
+    s.walk_all(mut w, l)
+    w.found
+}
+
+/// `tyCoVarsOfCo`, `tyCoVarsOfMCo`
+pub fn Store.ty_co_vars_of_co(mut s: Store, c: Co) -> fhc.exact.Map64 {
+    if s.is_closed_co(c) { return fhc.exact.Map64 {} }
+    let w = Walk.new(.Deep)
+    s.walk_co(mut w, c)
+    w.found
+}
+
+/// `tyCoVarsOfCos`
+pub fn Store.ty_co_vars_of_cos(mut s: Store, l: Cos) -> fhc.exact.Map64 {
+    let w = Walk.new(.Deep)
+    s.walk_cos(mut w, l)
+    w.found
+}
+
+/// `shallowTyCoVarsOfTypes`
+pub fn Store.shallow_ty_co_vars_of_types(mut s: Store, l: Tys) -> fhc.exact.Map64 {
+    let w = Walk.new(.Shallow)
+    s.walk_all(mut w, l)
+    w.found
+}
+
+/// `shallowTyCoVarsOfCos`
+pub fn Store.shallow_ty_co_vars_of_cos(mut s: Store, l: Cos) -> fhc.exact.Map64 {
+    let w = Walk.new(.Shallow)
+    s.walk_cos(mut w, l)
+    w.found
+}
+
+/// `coVarsOfType`
+pub fn Store.co_vars_of_type(mut s: Store, t: Ty) -> fhc.exact.Map64 {
+    let w = Walk.new(.CoVars)
+    s.walk(mut w, t)
+    w.found
+}
+
+/// `coVarsOfCo`
+pub fn Store.co_vars_of_co(mut s: Store, c: Co) -> fhc.exact.Map64 {
+    let w = Walk.new(.CoVars)
+    s.walk_co(mut w, c)
+    w.found
+}
+
+/// `closeOverKinds`
+pub fn Store.close_over_kinds(mut s: Store, set: fhc.exact.Map64) -> fhc.exact.Map64 {
+    let l = s.set_items(set)
+    let w = Walk.new(.Deep)
+    w.found = set
+    for i in 0..l.len { s.walk(mut w, s.var_type(s.var_at(l, i))) }
+    w.found
+}
+
+/// What a walk for `List` found, in GHC's order (`fvVarList`).
+fn Store.listed(mut s: Store, w: Walk) -> Vars {
+    let from = s.var_items.len().to_u32()
+    for i in 0..w.list.len() { s.var_items.push(w.list[w.list.len() - 1 - i]) }
+    Vars { from, len: w.list.len().to_u32() }
+}
+
+/// `tyCoVarsOfTypeList`
+pub fn Store.ty_co_vars_of_type_list(mut s: Store, t: Ty) -> Vars {
+    let w = Walk.new(.List)
+    s.walk(mut w, t)
+    s.listed(w)
+}
+
+/// `tyCoVarsOfTypesList`
+pub fn Store.ty_co_vars_of_types_list(mut s: Store, l: Tys) -> Vars {
+    let w = Walk.new(.List)
+    s.walk_all(mut w, l)
+    s.listed(w)
+}
+
+/// `tyCoVarsOfCoList`
+pub fn Store.ty_co_vars_of_co_list(mut s: Store, c: Co) -> Vars {
+    let w = Walk.new(.List)
+    s.walk_co(mut w, c)
+    s.listed(w)
+}
+
+/// `closeOverKindsList`
+pub fn Store.close_over_kinds_list(mut s: Store, l: Vars) -> Vars {
+    let w = Walk.new(.List)
+    // `mapUnionFV` goes from the first to the last, unlike `tyCoFVsOfTypes`.
+    for i in 0..l.len {
+        let v = s.var_at(l, i)
+        let u = s.unique(v)
+        if !s.maps.has(w.found, u) { s.found(mut w, v, u) }
+    }
+    for i in 0..l.len { s.walk(mut w, s.var_type(s.var_at(l, i))) }
+    s.listed(w)
+}
+
+/// `scopedSort`: order variables so that each comes after those its kind mentions, otherwise as they were.
+pub fn Store.scoped_sort(mut s: Store, l: Vars) -> Vars {
+    // The variables so far, the last one first, each with the free variables of its kind and of the kinds after it.
+    let acc: Vec<Var> = []
+    let sets: Vec<fhc.exact.Map64> = []
+    for i in 0..l.len {
+        let v = s.var_at(l, i)
+        let fvs = s.ty_co_vars_of_type(s.var_type(v))
+        let k = 0u64
+        while k < acc.len() && s.in_set(sets[k], v) {
+            sets[k] = s.maps.plus(sets[k], fvs)
+            k += 1
+        }
+        let mine = if k < acc.len() { s.maps.plus(sets[k], fvs) } else { fvs }
+        acc.insert(k, v) catch { _ => {} }
+        sets.insert(k, mine) catch { _ => {} }
+    }
+    let from = s.var_items.len().to_u32()
+    for i in 0..acc.len() { s.var_items.push(acc[acc.len() - 1 - i]) }
+    Vars { from, len: l.len }
+}
+
+/// `tyCoVarsOfTypeWellScoped`
+pub fn Store.ty_co_vars_of_type_well_scoped(mut s: Store, t: Ty) -> Vars { s.scoped_sort(s.ty_co_vars_of_type_list(t)) }
+
+/// `tyCoVarsOfTypesWellScoped`
+pub fn Store.ty_co_vars_of_types_well_scoped(mut s: Store, l: Tys) -> Vars { s.scoped_sort(s.ty_co_vars_of_types_list(l)) }
+
+// ---- Coercion variables under foralls ----
+
+/// `almostDevoidCoVarOfCo`: whether a coercion variable occurs only in reflexive parts.
+pub fn Store.almost_devoid_co_var_of_co(mut s: Store, cv: Var, c: Co) -> bool {
+    match s.co(c) {
+        .Missing | .Refl { .. } | .GRefl { .. } => true
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => {
+            for i in 0..args.len { if !s.almost_devoid_co_var_of_co(cv, s.co_at(args, i)) { return false } }
+            true
+        }
+        .App { fun, arg } => s.almost_devoid_co_var_of_co(cv, fun) && s.almost_devoid_co_var_of_co(cv, arg)
+        .ForAll { v, kind_co, body } => s.almost_devoid_co_var_of_co(cv, kind_co) && (s.same_var(v, cv) || s.almost_devoid_co_var_of_co(cv, body))
+        .Fun { mult, arg, res, .. } => {
+            s.almost_devoid_co_var_of_co(cv, mult) && s.almost_devoid_co_var_of_co(cv, arg) && s.almost_devoid_co_var_of_co(cv, res)
+        }
+        .Var { v } => !s.same_var(v, cv)
+        .Hole { hole } => !s.same_var(s.holes[hole.to_u64()].var, cv)
+        .Univ { prov, lhs, rhs, .. } => {
+            let p = match prov { .Phantom { co } | .ProofIrrel { co } => s.almost_devoid_co_var_of_co(cv, co), .Plugin { .. } | .CorePrep { .. } => true }
+            p && s.almost_devoid_co_var_of_type(cv, lhs) && s.almost_devoid_co_var_of_type(cv, rhs)
+        }
+        .Trans { first, second } => s.almost_devoid_co_var_of_co(cv, first) && s.almost_devoid_co_var_of_co(cv, second)
+        .Inst { co, arg } => s.almost_devoid_co_var_of_co(cv, co) && s.almost_devoid_co_var_of_co(cv, arg)
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.almost_devoid_co_var_of_co(cv, co)
+    }
+}
+
+priv fn Store.almost_devoid_co_var_of_type(mut s: Store, cv: Var, t: Ty) -> bool {
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => true
+        .ConApp { args, .. } => {
+            for i in 0..args.len { if !s.almost_devoid_co_var_of_type(cv, s.ty_at(args, i)) { return false } }
+            true
+        }
+        .App { fun, arg } => s.almost_devoid_co_var_of_type(cv, fun) && s.almost_devoid_co_var_of_type(cv, arg)
+        .Fun { mult, arg, res, .. } => {
+            s.almost_devoid_co_var_of_type(cv, mult) && s.almost_devoid_co_var_of_type(cv, arg) && s.almost_devoid_co_var_of_type(cv, res)
+        }
+        .ForAll { v, body, .. } => s.almost_devoid_co_var_of_type(cv, s.var_type(v)) && (s.same_var(v, cv) || s.almost_devoid_co_var_of_type(cv, body))
+        .Cast { ty, co } => s.almost_devoid_co_var_of_type(cv, ty) && s.almost_devoid_co_var_of_co(cv, co)
+        .Coercion { co } => s.almost_devoid_co_var_of_co(cv, co)
+    }
+}
+
+// ---- Injective and invisible positions ----
+
+/// `isInjectiveInType`
+pub fn Store.is_injective_in_type(mut s: Store, tv: Var, t: Ty) -> bool {
+    let r = s.rewriter_view(t)
+    if r.id != 0 { return s.is_injective_in_type(tv, r) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => false
+        .Var { v } => s.same_var(v, tv)
+        .App { fun, arg } => s.is_injective_in_type(tv, fun) || s.is_injective_in_type(tv, arg)
+        .Fun { mult, arg, res, .. } => s.is_injective_in_type(tv, mult) || s.is_injective_in_type(tv, arg) || s.is_injective_in_type(tv, res)
+        .ConApp { tc, args } => {
+            if s.is_type_family_tycon(tc) { return false }
+            for i in 0..args.len { if s.is_injective_in_type(tv, s.ty_at(args, i)) { return true } }
+            false
+        }
+        .ForAll { v, body, .. } => s.is_injective_in_type(tv, s.var_type(v)) || (!s.same_var(v, tv) && s.is_injective_in_type(tv, body))
+        .Cast { ty, .. } => s.is_injective_in_type(tv, ty)
+    }
+}
+
+/// `injectiveVarsOfType`, `injectiveVarsOfTypes` as a set.
+pub fn Store.injective_vars_of_types(mut s: Store, look_under_families: bool, l: Tys) -> fhc.exact.Map64 {
+    let w = Walk.new(.List)
+    for i in 0..l.len { s.walk_injective(mut w, look_under_families, s.ty_at(l, i)) }
+    w.found
+}
+
+priv fn Store.walk_injective(mut s: Store, mut w: Walk, under: bool, t: Ty) {
+    let r = s.rewriter_view(t)
+    if r.id != 0 { return s.walk_injective(mut w, under, r) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => {}
+        .Var { v } => {
+            s.walk_injective(mut w, under, s.var_type(v))
+            let u = s.unique(v)
+            if !s.is_bound(w, u) && !s.maps.has(w.found, u) { s.found(mut w, v, u) }
+        }
+        .App { fun, arg } => {
+            s.walk_injective(mut w, under, arg)
+            s.walk_injective(mut w, under, fun)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.walk_injective(mut w, under, res)
+            s.walk_injective(mut w, under, arg)
+            s.walk_injective(mut w, under, mult)
+        }
+        .ConApp { tc, args } => {
+            let flags = fhc.exact.List {}
+            if s.is_type_family_tycon(tc) {
+                flags = s.tycon_injectivity(tc)
+                if !under || flags.len == 0 { return }
+            }
+            for k in 0..args.len {
+                if k < flags.len && s.words[(flags.from + k).to_u64()] == 0 { continue }
+                s.walk_injective(mut w, under, s.ty_at(args, k))
+            }
+        }
+        .ForAll { v, body, .. } => {
+            w.bound.push(s.unique(v))
+            s.walk_injective(mut w, under, body)
+            w.bound.truncate(w.bound.len() - 1)
+            s.walk_injective(mut w, under, s.var_type(v))
+        }
+        .Cast { ty, .. } => s.walk_injective(mut w, under, ty)
+    }
+}
+
+/// `invisibleVarsOfTypes`: variables that occur only where the source doesn't show them, as a list.
+pub fn Store.invisible_vars_of_types(mut s: Store, l: Tys) -> Vars {
+    let w = Walk.new(.List)
+    for i in 0..l.len { s.walk_invisible(mut w, s.ty_at(l, i)) }
+    s.listed(w)
+}
+
+priv fn Store.walk_invisible(mut s: Store, mut w: Walk, t: Ty) {
+    let r = s.core_view(t)
+    if r.id != 0 { return s.walk_invisible(mut w, r) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => {}
+        .Var { v } => s.walk_invisible(mut w, s.var_type(v))
+        .App { fun, arg } => {
+            s.walk_invisible(mut w, arg)
+            s.walk_invisible(mut w, fun)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.walk_invisible(mut w, res)
+            s.walk_invisible(mut w, arg)
+            s.walk_invisible(mut w, mult)
+        }
+        .ConApp { tc, args } => {
+            let (invisible, visible) = s.partition_invisible_types(tc, args)
+            for i in 0..visible.len { s.walk_invisible(mut w, s.ty_at(visible, i)) }
+            s.walk_all(mut w, invisible)
+        }
+        .ForAll { v, body, .. } => {
+            w.bound.push(s.unique(v))
+            s.walk_invisible(mut w, body)
+            w.bound.truncate(w.bound.len() - 1)
+            s.walk(mut w, s.var_type(v))
+        }
+        .Cast { ty, co } => {
+            s.walk_invisible(mut w, ty)
+            s.walk_co(mut w, co)
+        }
+        .Coercion { co } => s.walk_co(mut w, co)
+    }
+}
+
+// ---- Type constructors in a type ----
+
+/// `tyConsOfType`: a set of the type constructors, by unique.
+pub fn Store.ty_cons_of_type(mut s: Store, t: Ty) -> fhc.exact.Map64 {
+    let set = fhc.exact.Map64 {}
+    s.add_ty_cons(mut set, t)
+    set
+}
+
+priv fn Store.add_ty_con(mut s: Store, mut set: fhc.exact.Map64, tc: TyCon) {
+    let u = s.tycon_unique(tc)
+    set = s.maps.insert(set, u, tc.id)
+}
+
+priv fn Store.add_ty_cons(mut s: Store, mut set: fhc.exact.Map64, t: Ty) {
+    let view = s.core_view(t)
+    if view.id != 0 { return s.add_ty_cons(mut set, view) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => {}
+        .ConApp { tc, args } => {
+            s.add_ty_con(mut set, tc)
+            for i in 0..args.len { s.add_ty_cons(mut set, s.ty_at(args, i)) }
+        }
+        .App { fun, arg } => {
+            s.add_ty_cons(mut set, fun)
+            s.add_ty_cons(mut set, arg)
+        }
+        .Fun { af, mult, arg, res } => {
+            s.add_ty_cons(mut set, mult)
+            s.add_ty_cons(mut set, arg)
+            s.add_ty_cons(mut set, res)
+            s.add_ty_con(mut set, s.fun_ty_flag_tycon(af))
+        }
+        .ForAll { v, body, .. } => {
+            s.add_ty_cons(mut set, body)
+            s.add_ty_cons(mut set, s.var_type(v))
+        }
+        .Cast { ty, co } => {
+            s.add_ty_cons(mut set, ty)
+            s.add_ty_cons_co(mut set, co)
+        }
+        .Coercion { co } => s.add_ty_cons_co(mut set, co)
+    }
+}
+
+priv fn Store.add_ty_cons_co(mut s: Store, mut set: fhc.exact.Map64, c: Co) {
+    match s.co(c) {
+        .Missing | .Var { .. } | .Hole { .. } => {}
+        .Refl { ty } => s.add_ty_cons(mut set, ty)
+        .GRefl { ty, co, .. } => {
+            s.add_ty_cons(mut set, ty)
+            s.add_ty_cons_co(mut set, co)
+        }
+        .TyConApp { tc, args, .. } => {
+            s.add_ty_con(mut set, tc)
+            for i in 0..args.len { s.add_ty_cons_co(mut set, s.co_at(args, i)) }
+        }
+        .App { fun, arg } => {
+            s.add_ty_cons_co(mut set, fun)
+            s.add_ty_cons_co(mut set, arg)
+        }
+        .ForAll { kind_co, body, .. } => {
+            s.add_ty_cons_co(mut set, kind_co)
+            s.add_ty_cons_co(mut set, body)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.add_ty_cons_co(mut set, mult)
+            s.add_ty_cons_co(mut set, arg)
+            s.add_ty_cons_co(mut set, res)
+        }
+        .AxiomInst { ax, args, .. } => {
+            s.add_ty_con(mut set, s.axioms[ax.id.to_u64()].tycon)
+            for i in 0..args.len { s.add_ty_cons_co(mut set, s.co_at(args, i)) }
+        }
+        .AxiomRule { args, .. } => for i in 0..args.len { s.add_ty_cons_co(mut set, s.co_at(args, i)) }
+        .Univ { prov, lhs, rhs, .. } => {
+            match prov { .Phantom { co } | .ProofIrrel { co } => s.add_ty_cons_co(mut set, co), .Plugin { .. } | .CorePrep { .. } => {} }
+            s.add_ty_cons(mut set, lhs)
+            s.add_ty_cons(mut set, rhs)
+        }
+        .Trans { first, second } => {
+            s.add_ty_cons_co(mut set, first)
+            s.add_ty_cons_co(mut set, second)
+        }
+        .Inst { co, arg } => {
+            s.add_ty_cons_co(mut set, co)
+            s.add_ty_cons_co(mut set, arg)
+        }
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.add_ty_cons_co(mut set, co)
+    }
+}

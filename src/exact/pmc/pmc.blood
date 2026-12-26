@@ -1,0 +1,271 @@
+/// The pattern-match checker: finds clauses that nothing reaches, and values that no clause takes.
+///
+/// It runs while the desugarer goes through a program. `tc.ds.ldi` is what is known at a place because of the matches around it. The checker's
+/// results also tell the desugarer what is known in each right-hand side, so it runs in some places even if all its warnings are off.
+///
+/// Its steps take unique numbers, which are in the names of local labels in object files. So it does everything in GHC's order, and as often.
+///
+/// Files: `desugar.blood` makes simple steps of patterns and guards, `check.blood` follows the values through them, `solver.blood` adds what each step
+/// says to what is known, `inhabit.blood` finds out whether anything is left, `types.blood` and `literal.blood` are about types and literals, and
+/// `state.blood` has the data. The questions that need the constraint solver are in src/exact/tc/pattern_solver.blood.
+///
+/// Ported from GHC.HsToCore.Pmc and GHC.HsToCore.Pmc.Utils.
+namespace fhc.exact.core
+
+// ---- What is known at a place ----
+
+/// For `updPmNablas`: what `tc.ds.ldi` must be while this is known.
+pub fn Tc.known_ldi(mut tc: Tc, l: Nablas) -> LdiId { if l == INIT_NABLAS { LdiId {} } else { tc.add_ldi(.Known { nablas: l }) } }
+
+priv fn Tc.add_ldi(mut tc: Tc, x: Ldi) -> LdiId {
+    tc.ds.pm.ldis.push(x)
+    LdiId { id: (tc.ds.pm.ldis.len() - 1).to_u32() }
+}
+
+/// `getLdiNablas`: a place that can't be reached counts as one about which nothing is known.
+pub fn Tc.get_ldi_nablas(mut tc: Tc) -> Nablas fails { Stop } {
+    let at = tc.ds.ldi.id.to_u64()
+    let l = match tc.ds.pm.ldis[at] {
+        .Known { nablas } => nablas
+        .Tys { outer, evs } => tc.add_phi_ty_cts(outer, tc.s.var_types(evs))?
+        .Core { outer, x, e } => tc.add_phi_ct(outer, .Core { x, e })?
+    }
+    tc.ds.pm.ldis[at] = .Known { nablas: l }
+    if l.len == 0 { INIT_NABLAS } else { l }
+}
+
+/// `addTyCs`: evidence that is there in what follows. The caller puts `tc.ds.ldi` back.
+pub fn Tc.add_ty_cs(mut tc: Tc, origin: Origin, evs: Vars) fails { Stop } {
+    if !tc.need_to_run_pm_check(origin) { return }
+    let outer = tc.get_ldi_nablas()?
+    tc.ds.ldi = tc.add_ldi(.Tys { outer, evs })
+}
+
+/// `addCoreScrutTmCs`, for one: in what follows, `x` is this expression. The caller puts `tc.ds.ldi` back.
+pub fn Tc.add_core_scrut_tm_c(mut tc: Tc, e: Expr, x: Var) fails { Stop } {
+    let outer = tc.get_ldi_nablas()?
+    tc.ds.ldi = tc.add_ldi(.Core { outer, x, e })
+}
+
+// ---- Checking ----
+
+/// What is known after the patterns of a clause, and in each of its right-hand sides.
+pub struct MatchNablas { pub pats: Nablas, pub rhss: Vec<Nablas> }
+
+/// `pmcPatBind`: checks one pattern. Gives what is known where it matches.
+pub fn Tc.pmc_pat_bind(mut tc: Tc, ctxt: MatchCtxt, x: Var, pat: HsPat) -> Nablas fails { Stop } {
+    let before = tc.warnings.len()
+    let span = tc.lcl.span
+    let missing = tc.get_ldi_nablas()?
+    let outer = tc.begin_no_check()
+    let bind = tc.desugar_pat_bind(span, x, pat)?
+    tc.ds.pm.quiet = outer
+    let (red, out) = tc.check_grhs(missing, bind)?
+    let found = Cirb.new()
+    tc.cirbs_grhs(red, mut found)
+    tc.report_warnings(.MinimalCover, ctxt, span, [x], found, out)?
+    let wanted = match tc.s.hs.match_ctxt(ctxt) { .PatBindRhs => true, .Stmt { stmt } => !(tc.s.hs.stmt_ctxt(stmt) is .PatGuard { .. }), _ => false }
+    if !wanted { tc.warnings.truncate(before) }
+    red.red.cov
+}
+
+/// `pmcGRHSs`: checks guards. Gives what is known in each right-hand side.
+pub fn Tc.pmc_grhss(mut tc: Tc, ctxt: MatchCtxt, rhs: Grhss) -> Vec<Nablas> fails { Stop } {
+    let span = tc.s.hs.grhs_span(tc.s.hs.at(rhs.alts, 0))
+    for i in 1..rhs.alts.len { span = tc.combine_spans(span, tc.s.hs.grhs_span(tc.s.hs.at(rhs.alts, i))) }
+    let missing = tc.get_ldi_nablas()?
+    let outer = tc.begin_no_check()
+    let guards = tc.desugar_grhss(span, Seq {}, rhs)?
+    tc.ds.pm.quiet = outer
+    let (red, out) = tc.check_grhss(missing, guards)?
+    let found = Cirb.new()
+    for r in red { tc.cirbs_grhs(r, mut found) }
+    tc.report_warnings(.MinimalCover, ctxt, span, [], found, out)?
+    [r.red.cov for r in red]
+}
+
+/// `pmcMatches`: checks the clauses of a function or a case.
+pub fn Tc.pmc_matches(mut tc: Tc, ctxt: MatchCtxt, vars: Vars, matches: Seq<Match>) -> Vec<MatchNablas> fails { Stop } {
+    let span = tc.lcl.span
+    let missing = tc.get_ldi_nablas()?
+    let all = [tc.s.var_at(vars, i) for i in 0..vars.len]
+    if matches.len == 0 {
+        let out = tc.check_empty_case(missing, all[0])?
+        tc.report_warnings(.CaseSplitTopLevel, ctxt, span, all, Cirb.new(), out)?
+        return []
+    }
+    let outer = tc.begin_no_check()
+    let clauses: Vec<PmMatch> = []
+    for i in 0..matches.len { clauses.push(tc.desugar_match(vars, tc.s.hs.at(matches, i))?) }
+    tc.ds.pm.quiet = outer
+    let (red, out) = tc.check_match_group(missing, clauses)?
+    let found = Cirb.new()
+    for m in red { tc.cirbs_match(m, mut found) }
+    tc.report_warnings(.MinimalCover, ctxt, span, all, found, out)?
+    [MatchNablas { pats: m.red.cov, rhss: [r.red.cov for r in m.alts] } for m in red]
+}
+
+/// `noCheckDs`: expressions in guards are checked when they are desugared for good, not when the checker does it. Gives what to put back into
+/// `tc.ds.pm.quiet`.
+priv fn Tc.begin_no_check(mut tc: Tc) -> bool {
+    let outer = tc.ds.pm.quiet
+    tc.ds.pm.quiet = true
+    outer
+}
+
+// ---- Results ----
+
+/// `CIRB`: right-hand sides that values reach, those that something reaches only to diverge there, those that nothing reaches, and bangs that never
+/// have anything to evaluate.
+struct Cirb { cov: Vec<PmPlace>, inacc: Vec<PmPlace>, red: Vec<PmPlace>, bangs: Vec<PmPlace> }
+
+priv fn Cirb.new() -> Cirb { Cirb { cov: [], inacc: [], red: [], bangs: [] } }
+
+/// `cirbsMatch`
+priv fn Tc.cirbs_match(mut tc: Tc, m: RedMatch, mut out: Cirb) {
+    let x = Cirb.new()
+    for r in m.alts { tc.cirbs_grhs(r, mut x) }
+    if m.red.div.len > 0 && x.cov.len() == 0 && x.inacc.len() == 0 && x.red.len() > 0 {
+        // `ensureOneNotRedundant`: without this clause less would diverge.
+        x.inacc.push(x.red[0])
+        x.red = x.red[1..].to_vec()
+    }
+    x.add_redundant_bangs(m.red.bangs)
+    for p in x.cov { out.cov.push(p) }
+    for p in x.inacc { out.inacc.push(p) }
+    for p in x.red { out.red.push(p) }
+    for p in x.bangs { out.bangs.push(p) }
+}
+
+/// `cirbsGRHS`
+priv fn Tc.cirbs_grhs(mut tc: Tc, r: RedGrhs, mut out: Cirb) {
+    let x = Cirb.new()
+    if r.red.cov.len > 0 { x.cov.push(r.at) } else if r.red.div.len > 0 { x.inacc.push(r.at) } else { x.red.push(r.at) }
+    x.add_redundant_bangs(r.red.bangs)
+    for p in x.cov { out.cov.push(p) }
+    for p in x.inacc { out.inacc.push(p) }
+    for p in x.red { out.red.push(p) }
+    for p in x.bangs { out.bangs.push(p) }
+}
+
+/// `addRedundantBangs`: a clause that is redundant itself has no redundant bangs.
+priv fn Cirb.add_redundant_bangs(mut x: Cirb, bangs: [BangSet]) {
+    if x.cov.len() == 0 && x.inacc.len() == 0 { return }
+    for b in bangs { if b.div.len == 0 { x.bangs.push(b.at) } }
+}
+
+/// `reportWarnings`
+priv fn Tc.report_warnings(mut tc: Tc, mode: SplitMode, ctxt: MatchCtxt, span: Span, vars: [Var], found: Cirb, out: Uncovered) fails { Stop } {
+    let flag_i = tc.warns_overlapping(ctxt)
+    let flag_u = tc.warns_incomplete(ctxt)
+    let flag_b = tc.warns_about(fhc.exact.flags.WARN_REDUNDANT_BANG_PATTERNS)
+    if !flag_i && !flag_u && !flag_b { return }
+    // `getNFirstUncovered`
+    let most = tc.gbl.limits.uncovered_patterns + 1
+    let examples: Vec<Nabla> = []
+    for i in 0..out.left.len {
+        let left = most - examples.len().to_u32()
+        if left == 0 { break }
+        for d in tc.generate_inhabiting_patterns(mode, vars, left, tc.ds.pm.nabla(out.left, i))? { examples.push(d) }
+    }
+    let exists_u = flag_u && examples.len() > 0
+    if out.approx && (exists_u || flag_i && found.inacc.len() > 0) { tc.warn_of("", span, .MaxPmCheckModelsReached) }
+    if flag_b { for p in found.bangs { tc.warn_of("redundant-bang-patterns", tc.place_or_here(p.span), .RedundantBangPatterns { ctxt, what: p.what }) } }
+    if flag_i {
+        for p in found.red { tc.warn_of("overlapping-patterns", tc.place_or_here(p.span), .OverlappingPatterns { ctxt, what: p.what }) }
+        for p in found.inacc { tc.warn_of("overlapping-patterns", tc.place_or_here(p.span), .InaccessibleRhs { ctxt, what: p.what }) }
+    }
+    if exists_u {
+        let flag = exhaustive_warning_flag(tc.s.hs.match_ctxt(ctxt)) ?? 0
+        let name = if flag == fhc.exact.flags.WARN_INCOMPLETE_PATTERNS { "incomplete-patterns" } else if flag == fhc.exact.flags.WARN_INCOMPLETE_UNI_PATTERNS { "incomplete-uni-patterns" } else { "incomplete-record-updates" }
+        tc.warn_of(name, span, .NonExhaustivePatterns { ctxt, vars: vars.to_vec(), left: move examples })
+    }
+}
+
+/// `putSrcSpanDs`: code that nobody wrote has no place of its own.
+priv fn Tc.place_or_here(tc: Tc, span: Span) -> Span { if tc.s.spans[span.id.to_u64()].file.id != 0 { span } else { tc.lcl.span } }
+
+// ---- When to check ----
+
+/// `wopt`, with the four warnings that `noCheckDs` turns off
+priv fn Tc.warns_about(tc: Tc, flag: u32) -> bool {
+    let is_off = match flag {
+        fhc.exact.flags.WARN_INCOMPLETE_PATTERNS | fhc.exact.flags.WARN_INCOMPLETE_UNI_PATTERNS | fhc.exact.flags.WARN_INCOMPLETE_PATTERNS_REC_UPD
+            | fhc.exact.flags.WARN_OVERLAPPING_PATTERNS => tc.ds.pm.quiet
+        _ => false
+    }
+    !is_off && tc.gbl.warnings.has(flag)
+}
+
+/// `overlapping`
+priv fn Tc.warns_overlapping(tc: Tc, ctxt: MatchCtxt) -> bool { !(tc.s.hs.match_ctxt(ctxt) is .RecUpd) && tc.warns_about(fhc.exact.flags.WARN_OVERLAPPING_PATTERNS) }
+
+/// `exhaustive`
+priv fn Tc.warns_incomplete(tc: Tc, ctxt: MatchCtxt) -> bool { match exhaustive_warning_flag(tc.s.hs.match_ctxt(ctxt)) { .Some(flag) => tc.warns_about(flag), .None => false } }
+
+/// `exhaustiveWarningFlag`
+priv fn exhaustive_warning_flag(ctxt: MatchCtxtNode) -> Option<u32> {
+    match ctxt {
+        .FunRhs { .. } | .Case | .LamCase { .. } | .If | .PatBindGuards => .Some(fhc.exact.flags.WARN_INCOMPLETE_PATTERNS)
+        .Lambda | .PatBindRhs => .Some(fhc.exact.flags.WARN_INCOMPLETE_UNI_PATTERNS)
+        .Arrow { arrow } => .Some(if arrow is .Proc | .Kappa { fhc.exact.flags.WARN_INCOMPLETE_UNI_PATTERNS } else { fhc.exact.flags.WARN_INCOMPLETE_PATTERNS })
+        .RecUpd => .Some(fhc.exact.flags.WARN_INCOMPLETE_PATTERNS_REC_UPD)
+        .ThPatSplice | .ThPatQuote | .PatSyn | .Stmt { .. } | .Missing => .None
+    }
+}
+
+/// `requiresPMC`
+priv fn requires_pmc(x: Origin) -> bool { !(x is .Generated { check: .SkipPmc }) }
+
+/// `isMatchContextPmChecked`
+pub fn Tc.is_match_context_pm_checked(tc: Tc, origin: Origin, ctxt: MatchCtxt) -> bool { requires_pmc(origin) && (tc.warns_overlapping(ctxt) || tc.warns_incomplete(ctxt)) }
+
+/// `isMatchContextPmChecked_SinglePat`, for a pattern that the user wrote
+pub fn Tc.is_single_pat_pm_checked(mut tc: Tc, ctxt: MatchCtxt, pat: HsPat) -> bool {
+    if !tc.need_to_run_pm_check(.Source) { return false }
+    if tc.s.hs.match_ctxt(ctxt) is .Stmt { .. } { return !tc.is_boring_hs_pat(pat) }
+    tc.warns_overlapping(ctxt) || tc.warns_incomplete(ctxt)
+}
+
+/// `needToRunPmCheck`
+priv fn Tc.need_to_run_pm_check(tc: Tc, origin: Origin) -> bool {
+    requires_pmc(origin) && (tc.warns_about(fhc.exact.flags.WARN_INCOMPLETE_PATTERNS) || tc.warns_about(fhc.exact.flags.WARN_INCOMPLETE_UNI_PATTERNS)
+        || tc.warns_about(fhc.exact.flags.WARN_INCOMPLETE_PATTERNS_REC_UPD) || tc.warns_about(fhc.exact.flags.WARN_OVERLAPPING_PATTERNS))
+}
+
+/// `isBoringHsPat`: matching it says nothing new.
+priv fn Tc.is_boring_hs_pat(mut tc: Tc, pat: HsPat) -> bool {
+    match tc.s.hs.pat(pat) {
+        .Wild { .. } | .Var { .. } | .Lazy { .. } | .Lit { .. } | .N { .. } | .NPlusK { .. } => true
+        .Bang { pat } | .Par { pat } | .View { pat, .. } | .Sig { pat, .. } | .Sum { pat, .. } | .Co { pat, .. } => tc.is_boring_hs_pat(pat)
+        .Expanded { expanded, .. } => tc.is_boring_hs_pat(expanded)
+        .Tuple { pats, .. } | .List { pats, .. } => tc.are_boring_hs_pats(pats)
+        .Con { con, args, .. } => tc.s.is_vanilla_con_like(con.id.con_like()) && tc.are_boring_hs_pats(tc.s.hs.hs_con_pat_args(args))
+        .As { .. } | .Splice { .. } | .Missing => false
+    }
+}
+
+priv fn Tc.are_boring_hs_pats(mut tc: Tc, l: Seq<HsPat>) -> bool {
+    for i in 0..l.len { if !tc.is_boring_hs_pat(tc.s.hs.at(l, i)) { return false } }
+    true
+}
+
+/// `hsWrapDictBinders`: the dictionaries that a wrapper binds.
+pub fn Tc.hs_wrap_dict_binders(mut tc: Tc, w: Wrapper) -> Vars {
+    let out: Vec<Var> = []
+    tc.wrap_dict_binders(w, mut out)
+    tc.s.add_vars(out)
+}
+
+priv fn Tc.wrap_dict_binders(tc: Tc, w: Wrapper, mut out: Vec<Var>) {
+    if w.id == 0 { return }
+    match tc.s.hs.wrapper(w) {
+        .Compose { outer, inner } => {
+            tc.wrap_dict_binders(outer, mut out)
+            tc.wrap_dict_binders(inner, mut out)
+        }
+        .Fun { res, .. } => tc.wrap_dict_binders(res, mut out)
+        .EvLam { v } => out.push(v)
+        _ => {}
+    }
+}

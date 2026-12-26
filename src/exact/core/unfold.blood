@@ -1,0 +1,364 @@
+/// Unfoldings: how big expressions are, whether they should be inlined, and making them.
+///
+/// Ported from GHC.Core.Unfold, GHC.Core.Unfold.Make. The options that change the numbers (`-funfolding-..`) aren't read.
+namespace fhc.exact.core
+
+/// `unfoldingCreationThreshold`
+const CREATION_THRESHOLD: i32 = 750
+/// `unfoldingUseThreshold`
+pub const USE_THRESHOLD: i32 = 90
+/// `unfoldingFunAppDiscount`
+const FUN_APP_DISCOUNT: i32 = 60
+/// `unfoldingDictDiscount`
+const DICT_DISCOUNT: i32 = 30
+
+// ---- When to inline ----
+
+/// `inlineBoringOk`
+pub fn Store.inline_boring_ok(mut s: Store, from: Expr) -> bool {
+    let e = from
+    let credit = 0u32
+    while true { match s.expr(e) {
+        .Lam { v, body } => {
+            if s.is_id(v) { credit += 1 }
+            e = body
+        }
+        .App { fun, arg } => {
+            if !s.is_type_arg(arg) {
+                if credit == 0 || !s.expr_is_trivial(arg) { return false }
+                credit -= 1
+            }
+            e = fun
+        }
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        .Case { scrut, alts, .. } => {
+            if alts.len != 1 || !s.is_unsafe_equality_proof(scrut) { return false }
+            e = s.alts[alts.from.to_u64()].rhs
+        }
+        .Var { .. } => return true
+        _ => return false
+    } }
+    false
+}
+
+/// `calcUnfoldingGuidance`
+pub fn Store.calc_unfolding_guidance(mut s: Store, bottoming: bool, from: Expr) -> Guidance {
+    let e = from
+    while true { match s.expr(e) {
+        .Tick { tick, e: inner } => {
+            if tickish_is_code(tick) { break }
+            e = inner
+        }
+        _ => break
+    } }
+    let (binders, body) = s.collect_binders(e)
+    let z = Sizer { args: [], is_fun: [], sums: [] }
+    for v in binders { if s.is_id(v) {
+        z.args.push(v)
+        z.is_fun.push(s.is_fun_ty(s.var_type(v)))
+        z.sums.push(0)
+    } }
+    let size = match s.size_up(mut z, body) { .Some(x) => x, .None => return .Never }
+    let n = z.args.len().to_u32()
+    // `uncondInline`
+    if if n > 0 { size.n <= 10 * (n.to_i32() + 1) } else { s.expr_is_trivial(e) } { return .When { arity: n, unsat_ok: true, boring_ok: true } }
+    if bottoming { return .Never }
+    let args: Vec<u32> = []
+    for x in z.sums { args.push(x.to_u32()) }
+    .IfGoodArgs { args: s.add_words(args), size: size.n.to_u32(), res: size.d.to_u32() }
+}
+
+/// What `sizeExpr` needs to know: the arguments of the function, and what each saves when it is known.
+priv struct Sizer { args: Vec<Var>, is_fun: Vec<bool>, sums: Vec<i32> }
+
+/// `ExprSize`; `TooBig` is no size at all. The discounts of arguments go to `Sizer.sums` at once.
+@derive(Copy)
+priv struct Size { n: i32, d: i32 }
+
+/// `mkSizeIs`
+priv fn size_is(n: i32, d: i32) -> Option<Size> { if n - d > CREATION_THRESHOLD { .None } else { .Some(Size { n, d }) } }
+
+/// `addSizeN`
+priv fn Size.add_n(z: Size, m: i32) -> Option<Size> { size_is(z.n + m, z.d) }
+
+/// `addSizeNSD`: the discount is that of the second.
+priv fn Size.add_nsd(z: Size, b: Size) -> Option<Size> { size_is(z.n + b.n, b.d) }
+
+/// `addAltSize`
+priv fn Size.add_alt(z: Size, b: Size) -> Option<Size> { size_is(z.n + b.n, z.d + b.d) }
+
+/// What remains to be added when the part of an expression that a loop has reached is measured.
+@derive(Copy)
+priv enum SizeFrame {
+    /// The part is the last argument of a call of this size.
+    Arg { call: Size }
+    Lam
+    /// The part is the body; its bindings' sizes start at `from` in `sizes`.
+    Let { from: u64, alloc: i32, rec: bool }
+    /// The part is the last alternative; the scrutinee and the other alternatives start at `from` in `sizes`.
+    Case { from: u64, base: i32 }
+    /// The same when the scrutinee is an argument of the function.
+    CaseArg { from: u64, arg: u64 }
+}
+
+/// The place of a variable among the function's arguments, or their number.
+priv fn Store.arg_place(s: Store, z: Sizer, v: Var) -> u64 {
+    for i in 0..z.args.len() { if s.same_var(z.args[i], v) { return i } }
+    z.args.len()
+}
+
+/// Adds to the discount of an argument (`mk_discount`).
+priv fn Sizer.discount(mut z: Sizer, arg: u64, by: i32) { z.sums[arg] = if z.is_fun[arg] { std.num.max(z.sums[arg], by) } else { z.sums[arg] + by } }
+
+/// `size_up`
+priv fn Store.size_up(mut s: Store, mut z: Sizer, from: Expr) -> Option<Size> {
+    let e = from
+    let frames: Vec<SizeFrame> = []
+    let sizes: Vec<Size> = []
+    let size = Size { n: 0, d: 0 }
+    while true { match s.expr(e) {
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } => e = inner
+        .Type { .. } | .Coercion { .. } | .Missing => break
+        .Lit { lit } => {
+            size = Size { n: match lit { .Number { kind: .BigNat, .. } => 100, .String { s: x } => 10 + 10 * ((s.names.text_of(x.id).len().to_i32() + 3) / 4), _ => 0 }, d: 0 }
+            break
+        }
+        .Var { v } => {
+            if !s.is_zero_bit_id(v) { size = s.size_up_call(mut z, v, [], 0) }
+            break
+        }
+        .App { fun, arg } => {
+            if s.is_ty_co_arg(arg) {
+                e = fun
+                continue
+            }
+            let call = match s.size_up_app(mut z, fun, arg) { .Some(x) => x, .None => return .None }
+            frames.push(.Arg { call })
+            e = arg
+        }
+        .Lam { v, body } => {
+            if s.is_id(v) && !s.is_zero_bit_id(v) { frames.push(.Lam) }
+            e = body
+        }
+        .Let { bind, body } => {
+            let start = sizes.len()
+            let alloc = 0i32
+            for i in 0..bind.pairs.len {
+                let p = s.pairs[(bind.pairs.from + i).to_u64()]
+                // `size_up_rhs`
+                let rhs = match s.join_arity(p.v) {
+                    .Some(n) => {
+                        let (_, inner) = s.collect_n_binders(n, p.rhs)
+                        inner
+                    }
+                    .None => p.rhs
+                }
+                match s.size_up(mut z, rhs) { .Some(x) => sizes.push(x), .None => return .None }
+                // `size_up_alloc`
+                if !s.is_ty_var(p.v) && !s.is_join_id(p.v) && s.is_boxed_type(s.var_type(p.v)) { alloc += 10 }
+            }
+            frames.push(.Let { from: start, alloc, rec: bind.rec })
+            e = body
+        }
+        .Case { scrut, alts, .. } => {
+            if alts.len == 0 {
+                e = scrut
+                continue
+            }
+            let start = sizes.len()
+            let top = z.args.len()
+            let at = scrut
+            while true { match s.expr(at) {
+                .Cast { e: inner, .. } => at = inner
+                .Var { v } => {
+                    top = s.arg_place(z, v)
+                    break
+                }
+                _ => break
+            } }
+            if top < z.args.len() { frames.push(.CaseArg { from: start, arg: top }) } else {
+                match s.size_up(mut z, scrut) { .Some(x) => sizes.push(x), .None => return .None }
+                frames.push(.Case { from: start, base: if alts.len == 1 && s.is_inline_scrut(scrut) { -10 } else { 0 } })
+            }
+            for i in 0..alts.len - 1 { match s.size_up(mut z, s.alts[(alts.from + i).to_u64()].rhs) {
+                .Some(x) => match x.add_n(10) { .Some(y) => sizes.push(y), .None => return .None }
+                .None => return .None
+            } }
+            e = s.alts[(alts.from + alts.len - 1).to_u64()].rhs
+        }
+    } }
+    while !frames.is_empty() {
+        let f = frames[frames.len() - 1]
+        frames.truncate(frames.len() - 1)
+        let next: Option<Size> = match f {
+            .Arg { call } => size.add_nsd(call)
+            .Lam => match size.add_n(10) { .Some(x) => .Some(Size { n: x.n, d: FUN_APP_DISCOUNT }), .None => .None }
+            .Let { from: start, alloc, rec } => {
+                let sum: Option<Size> = if rec { size.add_n(alloc) } else { .Some(size) }
+                while sizes.len() > start {
+                    let rhs = sizes[sizes.len() - 1]
+                    sizes.truncate(sizes.len() - 1)
+                    sum = match sum { .Some(x) => rhs.add_nsd(x), .None => .None }
+                }
+                match sum { .Some(x) => if rec { sum } else { x.add_n(alloc) }, .None => .None }
+            }
+            .Case { from: start, base } => {
+                let sum: Option<Size> = match size.add_n(10) { .Some(x) => x.add_alt(Size { n: base, d: 0 }), .None => .None }
+                while sizes.len() > start + 1 {
+                    let alt = sizes[sizes.len() - 1]
+                    sizes.truncate(sizes.len() - 1)
+                    sum = match sum { .Some(x) => alt.add_alt(x), .None => .None }
+                }
+                let scrut = sizes[start]
+                sizes.truncate(start)
+                match sum { .Some(x) => scrut.add_nsd(x), .None => .None }
+            }
+            .CaseArg { from: start, arg } => {
+                let sum = size.add_n(10)
+                let most = size.n + 10
+                while sizes.len() > start {
+                    let alt = sizes[sizes.len() - 1]
+                    sizes.truncate(sizes.len() - 1)
+                    most = std.num.max(most, alt.n)
+                    sum = match sum { .Some(x) => alt.add_alt(x), .None => .None }
+                }
+                match sum { .Some(x) => z.discount(arg, 20 + x.n - most), .None => {} }
+                sum
+            }
+        }
+        size = match next { .Some(x) => x, .None => return .None }
+    }
+    .Some(size)
+}
+
+/// `isZeroBitId`
+priv fn Store.is_zero_bit_id(mut s: Store, v: Var) -> bool { !s.is_join_id(v) && s.is_zero_bit_ty(s.var_type(v)) }
+
+/// `isZeroBitExpr`
+priv fn Store.is_zero_bit_expr(mut s: Store, e: Expr) -> bool { match s.expr(s.strip_ticks(e)) { .Var { v } => s.is_zero_bit_id(v), _ => false } }
+
+/// `is_inline_scrut`
+priv fn Store.is_inline_scrut(mut s: Store, scrut: Expr) -> bool {
+    match s.expr(scrut) { .Var { v } => return s.is_unlifted_type(s.var_type(v)), _ => {} }
+    let (fun, _) = s.collect_args(scrut)
+    match s.expr(fun) {
+        .Var { v } => match s.id_details(v) {
+            .FCall { call } => !(s.fcalls[call.to_u64()].safety is .Safe | .Interruptible)
+            .PrimOp { op, .. } => fhc.exact.builtin.PRIM_OPS[op.to_u64()].flags & fhc.exact.builtin.OUT_OF_LINE == 0
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// `size_up_app`, for a call whose last argument is `last`; that argument isn't measured here.
+priv fn Store.size_up_app(mut s: Store, mut z: Sizer, fun: Expr, last: Expr) -> Option<Size> {
+    // Value arguments, the last one first.
+    let args: Vec<Expr> = [last]
+    let voids = if s.is_zero_bit_expr(last) { 1u32 } else { 0 }
+    let sizes: Vec<Size> = []
+    let e = fun
+    let call = Size { n: 0, d: 0 }
+    while true { match s.expr(e) {
+        .App { fun: f, arg } => {
+            if !s.is_ty_co_arg(arg) {
+                args.push(arg)
+                if s.is_zero_bit_expr(arg) { voids += 1 } else {
+                    match s.size_up(mut z, arg) { .Some(x) => sizes.push(x), .None => return .None }
+                }
+            }
+            e = f
+        }
+        .Var { v } => {
+            args.reverse()
+            call = s.size_up_call(mut z, v, args, voids)
+            break
+        }
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        _ => {
+            match s.size_up(mut z, e) {
+                .Some(x) => match x.add_n(call_size(args.len().to_i32(), voids.to_i32())) { .Some(y) => call = y, .None => return .None }
+                .None => return .None
+            }
+            break
+        }
+    } }
+    for i in 0..sizes.len() { match sizes[sizes.len() - 1 - i].add_nsd(call) { .Some(x) => call = x, .None => return .None } }
+    .Some(call)
+}
+
+/// `callSize`
+priv fn call_size(args: i32, voids: i32) -> i32 { 10 * (1 + args - voids) }
+
+/// `size_up_call`
+priv fn Store.size_up_call(mut s: Store, mut z: Sizer, f: Var, args: [Expr], voids: u32) -> Size {
+    let n = args.len().to_i32()
+    match s.id_details(f) {
+        .FCall { .. } => return Size { n: call_size(n, voids.to_i32()), d: 0 }
+        // `conSize`
+        .DataConWork { con } => return Size { n: if n == 0 || s.is_unboxed_tuple_tycon(s.datacon_header(con).rep_tycon) { 0 } else { 10 }, d: 10 }
+        // `primOpSize`
+        .PrimOp { op, .. } => {
+            let size = fhc.exact.builtin.PRIM_OPS[op.to_u64()].size.to_i32()
+            return Size { n: if fhc.exact.builtin.PRIM_OPS[op.to_u64()].flags & fhc.exact.builtin.OUT_OF_LINE != 0 { size + n } else { size }, d: 0 }
+        }
+        // `classOpSize`
+        .ClassOp { .. } => {
+            if n == 0 { return Size { n: 0, d: 0 } }
+            match s.expr(args[0]) {
+                .Var { v } => {
+                    let i = s.arg_place(z, v)
+                    if i < z.args.len() { z.discount(i, DICT_DISCOUNT) }
+                }
+                _ => {}
+            }
+            return Size { n: 20 + 10 * (n - 1), d: 0 }
+        }
+        _ => {}
+    }
+    // `funSize`
+    let u = s.unique(f)
+    if u == fhc.exact.builtin.BUILD_ID_KEY || u == fhc.exact.builtin.AUGMENT_ID_KEY { return Size { n: 0, d: 40 } }
+    if n > 0 {
+        let i = s.arg_place(z, f)
+        if i < z.args.len() { z.discount(i, FUN_APP_DISCOUNT) }
+    }
+    let size = if s.is_join_id(f) { 2 * (1 + n - voids.to_i32()) } else if n == 0 { 0 } else { call_size(n, voids.to_i32()) }
+    Size { n: size, d: if s.id_info(f).arity.to_i32() > n { FUN_APP_DISCOUNT } else { 0 } }
+}
+
+// ---- Making unfoldings ----
+
+/// `mkUnfolding`
+pub fn Store.mk_unfolding(mut s: Store, source: UnfoldingSource, top: bool, bottoming: bool, e: Expr, cache: Option<UnfoldingCache>) -> Unfolding {
+    let guidance = s.calc_unfolding_guidance(top && bottoming, e)
+    s.mk_core_unfolding(source, top, e, cache, guidance)
+}
+
+/// `mkSimpleUnfolding`
+pub fn Store.mk_simple_unfolding(mut s: Store, e: Expr) -> Unfolding { s.mk_unfolding(.Vanilla, false, false, e, .None) }
+
+/// `mkFinalUnfolding`: for the interface file.
+pub fn Store.mk_final_unfolding(mut s: Store, source: UnfoldingSource, dmd_sig: u32, e: Expr, cache: Option<UnfoldingCache>) -> Unfolding {
+    s.mk_unfolding(source, true, s.is_dead_end_sig(dmd_sig), e, cache)
+}
+
+/// `mkInlineUnfoldingNoArity`
+pub fn Store.mk_inline_unfolding_no_arity(mut s: Store, opts: SimpleOpts, source: UnfoldingSource, from: Expr) -> Unfolding {
+    let e = s.simple_opt_expr(opts, from)
+    s.mk_core_unfolding(source, true, e, .None, .When { arity: s.manifest_arity(e), unsat_ok: true, boring_ok: s.inline_boring_ok(e) })
+}
+
+/// `mkInlineUnfoldingWithArity`
+pub fn Store.mk_inline_unfolding_with_arity(mut s: Store, opts: SimpleOpts, source: UnfoldingSource, arity: u32, from: Expr) -> Unfolding {
+    let e = s.simple_opt_expr(opts, from)
+    s.mk_core_unfolding(source, true, e, .None, .When { arity, unsat_ok: false, boring_ok: arity == 0 || s.inline_boring_ok(e) })
+}
+
+/// `mkInlinableUnfolding`
+pub fn Store.mk_inlinable_unfolding(mut s: Store, opts: SimpleOpts, source: UnfoldingSource, e: Expr) -> Unfolding { s.mk_unfolding(source, false, false, s.simple_opt_expr(opts, e), .None) }
+
+/// `mkWrapperUnfolding`
+pub fn Store.mk_wrapper_unfolding(mut s: Store, e: Expr, arity: u32) -> Unfolding {
+    s.mk_core_unfolding(.StableSystem, true, s.simple_opt_expr(SIMPLE_OPTS, e), .None, .When { arity, unsat_ok: true, boring_ok: false })
+}

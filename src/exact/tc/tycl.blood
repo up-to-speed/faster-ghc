@@ -1,0 +1,1079 @@
+/// Type and class declarations.
+///
+/// Declarations refer to each other in circles: a type constructor to its constructors, their types to the type constructor. GHC ties such a knot with `fixM` and lets
+/// laziness find an order; here the order is written down. The type constructors of a group exist as soon as their kinds are known (`begin_ty_con`), so types can
+/// mention them. `tc_ty_cl_decls` then does what GHC does for one declaration after the other: kinds, constraints and types, and the names that come with a declaration.
+/// What is left needs no monad, only the other declarations of the group, and `finish_group` (`tycl_knot.blood`) does it for all of them at once. What isn't known
+/// yet is empty or `Unloaded`, so that a function which asks too early panics.
+///
+/// Ported from GHC.Tc.TyCl.
+namespace fhc.exact.core
+
+/// `TyFamEqnValidityInfo`: what is checked of an equation when its group is complete. `non_user` holds the variables of `qtvs` that the user didn't write.
+@derive(Copy)
+pub struct EqnValidity { pub loc: Span, pub qtvs: Vars, pub non_user: fhc.exact.Map64, pub pats: Tys, pub rhs: Ty }
+
+/// `AssocInstInfo`: the class instance that a family instance is part of; `class_` is 0 outside of one. `inst_env` has a type for each variable of the class.
+@derive(Copy)
+pub struct AssocInst { pub class_: Class = Class {}, pub ty_vars: Vars = Vars {}, pub inst_env: Subst = Subst {} }
+
+/// The state of `Tc` that belongs to declarations.
+pub struct TyClState {
+    /// What `ClassATItem` keeps to check the defaults of associated types; the first one is `NoVI`.
+    pub default_checks: Vec<EqnValidity>
+}
+
+pub fn TyClState.new() -> TyClState { TyClState { default_checks: [EqnValidity { loc: Span {}, qtvs: Vars {}, non_user: fhc.exact.Map64 {}, pats: Tys {}, rhs: Ty {} }] } }
+
+/// What type and class declarations bring, in GHC's order: the last group first.
+pub struct TyClResult { pub insts: Vec<InstInfo>, pub derivs: Vec<DerivInfo> }
+
+/// `tcTyAndClassDecls`
+pub fn Tc.tc_ty_and_class_decls(mut tc: Tc, groups: Seq<TyClGroup>) -> TyClResult fails { Stop } {
+    let all: Vec<TyClResult> = []
+    let said = tc.begin_group()
+    for i in 0..groups.len { all.push(tc.tc_ty_cl_group(tc.s.hs.at(groups, i))?) }
+    tc.end_group(said)
+    let out = TyClResult { insts: [], derivs: [] }
+    for i in 0..all.len() {
+        let r = all[all.len() - 1 - i]
+        for x in r.insts { out.insts.push(x) }
+        for x in r.derivs { out.derivs.push(x) }
+    }
+    out
+}
+
+/// `tcTyClGroup`
+fn Tc.tc_ty_cl_group(mut tc: Tc, group: TyClGroup) -> TyClResult fails { Stop } {
+    let g = tc.s.hs.ty_cl_group(group)
+    let outer = tc.lcl
+    tc.add_promotion_errors(g.tycls)
+    // `KindSigEnv`: kinds by the name's unique
+    let sigs = fhc.exact.Map64 {}
+    for i in 0..g.kind_sigs.len {
+        let (name, kind) = tc.tc_standalone_kind_sig(tc.s.hs.at(g.kind_sigs, i))?
+        sigs = tc.s.maps.insert(sigs, tc.unique_of(name), kind.id)
+    }
+    let roles = tc.mk_role_annot_env(g.roles)
+    let done = tc.tc_ty_cl_decls(g.tycls, sigs, roles)?
+    tc.lcl = outer
+
+    // `tcExtendTyConEnv`
+    let cons: Vec<TyCon> = []
+    for x in done.items { tc.s.know_own(.TyCon { tc: x.con }) }
+    for x in done.items {
+        for i in x.checks..x.checks + x.n_checks { tc.check_ty_fam_eqn_validity_info(x.con, done.checks[i.to_u64()])? }
+        tc.check_valid_ty_cl(x.con)?
+        cons.push(x.con)
+    }
+    for con in cons { tc.check_valid_role_annots(roles, con)? }
+    tc.add_ty_cons_to_gbl_env(cons[..])?
+    let out = tc.tc_inst_decls1(g.insts)?
+    for x in done.derivs { out.derivs.push(x) }
+    tc.gbl.ksigs = NameSet { map: tc.s.maps.plus(tc.gbl.ksigs.map, done.kindless) }
+    out
+}
+
+// ---- What can't be used in types yet ----
+
+/// `mkPromotionErrorEnv`
+fn Tc.add_promotion_errors(mut tc: Tc, decls: Seq<TyClDecl>) {
+    for i in 0..decls.len {
+        match tc.s.hs.ty_cl_decl(tc.s.hs.at(decls, i)) {
+            .Class { d } => {
+                let c = tc.s.hs.class_decl(d)
+                tc.tc_extend_kind_env(c.name.id.name(), .PromotionErr { why: .Class })
+                for k in 0..c.ats.len { tc.tc_extend_kind_env(tc.s.hs.family_decl(tc.s.hs.at(c.ats, k)).name.id.name(), .PromotionErr { why: .TyCon }) }
+            }
+            .Data { d } => {
+                let x = tc.s.hs.data_decl(d)
+                tc.tc_extend_kind_env(x.name.id.name(), .PromotionErr { why: .TyCon })
+                let (cons, _, type_data) = tc.s.hs.defn_cons(x.defn)
+                for con in cons {
+                    for l in tc.s.hs.con_decl_names(con) {
+                        tc.tc_extend_kind_env(l.id.name(), .PromotionErr { why: if type_data { .TyCon } else { .RecDataCon } })
+                    }
+                }
+            }
+            .Fam { d } => tc.tc_extend_kind_env(tc.s.hs.family_decl(d).name.id.name(), .PromotionErr { why: .TyCon })
+            .Syn { d } => tc.tc_extend_kind_env(tc.s.hs.syn_decl(d).name.id.name(), .PromotionErr { why: .TyCon })
+            .Missing => {}
+        }
+    }
+}
+
+/// `tcdName`
+pub fn Tree.ty_cl_decl_name(t: Tree, d: TyClDecl) -> LId {
+    match t.ty_cl_decl(d) {
+        .Class { d } => t.class_decl(d).name
+        .Data { d } => t.data_decl(d).name
+        .Fam { d } => t.family_decl(d).name
+        .Syn { d } => t.syn_decl(d).name
+        .Missing => LId {}
+    }
+}
+
+/// The constructors of a data type, whether it is a newtype, and whether it is a `type data`.
+pub fn Tree.defn_cons(t: Tree, defn: HsDataDefn) -> (Vec<ConDecl>, bool, bool) {
+    match t.data_defn(defn).cons {
+        .New { con } => ([con], true, false)
+        .Data { type_data, cons } => {
+            let all: Vec<ConDecl> = []
+            for i in 0..cons.len { all.push(t.at(cons, i)) }
+            (all, false, type_data)
+        }
+    }
+}
+
+// ---- Kinds of a group ----
+
+/// `kcTyClGroup`: a `TcTyCon` with its whole kind for each type constructor of the group, associated types too, and the names of those whose kind was inferred.
+fn Tc.kc_ty_cl_group(mut tc: Tc, sigs: fhc.exact.Map64, decls: Seq<TyClDecl>) -> (Vec<TyCon>, fhc.exact.Map64) fails { Stop } {
+    let outer = tc.lcl
+    let cusks = tc.xopt(.CUSKs) && tc.xopt(.PolyKinds)
+    let all: Vec<TyCon> = []
+    let kindless: Vec<TyClDecl> = []
+    let names = fhc.exact.Map64 {}
+    for i in 0..decls.len {
+        let decl = tc.s.hs.at(decls, i)
+        let name = tc.s.hs.ty_cl_decl_name(decl).id.name()
+        let kind = tc.s.maps.get(sigs, tc.unique_of(name))
+        if kind != 0 || cusks && tc.s.hs.has_cusk(decl) {
+            tc.get_initial_kind(if kind != 0 { .Sig { kind: Ty { id: kind } } } else { .Cusk }, decl, mut all)?
+        } else {
+            kindless.push(decl)
+            names = tc.s.maps.insert(names, tc.unique_of(name), name.id)
+        }
+    }
+    // Also for a group that has only instances: the equalities take a number.
+    tc.extend_kind_env_with_ty_cons(all[..])
+    let e = tc.begin_level()
+    let mono: Vec<TyCon> = []
+    for decl in kindless { tc.get_initial_kind(.Infer, decl, mut mono)? }
+    let inside = tc.lcl
+    tc.extend_kind_env_with_ty_cons(mono[..])
+    for decl in kindless { tc.kc_ty_cl_decl(decl)? }
+    tc.lcl = inside
+    tc.end_level_and_solve(e, SkolInfo {}, Vars {})?
+    tc.lcl = outer
+    // Each declaration gave one type constructor, a class also those of its associated types.
+    let at = 0u64
+    for decl in kindless {
+        let n = 1u64
+        if tc.s.hs.ty_cl_decl(decl) is .Class { d } { n += tc.s.hs.class_decl(d).ats.len.to_u64() }
+        tc.generalise_ty_cl_decl(mono[at..at + n], mut all)?
+        at += n
+    }
+    (all, names)
+}
+
+/// `tcExtendKindEnvWithTyCons`
+fn Tc.extend_kind_env_with_ty_cons(mut tc: Tc, cons: [TyCon]) { for con in cons { tc.tc_extend_kind_env(tc.s.tycons[con.id.to_u64()].name, .TyCon { con }) } }
+
+/// `hsDeclHasCusk`: whether a declaration says its whole kind.
+pub fn Tree.has_cusk(t: Tree, decl: TyClDecl) -> bool {
+    match t.ty_cl_decl(decl) {
+        .Fam { d } => {
+            let f = t.family_decl(d)
+            // An open family that isn't part of a class always does.
+            !(f.info is .ClosedType { .. }) || t.all_kinded(f.tvs) && t.result_kind_sig(f.result).id != 0
+        }
+        .Syn { d } => t.all_kinded(t.syn_decl(d).tvs) && t.type_kind_sig(t.syn_decl(d).rhs).id != 0
+        .Data { d } => t.data_decl(d).cusk
+        .Class { d } => t.all_kinded(t.class_decl(d).tvs)
+        .Missing => false
+    }
+}
+
+/// `hsTvbAllKinded`
+fn Tree.all_kinded(t: Tree, l: HsQTyVars) -> bool {
+    for i in 0..l.explicit.len { if t.ty_var_bndr(t.at(l.explicit, i)).kind.id == 0 { return false } }
+    true
+}
+
+/// `famResultKindSignature`
+fn Tree.result_kind_sig(t: Tree, x: FamilyResult) -> HsType {
+    match t.family_result(x) {
+        .None => HsType {}
+        .Kind { kind } => kind
+        .TyVar { bndr } => t.ty_var_bndr(bndr).kind
+    }
+}
+
+/// `hsTyKindSig`
+fn Tree.type_kind_sig(t: Tree, x: HsType) -> HsType {
+    match t.type_(x) {
+        .Par { ty } => t.type_kind_sig(ty)
+        .KindSig { ty: _, kind } => kind
+        _ => HsType {}
+    }
+}
+
+/// `familyInfoTyConFlavour`
+fn FamilyInfo.flavour(x: FamilyInfo, assoc: bool) -> TyConFlavour {
+    match x {
+        .Data => .OpenFamily { data: true, assoc }
+        .OpenType => .OpenFamily { data: false, assoc }
+        .ClosedType { .. } => .ClosedTypeFamily
+    }
+}
+
+/// `getInitialKind`: a `TcTyCon` from the header of a declaration, and those of its associated types.
+fn Tc.get_initial_kind(mut tc: Tc, how: InitialKind, decl: TyClDecl, mut all: Vec<TyCon>) fails { Stop } {
+    let outer = tc.lcl
+    tc.at(tc.s.hs.ty_cl_decl_span(decl))
+    match tc.s.hs.ty_cl_decl(decl) {
+        .Class { d } => {
+            let c = tc.s.hs.class_decl(d)
+            let con = tc.kc_decl_header(how, c.name.id.name(), .Class, c.tvs, .Is { kind: .Is { kind: tc.s.wired.constraint_kind } })?
+            all.push(con)
+            tc.tc_extend_ty_var_env(tc.s.tycon_ty_vars(con))
+            for i in 0..c.ats.len {
+                let at = tc.s.hs.at(c.ats, i)
+                let inner = tc.enter(tc.s.hs.family_decl_span(at))
+                all.push(tc.family_initial_kind(if how is .Infer { .Infer } else { .Cusk }, true, at)?)
+                tc.leave(inner)
+            }
+        }
+        .Data { d } => {
+            let x = tc.s.hs.data_decl(d)
+            let name = x.name.id.name()
+            let defn = tc.s.hs.data_defn(x.defn)
+            let is_new = defn.cons is .New { .. }
+            let res: ResKind = if defn.kind.id != 0 { .Sig { ctxt: .DataKind { name }, sig: defn.kind } } else if is_new || how is .Sig { .. } {
+                // `dataDeclDefaultResultKind`
+                .Is { kind: .Open }
+            } else {
+                .Is { kind: .Is { kind: tc.s.wired.lifted_type_kind } }
+            }
+            all.push(tc.kc_decl_header(how, name, if is_new { .Newtype } else { .Data }, x.tvs, res)?)
+        }
+        .Fam { d } => all.push(tc.family_initial_kind(how, false, d)?)
+        .Syn { d } => {
+            let x = tc.s.hs.syn_decl(d)
+            let name = x.name.id.name()
+            let sig = tc.s.hs.type_kind_sig(x.rhs)
+            let res: ResKind = if sig.id != 0 { .Sig { ctxt: .TySynKind { name }, sig } } else { .Is { kind: .Any } }
+            all.push(tc.kc_decl_header(how, name, .TypeSynonym, x.tvs, res)?)
+        }
+        .Missing => tc.s.panic("getInitialKind")
+    }
+    tc.lcl = outer
+}
+
+/// `get_fam_decl_initial_kind`, `check_initial_kind_assoc_fam`, and `getInitialKind` for a family with a signature
+fn Tc.family_initial_kind(mut tc: Tc, how: InitialKind, assoc: bool, decl: FamilyDecl) -> TyCon fails { Stop } {
+    let f = tc.s.hs.family_decl(decl)
+    let name = f.name.id.name()
+    let flavour = f.info.flavour(assoc)
+    let sig = tc.s.hs.result_kind_sig(f.result)
+    let lifted = match how {
+        .Infer => flavour.is_open()
+        .Cusk => true
+        .Sig { .. } => false
+    }
+    let res: ResKind = if sig.id != 0 { .Sig { ctxt: .TyFamResKind { name }, sig } } else if lifted {
+        .Is { kind: .Is { kind: tc.s.wired.lifted_type_kind } }
+    } else {
+        .Is { kind: .Any }
+    }
+    tc.kc_decl_header(how, name, flavour, f.tvs, res)?
+}
+
+// ---- Kinds of the types in declarations ----
+
+/// `kcLTyClDecl`: unifies kinds as the types of a declaration say. It has no kind signature.
+fn Tc.kc_ty_cl_decl(mut tc: Tc, decl: TyClDecl) fails { Stop } {
+    let outer = tc.lcl
+    tc.at(tc.s.hs.ty_cl_decl_span(decl))
+    let con = tc.tc_lookup_tc_ty_con(tc.s.hs.ty_cl_decl_name(decl).id.name())?
+    let res_kind = tc.s.tycon(con).res_kind
+    let node = tc.s.hs.ty_cl_decl(decl)
+    if !(node is .Fam { .. }) { tc.extend_scoped_ty_var_env(con) }
+    match node {
+        .Data { d } => {
+            let defn = tc.s.hs.data_decl(d).defn
+            let _ = tc.tc_hs_context(TyMode {}, tc.s.hs.data_defn(defn).ctxt)?
+            tc.kc_con_decls(defn, res_kind)?
+        }
+        .Syn { d } => {
+            let _ = tc.tc_check_lhs_type(tc.s.hs.syn_decl(d).rhs, .Is { kind: res_kind })?
+        }
+        .Class { d } => {
+            let c = tc.s.hs.class_decl(d)
+            let _ = tc.tc_hs_context(TyMode {}, c.ctxt)?
+            for i in 0..c.sigs.len {
+                let sig = tc.s.hs.at(c.sigs, i)
+                if tc.s.hs.sig(sig) is .ClassOp { is_default: _, names: _, ty } {
+                    let inner = tc.enter(tc.s.hs.sig_span(sig))
+                    tc.kc_class_sig_type(ty)?
+                    tc.leave(inner)
+                }
+            }
+        }
+        .Fam { d } => match tc.s.hs.family_decl(d).info {
+            .ClosedType { equations } => for i in 0..equations.len { tc.kc_ty_fam_inst_eqn(con, tc.s.hs.at(equations, i))? }
+            _ => {}
+        }
+        .Missing => {}
+    }
+    tc.lcl = outer
+}
+
+/// `tcExtendNameTyVarEnv (tcTyConScopedTyVars tycon)`
+fn Tc.extend_scoped_ty_var_env(mut tc: Tc, con: TyCon) {
+    if tc.s.tycons[con.id.to_u64()].details is .Tc { scoped, .. } {
+        for i in 0..scoped.len / 2 {
+            let (name, tv) = tc.scoped_pair(scoped, i)
+            tc.tc_extend_local(false, name, .TyVar { name, tv })
+            tc.push_bndr(.TyVar { name, tv })
+        }
+    }
+}
+
+/// `kcConDecls`
+pub fn Tc.kc_con_decls(mut tc: Tc, defn: HsDataDefn, res_kind: Ty) fails { Stop } {
+    let (cons, is_new, _) = tc.s.hs.defn_cons(defn)
+    for con in cons {
+        let outer = tc.lcl
+        tc.at(tc.s.hs.con_decl_span(con))
+        // `kcConDecl`
+        match tc.s.hs.con_decl(con) {
+            .H98 { d } => {
+                let x = tc.s.hs.h98_con_decl(d)
+                let _ = tc.bind_explicit_tk_bndrs(SkolInfo {}, x.ex_tvs)?
+                let _ = tc.tc_hs_context(TyMode {}, x.ctxt)?
+                tc.kc_con_args(is_new, res_kind, x.args)?
+            }
+            .Gadt { d } => {
+                let x = tc.s.hs.gadt_con_decl(d)
+                let _ = tc.bind_outer_sig_tk_bndrs_tv(TyMode {}, x.outer)?
+                let _ = tc.tc_hs_context(TyMode {}, x.ctxt)?
+                // Not the kind of the declaration's result: that is only worked out from the header.
+                let kind = tc.new_open_type_kind()
+                let _ = tc.tc_check_lhs_type(x.res, .Is { kind })?
+                tc.kc_con_args(is_new, kind, x.args)?
+            }
+            .Missing => {}
+        }
+        tc.lcl = outer
+    }
+}
+
+/// `kcConH98Args`, `kcConGADTArgs`
+fn Tc.kc_con_args(mut tc: Tc, is_new: bool, res_kind: Ty, args: ConDeclArgs) fails { Stop } {
+    let kind = arg_exp_kind(is_new, res_kind)
+    for a in tc.s.hs.con_decl_args(args, false) {
+        let _ = tc.tc_check_lhs_type(a.ty, kind)?
+        let _ = tc.tc_mult(a.arrow)?
+    }
+}
+
+/// An argument of a constructor as the source has it, without its bangs.
+@derive(Copy)
+struct ConArg { arrow: HsArrow, ty: HsType, bang: u32 }
+
+/// The arguments of a constructor. Fields that share a type have one each if `each`, else one together.
+fn Tree.con_decl_args(t: Tree, args: ConDeclArgs, each: bool) -> Vec<ConArg> {
+    let all: Vec<ConArg> = []
+    match args {
+        .Prefix { args: l } => for i in 0..l.len { all.push(t.con_arg(t.scaled(t.at(l, i)))) }
+        .Infix { left, right } => {
+            all.push(t.con_arg(t.scaled(left)))
+            all.push(t.con_arg(t.scaled(right)))
+        }
+        .Rec { fields } => for i in 0..fields.len {
+            let f = t.con_decl_field(t.at(fields, i))
+            for _ in 0..if each { f.names.len } else { 1 } { all.push(t.con_arg(HsScaledData { arrow: .One, ty: f.ty })) }
+        }
+    }
+    all
+}
+
+/// `getBangType`, `getBangStrictness`
+fn Tree.con_arg(t: Tree, x: HsScaledData) -> ConArg {
+    match t.type_(x.ty) {
+        .Bang { unpack, strict, ty } => ConArg { arrow: x.arrow, ty, bang: src_bang(unpack, strict) }
+        _ => ConArg { arrow: x.arrow, ty: x.ty, bang: src_bang(.None, .None) }
+    }
+}
+
+/// `getArgExpKind`
+fn arg_exp_kind(is_new: bool, res_kind: Ty) -> ContextKind { if is_new { .Is { kind: res_kind } } else { .Open } }
+
+// ---- Generalising kinds ----
+
+/// A `TcTyCon` while its kind is generalised.
+@derive(Copy)
+struct Generalising { con: TyCon, info: SkolInfo, scoped: fhc.exact.List, res_kind: Ty }
+
+/// `generaliseTyClDecl`: `mono` are the type constructors of one declaration.
+fn Tc.generalise_ty_cl_decl(mut tc: Tc, mono: [TyCon], mut all: Vec<TyCon>) fails { Stop } {
+    let work: Vec<Generalising> = []
+    for con in mono {
+        // `skolemise_tc_tycon`
+        let d = tc.s.tycon(con)
+        match d.details {
+            .Tc { scoped, flavour, .. } => {
+                let info = tc.mk_skolem_info(.TyCon { flavour, name: d.name })
+                let words: Vec<u32> = []
+                for i in 0..scoped.len / 2 {
+                    let (name, tv) = tc.scoped_pair(scoped, i)
+                    words.push(name.id)
+                    words.push(tc.zonk_and_skolemise(info, tv).id)
+                }
+                work.push(Generalising { con, info, scoped: tc.s.add_words(words), res_kind: d.res_kind })
+            }
+            _ => tc.s.panic("generaliseTyClDecl")
+        }
+    }
+    for i in 0..work.len() {
+        // `zonk_tc_tycon`
+        let words: Vec<u32> = []
+        for k in 0..work[i].scoped.len / 2 {
+            let (name, tv) = tc.scoped_pair(work[i].scoped, k)
+            words.push(name.id)
+            words.push(tc.s.zonk_tc_ty_var_to_tc_ty_var(tv).id)
+        }
+        work[i].scoped = tc.s.add_words(words)
+        work[i].res_kind = tc.s.zonk_tc_type(work[i].res_kind)
+    }
+    tc.swizzle_tc_ty_con_bndrs(mut work)?
+    for w in work { all.push(tc.generalise_tc_ty_con(w)?) }
+}
+
+/// `swizzleTcTyConBndrs`: variables get the names that the user gave them.
+fn Tc.swizzle_tc_ty_con_bndrs(mut tc: Tc, mut work: Vec<Generalising>) fails { Stop } {
+    let pairs: Vec<u32> = []
+    let names = fhc.exact.Map64 {}
+    let needed = false
+    for w in work {
+        for k in 0..w.scoped.len / 2 {
+            let (name, tv) = tc.scoped_pair(w.scoped, k)
+            pairs.push(name.id)
+            pairs.push(tv.id)
+            names = tc.s.maps.insert(names, tc.s.unique(tv), name.id)
+            if tc.unique_of(name) != tc.unique_of(tc.s.var_name(tv)) { needed = true }
+        }
+    }
+    if !needed { return }
+    tc.check_duplicate_scoped_pairs(tc.s.add_words(pairs))?
+    for i in 0..work.len() {
+        let words: Vec<u32> = []
+        for k in 0..work[i].scoped.len / 2 {
+            let (name, tv) = tc.scoped_pair(work[i].scoped, k)
+            words.push(name.id)
+            words.push(tc.swizzle_var(names, tv).id)
+        }
+        work[i].scoped = tc.s.add_words(words)
+        work[i].res_kind = tc.swizzle_ty(names, work[i].res_kind)
+    }
+}
+
+/// `swizzle_var`; `names` has the new names by the variables' uniques.
+fn Tc.swizzle_var(mut tc: Tc, names: fhc.exact.Map64, v: Var) -> Var {
+    let name = tc.s.maps.get(names, tc.s.unique(v))
+    let kind = tc.swizzle_ty(names, tc.s.var_type(v))
+    tc.s.set_var_type(if name != 0 { tc.s.set_var_name(v, NameId { id: name }) } else { v }, kind)
+}
+
+/// `swizzle_ty`
+fn Tc.swizzle_ty(mut tc: Tc, names: fhc.exact.Map64, t: Ty) -> Ty {
+    let free = tc.s.ty_co_vars_of_type_list(t)
+    let u = Subst {}
+    for i in 0..free.len {
+        let v = tc.s.var_at(free, i)
+        if !tc.s.is_ty_var(v) { continue }
+        let new = tc.swizzle_var(names, v)
+        if new != v { u = tc.s.extend_tv_subst_with_clone(u, v, new) }
+    }
+    if u.is_empty() { t } else { tc.s.subst_ty_add_in_scope(u, t) }
+}
+
+/// `generaliseTcTyCon`
+fn Tc.generalise_tc_ty_con(mut tc: Tc, w: Generalising) -> TyCon fails { Stop } {
+    let d = tc.s.tycon(w.con)
+    let outer = tc.enter(tc.span_of(d.name))
+    let flavour: TyConFlavour = match d.details { .Tc { flavour, .. } => flavour, _ => .Data }
+    let own: Vec<Var> = []
+    for i in 0..w.scoped.len / 2 { own.push(tc.scoped_pair(w.scoped, i).1) }
+    let spec_req = tc.s.add_vars(own[..])
+    let n_spec = spec_req.len - d.arity
+    let spec = tc.s.scoped_sort(Vars { from: spec_req.from, len: n_spec })
+    let req = Vars { from: spec_req.from + n_spec, len: d.arity }
+
+    let kinds: Vec<Ty> = [w.res_kind]
+    for v in own { kinds.push(tc.s.var_type(v)) }
+    let candidates = tc.candidate_q_ty_vars_of_kinds(tc.s.add_tys(kinds[..]))?
+    let inferred = tc.quantify_ty_vars(w.info, .NonStandard, tc.s.del_candidates(candidates, spec_req))?
+    inferred = tc.s.zonk_tc_ty_vars_to_tc_ty_vars(inferred)
+    spec = tc.s.zonk_tc_ty_vars_to_tc_ty_vars(spec)
+    req = tc.s.zonk_tc_ty_vars_to_tc_ty_vars(req)
+    let res_kind = tc.s.zonk_tc_type(w.res_kind)
+
+    let mentioned = tc.s.candidate_kind_vars(candidates)
+    let all: Vec<Binder> = []
+    for i in 0..inferred.len { all.push(Binder { v: tc.s.var_at(inferred, i), vis: .Inferred }) }
+    for i in 0..spec.len { all.push(Binder { v: tc.s.var_at(spec, i), vis: .Specified }) }
+    for i in 0..req.len {
+        // `mkRequiredTyConBinder`
+        let v = tc.s.var_at(req, i)
+        all.push(Binder { v, vis: if tc.s.in_set(mentioned, v) { .Required } else { .Anon } })
+    }
+    let (extra, last_kind) = tc.eta_expand_alg_ty_con(flavour, w.info, tc.s.add_binders(all[..]), res_kind)
+    for b in extra { all.push(b) }
+    let con = tc.mk_tc_ty_con(d.name, tc.s.add_binders(all[..]), last_kind, tc.name_pairs(tc.s.append_vars(spec, req)), true, flavour)
+    tc.check_ty_con_telescope(con)?
+    tc.leave(outer)
+    con
+}
+
+// ---- The declarations of a group ----
+
+/// The declarations of a group whose types were checked.
+struct TyClWork {
+    /// One for each declaration
+    items: Vec<TyClItem>
+    cons: Vec<OpenCon>
+    /// The equations of closed families
+    branches: Vec<Branch>
+    checks: Vec<EqnValidity>
+    derivs: Vec<DerivInfo>
+    /// Names of type constructors without a kind signature
+    kindless: fhc.exact.Map64
+}
+
+/// A type constructor, what is still to do for it, and its equations in `checks`.
+@derive(Copy)
+struct TyClItem { con: TyCon, todo: Unfinished = .No, checks: u32 = 0, n_checks: u32 = 0 }
+
+/// What a type constructor still needs.
+@derive(Copy)
+enum Unfinished {
+    No
+    Syn { rhs: Ty }
+    /// Of `branches`
+    Closed { ax: NameId, from: u32, len: u32 }
+    /// A data type with constructors in `cons`; `stub` when it is only declared to exist, in an hs-boot file.
+    Data { from: u32, len: u32, is_new: bool, type_data: bool, stub: bool }
+    /// A class with the constructor of its dictionaries in `cons`, and the names of its methods
+    Class { class_: Class, con: u32, methods: fhc.exact.List }
+}
+
+/// A constructor whose types were checked. `d` has what the declaration says. In GADT syntax (`tmpl` isn't 0) that is still to be compared with the type constructor's
+/// parameters: `tmpl` is the type that a constructor without equalities would have, `binders` are its variables. `shared`: it was declared together with the one before.
+@derive(Copy)
+struct OpenCon { con: DataCon, d: DataConData, tmpl: Ty = Ty {}, binders: Binders = Binders {}, shared: bool = false, bangs: Option<fhc.exact.List> = .None }
+
+fn TyClWork.new() -> TyClWork { TyClWork { items: [], cons: [], branches: [], checks: [], derivs: [], kindless: fhc.exact.Map64 {} } }
+
+/// `tcTyClDecls`; `sigs` are kinds and `roles` role annotations, both by the names' uniques.
+fn Tc.tc_ty_cl_decls(mut tc: Tc, decls: Seq<TyClDecl>, sigs: fhc.exact.Map64, roles: fhc.exact.Map64) -> TyClWork fails { Stop } {
+    let work = TyClWork.new()
+    let (cons, kindless) = tc.kc_ty_cl_group(sigs, decls)?
+    work.kindless = kindless
+    tc.begin_ty_cons(cons[..])
+    let outer = tc.lcl
+    tc.extend_kind_env_with_ty_cons(cons[..])
+    for i in 0..decls.len { tc.tc_ty_cl_decl(tc.s.hs.at(decls, i), mut work)? }
+    tc.lcl = outer
+    tc.finish_group(mut work, roles)?
+    work
+}
+
+/// The type constructors that these `TcTyCon`s become. Only their names, kinds and sorts are known.
+fn Tc.begin_ty_cons(mut tc: Tc, cons: [TyCon]) {
+    let new: Vec<(TyCon, TyCon)> = []
+    for con in cons {
+        let name = tc.s.tycons[con.id.to_u64()].name
+        if !tc.is_wired_in(name) { new.push((con, tc.s.tycon_named(name))) }
+    }
+    for (con, real) in new {
+        let d = tc.s.tycon(con)
+        let (z, binders) = tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), d.binders)
+        tc.s.set_header(real, binders, tc.s.map_ty(z, d.res_kind), tc.s.const_roles(binders.len, .Nominal))
+        let flavour: TyConFlavour = match d.details { .Tc { flavour, .. } => flavour, _ => .Data }
+        let none = fhc.exact.List {}
+        tc.s.set_details(real, match flavour {
+            .Class => {
+                // An interface file that was read before may refer to the class already.
+                let known = match tc.s.tycons[real.id.to_u64()].details { .Alg { flavour: .Class { class_, .. }, .. } => class_, _ => tc.s.add_class(d.name, real) }
+                let c = ClassData.unloaded(d.name, real)
+                c.tvs = tc.s.binder_vars(binders)
+                tc.s.classes[known.id.to_u64()] = c
+                .Alg { ctype: CType {}, gadt_syntax: false, stupid_theta: Tys {}, rhs: .Abstract, fields: none, flavour: .Class { class_: known, rep_name: NameId {} } }
+            }
+            .Data | .Newtype => .Alg { ctype: CType {}, gadt_syntax: false, stupid_theta: Tys {}, rhs: .Abstract, fields: none, flavour: .Vanilla { rep_name: NameId {} } }
+            .OpenFamily { data, assoc: _ } => .Family { res_var: NameId {}, flavour: if data { .Data { rep_name: NameId {} } } else { .OpenSyn }, parent: TyCon {}, injective: none }
+            .ClosedTypeFamily => .Family { res_var: NameId {}, flavour: .AbstractClosedSyn, parent: TyCon {}, injective: none }
+            // Asking for a synonym's right side now is a mistake.
+            _ => .Unloaded
+        })
+    }
+}
+
+fn Store.add_class(mut s: Store, name: NameId, tycon: TyCon) -> Class {
+    s.classes.push(ClassData.unloaded(name, tycon))
+    Class { id: (s.classes.len() - 1).to_u32() }
+}
+
+fn Tc.is_wired_in(tc: Tc, n: NameId) -> bool { tc.s.names.names[n.id.to_u64()].sort is .WiredIn }
+
+/// `tcTyClDecl`
+fn Tc.tc_ty_cl_decl(mut tc: Tc, decl: TyClDecl, mut work: TyClWork) fails { Stop } {
+    let name = tc.s.hs.ty_cl_decl_name(decl).id.name()
+    let con = tc.s.tycon_named(name)
+    let node = tc.s.hs.ty_cl_decl(decl)
+    if tc.is_wired_in(name) {
+        // `wiredInDerivInfo`
+        if node is .Data { d } {
+            let scoped = if tc.s.is_prim_tycon(con) { fhc.exact.List {} } else { tc.name_pairs(tc.s.tycon_ty_vars(con)) }
+            work.derivs.push(DerivInfo { rep_tc: con, scoped, clauses: tc.s.hs.data_defn(tc.s.hs.data_decl(d).defn).derivs, what: .Decl { d: decl } })
+        }
+        work.items.push(TyClItem { con })
+        return
+    }
+    let outer = tc.lcl
+    tc.at(tc.s.hs.ty_cl_decl_span(decl))
+    tc.push_ctxt(.Decl { d: decl })
+    // `tcTyClDecl1`
+    match node {
+        .Fam { d } => tc.tc_fam_decl1(TyCon {}, d, mut work)?
+        .Syn { d } => tc.tc_ty_syn_rhs(con, tc.s.hs.syn_decl(d).rhs, mut work)?
+        .Data { d } => tc.tc_data_defn(con, decl, tc.s.hs.data_decl(d).defn, mut work)?
+        .Class { d } => tc.tc_class_decl1(con, d, mut work)?
+        .Missing => {}
+    }
+    tc.lcl = outer
+}
+
+/// `tcTySynRhs`
+fn Tc.tc_ty_syn_rhs(mut tc: Tc, con: TyCon, rhs: HsType, mut work: TyClWork) fails { Stop } {
+    let name = tc.s.tycons[con.id.to_u64()].name
+    let (binders, res_kind) = tc.bind_ty_cl_ty_vars(name)?
+    let info = tc.add_skol_info(.TyCon { flavour: .TypeSynonym, name })
+    let e = tc.begin_level()
+    let ty = tc.tc_check_lhs_type(rhs, .Is { kind: res_kind })?
+    tc.end_level_and_solve(e, info, tc.s.binder_vars(binders))?
+    let candidates = tc.candidate_q_ty_vars_of_type(ty)?
+    tc.do_not_quantify_ty_vars(candidates)?
+    let z = tc.header_env(con)
+    work.items.push(TyClItem { con, todo: .Syn { rhs: tc.s.map_ty(z, ty) } })
+}
+
+/// The environment of the last zonking inside of a declaration: its parameters are those of the type constructor.
+fn Tc.header_env(mut tc: Tc, con: TyCon) -> ZonkEnv { tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), tc.s.tycons[con.id.to_u64()].binders).0 }
+
+// ---- Families ----
+
+/// `tcFamDecl1`; `parent` is the type constructor of the class it is declared in, or 0.
+fn Tc.tc_fam_decl1(mut tc: Tc, parent: TyCon, decl: FamilyDecl, mut work: TyClWork) fails { Stop } {
+    let f = tc.s.hs.family_decl(decl)
+    let name = f.name.id.name()
+    let con = tc.s.tycon_named(name)
+    let outer = tc.lcl
+    let res_var = match tc.s.hs.family_result(f.result) { .TyVar { bndr } => tc.s.hs.ty_var_bndr(bndr).v.id.name(), _ => NameId {} }
+    match f.info {
+        .Data => {
+            let (binders, res_kind) = tc.bind_ty_cl_ty_vars_and_zonk(name)?
+            tc.check_fam_flag()?
+            tc.check_data_kind_sig(.DataFamily, res_kind)?
+            let rep_name = tc.bind_ty_con_rep_name(name)
+            let injective: Vec<u32> = []
+            for _ in 0..binders.len { injective.push(1) }
+            tc.s.set_details(con, .Family { res_var, flavour: .Data { rep_name }, parent, injective: tc.s.add_words(injective) })
+            work.items.push(TyClItem { con })
+        }
+        .OpenType => {
+            let (binders, _) = tc.bind_ty_cl_ty_vars_and_zonk(name)?
+            tc.check_fam_flag()?
+            let injective = tc.tc_injectivity(binders, f.injectivity)?
+            tc.check_result_sig_flag(f.result)?
+            tc.s.set_details(con, .Family { res_var, flavour: .OpenSyn, parent, injective })
+            work.items.push(TyClItem { con })
+        }
+        .ClosedType { equations } => {
+            let (binders, res_kind) = tc.bind_ty_cl_ty_vars_and_zonk(name)?
+            let injective = tc.tc_injectivity(binders, f.injectivity)?
+            tc.lcl = outer
+            tc.check_fam_flag()?
+            tc.check_result_sig_flag(f.result)?
+            let item = TyClItem { con, checks: work.checks.len().to_u32() }
+            let flavour: FamFlavour = .AbstractClosedSyn
+            if equations.given() {
+                // Its equations are checked with a type constructor that can't be reduced.
+                let fam = tc.mk_tc_ty_con(name, binders, res_kind, fhc.exact.List {}, false, .ClosedTypeFamily)
+                let from = work.branches.len().to_u32()
+                for i in 0..equations.len {
+                    let (branch, check) = tc.tc_ty_fam_inst_eqn(fam, AssocInst {}, tc.s.hs.ty_fam_eqn_span(tc.s.hs.at(equations, i)), tc.s.hs.at(equations, i))?
+                    work.branches.push(branch)
+                    work.checks.push(check)
+                }
+                item.n_checks = equations.len
+                let ax_name = tc.new_fam_inst_axiom_name(f.name, [])
+                flavour = .ClosedSyn { ax: if equations.len == 0 { Axiom {} } else { tc.s.axiom_named(ax_name) } }
+                if equations.len > 0 { item.todo = .Closed { ax: ax_name, from, len: equations.len } }
+            }
+            tc.s.set_details(con, .Family { res_var, flavour, parent, injective })
+            work.items.push(item)
+        }
+    }
+    tc.lcl = outer
+}
+
+/// `checkFamFlag`
+fn Tc.check_fam_flag(tc: Tc) fails { Stop } { if !tc.xopt(.TypeFamilies) { fail tc.err("TcRnTyFamsDisabled") } }
+
+/// `checkResultSigFlag`
+fn Tc.check_result_sig_flag(tc: Tc, result: FamilyResult) fails { Stop } {
+    if tc.s.hs.family_result(result) is .TyVar { .. } && !tc.xopt(.TypeFamilyDependencies) { fail tc.err("TcRnTyFamResultDisabled") }
+}
+
+/// `tcInjectivity`: a word for each parameter, or none if the family isn't injective.
+fn Tc.tc_injectivity(mut tc: Tc, binders: Binders, ann: Injectivity) -> fhc.exact.List fails { Stop } {
+    if ann.id == 0 { return fhc.exact.List {} }
+    let outer = tc.enter(tc.s.hs.injectivity_span(ann))
+    if !tc.xopt(.TypeFamilyDependencies) { fail tc.err("TcRnTyFamDepsDisabled") }
+    let args = tc.s.hs.injectivity(ann).args
+    let tvs: Vec<Var> = []
+    for i in 0..args.len { tvs.push(tc.tc_lookup_ty_var(tc.s.hs.at(args, i).id.name())?) }
+    let zonked = tc.s.zonk_tc_ty_vars_to_tc_ty_vars(tc.s.add_vars(tvs[..]))
+    let all = tc.s.close_over_kinds(tc.s.var_set(zonked))
+    let words: Vec<u32> = []
+    for i in 0..binders.len { words.push(if tc.s.in_set(all, tc.s.binder_at(binders, i).v) { 1 } else { 0 }) }
+    tc.leave(outer)
+    tc.s.add_words(words)
+}
+
+/// `newTyConRepName` where the type constructor or data constructor is declared: `$tcT`, `$tc'C`.
+fn Tc.bind_ty_con_rep_name(mut tc: Tc, name: NameId) -> NameId {
+    let occ = tc.occ_of(name)
+    let text: Vec<u8> = []
+    text.push_str(if occ.space is .Data { "$$tc'" } else { "$$tc" })
+    text.push_bytes(tc.name_text(name))
+    // `tyConRepModOcc`: `GHC.Prim` has no code of its own.
+    tc.new_global_binder(tc.gbl.module_, OccName { space: .Var, text: Str { id: tc.s.names.str(text) } }, Span {})
+}
+
+/// `newImplicitBinderLoc`: the name of something that comes with the declaration of `base`: `prefix` before its text.
+fn Tc.bind_implicit(mut tc: Tc, base: NameId, space: fhc.exact.Space, prefix: str, span: Span) -> NameId {
+    let text: Vec<u8> = []
+    text.push_str(prefix)
+    text.push_bytes(tc.name_text(base))
+    tc.new_global_binder(tc.gbl.module_, OccName { space, text: Str { id: tc.s.names.str(text) } }, span)
+}
+
+// ---- Equations of families ----
+
+/// `kcTyFamInstEqn`
+fn Tc.kc_ty_fam_inst_eqn(mut tc: Tc, fam: TyCon, eqn: TyFamEqn) fails { Stop } {
+    let outer = tc.lcl
+    tc.at(tc.s.hs.ty_fam_eqn_span(eqn))
+    let x = tc.s.hs.ty_fam_eqn(eqn)
+    tc.check_ty_fam_inst_eqn(fam, x)?
+    let _ = tc.bind_outer_fam_eqn_tk_bndrs_q_tv(x.outer)?
+    let (_, kind) = tc.tc_fam_ty_pats(fam, x.pats)?
+    let _ = tc.tc_check_lhs_type(x.rhs, .Is { kind })?
+    tc.lcl = outer
+}
+
+/// `tcTyFamInstEqn`; `span` is the equation's place, for an instance that of the family's name.
+pub fn Tc.tc_ty_fam_inst_eqn(mut tc: Tc, fam: TyCon, assoc: AssocInst, span: Span, eqn: TyFamEqn) -> (Branch, EqnValidity) fails { Stop } {
+    let outer = tc.enter(span)
+    let x = tc.s.hs.ty_fam_eqn(eqn)
+    tc.check_ty_fam_inst_eqn(fam, x)?
+    let check = tc.tc_ty_fam_inst_eqn_guts(fam, assoc, x)?
+    let branch = tc.s.mk_co_ax_branch(check.qtvs, Vars {}, Vars {}, check.pats, check.rhs, tc.s.const_roles(check.qtvs.len, .Nominal), span)
+    tc.leave(outer)
+    (branch, check)
+}
+
+/// `checkTyFamInstEqn`: whether an equation is one of this family, with as many patterns as it has visible parameters.
+fn Tc.check_ty_fam_inst_eqn(mut tc: Tc, fam: TyCon, x: TyFamEqnData) fails { Stop } {
+    if tc.unique_of(x.tycon.id.name()) != tc.s.tycon_unique(fam) { fail tc.err("TcRnIllegalInstance: TyFamNameMismatch") }
+    tc.check_fam_arity(fam, x.pats)?
+}
+
+/// Whether there are as many visible patterns as the family has visible parameters (`tyConVisibleTyVars`, `numVisibleArgs`).
+pub fn Tc.check_fam_arity(mut tc: Tc, fam: TyCon, pats: Seq<HsTypeArg>) fails { Stop } {
+    let binders = tc.s.tycon(fam).binders
+    let wants = 0u32
+    for i in 0..binders.len { if !tc.s.binder_at(binders, i).is_invisible_ty_con_binder() { wants += 1 } }
+    let has = 0u32
+    for i in 0..pats.len { if tc.s.hs.type_arg(tc.s.hs.at(pats, i)) is .Val { .. } { has += 1 } }
+    if wants != has { fail tc.err("TcRnIllegalInstance: FamilyArityMismatch") }
+}
+
+/// `tcTyFamInstEqnGuts`: the variables, patterns and right side of an equation, zonked for the last time.
+pub fn Tc.tc_ty_fam_inst_eqn_guts(mut tc: Tc, fam: TyCon, assoc: AssocInst, x: TyFamEqnData) -> EqnValidity fails { Stop } {
+    let span = tc.lcl.span
+    let info = tc.mk_skolem_info(.FamInst)
+    let e = tc.begin_level()
+    let bound = tc.bind_outer_fam_eqn_tk_bndrs(info, x.outer)?
+    let (lhs, rhs_kind) = tc.tc_fam_ty_pats(fam, x.pats)?
+    tc.add_consistency_constraints(assoc, lhs)
+    let rhs = tc.tc_check_lhs_type(x.rhs, .Is { kind: rhs_kind })?
+    let wanted = tc.end_solved_level(e)?
+
+    let outer_tvs = tc.s.binder_vars(tc.scoped_sort_outer(bound).binders)
+    tc.check_fam_telescope(e.level(), x.outer, outer_tvs)
+    let candidates = tc.candidate_q_ty_vars_with_binders(outer_tvs, lhs)?
+    let qtvs = tc.quantify_ty_vars(info, .TryNot, candidates)?
+    let all = tc.s.scoped_sort(tc.s.append_vars(qtvs, outer_tvs))
+    tc.report_unsolved_equalities(info, all, e.level(), wanted)?
+    let left = tc.candidate_q_ty_vars_of_type(rhs)?
+    tc.do_not_quantify_ty_vars(left)?
+
+    let (z, tvs) = tc.s.zonk_ty_bndrs(ZonkEnv.new(.No), all)
+    let last_lhs = tc.s.map_ty(z, lhs)
+    let last_rhs = tc.s.map_ty(z, rhs)
+    EqnValidity { loc: span, qtvs: tvs, non_user: tc.s.var_set(qtvs), pats: tc.unravel_fam_inst_pats(last_lhs), rhs: last_rhs }
+}
+
+/// `checkFamTelescope`
+pub fn Tc.check_fam_telescope(mut tc: Tc, level: u32, outer: OuterBndrs, tvs: Vars) {
+    match outer {
+        .Explicit { bndrs } => if bndrs.len > 0 {
+            let info = tc.mk_skolem_info(.ForAll)
+            let first = tc.s.hs.ty_var_bndr_span(tc.s.hs.at(bndrs, 0))
+            let last = tc.s.hs.ty_var_bndr_span(tc.s.hs.at(bndrs, bndrs.len - 1))
+            let saved = tc.enter(tc.combine_spans(first, last))
+            tc.emit_residual_tv_constraint(info, tvs, level, Wanted {})
+            tc.leave(saved)
+        }
+        .Implicit { .. } => {}
+    }
+}
+
+/// `unravelFamInstPats`
+pub fn Tc.unravel_fam_inst_pats(mut tc: Tc, t: Ty) -> Tys {
+    match tc.s.tc_split_ty_con_app(t) {
+        .Some((_, pats)) => pats
+        .None => {
+            tc.s.panic("unravelFamInstPats")
+            Tys {}
+        }
+    }
+}
+
+/// `addConsistencyConstraints`: the patterns of an associated family are the types of the class instance, where both have the same parameter.
+pub fn Tc.add_consistency_constraints(mut tc: Tc, assoc: AssocInst, fam_app: Ty) {
+    if assoc.class_.id == 0 { return }
+    match tc.s.tc_split_ty_con_app(fam_app) {
+        .Some((fam, pats)) => {
+            let tvs = tc.s.tycon_ty_vars(fam)
+            let of_class: Vec<Ty> = []
+            let of_fam: Vec<Ty> = []
+            for i in 0..std.num.min(tvs.len, pats.len) {
+                let ty = tc.s.lookup_ty_var(assoc.inst_env, tc.s.var_at(tvs, i))
+                if ty.id != 0 {
+                    of_class.push(ty)
+                    of_fam.push(tc.s.ty_at(pats, i))
+                }
+            }
+            tc.emit_wanted_eqs(tc.add_origin(.AssocFamPat), tc.s.add_tys(of_class[..]), tc.s.add_tys(of_fam[..]))
+        }
+        .None => {}
+    }
+}
+
+// ---- Data types ----
+
+/// `tcDataDefn`
+fn Tc.tc_data_defn(mut tc: Tc, con: TyCon, decl: TyClDecl, defn: HsDataDefn, mut work: TyClWork) fails { Stop } {
+    let name = tc.s.tycons[con.id.to_u64()].name
+    let x = tc.s.hs.data_defn(defn)
+    let (cons, is_new, type_data) = tc.s.hs.defn_cons(defn)
+    let (binders, res_kind) = tc.bind_ty_cl_ty_vars(name)?
+    let gadt_syntax = tc.data_decl_checks(x.ctxt, cons[..])?
+    tc.check_data_kind_sig(if is_new { .Newtype } else { .Data }, res_kind)?
+    let info = tc.add_skol_info(.TyCon { flavour: if is_new { .Newtype } else { .Data }, name })
+    let e = tc.begin_level()
+    let theta = tc.tc_hs_context(TyMode {}, x.ctxt)?
+    tc.end_level_and_solve(e, info, tc.s.binder_vars(binders))?
+    let candidates = tc.candidate_q_ty_vars_of_types(theta)?
+    tc.do_not_quantify_ty_vars(candidates)?
+    if x.kind.id != 0 && !tc.xopt(.KindSignatures) { fail tc.err("TcRnKindSignaturesDisabled") }
+
+    let stupid_theta = tc.s.map_tys(tc.header_env(con), theta)
+    let own = tc.s.tycons[con.id.to_u64()].binders
+    let parent = ConParent { rep: con, binders, last_binders: own, res_kind: tc.s.tycons[con.id.to_u64()].res_kind, is_new }
+    let from = work.cons.len().to_u32()
+    tc.tc_con_decls(parent, cons[..], mut work)?
+    let len = work.cons.len().to_u32() - from
+    if is_new {
+        if len != 1 { fail tc.err("TcRnMultipleConForNewtype") }
+        let _ = tc.bind_implicit(name, .TcCls, "N:", tc.span_of(name))
+    }
+    let rep_name = tc.bind_ty_con_rep_name(name)
+    let flavour: AlgFlavour = .Vanilla { rep_name }
+    tc.s.set_details(con, .Alg { ctype: x.ctype, gadt_syntax, stupid_theta, rhs: .Abstract, fields: fhc.exact.List {}, flavour })
+    work.items.push(TyClItem { con, todo: .Data { from, len, is_new, type_data, stub: tc.gbl.is_boot && len == 0 } })
+    work.derivs.push(DerivInfo { rep_tc: con, scoped: tc.name_pairs(tc.s.binder_vars(binders)), clauses: x.derivs, what: .Decl { d: decl } })
+}
+
+/// `dataDeclChecks`: whether it is written in GADT syntax.
+pub fn Tc.data_decl_checks(mut tc: Tc, ctxt: Seq<HsType>, cons: [ConDecl]) -> bool fails { Stop } {
+    let gadt_syntax = false
+    for con in cons { if tc.s.hs.con_decl(con) is .Gadt { .. } { gadt_syntax = true } }
+    if gadt_syntax && !tc.xopt(.GADTSyntax) { fail tc.err("TcRnGADTsDisabled") }
+    if gadt_syntax && ctxt.len > 0 { fail tc.err("TcRnGADTDataContext") }
+    if cons.len() == 0 && !tc.xopt(.EmptyDataDecls) && !tc.gbl.is_boot { fail tc.err("TcRnEmptyDataDeclsDisabled") }
+    gadt_syntax
+}
+
+// ---- Constructors ----
+
+/// What `tcConDecls` is told about the type that the constructors belong to.
+@derive(Copy)
+struct ConParent {
+    rep: TyCon
+    /// Of the `TcTyCon`: skolems that are in scope
+    binders: Binders
+    /// The same, zonked for the last time
+    last_binders: Binders
+    res_kind: Ty
+    is_new: bool
+    /// `DDataInstance`: the type as the instance has it (zonked in `last_header`), or 0
+    header: Ty = Ty {}
+    last_header: Ty = Ty {}
+}
+
+/// `mkDDHeaderTy`
+fn Tc.dd_header_ty(mut tc: Tc, p: ConParent) -> Ty {
+    if p.last_header.id != 0 { p.last_header } else { tc.s.mk_ty_con_app(p.rep, tc.s.mk_ty_var_tys(tc.s.binder_vars(p.last_binders))) }
+}
+
+/// `tcConDecls`: adds the constructors to `work`.
+fn Tc.tc_con_decls(mut tc: Tc, p: ConParent, cons: [ConDecl], mut work: TyClWork) fails { Stop } {
+    let z = tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), p.last_binders).0
+    let first = work.cons.len()
+    for con in cons {
+        let outer = tc.enter(tc.s.hs.con_decl_span(con))
+        let had = work.cons.len()
+        match tc.s.hs.con_decl(con) {
+            .H98 { d } => tc.tc_h98_con_decl(p, z, tc.s.hs.h98_con_decl(d), mut work)?
+            .Gadt { d } => tc.tc_gadt_con_decl(p, tc.s.hs.gadt_con_decl(d), mut work)?
+            .Missing => {}
+        }
+        for i in had..work.cons.len() { work.cons[i].d.tag = (i - first).to_u32() + 1 }
+        tc.leave(outer)
+    }
+}
+
+/// The types of a constructor's arguments, and their bangs.
+struct ConArgTys { tys: Vec<Ty>, mults: Vec<Ty>, bangs: Vec<u32> }
+
+/// `tcConH98Args`, `tcConGADTArgs`
+fn Tc.tc_con_args(mut tc: Tc, kind: ContextKind, args: ConDeclArgs) -> ConArgTys fails { Stop } {
+    let out = ConArgTys { tys: [], mults: [], bangs: [] }
+    for a in tc.s.hs.con_decl_args(args, true) {
+        // `tcConArg`
+        out.tys.push(tc.tc_check_lhs_type(a.ty, kind)?)
+        // `tcDataConMult`: an ordinary arrow in a constructor is linear, unless `LinearTypes` says that arrows are as written.
+        out.mults.push(if a.arrow is .Many && !tc.xopt(.LinearTypes) { tc.s.wired.one_ty } else { tc.tc_mult(a.arrow)? })
+        out.bangs.push(a.bang)
+    }
+    out
+}
+
+/// A function type with these arguments (`tcMkScaledFunTys`), below a context (`tcMkPhiTy`).
+fn Tc.con_sig_type(mut tc: Tc, ctxt: Tys, args: ConArgTys, res: Ty) -> Ty {
+    let t = tc.s.tc_mk_scaled_fun_tys(tc.s.add_tys(args.mults[..]), tc.s.add_tys(args.tys[..]), res)
+    tc.s.tc_mk_phi_ty(ctxt, t, false)
+}
+
+/// `tcConDecl`, for Haskell 98 syntax. `z` knows the parameters of the type.
+fn Tc.tc_h98_con_decl(mut tc: Tc, p: ConParent, z: ZonkEnv, x: H98ConDeclData, mut work: TyClWork) fails { Stop } {
+    let name = x.name.id.name()
+    let info = tc.mk_skolem_info(.ForAll)
+    let e = tc.begin_level()
+    let scope = tc.begin_explicit_tk_bndrs(info, x.ex_tvs)?
+    let ctxt = tc.tc_hs_context(TyMode {}, x.ctxt)?
+    let args = tc.tc_con_args(arg_exp_kind(p.is_new, p.res_kind), x.args)?
+    let fields = tc.lookup_constructor_fields(name)
+    let ex_binders = tc.flagged_binders(tc.end_explicit_tk_bndrs(scope), x.ex_tvs)
+    let wanted = tc.end_solved_level(e)?
+
+    let tc_tvs = tc.s.binder_vars(p.binders)
+    let sig = tc.s.mk_for_all_tys(ex_binders, tc.con_sig_type(ctxt, args, tc.s.mk_ty_con_ty(tc.s.tuple_tycon(.Boxed, 0))))
+    let kvs = tc.kind_generalize_all(info, tc.s.mk_flagged_for_all_tys(tc_tvs, .Specified, sig))?
+    tc.report_unsolved_equalities(info, tc.s.append_vars(tc_tvs, kvs), e.level(), wanted)?
+
+    let (z1, last_kvs) = tc.s.zonk_ty_bndrs(z, kvs)
+    let (z2, last_ex) = tc.s.zonk_ty_var_binders(z1, ex_binders)
+    let d = DataConData.unloaded(name)
+    d.orig_args = tc.s.map_tys(z2, tc.s.add_tys(args.tys[..]))
+    d.orig_mults = tc.s.map_tys(z2, tc.s.add_tys(args.mults[..]))
+    d.other_theta = tc.s.map_tys(z2, ctxt)
+    let user: Vec<Binder> = []
+    for i in 0..p.last_binders.len {
+        // `tyConInvisTVBinders`
+        let b = tc.s.binder_at(p.last_binders, i)
+        user.push(Binder { v: b.v, vis: if b.vis is .Inferred { .Inferred } else { .Specified } })
+    }
+    for i in 0..last_kvs.len { user.push(Binder { v: tc.s.var_at(last_kvs, i), vis: .Inferred }) }
+    for i in 0..last_ex.len { user.push(tc.s.binder_at(last_ex, i)) }
+    d.univ_tvs = tc.s.binder_vars(p.last_binders)
+    d.ex_tcvs = tc.s.append_vars(last_kvs, tc.s.binder_vars(last_ex))
+    d.user_tv_binders = tc.s.add_binders(user[..])
+    d.orig_res = tc.dd_header_ty(p)
+    d.src_bangs = tc.s.add_words(args.bangs)
+    d.fields = fields
+    d.infix = x.args is .Infix { .. }
+    d.rep_tycon = p.rep
+    tc.bind_con_names(name)
+    work.cons.push(OpenCon { con: tc.s.datacon_named(name), d })
+}
+
+/// The names that come with a constructor: `newTyConRepName`, and those that `buildDataCon` makes.
+fn Tc.bind_con_names(mut tc: Tc, name: NameId) {
+    let _ = tc.bind_ty_con_rep_name(name)
+    let _ = tc.bind_implicit(name, .Var, "$$W", tc.span_of(name))
+    let _ = tc.bind_implicit(name, .Var, "", tc.span_of(name))
+}
+
+/// `tcConDecl`, for GADT syntax
+fn Tc.tc_gadt_con_decl(mut tc: Tc, p: ConParent, x: GadtConDeclData, mut work: TyClWork) fails { Stop } {
+    let first = tc.s.hs.at(x.names, 0).id.name()
+    let info = tc.mk_skolem_info(.DataCon { name: first })
+    let e = tc.begin_level()
+    let scope = tc.begin_outer_tk_bndrs(info, x.outer)?
+    let ctxt = tc.tc_hs_context(TyMode {}, x.ctxt)?
+    let (res, res_kind) = tc.tc_infer_lhs_type_kind(x.res)?
+    if p.header.id != 0 {
+        // The result has the form of the instance's head.
+        let (u, _) = tc.new_meta_ty_vars(tc.s.binder_vars(p.binders))
+        let _ = tc.unify_type(.None, res, tc.s.subst_ty(u, p.header))
+    }
+    let args = tc.tc_con_args(arg_exp_kind(p.is_new, res_kind), x.args)?
+    let fields = tc.lookup_constructor_fields(first)
+    let bound = tc.end_outer_tk_bndrs(scope)
+    let wanted = tc.end_solved_level(e)?
+
+    let outer_binders = tc.scoped_sort_outer(bound).binders
+    let tkvs = tc.kind_generalize_all(info, tc.s.mk_for_all_tys(outer_binders, tc.con_sig_type(ctxt, args, res)))?
+    tc.report_unsolved_equalities(info, tkvs, e.level(), wanted)?
+    let all: Vec<Binder> = []
+    for i in 0..tkvs.len { all.push(Binder { v: tc.s.var_at(tkvs, i), vis: .Inferred }) }
+    for i in 0..outer_binders.len { all.push(tc.s.binder_at(outer_binders, i)) }
+    let (z, binders) = tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), tc.s.add_binders(all[..]))
+    let d = DataConData.unloaded(first)
+    d.orig_args = tc.s.map_tys(z, tc.s.add_tys(args.tys[..]))
+    d.orig_mults = tc.s.map_tys(z, tc.s.add_tys(args.mults[..]))
+    d.other_theta = tc.s.map_tys(z, ctxt)
+    d.orig_res = tc.s.map_ty(z, res)
+    d.user_tv_binders = binders
+    d.src_bangs = tc.s.add_words(args.bangs)
+    d.fields = fields
+    d.rep_tycon = p.rep
+    let tmpl = tc.dd_header_ty(p)
+    for i in 0..x.names.len {
+        let name = tc.s.hs.at(x.names, i).id.name()
+        d.name = name
+        // `tcConIsInfixGADT`: an operator with a fixity declaration here
+        d.infix = x.args is .Prefix { args: l } && l.len == 2 && tc.is_sym_occ(tc.occ_of(name)) && tc.s.maps.has(tc.rn.fix_env, tc.unique_of(name))
+        tc.bind_con_names(name)
+        work.cons.push(OpenCon { con: tc.s.datacon_named(name), d, tmpl, binders: p.last_binders, shared: i > 0 })
+    }
+}

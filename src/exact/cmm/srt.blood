@@ -1,0 +1,779 @@
+/// Finds out which top-level closures each piece of code keeps alive, and builds the static reference tables that tell
+/// the garbage collector.
+///
+/// Ported from GHC.Cmm.Info.Build, `mkStaticClosureFields` in GHC.StgToCmm.Heap and the order of labels in
+/// GHC.Cmm.CLabel. Note [SRTs] in the first explains all of it.
+///
+/// A CAF is a top-level thunk, and what refers to one, perhaps through others, is CAFfy. A `CAFfyLabel` is here the id
+/// of a closure's label; for a return point, which has no closure, it is that of its info table.
+namespace fhc.exact.cmm
+
+/// `mAX_SRT_SIZE`
+const MAX_SRT_SIZE: u64 = 16
+
+/// In `Srts.closures`: the label has nothing to do with CAFs.
+const NOT_CAFFY: u32 = std.u32.MAX
+
+/// An info table or a piece of static data.
+@derive(Copy)
+struct Labelled {
+    /// The index of the info table in `Group.infos`, or `NO_INFO` for data.
+    info: u32
+    /// Its `CAFfyLabel`. 0 for thunks and raw data, which `getLabelledBlocks` leaves out.
+    label: u32
+    /// What it refers to: a range of `Srts.cafs`.
+    cafs: fhc.exact.List
+    /// For the entry of a static function, the label of its closure. For data, its own label.
+    fun: Label
+    raw: bool = false
+}
+
+const NO_INFO: u32 = std.u32.MAX
+
+/// `ModuleSRTInfo`, and memory for one group at a time.
+pub struct Srts {
+    /// The module, an index into `Names.modules`.
+    pub module_: u32
+    /// `-fexternal-dynamic-refs`: other modules may be in another library.
+    pub external: bool
+
+    /// `moduleSRTMap`, by `CAFfyLabel`: 0 if there is no entry, 1 if it refers to no CAFs, otherwise 2 more than the
+    /// `SRTEntry` that stands for it.
+    priv map: Vec<u32>
+    /// `mkCAFfyLabel` for each label, 0 before it is known.
+    priv closures: Vec<u32>
+    /// The labels that are an `SRTEntry` somewhere. An entry is named by its place here.
+    priv entries: Vec<Label>
+    /// The entry of each label, or 0.
+    priv entry_of: Vec<u32>
+    /// `flatSRTs`: for each entry the set of all entries below it, as a bit set in `sets`.
+    priv flat: Vec<fhc.exact.List>
+    priv sets: Vec<u64>
+    /// `dedupSRTs`
+    priv dedup: Map<Vec<u32>, u32>
+
+    /// The group's data, and its procedures' info tables.
+    priv data: Vec<Labelled>
+    priv tables: Vec<Labelled>
+    /// The top-level thunks: the `CAFfyLabel` is that of the procedure.
+    priv thunks: Vec<Labelled>
+    priv cafs: Vec<u32>
+    /// `static_data_env`, by label: whether the group declares the data.
+    priv is_data: Vec<bool>
+    /// The place of a `CAFfyLabel` among the group's `Labelled`, plus 1.
+    priv node_of: Vec<u32>
+    /// Numbers each search for duplicates.
+    priv stamp: u32
+    priv stamped: Vec<u32>
+    /// For each block, the labels its code refers to: ranges of `refs`.
+    priv block_refs: Vec<fhc.exact.List>
+    priv refs: Vec<u32>
+    priv seen_by: Vec<u32>
+    priv stack: Vec<u32>
+    priv graph: fhc.exact.Digraph
+    priv below: Vec<u64>
+    priv resolved: Vec<u32>
+    priv filtered: Vec<u32>
+    priv entry_stamp: Vec<u32>
+    /// For each info table that is a static function's with its SRT in its closure: a range of `payloads`, plus 1.
+    priv fun_srts: Vec<FunSrt>
+    priv payloads: Vec<Label>
+
+    /// Whether the group has strings without numbers.
+    priv has_strings: bool
+    /// Those in its code, in the order in which `cafAnal` gets to them.
+    priv strings: Vec<u64>
+    /// Whether GHC hasn't analysed the code yet, and whether it hasn't sorted the data by label.
+    priv code_waits: bool
+    priv data_waits: bool
+}
+
+/// The entries that go into the closure of the static function whose entry has the info table `info`.
+@derive(Copy)
+struct FunSrt { info: u32, payload: fhc.exact.List }
+
+/// `emptySRT`
+pub fn Srts.new(module_: u32, external: bool) -> Srts {
+    let s = Srts {
+        module_, external, map: [], closures: [], entries: [], entry_of: [], flat: [], sets: [], dedup: Map.new(), data: []
+        tables: [], thunks: [], cafs: [], is_data: [], node_of: [], stamp: 0, stamped: [], block_refs: [], refs: [], seen_by: []
+        stack: [], graph: fhc.exact.Digraph.new(), below: [], resolved: [], filtered: [], entry_stamp: [], fun_srts: [], payloads: []
+        has_strings: false, strings: [], code_waits: false, data_waits: false
+    }
+    s.entries.push(Label {})
+    s.flat.push(fhc.exact.List {})
+    s.entry_stamp.push(0)
+    s
+}
+
+/// Make room for labels made since the last time.
+priv fn Srts.cover(mut s: Srts, labels: Labels) {
+    let n = labels.items.len()
+    while s.map.len() < n {
+        s.map.push(0)
+        s.closures.push(0)
+        s.entry_of.push(0)
+        s.is_data.push(false)
+        s.node_of.push(0)
+        s.stamped.push(0)
+    }
+}
+
+/// `mkCAFfyLabel`, whether or not the label is CAFfy.
+priv fn Srts.closure_label(mut s: Srts, mut labels: Labels, label: Label) -> u32 {
+    let closure = match labels.info(label) {
+        .Id { name, caf, part } => if part is .Closure { label } else { labels.of(.Id { name, caf, part: .Closure }) }
+        .Cmm { unit, extern_, text, part } => {
+            if part is .Closure { label } else { labels.of(.Cmm { unit, extern_, text, part: .Closure }) }
+        }
+        _ => label
+    }
+    s.cover(labels)
+    closure.id
+}
+
+/// `addCafLabel`: the `CAFfyLabel` of a label in code or data, or `NOT_CAFFY`.
+priv fn Srts.caffy(mut s: Srts, mut labels: Labels, label: Label) -> u32 {
+    if label.id.to_u64() >= s.closures.len() { s.cover(labels) }
+    let known = s.closures[label.id.to_u64()]
+    if known != 0 { return known }
+    let found = NOT_CAFFY
+    let info = labels.info(label)
+    if info is .Id { caf, .. } { if caf { found = s.closure_label(mut labels, label) } }
+    if fhc.exact.is_later(unique_in(info)) { s.has_strings = true }
+    s.closures[label.id.to_u64()] = found
+    found
+}
+
+/// Forget the last group.
+pub fn Srts.start_group(mut s: Srts) {
+    s.data.clear()
+    s.tables.clear()
+    s.thunks.clear()
+    s.cafs.clear()
+    s.fun_srts.clear()
+    s.payloads.clear()
+    s.has_strings = false
+    s.strings.clear()
+}
+
+/// Whether `label` is new in the search `s.stamp`.
+priv fn Srts.is_new(mut s: Srts, label: u32) -> bool {
+    if s.stamped[label.to_u64()] == s.stamp { return false }
+    s.stamped[label.to_u64()] = s.stamp
+    true
+}
+
+// ---- CAF analysis ----
+
+/// `cafAnalData`, for all data of the group.
+pub fn Srts.add_data(mut s: Srts, mut labels: Labels, g: Group, statics: Statics) {
+    match statics {
+        .Raw { label, .. } => {
+            s.cover(labels)
+            s.is_data[label.id.to_u64()] = true
+            s.data.push(Labelled { info: NO_INFO, label: 0, cafs: fhc.exact.List {}, fun: label, raw: true })
+        }
+        .Closure { label, info, payload, .. } => {
+            let own = s.closure_label(mut labels, label)
+            s.is_data[label.id.to_u64()] = true
+            s.stamp += 1
+            let from = s.cafs.len().to_u32()
+            for i in payload.from..payload.from + payload.len { s.add_literal(mut labels, g.lits[i.to_u64()]) }
+            let cafs = fhc.exact.List { from, len: s.cafs.len().to_u32() - from }
+            if g.is_thunk(info.rep) { own = 0 }
+            s.data.push(Labelled { info: NO_INFO, label: own, cafs, fun: label })
+        }
+    }
+}
+
+/// Add the labels in a literal to `cafs`.
+priv fn Srts.add_literal(mut s: Srts, mut labels: Labels, lit: Lit) {
+    match lit {
+        .Label { label } | .LabelOff { label, .. } => s.add_caf(mut labels, label)
+        .LabelDiffOff { label, minus, .. } => {
+            s.add_caf(mut labels, label)
+            s.add_caf(mut labels, minus)
+        }
+        _ => {}
+    }
+}
+
+priv fn Srts.add_caf(mut s: Srts, mut labels: Labels, label: Label) {
+    let c = s.caffy(mut labels, label)
+    if c != NOT_CAFFY && s.is_new(c) { s.cafs.push(c) }
+}
+
+/// Add the labels in an expression to `cafs`.
+priv fn Srts.add_expr(mut s: Srts, mut labels: Labels, g: Group, e: u32) {
+    match g.at(e) {
+        .Lit { lit } => s.add_literal(mut labels, lit)
+        .Load { addr, .. } => s.add_expr(mut labels, g, addr)
+        .MachOp { args, .. } => s.add_exprs(mut labels, g, args)
+        _ => {}
+    }
+}
+
+priv fn Srts.add_exprs(mut s: Srts, mut labels: Labels, g: Group, l: fhc.exact.List) {
+    for i in l.from..l.from + l.len { s.add_expr(mut labels, g, g.words[i.to_u64()]) }
+}
+
+priv fn Srts.add_target(mut s: Srts, mut labels: Labels, g: Group, target: u32) {
+    if g.targets[target.to_u64()] is .Foreign { fun, .. } { s.add_expr(mut labels, g, fun) }
+}
+
+/// `cafsInNode` for all of a block.
+priv fn Srts.add_block(mut s: Srts, mut labels: Labels, g: Group, middle: fhc.exact.List, last: Last) {
+    for i in middle.from..middle.from + middle.len {
+        match g.nodes[i.to_u64()] {
+            .Assign { value, .. } => s.add_expr(mut labels, g, value)
+            .Store { addr, value, .. } => {
+                s.add_expr(mut labels, g, addr)
+                s.add_expr(mut labels, g, value)
+            }
+            .UnsafeCall { target, args, .. } => {
+                s.add_target(mut labels, g, target)
+                s.add_exprs(mut labels, g, args)
+            }
+            _ => {}
+        }
+    }
+    match last {
+        .Branch { .. } => {}
+        .CondBranch { cond, .. } => s.add_expr(mut labels, g, cond)
+        .Switch { on, .. } => s.add_expr(mut labels, g, on)
+        .Call { target, .. } => s.add_expr(mut labels, g, target)
+        .ForeignCall { target, args, .. } => {
+            s.add_target(mut labels, g, target)
+            s.add_exprs(mut labels, g, args)
+        }
+    }
+}
+
+/// `cafAnal` for one procedure: notes for each of its info tables what the code from that block to the next return
+/// points refers to. `infos` are the tables in `Group.infos`, `top` is the procedure's label. Needs
+/// `Flow.refresh`.
+pub fn Srts.add_proc(mut s: Srts, mut labels: Labels, f: Flow, g: Group, layout: Layout, top: Label, infos: fhc.exact.List) {
+    // What each block refers to by itself.
+    fhc.exact.refill(mut s.block_refs, f.len(), fhc.exact.List {})
+    fhc.exact.refill(mut s.seen_by, f.len(), 0)
+    s.refs.clear()
+    let keep = s.cafs.len()
+    for b in f.order {
+        s.stamp += 1
+        s.add_block(mut labels, g, f.middle[b.to_u64()], f.last[b.to_u64()])
+        let from = s.refs.len().to_u32()
+        for i in keep..s.cafs.len() { s.refs.push(s.cafs[i]) }
+        s.cafs.truncate(keep)
+        s.block_refs[b.to_u64()] = fhc.exact.List { from, len: s.refs.len().to_u32() - from }
+    }
+    if s.has_strings { s.note_strings(labels, f, g) }
+
+    for i in infos.from..infos.from + infos.len {
+        let info = g.infos[i.to_u64()]
+        let start = f.number(info.block)
+        let from = s.cafs.len().to_u32()
+        s.stamp += 1
+        s.stack.clear()
+        s.stack.push(start)
+        s.seen_by[start.to_u64()] = i + 1
+        while s.stack.len() > 0 {
+            let b = s.stack[s.stack.len() - 1].to_u64()
+            s.stack.truncate(s.stack.len() - 1)
+            let refs = s.block_refs[b]
+            for j in refs.from..refs.from + refs.len {
+                let c = s.refs[j.to_u64()]
+                if s.is_new(c) { s.cafs.push(c) }
+            }
+            let succ = f.succ[b]
+            for j in succ.from..succ.from + succ.len {
+                let to = f.succs[j.to_u64()]
+                if to == f.entry {
+                    s.add_caf(mut labels, top)
+                } else if layout.is_proc_point(to) {
+                    let c = labels.info_table_of(f.id(to))
+                    s.cover(labels)
+                    if s.is_new(c.id) { s.cafs.push(c.id) }
+                } else if s.seen_by[to.to_u64()] != i + 1 {
+                    s.seen_by[to.to_u64()] = i + 1
+                    s.stack.push(to)
+                }
+            }
+        }
+        let cafs = fhc.exact.List { from, len: s.cafs.len().to_u32() - from }
+        let t = info.table
+        let is_static = g.is_static(t.rep)
+        if is_static && g.is_thunk(t.rep) {
+            if start == f.entry {
+                let label = s.closure_label(mut labels, top)
+                s.thunks.push(Labelled { info: i, label, cafs, fun: Label {} })
+            }
+            continue
+        }
+        let fun = Label {}
+        if start == f.entry && is_static && t.closure != 0 && g.is_fun(t.rep) {
+            fun = labels.of(.Id { name: t.closure, caf: t.closure_caf, part: .Closure })
+        }
+        let label = s.closure_label(mut labels, t.label)
+        s.tables.push(Labelled { info: i, label, cafs, fun })
+    }
+}
+
+// ---- When GHC looks at strings ----
+
+/// Finds the strings without numbers in a procedure. `cafAnal` goes through the blocks in postorder and through each from its end.
+priv fn Srts.note_strings(mut s: Srts, labels: Labels, f: Flow, g: Group) {
+    let i = f.order.len()
+    while i > 0 {
+        i -= 1
+        let b = f.order[i].to_u64()
+        match f.last[b] {
+            .Branch { .. } => {}
+            .CondBranch { cond, .. } => s.note_in(labels, g, cond)
+            .Switch { on, .. } => s.note_in(labels, g, on)
+            .Call { target, .. } => s.note_in(labels, g, target)
+            .ForeignCall { args, .. } => s.note_in_all(labels, g, args)
+        }
+        let m = f.middle[b]
+        let k = m.from + m.len
+        while k > m.from {
+            k -= 1
+            match g.nodes[k.to_u64()] {
+                .Assign { value, .. } => s.note_in(labels, g, value)
+                .Store { addr, value, .. } => {
+                    s.note_in(labels, g, value)
+                    s.note_in(labels, g, addr)
+                }
+                .UnsafeCall { args, .. } => s.note_in_all(labels, g, args)
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn Srts.note_in(mut s: Srts, labels: Labels, g: Group, e: u32) {
+    match g.at(e) {
+        .Lit { lit } => match lit {
+            .Label { label } | .LabelOff { label, .. } => {
+                let unique = unique_in(labels.info(label))
+                if fhc.exact.is_later(unique) { s.strings.push(unique) }
+            }
+            _ => {}
+        }
+        .Load { addr, .. } => s.note_in(labels, g, addr)
+        .MachOp { args, .. } => s.note_in_all(labels, g, args)
+        _ => {}
+    }
+}
+
+/// `foldExpDeep` takes arguments from the last to the first.
+priv fn Srts.note_in_all(mut s: Srts, labels: Labels, g: Group, l: fhc.exact.List) {
+    let i = l.from + l.len
+    while i > l.from {
+        i -= 1
+        s.note_in(labels, g, g.words[i.to_u64()])
+    }
+}
+
+/// GHC analyses the code of all procedures when it first needs to know what one block refers to.
+priv fn Srts.look_at_code(mut s: Srts, mut uniques: fhc.exact.Uniques) {
+    if !s.code_waits { return }
+    s.code_waits = false
+    for u in s.strings { let _ = uniques.look(u) }
+}
+
+/// `static_data_env` is a map with the labels of the group's data as keys, built when something is first looked up in it. A single
+/// label isn't compared with anything.
+priv fn Srts.look_at_data(mut s: Srts, labels: Labels, mut uniques: fhc.exact.Uniques) {
+    if !s.data_waits { return }
+    s.data_waits = false
+    if s.data.len() < 2 { return }
+    for d in s.data {
+        let unique = unique_in(labels.info(d.fun))
+        if fhc.exact.is_later(unique) { let _ = uniques.look(unique) }
+    }
+}
+
+// ---- SRTs ----
+
+/// `doSRTs`: puts SRTs into the group's info tables, appends the new SRT objects to `out`, and says whether anything in
+/// the group is CAFfy.
+pub fn Srts.build(mut s: Srts, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group, mut out: Vec<Decl>) -> bool {
+    let supply = uniques.supply('u')
+    s.code_waits = s.strings.len() > 0
+    s.data_waits = labels.later.len() > 0
+    // `depAnalSRTs` looks up all labels, the data's first.
+    if s.data_waits { for i in 0..s.data.len() { if s.data[i].label != 0 { s.look_at_data(labels, mut uniques) } } }
+    if s.tables.len() > 0 { s.look_at_code(mut uniques) }
+    s.find_components()
+    let caffy = false
+    for i in 0..s.graph.parts.len() {
+        if s.one_srt(mut names, mut labels, mut uniques, mut supply, mut g, mut out, s.graph.parts[i], false) { caffy = true }
+    }
+    if s.thunks.len() > 0 { s.look_at_code(mut uniques) }
+    for i in 0..s.thunks.len() {
+        let part = fhc.exact.List { from: i.to_u32(), len: 1 }
+        if s.one_srt(mut names, mut labels, mut uniques, mut supply, mut g, mut out, part, true) { caffy = true }
+    }
+    // Strings and other raw data refer to nothing.
+    for i in 0..s.data.len() {
+        let d = s.data[i]
+        s.is_data[d.fun.id.to_u64()] = false
+        if d.raw && labels.info(d.fun) is .Id { .. } {
+            let c = s.closure_label(mut labels, d.fun)
+            s.map[c.to_u64()] = 1
+        }
+    }
+    caffy
+}
+
+/// Something of the group by its place in the graph: first the data, then the info tables.
+priv fn Srts.labelled(s: Srts, i: u32) -> Labelled {
+    let n = s.data.len()
+    if i.to_u64() < n { s.data[i.to_u64()] } else { s.tables[i.to_u64() - n] }
+}
+
+/// `depAnalSRTs`
+priv fn Srts.find_components(mut s: Srts) {
+    s.graph.clear()
+    let n = s.data.len() + s.tables.len()
+    for i in 0..n {
+        let x = s.labelled(i.to_u32())
+        if x.label != 0 { s.node_of[x.label.to_u64()] = (i + 1).to_u32() }
+    }
+    for i in 0..n {
+        let x = s.labelled(i.to_u32())
+        s.graph.vertex()
+        if x.label == 0 { continue }
+        for j in x.cafs.from..x.cafs.from + x.cafs.len {
+            let c = s.cafs[j.to_u64()]
+            let to = s.node_of[c.to_u64()]
+            if to != 0 && c != x.label { s.graph.edge(to - 1) }
+        }
+    }
+    for i in 0..n { s.node_of[s.labelled(i.to_u32()).label.to_u64()] = 0 }
+    s.graph.components()
+}
+
+/// The `SRTEntry` of a label.
+priv fn Srts.entry(mut s: Srts, labels: Labels, label: Label) -> u32 {
+    s.cover(labels)
+    let known = s.entry_of[label.id.to_u64()]
+    if known != 0 { return known }
+    let e = s.entries.len().to_u32()
+    s.entries.push(label)
+    s.flat.push(fhc.exact.List {})
+    s.entry_stamp.push(0)
+    s.entry_of[label.id.to_u64()] = e
+    e
+}
+
+/// Add an entry to `filtered`, unless it is there.
+priv fn Srts.keep(mut s: Srts, e: u32) {
+    if s.entry_stamp[e.to_u64()] == s.stamp { return }
+    s.entry_stamp[e.to_u64()] = s.stamp
+    s.filtered.push(e)
+}
+
+/// `oneSRT` for a component of the graph, or for the top-level thunk `part.from`. Returns whether it is CAFfy.
+priv fn Srts.one_srt(mut s: Srts, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, mut g: Group, mut out: Vec<Decl>, part: fhc.exact.List, is_caf: bool) -> bool {
+    let first = part.from.to_u64()
+    let end = first + part.len.to_u64()
+    if !is_caf && part.len == 1 && s.labelled(s.graph.members[first]).label == 0 { return false }
+
+    // `nonRec`, resolved.
+    s.stamp += 1
+    for i in first..end { s.stamped[s.member(i, is_caf).label.to_u64()] = s.stamp }
+    s.resolved.clear()
+    for i in first..end {
+        let cafs = s.member(i, is_caf).cafs
+        for j in cafs.from..cafs.from + cafs.len {
+            let c = s.cafs[j.to_u64()]
+            if !s.is_new(c) { continue }
+            let known = s.map[c.to_u64()]
+            if known == 1 { continue }
+            let e = if known == 0 { s.entry(labels, Label { id: c }) } else { known - 2 }
+            if s.entry_stamp[e.to_u64()] == s.stamp { continue }
+            s.entry_stamp[e.to_u64()] = s.stamp
+            s.resolved.push(e)
+        }
+    }
+
+    // `allBelow` and `filtered0`.
+    s.below.clear()
+    for i in 0..s.resolved.len() {
+        let l = s.flat[s.resolved[i].to_u64()]
+        while s.below.len() < l.len.to_u64() { s.below.push(0) }
+        for k in 0..l.len.to_u64() { s.below[k] = s.below[k] | s.sets[l.from.to_u64() + k] }
+    }
+    s.stamp += 1
+    s.filtered.clear()
+    for i in 0..s.resolved.len() {
+        let e = s.resolved[i].to_u64()
+        let is_below = e / 64 < s.below.len() && (s.below[e / 64] >> (e % 64)) & 1 == 1
+        if !is_below { s.keep(e.to_u32()) }
+    }
+
+    // The first static function of the component may keep the SRT in its closure.
+    let fun = Label {}
+    let fun_info = NO_INFO
+    if !is_caf {
+        for i in first..end {
+            let x = s.member(i, false)
+            if x.info == NO_INFO || x.fun.id == 0 { continue }
+            if fun.id == 0 {
+                fun = x.fun
+                fun_info = x.info
+            }
+        }
+    }
+
+    if s.filtered.len() == 0 {
+        if !is_caf {
+            s.look_at_data(labels, mut uniques)
+            for i in first..end { s.map[s.member(i, false).label.to_u64()] = 1 }
+        }
+        return false
+    }
+    if !is_caf {
+        for i in first..end {
+            let x = s.member(i, false)
+            if x.info == NO_INFO {
+                if x.cafs.len != 0 {
+                    let e = s.entry(labels, Label { id: x.label })
+                    s.keep(e)
+                }
+            } else if x.fun.id != 0 && x.info != fun_info {
+                let e = s.entry(labels, x.fun)
+                s.keep(e)
+            }
+        }
+    }
+    s.sort_filtered(names, labels)
+
+    if s.filtered.len() == 1 {
+        let one = s.filtered[0]
+        let label = s.entries[one.to_u64()]
+        if !labels.dynamic(names, label, s.module_, s.external) && labels.is_local(names, label, s.module_) {
+            for i in first..end {
+                let x = s.member(i, is_caf)
+                if x.info == NO_INFO { continue }
+                g.infos[x.info.to_u64()].table.srt = if fun.id == 0 || x.info == fun_info { label } else { fun }
+            }
+            if fun.id == 0 && !is_caf {
+                s.look_at_data(labels, mut uniques)
+                s.update_map(first, end, is_caf, one)
+            }
+            return true
+        }
+    }
+
+    s.look_at_data(labels, mut uniques)
+    let all_data = true
+    for i in first..end { if !s.is_data[s.member(i, is_caf).label.to_u64()] { all_data = false } }
+    if all_data { return true }
+
+    let e = 0u32
+    if s.dedup.index_of_slice_opt(s.filtered) is .Some(at) {
+        e = s.dedup.values_view()[at]
+        if fun.id == 0 { s.update_map(first, end, is_caf, e) }
+    } else {
+        if fun.id != 0 {
+            let from = s.payloads.len().to_u32()
+            for x in s.filtered { s.payloads.push(s.entries[x.to_u64()]) }
+            s.fun_srts.push(FunSrt { info: fun_info, payload: fhc.exact.List { from, len: s.filtered.len().to_u32() } })
+            e = s.entry(labels, fun)
+        } else {
+            let label = s.build_chain(mut names, mut labels, mut uniques, mut supply, mut g, mut out)
+            e = s.entry(labels, label)
+            s.update_map(first, end, is_caf, e)
+        }
+        // `allBelowThis`
+        for x in s.filtered {
+            while s.below.len() <= x.to_u64() / 64 { s.below.push(0) }
+            s.below[x.to_u64() / 64] = s.below[x.to_u64() / 64] | (1u64 << (x.to_u64() % 64))
+        }
+        s.flat[e.to_u64()] = fhc.exact.List { from: s.sets.len().to_u32(), len: s.below.len().to_u32() }
+        for w in s.below { s.sets.push(w) }
+        s.dedup.insert(s.filtered.clone(), e)
+    }
+    let label = s.entries[e.to_u64()]
+    for i in first..end {
+        let x = s.member(i, is_caf)
+        if x.info != NO_INFO { g.infos[x.info.to_u64()].table.srt = label }
+    }
+    true
+}
+
+/// The `i`th member of a component, or the `i`th top-level thunk.
+priv fn Srts.member(s: Srts, i: u64, is_caf: bool) -> Labelled { if is_caf { s.thunks[i] } else { s.labelled(s.graph.members[i]) } }
+
+/// `updateSRTMap` with an entry, for a component without static functions.
+priv fn Srts.update_map(mut s: Srts, first: u64, end: u64, is_caf: bool, e: u32) {
+    if is_caf { return }
+    for i in first..end {
+        let label = s.member(i, false).label.to_u64()
+        if !s.is_data[label] { s.map[label] = e + 2 }
+    }
+}
+
+/// Sort `filtered` as `Set SRTEntry` is: closures by the unique of their names, then SRTs by theirs.
+priv fn Srts.sort_filtered(mut s: Srts, names: fhc.exact.Names, labels: Labels) {
+    for i in 1..s.filtered.len() {
+        let x = s.filtered[i]
+        let j = i
+        while j > 0 && s.is_before(names, labels, x, s.filtered[j - 1]) {
+            s.filtered[j] = s.filtered[j - 1]
+            j -= 1
+        }
+        s.filtered[j] = x
+    }
+}
+
+priv fn Srts.is_before(s: Srts, names: fhc.exact.Names, labels: Labels, a: u32, b: u32) -> bool {
+    let (x, y) = (order_of(names, labels, s.entries[a.to_u64()]), order_of(names, labels, s.entries[b.to_u64()]))
+    if x.group != y.group { return x.group < y.group }
+    if x.unique != y.unique { return x.unique < y.unique }
+    x.caf < y.caf
+}
+
+/// What `Ord CLabel` compares. `MayHaveCafRefs` comes before `NoCafRefs`.
+@derive(Copy)
+struct LabelOrder { group: u8, unique: u64, caf: u8 }
+
+fn order_of(names: fhc.exact.Names, labels: Labels, label: Label) -> LabelOrder {
+    match labels.info(label) {
+        .Id { name, caf, .. } => LabelOrder { group: 0, unique: names.names[name.to_u64()].unique, caf: if caf { 0 } else { 1 } }
+        .Srt { unique } => LabelOrder { group: 1, unique, caf: 0 }
+        _ => LabelOrder { group: 2, unique: label.id.to_u64(), caf: 0 }
+    }
+}
+
+/// `isLocalCLabel`: whether the label is surely in this module.
+fn Labels.is_local(l: Labels, names: fhc.exact.Names, label: Label, module_: u32) -> bool {
+    match l.info(label) {
+        .Id { name, .. } => {
+            let n = names.names[name.to_u64()]
+            !n.is_external() || n.module_ == module_
+        }
+        .LocalBlock { .. } | .BlockInfo { .. } => true
+        _ => false
+    }
+}
+
+/// `buildSRTChain` for `filtered`: SRT objects have at most 16 entries, so a longer one goes on in the next, which its
+/// first entry points to. The last object is made first; they are declared in the order of the chain.
+priv fn Srts.build_chain(mut s: Srts, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, mut g: Group, mut out: Vec<Decl>) -> Label {
+    let n = s.filtered.len()
+    let step = MAX_SRT_SIZE - 1
+    let k = 0u64
+    while n - k * step > MAX_SRT_SIZE { k += 1 }
+    let place = out.len()
+    let first = s.entries[s.filtered[0].to_u64()]
+    let from = 1 + k * step
+    let to = n
+    while true {
+        let label = labels.of(.Srt { unique: uniques.take(mut supply) })
+        let count = to - from + 1
+        let start = g.statics.len().to_u32()
+        g.statics.push(.Lit { lit: .Label(labels.rts(mut names, "stg_SRT_$count", .Info)) })
+        g.statics.push(.Lit { lit: .Label(first) })
+        for i in from..to { g.statics.push(.Lit { lit: .Label(s.entries[s.filtered[i].to_u64()]) }) }
+        g.statics.push(.Lit { lit: small_int(0, .W64) })
+        let items = fhc.exact.List { from: start, len: g.statics.len().to_u32() - start }
+        out.push(.Data { section: Section { kind: .Data, label }, statics: .Raw { label, items } })
+        first = label
+        if from == 1 { break }
+        to = from
+        from -= step
+    }
+    // Turn the new ones around.
+    let (a, b) = (place, out.len() - 1)
+    while a < b {
+        let x = out[a]
+        out[a] = out[b]
+        out[b] = x
+        a += 1
+        b -= 1
+    }
+    first
+}
+
+// ---- Static closures ----
+
+/// `updInfoSRTs` for data: a closure becomes raw data.
+pub fn raw_closure(mut g: Group, decl: Decl, caffy: bool) -> Decl {
+    if decl is .Data { section, statics: .Closure { label, info, payload, extra } } {
+        let from = g.start_closure(info)
+        for i in payload.from..payload.from + payload.len {
+            let lit = g.lits[i.to_u64()]
+            g.statics.push(.Lit { lit })
+        }
+        g.end_closure(info, payload.len, caffy)
+        for i in extra.from..extra.from + extra.len {
+            let lit = g.lits[i.to_u64()]
+            g.statics.push(.Lit { lit })
+        }
+        let items = fhc.exact.List { from, len: g.statics.len().to_u32() - from }
+        return .Data { section, statics: .Raw { label, items } }
+    }
+    decl
+}
+
+/// `updInfoSRTs` for a procedure: the closure that belongs to it, if it is a static one. The entries of its SRT may go
+/// into that closure.
+pub fn Srts.closure_of(mut s: Srts, mut labels: Labels, mut g: Group, infos: fhc.exact.List, entry: u64, caffy: bool) -> Option<Decl> {
+    for i in infos.from..infos.from + infos.len {
+        let info = g.infos[i.to_u64()]
+        if info.block != entry { continue }
+        let t = info.table
+        if t.closure == 0 || !g.is_static(t.rep) { return .None }
+        let payload = fhc.exact.List {}
+        for f in s.fun_srts { if f.info == i { payload = f.payload } }
+        let from = g.start_closure(t)
+        for j in payload.from..payload.from + payload.len { g.statics.push(.Lit { lit: .Label(s.payloads[j.to_u64()]) }) }
+        g.end_closure(t, payload.len, caffy)
+        if payload.len != 0 {
+            // The info table counts the entries, and has no SRT of its own.
+            g.infos[i.to_u64()].table.srt = Label {}
+            if g.reps[t.rep.to_u64()] is .Heap { static_, ptrs, nonptrs, kind } {
+                g.reps.push(.Heap { static_, ptrs: ptrs + payload.len, nonptrs, kind })
+                g.infos[i.to_u64()].table.rep = (g.reps.len() - 1).to_u32()
+            }
+        }
+        let label = labels.of(.Id { name: t.closure, caf: caffy, part: .Closure })
+        let items = fhc.exact.List { from, len: g.statics.len().to_u32() - from }
+        return .Some(.Data { section: Section { kind: .Data, label }, statics: .Raw { label, items } })
+    }
+    .None
+}
+
+/// The start of `mkStaticClosureFields`, before the payload. Returns the index of the first word.
+fn Group.start_closure(mut g: Group, info: InfoTable) -> u32 {
+    g.statics.push(.Lit { lit: .Label(info.label) })
+    (g.statics.len() - 1).to_u32()
+}
+
+/// The rest of `mkStaticClosureFields`, after a payload of `payload` words.
+fn Group.end_closure(mut g: Group, info: InfoTable, payload: u32, caffy: bool) {
+    let zero: Static = .Lit { lit: small_int(0, .W64) }
+    if g.is_thunk(info.rep) {
+        // Room for the result, the link field, and the info pointer while the thunk is evaluated.
+        if payload == 0 { g.statics.push(zero) }
+        g.statics.push(zero)
+        g.statics.push(zero)
+    } else if g.needs_link(info.rep, caffy) {
+        // 3 marks a closure without CAFs as already visited.
+        g.statics.push(if caffy { zero } else { .Lit { lit: small_int(3, .W64) } })
+    }
+}
+
+/// `srtMapNonCAFs`: the names of this module's closures that turned out not to be CAFfy.
+pub fn Srts.non_caffy(s: Srts, labels: Labels) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.map.len() {
+        if s.map[i] != 1 { continue }
+        if labels.items[i] is .Id { name, .. } { out.push(name) }
+    }
+    out
+}

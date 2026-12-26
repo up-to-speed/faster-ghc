@@ -1,0 +1,423 @@
+/// Substitution in expressions, binders, unfoldings and rules.
+///
+/// Ported from GHC.Core.Subst.
+namespace fhc.exact.core
+
+// ---- Going down expressions without using up the stack ----
+
+/// One expression around the place that a loop has reached. Its other parts are done.
+@derive(Copy)
+enum Frame {
+    /// The place is the argument.
+    App { fun: Expr }
+    /// The place is the function.
+    Fun { arg: Expr }
+    Lam { v: Var }
+    Let { bind: Bind }
+    Cast { co: Co }
+    Tick { tick: Tick }
+    /// `mkTick`
+    MkTick { tick: Tick }
+    /// The place is the right side of the last alternative; `alts` says where they start in `Around.alts`.
+    Case { scrut: Expr, binder: Var, ty: Ty, alts: u64 }
+}
+
+/// The expressions around a place, the outermost first. Long lists, `do` blocks and nested bindings go down the last parts of
+/// expressions, thousands of levels deep, so the passes loop there and recurse only into the other parts.
+struct Around { frames: Vec<Frame>, alts: Vec<Alt> }
+
+fn Around.new() -> Around { Around { frames: [], alts: [] } }
+
+/// The whole expression, with `inner` at the place.
+fn Store.close(mut s: Store, mut a: Around, inner: Expr) -> Expr {
+    let e = inner
+    while !a.frames.is_empty() {
+        let f = a.frames[a.frames.len() - 1]
+        a.frames.truncate(a.frames.len() - 1)
+        e = match f {
+            .App { fun } => s.add_expr(.App { fun, arg: e })
+            .Fun { arg } => s.add_expr(.App { fun: e, arg })
+            .Lam { v } => s.add_expr(.Lam { v, body: e })
+            .Let { bind } => s.add_expr(.Let { bind, body: e })
+            .Cast { co } => s.add_expr(.Cast { e, co })
+            .Tick { tick } => s.add_expr(.Tick { tick, e })
+            .MkTick { tick } => s.mk_tick(tick, e)
+            .Case { scrut, binder, ty, alts } => {
+                let last = a.alts.len() - 1
+                a.alts[last].rhs = e
+                let made = s.add_alts(a.alts[alts..])
+                a.alts.truncate(alts)
+                s.add_expr(.Case { scrut, binder, ty: if ty.id == 0 { s.later_case_ty(made) } else { ty }, alts: made })
+            }
+        }
+    }
+    e
+}
+
+// ---- Extending ----
+
+/// `extendIdSubst`
+pub fn Store.extend_id_subst(mut s: Store, u: Subst, v: Var, e: Expr) -> Subst {
+    let out = u
+    let key = s.unique(v)
+    out.ids = s.maps.insert(u.ids, key, e.id)
+    out
+}
+
+/// `extendIdSubstWithClone`
+pub fn Store.extend_id_subst_with_clone(mut s: Store, u: Subst, v: Var, new: Var) -> Subst {
+    let set = s.add_to_set(s.ty_co_vars_of_type(s.var_type(new)), new)
+    s.extend_id_subst(s.extend_in_scope_set(u, set), v, s.var_to_core_expr(new))
+}
+
+/// `extendSubst`
+pub fn Store.extend_subst(mut s: Store, u: Subst, v: Var, arg: Expr) -> Subst {
+    match s.expr(arg) {
+        .Type { ty } => s.extend_tv_subst(u, v, ty)
+        .Coercion { co } => s.extend_cv_subst(u, v, co)
+        _ => s.extend_id_subst(u, v, arg)
+    }
+}
+
+/// `extendSubstList`, `mkOpenSubst`
+pub fn Store.extend_subst_list(mut s: Store, u: Subst, vs: [Var], args: [Expr]) -> Subst {
+    let out = u
+    for i in 0..std.num.min(vs.len(), args.len()) { out = s.extend_subst(out, vs[i], args[i]) }
+    out
+}
+
+/// `extendSubstWithVar`
+pub fn Store.extend_subst_with_var(mut s: Store, u: Subst, v: Var, new: Var) -> Subst { s.extend_subst(u, v, s.var_to_core_expr(new)) }
+
+/// `delBndr`
+pub fn Store.del_bndr(mut s: Store, u: Subst, v: Var) -> Subst {
+    let out = u
+    let key = s.unique(v)
+    if s.is_ty_var(v) { out.tvs = s.maps.delete(u.tvs, key) } else if s.is_co_var(v) { out.cvs = s.maps.delete(u.cvs, key) } else {
+        out.ids = s.maps.delete(u.ids, key)
+    }
+    out
+}
+
+/// `lookupInScope`: the version of a variable that a set has, or 0.
+pub fn Store.lookup_in_scope(s: Store, set: fhc.exact.Map64, v: Var) -> Var { Var { id: s.maps.get(set, s.unique(v)) } }
+
+/// `lookupIdSubst`
+pub fn Store.lookup_id_subst(mut s: Store, u: Subst, v: Var) -> Expr { s.subst_occurrence(u, v, Expr {}) }
+
+/// `lookupIdSubst_maybe`: 0 if the substitution says nothing.
+pub fn Store.lookup_id_subst_maybe(s: Store, u: Subst, v: Var) -> Expr { Expr { id: s.maps.get(u.ids, s.unique(v)) } }
+
+/// `lookupIdSubst`, where `e` is the occurrence, or 0.
+priv fn Store.subst_occurrence(mut s: Store, u: Subst, v: Var, e: Expr) -> Expr {
+    let new = v
+    if s.is_local_id(v) {
+        let key = s.unique(v)
+        if u.ids.root != 0 {
+            let to = s.maps.get(u.ids, key)
+            if to != 0 { return Expr { id: to } }
+        }
+        let set = s.force(u.in_scope)
+        new = Var { id: s.maps.get(set, key) }
+        if new.id == 0 {
+            s.panic("lookupIdSubst")
+            new = v
+        }
+    }
+    if new == v && e.id != 0 { e } else { s.mk_var(new) }
+}
+
+// ---- Expressions ----
+
+/// `substExprSC`
+pub fn Store.subst_expr_sc(mut s: Store, u: Subst, e: Expr) -> Expr { if u.is_empty_with_ids() { e } else { s.subst_expr(u, e) } }
+
+/// `substExpr`
+pub fn Store.subst_expr(mut s: Store, subst: Subst, from: Expr) -> Expr {
+    let u = subst
+    u.in_scope = Scope.of(s.force(subst.in_scope))
+    let e = from
+    let around = Around.new()
+    while true { match s.expr(e) {
+        .Missing | .Lit { .. } => break
+        .Var { v } => {
+            e = s.subst_occurrence(u, v, e)
+            break
+        }
+        .Type { ty } => {
+            let new = s.subst_ty(u, ty)
+            if new != ty { e = s.add_expr(.Type { ty: new }) }
+            break
+        }
+        .Coercion { co } => {
+            let new = s.subst_co(u, co)
+            if new != co { e = s.add_expr(.Coercion { co: new }) }
+            break
+        }
+        .App { fun, arg } => {
+            around.frames.push(.App { fun: s.subst_expr(u, fun) })
+            e = arg
+        }
+        .Tick { tick, e: inner } => {
+            around.frames.push(.MkTick { tick })
+            e = inner
+        }
+        .Cast { e: inner, co } => {
+            around.frames.push(.Cast { co: s.subst_co(u, co) })
+            e = inner
+        }
+        .Lam { v, body } => {
+            let (inner, w) = s.subst_bndr(u, v)
+            u = inner
+            around.frames.push(.Lam { v: w })
+            e = body
+        }
+        .Let { bind, body } => {
+            let (inner, b) = s.subst_bind(u, bind)
+            u = inner
+            around.frames.push(.Let { bind: b })
+            e = body
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new_scrut = s.subst_expr(u, scrut)
+            let (inner, w) = s.subst_bndr(u, binder)
+            // Nobody looked at the type yet: then nobody does now.
+            let new_ty = if alts.len > 0 && s.is_later(ty) { Ty {} } else { s.subst_ty(u, ty) }
+            around.frames.push(.Case { scrut: new_scrut, binder: w, ty: new_ty, alts: around.alts.len() })
+            if alts.len == 0 {
+                e = s.add_expr(.Case { scrut: new_scrut, binder: w, ty: new_ty, alts })
+                around.frames.truncate(around.frames.len() - 1)
+                break
+            }
+            for i in 0..alts.len {
+                let a = s.alts[(alts.from + i).to_u64()]
+                let (under, vars) = s.subst_bndrs(inner, a.vars)
+                if i + 1 == alts.len {
+                    around.alts.push(Alt { con: a.con, vars, rhs: a.rhs })
+                    u = under
+                    e = a.rhs
+                } else {
+                    around.alts.push(Alt { con: a.con, vars, rhs: s.subst_expr(under, a.rhs) })
+                }
+            }
+        }
+    } }
+    s.close(mut around, e)
+}
+
+/// `substBind`
+pub fn Store.subst_bind(mut s: Store, u: Subst, b: Bind) -> (Subst, Bind) {
+    if !b.rec {
+        let p = s.pairs[b.pairs.from.to_u64()]
+        let right = s.right_side(p)
+        let rhs = s.subst_expr(u, right)
+        let (inner, w) = s.subst_bndr(u, p.v)
+        return (inner, Bind { rec: false, pairs: s.add_pairs([Pair { v: w, rhs }]) })
+    }
+    let vs: Vec<Var> = []
+    for i in 0..b.pairs.len { vs.push(s.pairs[(b.pairs.from + i).to_u64()].v) }
+    let (inner, new) = s.subst_rec_bndrs(u, vs)
+    let out: Vec<Pair> = []
+    for i in 0..b.pairs.len {
+        let right = s.right_side(s.pairs[(b.pairs.from + i).to_u64()])
+        out.push(Pair { v: new[i.to_u64()], rhs: s.subst_expr(inner, right) })
+    }
+    (inner, Bind { rec: true, pairs: s.add_pairs(out) })
+}
+
+/// `substBindSC`
+pub fn Store.subst_bind_sc(mut s: Store, u: Subst, b: Bind) -> (Subst, Bind) {
+    if !u.is_empty_with_ids() { return s.subst_bind(u, b) }
+    if !b.rec {
+        let p = s.pairs[b.pairs.from.to_u64()]
+        let (inner, w) = s.subst_bndr(u, p.v)
+        return (inner, Bind { rec: false, pairs: s.add_pairs([Pair { v: w, rhs: p.rhs }]) })
+    }
+    let vs: Vec<Var> = []
+    for i in 0..b.pairs.len { vs.push(s.pairs[(b.pairs.from + i).to_u64()].v) }
+    let (inner, new) = s.subst_rec_bndrs(u, vs)
+    let out: Vec<Pair> = []
+    for i in 0..b.pairs.len {
+        let right = s.right_side(s.pairs[(b.pairs.from + i).to_u64()])
+        out.push(Pair { v: new[i.to_u64()], rhs: s.subst_expr_sc(inner, right) })
+    }
+    (inner, Bind { rec: true, pairs: s.add_pairs(out) })
+}
+
+// ---- Binders ----
+
+/// `substBndr`
+pub fn Store.subst_bndr(mut s: Store, u: Subst, v: Var) -> (Subst, Var) {
+    if !s.is_id(v) || s.is_co_var(v) { return s.subst_var_bndr(u, v) }
+    let old = s.id_info(v)
+    let (out, w) = s.subst_id_bndr(u, v, s.info_moves(old))
+    s.fill_info(u, w, old)
+    (out, w)
+}
+
+/// `substBndrs`
+pub fn Store.subst_bndrs(mut s: Store, u: Subst, vs: Vars) -> (Subst, Vars) {
+    if vs.len == 0 { return (u, vs) }
+    let out = u
+    let base = s.stack.len()
+    for i in 0..vs.len {
+        let (next, w) = s.subst_bndr(out, s.var_at(vs, i))
+        out = next
+        s.stack.push(w.id)
+    }
+    (out, s.pop_vars(base))
+}
+
+/// `substRecBndrs`
+pub fn Store.subst_rec_bndrs(mut s: Store, u: Subst, vs: [Var]) -> (Subst, Vec<Var>) {
+    let out = u
+    let new: Vec<Var> = []
+    for v in vs {
+        let (next, w) = s.subst_id_bndr(out, v, s.info_moves(s.id_info(v)))
+        out = next
+        new.push(w)
+    }
+    // What is known about the variables may mention all of them.
+    for i in 0..vs.len() { s.fill_info(out, new[i], s.id_info(vs[i])) }
+    (out, move new)
+}
+
+/// Whether `substIdInfo` changes something.
+priv fn Store.info_moves(mut s: Store, info: IdInfo) -> bool { info.rules.len != 0 || info.unfolding > EVALD && has_core_unfolding(s.unfolding(info.unfolding)) }
+
+/// `substIdBndr`. With `own` the new variable has an `IdInfo` of its own, for `fill_info`.
+priv fn Store.subst_id_bndr(mut s: Store, u: Subst, v: Var, own: bool) -> (Subst, Var) {
+    let set = s.force(u.in_scope)
+    let id1 = s.uniq_away(set, v)
+    let new = s.subst_id_type(u, id1)
+    if own { new = s.set_id_info(new, s.id_info(new)) }
+    let out = u
+    let key = s.unique(v)
+    out.in_scope = Scope.of(s.add_to_set(set, new))
+    out.ids = if s.same_var(id1, v) { s.maps.delete(u.ids, key) } else {
+        let e = s.mk_var(new)
+        s.maps.insert(u.ids, key, e.id)
+    }
+    (out, new)
+}
+
+/// `substIdType`
+pub fn Store.subst_id_type(mut s: Store, u: Subst, v: Var) -> Var {
+    if u.is_empty() { return v }
+    let d = s.var(v)
+    if s.no_free_vars(d.ty) && s.no_free_vars(d.mult) { return v }
+    let (ty, mult) = (s.subst_ty(u, d.ty), s.subst_ty(u, d.mult))
+    if ty == d.ty && mult == d.mult { return v }
+    d.ty = ty
+    d.mult = mult
+    s.add_var(d)
+}
+
+/// Puts `substIdInfo` of `old` into a variable's own `IdInfo`.
+priv fn Store.fill_info(mut s: Store, u: Subst, new: Var, old: IdInfo) {
+    if !s.info_moves(old) { return }
+    let info = old
+    info.rules = s.subst_rule_info(u, new, old.rules)
+    info.unfolding = s.subst_unfolding(u, old.unfolding)
+    s.id_infos[s.vars[new.id.to_u64()].info.to_u64()] = info
+}
+
+/// `substIdInfo`
+pub fn Store.subst_id_info(mut s: Store, u: Subst, new: Var, old: IdInfo) -> IdInfo {
+    if !s.info_moves(old) { return old }
+    let info = old
+    info.rules = s.subst_rule_info(u, new, old.rules)
+    info.unfolding = s.subst_unfolding(u, old.unfolding)
+    info
+}
+
+/// `cloneIdBndr`, `cloneBndr`
+pub fn Store.clone_bndr(mut s: Store, u: Subst, v: Var, unique: u64) -> (Subst, Var) {
+    if s.is_ty_var(v) { return s.clone_ty_var_bndr(u, v, unique) }
+    let old = s.id_info(v)
+    let (out, w) = s.clone_id(u, v, unique, s.info_moves(old))
+    s.fill_info(u, w, old)
+    (out, w)
+}
+
+/// `cloneRecIdBndrs`
+pub fn Store.clone_rec_id_bndrs(mut s: Store, u: Subst, vs: [Var], uniques: [u64]) -> (Subst, Vec<Var>) {
+    let out = u
+    let new: Vec<Var> = []
+    for i in 0..vs.len() {
+        let (next, w) = s.clone_id(out, vs[i], uniques[i], s.info_moves(s.id_info(vs[i])))
+        out = next
+        new.push(w)
+    }
+    for i in 0..vs.len() { s.fill_info(out, new[i], s.id_info(vs[i])) }
+    (out, move new)
+}
+
+/// `clone_id`
+priv fn Store.clone_id(mut s: Store, u: Subst, v: Var, unique: u64, own: bool) -> (Subst, Var) {
+    let new = s.subst_id_type(u, s.set_var_unique(v, unique))
+    if own { new = s.set_id_info(new, s.id_info(new)) }
+    let out = s.extend_in_scope(u, new)
+    if s.is_co_var(v) { return (s.extend_cv_subst(out, v, s.mk_co_var_co(new)), new) }
+    (s.extend_id_subst(out, v, s.mk_var(new)), new)
+}
+
+// ---- Unfoldings and rules ----
+
+/// `substUnfolding`, from and to an entry of `Store.unfoldings`.
+pub fn Store.subst_unfolding(mut s: Store, u: Subst, at: u32) -> u32 {
+    if at <= EVALD { return at }
+    match s.unfolding(at) {
+        .DFun { binders, con, args } => {
+            let (inner, vars) = s.subst_bndrs(u, binders)
+            let new = s.subst_words(inner, args)
+            s.add_unfolding(.DFun { binders: vars, con, args: new })
+        }
+        .Core { template, source, top, cache, guidance, .. } => {
+            if !source.is_stable() { return 0 }
+            let new = s.subst_expr(u, template)
+            s.add_unfolding(.Core { template: new, source, top, cache, guidance, raw: false })
+        }
+        _ => at
+    }
+}
+
+/// `map (substExpr subst)` for a list of expressions in `Store.words`.
+fn Store.subst_words(mut s: Store, u: Subst, args: fhc.exact.List) -> fhc.exact.List {
+    let new: Vec<u32> = []
+    for i in 0..args.len { new.push(s.subst_expr(u, Expr { id: s.words[(args.from + i).to_u64()] }).id) }
+    s.add_words(new)
+}
+
+/// `substRuleInfo`
+pub fn Store.subst_rule_info(mut s: Store, u: Subst, new: Var, rules: fhc.exact.List) -> fhc.exact.List {
+    if rules.len == 0 { return rules }
+    let out: Vec<u32> = []
+    for i in 0..rules.len { out.push(s.subst_rule(u, s.var_name(new), s.words[(rules.from + i).to_u64()])) }
+    s.add_words(out)
+}
+
+/// `substRulesForImportedIds`
+pub fn Store.subst_rules_for_imported_ids(mut s: Store, u: Subst, rules: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in rules { out.push(s.subst_rule(u, NameId {}, r)) }
+    out
+}
+
+/// `substRule`: `name` is that of the function now, if it is of this module.
+priv fn Store.subst_rule(mut s: Store, u: Subst, new_name: NameId, rule: u32) -> u32 {
+    match s.rules[rule.to_u64()] {
+        .Builtin { .. } => rule
+        .Rule { name, act, fun, rough, binders, args, rhs, auto, origin, orphan, local } => {
+            let (inner, vars) = s.subst_bndrs(u, binders)
+            let new_args = s.subst_words(inner, args)
+            let new_rhs = s.subst_expr(inner, rhs)
+            s.add_rule(.Rule { name, act, fun: if local { new_name } else { fun }, rough, binders: vars, args: new_args, rhs: new_rhs, auto, origin, orphan, local })
+        }
+    }
+}
+
+pub fn Store.add_rule(mut s: Store, r: Rule) -> u32 {
+    s.rules.push(r)
+    (s.rules.len() - 1).to_u32()
+}

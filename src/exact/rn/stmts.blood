@@ -1,0 +1,579 @@
+/// Renaming statements: `do`, `mdo`, `rec`, guards and comprehensions.
+///
+/// Ported from GHC.Rename.Expr. GHC renames what follows a statement inside of a continuation, so that a `rec`, a parallel or a transform
+/// statement can list which of its names are used later. Here such a statement waits in `StmtsDone.later` until `finish_stmts`.
+namespace fhc.exact.core
+
+/// A renamed statement, and where the uses of its right side are in `Rn.uses`: from `from` to before `to`.
+@derive(Copy)
+pub struct RnStmt { pub stmt: Stmt, pub from: u32, pub to: u32 }
+
+/// Renamed statements, with the names that they bind.
+pub struct StmtsDone {
+    pub stmts: Vec<RnStmt>
+    pub bndrs: Vec<NameId>
+    pub later: Vec<LaterStmt>
+    /// The statements' context as that of a pattern; 0 until a pattern needs it.
+    pub pat_ctxt: MatchCtxt
+}
+
+pub fn StmtsDone.new() -> StmtsDone { StmtsDone { stmts: [], bndrs: [], later: [], pat_ctxt: MatchCtxt {} } }
+
+/// A statement that is only complete once we know what follows uses.
+pub struct LaterStmt {
+    /// Its place in `StmtsDone.stmts`.
+    at: u64
+    span: Span
+    /// Where the uses of what follows begin.
+    from: u32
+    what: LaterWhat
+}
+
+enum LaterWhat {
+    Rec { is_mdo: bool, empty: RecStmtData, segs: Vec<RnSegment> }
+    Par { blocks: Vec<LaterBlock>, ret: SyntaxExpr, mzip: HsExpr, bind: SyntaxExpr }
+    Trans { ctxt: StmtCtxt, done: StmtsDone, form: TransForm, using: HsExpr, by: HsExpr }
+}
+
+struct LaterBlock { block: ParStmtBlock, done: StmtsDone, from: u32 }
+
+/// `Segment`: statements, what they define and use, and what they use of later statements in the same `rec`.
+struct RnSegment { defs: NameSet, uses: NameSet, fwds: NameSet, stmts: Vec<Stmt> }
+
+/// The statements alone.
+pub fn Tc.stmts_of(mut tc: Tc, done: StmtsDone) -> Seq<Stmt> {
+    let base = tc.s.hs.base()
+    for x in done.stmts { tc.s.hs.push(x.stmt) }
+    tc.s.hs.seq(base)
+}
+
+/// `rnStmts` of the guards of a right side. Their names go into the open scope.
+pub fn Tc.rn_guards(mut tc: Tc, ctxt: MatchCtxt, guards: Seq<Stmt>) -> Seq<Stmt> needs { SpliceHost } fails { Stop } {
+    let done = StmtsDone.new()
+    tc.rn_stmts_with_free_vars(tc.s.hs.add_stmt_ctxt(Span {}, .PatGuard { ctxt }), .Expr, guards, mut done)?
+    tc.finish_stmts(mut done)?
+    tc.stmts_of(done)
+}
+
+/// `rnStmtsWithFreeVars`: the names go into the open scope. Once what follows is renamed, call `finish_stmts`.
+pub fn Tc.rn_stmts_with_free_vars(mut tc: Tc, ctxt: StmtCtxt, kind: BodyKind, stmts: Seq<Stmt>, mut out: StmtsDone) needs { SpliceHost } fails { Stop } {
+    if stmts.len == 0 {
+        // `checkEmptyStmts`
+        if !(tc.s.hs.stmt_ctxt(ctxt) is .PatGuard { .. }) { fail tc.err("TcRnEmptyStmtsGroup") }
+        return
+    }
+    let last = tc.s.hs.at(stmts, stmts.len - 1)
+    if tc.s.hs.stmt_ctxt(ctxt) is .Do { flavour: .MDo { .. } } {
+        let rec = RecStmtData { stmts: stmts.take(stmts.len - 1), later_ids: Seq {}, rec_ids: Seq {}, bind: SyntaxExpr {}, ret: SyntaxExpr {}, mfix: SyntaxExpr {} }
+        let all = tc.s.hs.add_stmt(Span {}, .Rec { stmt: tc.s.hs.add_rec_stmt(Span {}, rec) })
+        tc.rn_stmt(ctxt, kind, all, mut out)?
+        tc.rn_stmt(ctxt, kind, tc.check_last_stmt(ctxt, last)?, mut out)?
+        return
+    }
+    for i in 0..stmts.len {
+        let s = tc.s.hs.at(stmts, i)
+        let outer = tc.enter(tc.s.hs.stmt_span(s))
+        if i + 1 == stmts.len { s = tc.check_last_stmt(ctxt, s)? } else { tc.check_stmt(ctxt, s)? }
+        tc.rn_stmt(ctxt, kind, s, mut out)?
+        tc.leave(outer)
+    }
+}
+
+/// `rnBody` for an expression or command whose place isn't entered.
+fn Tc.rn_body_here(mut tc: Tc, kind: BodyKind, e: HsExpr) -> HsExpr needs { SpliceHost } fails { Stop } {
+    let new = match kind { .Expr => tc.rn_expr(tc.s.hs.expr(e))?, .Cmd => tc.rn_cmd(tc.s.hs.expr(e))? }
+    tc.s.hs.add_expr(tc.s.hs.expr_span(e), new)
+}
+
+/// `rnStmt`
+fn Tc.rn_stmt(mut tc: Tc, ctxt: StmtCtxt, kind: BodyKind, s: Stmt, mut out: StmtsDone) needs { SpliceHost } fails { Stop } {
+    let span = tc.s.hs.stmt_span(s)
+    let from = tc.rn.uses.len().to_u32()
+    match tc.s.hs.stmt(s) {
+        .Last { body, no_return, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            let to = tc.rn.uses.len().to_u32()
+            let ret = if tc.is_monad_comp(ctxt) { tc.lookup_stmt_name(ctxt, fhc.exact.builtin.RETURN_M_CLASS_OP_KEY)? } else { SyntaxExpr {} }
+            out.stmts.push(RnStmt { stmt: tc.s.hs.add_stmt(span, .Last { body, no_return, ret }), from, to })
+        }
+        .Body { body, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            let to = tc.rn.uses.len().to_u32()
+            let then_ = tc.lookup_qualified_do_stmt_name(ctxt, fhc.exact.builtin.THEN_M_CLASS_OP_KEY)?
+            let guard = if tc.is_comprehension(ctxt) { tc.lookup_stmt_name(ctxt, fhc.exact.builtin.GUARD_M_ID_KEY)? } else { SyntaxExpr {} }
+            out.stmts.push(RnStmt { stmt: tc.s.hs.add_stmt(span, .Body { ty: Ty {}, body, then_, guard }), from, to })
+        }
+        .Bind { pat, body, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            let to = tc.rn.uses.len().to_u32()
+            let bind = tc.lookup_qualified_do_stmt_name(ctxt, fhc.exact.builtin.BIND_M_CLASS_OP_KEY)?
+            // `monadFailOp`
+            let fail_ = if tc.s.hs.is_irrefutable_hs_pat(tc.xopt(.Strict), pat) || !tc.is_monad_stmt(ctxt) { SyntaxExpr {} } else { tc.get_monad_fail_op(ctxt)? }
+            if out.pat_ctxt.id == 0 { out.pat_ctxt = tc.s.hs.add_match_ctxt(Span {}, .Stmt { stmt: ctxt }) }
+            let pat = tc.rn_pat(out.pat_ctxt, pat)?
+            tc.s.hs.collect_pat_binders(pat, mut out.bndrs)
+            let new: StmtNode = .Bind { pat, body, bind, fail_, res_ty: Ty {}, res_mult: Ty {} }
+            out.stmts.push(RnStmt { stmt: tc.s.hs.add_stmt(span, new), from, to })
+        }
+        .Let { binds } => {
+            let binds = tc.rn_local_binds(binds)?
+            tc.s.hs.collect_local_binders(binds, mut out.bndrs)
+            out.stmts.push(RnStmt { stmt: tc.s.hs.add_stmt(span, .Let { binds }), from, to: tc.rn.uses.len().to_u32() })
+        }
+        .Rec { stmt } => {
+            let stmts = tc.s.hs.rec_stmt(stmt).stmts
+            let ret = tc.lookup_qualified_do_stmt_name(ctxt, fhc.exact.builtin.RETURN_M_CLASS_OP_KEY)?
+            let mfix = tc.lookup_qualified_do_stmt_name(ctxt, fhc.exact.builtin.MFIX_ID_KEY)?
+            let bind = tc.lookup_qualified_do_stmt_name(ctxt, fhc.exact.builtin.BIND_M_CLASS_OP_KEY)?
+            let empty = RecStmtData { stmts: Seq {}, later_ids: Seq {}, rec_ids: Seq {}, bind, ret, mfix }
+            let segs = tc.rn_rec_stmts(ctxt, kind, stmts)?
+            let defs = NameSet {}
+            for x in segs { defs = tc.plus_name_set(defs, x.defs) }
+            for n in tc.name_set_elems_stable(defs) { out.bndrs.push(n) }
+            let is_mdo = tc.s.hs.stmt_ctxt(ctxt) is .Do { flavour: .MDo { .. } }
+            tc.wait_for_rest(span, .Rec { is_mdo, empty, segs }, mut out)
+        }
+        .Par { blocks, .. } => {
+            // `lookupStmtNamePoly`: GHC looks for its own `mzip`, so it can't be the user's.
+            let mzip = tc.lookup_stmt_name_poly(ctxt, fhc.exact.builtin.MZIP_ID_KEY)
+            let bind = tc.lookup_stmt_name(ctxt, fhc.exact.builtin.BIND_M_CLASS_OP_KEY)?
+            let ret = tc.lookup_stmt_name(ctxt, fhc.exact.builtin.RETURN_M_CLASS_OP_KEY)?
+            // `rnParallelStmts`: no branch sees the names of the others.
+            let inner = tc.s.hs.add_stmt_ctxt(Span {}, .Par { ctxt })
+            let env = tc.lcl.rdr
+            let done: Vec<LaterBlock> = []
+            let bndrs: Vec<NameId> = []
+            for i in 0..blocks.len {
+                let b = tc.s.hs.at(blocks, i)
+                let x = StmtsDone.new()
+                tc.rn_stmts_with_free_vars(inner, .Expr, tc.s.hs.par_stmt_block(b).stmts, mut x)?
+                tc.lcl.rdr = env
+                for n in x.bndrs { bndrs.push(n) }
+                done.push(LaterBlock { block: b, done: x, from: tc.rn.uses.len().to_u32() })
+            }
+            // `removeDupsOn nameOccName`: by their texts.
+            let texts: Vec<u64> = []
+            for n in bndrs { texts.push(tc.occ_of(n).key()) }
+            if has_repeats(mut texts) { fail tc.err("TcRnListComprehensionDuplicateBinding") }
+            tc.sort_names_stable(mut bndrs, 0)
+            for n in bndrs {
+                tc.bring_into_scope(n)
+                out.bndrs.push(n)
+            }
+            tc.wait_for_rest(span, .Par { blocks: done, ret, mzip, bind }, mut out)
+        }
+        .Trans { stmt } => {
+            let x = tc.s.hs.trans_stmt(stmt)
+            let using = tc.rn_lexpr(x.using)?
+            let done = StmtsDone.new()
+            tc.rn_stmts_with_free_vars(tc.s.hs.add_stmt_ctxt(Span {}, .Trans { ctxt }), .Expr, x.stmts, mut done)?
+            for n in done.bndrs { out.bndrs.push(n) }
+            // What `by` uses counts as used later.
+            let from = tc.rn.uses.len().to_u32()
+            let by = if x.by.id == 0 { x.by } else { tc.rn_lexpr(x.by)? }
+            out.later.push(LaterStmt { at: out.stmts.len(), span, from, what: .Trans { ctxt, done, form: x.form, using, by } })
+            out.stmts.push(RnStmt { stmt: Stmt {}, from: 0, to: 0 })
+        }
+        .Applicative { .. } | .Missing => tc.s.panic("rnStmt")
+    }
+}
+
+fn Tc.wait_for_rest(mut tc: Tc, span: Span, move what: LaterWhat, mut out: StmtsDone) {
+    out.later.push(LaterStmt { at: out.stmts.len(), span, from: tc.rn.uses.len().to_u32(), what })
+    out.stmts.push(RnStmt { stmt: Stmt {}, from: 0, to: 0 })
+}
+
+/// Completes the statements that list what is used after them. Call it when all that is renamed, before the scope ends.
+pub fn Tc.finish_stmts(mut tc: Tc, mut done: StmtsDone) fails { Stop } {
+    while done.later.len() > 0 {
+        let later = done.later.pop() ?? break
+        let at = later.at
+        let new: Vec<Stmt> = match later.what {
+            .Rec { is_mdo, empty, segs } => tc.segment_rec_stmts(later.span, is_mdo, empty, segs, later.from)
+            .Par { blocks, ret, mzip, bind } => {
+                let base = tc.s.hs.base()
+                for b in blocks {
+                    let used = tc.used_since(b.from, b.done.bndrs[..])
+                    let inner = b.done.clone()
+                    tc.finish_stmts(mut inner)?
+                    let x = ParStmtBlockData { stmts: tc.stmts_of(inner), binders: tc.idps(used[..]), ret }
+                    tc.s.hs.push(tc.s.hs.add_par_stmt_block(tc.s.hs.par_stmt_block_span(b.block), x))
+                }
+                [tc.s.hs.add_stmt(later.span, .Par { ty: Ty {}, blocks: tc.s.hs.seq(base), mzip, bind })]
+            }
+            .Trans { ctxt, done, form, using, by } => {
+                let inner = done
+                let used = tc.used_since(later.from, inner.bndrs[..])
+                tc.finish_stmts(mut inner)?
+                let stmts = tc.stmts_of(inner)
+                let ret = tc.lookup_stmt_name(ctxt, fhc.exact.builtin.RETURN_M_CLASS_OP_KEY)?
+                let bind = tc.lookup_stmt_name(ctxt, fhc.exact.builtin.BIND_M_CLASS_OP_KEY)?
+                let fmap = if form is .ThenForm { tc.no_expr() } else { tc.lookup_stmt_name_poly(ctxt, fhc.exact.builtin.FMAP_CLASS_OP_KEY) }
+                let base = tc.s.hs.base()
+                for n in used { tc.s.hs.push(IdPair { a: n.idp(), b: n.idp() }) }
+                let binders: Seq<IdPair> = tc.s.hs.seq(base)
+                [tc.s.hs.add_stmt(later.span, .Trans { stmt: tc.s.hs.add_trans_stmt(Span {}, TransStmtData { ty: Ty {}, form, stmts, binders, using, by, ret, bind, fmap }) })]
+            }
+        }
+        // Put them where the placeholder is.
+        let rest = done.stmts[at + 1..].to_vec()
+        done.stmts.truncate(at)
+        for s in new { done.stmts.push(RnStmt { stmt: s, from: 0, to: 0 }) }
+        for s in rest { done.stmts.push(s) }
+    }
+}
+
+/// `noExpr`: what GHC puts where no expression is.
+fn Tc.no_expr(mut tc: Tc) -> HsExpr {
+    let text = tc.s.intern("noExpr")
+    tc.s.hs.add_expr(Span {}, .Lit { lit: tc.s.hs.add_lit(Span {}, .String { value: text, text }) })
+}
+
+/// Those of `names` that are used since `from`, in the order of `names`.
+fn Tc.used_since(mut tc: Tc, from: u32, names: [NameId]) -> Vec<NameId> {
+    if names.len() == 0 { return [] }
+    tc.rn.node_of.reset()
+    for i in 0..names.len() { tc.rn.node_of.set(names[i], i.to_u32() + 1) }
+    let used: Vec<bool> = []
+    for i in 0..names.len() { used.push(false) }
+    for i in from.to_u64()..tc.rn.uses.len() {
+        let v = tc.rn.node_of.get(tc.rn.uses[i])
+        if v != 0 { used[(v - 1).to_u64()] = true }
+    }
+    let out: Vec<NameId> = []
+    for i in 0..names.len() { if used[i] { out.push(names[i]) } }
+    out
+}
+
+pub fn Tc.idps(mut tc: Tc, names: [NameId]) -> Seq<IdP> {
+    let base = tc.s.hs.base()
+    for n in names { tc.s.hs.push(n.idp()) }
+    tc.s.hs.seq(base)
+}
+
+// ---- The functions that statements stand for ----
+
+/// `lookupQualifiedDoStmtName`
+pub fn Tc.lookup_qualified_do_stmt_name(mut tc: Tc, ctxt: StmtCtxt, key: u64) -> SyntaxExpr fails { Stop } {
+    let m = tc.qualified_do_module(ctxt)
+    if m.id == 0 { return tc.lookup_stmt_name(ctxt, key)? }
+    let n = tc.lookup_name_with_qualifier(tc.known(key), m)?
+    tc.mk_syntax_expr(tc.nl_hs_var(n))
+}
+
+/// `lookupStmtName`
+fn Tc.lookup_stmt_name(mut tc: Tc, ctxt: StmtCtxt, key: u64) -> SyntaxExpr fails { Stop } {
+    let std = tc.known(key)
+    if tc.is_rebindable(ctxt) { tc.lookup_syntax(std)? } else { tc.mk_syntax_expr(tc.nl_hs_var(std)) }
+}
+
+/// `lookupStmtNamePoly`
+fn Tc.lookup_stmt_name_poly(mut tc: Tc, ctxt: StmtCtxt, key: u64) -> HsExpr {
+    let n = tc.known(key)
+    if tc.is_rebindable(ctxt) && tc.xopt(.RebindableSyntax) { tc.use_name(n) }
+    tc.nl_hs_var(n)
+}
+
+/// `rebindableContext`
+fn Tc.is_rebindable(tc: Tc, ctxt: StmtCtxt) -> bool {
+    match tc.s.hs.stmt_ctxt(ctxt) {
+        .Do { flavour } => match flavour { .Do { module_ } | .MDo { module_ } => module_.id == 0, .MonadComp | .Ghci => true, .ListComp => false }
+        .Par { ctxt } | .Trans { ctxt } => tc.is_rebindable(ctxt)
+        _ => false
+    }
+}
+
+/// `isComprehensionContext`
+fn Tc.is_comprehension(tc: Tc, ctxt: StmtCtxt) -> bool {
+    match tc.s.hs.stmt_ctxt(ctxt) {
+        .Do { flavour } => flavour is .ListComp | .MonadComp
+        .Par { ctxt } | .Trans { ctxt } => tc.is_comprehension(ctxt)
+        _ => false
+    }
+}
+
+/// `isMonadStmtContext`
+fn Tc.is_monad_stmt(tc: Tc, ctxt: StmtCtxt) -> bool {
+    match tc.s.hs.stmt_ctxt(ctxt) {
+        .Do { flavour } => !(flavour is .ListComp)
+        .Par { ctxt } | .Trans { ctxt } => tc.is_monad_stmt(ctxt)
+        _ => false
+    }
+}
+
+/// `isMonadCompContext`
+fn Tc.is_monad_comp(tc: Tc, ctxt: StmtCtxt) -> bool { tc.s.hs.stmt_ctxt(ctxt) is .Do { flavour: .MonadComp } }
+
+/// `getMonadFailOp`
+fn Tc.get_monad_fail_op(mut tc: Tc, ctxt: StmtCtxt) -> SyntaxExpr fails { Stop } {
+    let std = tc.known(fhc.exact.builtin.FAIL_M_CLASS_OP_KEY)
+    if !tc.xopt(.OverloadedStrings) || !tc.xopt(.RebindableSyntax) && tc.qualified_do_module(ctxt).id == 0 { return tc.lookup_qualified_do(ctxt, std)? }
+    // `\arg -> fail (fromString arg)`
+    let fail_ = tc.lookup_qualified_do_expr(ctxt, std)?
+    let from_string = tc.lookup_syntax_expr(tc.known(fhc.exact.builtin.FROM_STRING_CLASS_OP_KEY))?
+    let arg = tc.new_sys_name(tc.var_occ("arg"))
+    let inner = tc.s.hs.add_expr(Span {}, .App { fun: from_string, arg: tc.nl_hs_var(arg) })
+    let body = tc.s.hs.add_expr(Span {}, .App { fun: fail_, arg: tc.s.hs.add_expr(Span {}, .Par { e: inner }) })
+    let pat = tc.s.hs.add_pat(Span {}, .Var { v: LId.of(arg.idp(), Span {}) })
+    let rhs = tc.s.hs.add_grhs(Span {}, GrhsData { guards: tc.s.hs.list([]), body })
+    let lambda = MatchData {
+        ctxt: tc.s.hs.add_match_ctxt(Span {}, .Lambda), pats: tc.s.hs.list([pat]), rhs: Grhss { alts: tc.s.hs.list([rhs]), binds: HsLocalBinds {} }
+    }
+    let alts = tc.s.hs.list([tc.s.hs.add_match(Span {}, lambda)])
+    let matches = tc.s.hs.add_match_group(Span {}, MatchGroupData { alts, origin: .Generated { check: .SkipPmc } })
+    let lam = tc.s.hs.add_expr(Span {}, .Lam { matches })
+    tc.mk_syntax_expr(tc.s.hs.add_expr(Span {}, .Par { e: lam }))
+}
+
+// ---- Recursive statements ----
+
+/// `rnRecStmtsAndThen` up to what follows: brings the names into the open scope.
+fn Tc.rn_rec_stmts(mut tc: Tc, ctxt: StmtCtxt, kind: BodyKind, stmts: Seq<Stmt>) -> Vec<RnSegment> needs { SpliceHost } fails { Stop } {
+    // `collectRecStmtsFixities`
+    let sigs: Vec<FixitySig> = []
+    for i in 0..stmts.len {
+        if tc.s.hs.stmt(tc.s.hs.at(stmts, i)) is .Let { binds } {
+            if tc.s.hs.local_binds(binds) is .Val { binds } {
+                let l = tc.sigs_of(binds)
+                for j in 0..l.len { if tc.s.hs.sig(tc.s.hs.at(l, j)) is .Fix { sig } { sigs.push(sig) } }
+            }
+        }
+    }
+    let fixities = tc.make_mini_fixity_env(sigs[..])?
+    let lhs: Vec<RecStmtLhs> = []
+    tc.rn_rec_stmts_lhs(fixities, stmts, mut lhs)?
+    let bound: Vec<NameId> = []
+    for x in lhs { tc.s.hs.collect_stmt_binders(x.stmt, mut bound) }
+    let new = [x.stmt for x in lhs]
+    tc.bind_rec_names(bound[..], new[..])
+    tc.add_local_fixities(fixities, bound[..])
+    // `rn_rec_stmts`
+    let all = tc.name_set(bound[..])
+    let out: Vec<RnSegment> = []
+    for x in lhs { out.push(tc.rn_rec_stmt(ctxt, kind, all, x)?) }
+    out
+}
+
+/// A statement whose pattern or left sides are renamed, and what its pattern uses.
+@derive(Copy)
+struct RecStmtLhs { stmt: Stmt, fvs: NameSet }
+
+/// `rn_rec_stmts_lhs`, `rn_rec_stmt_lhs`. A `rec` in a `rec` is dissolved.
+fn Tc.rn_rec_stmts_lhs(mut tc: Tc, fixities: MiniFix, stmts: Seq<Stmt>, mut out: Vec<RecStmtLhs>) needs { SpliceHost } fails { Stop } {
+    let from = out.len()
+    for i in 0..stmts.len {
+        let s = tc.s.hs.at(stmts, i)
+        let span = tc.s.hs.stmt_span(s)
+        match tc.s.hs.stmt(s) {
+            .Body { .. } | .Last { .. } => out.push(RecStmtLhs { stmt: s, fvs: NameSet {} })
+            .Bind { pat, body, .. } => {
+                let u = tc.begin_uses()
+                let pat = tc.rn_bind_pat(.Let { top: .NotTopLevel, fixities }, pat)?
+                let fvs = tc.free_use_set(u)
+                tc.drop_uses(u)
+                let new: StmtNode = .Bind { pat, body, bind: SyntaxExpr {}, fail_: SyntaxExpr {}, res_ty: Ty {}, res_mult: Ty {} }
+                out.push(RecStmtLhs { stmt: tc.s.hs.add_stmt(span, new), fvs })
+            }
+            .Let { binds } => match tc.s.hs.local_binds(binds) {
+                .Val { binds: vals } => {
+                    // `rnLocalValBindsLHS`
+                    let vals = tc.rn_val_binds_lhs(.Let { top: .NotTopLevel, fixities }, vals)?
+                    let names: Vec<NameId> = []
+                    tc.s.hs.collect_val_binders(true, vals, mut names)
+                    tc.check_dup_and_shadowed_names(tc.lcl.rdr, names[..])?
+                    let binds = tc.s.hs.add_local_binds(tc.s.hs.local_binds_span(binds), .Val { binds: vals })
+                    out.push(RecStmtLhs { stmt: tc.s.hs.add_stmt(span, .Let { binds }), fvs: NameSet {} })
+                }
+                _ => fail tc.err("TcRnIllegalImplicitParameterBindings")
+            }
+            .Rec { stmt } => tc.rn_rec_stmts_lhs(fixities, tc.s.hs.rec_stmt(stmt).stmts, mut out)?
+            _ => tc.s.panic("rn_rec_stmt")
+        }
+    }
+    let bound: Vec<NameId> = []
+    for i in from..out.len() { tc.s.hs.collect_stmt_binders(out[i].stmt, mut bound) }
+    tc.check_dup_names(bound[..])?
+}
+
+/// `rn_rec_stmt`: `all` are the names of all the statements.
+fn Tc.rn_rec_stmt(mut tc: Tc, ctxt: StmtCtxt, kind: BodyKind, all: NameSet, x: RecStmtLhs) -> RnSegment needs { SpliceHost } fails { Stop } {
+    let span = tc.s.hs.stmt_span(x.stmt)
+    let u = tc.begin_uses()
+    let bound: Vec<NameId> = []
+    let is_bind = false
+    let new: StmtNode = match tc.s.hs.stmt(x.stmt) {
+        .Last { body, no_return, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            .Last { body, no_return, ret: tc.lookup_qualified_do(ctxt, tc.known(fhc.exact.builtin.RETURN_M_CLASS_OP_KEY))? }
+        }
+        .Body { body, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            .Body { ty: Ty {}, body, then_: tc.lookup_qualified_do(ctxt, tc.known(fhc.exact.builtin.THEN_M_CLASS_OP_KEY))?, guard: SyntaxExpr {} }
+        }
+        .Bind { pat, body, .. } => {
+            let body = tc.rn_body_here(kind, body)?
+            for n in tc.name_set_elems(x.fvs) { tc.use_name(n) }
+            let bind = tc.lookup_qualified_do(ctxt, tc.known(fhc.exact.builtin.BIND_M_CLASS_OP_KEY))?
+            let fail_ = tc.get_monad_fail_op(ctxt)?
+            tc.s.hs.collect_pat_binders(pat, mut bound)
+            is_bind = true
+            .Bind { pat, body, bind, fail_, res_ty: Ty {}, res_mult: Ty {} }
+        }
+        .Let { binds } => {
+            tc.s.hs.collect_local_binders(binds, mut bound)
+            match tc.s.hs.local_binds(binds) {
+                .Val { binds: vals } => {
+                    let (noted, noted_names) = (tc.rn.noted_binds.len(), tc.rn.noted_names.len())
+                    let vals = tc.rn_val_binds_rhs(.LocalBind { names: all }, vals)?
+                    // In a `rec` a use by the binding itself counts.
+                    tc.rn.noted_binds.truncate(noted)
+                    tc.rn.noted_names.truncate(noted_names)
+                    .Let { binds: tc.s.hs.add_local_binds(tc.s.hs.local_binds_span(binds), .Val { binds: vals }) }
+                }
+                _ => fail tc.err("TcRnIllegalImplicitParameterBindings")
+            }
+        }
+        _ => {
+            tc.s.panic("rn_rec_stmt")
+            .Missing
+        }
+    }
+    let defs = tc.name_set(bound[..])
+    let uses = tc.free_use_set(u)
+    let fwds = if is_bind { tc.common_name_set(defs, uses) } else { NameSet {} }
+    RnSegment { defs, uses, fwds, stmts: [tc.s.hs.add_stmt(span, new)] }
+}
+
+/// `segmentRecStmts`: one `rec`, or for `mdo` as many and as small ones as possible. What follows uses `Rn.uses` since `from`.
+fn Tc.segment_rec_stmts(mut tc: Tc, span: Span, is_mdo: bool, empty: RecStmtData, segs: Vec<RnSegment>, from: u32) -> Vec<Stmt> {
+    if segs.len() == 0 { return [] }
+    let defs = NameSet {}
+    let uses = NameSet {}
+    for x in segs {
+        defs = tc.plus_name_set(defs, x.defs)
+        uses = tc.plus_name_set(uses, x.uses)
+    }
+    // Only names of `defs` matter.
+    let later: Vec<NameId> = tc.used_since(from, tc.name_set_elems(defs)[..])
+    let fvs_later = tc.name_set(later[..])
+    if is_mdo { return tc.segs_to_stmts(empty, tc.glom_segments(tc.add_fwd_refs(segs)), fvs_later) }
+    let base = tc.s.hs.base()
+    for x in segs { tc.s.hs.push(x.stmts[0]) }
+    let stmts: Seq<Stmt> = tc.s.hs.seq(base)
+    let later_ids = tc.idps(tc.name_set_elems_stable(fvs_later)[..])
+    let rec_ids = tc.idps(tc.name_set_elems_stable(tc.common_name_set(defs, uses))[..])
+    [tc.s.hs.add_stmt(span, .Rec { stmt: tc.s.hs.add_rec_stmt(Span {}, RecStmtData { stmts, later_ids, rec_ids, ..empty }) })]
+}
+
+/// `addFwdRefs`
+fn Tc.add_fwd_refs(mut tc: Tc, segs: Vec<RnSegment>) -> Vec<RnSegment> {
+    let out = segs.clone()
+    let later = NameSet {}
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        out[i].fwds = tc.plus_name_set(out[i].fwds, tc.common_name_set(out[i].uses, later))
+        later = tc.plus_name_set(later, out[i].defs)
+    }
+    out
+}
+
+/// `glomSegments`: a segment that uses something of a later one takes in all up to that one.
+fn Tc.glom_segments(mut tc: Tc, segs: Vec<RnSegment>) -> Vec<RnSegment> {
+    // Those done so far, the first one last.
+    let done: Vec<RnSegment> = []
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        let new = segs[i].clone()
+        // `grab`
+        let first = done.len()
+        for j in 0..done.len() {
+            if !tc.disjoint_name_set(done[j].defs, new.uses) {
+                first = j
+                break
+            }
+        }
+        while done.len() > first {
+            let x = done.pop() ?? break
+            new.defs = tc.plus_name_set(new.defs, x.defs)
+            new.uses = tc.plus_name_set(new.uses, x.uses)
+            new.fwds = tc.plus_name_set(new.fwds, x.fwds)
+            for s in x.stmts { new.stmts.push(s) }
+        }
+        done.push(new)
+    }
+    let out: Vec<RnSegment> = []
+    while done.len() > 0 { out.push(done.pop() ?? break) }
+    out
+}
+
+/// `segsToStmts`
+fn Tc.segs_to_stmts(mut tc: Tc, empty: RecStmtData, segs: Vec<RnSegment>, fvs_later: NameSet) -> Vec<Stmt> {
+    let later = fvs_later
+    let back: Vec<Stmt> = []
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        let first = segs[i].stmts[0]
+        if segs[i].stmts.len() == 1 && segs[i].fwds.map.is_empty() { back.push(first) } else {
+            let later_ids = tc.idps(tc.name_set_elems_stable(tc.common_name_set(segs[i].defs, later))[..])
+            let rec_ids = tc.idps(tc.name_set_elems_stable(segs[i].fwds)[..])
+            let x = RecStmtData { stmts: tc.s.hs.list(segs[i].stmts[..]), later_ids, rec_ids, ..empty }
+            back.push(tc.s.hs.add_stmt(tc.s.hs.stmt_span(first), .Rec { stmt: tc.s.hs.add_rec_stmt(Span {}, x) }))
+        }
+        later = tc.plus_name_set(later, segs[i].uses)
+    }
+    let out: Vec<Stmt> = []
+    while back.len() > 0 { out.push(back.pop() ?? break) }
+    out
+}
+
+// ---- Checks ----
+
+/// `checkLastStmt`
+fn Tc.check_last_stmt(mut tc: Tc, ctxt: StmtCtxt, s: Stmt) -> Stmt fails { Stop } {
+    match tc.s.hs.stmt_ctxt(ctxt) {
+        .Do { flavour: .ListComp } | .Do { flavour: .MonadComp } => {
+            if !(tc.s.hs.stmt(s) is .Last { .. }) { tc.s.panic("checkLastStmt") }
+            s
+        }
+        .Do { flavour: .Do { .. } } | .Do { flavour: .MDo { .. } } | .Arrow => match tc.s.hs.stmt(s) {
+            .Body { body, .. } => tc.s.hs.add_stmt(tc.s.hs.stmt_span(s), .Last { body, no_return: .Nothing, ret: SyntaxExpr {} })
+            .Last { .. } => s
+            _ => fail tc.err("TcRnLastStmtNotExpr")
+        }
+        _ => {
+            tc.check_stmt(ctxt, s)?
+            s
+        }
+    }
+}
+
+/// `checkStmt`
+fn Tc.check_stmt(mut tc: Tc, ctxt: StmtCtxt, s: Stmt) fails { Stop } { if !tc.ok_stmt(ctxt, tc.s.hs.stmt(s)) { fail tc.err("TcRnUnexpectedStatementInContext") } }
+
+/// `okStmt`
+fn Tc.ok_stmt(tc: Tc, ctxt: StmtCtxt, x: StmtNode) -> bool {
+    match tc.s.hs.stmt_ctxt(ctxt) {
+        .PatGuard { .. } => x is .Body { .. } | .Bind { .. } | .Let { .. }
+        .Par { ctxt } => {
+            if x is .Let { binds } { if binds.id != 0 && tc.s.hs.local_binds(binds) is .Ip { .. } { return false } }
+            tc.ok_stmt(ctxt, x)
+        }
+        .Trans { ctxt } => tc.ok_stmt(ctxt, x)
+        .Do { flavour: .ListComp } | .Do { flavour: .MonadComp } => match x {
+            .Bind { .. } | .Let { .. } | .Body { .. } => true
+            .Par { .. } => tc.xopt(.ParallelListComp)
+            .Trans { .. } => tc.xopt(.TransformListComp)
+            _ => false
+        }
+        // `okDoStmt`
+        .Do { .. } | .Arrow => match x {
+            .Rec { .. } => tc.xopt(.RecursiveDo) || tc.s.hs.stmt_ctxt(ctxt) is .Arrow
+            .Bind { .. } | .Let { .. } | .Body { .. } => true
+            _ => false
+        }
+        .Missing => true
+    }
+}

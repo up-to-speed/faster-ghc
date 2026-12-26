@@ -1,0 +1,527 @@
+/// The rewrite rules of programs: which of them match a call, and what they make of it. They are only used with `-fenable-rewrite-rules`; the
+/// rules that GHC has built in are in `constant_fold.blood`.
+///
+/// Ported from GHC.Core.Rules, and `eqCoreExpr` from GHC.Core.Map.Expr.
+namespace fhc.exact.core
+
+/// `RuleMatchEnv`. `flt` is `rv_fltR`. Without `unfold` no unfolding may be looked at (`noUnfoldingFun`).
+@derive(Copy)
+priv struct RuleMatchEnv { lcl: RnEnv2, tmpls: fhc.exact.Map64, flt: Subst, unfold: bool, phase: Option<Phase> }
+
+/// What a match is wrapped in.
+@derive(Copy)
+priv enum RuleWrap { Let { bind: Bind }, Tick { tick: Tick } }
+
+/// `RuleSubst`: `wraps` is `rs_binds`, the outermost first, and `binders` is `rs_bndrs`. `ids` gives expressions.
+priv struct RuleSubst { tvs: fhc.exact.Map64, ids: fhc.exact.Map64, wraps: Vec<RuleWrap>, binders: Vec<Var> }
+
+/// Two expressions that must still match, or two alternatives' types.
+@derive(Copy)
+priv struct RulePair { env: RuleMatchEnv, template: Expr, target: Expr, co: Co }
+
+/// `lookupRule` for the rules that aren't built in: the best one that matches, and what it makes of the call.
+fn Store.lookup_rule(mut s: Store, scope: InScopeEnv, phase: Phase, from: [Expr], rules: [u32]) -> Option<(u32, Expr)> {
+    let args: Vec<Expr> = []
+    let ticks: Vec<Tick> = []
+    for a in from {
+        s.floatable_ticks(a, mut ticks)
+        args.push(s.without_floatable_ticks(a))
+    }
+    let rough = s.rough_top_names(from)
+    let best: Option<(u32, Expr)> = .None
+    // GHC collects the matches in front of a list, so the last one is the first that `findBest` sees.
+    let found: Vec<(u32, Expr)> = []
+    for at in rules {
+        let .Rule { act, rough: tops, binders, args: template, rhs, .. } = s.rules[at.to_u64()] else { continue }
+        if !phase.is_active(act) || s.rule_cant_match(tops, rough) { continue }
+        let templates = s.exprs_of(template)
+        if s.match_rule(scope, true, binders, templates, args, rhs) is .Some(e) { found.push((at, s.mk_ticks(ticks, e))) }
+    }
+    while true {
+        let (at, e) = found.pop() catch { _ => break }
+        // `findBest`
+        if best is .Some((old, _)) { if s.is_more_specific(scope.in_scope, old, at) || !s.is_more_specific(scope.in_scope, at, old) { continue } }
+        best = .Some((at, e))
+    }
+    best
+}
+
+/// The expressions of a list in `Store.words`.
+priv fn Store.exprs_of(s: Store, l: fhc.exact.List) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for i in 0..l.len { out.push(Expr { id: s.words[(l.from + i).to_u64()] }) }
+    out
+}
+
+/// `isMoreSpecific`
+priv fn Store.is_more_specific(mut s: Store, in_scope: Scope, a: u32, b: u32) -> bool {
+    let .Rule { binders: ours, args: targets, .. } = s.rules[a.to_u64()] else { return false }
+    let .Rule { binders, args, rhs, .. } = s.rules[b.to_u64()] else { return true }
+    let u = Subst { in_scope }
+    for i in 0..ours.len { u = s.extend_in_scope(u, s.var_at(ours, i)) }
+    let (templates, given) = (s.exprs_of(args), s.exprs_of(targets))
+    s.match_rule(InScopeEnv { in_scope: u.in_scope, phase: .None }, false, binders, templates, given, rhs) is .Some(_)
+}
+
+/// `roughTopNames`: the name at the head of each argument, or 0.
+pub fn Store.rough_top_names(mut s: Store, args: [Expr]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in args {
+        let e = a
+        let name = 0u32
+        while true { match s.expr(e) {
+            .Type { ty } => {
+                if s.tc_split_ty_con_app(ty) is .Some((tc, _)) { name = s.tycon(tc).name.id }
+                break
+            }
+            .App { fun, .. } => e = fun
+            .Var { v } => {
+                if s.is_global_id(v) && (s.data_con_of_work_id(v).id != 0 || s.id_info(v).arity > 0) { name = s.var_name(v).id }
+                break
+            }
+            .Tick { tick, e: inner } if tickish_floatable(tick) => e = inner
+            _ => break
+        } }
+        out.push(name)
+    }
+    out
+}
+
+/// `ruleCantMatch`
+priv fn Store.rule_cant_match(s: Store, tops: fhc.exact.List, args: [u32]) -> bool {
+    for i in 0..std.num.min(tops.len.to_u64(), args.len()) {
+        let want = s.words[tops.from.to_u64() + i]
+        if want != 0 && args[i] != 0 && want != args[i] { return true }
+    }
+    false
+}
+
+/// `matchN`
+priv fn Store.match_rule(mut s: Store, scope: InScopeEnv, unfold: bool, binders: Vars, templates: [Expr], targets: [Expr], rhs: Expr) -> Option<Expr> {
+    if templates.len() > targets.len() { return .None }
+    let lcl = RnEnv2 { in_scope: scope.in_scope }
+    let new: Vec<Var> = []
+    let tmpls = fhc.exact.Map64 {}
+    for i in 0..binders.len {
+        let (inner, w) = s.rn_bndr_l(lcl, s.var_at(binders, i))
+        lcl = inner
+        new.push(w)
+        tmpls = s.add_to_set(tmpls, w)
+    }
+    let env = RuleMatchEnv { lcl, tmpls, flt: Subst { in_scope: lcl.in_scope }, unfold, phase: scope.phase }
+    let m = RuleSubst { tvs: fhc.exact.Map64 {}, ids: fhc.exact.Map64 {}, wraps: [], binders: [] }
+    for i in 0..templates.len() { if !s.match_exprs(mut m, env, templates[i], targets[i]) { return .None } }
+    // `lookup_tmpl`
+    let u = Subst { in_scope: scope.in_scope }
+    let args: Vec<Expr> = []
+    for v in new {
+        if s.is_id(v) {
+            let found = s.maps.get(m.ids, s.unique(v))
+            if found == 0 {
+                let co = if s.is_co_var(v) { s.refl_co_of_var(v) } else { Co {} }
+                if co.id == 0 {
+                    s.panic("Template variable unbound in rewrite rule")
+                    return .None
+                }
+                co = s.subst_co(u, co)
+                u = s.extend_cv_subst(u, v, co)
+                args.push(s.add_expr(.Coercion { co }))
+                continue
+            }
+            let e = Expr { id: found }
+            if s.expr(e) is .Coercion { co } { u = s.extend_cv_subst(u, v, co) }
+            args.push(e)
+        } else {
+            let found = s.maps.get(m.tvs, s.unique(v))
+            let ty = Ty { id: found }
+            if found == 0 {
+                // `anyTypeOfKind`
+                let kind = s.subst_ty(u, s.var_type(v))
+                ty = s.mk_ty_con_app(s.known_tycon(fhc.exact.builtin.ANY_TYCON_KEY), s.add_tys([kind]))
+            }
+            u = s.extend_tv_subst(u, v, ty)
+            args.push(s.add_expr(.Type { ty }))
+        }
+    }
+    let e = s.mk_apps(s.mk_lams(binders, rhs), args)
+    for i in 0..m.wraps.len() { match m.wraps[m.wraps.len() - 1 - i] {
+        .Let { bind } => e = s.add_expr(.Let { bind, body: e })
+        .Tick { tick } => e = s.mk_tick(tick, e)
+    } }
+    .Some(e)
+}
+
+/// `isReflCoVar_maybe`, or 0.
+priv fn Store.refl_co_of_var(mut s: Store, v: Var) -> Co {
+    let (_, _, a, b, role) = s.co_var_kinds_types_role(v)
+    if s.eq_type(a, b) { s.mk_refl_co(role, a) } else { Co {} }
+}
+
+/// `match`, with what is still to be matched on a stack of our own. Nothing is ever taken back: what doesn't match ends all.
+priv fn Store.match_exprs(mut s: Store, mut m: RuleSubst, from: RuleMatchEnv, template: Expr, target: Expr) -> bool {
+    let todo: Vec<RulePair> = [RulePair { env: from, template, target, co: Co {} }]
+    let steps = 0u64
+    while true {
+        let p = todo.pop() catch { _ => break }
+        let RulePair { env, template: a, target: b, co: mco } = p
+        steps += 1
+        if steps > MOST_STEPS {
+            s.panic("too many steps in a rule")
+            return false
+        }
+        if s.expr(b) is .Tick { tick, e } {
+            if !tickish_floatable(tick) { return false }
+            m.wraps.push(.Tick { tick })
+            todo.push(RulePair { env, template: a, target: e, co: mco })
+            continue
+        }
+        if s.expr(a) is .Tick { tick, e } {
+            if !tickish_floatable(tick) { s.panic("Tick in rule") }
+            todo.push(RulePair { env, template: e, target: b, co: mco })
+            continue
+        }
+        if s.expr(a) is .Type { ty } { if s.expr(b) is .Type { ty: other } {
+            if !s.match_rule_ty(mut m, env, ty, other) { return false }
+            continue
+        } }
+        if mco.id == 0 { if s.expr(a) is .Coercion { co } { if s.expr(b) is .Coercion { co: other } {
+            if !s.match_rule_co(mut m, env, co, other) { return false }
+            continue
+        } } }
+        if s.expr(b) is .Cast { e, co } {
+            let both = s.check_reflexive_mco(s.mk_trans_mco_r(co, mco))
+            todo.push(RulePair { env, template: a, target: e, co: both })
+            continue
+        }
+        if s.expr(a) is .Cast { e, co } {
+            let other = mco
+            if mco.id == 0 { other = s.mk_refl_co(.Representational, s.expr_type(b)) }
+            if !s.match_rule_co(mut m, env, co, other) { return false }
+            todo.push(RulePair { env, template: e, target: b, co: Co {} })
+            continue
+        }
+        if s.expr(a) is .Lit { lit } { if s.expr(b) is .Lit { lit: other } { if s.same_literal(lit, other) { continue } } }
+        if s.expr(a) is .Var { v } {
+            let e = s.mk_cast_mco(b, mco)
+            if !s.match_rule_var(mut m, env, v, e) { return false }
+            continue
+        }
+        // From here on the order of GHC's equations matters.
+        if s.expr(b) is .Var { v } { if !s.in_rn_env_r(env.lcl, v) {
+            let e = s.rule_unfolding(env, s.lookup_in_scope(s.force(env.lcl.in_scope), v))
+            if e.id != 0 {
+                let lcl = RnEnv2 { right: fhc.exact.Map64 {}, ..env.lcl }
+                todo.push(RulePair { env: RuleMatchEnv { lcl, ..env }, template: a, target: e, co: mco })
+                continue
+            }
+        } }
+        if mco.id == 0 { if s.expr(a) is .App { fun, arg } {
+            if s.match_template_lambda(mut m, env, a, b) is .Some(ok) {
+                if !ok { return false }
+                continue
+            }
+            if s.expr(b) is .App { fun: other, arg: given } {
+                todo.push(RulePair { env, template: arg, target: given, co: Co {} })
+                todo.push(RulePair { env, template: fun, target: other, co: Co {} })
+                continue
+            }
+        } }
+        if s.expr(b) is .Let { bind, body } {
+            // `okToFloat`
+            if s.is_join_bind(bind) || s.maps.disjoint(s.bind_free_vars(bind), env.lcl.right) == false { return false }
+            let u = Subst { in_scope: env.lcl.in_scope, ..env.flt }
+            for v in m.binders { u = s.extend_in_scope(u, v) }
+            let (flt, new) = s.subst_bind(u, bind)
+            let lcl = env.lcl
+            let set = s.force(lcl.in_scope)
+            let binders: Vec<Var> = []
+            for q in s.pairs_of(new) {
+                set = s.add_to_set(set, q.v)
+                binders.push(q.v)
+            }
+            lcl.in_scope = Scope.of(set)
+            m.wraps.push(.Let { bind: new })
+            binders.append_move(std.mem.take(mut m.binders))
+            m.binders = binders
+            todo.push(RulePair { env: RuleMatchEnv { lcl, flt, ..env }, template: a, target: body, co: mco })
+            continue
+        }
+        if s.expr(a) is .Lam { v, body } {
+            let casted = s.mk_cast_mco(b, mco)
+            let set = s.maps.plus(s.force(env.lcl.in_scope), s.expr_free_vars(casted))
+            let ticks: Vec<Tick> = []
+            if s.expr_is_lambda(InScopeEnv { in_scope: Scope.of(set), phase: env.phase }, env.unfold, casted, mut ticks) is .Some((w, inner)) {
+                // `flip (foldr mkTick) ts`
+                for t in ticks { m.wraps.push(.Tick { tick: t }) }
+                todo.push(RulePair { env: s.under_rule_binders(env, v, w), template: body, target: inner, co: Co {} })
+                continue
+            }
+        }
+        if s.expr(b) is .Lam { .. } {
+            if s.rule_eta_reduce(env, b) is .Some((inner, short)) {
+                todo.push(RulePair { env: inner, template: a, target: short, co: mco })
+                continue
+            }
+        }
+        if s.expr(a) is .Case { scrut, binder, ty, alts } { if s.expr(b) is .Case { scrut: scrut2, binder: binder2, ty: ty2, alts: alts2 } {
+            if !s.match_rule_ty(mut m, env, ty, ty2) || alts.len != alts2.len { return false }
+            // The scrutinees come first, and nothing before the alternatives can depend on their order.
+            let under = s.under_rule_binders(env, binder, binder2)
+            for i in 0..alts.len {
+                let k = alts.len - 1 - i
+                let (x, y) = (s.alts[(alts.from + k).to_u64()], s.alts[(alts2.from + k).to_u64()])
+                if !s.same_alt_con(x.con, y.con) { return false }
+                let inner = under
+                for j in 0..std.num.min(x.vars.len, y.vars.len) { inner = s.under_rule_binders(inner, s.var_at(x.vars, j), s.var_at(y.vars, j)) }
+                todo.push(RulePair { env: inner, template: x.rhs, target: y.rhs, co: mco })
+            }
+            todo.push(RulePair { env, template: scrut, target: scrut2, co: Co {} })
+            continue
+        } }
+        return false
+    }
+    true
+}
+
+/// `rnMatchBndr2`
+priv fn Store.under_rule_binders(mut s: Store, env: RuleMatchEnv, a: Var, b: Var) -> RuleMatchEnv {
+    RuleMatchEnv { lcl: s.rn_bndr2(env.lcl, a, b), flt: s.del_bndr(env.flt, b), ..env }
+}
+
+/// `expandUnfolding_maybe (rv_unf renv v)`, or 0.
+priv fn Store.rule_unfolding(mut s: Store, env: RuleMatchEnv, v: Var) -> Expr {
+    if !env.unfold || !s.is_id(v) { return Expr {} }
+    let u = s.unfolding_within(InScopeEnv { in_scope: env.lcl.in_scope, phase: env.phase }, v)
+    if is_expandable_unfolding(u) { s.unfolding_template(u) } else { Expr {} }
+}
+
+/// The equation of `match` for a template variable applied to different variables that are bound inside the template: it stands for a function
+/// of these. Nothing if the equation doesn't apply.
+priv fn Store.match_template_lambda(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, a: Expr, b: Expr) -> Option<bool> {
+    let (head, args) = s.collect_args(a)
+    let .Var { v } = s.expr(head) else { return .None }
+    let f = s.rn_occ_l(env.lcl, v)
+    if !s.in_set(env.tmpls, f) { return .None }
+    let vars: Vec<Var> = []
+    for x in args {
+        let .Var { v: w } = s.expr(x) else { return .None }
+        let new = Var { id: s.maps.get(env.lcl.left, s.unique(w)) }
+        if new.id == 0 || s.in_set(env.tmpls, new) { return .None }
+        for y in vars { if s.same_var(y, new) { return .None } }
+        vars.push(new)
+    }
+    // `can_decompose_app_instead`
+    if s.expr(a) is .App { arg, .. } { if s.expr(arg) is .Var { v: v1 } { if s.expr(b) is .App { fun, arg: arg2 } { if s.expr(arg2) is .Var { v: v2 } {
+        if s.same_var(s.rn_occ_l(env.lcl, v1), s.rn_occ_r(env.lcl, v2)) && !s.in_set(s.expr_free_vars(fun), v2) { return .None }
+    } } } }
+    // `to_target`: the variable as the target calls it.
+    let keys: Vec<u64> = []
+    s.maps.keys(env.lcl.right, mut keys)
+    for i in 0..vars.len() { for k in keys {
+        let w = Var { id: s.maps.get(env.lcl.right, k) }
+        if s.same_var(w, vars[i]) {
+            vars[i] = s.set_var_unique(w, k)
+            break
+        }
+    } }
+    let e = s.mk_lams_of(vars, b)
+    .Some(s.match_template_var(mut m, env, f, e))
+}
+
+/// `eta_reduce`
+priv fn Store.rule_eta_reduce(mut s: Store, from: RuleMatchEnv, start: Expr) -> Option<(RuleMatchEnv, Expr)> {
+    let env = from
+    let e = start
+    let binds: Vec<Bind> = []
+    let vars: Vec<Var> = []
+    while true { match s.expr(e) {
+        .Let { bind, body } => {
+            binds.push(bind)
+            e = body
+        }
+        .Lam { v, body } => {
+            let (lcl, w) = s.rn_bndr_r(env.lcl, v)
+            env.lcl = lcl
+            vars.push(w)
+            e = body
+        }
+        .App { fun, arg } => {
+            let v = vars.pop() catch { _ => break }
+            let given = match s.expr(arg) { .Var { v: a } => a, .Type { ty } => s.get_ty_var(ty), _ => Var {} }
+            if given.id == 0 || !s.same_var(v, s.rn_occ_r(env.lcl, given)) { return .None }
+            e = fun
+        }
+        _ => break
+    } }
+    if !vars.is_empty() { return .None }
+    for i in 0..binds.len() { e = s.add_expr(.Let { bind: binds[binds.len() - 1 - i], body: e }) }
+    .Some((env, e))
+}
+
+/// `match_co`
+priv fn Store.match_rule_co(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, a: Co, b: Co) -> bool {
+    if s.co(a) is .Var { v } { return s.match_rule_var(mut m, env, v, s.add_expr(.Coercion { co: b })) }
+    let .Some((ty, role)) = s.refl_co_parts(a) else { return false }
+    let .Some((other, role2)) = s.refl_co_parts(b) else { return false }
+    role == role2 && s.match_rule_ty(mut m, env, ty, other)
+}
+
+/// `match_ty`
+priv fn Store.match_rule_ty(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, a: Ty, b: Ty) -> bool {
+    let .Some(tvs) = s.rule_match_ty_ki_x(env.tmpls, env.lcl, m.tvs, a, b) else { return false }
+    m.tvs = tvs
+    true
+}
+
+/// `match_var`
+priv fn Store.match_rule_var(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, from: Var, e: Expr) -> bool {
+    let v = s.rn_occ_l(env.lcl, from)
+    if s.in_set(env.tmpls, v) { return s.match_template_var(mut m, env, v, e) }
+    let .Var { v: w } = s.expr(e) else { return false }
+    if s.in_rn_env_r(env.lcl, w) { return s.same_var(v, s.rn_occ_r(env.lcl, w)) }
+    match s.expr(s.lookup_id_subst(env.flt, w)) { .Var { v: x } => s.same_var(v, x), _ => false }
+}
+
+/// `match_tmpl_var`
+priv fn Store.match_template_var(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, v: Var, from: Expr) -> bool {
+    if !s.maps.disjoint(s.expr_free_vars(from), env.lcl.right) { return false }
+    let e = if m.binders.is_empty() { from } else { s.subst_expr(env.flt, from) }
+    let key = s.unique(v)
+    let old = s.maps.get(m.ids, key)
+    if old != 0 { return s.eq_core_expr(Expr { id: old }, e) }
+    if !s.match_rule_ty(mut m, env, s.var_type(v), s.expr_type(from)) { return false }
+    m.ids = s.maps.insert(m.ids, key, e.id)
+    true
+}
+
+/// `eqCoreExpr`: the same but for the names of bound variables. All coercions as arguments count as the same.
+pub fn Store.eq_core_expr(mut s: Store, a: Expr, b: Expr) -> bool { s.eq_core_expr_x(RnEnv2 {}, false, a, b) }
+
+/// A pair to compare, and the binders around it. For alternatives, the pair are two `case`s, and `alts` is 1 + the number of those that are the same.
+@derive(Copy)
+priv struct EqExprs { env: RnEnv2, a: Expr, b: Expr, alts: u32 = 0 }
+
+/// `eqDeBruijnExpr`: looks at things in the same order as GHC and stops where it does. With `coherent`, all dictionaries of one type count as the same
+/// (`makeDictsCoherent`); to find out what is a dictionary may read interface files.
+pub fn Store.eq_core_expr_x(mut s: Store, around: RnEnv2, coherent: bool, a: Expr, b: Expr) -> bool {
+    let todo: Vec<EqExprs> = [EqExprs { env: around, a, b }]
+    while true {
+        let item = todo.pop() catch { _ => break }
+        let EqExprs { env, a: x, b: y, alts: done } = item
+        if done > 0 {
+            if !s.eq_next_alt(mut todo, item) { return false }
+            continue
+        }
+        if coherent {
+            let (left, right) = (s.is_dictionary(x), s.is_dictionary(y))
+            if left != right {
+                // GHC compares an application of `error` to three arguments with the other expression.
+                s.look_at_functions(if left { y } else { x }, 3)
+                return false
+            }
+            if left {
+                if !s.eq_type_x(env, s.expr_type(x), s.expr_type(y)) { return false }
+                continue
+            }
+        }
+        let same = match s.expr(x) {
+            .Var { v } => match s.expr(y) {
+                .Var { v: w } => s.in_rn_env_l(env, v) == s.in_rn_env_r(env, w) && s.same_var(s.rn_occ_l(env, v), s.rn_occ_r(env, w))
+                _ => false
+            }
+            .Lit { lit } => match s.expr(y) { .Lit { lit: other } => s.same_literal(lit, other), _ => false }
+            .Type { ty } => match s.expr(y) { .Type { ty: other } => s.eq_type_x(env, ty, other), _ => false }
+            .Coercion { .. } => s.expr(y) is .Coercion { .. }
+            .Cast { e, co } => match s.expr(y) {
+                .Cast { e: other, co: co2 } => {
+                    todo.push(EqExprs { env, a: e, b: other })
+                    s.eq_type_x(env, s.coercion_type(co), s.coercion_type(co2))
+                }
+                _ => false
+            }
+            .App { fun, arg } => match s.expr(y) {
+                .App { fun: fun2, arg: arg2 } => {
+                    todo.push(EqExprs { env, a: arg, b: arg2 })
+                    todo.push(EqExprs { env, a: fun, b: fun2 })
+                    true
+                }
+                _ => false
+            }
+            .Tick { tick, e } => match s.expr(y) {
+                .Tick { tick: tick2, e: other } => {
+                    todo.push(EqExprs { env, a: e, b: other })
+                    s.same_tick(tick, tick2)
+                }
+                _ => false
+            }
+            .Lam { v, body } => match s.expr(y) {
+                .Lam { v: w, body: other } => {
+                    todo.push(EqExprs { env: s.rn_bndr2(env, v, w), a: body, b: other })
+                    s.eq_binder_x(env, v, w)
+                }
+                _ => false
+            }
+            .Let { bind, body } => match s.expr(y) {
+                .Let { bind: bind2, body: other } => {
+                    let (l, r) = (s.pairs_of(bind), s.pairs_of(bind2))
+                    let ok = bind.rec == bind2.rec && l.len() == r.len()
+                    let inner = env
+                    if ok { for i in 0..l.len() {
+                        if bind.rec { ok = ok && s.eq_type_x(env, s.var_type(l[i].v), s.var_type(r[i].v)) }
+                        inner = s.rn_bndr2(inner, l[i].v, r[i].v)
+                    } }
+                    todo.push(EqExprs { env: inner, a: body, b: other })
+                    if ok { for i in 0..l.len() {
+                        let at = l.len() - 1 - i
+                        todo.push(EqExprs { env: if bind.rec { inner } else { env }, a: l[at].rhs, b: r[at].rhs })
+                    } }
+                    ok
+                }
+                _ => false
+            }
+            .Case { scrut, ty, alts, .. } => match s.expr(y) {
+                .Case { scrut: scrut2, ty: ty2, alts: alts2, .. } => {
+                    if alts.len == 0 && alts2.len == 0 && !s.eq_type_x(env, ty, ty2) { return false }
+                    if alts.len > 0 { todo.push(EqExprs { env, a: x, b: y, alts: 1 }) }
+                    todo.push(EqExprs { env, a: scrut, b: scrut2 })
+                    alts.len > 0 || alts2.len == 0
+                }
+                _ => false
+            }
+            .Missing => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// The next alternatives of two `case`s: compares what they match, and leaves the rest to be done.
+priv fn Store.eq_next_alt(mut s: Store, mut todo: Vec<EqExprs>, item: EqExprs) -> bool {
+    let (binder, alts) = match s.expr(item.a) { .Case { binder, alts, .. } => (binder, alts), _ => return false }
+    let (binder2, alts2) = match s.expr(item.b) { .Case { binder: binder2, alts: alts2, .. } => (binder2, alts2), _ => return false }
+    let i = item.alts - 1
+    if i == alts.len || i == alts2.len { return alts.len == alts2.len }
+    let (p, q) = (s.alts[(alts.from + i).to_u64()], s.alts[(alts2.from + i).to_u64()])
+    if !s.same_alt_con(p.con, q.con) || p.vars.len != q.vars.len { return false }
+    let inner = s.rn_bndr2(item.env, binder, binder2)
+    for j in 0..p.vars.len { inner = s.rn_bndr2(inner, s.var_at(p.vars, j), s.var_at(q.vars, j)) }
+    todo.push(EqExprs { alts: item.alts + 1, ..item })
+    todo.push(EqExprs { env: inner, a: p.rhs, b: q.rhs })
+    true
+}
+
+pub fn Store.eq_binder_x(mut s: Store, env: RnEnv2, v: Var, w: Var) -> bool {
+    s.is_id(v) == s.is_id(w) && s.eq_type_x(env, s.var_type(v), s.var_type(w)) && (!s.is_id(v) || s.eq_type_x(env, s.var(v).mult, s.var(w).mult))
+}
+
+/// Whether `makeDictsCoherent` puts something else in place of this expression.
+priv fn Store.is_dictionary(mut s: Store, e: Expr) -> bool { match s.expr(e) { .Var { v } => s.type_determines_value(s.var_type(v)), _ => false } }
+
+/// Looks at what is applied to something, up to so many arguments.
+priv fn Store.look_at_functions(mut s: Store, from: Expr, most: u32) {
+    let e = from
+    for _ in 0..most {
+        e = match s.expr(e) { .App { fun, .. } => fun, _ => return }
+        let _ = s.is_dictionary(e)
+    }
+}

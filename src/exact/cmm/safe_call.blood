@@ -1,0 +1,195 @@
+/// Turns the block end `ForeignCall`, a safe foreign call, into statements and a jump to the continuation.
+///
+/// Ported from `lowerSafeForeignCall` in GHC.Cmm.LayoutStack, `saveThreadState` and `loadThreadState` in
+/// GHC.StgToCmm.Foreign, `copyOutOflow` in GHC.Cmm.Graph. No register of the STG machine that arm64 keeps in a real
+/// one is lost in a C call, so nothing is saved for that.
+namespace fhc.exact.cmm
+
+// Offsets of fields, with the header where it is a closure's.
+const TSO_STACKOBJ: i64 = 24
+const TSO_ALLOC_LIMIT: i64 = 112
+const STACK_SP: i64 = 16
+const STACK_STACK: i64 = 24
+const RESERVED_STACK_WORDS: i64 = 21
+const BDESCR_START: i64 = 0
+const BDESCR_FREE: i64 = 8
+const BDESCR_BLOCKS: i64 = 48
+const BLOCK_SIZE: i64 = 4096
+
+/// `lowerSafeForeignCall` for all blocks, in ascending order.
+fn lower_foreign_calls(mut f: Flow, mut g: Group, labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply) {
+    for b in 1..f.len() {
+        if f.gone[b] { continue }
+        if f.last[b] is .ForeignCall { target, results, args, succ, ret_args, ret_off, interruptible } {
+            let m = f.middle[b]
+            let from = g.nodes.len().to_u32()
+            for i in m.from..m.from + m.len {
+                let node = g.nodes[i.to_u64()]
+                g.nodes.push(node)
+            }
+            let id = LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+            let new_base = LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+            save_thread_state(mut g, labels, mut uniques, mut supply)
+            // GHC makes all registers of `suspend` and `resume` before it writes the calls.
+            let load = LoadState {
+                tso: LocalReg { unique: uniques.take(mut supply), type_: gc_word() }
+                stack: LocalReg { unique: uniques.take(mut supply), type_: gc_word() }
+                nursery: LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+                free: LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+                start: LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+            }
+            // A label for the new code (`lgraphOfAGraph`), which nothing uses.
+            let _ = uniques.take(mut supply)
+
+            let base = g.global(.BaseReg)
+            let flag = g.expr(int_lit(if interruptible { 1 } else { 0 }, .W64))
+            let suspend_args = g.list([base, flag])
+            g.prim_call(.SuspendThread, id, suspend_args)
+            g.nodes.push(.UnsafeCall { target, results, args })
+            let id_expr = g.local(id)
+            let resume_args = g.list([id_expr])
+            g.prim_call(.ResumeThread, new_base, resume_args)
+            let value = g.local(new_base)
+            g.nodes.push(.Assign { reg: global_reg(.BaseReg), value })
+            load_thread_state(mut g, labels, load)
+            let regs = copy_out(mut g, results)
+
+            f.middle[b] = fhc.exact.List { from, len: g.nodes.len().to_u32() - from }
+            let sp = g.global(.Sp)
+            let to = g.expr(.Load { addr: sp, type_: b_word(), align: .Natural })
+            f.last[b] = .Call { target: to, cont: succ, regs, args: 8, ret_args, ret_off }
+        }
+    }
+}
+
+fn global_reg(r: GlobalReg) -> Reg { .Global { reg: r, type_: r.spill_type() } }
+
+/// An expression that is just a global register.
+fn Group.global(mut g: Group, r: GlobalReg) -> u32 { g.expr(.Reg { reg: global_reg(r) }) }
+
+fn Group.local(mut g: Group, r: LocalReg) -> u32 { g.expr(.Reg { reg: .Local(r) }) }
+
+fn Group.local_off(mut g: Group, r: LocalReg, by: i64) -> u32 { g.expr(cmm_reg_off(.Local(r), by)) }
+
+fn Group.load(mut g: Group, addr: u32, type_: Type) -> u32 { g.expr(.Load { addr, type_, align: .Natural }) }
+
+fn Group.assign(mut g: Group, r: LocalReg, value: u32) { g.nodes.push(.Assign { reg: .Local(r), value }) }
+
+fn Group.store(mut g: Group, addr: u32, value: u32) { g.nodes.push(.Store { addr, value, align: .Natural }) }
+
+/// A call of a primitive operation with one result.
+fn Group.prim_call(mut g: Group, op: Callish, result: LocalReg, args: fhc.exact.List) {
+    g.targets.push(.Prim { op })
+    let results = fhc.exact.List { from: g.locals.len().to_u32(), len: 1 }
+    g.locals.push(result)
+    g.nodes.push(.UnsafeCall { target: (g.targets.len() - 1).to_u32(), results, args })
+}
+
+/// `saveThreadState` with `closeNursery`
+fn save_thread_state(mut g: Group, labels: Labels, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply) {
+    let tso = LocalReg { unique: uniques.take(mut supply), type_: gc_word() }
+    let nursery = LocalReg { unique: uniques.take(mut supply), type_: b_word() }
+
+    let current = g.global(.CurrentTSO)
+    g.assign(tso, current)
+    let obj_at = g.local_off(tso, TSO_STACKOBJ)
+    let obj = g.load(obj_at, b_word())
+    let sp_at = g.cmm_offset(labels, obj, STACK_SP)
+    let sp = g.global(.Sp)
+    g.store(sp_at, sp)
+
+    let current_nursery = g.global(.CurrentNursery)
+    g.assign(nursery, current_nursery)
+    let hp = g.expr(cmm_reg_off(global_reg(.Hp), 8))
+    let free_at = g.local_off(nursery, BDESCR_FREE)
+    g.store(free_at, hp)
+    let start_at = g.local_off(nursery, BDESCR_START)
+    let start = g.load(start_at, b_word())
+    let used = g.op2(.Sub { w: .W64 }, hp, start)
+    g.add_to_limit(tso, .Sub { w: .W64 }, used)
+}
+
+/// `tso->alloc_limit = tso->alloc_limit op amount`
+fn Group.add_to_limit(mut g: Group, tso: LocalReg, op: MachOp, amount: u32) {
+    let at = g.local_off(tso, TSO_ALLOC_LIMIT)
+    let old = g.load(at, cmm_bits(.W64))
+    let wide = g.op1(.UUConv { from: .W64, to: .W64 }, amount)
+    let new = g.op2(op, old, wide)
+    g.store(at, new)
+}
+
+/// The registers `load_thread_state` uses.
+@derive(Copy)
+struct LoadState { tso: LocalReg, stack: LocalReg, nursery: LocalReg, free: LocalReg, start: LocalReg }
+
+/// `loadThreadState` with `openNursery`
+fn load_thread_state(mut g: Group, labels: Labels, r: LoadState) {
+    let current = g.global(.CurrentTSO)
+    g.assign(r.tso, current)
+    let obj_at = g.local_off(r.tso, TSO_STACKOBJ)
+    let obj = g.load(obj_at, b_word())
+    g.assign(r.stack, obj)
+    let sp_at = g.local_off(r.stack, STACK_SP)
+    let sp = g.load(sp_at, b_word())
+    g.nodes.push(.Assign { reg: global_reg(.Sp), value: sp })
+    let limit = g.local_off(r.stack, STACK_STACK + 8 * RESERVED_STACK_WORDS)
+    g.nodes.push(.Assign { reg: global_reg(.SpLim), value: limit })
+    let zero = g.expr(int_lit(0, .W64))
+    g.nodes.push(.Assign { reg: global_reg(.HpAlloc), value: zero })
+
+    let nursery = g.global(.CurrentNursery)
+    g.assign(r.nursery, nursery)
+    let free_at = g.local_off(r.nursery, BDESCR_FREE)
+    let free = g.load(free_at, b_word())
+    g.assign(r.free, free)
+    let hp = g.local_off(r.free, -8)
+    g.nodes.push(.Assign { reg: global_reg(.Hp), value: hp })
+    let start_at = g.local_off(r.nursery, BDESCR_START)
+    let start = g.load(start_at, b_word())
+    g.assign(r.start, start)
+    let blocks_at = g.local_off(r.nursery, BDESCR_BLOCKS)
+    let blocks = g.load(blocks_at, cmm_bits(.W32))
+    let count = g.op1(.SSConv { from: .W32, to: .W64 }, blocks)
+    let block_size = g.expr(int_lit(BLOCK_SIZE, .W64))
+    let size = g.op2(.Mul { w: .W64 }, count, block_size)
+    let last = g.cmm_offset(labels, size, -1)
+    let from = g.local(r.start)
+    let end = g.op2(.Add { w: .W64 }, from, last)
+    g.nodes.push(.Assign { reg: global_reg(.HpLim), value: end })
+    let free_reg = g.local(r.free)
+    let start_reg = g.local(r.start)
+    let used = g.op2(.Sub { w: .W64 }, free_reg, start_reg)
+    g.add_to_limit(r.tso, .Add { w: .W64 }, used)
+}
+
+/// `copyOutOflow` for the results of the call: puts them in the registers in which a function returns them, and returns
+/// those registers. A C function has at most one result.
+fn copy_out(mut g: Group, results: fhc.exact.List) -> fhc.exact.List {
+    let from = g.globals.len().to_u32()
+    let (ints, floats, doubles) = (0u8, 0u8, 0u8)
+    for i in results.from..results.from + results.len {
+        let r = g.locals[i.to_u64()]
+        let value = g.local(r)
+        let reg: GlobalReg = .Vanilla(1)
+        let type_ = r.type_
+        if type_.is_float() {
+            if type_.width == .W32 {
+                floats += 1
+                reg = .Float(floats)
+            } else {
+                doubles += 1
+                reg = .Double(doubles)
+            }
+        } else {
+            ints += 1
+            reg = .Vanilla(ints)
+            if type_.width != .W64 {
+                value = g.op1(.XXConv { from: type_.width, to: .W64 }, value)
+                type_ = cmm_bits(.W64)
+            }
+        }
+        g.nodes.push(.Assign { reg: .Global { reg, type_ }, value })
+        g.globals.push(reg)
+    }
+    fhc.exact.List { from, len: results.len }
+}

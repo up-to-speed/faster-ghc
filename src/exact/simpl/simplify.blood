@@ -1,0 +1,255 @@
+/// The simplifier: one pass over a module, repeated until nothing changes any more, but at most four times.
+///
+/// Ported from GHC.Core.Opt.Simplify, GHC.Core.Opt.Simplify.Monad.
+namespace fhc.exact.core
+
+/// `SimplM`'s state, and the tables behind what is passed around as a place.
+struct Simplifier {
+    /// `SimplCount`, without `SimplifierDone`: 0 when the pass changed nothing.
+    ticks: u64 = 0
+    max_ticks: u64 = 0
+    /// How many steps of `Simplifier.run` are left. GHC only limits the ticks, so what loops without any never ends there.
+    steps: u64 = 0
+    /// `roBignumRules`
+    bignum_rules: bool = true
+    /// The rules that the module has for functions of other modules: by the function's unique, the place of the last one in `rule_chain`.
+    module_rules: Map<u64, u32>
+    /// A rule, and the place of the one before it for the same function, or 0.
+    rule_chain: Vec<(u32, u32)>
+    srs: Vec<SimplSR>
+    envs: Vec<SimplEnv>
+    types: Vec<LazyTyOf>
+    conts: Vec<SimplCont>
+    specs: Vec<CallArg>
+    calls: Vec<ArgInfo>
+    ropes: Vec<BindRope>
+    frames: Vec<SimplFrame>
+    /// The finished alternatives of the `case`s that `frames` are about.
+    done_alts: Vec<Alt>
+    /// What a known scrutinee was wrapped in, for `SimplFrame.Around`.
+    around: Vec<FloatBind>
+}
+
+/// How many steps a pass may take for each node of the program, and in all. GHC's own modules need up to 11 for a node.
+const STEPS_PER_NODE: u64 = 1000
+const MOST_STEPS: u64 = 20_000_000
+
+/// The limit for a program with so many nodes.
+fn most_steps(size: u64) -> u64 { std.num.min((size + 1000) * STEPS_PER_NODE, MOST_STEPS) }
+
+/// `initSmpl`. Place 0 of the tables means none.
+priv fn Simplifier.new(size: u64, tick_factor: u32, bignum_rules: bool) -> Simplifier {
+    let srs: Vec<SimplSR> = [.DoneId { v: Var {} }]
+    let envs: Vec<SimplEnv> = [SimplEnv {}]
+    let types: Vec<LazyTyOf> = [.Ready { ty: Ty {} }]
+    let conts: Vec<SimplCont> = [.Stop { ty: LazyTy {}, context: .Boring, demand: SubDmd {} }]
+    let specs: Vec<CallArg> = [CallArg { spec: .Cast { co: Co {} }, before: 0 }]
+    let calls: Vec<ArgInfo> = [ArgInfo { fun: Var {} }]
+    let ropes: Vec<BindRope> = [.None]
+    // `computeMaxTicks`
+    let max_ticks = if tick_factor == 0 { std.u64.MAX } else { (size + 100) * (tick_factor.to_u64() * 40) / 100 }
+    Simplifier { max_ticks, steps: most_steps(size), bignum_rules, module_rules: Map.new(), rule_chain: [(0, 0)], srs, envs, types, conts, specs, calls, ropes, frames: [], done_alts: [], around: [] }
+}
+
+/// `checkedTick`
+fn Simplifier.checked_tick(mut z: Simplifier, mut s: Store) {
+    if z.max_ticks <= z.ticks { z.give_up(mut s, "Simplifier ticks exhausted") }
+    z.ticks += 1
+}
+
+/// Ends the pass: from now on `Simplifier.run` returns at once, and what it returns is worth nothing.
+fn Simplifier.give_up(mut z: Simplifier, mut s: Store, why: str) {
+    z.steps = 0
+    s.panic(why)
+}
+
+/// `newId`
+fn Store.simpl_new_id(mut s: Store, text: str, mult: Ty, ty: Ty) -> Var {
+    let unique = s.uniques.next('s')
+    let v = s.mk_sys_local_or_co_var(text, unique, mult, ty)
+    s.look_through_synonym(ty)
+    v
+}
+
+/// `newJoinId`
+fn Store.new_join_id(mut s: Store, binders: Vars, body_ty: Ty) -> Var {
+    let unique = s.uniques.next('s')
+    let ty = s.mk_lam_types(binders, body_ty)
+    let v = s.as_join_id(s.mk_sys_local("$$j", unique, s.wired.many_ty, ty), binders.len)
+    let arity = 0u32
+    for i in 0..binders.len { if s.is_id(s.var_at(binders, i)) { arity += 1 } }
+    s.set_id_arity(v, arity)
+}
+
+/// `coreBindsSize`
+fn Store.program_size(s: Store, binds: [Bind]) -> u64 {
+    let n = 0u64
+    let todo: Vec<Expr> = []
+    for b in binds { n += s.push_bind_size(mut todo, b) }
+    n + s.sizes(move todo)
+}
+
+/// `exprSize`, of all of these together.
+fn Store.sizes(s: Store, move todo: Vec<Expr>) -> u64 {
+    let n = 0u64
+    while true {
+        let e = todo.pop() catch { _ => break }
+        match s.expr(e) {
+            .App { fun, arg } => {
+                todo.push(fun)
+                todo.push(arg)
+            }
+            .Lam { body, .. } => {
+                n += 1
+                todo.push(body)
+            }
+            .Let { bind, body } => {
+                n += s.push_bind_size(mut todo, bind)
+                todo.push(body)
+            }
+            .Case { scrut, alts, .. } => {
+                n += 2
+                todo.push(scrut)
+                for i in 0..alts.len {
+                    let a = s.alts[(alts.from + i).to_u64()]
+                    n += a.vars.len.to_u64()
+                    todo.push(a.rhs)
+                }
+            }
+            .Cast { e: x, .. } | .Tick { e: x, .. } => {
+                n += 1
+                todo.push(x)
+            }
+            _ => n += 1
+        }
+    }
+    n
+}
+
+priv fn Store.push_bind_size(s: Store, mut todo: Vec<Expr>, b: Bind) -> u64 {
+    for i in 0..b.pairs.len { todo.push(s.pairs[(b.pairs.from + i).to_u64()].rhs) }
+    b.pairs.len.to_u64()
+}
+
+/// What a run of the simplifier took.
+@derive(Copy, Show)
+pub struct SimplCount {
+    pub ticks: u64 = 0
+    pub steps: u64 = 0
+    /// The most steps for each node of the program in one round; `STEPS_PER_NODE` is the limit
+    pub per_node: u64 = 0
+}
+
+/// `simplifyPgm`, at most `iterations` times.
+fn Store.simplify_pgm(mut s: Store, mut g: ModGuts, mode: SimplMode, iterations: u32) -> SimplCount {
+    let bignum_rules = s.uses_bignum_rules(g.module_)
+    let unfoldings = if mode.inline { Active.In { phase: mode.phase } } else { Active.None }
+    let rules = if mode.rules { Active.In { phase: mode.phase } } else { Active.None }
+    // `init_in_scope`, where the variable has type `()`; only its unique matters.
+    let start = s.add_to_set(fhc.exact.Map64 {}, s.mk_wild_val_binder(s.wired.many_ty, s.wired.char_ty))
+    let count = SimplCount {}
+    for _ in 0..iterations {
+        let size = s.program_size(g.binds)
+        let z = Simplifier.new(size, g.flags.tick_factor, bignum_rules)
+        let most = z.steps
+        for at in g.rules { if s.rules[at.to_u64()] is .Rule { fun, .. } {
+            let key = s.name_unique(fun)
+            z.rule_chain.push((at, z.module_rules.get_cloned(key) ?? 0))
+            z.module_rules.insert(key, (z.rule_chain.len() - 1).to_u32())
+        } }
+        let tagged = s.occur_analyse_pgm(unfoldings, rules, g.rules, g.binds)
+        let (floats, env) = z.top_binds(mut s, SimplEnv { mode, in_scope: start }, tagged)
+        g.rules = z.rules(mut s, env, Var {}, g.rules, .Let { top: true, rec: false })
+        g.binds = z.binds_of(floats.lets.binds)
+        count.ticks += z.ticks
+        count.steps += most - z.steps
+        count.per_node = std.num.max(count.per_node, (most - z.steps) / (size + 1000))
+        if z.ticks == 0 || s.refused != "" { break }
+        g.binds = s.short_out_indirections(g.binds)
+    }
+    count
+}
+
+/// `simplifyExpr`, for an expression that the compiler runs itself in the module `m`.
+pub fn Store.simplify_expr(mut s: Store, m: ModId, flags: CoreFlags, e: Expr) -> Expr {
+    // `initSimplifyExprOpts`: inlining could bring unboxed tuples, which GHC's byte code doesn't have.
+    let mode = SimplMode { inline: false, ..flags.mode(.Initial) }
+    let in_scope = s.add_to_set(fhc.exact.Map64 {}, s.mk_wild_val_binder(s.wired.many_ty, s.wired.char_ty))
+    let z = Simplifier.new(s.sizes([e]), flags.tick_factor, s.uses_bignum_rules(m))
+    let env = SimplEnv { mode, in_scope }
+    // `simplExprGently`
+    let first = s.occur_analyse_expr(e)
+    let once = z.expr(mut s, env, first)
+    let second = s.occur_analyse_expr(once)
+    z.expr(mut s, env, second)
+}
+
+// ---- Shorting out indirections ----
+
+/// `shortOutIndirections`: `x = e; exported = x` becomes `exported = e; x = exported`.
+priv fn Store.short_out_indirections(mut s: Store, binds: [Bind]) -> Vec<Bind> {
+    // `makeIndEnv`: the exported Id for a local one.
+    let ind = fhc.exact.Map64 {}
+    let exported = fhc.exact.Map64 {}
+    for b in binds { for i in 0..b.pairs.len {
+        let p = s.pairs[(b.pairs.from + i).to_u64()]
+        let v = match s.expr(p.rhs) { .Var { v } => v, _ => continue }
+        if !s.is_exported_id(p.v) || !s.is_local_id(v) || s.is_exported_id(v) || s.maps.has(ind, s.unique(v)) || !s.has_shortable_info(p.v) { continue }
+        ind = s.maps.insert(ind, s.unique(v), p.v.id)
+        exported = s.maps.insert(exported, s.unique(p.v), 1)
+        // `hasShortableIdInfo` says that it has no rules, so nothing needs to be one group.
+    } }
+    if ind.root == 0 { return binds.to_vec() }
+    let out: Vec<Bind> = []
+    for b in binds {
+        let new: Vec<Pair> = []
+        for p in s.pairs_of(b) {
+            if s.maps.has(exported, s.unique(p.v)) { continue }
+            let to = Var { id: s.maps.get(ind, s.unique(p.v)) }
+            if to.id == 0 {
+                new.push(p)
+                continue
+            }
+            // `transferIdInfo`
+            let (from, info) = (s.id_info(p.v), s.id_info(to))
+            info.dmd_sig = from.dmd_sig
+            info.cpr = from.cpr
+            info.unfolding = from.unfolding
+            info.inline = from.inline
+            info.rules = s.renamed_rules(from.rules, s.var_name(to))
+            from.inline = 0
+            from.unfolding = 0
+            let (outer, inner) = (s.set_id_info(to, info), s.set_id_info(p.v, from))
+            new.push(Pair { v: outer, rhs: p.rhs })
+            new.push(Pair { v: inner, rhs: s.mk_var(outer) })
+        }
+        if b.rec { out.push(s.rec(new)) } else { for p in new { out.push(s.non_rec(p.v, p.rhs)) } }
+    }
+    out
+}
+
+/// `hasShortableIdInfo`
+priv fn Store.has_shortable_info(mut s: Store, v: Var) -> bool {
+    let info = s.id_info(v)
+    info.rules.len == 0 && s.id_inline_pragma(v).is_default() && !s.is_stable_at(info.unfolding)
+}
+
+/// `setRuleInfoHead`
+priv fn Store.renamed_rules(mut s: Store, l: fhc.exact.List, fun: NameId) -> fhc.exact.List {
+    if l.len == 0 { return l }
+    let out: Vec<u32> = []
+    for i in 0..l.len {
+        let at = s.words[(l.from + i).to_u64()]
+        out.push(match s.rules[at.to_u64()] {
+            .Rule { name, act, rough, binders, args, rhs, auto, origin, orphan, local, .. } => s.add_rule(.Rule { name, act, fun, rough, binders, args, rhs, auto, origin, orphan, local })
+            _ => at
+        })
+    }
+    s.add_words(out)
+}
+
+/// `roBignumRules`: the units that define the operations don't use the rules about them.
+priv fn Store.uses_bignum_rules(s: Store, m: ModId) -> bool {
+    let unit = s.names.text_of(s.names.modules[m.id.to_u64()].unit)
+    unit != b"ghc-prim" && unit != b"ghc-bignum"
+}

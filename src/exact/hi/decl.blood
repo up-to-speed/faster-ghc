@@ -1,0 +1,719 @@
+/// Reading declarations from interface files.
+///
+/// A declaration is read when something first asks what a name of it is (`load.blood`). Declarations refer to each other in circles, so each
+/// starts with what needs no other one (a type constructor's binders and kind), and what looks at others comes last.
+///
+/// Ported from GHC.IfaceToCore (`tcIfaceDecl`) and GHC.Tc.TyCl.Build.
+namespace fhc.exact.core
+
+/// `tcIfaceDecl`: makes what a declaration stands for, and gives it to all names it brings.
+fn Store.hi_decl(mut s: Store, place: HiPlace) {
+    if s.hi.frozen != 0 {
+        s.hi.missed = true
+        return
+    }
+    s.begin_fork(Fork { kind: .Decl, name: NameId { id: s.hi.decls[place.decl.to_u64()].name } })
+    let l = s.hi_at(place.file, place.at, Vars {})
+    match s.hi.byte(mut l.r) {
+        0 => {
+            let v = s.hi_id(mut l, true)
+            if !l.r.bad { s.add_thing(.Id { v }) }
+        }
+        2 => s.hi_data_decl(mut l)
+        3 => s.hi_synonym_decl(mut l)
+        4 => {
+            let _ = s.hi_family_decl(mut l, TyCon {})
+        }
+        5 => s.hi_class_decl(mut l)
+        6 => s.hi_axiom_decl(mut l)
+        7 => s.hi_pat_syn_decl(mut l)
+        8 => s.hi_abstract_class_decl(mut l)
+        _ => { l.r.bad = true }
+    }
+    if l.r.bad { s.panic("a damaged declaration in the interface of ${s.shown_module(l.module_)}") }
+}
+
+pub fn Store.shown_module(s: Store, m: ModId) -> str { std.text.from_utf8_lossy(s.names.text_of(s.names.modules[m.id.to_u64()].name)) }
+
+// ---- Functions ----
+
+/// `IfaceId`, after its tag. `ignore_prags` leaves out what a compilation with `-O0` doesn't use.
+fn Store.hi_id(mut s: Store, mut l: IfLcl, ignore_prags: bool) -> Var {
+    let name = s.hi_name(mut l.r)
+    s.hi.enter_lazy(mut l.r)
+    let ty = s.hi_type(mut l)
+    if l.r.bad { return Var {} }
+    let details = s.hi_id_details(mut l, name, ty)
+    let info = s.hi_id_info(mut l, ty, ignore_prags, true)
+    if s.unfoldings[info.unfolding.to_u64()] is .Later { of: .Iface { at } } { s.hi.unfoldings[at.to_u64()].of = name }
+    s.mk_global_id(details, name, ty, info)
+}
+
+/// `tcIdDetails`
+priv fn Store.hi_id_details(mut s: Store, mut l: IfLcl, name: NameId, ty: Ty) -> IdDetails {
+    match s.hi.byte(mut l.r) {
+        0 => .Vanilla
+        1 => {
+            let parent = 0u32
+            let of_patsyn = s.hi.byte(mut l.r) == 1
+            if of_patsyn {
+                // The pattern synonym's whole declaration is here once more, and GHC makes a second pattern synonym of it.
+                let own = l.clone()
+                s.hi.skip_iface_decl(mut l.r)
+                own.r.at += 1
+                parent = s.hi_pat_syn(mut own).id
+                if own.r.bad { l.r.bad = true }
+            } else { parent = s.hi_ty_con(mut l).id }
+            // The type's first constructor
+            let _ = s.hi_name(mut l.r)
+            let naughty = s.hi.bool(mut l.r)
+            let field = s.hi_field(mut l)
+            s.fields[field.to_u64()].selector = name
+            .RecSel { parent, of_patsyn, field, naughty }
+        }
+        2 => {
+            let marks: Vec<u32> = []
+            for _ in 0..s.hi.count(mut l.r) { marks.push(s.hi.byte(mut l.r).to_u32()) }
+            .WorkerLike { marks: s.add_words(marks) }
+        }
+        3 => .DFun { newtype_: s.is_new_tycon(s.class(s.dfun_class(ty)).tycon) }
+        _ => {
+            l.r.bad = true
+            .Vanilla
+        }
+    }
+}
+
+/// `FieldLabel`: an index into `Store.fields`.
+priv fn Store.hi_field(mut s: Store, mut l: IfLcl) -> u32 {
+    let duplicate_records = s.hi.bool(mut l.r)
+    let has_selector = s.hi.bool(mut l.r)
+    let selector = s.hi_name(mut l.r)
+    s.fields.push(Field { selector, label: s.field_label(selector), duplicate_records, has_selector })
+    (s.fields.len() - 1).to_u32()
+}
+
+priv fn Store.hi_fields(mut s: Store, mut l: IfLcl) -> fhc.exact.List {
+    let out: Vec<u32> = []
+    for _ in 0..s.hi.count(mut l.r) { out.push(s.hi_field(mut l)) }
+    s.add_words(out)
+}
+
+// ---- Data types ----
+
+/// `IfaceData`: the type constructor, and of its constructors what needs no other declaration.
+priv fn Store.hi_data_decl(mut s: Store, mut l: IfLcl) {
+    let name = s.hi_name(mut l.r)
+    let binders = s.hi_ty_con_bndrs(mut l)
+    let res_kind = s.hi_type(mut l)
+    let ctype = CType {}
+    if s.hi.byte(mut l.r) == 1 {
+        ctype.text = s.hi_source_text(mut l)
+        if s.hi.byte(mut l.r) == 1 {
+            ctype.header_text = s.hi_source_text(mut l)
+            ctype.header = s.hi.fs(mut l.r)
+        }
+        ctype.name_text = s.hi_source_text(mut l)
+        ctype.name = s.hi.fs(mut l.r)
+    }
+    let roles = s.hi_roles(mut l)
+    let stupid_theta = s.hi_types(mut l)
+    let cons = l.r
+    s.hi.skip_iface_con_decls(mut l.r)
+    let gadt_syntax = s.hi.bool(mut l.r)
+    // `tc_parent`
+    let flavour: AlgFlavour = if s.hi.byte(mut l.r) == 0 { .Vanilla { rep_name: s.new_ty_con_rep_name(name) } } else {
+        let ax = s.hi_name(mut l.r)
+        let family = s.hi_ty_con_name(mut l.r)
+        .DataFamInst { ax: s.axiom_named(ax), family: s.tycon_named(family), args: s.hi_app_args(mut l) }
+    }
+    if l.r.bad { return }
+    let tc = s.tycon_named(name)
+    s.set_header(tc, binders, res_kind, roles)
+    s.tycons[tc.id.to_u64()].implicits = false
+
+    l.r.at = cons.at
+    let kind = s.hi.byte(mut l.r)
+    let ids: Vec<u32> = []
+    let fields: Vec<u32> = []
+    let enum_ = true
+    let n = if kind == 1 || kind == 2 { s.hi.count(mut l.r) } else if kind == 3 { 1u32 } else { 0u32 }
+    for i in 0..n {
+        let (con, plain) = s.hi_con_header(mut l, tc, s.binder_vars(binders), i + 1)
+        if l.r.bad { return }
+        if !plain { enum_ = false }
+        ids.push(con.id)
+        // `mkDFsEnv`: of fields with the same label the last one, at the place of the first.
+        for f in s.items(s.datacons[con.id.to_u64()].fields) {
+            let known = false
+            for k in 0..fields.len() {
+                if s.fields[fields[k].to_u64()].label == s.fields[f.to_u64()].label {
+                    fields[k] = f
+                    known = true
+                }
+            }
+            if !known { fields.push(f) }
+        }
+    }
+    let all_fields = s.add_words(fields)
+    let rhs: AlgRhs = if kind == 0 { .Abstract } else if kind == 3 {
+        let co = s.axiom_named(s.implicit_name(name, .TcCls, "N:"))
+        s.set_new_type_co(co, tc)
+        .New { con: DataCon { id: ids[0] }, rhs: Ty {}, etad_tvs: Vars {}, etad_rhs: Ty {}, co, fixed_rep: .None }
+    } else { .Data { cons: s.add_words(ids), enum_: enum_ && ids.len() > 0, type_data: kind == 2, fixed_lev: .None } }
+    s.set_details(tc, .Alg { ctype, gadt_syntax, stupid_theta, rhs, fields: all_fields, flavour })
+}
+
+/// `tc_con_decl` without what is in `forkM`: the constructor of `tc` with this tag. `tvs` are the variables of `tc`. Also whether it has no arguments, constraints
+/// or existential variables.
+priv fn Store.hi_con_header(mut s: Store, mut l: IfLcl, tc: TyCon, tvs: Vars, tag: u32) -> (DataCon, bool) {
+    let name = s.hi_name(mut l.r)
+    if l.r.bad { return (DataCon {}, false) }
+    let con = s.datacon_named(name)
+    let d = DataConData.unloaded(name)
+    d.promoted = s.datacons[con.id.to_u64()].promoted
+    d.tag = tag
+    d.rep_tycon = tc
+    // Whether it has a wrapper: that follows from the rest.
+    l.r.at += 1
+    d.infix = s.hi.bool(mut l.r)
+    d.univ_tvs = tvs
+    let m = l.mark()
+    d.ex_tcvs = s.hi_bndrs(mut l)
+    let user: Vec<Binder> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let v = s.hi_bndr_in_scope(mut l)
+        if v.id == 0 { l.r.bad = true }
+        user.push(Binder { v, vis: s.hi_specificity(mut l) })
+    }
+    l.back(m)
+    d.user_tv_binders = s.add_binders(user)
+    d.file = l.file
+    d.at = l.r.at
+    let n_eqs = s.hi_skip_eqs(mut l.r)
+    let n_theta = s.hi_skip_types(mut l.r, 1)
+    let n_args = s.hi_skip_types(mut l.r, 2)
+    d.fields = s.hi_fields(mut l)
+    for _ in 0..s.hi.count(mut l.r) { s.hi.skip_iface_bang(mut l.r) }
+    let src_bangs: Vec<u32> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let unpack: SrcUnpack = match s.hi.byte(mut l.r) { 0 => .NoUnpack, 1 => .Unpack, _ => .None }
+        let strict: SrcStrict = match s.hi.byte(mut l.r) { 0 => .Lazy, 1 => .Strict, _ => .None }
+        src_bangs.push(src_bang(unpack, strict))
+    }
+    d.src_bangs = s.add_words(src_bangs)
+    // Right unless it gets a wrapper.
+    d.source_arity = n_args
+    d.rep_arity = n_theta + n_args + s.count_co_vars(d.ex_tcvs)
+    let rep_name = s.new_ty_con_rep_name(name)
+    // `buildDataCon`
+    let _ = s.implicit_name(name, .Var, "$$W")
+    let _ = s.implicit_name(name, .Var, "")
+    d.ready = CON_HEADER
+    s.datacons[con.id.to_u64()] = d
+    s.tycons[d.promoted.id.to_u64()].details = .PromotedData { con, rep_name, info: .None }
+    (con, d.ex_tcvs.len + n_eqs + n_theta + n_args == 0)
+}
+
+/// Goes over the equalities of a constructor, and says how many there are.
+priv fn Store.hi_skip_eqs(s: Store, mut r: HiAt) -> u32 {
+    let n = s.hi.count(mut r)
+    for _ in 0..n {
+        s.hi.skip_number(mut r)
+        s.hi.skip_iface_type(mut r)
+    }
+    n
+}
+
+/// Goes over a list with this many types in each element.
+priv fn Store.hi_skip_types(s: Store, mut r: HiAt, each: u32) -> u32 {
+    let n = s.hi.count(mut r)
+    for _ in 0..n * each { s.hi.skip_iface_type(mut r) }
+    n
+}
+
+/// Reads the parts of a constructor (`CON_..`) that are missing.
+@cold
+fn Store.load_datacon(mut s: Store, con: DataCon, parts: u8) {
+    let at = con.id.to_u64()
+    if s.datacons[at].ready == 0 {
+        // The declaration of its type has it.
+        match s.place_of(s.datacons[at].name) {
+            .Some(p) => { let _ = s.tycon_details(s.tycon_named(s.declared_name(p))) }
+            .None => {}
+        }
+        if s.datacons[at].ready == 0 { return s.panic("no constructor ${s.shown_name(s.datacons[at].name)}") }
+    }
+    if s.datacons[at].ready & CON_CONTEXT == 0 && parts & (CON_CONTEXT | CON_ARGS) != 0 { s.hi_con_context(con) }
+    if s.datacons[at].ready & CON_ARGS == 0 && parts & CON_ARGS != 0 { s.hi_con_args(con) }
+    if s.datacons[at].ready & CON_REP == 0 && parts & CON_REP != 0 { s.hi_con_rep(con) }
+}
+
+/// A place in the declaration of a constructor, with its variables in scope.
+priv fn Store.hi_con_at(mut s: Store, d: DataConData) -> IfLcl { s.hi_at(d.file, d.at, s.append_vars(d.univ_tvs, d.ex_tcvs)) }
+
+/// The first `forkM` in `tc_con_decl`: equalities, context, and how the arguments are stored.
+priv fn Store.hi_con_context(mut s: Store, con: DataCon) {
+    let d = s.datacons[con.id.to_u64()]
+    s.begin_fork(Fork { kind: .Con, name: d.name })
+    let l = s.hi_con_at(d)
+    let eq_tvs: Vec<Var> = []
+    let eq_tys: Vec<Ty> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        eq_tvs.push(s.hi_ty_var_occ(mut l))
+        eq_tys.push(s.hi_type(mut l))
+    }
+    let theta = s.hi_types(mut l)
+    let args_at = l.r.at
+    let _ = s.hi_skip_types(mut l.r, 2)
+    for _ in 0..s.hi.count(mut l.r) { s.hi.skip_field_label(mut l.r) }
+    let bangs: Vec<ImplBang> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        bangs.push(match s.hi.byte(mut l.r) { 0 => .Lazy, 1 => .Strict { user: true }, 2 => .Unpack { co: Co {} }, _ => .Unpack { co: s.hi_co(mut l) } })
+    }
+    if l.r.bad { s.panic("a damaged constructor in the interface of ${s.shown_module(l.module_)}") }
+    d = s.datacons[con.id.to_u64()]
+    d.eq_tvs = s.add_vars(eq_tvs)
+    d.eq_tys = s.add_tys(eq_tys)
+    d.other_theta = theta
+    d.at = args_at
+    d.bangs = fhc.exact.List { from: s.impl_bangs.len().to_u32(), len: bangs.len().to_u32() }
+    for b in bangs { s.impl_bangs.push(b) }
+    d.vanilla = d.ex_tcvs.len == 0 && d.eq_tvs.len == 0 && d.other_theta.len == 0
+    d.orig_res = if s.is_fam_inst_tycon(d.rep_tycon) { s.later_ty(.Result { con }) } else { s.data_con_result(d) }
+    d.ready = d.ready | CON_CONTEXT
+    s.datacons[con.id.to_u64()] = d
+}
+
+/// `dcOrigResTy`: the type constructor at its variables, with what the equalities say they are.
+fn Store.data_con_orig_res(mut s: Store, con: DataCon) -> Ty { s.data_con_result(s.datacon_context(con)) }
+
+priv fn Store.data_con_result(mut s: Store, d: DataConData) -> Ty {
+    let base = s.stack.len()
+    for i in 0..d.univ_tvs.len {
+        let v = s.var_at(d.univ_tvs, i)
+        let t = Ty {}
+        for k in 0..d.eq_tvs.len { if s.same_var(s.var_at(d.eq_tvs, k), v) { t = s.ty_at(d.eq_tys, k) } }
+        s.stack.push(if t.id != 0 { t } else { s.mk_ty_co_var_ty(v) }.id)
+    }
+    s.mk_family_ty_con_app(d.rep_tycon, s.pop_tys(base))
+}
+
+/// The second one: the arguments.
+priv fn Store.hi_con_args(mut s: Store, con: DataCon) {
+    let d = s.datacons[con.id.to_u64()]
+    s.begin_fork(Fork { kind: .ConArgs, name: d.name })
+    let l = s.hi_con_at(d)
+    let mults: Vec<Ty> = []
+    let args: Vec<Ty> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        mults.push(s.hi_type(mut l))
+        args.push(s.hi_type(mut l))
+    }
+    if l.r.bad { s.panic("a damaged constructor in the interface of ${s.shown_module(l.module_)}") }
+    d = s.datacons[con.id.to_u64()]
+    d.orig_mults = s.add_tys(mults)
+    d.orig_args = s.add_tys(args)
+    d.stupid_theta = s.mk_data_con_stupid_theta(d)
+    d.ready = d.ready | CON_ARGS
+    s.datacons[con.id.to_u64()] = d
+}
+
+/// `dcRep`, and the worker, of which the type comes later. Whether a newtype's constructor has a wrapper doesn't depend on its context.
+priv fn Store.hi_con_rep(mut s: Store, con: DataCon) {
+    let at = con.id.to_u64()
+    let d = if s.is_new_tycon(s.datacons[at].rep_tycon) { s.datacons[at] } else { s.datacon_context(con) }
+    // A constructor of the module being compiled has no place in a file.
+    let own = d.at == 0
+    let opts: BangOpts = if own && d.bangs.len == 0 { s.bang_opts } else { .Fixed { bangs: d.bangs } }
+    let rep = s.mk_data_con_rep(opts, s.implicit_name(d.name, .Var, "$$W"), con)
+    let arity = match rep { .Wrapped { args, .. } => args.len + s.count_co_vars(d.ex_tcvs), .None => d.rep_arity }
+    s.datacons[at].rep = rep
+    s.datacons[at].ready = s.datacons[at].ready | CON_REP
+    s.add_worker(con, s.implicit_name(d.name, .Var, ""), if own { s.data_con_rep_type(con) } else { s.later_ty(.Worker { con }) }, arity)
+    if rep is .Wrapped { wrap_id, .. } { s.add_thing(.Id { v: wrap_id }) }
+}
+
+// ---- Synonyms and families ----
+
+/// `IfaceSynonym`
+priv fn Store.hi_synonym_decl(mut s: Store, mut l: IfLcl) {
+    let name = s.hi_name(mut l.r)
+    let roles = s.hi_roles(mut l)
+    let binders = s.hi_ty_con_bndrs(mut l)
+    let res_kind = s.hi_type(mut l)
+    if l.r.bad { return }
+    let tc = s.tycon_named(name)
+    s.set_header(tc, binders, res_kind, roles)
+    s.build_syn_ty_con(tc, s.hi_type_later(mut l, s.binder_vars(binders), Fork { kind: .Synonym, name }))
+}
+
+/// `IfaceFamily`; `parent` is the type constructor of the class it is declared in, or 0.
+priv fn Store.hi_family_decl(mut s: Store, mut l: IfLcl, parent: TyCon) -> TyCon {
+    let name = s.hi_name(mut l.r)
+    let res_text = if s.hi.byte(mut l.r) == 1 { s.hi.fs(mut l.r) } else { Str {} }
+    let m = l.mark()
+    let binders = s.hi_ty_con_bndrs(mut l)
+    let res_kind = s.hi_type(mut l)
+    l.back(m)
+    if l.r.bad { return TyCon {} }
+    let tc = s.tycon_named(name)
+    s.set_header(tc, binders, res_kind, s.const_roles(binders.len, .Nominal))
+    let flavour: FamFlavour = .Unread { file: l.file, at: l.r.at }
+    s.hi.skip_iface_fam_ty_con_flav(mut l.r)
+    let res_var = if res_text.id == 0 { NameId {} } else { s.new_iface_name(.TyVar, res_text) }
+    let injective: Vec<u32> = []
+    if s.hi.byte(mut l.r) == 1 { for _ in 0..s.hi.count(mut l.r) { injective.push(s.hi.byte(mut l.r).to_u32()) } }
+    s.set_details(tc, .Family { res_var, flavour, parent, injective: s.add_words(injective) })
+    tc
+}
+
+/// `tc_fam_flav`
+@cold
+fn Store.read_fam_flavour(mut s: Store, tc: TyCon, file: u32, at: u32) -> FamFlavour {
+    let name = s.tycons[tc.id.to_u64()].name
+    s.begin_fork(Fork { kind: .Synonym, name })
+    let l = s.hi_at(file, at, Vars {})
+    let flavour: FamFlavour = match s.hi.byte(mut l.r) {
+        0 => .Data { rep_name: s.new_ty_con_rep_name(name) }
+        1 => .OpenSyn
+        2 => {
+            let ax = Axiom {}
+            // Its equations are here too, but only to be shown.
+            if s.hi.byte(mut l.r) == 1 {
+                let ax_name = s.hi_name(mut l.r)
+                ax = s.axiom_named(s.own_axiom(ax_name))
+            }
+            .ClosedSyn { ax }
+        }
+        _ => .AbstractClosedSyn
+    }
+    match s.tycons[tc.id.to_u64()].details {
+        .Family { res_var, parent, injective, .. } => s.set_details(tc, .Family { res_var, flavour, parent, injective })
+        _ => {}
+    }
+    flavour
+}
+
+/// `IfaceAxiom`, without its equations.
+priv fn Store.hi_axiom_decl(mut s: Store, mut l: IfLcl) {
+    let name = s.hi_name(mut l.r)
+    let tc = s.hi_ty_con(mut l)
+    let role = s.hi_role(mut l)
+    if l.r.bad { return }
+    let ax = s.axiom_named(name)
+    s.axioms[ax.id.to_u64()] = AxiomData { name, role, tycon: tc, branches: fhc.exact.List {}, implicit: false, unread: true }
+}
+
+/// The equations of an axiom of which the rest is there.
+@cold
+fn Store.read_branches(mut s: Store, ax: Axiom) {
+    let d = s.axioms[ax.id.to_u64()]
+    if d.implicit {
+        // A newtype's right side brings its axiom.
+        let _ = s.new_rhs(d.tycon)
+        return
+    }
+    let place = match s.place_of(d.name) { .Some(p) => p, .None => return s.panic("no equations of ${s.shown_name(d.name)}") }
+    s.begin_fork(Fork { kind: .Branches, name: d.name })
+    let l = s.hi_at(place.file, place.at + 1, Vars {})
+    let _ = s.hi_name(mut l.r)
+    let _ = s.hi_ty_con_name(mut l.r)
+    let _ = s.hi_role(mut l)
+    let branches: Vec<Branch> = []
+    let incomps: Vec<Vec<u32>> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let places: Vec<u32> = []
+        branches.push(s.hi_ax_branch(mut l, mut places))
+        incomps.push(move places)
+    }
+    if l.r.bad { s.panic("damaged equations in the interface of ${s.shown_module(l.module_)}") }
+    let from = s.branches.len().to_u32()
+    for i in 0..branches.len() {
+        for k in 0..incomps[i].len() { incomps[i][k] += from }
+        branches[i].incomps = s.add_words(incomps[i])
+    }
+    s.set_axiom(ax, d.role, d.tycon, branches, false)
+}
+
+/// `tc_ax_branch`; `incomps` gets the places of the equations before it that overlap it.
+priv fn Store.hi_ax_branch(mut s: Store, mut l: IfLcl, mut incomps: Vec<u32>) -> Branch {
+    let m = l.mark()
+    let tvs = s.hi_tv_bndrs(mut l)
+    let eta = l.r
+    for _ in 0..s.hi.count(mut l.r) {
+        s.hi.skip_number(mut l.r)
+        s.hi.skip_iface_type(mut l.r)
+    }
+    let cvs: Vec<Var> = []
+    for _ in 0..s.hi.count(mut l.r) { cvs.push(s.hi_id_bndr(mut l)) }
+    let lhs = s.hi_app_args(mut l)
+    let roles = s.hi_roles(mut l)
+    let rhs = s.hi_type(mut l)
+    for _ in 0..s.hi.count(mut l.r) { incomps.push(s.hi.int(mut l.r).to_u32()) }
+    let end = l.r.at
+    l.r.at = eta.at
+    let eta_tvs = s.hi_tv_bndrs(mut l)
+    l.r.at = end
+    l.back(m)
+    // `module M`, instead of a place
+    s.spans.push(SpanData { file: Str {}, line: 4, col: 0, end_line: 0, end_col: 0 })
+    Branch {
+        loc: Span { id: (s.spans.len() - 1).to_u32() }, tvs, eta_tvs, cvs: s.add_vars(cvs), roles, lhs, rhs, incomps: fhc.exact.List {}
+    }
+}
+
+/// `bindIfaceTyVars`
+priv fn Store.hi_tv_bndrs(mut s: Store, mut l: IfLcl) -> Vars {
+    let out: Vec<Var> = []
+    for _ in 0..s.hi.count(mut l.r) { out.push(s.hi_tv_bndr(mut l)) }
+    s.add_vars(out)
+}
+
+// ---- Classes ----
+
+/// The type constructor and the class of a declaration, with what needs nothing else.
+priv fn Store.new_class(mut s: Store, name: NameId, binders: Binders, roles: fhc.exact.List) -> Class {
+    let tc = s.tycon_named(name)
+    s.set_header(tc, binders, s.wired.constraint_kind, roles)
+    let class_ = Class { id: s.classes.len().to_u32() }
+    let c = ClassData.unloaded(name, tc)
+    c.tvs = s.binder_vars(binders)
+    s.classes.push(c)
+    class_
+}
+
+/// `mkClassTyCon`
+fn Store.set_class_rhs(mut s: Store, class_: Class, rep_name: NameId, rhs: AlgRhs) {
+    s.set_details(s.class(class_).tycon, .Alg {
+        ctype: CType {}, gadt_syntax: false, stupid_theta: Tys {}, rhs, fields: fhc.exact.List {}, flavour: .Class { class_, rep_name }
+    })
+}
+
+/// `IfaceClass` without a body, `IfAbstractClass`
+priv fn Store.hi_abstract_class_decl(mut s: Store, mut l: IfLcl) {
+    let name = s.hi_name(mut l.r)
+    let roles = s.hi_roles(mut l)
+    let binders = s.hi_ty_con_bndrs(mut l)
+    if l.r.bad { return }
+    let c = s.new_class(name, binders, roles)
+    let fundeps = s.hi_fundeps(mut l)
+    s.classes[c.id.to_u64()].fundeps = fundeps
+    s.set_class_rhs(c, s.new_ty_con_rep_name(name), .Abstract)
+}
+
+/// `IfaceClass`, then `buildClass`. The types of its superclasses and methods come later.
+priv fn Store.hi_class_decl(mut s: Store, mut l: IfLcl) {
+    let theta = l.r
+    let n_supers = s.hi_skip_types(mut l.r, 1)
+    let name = s.hi_name(mut l.r)
+    let roles = s.hi_roles(mut l)
+    let binders = s.hi_ty_con_bndrs(mut l)
+    if l.r.bad { return }
+    let class_ = s.new_class(name, binders, roles)
+    let tc = s.class(class_).tycon
+    let c = s.class(class_)
+    c.abstract_ = false
+    c.fundeps = s.hi_fundeps(mut l)
+    let ats_at = l.r.at
+    for _ in 0..s.hi.count(mut l.r) {
+        s.hi.skip_iface_decl(mut l.r)
+        if s.hi.byte(mut l.r) == 1 { s.hi.skip_iface_type(mut l.r) }
+    }
+    let op_names: Vec<NameId> = []
+    let op_tys: Vec<Ty> = []
+    let ops: Vec<ClassOp> = []
+    let defaults: Vec<bool> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let op = s.hi_name(mut l.r)
+        op_names.push(op)
+        op_tys.push(s.hi_type_later(mut l, c.tvs, Fork { kind: .ClassOp, name: op }))
+        let default_ty = Ty {}
+        let has_default = s.hi.byte(mut l.r) == 1
+        if has_default && s.hi.byte(mut l.r) == 1 { default_ty = s.hi_type_later(mut l, c.tvs, Fork { kind: .DefaultType, name: op }) }
+        defaults.push(has_default)
+        if l.r.bad { return }
+        ops.push(ClassOp { sel: Var {}, default: NameId {}, default_ty })
+    }
+    c.minimal = s.hi_formula(mut l)
+    let end = l.r.at
+    l.r.at = theta.at
+    let supers: Vec<Ty> = []
+    for _ in 0..s.hi.count(mut l.r) { supers.push(s.hi_type_later(mut l, c.tvs, Fork { kind: .Superclass, name })) }
+    c.superclasses = s.add_tys(supers)
+    s.classes[class_.id.to_u64()] = c
+    // `tc_at`
+    l.r.at = ats_at
+    let ats: Vec<AssocType> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        if s.hi.byte(mut l.r) != 4 { l.r.bad = true }
+        let fam = s.hi_family_decl(mut l, tc)
+        if l.r.bad { return }
+        let default = Ty {}
+        if s.hi.byte(mut l.r) == 1 {
+            let scope = s.append_vars(c.tvs, s.binder_vars(s.tycons[fam.id.to_u64()].binders))
+            default = s.hi_type_later(mut l, scope, Fork { kind: .Assoc, name: s.tycons[fam.id.to_u64()].name })
+        }
+        ats.push(AssocType { tycon: fam, default, default_ok: 0 })
+    }
+    l.r.at = end
+    s.classes[class_.id.to_u64()].ats = fhc.exact.List { from: s.assoc_types.len().to_u32(), len: ats.len().to_u32() }
+    for a in ats { s.assoc_types.push(a) }
+
+    // `buildClass`: names first, in GHC's order.
+    let con_name = s.implicit_name(name, .Data, "C:")
+    let rep_name = s.new_ty_con_rep_name(name)
+    for i in 0..ops.len() { if defaults[i] { ops[i].default = s.implicit_name(op_names[i], .Var, "$$dm") } }
+    let sel_names: Vec<NameId> = []
+    for i in 0..n_supers { sel_names.push(s.implicit_name(name, .Var, "$$p${i + 1}")) }
+    let con_rep_name = s.new_ty_con_rep_name(con_name)
+    let _ = s.implicit_name(con_name, .Var, "$$W")
+    let work_name = s.implicit_name(con_name, .Var, "")
+    let con = s.datacon_named(con_name)
+    let n_args = n_supers + op_tys.len().to_u32()
+    // `use_newtype`
+    let is_new = n_args == 1
+    let cons = s.add_words([con.id])
+    let rhs: AlgRhs = if is_new {
+        let co = s.axiom_named(s.implicit_name(name, .TcCls, "N:"))
+        s.set_new_type_co(co, tc)
+        .New { con, rhs: Ty {}, etad_tvs: Vars {}, etad_rhs: Ty {}, co, fixed_rep: .Some(true) }
+    } else { .Data { cons, enum_: n_args == 0, type_data: false, fixed_lev: .Some(true) } }
+    s.set_class_rhs(class_, rep_name, rhs)
+    let d = DataConData.unloaded(con_name)
+    d.promoted = s.datacons[con.id.to_u64()].promoted
+    d.tag = 1
+    d.rep_tycon = tc
+    d.univ_tvs = c.tvs
+    // `tyConInvisTVBinders`
+    let user: Vec<Binder> = []
+    for i in 0..binders.len {
+        let b = s.binder_at(binders, i)
+        user.push(Binder { v: b.v, vis: if b.vis is .Inferred { .Inferred } else { .Specified } })
+    }
+    d.user_tv_binders = s.add_binders(user)
+    d.other_theta = c.superclasses
+    d.orig_args = s.add_tys(op_tys)
+    d.orig_mults = s.many_times(d.orig_args.len)
+    d.orig_res = s.mk_ty_con_app(tc, s.mk_ty_var_tys(c.tvs))
+    d.source_arity = d.orig_args.len
+    d.vanilla = n_supers == 0
+    let bangs: Vec<u32> = []
+    for _ in 0..n_args { bangs.push(src_bang(.None, .None)) }
+    d.src_bangs = s.add_words(bangs)
+    d.ready = CON_READY
+    s.datacons[con.id.to_u64()] = d
+    s.tycons[d.promoted.id.to_u64()].details = .PromotedData { con, rep_name: con_rep_name, info: .None }
+    s.add_worker(con, work_name, s.later_ty(.Worker { con }), n_args)
+
+    let sels: Vec<Var> = []
+    for i in 0..n_supers {
+        let sel = s.mk_dict_sel_id(sel_names[i.to_u64()], class_, i)
+        s.add_thing(.Id { v: sel })
+        sels.push(sel)
+    }
+    let superclass_sels = s.add_vars(sels)
+    for i in 0..ops.len() {
+        let sel = s.mk_dict_sel_id(op_names[i], class_, n_supers + i.to_u32())
+        s.add_thing(.Id { v: sel })
+        ops[i].sel = sel
+    }
+    let at = class_.id.to_u64()
+    s.classes[at].superclass_sels = superclass_sels
+    s.classes[at].ops = fhc.exact.List { from: s.class_ops.len().to_u32(), len: ops.len().to_u32() }
+    for o in ops { s.class_ops.push(o) }
+}
+
+/// `tc_fd`, for each dependency.
+priv fn Store.hi_fundeps(mut s: Store, mut l: IfLcl) -> fhc.exact.List {
+    let out: Vec<FunDep> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        let from = s.hi_ty_var_occs(mut l)
+        out.push(FunDep { from, to: s.hi_ty_var_occs(mut l) })
+    }
+    let first = s.fundeps.len().to_u32()
+    for x in out { s.fundeps.push(x) }
+    fhc.exact.List { from: first, len: out.len().to_u32() }
+}
+
+priv fn Store.hi_ty_var_occs(mut s: Store, mut l: IfLcl) -> Vars {
+    let out: Vec<Var> = []
+    for _ in 0..s.hi.count(mut l.r) { out.push(s.hi_ty_var_occ(mut l)) }
+    s.add_vars(out)
+}
+
+/// `IfaceBooleanFormula`: an index into `Store.bool_formulas`. Its names are functions of the same module.
+priv fn Store.hi_formula(mut s: Store, mut l: IfLcl) -> u32 {
+    let kind = s.hi.byte(mut l.r)
+    let f: Formula = match kind {
+        0 => {
+            let text = s.hi.fs(mut l.r)
+            .Var { name: s.global_name(l.module_, .Var, text) }
+        }
+        1 | 2 => {
+            let items: Vec<u32> = []
+            for _ in 0..s.hi.count(mut l.r) { items.push(s.hi_formula(mut l)) }
+            let list = s.add_words(items)
+            if kind == 1 { .And { items: list } } else { .Or { items: list } }
+        }
+        _ => .Parens { of: s.hi_formula(mut l) }
+    }
+    s.bool_formulas.push(f)
+    (s.bool_formulas.len() - 1).to_u32()
+}
+
+// ---- Pattern synonyms ----
+
+/// `IfacePatSyn`, without its types.
+priv fn Store.hi_pat_syn_decl(mut s: Store, mut l: IfLcl) {
+    let ps = s.hi_pat_syn(mut l)
+    if ps.id != 0 { s.add_thing(.PatSyn { ps }) }
+}
+
+priv fn Store.hi_pat_syn(mut s: Store, mut l: IfLcl) -> PatSyn {
+    let d = PatSynData.unloaded(s.hi_name(mut l.r))
+    d.infix = s.hi.bool(mut l.r)
+    d.matcher = s.hi_name(mut l.r)
+    d.matcher_void = s.hi.bool(mut l.r)
+    d.matcher_ty = s.later_ty(.OfId { name: d.matcher })
+    if s.hi.byte(mut l.r) == 1 {
+        d.builder = s.hi_name(mut l.r)
+        d.builder_void = s.hi.bool(mut l.r)
+        d.builder_ty = s.later_ty(.OfId { name: d.builder })
+    }
+    if l.r.bad { return PatSyn {} }
+    d.univ = s.hi_spec_bndrs(mut l)
+    d.ex = s.hi_spec_bndrs(mut l)
+    d.file = l.file
+    d.at = l.r.at
+    s.patsyns.push(d)
+    PatSyn { id: (s.patsyns.len() - 1).to_u32() }
+}
+
+/// `PatSyn`
+pub fn Store.patsyn(mut s: Store, ps: PatSyn) -> PatSynData {
+    if s.patsyns[ps.id.to_u64()].at != 0 { s.read_patsyn(ps) }
+    s.patsyns[ps.id.to_u64()]
+}
+
+/// The `forkM` in `IfacePatSyn`'s case of `tcIfaceDecl`: contexts, argument types and result type. In the file the arguments come before the result, but GHC
+/// reads the result first.
+@cold
+priv fn Store.read_patsyn(mut s: Store, ps: PatSyn) {
+    let d = s.patsyns[ps.id.to_u64()]
+    s.begin_fork(Fork { kind: .PatSyn, name: d.name })
+    let l = s.hi_at(d.file, d.at, s.append_vars(s.binder_vars(d.univ), s.binder_vars(d.ex)))
+    d.prov_theta = s.hi_types(mut l)
+    d.req_theta = s.hi_types(mut l)
+    let args = l.r.at
+    let _ = s.hi_skip_types(mut l.r, 1)
+    d.result = s.hi_type(mut l)
+    let end = l.r.at
+    l.r.at = args
+    d.args = s.hi_types(mut l)
+    l.r.at = end
+    d.fields = s.hi_fields(mut l)
+    if l.r.bad { s.panic("a damaged pattern synonym in the interface of ${s.shown_module(l.module_)}") }
+    d.at = 0
+    s.patsyns[ps.id.to_u64()] = d
+}

@@ -1,0 +1,1521 @@
+/// From types as the user wrote them to Core's types, and the variables that signatures and declarations bind.
+///
+/// Where GHC passes a function that runs inside of binders, a function here changes `tc.lcl`, and the caller puts the old one back afterwards
+/// (`bind_named_wild_card_binders`, `bind_implicit_tk_bndrs_x`, `bind_ty_cl_ty_vars`, ..). Where GHC also makes an implication for what runs inside,
+/// there are two functions, and what lies between them runs inside:
+///
+/// | GHC | Here |
+/// |---|---|
+/// | `tcOuterTKBndrs info outer m` | `let b = tc.begin_outer_tk_bndrs(info, outer)?; ..; let outer = tc.end_outer_tk_bndrs(b)` |
+/// | `tcExplicitTKBndrs info bndrs m` | `let b = tc.begin_explicit_tk_bndrs(info, bndrs)?; ..; let tvs = tc.end_explicit_tk_bndrs(b)` |
+///
+/// Missing: the finalizers of splices (`addModFinalizersWithLclEnv`).
+///
+/// Ported from GHC.Tc.Gen.HsType.
+namespace fhc.exact.core
+
+// ---- What to expect ----
+
+/// `ContextKind`: this kind, `AnyKind` or `OpenKind`.
+@derive(Copy)
+pub enum ContextKind { Is { kind: Ty }, Any, Open }
+
+/// `newExpectedKind`
+pub fn Tc.new_expected_kind(mut tc: Tc, x: ContextKind) -> Ty {
+    match x { .Is { kind } => kind, .Any => tc.new_meta_kind_var(), .Open => tc.new_open_type_kind() }
+}
+
+/// `expectedKindInCtxt`
+fn Tc.expected_kind_in_ctxt(tc: Tc, ctxt: TypeCtxt) -> ContextKind {
+    match ctxt {
+        .TySyn { .. } | .DefaultDecl | .DerivClause | .TypeApp => .Any
+        .ForSig { .. } => .Is { kind: tc.s.wired.lifted_type_kind }
+        .InstDecl { .. } | .SpecInst => .Is { kind: tc.s.wired.constraint_kind }
+        _ => .Open
+    }
+}
+
+/// `TcTyMode`: `kinds` is `KindLevel`. `holes` says what wildcards are for, and `level` is the one at which they are made.
+@derive(Copy)
+pub struct TyMode { pub kinds: bool = false, pub holes: HoleMode = .No, pub level: u32 = 0 }
+
+/// `HoleMode`; `No`: wildcards aren't allowed.
+@derive(Copy, Eq)
+pub enum HoleMode { No, Sig, FamPat, TypeApp, TyAppPat }
+
+/// `mkHoleMode`
+fn Tc.hole_mode(tc: Tc, kinds: bool, holes: HoleMode) -> TyMode { TyMode { kinds, holes, level: tc.lcl.level } }
+
+// ---- Signatures ----
+
+/// `tcHsSigWcType`: a signature that could have wildcards elsewhere, but has none here.
+pub fn Tc.tc_hs_sig_wc_type(mut tc: Tc, ctxt: TypeCtxt, sig: HsSigWcType) -> Ty fails { Stop } { tc.tc_hs_sig_type(ctxt, tc.s.hs.sig_wc_type(sig).body)? }
+
+/// `kcClassSigType`: checks a method's signature while the kinds of the class's variables are being worked out.
+pub fn Tc.kc_class_sig_type(mut tc: Tc, sig: HsSigType) fails { Stop } {
+    let outer = tc.lcl
+    tc.at(tc.s.hs.sig_type_span(sig))
+    let d = tc.s.hs.sig_type(sig)
+    let _ = tc.bind_outer_sig_tk_bndrs_tv(TyMode {}, d.outer)?
+    let _ = tc.tc_lhs_type(TyMode {}, d.body, tc.s.wired.lifted_type_kind)?
+    tc.lcl = outer
+}
+
+/// `tcClassSigType`; `name` is the first of the methods.
+pub fn Tc.tc_class_sig_type(mut tc: Tc, name: NameId, sig: HsSigType) -> Ty fails { Stop } {
+    let outer = tc.enter(tc.s.hs.sig_type_span(sig))
+    let info = tc.mk_skolem_info(.SigType { ctxt: .FunSig { name, report: Span {} } })
+    let (implic, ty) = tc.tc_lhs_sig_type(info, sig, .Is { kind: tc.s.wired.lifted_type_kind })?
+    tc.emit_implication(implic)
+    tc.leave(outer)
+    ty
+}
+
+/// `tcHsSigType`
+pub fn Tc.tc_hs_sig_type(mut tc: Tc, ctxt: TypeCtxt, sig: HsSigType) -> Ty fails { Stop } {
+    tc.s.trace_tc("tcHsSigType")
+    let outer = tc.enter(tc.s.hs.sig_type_span(sig))
+    tc.push_ctxt(.Signature { ctxt, ty: sig })
+    let info = tc.mk_skolem_info(.SigType { ctxt })
+    let (implic, ty) = tc.tc_lhs_sig_type(info, sig, tc.expected_kind_in_ctxt(ctxt))?
+    tc.simplify_and_emit_flat_constraints(Wanted { implics: tc.s.hs.unit_bag(implic) })?
+    let zonked = tc.s.zonk_tc_type(ty)
+    tc.check_valid_type(ctxt, zonked)?
+    tc.leave(outer)
+    zonked
+}
+
+/// `tc_lhs_sig_type`
+fn Tc.tc_lhs_sig_type(mut tc: Tc, info: SkolInfo, sig: HsSigType, kind: ContextKind) -> (Implic, Ty) fails { Stop } {
+    let d = tc.s.hs.sig_type(sig)
+    let e = tc.begin_level()
+    let expected = tc.new_expected_kind(kind)
+    let b = tc.begin_outer_tk_bndrs(info, d.outer)?
+    let ty = tc.tc_lhs_type(TyMode {}, d.body, expected)?
+    let bound = tc.end_outer_tk_bndrs(b)
+    let wanted = tc.end_solved_level(e)?
+    tc.do_not_quantify_ty_vars(tc.candidate_q_ty_vars_of_type(expected)?)?
+    let sorted = tc.scoped_sort_outer(bound)
+    let ty1 = tc.s.mk_for_all_tys(sorted.binders, ty)
+    let kvs = tc.kind_generalize_some(info, wanted, ty1)?
+    let implic = tc.build_tv_implication(info, kvs, e.level(), wanted)
+    (implic, tc.s.mk_flagged_for_all_tys(kvs, .Inferred, ty1))
+}
+
+/// `tcStandaloneKindSig`: the name and its kind.
+pub fn Tc.tc_standalone_kind_sig(mut tc: Tc, sig: KindSig) -> (NameId, Ty) fails { Stop } {
+    let d = tc.s.hs.kind_sig(sig)
+    let name = d.name.id.name()
+    let outer = tc.enter(tc.s.hs.sig_type_span(d.ty))
+    let ctxt: TypeCtxt = .StandaloneKindSig { name }
+    tc.push_ctxt(.Signature { ctxt, ty: d.ty })
+    let kind = tc.tc_top_lhs_type(true, ctxt, d.ty)?
+    tc.check_valid_type(ctxt, kind)?
+    tc.leave(outer)
+    (name, kind)
+}
+
+/// `tc_top_lhs_type`, and `tcTopLHsType` for a type. The result is zonked for the last time.
+pub fn Tc.tc_top_lhs_type(mut tc: Tc, kinds: bool, ctxt: TypeCtxt, sig: HsSigType) -> Ty fails { Stop } {
+    let outer = tc.enter(tc.s.hs.sig_type_span(sig))
+    let d = tc.s.hs.sig_type(sig)
+    let info = tc.mk_skolem_info(.SigType { ctxt })
+    let e = tc.begin_level()
+    let b = tc.begin_outer_tk_bndrs(info, d.outer)?
+    let kind = tc.new_expected_kind(tc.expected_kind_in_ctxt(ctxt))
+    let ty = tc.tc_lhs_type(TyMode { kinds }, d.body, kind)?
+    let bound = tc.end_outer_tk_bndrs(b)
+    let wanted = tc.end_solved_level(e)?
+    let sorted = tc.scoped_sort_outer(bound)
+    let ty1 = tc.s.mk_for_all_tys(sorted.binders, ty)
+    let kvs = tc.kind_generalize_all(info, ty1)?
+    tc.report_unsolved_equalities(info, kvs, e.level(), wanted)?
+    let last = tc.s.zonk_tc_type_to_type(tc.s.mk_flagged_for_all_tys(kvs, .Inferred, ty1))
+    tc.leave(outer)
+    last
+}
+
+/// What a deriving clause names: a class and all of its arguments but the last, under `tvs`. `kinds` are those of the arguments that it still wants.
+@derive(Copy)
+pub struct DerivItem { pub tvs: Vars, pub class_: Class, pub tys: Tys, pub kinds: Tys }
+
+/// `tcHsDeriv`
+pub fn Tc.tc_hs_deriv(mut tc: Tc, sig: HsSigType) -> DerivItem fails { Stop } {
+    let ty = tc.tc_top_lhs_type(false, .DerivClause, sig)?
+    let (tvs, pred) = tc.s.split_for_all_ty_co_vars(ty)
+    let (_, kinds, _) = tc.s.split_fun_tys(tc.s.type_kind(pred))
+    match tc.s.class_pred_tys_maybe(pred) { .Some((class_, tys)) => DerivItem { tvs, class_, tys, kinds }, .None => fail tc.err("TcRnIllegalDerivingItem") }
+}
+
+/// `tcDerivStrategy`, for one that is given: for `via` also the variables that its type binds.
+pub fn Tc.tc_deriv_strategy(mut tc: Tc, x: DerivStrategy) -> (DerivStrategy, Vars) fails { Stop } {
+    let sig = match tc.s.hs.deriv_strategy(x) { .Via { sig } => sig, _ => return (x, Vars {}) }
+    let span = tc.s.hs.deriv_strategy_span(x)
+    let outer = tc.enter(span)
+    let ty = tc.tc_top_lhs_type(false, .DerivClause, sig)?
+    let (tvs, via) = tc.tc_skolemise_invisible_bndrs(.Deriv { ty: Ty {} }, ty)
+    tc.leave(outer)
+    (tc.s.hs.add_deriv_strategy(span, .ViaTc { ty: via }), tvs)
+}
+
+/// `tcHsClsInstType`
+pub fn Tc.tc_hs_cls_inst_type(mut tc: Tc, ctxt: TypeCtxt, sig: HsSigType) -> Ty fails { Stop } {
+    let outer = tc.enter(tc.s.hs.sig_type_span(sig))
+    let ty = tc.tc_top_lhs_type(false, ctxt, sig)?
+    tc.check_valid_instance(ctxt, sig, ty)?
+    tc.leave(outer)
+    ty
+}
+
+/// `tcHsTypeApp`: the type in `f @ty`.
+pub fn Tc.tc_hs_type_app(mut tc: Tc, wc: HsWcType, kind: Ty) -> Ty fails { Stop } {
+    let d = tc.s.hs.wc_type(wc)
+    let mode = tc.hole_mode(false, .TypeApp)
+    let outer = tc.lcl
+    let lie = tc.begin_capture()
+    let _ = tc.bind_named_wild_card_binders(d.wcs)
+    let ty = tc.tc_lhs_type(mode, d.body, kind)?
+    tc.end_solve_equalities(lie)?
+    tc.lcl = outer
+    tc.kind_generalize_none(ty)?
+    let zonked = tc.s.zonk_tc_type(ty)
+    tc.check_valid_type(.TypeApp, zonked)?
+    zonked
+}
+
+/// `tcFamTyPats`: a type family applied to the patterns of an equation, and its kind.
+pub fn Tc.tc_fam_ty_pats(mut tc: Tc, fam: TyCon, pats: Seq<HsTypeArg>) -> (Ty, Ty) fails { Stop } {
+    let mode = tc.hole_mode(false, .FamPat)
+    let args: Vec<HsTypeArgNode> = []
+    for i in 0..pats.len { args.push(tc.s.hs.type_arg(tc.s.hs.at(pats, i))) }
+    let (ty, kind) = tc.tc_infer_ty_apps(mode, HsType {}, tc.s.mk_ty_con_app(fam, Tys {}), args[..])?
+    (ty, tc.s.zonk_tc_type(kind))
+}
+
+// ---- Types ----
+
+/// `tcHsOpenType`, `tcHsOpenTypeNC`
+pub fn Tc.tc_hs_open_type(mut tc: Tc, t: HsType) -> Ty fails { Stop } {
+    let kind = tc.new_open_type_kind()
+    tc.tc_lhs_type(TyMode {}, t, kind)?
+}
+
+/// `tcHsLiftedType`, `tcHsLiftedTypeNC`
+pub fn Tc.tc_hs_lifted_type(mut tc: Tc, t: HsType) -> Ty fails { Stop } { tc.tc_lhs_type(TyMode {}, t, tc.s.wired.lifted_type_kind)? }
+
+/// `tcCheckLHsType`
+pub fn Tc.tc_check_lhs_type(mut tc: Tc, t: HsType, kind: ContextKind) -> Ty fails { Stop } {
+    let expected = tc.new_expected_kind(kind)
+    tc.tc_lhs_type(TyMode {}, t, expected)?
+}
+
+/// `tcInferLHsType`
+pub fn Tc.tc_infer_lhs_type_of(mut tc: Tc, t: HsType) -> Ty fails { Stop } {
+    let (ty, _) = tc.tc_infer_lhs_type_kind(t)?
+    ty
+}
+
+/// `tcInferLHsTypeKind`
+pub fn Tc.tc_infer_lhs_type_kind(mut tc: Tc, t: HsType) -> (Ty, Ty) fails { Stop } {
+    let outer = tc.enter(tc.s.hs.type__span(t))
+    let (ty, kind) = tc.tc_infer_hs_type(TyMode {}, t)?
+    let r = tc.tc_inst_invisible_ty_binders(ty, kind)
+    tc.leave(outer)
+    r
+}
+
+/// `tcInferLHsTypeUnsaturated`: also for a type family without all of its arguments (`:kind`).
+pub fn Tc.tc_infer_lhs_type_unsaturated(mut tc: Tc, t: HsType) -> (Ty, Ty) fails { Stop } {
+    let mode = tc.hole_mode(false, .Sig)
+    if !tc.is_hs_app(t) { return tc.tc_infer_lhs_type(mode, t)? }
+    let (head, op, args) = tc.split_hs_app_tys(t)
+    let (fun, _) = tc.tc_infer_ty_app_head(mode, head, op)?
+    tc.tc_infer_ty_apps_nosat(mode, t, fun, args[..])?
+}
+
+/// `tcMult`
+pub fn Tc.tc_mult(mut tc: Tc, x: HsArrow) -> Ty fails { Stop } { tc.tc_mult_in(TyMode {}, x)? }
+
+/// `tcLHsType`
+pub fn Tc.tc_lhs_type_plain(mut tc: Tc, t: HsType, kind: Ty) -> Ty fails { Stop } { tc.tc_lhs_type(TyMode {}, t, kind)? }
+
+/// `tcHsContext`, `tc_hs_context`
+pub fn Tc.tc_hs_context(mut tc: Tc, mode: TyMode, l: Seq<HsType>) -> Tys fails { Stop } {
+    let all: Vec<Ty> = []
+    for i in 0..l.len { all.push(tc.tc_lhs_type(mode, tc.s.hs.at(l, i), tc.s.wired.constraint_kind)?) }
+    tc.s.add_tys(all[..])
+}
+
+/// `tcLHsPredType`
+pub fn Tc.tc_lhs_pred_type(mut tc: Tc, t: HsType) -> Ty fails { Stop } { tc.tc_lhs_type(TyMode {}, t, tc.s.wired.constraint_kind)? }
+
+/// `tc_infer_lhs_type`: the type and its kind.
+fn Tc.tc_infer_lhs_type(mut tc: Tc, mode: TyMode, t: HsType) -> (Ty, Ty) fails { Stop } {
+    let outer = tc.enter(tc.s.hs.type__span(t))
+    let r = tc.tc_infer_hs_type(mode, t)?
+    tc.leave(outer)
+    r
+}
+
+/// `tc_infer_hs_type`
+fn Tc.tc_infer_hs_type(mut tc: Tc, mode: TyMode, t: HsType) -> (Ty, Ty) fails { Stop } {
+    let node = tc.s.hs.type_(t)
+    if node is .Par { ty } { return tc.tc_infer_lhs_type(mode, ty)? }
+    if tc.is_hs_app(t) {
+        let (head, op, args) = tc.split_hs_app_tys(t)
+        let (fun, _) = tc.tc_infer_ty_app_head(mode, head, op)?
+        return tc.tc_infer_ty_apps(mode, t, fun, args[..])?
+    }
+    match node {
+        .KindSig { ty, kind } => {
+            let at_kind = mode
+            at_kind.kinds = true
+            let sig = tc.tc_lhs_kind_sig_in(at_kind, .KindSig, kind)?
+            let outer = tc.lcl
+            tc.tc_add_kind_sig_placeholders(kind)
+            let checked = tc.tc_lhs_type(mode, ty, sig)?
+            tc.lcl = outer
+            (checked, sig)
+        }
+        .Splice { result, .. } => {
+            if result.id == 0 { tc.s.panic("tc_infer_hs_type: invalid nested splice") }
+            tc.tc_infer_lhs_type(mode, result)?
+        }
+        .Doc { ty } => tc.tc_infer_lhs_type(mode, ty)?
+        .Core { ty } => {
+            let new = tc.subst_ty_env(ty)
+            (new, tc.s.type_kind(new))
+        }
+        .ExplicitList { tys, .. } if tys.len == 0 => {
+            let nil = tc.s.promote_data_con(tc.s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY))
+            let a = tc.s.mk_template_ty_var(0, tc.s.wired.lifted_type_kind)
+            let list = tc.s.mk_list_ty(tc.s.mk_ty_var_ty(a))
+            (tc.s.mk_ty_con_ty(nil), tc.s.mk_for_all_ty(a, .Specified, list))
+        }
+        _ => {
+            let kind = tc.new_meta_kind_var()
+            (tc.tc_hs_type(mode, t, kind)?, kind)
+        }
+    }
+}
+
+/// What `XHsType` stands for: its variables are those of this place.
+fn Tc.subst_ty_env(mut tc: Tc, ty: Ty) -> Ty {
+    let things: Vec<u32> = []
+    tc.s.maps.values(tc.lcl.env, mut things)
+    let u = Subst {}
+    for i in things {
+        if tc.ty_things[i.to_u64()] is .TyVar { name, tv } {
+            u.tvs = tc.s.maps.insert(u.tvs, tc.unique_of(name), tc.s.mk_ty_var_ty(tv).id)
+            u = tc.s.extend_in_scope(u, tv)
+        }
+    }
+    tc.s.subst_ty(u, ty)
+}
+
+/// `tc_infer_hs_type_ek`
+fn Tc.tc_infer_hs_type_ek(mut tc: Tc, mode: TyMode, t: HsType, expected: Ty) -> Ty fails { Stop } {
+    let (ty, kind) = tc.tc_infer_hs_type(mode, t)?
+    tc.check_expected_kind(t, ty, kind, expected)
+}
+
+/// `tc_lhs_type`; with a default `TyMode`, `tcLHsType`.
+pub fn Tc.tc_lhs_type(mut tc: Tc, mode: TyMode, t: HsType, expected: Ty) -> Ty fails { Stop } {
+    let outer = tc.enter(tc.s.hs.type__span(t))
+    let r = tc.tc_hs_type(mode, t, expected)?
+    tc.leave(outer)
+    r
+}
+
+/// `tc_hs_type`
+fn Tc.tc_hs_type(mut tc: Tc, mode: TyMode, t: HsType, expected: Ty) -> Ty fails { Stop } {
+    let lifted = tc.s.wired.lifted_type_kind
+    match tc.s.hs.type_(t) {
+        .Par { ty } | .Doc { ty } => tc.tc_lhs_type(mode, ty, expected)?
+        .Bang { .. } => fail tc.err("TcRnUnexpectedAnnotation")
+        .Rec { .. } => fail tc.err("TcRnIllegalRecordSyntax")
+        .Splice { result, splice, .. } => {
+            if result.id == 0 { tc.s.panic("tc_hs_type: invalid nested splice") }
+            tc.add_finalizers(splice)
+            tc.tc_lhs_type(mode, result, expected)?
+        }
+        .Fun { arrow, arg, res } => tc.tc_fun_type(mode, t, arrow, arg, res, expected)?
+        .Op { left, op, right, .. } if tc.unique_of(op.id.name()) == fhc.exact.builtin.UNRESTRICTED_FUN_TYCON_KEY => tc.tc_fun_type(mode, t, .Many, left, right, expected)?
+        .ForAll { tele, body } => {
+            let bndrs = match tele { .Vis { bndrs } | .Invis { bndrs } => bndrs }
+            let info = tc.mk_skolem_info(.ForAll)
+            let b = tc.begin_explicit_tk_bndrs_x(SkolemMode { skolems: true, info, holes: mode.holes, level: mode.level }, bndrs)?
+            let ty = tc.tc_lhs_type(mode, body, expected)?
+            let tvs = tc.end_explicit_tk_bndrs(b)
+            tc.s.mk_for_all_tys(tc.flagged_binders(tvs, bndrs), ty)
+        }
+        .Qual { ctxt, body, .. } => {
+            if ctxt.len == 0 { return tc.tc_lhs_type(mode, body, expected)? }
+            let to_constraint = tc.s.is_constraint_like_kind(expected)
+            let theta = tc.tc_hs_context(mode, ctxt)?
+            let kind = if to_constraint { tc.s.wired.constraint_kind } else { tc.new_open_type_kind() }
+            let ty = tc.tc_lhs_type(mode, body, kind)?
+            let whole = tc.s.tc_mk_phi_ty(theta, ty, to_constraint)
+            if to_constraint { return whole }
+            tc.check_expected_kind(body, whole, lifted, expected)
+        }
+        .List { ty } => {
+            let item = tc.tc_lhs_type(mode, ty, lifted)?
+            tc.check_wired_in_tycon(tc.s.known_tycon(fhc.exact.builtin.LIST_TYCON_KEY))
+            tc.check_expected_kind(t, tc.s.mk_list_ty(item), lifted, expected)
+        }
+        .Tuple { sort, tys } => {
+            if sort is .HsUnboxedTuple { return tc.tc_tuple(mode, t, .Unboxed, tys, expected)? }
+            if tc.tup_kind_sort(expected) is .Some(known) { return tc.tc_tuple(mode, t, known, tys, expected)? }
+            let parts: Vec<(Ty, Ty)> = []
+            for i in 0..tys.len { parts.push(tc.tc_infer_lhs_type(mode, tc.s.hs.at(tys, i))?) }
+            // The first kind that says something decides.
+            let (arg_kind, tuple) = (lifted, TupleKind.Boxed)
+            for i in 0..tys.len.to_u64() {
+                let kind = tc.s.zonk_tc_type(parts[i].1)
+                parts[i] = (parts[i].0, kind)
+            }
+            for (_, kind) in parts {
+                if tc.tup_kind_sort(kind) is .Some(known) {
+                    arg_kind = kind
+                    tuple = known
+                    break
+                }
+            }
+            let args: Vec<Ty> = []
+            for i in 0..tys.len {
+                let part = tc.s.hs.at(tys, i)
+                let (ty, kind) = parts[i.to_u64()]
+                let outer = tc.enter(tc.s.hs.type__span(part))
+                args.push(tc.check_expected_kind(part, ty, kind, arg_kind))
+                tc.leave(outer)
+            }
+            let kinds: Vec<Ty> = []
+            for _ in args { kinds.push(arg_kind) }
+            tc.finish_tuple(t, tuple, args[..], kinds[..], expected)?
+        }
+        .Sum { tys } => {
+            let kinds: Vec<Ty> = []
+            for _ in 0..tys.len { kinds.push(tc.new_open_type_kind()) }
+            let args: Vec<Ty> = []
+            for i in 0..tys.len { args.push(tc.tc_lhs_type(mode, tc.s.hs.at(tys, i), kinds[i.to_u64()])?) }
+            let reps = tc.kind_reps(kinds[..])
+            let sum = tc.s.mk_ty_con_app(tc.s.sum_tycon(tys.len), tc.s.append_tys(reps, tc.s.add_tys(args[..])))
+            tc.check_expected_kind(t, sum, tc.unboxed_kind(fhc.exact.builtin.SUM_REP_DATACON_KEY, reps), expected)
+        }
+        .ExplicitList { tys, .. } => {
+            if tys.len == 0 { return tc.tc_infer_hs_type_ek(mode, t, expected)? }
+            let (items, kind) = tc.infer_same_kind(mode, tys)?
+            let list = tc.s.mk_promoted_list_ty(kind, tc.s.add_tys(items[..]))
+            tc.check_expected_kind(t, list, tc.s.mk_list_ty(kind), expected)
+        }
+        .ExplicitTuple { tys, .. } => {
+            let kinds: Vec<Ty> = []
+            for _ in 0..tys.len { kinds.push(tc.new_meta_kind_var()) }
+            let args = kinds.clone()
+            for i in 0..tys.len { args.push(tc.tc_lhs_type(mode, tc.s.hs.at(tys, i), kinds[i.to_u64()])?) }
+            tc.check_tup_size(tys.len)?
+            let kind = tc.s.mk_ty_con_app(tc.s.tuple_tycon(.Boxed, tys.len), tc.s.add_tys(kinds[..]))
+            let con = tc.s.promote_data_con(tc.s.tuple_data_con(.Boxed, tys.len))
+            tc.check_expected_kind(t, tc.s.mk_ty_con_app(con, tc.s.add_tys(args[..])), kind, expected)
+        }
+        .IParam { name, ty } => {
+            let inner = tc.tc_lhs_type(mode, ty, lifted)?
+            let class_ = tc.s.known_class(fhc.exact.builtin.IP_CLASS_KEY)
+            let args = tc.s.add_tys([tc.s.mk_str_lit_ty(name), inner])
+            tc.check_expected_kind(t, tc.s.mk_class_pred(class_, args), tc.s.wired.constraint_kind, expected)
+        }
+        .Star { .. } => tc.check_expected_kind(t, lifted, lifted, expected)
+        .Lit { lit } => {
+            let (ty, kind) = match tc.s.hs.ty_lit(lit) {
+                .Num { value, .. } => (tc.s.mk_num_lit_ty(value), tc.s.wired.natural_ty)
+                .Str { value, .. } => (tc.s.mk_str_lit_ty(value), tc.s.wired.symbol_kind)
+                .Char { c, .. } => (tc.s.mk_char_lit_ty(c), tc.s.wired.char_ty)
+                .Missing => (lifted, lifted)
+            }
+            tc.check_wired_in_tycon(tc.s.ty_con_app_ty_con(kind))
+            tc.check_expected_kind(t, ty, kind, expected)
+        }
+        .Wild => tc.tc_anon_wild_card_occ(false, mode, t, expected)?
+        .Var { .. } | .App { .. } | .AppKind { .. } | .Op { .. } | .KindSig { .. } | .Core { .. } => tc.tc_infer_hs_type_ek(mode, t, expected)?
+        .Missing => {
+            tc.s.panic("tc_hs_type")
+            lifted
+        }
+    }
+}
+
+/// `tc_mult`
+fn Tc.tc_mult_in(mut tc: Tc, mode: TyMode, x: HsArrow) -> Ty fails { Stop } {
+    match x {
+        // `arrowToHsType`: `Many` and `One` as variables that the user could have written.
+        .Many => tc.promoted_mult(mode, tc.s.wired.many_ty)
+        .One => tc.promoted_mult(mode, tc.s.wired.one_ty)
+        .Mult { mult } => tc.tc_lhs_type(mode, mult, tc.s.wired.multiplicity_ty)?
+    }
+}
+
+fn Tc.promoted_mult(mut tc: Tc, mode: TyMode, ty: Ty) -> Ty {
+    let _ = mode
+    ty
+}
+
+/// `tc_fun_type`
+fn Tc.tc_fun_type(mut tc: Tc, mode: TyMode, t: HsType, arrow: HsArrow, arg: HsType, res: HsType, expected: Ty) -> Ty fails { Stop } {
+    let lifted = tc.s.wired.lifted_type_kind
+    let arg_kind = if mode.kinds { lifted } else { tc.new_open_type_kind() }
+    let res_kind = if mode.kinds { lifted } else { tc.new_open_type_kind() }
+    let a = tc.tc_lhs_type(mode, arg, arg_kind)?
+    let r = tc.tc_lhs_type(mode, res, res_kind)?
+    let mult = tc.tc_mult_in(mode, arrow)?
+    tc.check_expected_kind(t, tc.s.add_ty(.Fun { af: .TT, mult, arg: a, res: r }), lifted, expected)
+}
+
+// ---- Tuples ----
+
+/// `TupleSort`, as a type can be: a constraint tuple holds constraints.
+@derive(Copy, Eq)
+enum TupleKind { Boxed, Unboxed, Constraint }
+
+/// `tupKindSort_maybe`
+fn Tc.tup_kind_sort(mut tc: Tc, kind: Ty) -> Option<TupleKind> {
+    let k = kind
+    while true {
+        if tc.s.split_cast_ty(k) is .Some((inner, _)) {
+            k = inner
+            continue
+        }
+        let seen = tc.s.core_view(k)
+        if seen.id == 0 { break }
+        k = seen
+    }
+    if tc.s.is_constraint_kind(k) { return .Some(.Constraint) }
+    if tc.s.tc_is_lifted_type_kind(k) { return .Some(.Boxed) }
+    .None
+}
+
+/// `tc_tuple`
+fn Tc.tc_tuple(mut tc: Tc, mode: TyMode, t: HsType, sort: TupleKind, tys: Seq<HsType>, expected: Ty) -> Ty fails { Stop } {
+    let kinds: Vec<Ty> = []
+    for _ in 0..tys.len {
+        kinds.push(match sort { .Boxed => tc.s.wired.lifted_type_kind, .Unboxed => tc.new_open_type_kind(), .Constraint => tc.s.wired.constraint_kind })
+    }
+    let args: Vec<Ty> = []
+    for i in 0..tys.len { args.push(tc.tc_lhs_type(mode, tc.s.hs.at(tys, i), kinds[i.to_u64()])?) }
+    tc.finish_tuple(t, sort, args[..], kinds[..], expected)?
+}
+
+/// `finish_tuple`
+fn Tc.finish_tuple(mut tc: Tc, t: HsType, sort: TupleKind, args: [Ty], kinds: [Ty], expected: Ty) -> Ty fails { Stop } {
+    let n = args.len().to_u32()
+    let tys = tc.s.add_tys(args)
+    match sort {
+        .Constraint => {
+            if n == 1 { return tc.check_expected_kind(t, args[0], tc.s.wired.constraint_kind, expected) }
+            let con = tc.s.tuple_tycon(.Constraint, n)
+            tc.check_ctup_size(n)?
+            tc.check_expected_kind(t, tc.s.mk_ty_con_app(con, tys), tc.s.wired.constraint_kind, expected)
+        }
+        .Boxed => {
+            let con = tc.s.tuple_tycon(.Boxed, n)
+            tc.check_tup_size(n)?
+            tc.check_wired_in_tycon(con)
+            tc.check_expected_kind(t, tc.s.mk_ty_con_app(con, tys), tc.s.wired.lifted_type_kind, expected)
+        }
+        .Unboxed => {
+            let reps = tc.kind_reps(kinds)
+            tc.check_tup_size(n)?
+            let ty = tc.s.mk_ty_con_app(tc.s.tuple_tycon(.Unboxed, n), tc.s.append_tys(reps, tys))
+            tc.check_expected_kind(t, ty, tc.unboxed_kind(fhc.exact.builtin.TUPLE_REP_DATACON_KEY, reps), expected)
+        }
+    }
+}
+
+/// `mkPromotedListTy`: a type-level list of elements of the kind `k`.
+pub fn Store.mk_promoted_list_ty(mut s: Store, k: Ty, tys: Tys) -> Ty {
+    let cons = s.promote_data_con(s.known_datacon(fhc.exact.builtin.CONS_DATACON_KEY))
+    let nil = s.promote_data_con(s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY))
+    let list = s.mk_ty_con_app(nil, s.add_tys([k]))
+    for i in 0..tys.len { list = s.mk_ty_con_app(cons, s.add_tys([k, s.ty_at(tys, tys.len - 1 - i), list])) }
+    list
+}
+
+fn Tc.kind_reps(mut tc: Tc, kinds: [Ty]) -> Tys {
+    let reps: Vec<Ty> = []
+    for k in kinds { reps.push(tc.s.kind_rep(k)) }
+    tc.s.add_tys(reps[..])
+}
+
+/// `unboxedTupleKind`, `unboxedSumKind`: `con` is `TupleRep` or `SumRep`.
+fn Tc.unboxed_kind(mut tc: Tc, con: u64, reps: Tys) -> Ty {
+    let list = tc.s.mk_promoted_list_ty(tc.s.wired.runtime_rep_ty, reps)
+    let rep = tc.s.mk_ty_con_app(tc.s.promote_data_con(tc.s.known_datacon(con)), tc.s.add_tys([list]))
+    tc.s.mk_type_app(rep)
+}
+
+// ---- Applications ----
+
+/// `is_app` of `splitHsAppTys`
+fn Tc.is_hs_app(tc: Tc, t: HsType) -> bool {
+    let at = t
+    while true {
+        match tc.s.hs.type_(at) {
+            .AppKind { .. } | .App { .. } | .Var { .. } => return true
+            .Op { op, .. } => return tc.unique_of(op.id.name()) != fhc.exact.builtin.UNRESTRICTED_FUN_TYCON_KEY
+            .Par { ty } => at = ty
+            _ => return false
+        }
+    }
+    false
+}
+
+/// `splitHsAppTys`: the function, or if it is an operator its name, and the arguments.
+fn Tc.split_hs_app_tys(tc: Tc, t: HsType) -> (HsType, NameId, Vec<HsTypeArgNode>) {
+    let args: Vec<HsTypeArgNode> = []
+    let at = t
+    let op = NameId {}
+    while true {
+        match tc.s.hs.type_(at) {
+            .App { fun, arg } => {
+                args.push(.Val { ty: arg })
+                at = fun
+            }
+            .AppKind { ty, kind } => {
+                args.push(.Kind { kind })
+                at = ty
+            }
+            .Par { ty } => {
+                args.push(.Par)
+                at = ty
+            }
+            .Op { left, op: name, right, .. } => {
+                args.push(.Val { ty: right })
+                args.push(.Val { ty: left })
+                op = name.id.name()
+                break
+            }
+            _ => break
+        }
+    }
+    args.reverse()
+    (at, op, args)
+}
+
+/// `tcInferTyAppHead`
+fn Tc.tc_infer_ty_app_head(mut tc: Tc, mode: TyMode, head: HsType, op: NameId) -> (Ty, Ty) fails { Stop } {
+    if op.id != 0 { return tc.tc_ty_var(op)? }
+    if tc.s.hs.type_(head) is .Var { v, .. } { return tc.tc_ty_var(v.id.name())? }
+    tc.tc_infer_lhs_type(mode, head)?
+}
+
+/// `tcInferTyApps`
+fn Tc.tc_infer_ty_apps(mut tc: Tc, mode: TyMode, t: HsType, fun: Ty, args: [HsTypeArgNode]) -> (Ty, Ty) fails { Stop } {
+    let (ty, kind) = tc.tc_infer_ty_apps_nosat(mode, t, fun, args)?
+    // `saturateFamApp`
+    if tc.s.tc_split_ty_con_app(ty) is .Some((con, given)) && tc.s.ty_con_must_be_saturated(con) {
+        let arity = tc.s.tycon_arity(con)
+        if arity > given.len {
+            let (extra, left) = tc.tc_inst_invisible_ty_binders_n(arity - given.len, kind)
+            return (tc.s.mk_app_tys(ty, extra), left)
+        }
+    }
+    (ty, kind)
+}
+
+/// `tcInferTyApps_nosat`: applies a type to arguments, and says of which kind the result is. `t` is the whole application.
+fn Tc.tc_infer_ty_apps_nosat(mut tc: Tc, mode: TyMode, t: HsType, head: Ty, args: [HsTypeArgNode]) -> (Ty, Ty) fails { Stop } {
+    let fun = head
+    let kind = tc.s.type_kind(fun)
+    let u = Subst { in_scope: Scope.deep(kind, Tys {}) }
+    let i = 0u64
+    // Which argument is next, and what a message inside of it says: only a wildcard needs that.
+    let number = 0u32
+    let around = tc.lcl.ctxt
+    while i < args.len() {
+        if args[i] is .Par {
+            i += 1
+            continue
+        }
+        match tc.s.split_pi_ty(kind) {
+            .None => {
+                if !u.is_empty() {
+                    let substed = tc.s.subst_ty(u, kind)
+                    u = u.zap()
+                    kind = substed
+                    continue
+                }
+                if args[i] is .Kind { .. } { fail tc.err("TcRnInvalidVisibleKindArgument") }
+                // `n_initial_val_args`
+                let needed = 0u32
+                for a in args[i..] { match a { .Val { .. } => needed += 1, .Par => {}, _ => break } }
+                let co = tc.match_expected_fun_kind(.HsType { ty: t }, needed, kind)
+                fun = tc.s.zonk_tc_type(tc.s.mk_cast_ty(fun, co))
+                kind = tc.s.type_kind(fun)
+                u = Subst { in_scope: Scope.deep(kind, Tys {}) }
+            }
+            .Some((binder, inner)) => {
+                let is_kind = args[i] is .Kind { .. }
+                if binder is .Named { v, flag } && (flag is .Inferred || flag is .Specified && !is_kind) {
+                    let (with_new, new) = tc.new_meta_ty_var_x(u, v)
+                    u = with_new
+                    fun = tc.s.mk_app_ty(fun, tc.s.mk_ty_var_ty(new))
+                    kind = inner
+                    continue
+                }
+                let expected = tc.s.subst_ty(u, match binder { .Named { v, .. } => tc.s.var_type(v), .Anon { ty, .. } => ty.ty })
+                let arg = match args[i] {
+                    .Kind { kind: hs } => {
+                        if !(binder is .Named { flag: .Specified, .. }) { fail tc.err("TcRnInvalidVisibleKindArgument") }
+                        tc.tc_lhs_type(tc.hole_mode(true, .TypeApp), hs, expected)?
+                    }
+                    .Val { ty: hs } => {
+                        if mode.holes is .Sig { tc.push_ctxt(.TypeArg { app: t, arg: hs, number: number + 1 }) }
+                        tc.tc_lhs_type(mode, hs, expected)?
+                    }
+                    _ => Ty {}
+                }
+                number += 1
+                tc.lcl.ctxt = around
+                let (next, applied) = tc.mk_app_ty_m(u, fun, binder, arg)
+                u = next
+                fun = applied
+                kind = inner
+                i += 1
+            }
+        }
+    }
+    (fun, tc.s.subst_ty(u, kind))
+}
+
+/// `mkAppTyM`
+fn Tc.mk_app_ty_m(mut tc: Tc, u: Subst, fun: Ty, binder: PiBinder, arg: Ty) -> (Subst, Ty) {
+    if tc.s.ty(fun) is .ConApp { tc: con, args } && tc.s.is_type_synonym_tycon(con) && args.len + 1 == tc.s.tycon_arity(con) && tc.has_tricky_binder(con) {
+        // The synonym is complete with this argument, and may be expanded: then the kinds of all arguments must be visible.
+        let new = tc.s.zonk_tc_type(arg)
+        let old = tc.s.zonk_tc_types(args)
+        let next = match binder { .Named { v, .. } => tc.s.extend_tv_subst_and_in_scope(u, v, new), .Anon { .. } => u }
+        return (next, tc.s.mk_ty_con_app(con, tc.s.append_tys(old, tc.s.add_tys([new]))))
+    }
+    match binder {
+        .Anon { .. } => (u, tc.s.mk_app_ty(fun, arg))
+        .Named { v, .. } => {
+            let new = if tc.s.is_pi_ty(tc.s.var_type(v)) { tc.s.zonk_tc_type(arg) } else { arg }
+            (tc.s.extend_tv_subst_and_in_scope(u, v, new), tc.s.mk_app_ty(fun, new))
+        }
+    }
+}
+
+/// Whether a parameter is itself a function between types (`isTrickyTvBinder`).
+fn Tc.has_tricky_binder(mut tc: Tc, con: TyCon) -> bool {
+    let tvs = tc.s.tycon_ty_vars(con)
+    for i in 0..tvs.len { if tc.s.is_pi_ty(tc.s.var_type(tc.s.var_at(tvs, i))) { return true } }
+    false
+}
+
+/// `checkExpectedKind`: `ty` with whatever makes it a type of the expected kind.
+pub fn Tc.check_expected_kind(mut tc: Tc, t: HsType, ty: Ty, actual: Ty, expected: Ty) -> Ty {
+    let wants = tc.s.invisible_ty_bndr_count(expected).to_u32()
+    let has = tc.s.invisible_ty_bndr_count(actual).to_u32()
+    let (extra, kind) = tc.tc_inst_invisible_ty_binders_n(if has > wants { has - wants } else { 0 }, actual)
+    let res = tc.s.mk_app_tys(ty, extra)
+    if tc.s.tc_eq_type(kind, expected) { return res }
+    let origin = tc.add_origin(.TypeEq { actual: kind, expected, thing: .HsType { ty: t }, visible: true })
+    let co = tc.unify_type_and_emit(.KindLevel, origin, kind, expected)
+    tc.s.mk_cast_ty(res, co)
+}
+
+/// `tcTyVar`: what a name in a type stands for, and its kind.
+fn Tc.tc_ty_var(mut tc: Tc, name: NameId) -> (Ty, Ty) fails { Stop } {
+    match tc.tc_lookup(name)? {
+        .TyVar { tv, .. } => (tc.s.mk_ty_var_ty(tv), tc.s.var_type(tv))
+        .TyCon { con } | .Global { thing: .TyCon { tc: con } } => (tc.s.mk_ty_con_ty(con), tc.s.tycon_kind(con))
+        .Global { thing: .DataCon { con } } => {
+            let d = tc.s.datacon_context(con)
+            if !tc.xopt(.DataKinds) && !tc.s.is_kind_tycon(d.rep_tycon) { fail tc.err("TcRnUnpromotableThing") }
+            if tc.s.is_fam_inst_tycon(d.rep_tycon) { fail tc.err("TcRnUnpromotableThing") }
+            if d.other_theta.len > 0 { fail tc.err("TcRnUnpromotableThing") }
+            let promoted = tc.s.promote_data_con(con)
+            (tc.s.mk_ty_con_app(promoted, Tys {}), tc.s.tycon_kind(promoted))
+        }
+        .PromotionErr { .. } => fail tc.err("TcRnUnpromotableThing")
+        _ => fail tc.err("TcRnTyThingUsedWrong")
+    }
+}
+
+/// `isKindTyCon`: whether a type and its constructors may be used in kinds without `DataKinds`.
+pub fn Store.is_kind_tycon(mut s: Store, tc: TyCon) -> bool {
+    let key = s.name_unique(s.tycon(tc).name)
+    match key {
+        fhc.exact.builtin.LIFTED_TYPE_KIND_TYCON_KEY | fhc.exact.builtin.LIFTED_REP_TYCON_KEY | fhc.exact.builtin.CONSTRAINT_KIND_TYCON_KEY | fhc.exact.builtin.TYPE_TYCON_KEY => true
+        fhc.exact.builtin.RUNTIME_REP_TYCON_KEY | fhc.exact.builtin.LEVITY_TYCON_KEY | fhc.exact.builtin.MULTIPLICITY_TYCON_KEY => true
+        fhc.exact.builtin.VEC_COUNT_TYCON_KEY | fhc.exact.builtin.VEC_ELEM_TYCON_KEY => true
+        _ => false
+    }
+}
+
+/// `unifyKinds`, after inferring the kind of each type.
+fn Tc.infer_same_kind(mut tc: Tc, mode: TyMode, tys: Seq<HsType>) -> (Vec<Ty>, Ty) fails { Stop } {
+    let parts: Vec<(Ty, Ty)> = []
+    for i in 0..tys.len { parts.push(tc.tc_infer_lhs_type(mode, tc.s.hs.at(tys, i))?) }
+    let kind = tc.new_meta_kind_var()
+    let items: Vec<Ty> = []
+    for i in 0..tys.len {
+        let (ty, actual) = parts[i.to_u64()]
+        items.push(tc.check_expected_kind(tc.s.hs.at(tys, i), ty, actual, kind))
+    }
+    (items, kind)
+}
+
+// ---- Wildcards ----
+
+/// `bindNamedWildCardBinders`: a unification variable for each.
+pub fn Tc.bind_named_wild_card_binders(mut tc: Tc, names: Seq<NameId>) -> Vars {
+    let all: Vec<Var> = []
+    for _ in 0..names.len {
+        let kind = tc.new_meta_kind_var()
+        all.push(tc.new_named_flexi_ty_var(tc.texts.w, kind))
+    }
+    let tvs = tc.s.add_vars(all[..])
+    tc.tc_extend_name_ty_var_env(names, tvs)
+    tvs
+}
+
+/// `tcAnonWildCardOcc`; `extra`: the wildcard at the end of a context.
+fn Tc.tc_anon_wild_card_occ(mut tc: Tc, extra: bool, mode: TyMode, t: HsType, expected: Ty) -> Ty fails { Stop } {
+    let text = match mode.holes {
+        .No => fail tc.err("TcRnIllegalWildcardInType")
+        .Sig | .TypeApp => tc.texts.w
+        .FamPat | .TyAppPat => tc.texts.wild
+    }
+    let kv = tc.new_named_meta_ty_var_at(tc.texts.k, mode.level, tc.s.wired.lifted_type_kind)
+    let kind = tc.s.mk_ty_var_ty(kv)
+    let ty = tc.s.mk_ty_var_ty(tc.new_named_meta_ty_var_at(text, mode.level, kind))
+    if mode.holes is .Sig {
+        // `emitAnonTypeHole`
+        let occ = OccName { space: .TyVar, text: tc.texts.wild }
+        let loc = tc.ct_loc_m(tc.add_origin(.TypeHole { occ }), .Unknown)
+        tc.emit_hole(TypedHole { sort: if extra { .Constraint } else { .Type }, occ: tc.s.hs.add_rdr(.Unqual { occ }), ty, loc })
+    }
+    tc.check_expected_kind(t, ty, kind, expected)
+}
+
+/// A unification variable of an outer level.
+fn Tc.new_named_meta_ty_var_at(mut tc: Tc, text: Str, level: u32, kind: Ty) -> Var {
+    let name = tc.new_sys_name(OccName { space: .TyVar, text })
+    tc.mk_tc_ty_var(name, kind, tc.new_details(.Tau, level))
+}
+
+/// `emitNamedTypeHole`
+pub fn Tc.emit_named_type_hole(mut tc: Tc, name: NameId, tv: Var) {
+    let occ = tc.occ_of(name)
+    let outer = tc.enter(tc.span_of(name))
+    let loc = tc.ct_loc_m(tc.add_origin(.TypeHole { occ }), .Unknown)
+    tc.leave(outer)
+    tc.emit_hole(TypedHole { sort: .Type, occ: tc.s.hs.add_rdr(.Exact { name }), ty: tc.s.mk_ty_var_ty(tv), loc })
+}
+
+// ---- Binders ----
+
+/// `SkolemMode`. `skolems`: the variables are skolems with this `info` (`SMDSkolemTv`), not variables that stand for variables (`SMDTyVarTv`).
+@derive(Copy)
+struct SkolemMode {
+    /// A variable that is in scope already is the declaration's own.
+    parent: bool = false
+    clone: bool = false
+    skolems: bool = false
+    info: SkolInfo = SkolInfo {}
+    kind: ContextKind = .Any
+    holes: HoleMode = .No
+    level: u32 = 0
+}
+
+/// `HsOuterTyVarBndrs GhcTc`: the variables that the outermost `forall` of a signature binds, or would bind if there were one.
+@derive(Copy)
+pub struct OuterTvs { pub implicit: bool, pub binders: Binders }
+
+/// What `begin_outer_tk_bndrs` or `begin_explicit_tk_bndrs` opened.
+@derive(Copy)
+pub struct TkScope { e: Enclosed, info: SkolInfo = SkolInfo {}, tvs: Vars = Vars {}, bndrs: Seq<TyVarBndr> = Seq {}, implicit: bool = false }
+
+/// `bindOuterTKBndrsX`
+fn Tc.bind_outer_tk_bndrs_x(mut tc: Tc, m: SkolemMode, outer: OuterBndrs) -> OuterTvs fails { Stop } {
+    match outer {
+        .Implicit { names } => {
+            let tvs = tc.bind_implicit_tk_bndrs_x(m, names)
+            OuterTvs { implicit: true, binders: tc.s.binders_of(tvs, .Specified) }
+        }
+        .Explicit { bndrs } => {
+            let tvs = tc.bind_explicit_tk_bndrs_x(m, bndrs)?
+            OuterTvs { implicit: false, binders: tc.flagged_binders(tvs, bndrs) }
+        }
+    }
+}
+
+/// `bindOuterSigTKBndrs_Tv`, `bindOuterSigTKBndrs_Tv_M`
+pub fn Tc.bind_outer_sig_tk_bndrs_tv(mut tc: Tc, mode: TyMode, outer: OuterBndrs) -> OuterTvs fails { Stop } {
+    tc.bind_outer_tk_bndrs_x(SkolemMode { clone: true, holes: mode.holes, level: mode.level }, outer)?
+}
+
+/// `bindOuterFamEqnTKBndrs_Q_Tv`
+pub fn Tc.bind_outer_fam_eqn_tk_bndrs_q_tv(mut tc: Tc, outer: OuterBndrs) -> OuterTvs fails { Stop } {
+    tc.bind_outer_tk_bndrs_x(SkolemMode { parent: true }, outer)?
+}
+
+/// `bindOuterFamEqnTKBndrs`
+pub fn Tc.bind_outer_fam_eqn_tk_bndrs(mut tc: Tc, info: SkolInfo, outer: OuterBndrs) -> OuterTvs fails { Stop } {
+    tc.bind_outer_tk_bndrs_x(SkolemMode { parent: true, skolems: true, info }, outer)?
+}
+
+/// The beginning of `tcOuterTKBndrs`: binds the variables.
+pub fn Tc.begin_outer_tk_bndrs(mut tc: Tc, info: SkolInfo, outer: OuterBndrs) -> TkScope fails { Stop } {
+    let m = SkolemMode { skolems: true, info }
+    match outer {
+        .Implicit { names } => {
+            if names.len == 0 { return TkScope { e: tc.no_scope(), implicit: true } }
+            let e = tc.begin_level()
+            TkScope { e, info, tvs: tc.bind_implicit_tk_bndrs_x(m, names), implicit: true }
+        }
+        .Explicit { bndrs } => tc.begin_explicit_tk_bndrs_x(m, bndrs)?
+    }
+}
+
+pub fn Tc.end_outer_tk_bndrs(mut tc: Tc, x: TkScope) -> OuterTvs {
+    if !x.implicit {
+        let tvs = tc.end_explicit_tk_bndrs(x)
+        return OuterTvs { implicit: false, binders: tc.flagged_binders(tvs, x.bndrs) }
+    }
+    let wanted = tc.end_level(x.e)
+    if x.e.needed { tc.emit_residual_tv_constraint(x.info, x.tvs, x.e.level(), wanted) }
+    OuterTvs { implicit: true, binders: tc.s.binders_of(x.tvs, .Specified) }
+}
+
+fn Tc.no_scope(tc: Tc) -> Enclosed { Enclosed { needed: false, outer: tc.lcl } }
+
+/// `scopedSortOuter`: puts implicit variables in an order in which each one comes after those of its kind.
+pub fn Tc.scoped_sort_outer(mut tc: Tc, x: OuterTvs) -> OuterTvs {
+    if !x.implicit { return x }
+    let tvs = tc.zonk_and_scoped_sort(tc.s.binder_vars(x.binders))
+    OuterTvs { implicit: true, binders: tc.s.binders_of(tvs, .Specified) }
+}
+
+/// `zonkAndScopedSort`
+pub fn Tc.zonk_and_scoped_sort(mut tc: Tc, tvs: Vars) -> Vars { tc.s.scoped_sort(tc.s.zonk_tc_ty_vars_to_tc_ty_vars(tvs)) }
+
+/// The beginning of `tcExplicitTKBndrs`
+pub fn Tc.begin_explicit_tk_bndrs(mut tc: Tc, info: SkolInfo, bndrs: Seq<TyVarBndr>) -> TkScope fails { Stop } {
+    tc.begin_explicit_tk_bndrs_x(SkolemMode { clone: true, skolems: true, info }, bndrs)?
+}
+
+/// The beginning of `tcExplicitTKBndrsX`
+fn Tc.begin_explicit_tk_bndrs_x(mut tc: Tc, m: SkolemMode, bndrs: Seq<TyVarBndr>) -> TkScope fails { Stop } {
+    if bndrs.len == 0 { return TkScope { e: tc.no_scope() } }
+    let e = tc.begin_level()
+    TkScope { e, tvs: tc.bind_explicit_tk_bndrs_x(m, bndrs)?, bndrs }
+}
+
+/// The end of `tcExplicitTKBndrs`: the variables, one for each binder.
+pub fn Tc.end_explicit_tk_bndrs(mut tc: Tc, x: TkScope) -> Vars {
+    let wanted = tc.end_level(x.e)
+    if !x.e.needed { return x.tvs }
+    let info = tc.mk_skolem_info(.ForAll)
+    let first = tc.s.hs.ty_var_bndr_span(tc.s.hs.at(x.bndrs, 0))
+    let last = tc.s.hs.ty_var_bndr_span(tc.s.hs.at(x.bndrs, x.bndrs.len - 1))
+    let outer = tc.enter(tc.combine_spans(first, last))
+    tc.emit_residual_tv_constraint(info, x.tvs, x.e.level(), wanted)
+    tc.leave(outer)
+    x.tvs
+}
+
+/// The variables with the flags of the binders: `tyVarSpecToBinders`, and `tyVarReqToBinders` where the binders have none.
+pub fn Tc.flagged_binders(mut tc: Tc, tvs: Vars, bndrs: Seq<TyVarBndr>) -> Binders {
+    let all: Vec<Binder> = []
+    for i in 0..tvs.len {
+        let vis: Vis = match tc.s.hs.ty_var_bndr(tc.s.hs.at(bndrs, i)).flag {
+            .None | .Required => .Required
+            .Inferred => .Inferred
+            .Specified | .Invisible => .Specified
+        }
+        all.push(Binder { v: tc.s.var_at(tvs, i), vis })
+    }
+    tc.s.add_binders(all[..])
+}
+
+/// `bindExplicitTKBndrs_Skol`, `bindExplicitTKBndrs_Tv`: with an `info`, skolems that keep their names; else variables that stand for variables, cloned.
+pub fn Tc.bind_explicit_tk_bndrs(mut tc: Tc, info: SkolInfo, bndrs: Seq<TyVarBndr>) -> Vars fails { Stop } {
+    tc.bind_explicit_tk_bndrs_x(if info.id != 0 { SkolemMode { skolems: true, info } } else { SkolemMode { clone: true } }, bndrs)?
+}
+
+/// `bindExplicitTKBndrs_Q_Skol`, `bindExplicitTKBndrs_Q_Tv`: like `bind_explicit_tk_bndrs`, for a declaration that may be inside of a class.
+pub fn Tc.bind_explicit_tk_bndrs_q(mut tc: Tc, info: SkolInfo, kind: ContextKind, bndrs: Seq<TyVarBndr>) -> Vars fails { Stop } {
+    tc.bind_explicit_tk_bndrs_x(SkolemMode { parent: true, skolems: info.id != 0, info, kind }, bndrs)?
+}
+
+/// `bindImplicitTKBndrs_Skol`, `bindImplicitTKBndrs_Tv`
+pub fn Tc.bind_implicit_tk_bndrs(mut tc: Tc, info: SkolInfo, names: Seq<NameId>) -> Vars {
+    tc.bind_implicit_tk_bndrs_x(SkolemMode { clone: true, skolems: info.id != 0, info }, names)
+}
+
+/// `bindImplicitTKBndrs_Q_Skol`, `bindImplicitTKBndrs_Q_Tv`
+pub fn Tc.bind_implicit_tk_bndrs_q(mut tc: Tc, info: SkolInfo, names: Seq<NameId>) -> Vars {
+    tc.bind_implicit_tk_bndrs_x(SkolemMode { parent: true, skolems: info.id != 0, info }, names)
+}
+
+/// `bindExplicitTKBndrsX`: a variable for each binder; each is in scope in the kinds of the next ones.
+fn Tc.bind_explicit_tk_bndrs_x(mut tc: Tc, m: SkolemMode, bndrs: Seq<TyVarBndr>) -> Vars fails { Stop } {
+    let all: Vec<Var> = []
+    for i in 0..bndrs.len {
+        let b = tc.s.hs.ty_var_bndr(tc.s.hs.at(bndrs, i))
+        let name = b.v.id.name()
+        let known = if m.parent { tc.ty_var_in_scope(name) } else { Var {} }
+        let tv = known
+        if b.kind.id != 0 {
+            let kind = tc.tc_lhs_kind_sig_in(TyMode { kinds: true, holes: m.holes, level: m.level }, .TyVarBndrKind { name }, b.kind)?
+            if known.id != 0 { let _ = tc.unify_kind(.Name { name }, kind, tc.s.var_type(known)) } else { tv = tc.new_ty_var_bndr(m, name, kind) }
+        } else if known.id == 0 {
+            let kind = tc.new_expected_kind(m.kind)
+            tv = tc.new_ty_var_bndr(m, name, kind)
+        }
+        tc.tc_extend_local(false, name, .TyVar { name, tv })
+        tc.push_bndr(.TyVar { name, tv })
+        all.push(tv)
+    }
+    tc.s.add_vars(all[..])
+}
+
+fn Tc.ty_var_in_scope(tc: Tc, name: NameId) -> Var {
+    if tc.lookup_lcl_env(name) is .Some(x) && x is .TyVar { tv, .. } { return tv }
+    Var {}
+}
+
+/// `newTyVarBndr`
+fn Tc.new_ty_var_bndr(mut tc: Tc, m: SkolemMode, name: NameId, kind: Ty) -> Var {
+    let new = if m.clone { tc.with_new_unique(name) } else { name }
+    let sort: VarSort = if m.skolems { .Skolem { info: m.info.id, level: tc.lcl.level, overlappable: false } } else { tc.new_details(.TyVarTv, tc.lcl.level) }
+    tc.mk_tc_ty_var(new, kind, sort)
+}
+
+/// `bindImplicitTKBndrsX`: a variable for each name.
+fn Tc.bind_implicit_tk_bndrs_x(mut tc: Tc, m: SkolemMode, names: Seq<NameId>) -> Vars {
+    let all: Vec<Var> = []
+    for i in 0..names.len {
+        let name = tc.s.hs.at(names, i)
+        let tv = if m.parent { tc.ty_var_in_scope(name) } else { Var {} }
+        if tv.id == 0 {
+            let kind = tc.new_expected_kind(m.kind)
+            tv = tc.new_ty_var_bndr(m, name, kind)
+        }
+        all.push(tv)
+    }
+    let tvs = tc.s.add_vars(all[..])
+    tc.tc_extend_name_ty_var_env(names, tvs)
+    tvs
+}
+
+/// `bindTyClTyVars`: brings the parameters of a declaration into scope; its binders and the kind of its result.
+pub fn Tc.bind_ty_cl_ty_vars(mut tc: Tc, name: NameId) -> (Binders, Ty) fails { Stop } {
+    let d = tc.s.tycon(tc.tc_lookup_tc_ty_con(name)?)
+    tc.tc_extend_ty_var_env(tc.s.binder_vars(d.binders))
+    (d.binders, d.res_kind)
+}
+
+/// `bindTyClTyVarsAndZonk`: the binders and the kind are zonked for the last time.
+pub fn Tc.bind_ty_cl_ty_vars_and_zonk(mut tc: Tc, name: NameId) -> (Binders, Ty) fails { Stop } {
+    let (binders, kind) = tc.bind_ty_cl_ty_vars(name)?
+    let (z, last) = tc.s.zonk_ty_var_binders(ZonkEnv.new(.No), binders)
+    (last, tc.s.map_ty(z, kind))
+}
+
+// ---- Generalising kinds ----
+
+/// `kindGeneralizeSome`: like `kind_generalize_all`, but variables that `wanted` still mentions stay.
+pub fn Tc.kind_generalize_some(mut tc: Tc, info: SkolInfo, wanted: Wanted, t: Ty) -> Vars fails { Stop } {
+    let d = tc.candidate_q_ty_vars_of_kind(t)?
+    if !wanted.is_empty() {
+        // `filterConstrainedCandidates`
+        let stay = tc.s.zonk_ty_co_vars_and_fv(tc.s.var_set(tc.ty_co_vars_of_wc_list(wanted)))
+        let (promote, left) = tc.s.partition_candidates(d, stay)
+        let _ = tc.promote_ty_var_set(promote)
+        d = left
+    }
+    tc.quantify_ty_vars(info, .NonStandard, d)?
+}
+
+/// `kindGeneralizeAll`: the variables that a kind or a type is to be generalised over, as skolems.
+pub fn Tc.kind_generalize_all(mut tc: Tc, info: SkolInfo, t: Ty) -> Vars fails { Stop } {
+    let d = tc.candidate_q_ty_vars_of_kind(t)?
+    tc.quantify_ty_vars(info, .NonStandard, d)?
+}
+
+/// `kindGeneralizeNone`: moves the variables that could be generalised to the level outside.
+pub fn Tc.kind_generalize_none(mut tc: Tc, t: Ty) fails { Stop } {
+    let d = tc.candidate_q_ty_vars_of_kind(t)?
+    let _ = tc.promote_ty_var_set(tc.s.candidate_kind_vars(d))
+}
+
+// ---- Kinds of declarations ----
+
+/// `InitialKindStrategy`: work the kind out, or check a declaration that says its whole kind (a `CUSK`) or that has a signature.
+@derive(Copy)
+pub enum InitialKind { Infer, Cusk, Sig { kind: Ty } }
+
+/// The kind that a declaration says its result has: as it is, or as the user wrote it.
+@derive(Copy)
+pub enum ResKind { Is { kind: ContextKind }, Sig { ctxt: TypeCtxt, sig: HsType } }
+
+fn Tc.context_kind(mut tc: Tc, x: ResKind) -> ContextKind fails { Stop } {
+    match x { .Is { kind } => kind, .Sig { ctxt, sig } => .Is { kind: tc.tc_lhs_kind_sig(ctxt, sig)? } }
+}
+
+/// `kcDeclHeader`: a `TcTyCon` for a declaration, from its header alone.
+pub fn Tc.kc_decl_header(mut tc: Tc, how: InitialKind, name: NameId, flavour: TyConFlavour, qtvs: HsQTyVars, res: ResKind) -> TyCon fails { Stop } {
+    match how {
+        .Infer => tc.kc_infer_decl_header(name, flavour, qtvs, res)?
+        .Cusk => tc.kc_check_decl_header_cusk(name, flavour, qtvs, res)?
+        .Sig { kind } => tc.kc_check_decl_header_sig(kind, name, flavour, qtvs, res)?
+    }
+}
+
+/// `tcFlavourIsOpen`
+pub fn TyConFlavour.is_open(x: TyConFlavour) -> bool { x is .OpenFamily { .. } }
+
+/// `kcCheckDeclHeader_cusk`
+fn Tc.kc_check_decl_header_cusk(mut tc: Tc, name: NameId, flavour: TyConFlavour, qtvs: HsQTyVars, res: ResKind) -> TyCon fails { Stop } {
+    let info = tc.mk_skolem_info(.TyCon { flavour, name })
+    let e = tc.begin_level()
+    let scoped = tc.bind_implicit_tk_bndrs_q(info, qtvs.implicit)
+    let bndrs = tc.bind_explicit_tk_bndrs_q(info, tc.arg_kind_of(flavour), qtvs.explicit)?
+    let res_kind = tc.new_expected_kind(tc.context_kind(res)?)
+    let wanted = tc.end_solved_level(e)?
+    let own = tc.s.append_vars(scoped, bndrs)
+    let kinds: Vec<Ty> = [res_kind]
+    for i in 0..own.len { kinds.push(tc.s.var_type(tc.s.var_at(own, i))) }
+    let candidates = tc.candidate_q_ty_vars_of_kinds(tc.s.add_tys(kinds[..]))?
+    let inferred = tc.quantify_ty_vars(info, .NonStandard, tc.s.del_candidates(candidates, own))?
+    let scoped_kvs = tc.s.zonk_ty_co_var_kinds(scoped)
+    let bound = tc.s.zonk_ty_co_var_kinds(bndrs)
+    let kind = tc.s.zonk_tc_type(res_kind)
+    let mentioned = tc.s.candidate_kind_vars(candidates)
+    let specified = tc.s.scoped_sort(scoped_kvs)
+    let all: Vec<Binder> = []
+    for i in 0..inferred.len { all.push(Binder { v: tc.s.var_at(inferred, i), vis: .Inferred }) }
+    for i in 0..specified.len { all.push(Binder { v: tc.s.var_at(specified, i), vis: .Specified }) }
+    for i in 0..bound.len {
+        // `mkExplicitTyConBinder`
+        let v = tc.s.var_at(bound, i)
+        let vis: Vis = if tc.s.hs.ty_var_bndr(tc.s.hs.at(qtvs.explicit, i)).flag is .Invisible { .Specified } else if tc.s.in_set(mentioned, v) { .Required } else { .Anon }
+        all.push(Binder { v, vis })
+    }
+    let (extra, last_kind) = tc.eta_expand_alg_ty_con(flavour, info, tc.s.add_binders(all[..]), kind)
+    for b in extra { all.push(b) }
+    let binders = tc.s.add_binders(all[..])
+    let con = tc.mk_tc_ty_con(name, binders, last_kind, tc.name_pairs(tc.s.append_vars(scoped_kvs, bound)), true, flavour)
+    tc.report_unsolved_equalities(info, tc.s.binder_vars(binders), e.level(), wanted)?
+    tc.check_ty_con_telescope(con)?
+    con
+}
+
+/// The kind of a parameter without a signature.
+fn Tc.arg_kind_of(tc: Tc, flavour: TyConFlavour) -> ContextKind { if flavour.is_open() { .Is { kind: tc.s.wired.lifted_type_kind } } else { .Any } }
+
+/// `mkTcTyCon`; `scoped` are pairs of a `NameId` and a `Var` in `Store.words`.
+pub fn Tc.mk_tc_ty_con(mut tc: Tc, name: NameId, binders: Binders, res_kind: Ty, scoped: fhc.exact.List, poly: bool, flavour: TyConFlavour) -> TyCon {
+    let con = tc.s.new_tycon(name)
+    tc.s.set_header(con, binders, res_kind, tc.s.const_roles(binders.len, .Nominal))
+    tc.s.set_details(con, .Tc { scoped, poly, flavour, assoc_parent: TyCon {} })
+    con
+}
+
+/// `mkTyVarNamePairs`, as `.Tc.scoped` has them
+pub fn Tc.name_pairs(mut tc: Tc, tvs: Vars) -> fhc.exact.List {
+    let out: Vec<u32> = []
+    for i in 0..tvs.len {
+        let v = tc.s.var_at(tvs, i)
+        out.push(tc.s.var_name(v).id)
+        out.push(v.id)
+    }
+    tc.s.add_words(out)
+}
+
+/// `kcInferDeclHeader`
+fn Tc.kc_infer_decl_header(mut tc: Tc, name: NameId, flavour: TyConFlavour, qtvs: HsQTyVars, res: ResKind) -> TyCon fails { Stop } {
+    for i in 0..qtvs.explicit.len { if tc.s.hs.ty_var_bndr(tc.s.hs.at(qtvs.explicit, i)).flag is .Invisible { fail tc.err("TcRnInvisBndrWithoutSig") } }
+    let outer = tc.lcl
+    let scoped = tc.bind_implicit_tk_bndrs_q(SkolInfo {}, qtvs.implicit)
+    let tvs = tc.bind_explicit_tk_bndrs_q(SkolInfo {}, tc.arg_kind_of(flavour), qtvs.explicit)?
+    let kind = tc.new_expected_kind(tc.context_kind(res)?)
+    tc.lcl = outer
+    tc.mk_tc_ty_con(name, tc.s.binders_of(tvs, .Anon), kind, tc.name_pairs(tc.s.append_vars(scoped, tvs)), false, flavour)
+}
+
+/// `kcCheckDeclHeader_sig`
+fn Tc.kc_check_decl_header_sig(mut tc: Tc, sig_kind: Ty, name: NameId, flavour: TyConFlavour, qtvs: HsQTyVars, res: ResKind) -> TyCon fails { Stop } {
+    let info = tc.mk_skolem_info(.TyCon { flavour, name })
+    let names: Vec<NameId> = []
+    for i in 0..qtvs.explicit.len { names.push(tc.s.hs.ty_var_bndr(tc.s.hs.at(qtvs.explicit, i)).v.id.name()) }
+    let (sig_binders, sig_res) = tc.split_ty_con_kind(info, Subst {}, names[..], sig_kind)
+    let e = tc.begin_level()
+    let implicit = tc.bind_implicit_tk_bndrs_q(SkolInfo {}, qtvs.implicit)
+    // `matchUpSigWithDecl`: gives the parameters of the signature the names that the declaration uses.
+    let u = Subst {}
+    let next = 0u64
+    let binders: Vec<Binder> = []
+    let scoped: Vec<Var> = []
+    for i in 0..qtvs.explicit.len {
+        let b = tc.s.hs.ty_var_bndr(tc.s.hs.at(qtvs.explicit, i))
+        let invisible = b.flag is .Invisible
+        while true {
+            if next == sig_binders.len() { fail tc.err("TcRnTooManyBinders") }
+            let old = sig_binders[next]
+            next += 1
+            let visible = old.vis is .Anon | .Required
+            if if invisible { old.vis is .Specified } else { visible } {
+                let own = b.v.id.name()
+                let kind = tc.s.subst_ty(u, tc.s.var_type(old.v))
+                let tv = tc.s.set_var_type(tc.s.set_var_name(old.v, own), kind)
+                u = tc.s.extend_tv_subst_with_clone(u, old.v, tv)
+                if b.kind.id != 0 {
+                    let written = tc.tc_lhs_kind_sig(.TyVarBndrKind { name: own }, b.kind)?
+                    let _ = tc.unify_kind(.Name { name: own }, written, kind)
+                }
+                tc.tc_extend_local(false, own, .TyVar { name: own, tv })
+                tc.push_bndr(.TyVar { name: own, tv })
+                binders.push(Binder { v: tv, vis: old.vis })
+                scoped.push(tv)
+                break
+            }
+            if visible { fail tc.err("TcRnInvalidInvisTyVarBndr") }
+            let (inner, tv) = tc.s.subst_var_bndr(u, old.v)
+            u = inner
+            binders.push(Binder { v: tv, vis: old.vis })
+        }
+    }
+    let excess: Vec<Binder> = []
+    while next < sig_binders.len() {
+        let (inner, tv) = tc.s.subst_var_bndr(u, sig_binders[next].v)
+        u = inner
+        excess.push(Binder { v: tv, vis: sig_binders[next].vis })
+        next += 1
+    }
+    let result = tc.s.subst_ty(u, sig_res)
+    let res_kind = tc.context_kind(res)?
+    let arity = 0u64
+    while arity < excess.len() && !(excess[arity].vis is .Anon | .Required) { arity += 1 }
+    if res_kind is .Is { kind } {
+        let own = tc.s.invisible_ty_bndr_count(kind)
+        arity = if arity > own { arity - own } else { 0 }
+    }
+    let after = tc.s.mk_ty_con_kind(tc.s.add_binders(excess[arity..]), result)
+    // `checkExpectedResKind`
+    if !(res_kind is .Any) {
+        let actual = tc.new_expected_kind(res_kind)
+        let (wants, has) = (tc.s.invisible_ty_bndr_count(actual), tc.s.invisible_ty_bndr_count(after))
+        let (_, kind) = tc.s.split_invis_pi_tys(if has > wants { (has - wants).to_u32() } else { 0 }, after)
+        let _ = tc.unify_kind(.None, kind, actual)
+    }
+    let whole = arity < excess.len() && flavour.needs_eta_expansion()
+    for b in excess[..if whole { excess.len() } else { arity }] { binders.push(b) }
+    let tycon_res = if whole { result } else { after }
+    let wanted = tc.end_solved_level(e)?
+    tc.report_unsolved_equalities(info, tc.s.binder_vars(tc.s.add_binders(binders[..])), e.level(), wanted)?
+    let implicit_tvs = tc.s.zonk_tc_ty_vars_to_tc_ty_vars(implicit)
+    if qtvs.implicit.len > 0 { tc.check_duplicate_scoped(qtvs.implicit, implicit_tvs, scoped[..])? }
+    if flavour.needs_eta_expansion() {
+        // `checkForDisconnectedScopedTyVars`
+        let own = tc.s.var_set(tc.s.binder_vars(tc.s.add_binders(binders[..])))
+        for i in 0..implicit_tvs.len { if !tc.s.in_set(own, tc.s.var_at(implicit_tvs, i)) { fail tc.err("TcRnDisconnectedTyVar") } }
+    }
+    // `swizzleTcb`: a parameter that an implicit variable stands for gets that variable's name.
+    let v = Subst {}
+    let swizzled: Vec<Binder> = []
+    for b in binders {
+        let tv = tc.s.set_var_type(b.v, tc.s.subst_ty(v, tc.s.var_type(b.v)))
+        for i in 0..implicit_tvs.len { if tc.s.same_var(tc.s.var_at(implicit_tvs, i), b.v) { tv = tc.s.set_var_name(tv, tc.s.hs.at(qtvs.implicit, i)) } }
+        v = tc.s.extend_tv_subst_with_clone(v, b.v, tv)
+        swizzled.push(Binder { v: tv, vis: b.vis })
+    }
+    let last = tc.s.add_binders(swizzled[..])
+    tc.mk_tc_ty_con(name, last, tc.s.subst_ty(v, tycon_res), tc.name_pairs(tc.s.binder_vars(last)), true, flavour)
+}
+
+/// `checkForDuplicateScopedTyVars`: two names may not stand for one variable.
+fn Tc.check_duplicate_scoped(mut tc: Tc, names: Seq<NameId>, tvs: Vars, others: [Var]) fails { Stop } {
+    let all: Vec<(NameId, Var)> = []
+    for i in 0..names.len { all.push((tc.s.hs.at(names, i), tc.s.var_at(tvs, i))) }
+    for v in others { all.push((tc.s.var_name(v), v)) }
+    for i in 0..all.len() {
+        for k in 0..i { if tc.s.same_var(all[i].1, all[k].1) && tc.unique_of(all[i].0) != tc.unique_of(all[k].0) { fail tc.err("TcRnDifferentNamesForTyVar") } }
+    }
+}
+
+/// `checkForDuplicateScopedTyVars`, for the pairs of a `TcTyCon`.
+pub fn Tc.check_duplicate_scoped_pairs(tc: Tc, scoped: fhc.exact.List) fails { Stop } {
+    for i in 0..scoped.len / 2 {
+        let (name, v) = tc.scoped_pair(scoped, i)
+        for k in 0..i {
+            let (other, w) = tc.scoped_pair(scoped, k)
+            if tc.s.same_var(v, w) && tc.unique_of(name) != tc.unique_of(other) { fail tc.err("TcRnDifferentNamesForTyVar") }
+        }
+    }
+}
+
+/// One of the pairs of `.Tc.scoped`.
+pub fn Tc.scoped_pair(tc: Tc, scoped: fhc.exact.List, i: u32) -> (NameId, Var) {
+    let at = (scoped.from + 2 * i).to_u64()
+    (NameId { id: tc.s.words[at] }, Var { id: tc.s.words[at + 1] })
+}
+
+/// `needsEtaExpansion`
+pub fn TyConFlavour.needs_eta_expansion(x: TyConFlavour) -> bool { x is .Newtype | .Data | .Class }
+
+/// `etaExpandAlgTyCon`: binders for the arrows of the kind of a data type's result.
+pub fn Tc.eta_expand_alg_ty_con(mut tc: Tc, flavour: TyConFlavour, info: SkolInfo, binders: Binders, kind: Ty) -> (Vec<Binder>, Ty) {
+    if !flavour.needs_eta_expansion() { return ([], kind) }
+    let names: Vec<NameId> = []
+    let u = Subst {}
+    for i in 0..binders.len {
+        let v = tc.s.binder_at(binders, i).v
+        names.push(tc.s.var_name(v))
+        u = tc.s.extend_in_scope(u, v)
+    }
+    tc.split_ty_con_kind(info, u, names[..], kind)
+}
+
+/// `splitTyConKind`: a binder for each arrow and `forall` of a kind; the new ones get names that nothing in scope and none of `avoid` has.
+fn Tc.split_ty_con_kind(mut tc: Tc, info: SkolInfo, start: Subst, avoid: [NameId], kind: Ty) -> (Vec<Binder>, Ty) {
+    let span = tc.lcl.span
+    let supply = tc.new_unique_supply()
+    let sort: VarSort = .Skolem { info: info.id, level: tc.lcl.level + 1, overlappable: false }
+    let taken: Vec<Str> = []
+    for n in avoid { taken.push(tc.occ_of(n).text) }
+    let all: Vec<Binder> = []
+    let u = start
+    let at = kind
+    let tried = 0u64
+    while tc.s.split_pi_ty(at) is .Some((binder, inner)) {
+        match binder {
+            .Anon { ty, .. } => {
+                let occ = OccName { space: .TyVar, text: Str {} }
+                while true {
+                    occ.text = tc.s.intern(name_string(tried))
+                    tried += 1
+                    if tc.lookup_local_rdr_occ(occ).id == 0 && !taken.contains(occ.text) { break }
+                }
+                let new_kind = tc.s.subst_ty(u, ty.ty)
+                let name = tc.s.mk_internal_name(tc.s.uniques.take(mut supply), occ, span)
+                let tv = tc.mk_tc_ty_var(name, new_kind, sort)
+                u = tc.s.extend_in_scope(u, tv)
+                all.push(Binder { v: tv, vis: .Anon })
+            }
+            .Named { v, flag } => {
+                let (next, tv) = tc.s.subst_var_bndr(u, tc.mk_tc_ty_var(tc.s.var_name(v), tc.s.var_type(v), sort))
+                u = next
+                all.push(Binder { v: tv, vis: flag.vis() })
+            }
+        }
+        at = inner
+    }
+    (all, tc.s.subst_ty(u, at))
+}
+
+/// `allNameStrings`: `a` to `z`, then `aa`, `ba`, `ca`, ..
+fn name_string(i: u64) -> str {
+    let text: Vec<u8> = []
+    let left = i
+    while true {
+        text.push((left % 26).to_u8() + 97)
+        if left < 26 { break }
+        left = left / 26 - 1
+    }
+    std.text.from_utf8_lossy(text)
+}
+
+/// `DataSort`: what a kind is the result of.
+@derive(Copy, Eq)
+pub enum DataSort { Data, Newtype, DataInst, NewtypeInst, DataFamily }
+
+/// `checkDataKindSig`: whether a data type may have such a result.
+pub fn Tc.check_data_kind_sig(mut tc: Tc, sort: DataSort, kind: Ty) fails { Stop } {
+    let (_, res) = tc.s.split_pi_tys(kind)
+    if sort is .DataFamily && tc.s.get_casted_ty_var(res) is .Some(_) { return }
+    let is_newtype = sort is .Newtype | .NewtypeInst
+    let ok = if is_newtype && tc.xopt(.UnliftedNewtypes) || sort is .DataFamily {
+        tc.s.is_type_like_kind(res)
+    } else if !is_newtype && tc.xopt(.UnliftedDatatypes) {
+        tc.s.tc_is_boxed_type_kind(res)
+    } else {
+        tc.s.tc_is_lifted_type_kind(res)
+    }
+    if !ok { fail tc.err("TcRnInvalidReturnKind") }
+}
+
+/// `checkClassKindSig`
+pub fn Tc.check_class_kind_sig(mut tc: Tc, kind: Ty) fails { Stop } { if !tc.s.is_constraint_kind(kind) { fail tc.err("TcRnClassKindNotConstraint") } }
+
+/// `tcbVisibilities`: how the parameters of a type constructor are, for these arguments.
+pub fn Tc.tcb_visibilities(mut tc: Tc, con: TyCon, args: Tys) -> Vec<Vis> {
+    let start = Subst { in_scope: Scope.shallow(args) }
+    let u = start
+    let kind = tc.s.tycon_kind(con)
+    let all: Vec<Vis> = []
+    let i = 0u32
+    while i < args.len {
+        match tc.s.split_pi_ty(kind) {
+            .Some((.Anon { .. }, inner)) => {
+                all.push(.Anon)
+                kind = inner
+                i += 1
+            }
+            .Some((.Named { v, flag }, inner)) => {
+                all.push(flag.vis())
+                u = tc.s.extend_tcv_subst(u, v, tc.s.ty_at(args, i))
+                kind = inner
+                i += 1
+            }
+            .None => {
+                if u.is_empty() {
+                    tc.s.panic("tcbVisibilities")
+                    break
+                }
+                kind = tc.s.subst_ty(u, kind)
+                u = start
+            }
+        }
+    }
+    all
+}
+
+// ---- Partial signatures ----
+
+/// What `tcHsPartialSigType` finds: named wildcards, the one at the end of the context (0 if there is none), the type's own variables by the names that
+/// the user gave them, the constraints and the type.
+@derive(Copy)
+pub struct PartialSig { pub wc_names: Seq<NameId>, pub wcs: Vars, pub wcx: Ty, pub names: Seq<NameId>, pub binders: Binders, pub theta: Tys, pub tau: Ty }
+
+/// `tcHsPartialSigType`
+pub fn Tc.tc_hs_partial_sig_type(mut tc: Tc, ctxt: TypeCtxt, sig: HsSigWcType) -> PartialSig fails { Stop } {
+    let wc = tc.s.hs.sig_wc_type(sig)
+    let d = tc.s.hs.sig_type(wc.body)
+    let place = tc.enter(tc.s.hs.sig_type_span(wc.body))
+    tc.push_ctxt(.Signature { ctxt, ty: wc.body })
+    let (has_ctxt, hs_theta, hs_tau) = tc.split_lhs_qual_ty(d.body)
+    let mode = tc.hole_mode(false, .Sig)
+    let outer = tc.lcl
+    let lie = tc.begin_capture()
+    let wcs = tc.bind_named_wild_card_binders(wc.wcs)
+    let bound = tc.bind_outer_sig_tk_bndrs_tv(mode, d.outer)?
+    let (theta, wcx) = if has_ctxt { tc.tc_partial_context(mode, hs_theta)? } else { (Tys {}, Ty {}) }
+    let kind = tc.new_open_type_kind()
+    let tau = tc.tc_lhs_type(mode, hs_tau, kind)?
+    tc.end_solve_equalities(lie)?
+    tc.lcl = outer
+    let sorted = tc.scoped_sort_outer(bound)
+    tc.kind_generalize_none(tc.s.mk_for_all_tys(sorted.binders, tc.s.tc_mk_phi_ty(theta, tau, false)))?
+    for i in 0..wcs.len { tc.emit_named_type_hole(tc.s.hs.at(wc.wcs, i), tc.s.var_at(wcs, i)) }
+    let (more_names, more, more_theta, inner) = tc.tc_inst_type_bndrs(tau)
+    // `hsOuterTyVarNames`
+    let names: Vec<NameId> = []
+    match d.outer {
+        .Implicit { names: l } => for i in 0..l.len { names.push(tc.s.hs.at(l, i)) }
+        .Explicit { bndrs } => for i in 0..bndrs.len { names.push(tc.s.hs.ty_var_bndr(tc.s.hs.at(bndrs, i)).v.id.name()) }
+    }
+    let binders: Vec<Binder> = []
+    for i in 0..sorted.binders.len { binders.push(tc.s.binder_at(sorted.binders, i)) }
+    for i in 0..more.len {
+        names.push(tc.s.hs.at(more_names, i))
+        binders.push(tc.s.binder_at(more, i))
+    }
+    let last = PartialSig {
+        wc_names: wc.wcs, wcs, wcx, names: tc.s.hs.list(names[..])
+        binders: tc.s.zonk_tv_binders(tc.s.add_binders(binders[..]))
+        theta: tc.s.zonk_tc_types(tc.s.append_tys(theta, more_theta))
+        tau: tc.s.zonk_tc_type(inner)
+    }
+    tc.leave(place)
+    last
+}
+
+/// `splitLHsQualTy`: whether there is a context, the context, and the type under it.
+pub fn Tc.split_lhs_qual_ty(tc: Tc, t: HsType) -> (bool, Seq<HsType>, HsType) {
+    let at = tc.ignore_parens(t)
+    match tc.s.hs.type_(at) { .Qual { ctxt, body, .. } => (true, ctxt, body), _ => (false, Seq {}, at) }
+}
+
+/// `ignoreParens`
+pub fn Tc.ignore_parens(tc: Tc, t: HsType) -> HsType {
+    let at = t
+    while tc.s.hs.type_(at) is .Par { ty } { at = ty }
+    at
+}
+
+/// `tcPartialContext`
+fn Tc.tc_partial_context(mut tc: Tc, mode: TyMode, l: Seq<HsType>) -> (Tys, Ty) fails { Stop } {
+    if l.len > 0 {
+        let last = tc.ignore_parens(tc.s.hs.at(l, l.len - 1))
+        if tc.s.hs.type_(last) is .Wild {
+            let outer = tc.enter(tc.s.hs.type__span(last))
+            let wcx = tc.tc_anon_wild_card_occ(true, mode, last, tc.s.wired.constraint_kind)?
+            tc.leave(outer)
+            return (tc.tc_hs_context(mode, l.take(l.len - 1))?, wcx)
+        }
+    }
+    (tc.tc_hs_context(mode, l)?, Ty {})
+}
+
+/// What `tcHsPatSigType` finds: named wildcards, the variables that the signature binds, and the type.
+@derive(Copy)
+pub struct PatSig { pub wc_names: Seq<NameId>, pub wcs: Vars, pub names: Seq<NameId>, pub tvs: Vars, pub ty: Ty }
+
+/// `tcHsPatSigType`
+pub fn Tc.tc_hs_pat_sig_type(mut tc: Tc, ctxt: TypeCtxt, holes: HoleMode, sig: HsPatSigType, kind: ContextKind) -> PatSig fails { Stop } {
+    let d = tc.s.hs.pat_sig_type(sig)
+    let place = tc.enter(tc.s.hs.type__span(d.body))
+    tc.push_ctxt(.PatSignature { ctxt, ty: d.body })
+    let all: Vec<Var> = []
+    for i in 0..d.implicit.len {
+        let name = tc.s.hs.at(d.implicit, i)
+        let kv = tc.new_meta_kind_var()
+        all.push(match ctxt {
+            .RuleSig { rule, .. } => {
+                let info = tc.mk_skolem_info(.Rule { name: rule })
+                tc.new_skolem_ty_var(info, name, kv)
+            }
+            _ => tc.new_pat_sig_ty_var(name, kv)
+        })
+    }
+    let tvs = tc.s.add_vars(all[..])
+    let mode = tc.hole_mode(false, holes)
+    let outer = tc.lcl
+    if !(tc.s.hs.type_(d.body) is .Wild) { tc.push_ctxt(.Type { ty: d.body }) }
+    let lie = tc.begin_capture()
+    let wcs = tc.bind_named_wild_card_binders(d.wcs)
+    tc.tc_extend_name_ty_var_env(d.implicit, tvs)
+    let expected = tc.new_expected_kind(kind)
+    let ty = tc.tc_lhs_type(mode, d.body, expected)?
+    tc.end_solve_equalities(lie)?
+    tc.lcl = outer
+    for i in 0..wcs.len { tc.emit_named_type_hole(tc.s.hs.at(d.wcs, i), tc.s.var_at(wcs, i)) }
+    tc.kind_generalize_none(ty)?
+    let zonked = tc.s.zonk_tc_type(ty)
+    tc.check_valid_type(ctxt, zonked)?
+    tc.leave(place)
+    PatSig { wc_names: d.wcs, wcs, names: d.implicit, tvs, ty: zonked }
+}
+
+// ---- Kinds that the user wrote ----
+
+/// `tcLHsKindSig`
+pub fn Tc.tc_lhs_kind_sig(mut tc: Tc, ctxt: TypeCtxt, kind: HsType) -> Ty fails { Stop } { tc.tc_lhs_kind_sig_in(TyMode { kinds: true }, ctxt, kind)? }
+
+/// `tc_lhs_kind_sig`
+fn Tc.tc_lhs_kind_sig_in(mut tc: Tc, mode: TyMode, ctxt: TypeCtxt, hs: HsType) -> Ty fails { Stop } {
+    let around = tc.lcl.ctxt
+    if mode.holes is .Sig { tc.push_ctxt(.Kind { kind: hs }) }
+    let lie = tc.begin_capture()
+    let kind = tc.tc_lhs_type(mode, hs, tc.s.wired.lifted_type_kind)?
+    tc.end_solve_equalities(lie)?
+    tc.lcl.ctxt = around
+    tc.kind_generalize_none(kind)?
+    let zonked = tc.s.zonk_tc_type(kind)
+    tc.check_valid_type(ctxt, zonked)?
+    zonked
+}

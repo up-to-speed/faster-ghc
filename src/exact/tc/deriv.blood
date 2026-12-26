@@ -1,0 +1,472 @@
+/// Deriving clauses and `deriving` declarations: which instances they ask for, how each comes about, and their code, renamed.
+///
+/// Ported from GHC.Tc.Deriv. `DerivM`, a monad with a `DerivEnv` to read, is a parameter `env` here. The type checker of the declarations' types is
+/// `hs_type.blood`, the contexts are found in `deriv_infer.blood`.
+namespace fhc.exact.core
+
+/// `DerivInfo`: the deriving clauses of a data type. `scoped` lists its variables as `TyConDetails.Tc` does, `what` is its declaration, for messages.
+@derive(Copy)
+pub struct DerivInfo { pub rep_tc: TyCon, pub scoped: fhc.exact.List, pub clauses: Seq<DerivClause>, pub what: Doing = .Unported }
+
+/// What deriving gives: the instances, whose methods are renamed but not typechecked, and bindings outside of them that their code uses.
+pub struct DerivResult { pub insts: Vec<InstInfo>, pub binds: HsValBinds }
+
+/// `tcDeriving`: the instances that a group of declarations derives. The environment has them afterwards, and the instances of type families that belong to them.
+pub fn Tc.tc_deriving(mut tc: Tc, infos: [DerivInfo], decls: Seq<DerivDecl>) -> DerivResult needs { SpliceHost } fails { Stop } {
+    let given: Vec<DerivSpec> = []
+    let infer: Vec<DerivSpec> = []
+    tc.make_deriv_specs(infos, decls, mut given, mut infer)?
+    let families: Vec<FamInst> = []
+    for i in 0..given.len() { tc.gen_fam_insts(given[i], mut families)? }
+    for i in 0..infer.len() {
+        // The kinds that `Functor` gives to the type's variables are those of `Rep1`'s instance too.
+        if infer[i].mechanism is .Stock { class_: .Generic1, .. } { tc.infer_now(mut infer[i]) }
+        tc.gen_fam_insts(infer[i], mut families)?
+    }
+    tc.tc_extend_local_fam_inst_env(families)?
+    let insts: Vec<InstInfo> = []
+    for i in 0..given.len() { insts.push(tc.gen_inst(mut given[i])?) }
+    let supplied: Vec<Inst> = [i.inst for i in insts]
+    for i in supplied { tc.s.extend_inst_env(i) }
+    tc.simplify_instance_contexts(mut infer)?
+    tc.s.take_out_insts(supplied)
+    for i in 0..infer.len() { insts.push(tc.gen_inst(mut infer[i])?) }
+    // GHC writes the code when the renamer first looks at it: at the bindings outside of the instances, which only stock deriving has, before all else.
+    let all = move given
+    for d in move infer { all.push(move d) }
+    let aux: Vec<AuxBindSpec> = []
+    let used: Vec<NameId> = []
+    for i in 0..all.len() {
+        if all[i].mechanism is .Stock { .. } {
+            let code = tc.gen_binds(all[i])
+            for x in code.aux { aux.push(x) }
+            for n in code.fields { used.push(n) }
+            insts[i] = InstInfo { binds: tc.s.hs.list(code.binds), pragmas: tc.s.hs.list(code.sigs), ..insts[i] }
+        }
+    }
+    let extra = tc.s.gen_aux_binds(tc.lcl.span, aux)
+    let binds = tc.rename_deriv(mut insts, all, extra)?
+    for i in insts { tc.add_local_inst(i.inst)? }
+    for n in used { tc.use_name(n) }
+    DerivResult { insts: move insts, binds }
+}
+
+/// `renameDeriv`: renames the code of the instances, in place, and the bindings outside of them, which it returns.
+priv fn Tc.rename_deriv(mut tc: Tc, mut insts: Vec<InstInfo>, specs: [DerivSpec], extra: [(HsBind, Sig)]) -> HsValBinds needs { SpliceHost } fails { Stop } {
+    let exts = tc.gbl.exts
+    let said = tc.begin_group()
+    for x in [fhc.ext.Ext.EmptyCase, .ScopedTypeVariables, .KindSignatures, .TypeApplications, .TemplateHaskellQuotes] { tc.gbl.exts = tc.gbl.exts.with_only(x) }
+    tc.gbl.exts = tc.gbl.exts.without(.RebindableSyntax)
+    let binds = tc.s.hs.list([b for (b, _) in extra])
+    let sigs = tc.s.hs.list([g for (_, g) in extra])
+    let sc = tc.open_scope()
+    let new = tc.rn_local_val_binds(tc.s.hs.add_val_binds(Span {}, .Parsed { binds, sigs }))?
+    for i in 0..insts.len() {
+        if !(specs[i].mechanism is .Stock { .. }) {
+            let code = tc.gen_binds(specs[i])
+            insts[i] = InstInfo { binds: tc.s.hs.list(code.binds), pragmas: tc.s.hs.list(code.sigs), ..insts[i] }
+        }
+        let x = insts[i]
+        let names: Vec<NameId> = [tc.s.hs.at(x.ty_vars, k) for k in 0..x.ty_vars.len]
+        let (methods, pragmas) = tc.rn_method_binds(false, tc.s.inst(x.inst).class_name, names, x.binds, x.pragmas)?
+        insts[i] = InstInfo { binds: methods, pragmas, ..x }
+    }
+    tc.close_scope(sc)
+    tc.gbl.exts = exts
+    tc.drop_group(said)
+    new
+}
+
+// ---- From the source to what is to be derived ----
+
+/// `makeDerivSpecs`; `given` gets the instances whose context the source has.
+priv fn Tc.make_deriv_specs(mut tc: Tc, infos: [DerivInfo], decls: Seq<DerivDecl>, mut given: Vec<DerivSpec>, mut infer: Vec<DerivSpec>) fails { Stop } {
+    let specs: Vec<DerivSpec> = []
+    for x in infos { for i in 0..x.clauses.len { tc.derive_clause(x, tc.s.hs.at(x.clauses, i), mut specs)? } }
+    for i in 0..decls.len { tc.derive_standalone(tc.s.hs.at(decls, i), mut specs)? }
+    // `splitEarlyDerivSpec`
+    for d in move specs { if d.infer { infer.push(move d) } else { given.push(move d) } }
+}
+
+/// `deriveClause`
+priv fn Tc.derive_clause(mut tc: Tc, x: DerivInfo, clause: DerivClause, mut out: Vec<DerivSpec>) fails { Stop } {
+    let (tycon, tys) = match tc.s.tycon_fam_inst(x.rep_tc) {
+        .Some(of) => of
+        .None => (x.rep_tc, tc.s.mk_ty_var_tys(tc.s.tycon_ty_vars(x.rep_tc)))
+    }
+    let outer = tc.lcl
+    tc.push_ctxt(x.what)
+    let d = tc.s.hs.deriv_clause(clause)
+    for i in 0..x.scoped.len / 2 {
+        let at = (x.scoped.from + 2 * i).to_u64()
+        let name = NameId { id: tc.s.words[at] }
+        tc.tc_extend_name_ty_var_env(tc.s.hs.list([name]), tc.s.add_vars([Var { id: tc.s.words[at + 1] }]))
+    }
+    let (strategy, via_tvs) = tc.tc_deriv_strategy(d.strategy)?
+    tc.tc_extend_ty_var_env(via_tvs)
+    let preds: Seq<HsSigType> = match d.tys { .Single { ty } => tc.s.hs.list([ty]), .Multi { tys } => tys }
+    for i in 0..preds.len { tc.derive_pred(tycon, tys, tc.s.hs.deriv_strategy(strategy), via_tvs, tc.s.hs.at(preds, i), mut out)? }
+    tc.lcl = outer
+}
+
+/// `derivePred`
+priv fn Tc.derive_pred(mut tc: Tc, tycon: TyCon, tys: Tys, strategy: DerivStrategyNode, via_tvs: Vars, pred: HsSigType, mut out: Vec<DerivSpec>) fails { Stop } {
+    let outer = tc.enter(tc.s.hs.sig_type_span(pred))
+    let item = tc.tc_hs_deriv(pred)?
+    if item.kinds.len != 1 { fail tc.err("TcRnNonUnaryTypeclassConstraint") }
+    if tc.s.class_has_key(item.class_, fhc.exact.builtin.TYPEABLE_CLASS_KEY) {
+        tc.warn_here("deriving-typeable", .UselessTypeable)
+    } else {
+        let tvs = tc.s.append_vars(via_tvs, item.tvs)
+        out.push(tc.derive_ty_data(tycon, tys, strategy, tvs, item.class_, item.tys, tc.s.ty_at(item.kinds, 0))?)
+    }
+    tc.leave(outer)
+}
+
+/// `deriveStandalone`
+priv fn Tc.derive_standalone(mut tc: Tc, decl: DerivDecl, mut out: Vec<DerivSpec>) fails { Stop } {
+    let outer = tc.enter(tc.s.hs.deriv_decl_span(decl))
+    let d = tc.s.hs.deriv_decl(decl)
+    tc.push_ctxt(.StandaloneDeriving { ty: d.ty })
+    let before = tc.lcl
+    let (strategy, via_tvs) = tc.tc_deriv_strategy(d.strategy)?
+    tc.tc_extend_ty_var_env(via_tvs)
+    let of = tc.tc_standalone_deriv_inst_type(tc.s.hs.sig_wc_type(d.ty).body)?
+    tc.lcl = before
+    of.tvs = tc.s.append_vars(via_tvs, of.tvs)
+    let how = tc.s.hs.deriv_strategy(strategy)
+    if how is .ViaTc { ty: via } && of.tys.len > 0 {
+        let u = match tc.s.tc_unify_ty(tc.s.type_kind(tc.s.ty_at(of.tys, of.tys.len - 1)), tc.s.type_kind(via)) {
+            .Some(u) => u
+            .None => fail tc.err("TcRnCannotDeriveInstance: DerivErrDerivingViaWrongKind")
+        }
+        u = tc.s.subst_unmapped(u, tc.s.unmapped_vars(u, of.tvs))
+        let theta = Tys {}
+        if of.ctxt is .Supply { theta: old } {
+            theta = tc.s.subst_tys(u, old)
+            of.ctxt = .Supply { theta }
+        }
+        of.tys = tc.s.subst_tys(u, of.tys)
+        let last = tc.s.subst_ty(u, via)
+        of.tvs = tc.s.ty_co_vars_of_types_well_scoped(tc.s.snoc_ty(tc.s.append_tys(theta, of.tys), last))
+        how = .ViaTc { ty: last }
+    }
+    if tc.s.class_has_key(of.class_, fhc.exact.builtin.TYPEABLE_CLASS_KEY) { tc.warn_here("deriving-typeable", .UselessTypeable) } else {
+        out.push(tc.mk_eqn(d.overlap, of.tvs, of.class_, of.tys, of.ctxt, how)?)
+    }
+    tc.leave(outer)
+}
+
+/// What a `deriving` declaration says.
+priv struct StandaloneDeriv { tvs: Vars, ctxt: DerivContext, class_: Class, tys: Tys }
+
+/// `tcStandaloneDerivInstType`
+priv fn Tc.tc_standalone_deriv_inst_type(mut tc: Tc, sig: HsSigType) -> StandaloneDeriv fails { Stop } {
+    let d = tc.s.hs.sig_type(sig)
+    let ctxt: TypeCtxt = .InstDecl { standalone: true }
+    let (_, theta, rho) = tc.split_lhs_qual_ty(d.body)
+    if theta.len == 1 {
+        let pred = tc.ignore_parens(tc.s.hs.at(theta, 0))
+        if tc.s.hs.type_(pred) is .Wild {
+            let ty = tc.tc_hs_cls_inst_type(ctxt, tc.s.hs.add_sig_type(tc.s.hs.sig_type_span(sig), HsSigTypeData { outer: d.outer, body: rho }))?
+            let (tvs, _, class_, tys) = tc.s.tc_split_d_fun_ty(ty)
+            return StandaloneDeriv { tvs, ctxt: .Infer { standalone: true, wildcard: tc.s.hs.type__span(pred) }, class_, tys }
+        }
+    }
+    let ty = tc.tc_hs_cls_inst_type(ctxt, sig)?
+    let (tvs, theta, class_, tys) = tc.s.tc_split_d_fun_ty(ty)
+    StandaloneDeriv { tvs, ctxt: .Supply { theta }, class_, tys }
+}
+
+/// The variables among `tvs` that a substitution neither replaces nor mentions.
+priv fn Store.unmapped_vars(mut s: Store, u: Subst, tvs: Vars) -> Vars {
+    // `getSubstRangeTyCoFVs`
+    let ids: Vec<u32> = []
+    s.maps.values(u.tvs, mut ids)
+    let range = s.shallow_ty_co_vars_of_types(s.add_tys([Ty { id } for id in ids]))
+    let out: Vec<Var> = []
+    for i in 0..tvs.len {
+        let v = s.var_at(tvs, i)
+        if !s.maps.has(u.tvs, s.unique(v)) && !s.in_set(range, v) { out.push(v) }
+    }
+    s.add_vars(out)
+}
+
+/// `deriveTyData`: the instance of a class, with all of its arguments but the last, for a data type of a deriving clause. The type loses as many arguments
+/// as the class wants it to lack.
+priv fn Tc.derive_ty_data(
+    mut tc: Tc, tycon: TyCon, args: Tys, strategy: DerivStrategyNode, deriv_tvs: Vars, class_: Class, cls_tys: Tys, kind: Ty
+) -> DerivSpec fails { Stop } {
+    let (_, wanted, _) = tc.s.split_fun_tys(kind)
+    if wanted.len > args.len { fail tc.err("TcRnCannotDeriveInstance: DerivErrNotWellKinded") }
+    let kept = args.take(args.len - wanted.len)
+    let dropped = args.drop(kept.len)
+    let inst_kind = tc.s.type_kind(tc.s.mk_ty_con_app(tycon, kept))
+    let u = match tc.s.tc_unify_ty(inst_kind, kind) {
+        .Some(u) => u
+        .None => fail tc.err("TcRnCannotDeriveInstance: DerivErrNotWellKinded")
+    }
+    // `unionFV`: a variable of both stands where the second list has it.
+    let own = tc.s.ty_co_vars_of_types_list(kept)
+    let theirs = tc.s.var_set(deriv_tvs)
+    let all: Vec<Var> = []
+    for i in 0..own.len { if !tc.s.in_set(theirs, tc.s.var_at(own, i)) { all.push(tc.s.var_at(own, i)) } }
+    for i in 0..deriv_tvs.len { all.push(tc.s.var_at(deriv_tvs, i)) }
+    let x = DerivedHead { tvs: tc.s.scoped_sort(tc.s.add_vars(all)), cls_tys, args: kept, strategy }
+    x = tc.s.propagate_subst(u, x)
+    if x.strategy is .ViaTc { ty: via } {
+        let inst_kind = tc.s.type_kind(tc.s.mk_ty_con_app(tycon, x.args))
+        match tc.s.tc_unify_ty(inst_kind, tc.s.type_kind(via)) {
+            .Some(u) => x = tc.s.propagate_subst(u, x)
+            .None => fail tc.err("TcRnCannotDeriveInstance: DerivErrDerivingViaWrongKind")
+        }
+    }
+    if !tc.s.all_distinct_ty_vars(tc.s.var_set(x.tvs), dropped) { fail tc.err("TcRnCannotDeriveInstance: DerivErrNoEtaReduce") }
+    let tys = tc.s.snoc_ty(x.cls_tys, tc.s.mk_ty_con_app(tycon, x.args))
+    tc.check_valid_inst_head(.DerivClause, class_, tys)?
+    tc.mk_eqn(.Unset, x.tvs, class_, tys, .Infer { standalone: false, wildcard: Span {} }, x.strategy)?
+}
+
+/// An instance on its way through `deriveTyData`: `args` are those of the data type.
+@derive(Copy)
+priv struct DerivedHead { tvs: Vars, cls_tys: Tys, args: Tys, strategy: DerivStrategyNode }
+
+/// `propagate_subst`
+priv fn Store.propagate_subst(mut s: Store, kinds: Subst, x: DerivedHead) -> DerivedHead {
+    let u = s.subst_unmapped(kinds, s.unmapped_vars(kinds, x.tvs))
+    let args = s.subst_tys(u, x.args)
+    let cls_tys = s.subst_tys(u, x.cls_tys)
+    let all = s.append_tys(cls_tys, args)
+    let strategy = x.strategy
+    if x.strategy is .ViaTc { ty } {
+        let via = s.subst_ty(u, ty)
+        strategy = .ViaTc { ty: via }
+        all = s.snoc_ty(all, via)
+    }
+    DerivedHead { tvs: s.ty_co_vars_of_types_well_scoped(all), cls_tys, args, strategy }
+}
+
+// ---- How an instance comes about ----
+
+/// `mkEqnHelp`
+priv fn Tc.mk_eqn(mut tc: Tc, overlap: OverlapMode, tvs: Vars, class_: Class, tys: Tys, ctxt: DerivContext, strategy: DerivStrategyNode) -> DerivSpec fails { Stop } {
+    if tc.gbl.is_boot { fail tc.err("TcRnCannotDeriveInstance: DerivErrBootFileFound") }
+    let skol_info = tc.mk_skolem_info(.Deriv { ty: tc.s.mk_class_pred(class_, tys) })
+    let env = DerivEnv { overlap, tvs, class_, inst_tys: tys, ctxt, skol_info, strategy }
+    if ctxt is .Infer { .. } {
+        // `skolemise_when_inferring_context`
+        let (u, new) = tc.tc_inst_skol_ty_vars_x(skol_info, Subst {}, tvs)
+        env.tvs = new
+        env.inst_tys = tc.s.subst_tys(u, tys)
+        if strategy is .ViaTc { ty } { env.strategy = .ViaTc { ty: tc.s.subst_ty(u, ty) } }
+    }
+    match env.strategy {
+        .Stock => {
+            let dit = tc.expect_alg_ty_con_app(env)?
+            match tc.check_originative_side_conditions(env, dit) {
+                .Stock { class_: c } => tc.mk_eqn_from_mechanism(env, .Stock { dit, class_: c })?
+                .ClassError => fail tc.err("TcRnCannotDeriveInstance")
+                _ => fail tc.err("TcRnCannotDeriveInstance: DerivErrNotStockDeriveable")
+            }
+        }
+        .Anyclass => tc.mk_eqn_anyclass(env)?
+        .Newtype => {
+            let dit = tc.expect_alg_ty_con_app(env)?
+            if !tc.s.is_new_tycon(dit.rep_tc) { fail tc.err("TcRnCannotDeriveInstance: DerivErrGNDUsedOnData") }
+            tc.mk_new_type_eqn(env, true, dit)?
+        }
+        .ViaTc { ty } => {
+            // `expectNonNullaryClsArgs`
+            let n = env.inst_tys.len
+            if n == 0 { fail tc.err("TcRnCannotDeriveInstance: DerivErrNullaryClasses") }
+            tc.mk_eqn_from_mechanism(env, .Via { cls_tys: env.inst_tys.take(n - 1), inst_ty: tc.s.ty_at(env.inst_tys, n - 1), via: ty })?
+        }
+        .Via { .. } | .Missing => tc.mk_eqn_no_strategy(env)?
+    }
+}
+
+/// `expectAlgTyConApp`, after `expectNonNullaryClsArgs`
+priv fn Tc.expect_alg_ty_con_app(mut tc: Tc, env: DerivEnv) -> DerivInstTys fails { Stop } {
+    if env.inst_tys.len == 0 { fail tc.err("TcRnCannotDeriveInstance: DerivErrNullaryClasses") }
+    match tc.s.mk_deriv_inst_tys(env.inst_tys) {
+        .Some(dit) => {
+            tc.expect_non_data_fam_tycon(dit)?
+            dit
+        }
+        .None => fail tc.err("TcRnCannotDeriveInstance: DerivErrLastArgMustBeApp")
+    }
+}
+
+/// `expectNonDataFamTyCon`
+priv fn Tc.expect_non_data_fam_tycon(mut tc: Tc, dit: DerivInstTys) fails { Stop } {
+    if tc.s.is_data_family_tycon(dit.rep_tc) { fail tc.err("TcRnCannotDeriveInstance: DerivErrNoFamilyInstance") }
+}
+
+/// `mk_deriv_inst_tys_maybe`, for all arguments of the class
+priv fn Store.mk_deriv_inst_tys(mut s: Store, inst_tys: Tys) -> Option<DerivInstTys> {
+    let (tycon, args) = match s.tc_split_ty_con_app(s.ty_at(inst_tys, inst_tys.len - 1)) { .Some(x) => x, .None => return .None }
+    let (rep_tc, rep_tc_args) = match s.lookup_data_fam_inst(tycon, args) { .Some((rep, tys, _)) => (rep, tys), .None => (tycon, args) }
+    .Some(DerivInstTys { cls_tys: inst_tys.take(inst_tys.len - 1), tc: tycon, tc_args: args, rep_tc, rep_tc_args })
+}
+
+/// `mk_eqn_from_mechanism`
+priv fn Tc.mk_eqn_from_mechanism(mut tc: Tc, env: DerivEnv, mechanism: DerivMechanism) -> DerivSpec fails { Stop } {
+    tc.deriv_inst_error_checks(env, mechanism)?
+    let loc = tc.lcl.span
+    let name = tc.new_d_fun_name(env.class_, env.inst_tys, loc)
+    let d = DerivSpec {
+        loc, name, tvs: env.tvs, class_: env.class_, tys: env.inst_tys, skol_info: env.skol_info, user_ctxt: env.user_type_ctxt(), overlap: env.overlap, mechanism
+    }
+    match env.ctxt {
+        .Supply { theta } => d.theta = theta
+        .Infer { standalone, wildcard } => {
+            d.infer = true
+            d.env = .Some(env)
+            d.has_wildcard = standalone
+            d.wildcard = wildcard
+        }
+    }
+    move d
+}
+
+/// `mk_eqn_anyclass`
+priv fn Tc.mk_eqn_anyclass(mut tc: Tc, env: DerivEnv) -> DerivSpec fails { Stop } {
+    if !tc.xopt(.DeriveAnyClass) { fail tc.err("TcRnCannotDeriveInstance: DerivErrNotDeriveable") }
+    tc.mk_eqn_from_mechanism(env, .Anyclass)?
+}
+
+/// `mk_eqn_no_strategy`
+priv fn Tc.mk_eqn_no_strategy(mut tc: Tc, env: DerivEnv) -> DerivSpec fails { Stop } {
+    if env.inst_tys.len == 0 { return tc.mk_eqn_anyclass(env)? }
+    let dit = match tc.s.mk_deriv_inst_tys(env.inst_tys) { .Some(x) => x, .None => return tc.mk_eqn_anyclass(env)? }
+    if tc.s.is_new_tycon(dit.rep_tc) { return tc.mk_new_type_eqn(env, false, dit)? }
+    if tc.s.has_stock_deriving(env.class_) is .Some(_) { tc.expect_non_data_fam_tycon(dit)? }
+    // `mk_eqn_originative`
+    match tc.check_originative_side_conditions(env, dit) {
+        .Stock { class_: c } => tc.mk_eqn_from_mechanism(env, .Stock { dit, class_: c })?
+        .Anyclass => tc.mk_eqn_from_mechanism(env, .Anyclass)?
+        .ClassError => fail tc.err("TcRnCannotDeriveInstance")
+        .NonDerivable => fail tc.err("TcRnCannotDeriveInstance: DerivErrNotStockDeriveable")
+    }
+}
+
+/// `mkNewTypeEqn`. `asked`: the source says `newtype`.
+priv fn Tc.mk_new_type_eqn(mut tc: Tc, env: DerivEnv, asked: bool, dit: DerivInstTys) -> DerivSpec fails { Stop } {
+    let newtype_deriving = tc.xopt(.GeneralizedNewtypeDeriving)
+    let anyclass = tc.xopt(.DeriveAnyClass)
+    let eta_ok = dit.rep_tc_args.len >= tc.s.new_ty_con_etad_arity(dit.rep_tc)
+    if asked {
+        if !eta_ok || !newtype_deriving { fail tc.err("TcRnCannotDeriveInstance: DerivErrCannotEtaReduceEnough") }
+        return tc.mk_eqn_newtype(env, dit)?
+    }
+    let fits = eta_ok && !tc.s.non_coercible_class(env.class_)
+    if fits && (newtype_deriving && !anyclass || tc.s.std_class_via_coercible(env.class_)) { return tc.mk_eqn_newtype(env, dit)? }
+    match tc.check_originative_side_conditions(env, dit) {
+        .ClassError => if fits && newtype_deriving { tc.mk_eqn_newtype(env, dit)? } else { fail tc.err("TcRnCannotDeriveInstance") }
+        .NonDerivable => fail tc.err("TcRnCannotDeriveInstance: DerivErrNewtypeNonDeriveableClass")
+        .Anyclass => {
+            if newtype_deriving && anyclass { tc.warn_here("deriving-defaults", .DerivingDefaults { class_: env.class_ }) }
+            tc.mk_eqn_from_mechanism(env, .Anyclass)?
+        }
+        .Stock { class_: c } => tc.mk_eqn_from_mechanism(env, .Stock { dit, class_: c })?
+    }
+}
+
+/// `mk_eqn_newtype`
+priv fn Tc.mk_eqn_newtype(mut tc: Tc, env: DerivEnv, dit: DerivInstTys) -> DerivSpec fails { Stop } {
+    // Of a newtype without parameters nothing has read the constructor yet, and GHC doesn't do it here.
+    tc.mk_eqn_from_mechanism(env, .Newtype { dit, inner: tc.s.later_ty(.Inside { tc: dit.rep_tc, args: dit.rep_tc_args }) })?
+}
+
+/// `doDerivInstErrorChecks1`
+priv fn Tc.deriv_inst_error_checks(mut tc: Tc, env: DerivEnv, mechanism: DerivMechanism) fails { Stop } {
+    match mechanism {
+        .Anyclass => {}
+        .Stock { dit, .. } => {
+            // `data_cons_in_scope_check`
+            if !env.is_standalone() { return }
+            let hidden = tc.s.is_abstract_tycon(dit.rep_tc)
+            for con in tc.s.data_cons(dit.rep_tc) { if tc.lookup_gre_name(tc.s.datacon_header(con).name).id == 0 { hidden = true } }
+            tc.add_used_data_cons(dit.rep_tc)
+            if hidden && !tc.is_wired_in(tc.s.tycon(dit.rep_tc).name) { fail tc.err("TcRnCannotDeriveInstance: DerivErrDataConsNotAllInScope") }
+        }
+        .Newtype { .. } | .Via { .. } => {
+            // `atf_coerce_based_error_checks`
+            let c = tc.s.class(env.class_)
+            if c.ats.len == 0 { return }
+            let last = tc.s.var_at(c.tvs, c.tvs.len - 1)
+            let sensible = true
+            for i in c.ats.from..c.ats.from + c.ats.len {
+                let fam = tc.s.assoc_types[i.to_u64()].tycon
+                if tc.s.is_data_family_tycon(fam) { sensible = false }
+                let tvs = tc.s.tycon_ty_vars(fam)
+                let there = false
+                for k in 0..tvs.len {
+                    let v = tc.s.var_at(tvs, k)
+                    if tc.s.unique(v) == tc.s.unique(last) { there = true }
+                    if tc.s.in_set(tc.s.exact_ty_co_vars_of_type(tc.s.var_type(v)), last) { sensible = false }
+                }
+                if !there || tc.s.in_set(tc.s.exact_ty_co_vars_of_type(tc.s.tycon(fam).res_kind), last) { sensible = false }
+            }
+            if !sensible { fail tc.err("TcRnCannotDeriveInstance: DerivErrHasAssociatedDatatypes") }
+        }
+    }
+}
+
+// ---- What an instance brings ----
+
+/// `genFamInsts`
+priv fn Tc.gen_fam_insts(mut tc: Tc, d: DerivSpec, mut out: Vec<FamInst>) fails { Stop } {
+    let outer = tc.enter(d.loc)
+    tc.push_ctxt(.InstanceOf { head: tc.s.mk_class_pred(d.class_, d.tys) })
+    match d.mechanism {
+        .Stock { dit, class_ } => for i in tc.stock_gen_fam_insts(class_, d.loc, dit) { out.push(i) }
+        .Newtype { inner, .. } => for i in tc.gen_newtype_fam_insts(d.loc, d.class_, d.tvs, d.tys, inner)? { out.push(i) }
+        .Via { via, .. } => for i in tc.gen_newtype_fam_insts(d.loc, d.class_, d.tvs, d.tys, via)? { out.push(i) }
+        .Anyclass => {
+            let c = tc.s.class(d.class_)
+            let u = Subst { in_scope: Scope.of(tc.s.var_set(d.tvs)), ..tc.s.zip_tv_subst(c.tvs, d.tys) }
+            for i in c.ats.from..c.ats.from + c.ats.len { tc.tc_at_default(d.loc, u, fhc.exact.Map64 {}, tc.s.assoc_types[i.to_u64()], mut out)? }
+        }
+    }
+    tc.leave(outer)
+}
+
+/// `genInstBinds`: an instance, still without its code (`gen_binds`), but with the names that this will need.
+priv fn Tc.gen_inst(mut tc: Tc, mut d: DerivSpec) -> InstInfo fails { Stop } {
+    let outer = tc.enter(d.loc)
+    tc.push_ctxt(.InstanceOf { head: tc.s.mk_class_pred(d.class_, d.tys) })
+    if d.mechanism is .Stock { dit, class_ } { d.names = tc.new_deriv_names(class_, d.loc, dit) }
+    let exts = fhc.ext.Exts {}
+    if d.mechanism is .Newtype { .. } | .Via { .. } {
+        for x in [fhc.ext.Ext.ImpredicativeTypes, .RankNTypes, .InstanceSigs, .UnboxedTuples] { exts = exts.with_only(x) }
+    }
+    let inst = tc.new_deriv_cls_inst(d, d.theta)
+    // `doDerivInstErrorChecks2`
+    if d.has_wildcard {
+        if !tc.xopt(.PartialTypeSignatures) { fail tc.err_at(d.wildcard, "TcRnPartialTypeSignatures") }
+        tc.warn_at("partial-type-signatures", LocEnv { span: d.wildcard, ..tc.loc_env() }, .PartialTypeSignature { theta: d.theta })
+    }
+    let generic = tc.s.class_has_key(d.class_, fhc.exact.builtin.GEN_CLASS_KEY) || tc.s.class_has_key(d.class_, fhc.exact.builtin.GEN1_CLASS_KEY)
+    if generic && !(d.mechanism is .Stock { .. }) {
+        if tc.gbl.safe_language { fail tc.err("TcRnCannotDeriveInstance: DerivErrSafeHaskellGenericInst") }
+        tc.gbl.safe_infer = false
+    }
+    let names = tc.names_of_vars(d.tvs)
+    tc.leave(outer)
+    InstInfo { inst, ty_vars: names, binds: Seq {}, pragmas: Seq {}, exts, derived: true }
+}
+
+/// `gen_inst_binds` in `genInstBinds`: the code of a derived instance as if it had been parsed, what it needs outside of the instance, and the names that it
+/// uses unseen.
+priv fn Tc.gen_binds(mut tc: Tc, d: DerivSpec) -> DerivCode {
+    let outer = tc.enter(d.loc)
+    let code = match d.mechanism {
+        .Stock { dit, class_ } => tc.stock_gen_binds(class_, d.loc, dit, d.names)
+        .Anyclass => DerivCode {}
+        .Newtype { inner, .. } => tc.s.gen_newtype_binds(d.loc, d.class_, d.tvs, d.tys, inner)
+        .Via { via, .. } => tc.s.gen_newtype_binds(d.loc, d.class_, d.tvs, d.tys, via)
+    }
+    tc.leave(outer)
+    move code
+}

@@ -1,0 +1,681 @@
+/// Primitive operations.
+///
+/// Ported from GHC.StgToCmm.Prim, for arm64 and GHC's own code generator. That one has no instructions for vectors, for a quotient
+/// with its remainder, for additions with carry or for double-width products, so the latter are put together from others.
+namespace fhc.exact.stgcmm
+
+/// `cgOpApp`
+fn Gen.op_app(mut c: Gen, op: fhc.exact.stg.Op, args: fhc.exact.List, results: fhc.exact.List, tycon: u32) -> Returned {
+    match op {
+        .Foreign { call } => c.foreign_call(call, args, results)
+        .Prim { op: tag } => {
+            let values = c.arg_amodes(args)
+            c.prim_op_app(tag, values, results, tycon)
+        }
+        .PrimCall { text, unit } => {
+            let values = c.arg_amodes(args)
+            let label = c.labels.of(.Cmm { unit, extern_: true, text, part: .PrimCall })
+            let fun = c.label_expr(label)
+            c.emit_call(.NativeNodeCall, .NativeReturn, fun, values, fhc.exact.List {})
+        }
+    }
+}
+
+/// `cmmPrimOpApp`: `tag` is the operation's `primOpTag`, `values` a list of expressions, `results` a range of `Module.reps`.
+fn Gen.prim_op_app(mut c: Gen, tag: u32, values: fhc.exact.List, results: fhc.exact.List, tycon: u32) -> Returned {
+    let info = fhc.exact.builtin.PRIM_OPS[tag.to_u64()]
+    if !c.is_inline_op(tag, values) {
+        let text = c.names.str(std.bytes.of_str(info.text))
+        let label = c.labels.of(.Rts { label: .PrimOp { text } })
+        let fun = c.label_expr(label)
+        return c.emit_call(.NativeNodeCall, .NativeReturn, fun, values, fhc.exact.List {})
+    }
+    let args: Vec<u32> = []
+    for v in c.g.items(values) { args.push(v) }
+    if info.op == .TagToEnumOp {
+        // `tagToClosure`
+        let table = c.labels.of(.Id { name: c.program.tycons[tycon.to_u64()].name, caf: false, part: .ClosureTable })
+        let base = c.label_expr(table)
+        let entry = c.offset_expr_words(base, args[0])
+        let closure = c.load(entry, fhc.exact.cmm.b_word())
+        return c.emit_return([closure])
+    }
+    // `opIntoRegs`. `getSizeofSmallMutableArray#` goes through the code of `sizeofSmallArray#`, whose result is no tuple.
+    let kind: fhc.exact.builtin.PrimResult = if info.op == .GetSizeofSmallMutableArrayOp { .One { rep: .Int } } else { info.result }
+    let regs = match kind {
+        .Void => fhc.exact.List {}
+        .One { rep } => c.local_list([c.temp(rep_type(rep))])
+        .Tuple => c.result_regs(results)
+        .Any => {
+            c.refuse("a primitive operation with any result")
+            fhc.exact.List {}
+        }
+    }
+    c.prim_op(info.op, regs, args)
+    let out = c.locals_as_values(regs)
+    c.emit_returns(out)
+}
+
+/// `shouldInlinePrimOp`: whether the operation is code of its own here and not a call of the runtime system.
+fn Gen.is_inline_op(c: Gen, tag: u32, values: fhc.exact.List) -> bool {
+    let info = fhc.exact.builtin.PRIM_OPS[tag.to_u64()]
+    if info.flags & fhc.exact.builtin.OUT_OF_LINE == 0 { return !(info.op == .SeqOp || info.op == .DataToTagOp) }
+    match info.op {
+        .NewByteArrayOp_Char => c.is_small(values, 0, 1)
+        .NewArrayOp | .NewSmallArrayOp => c.is_small(values, 0, 8)
+        .CloneArrayOp | .CloneMutableArrayOp | .FreezeArrayOp | .ThawArrayOp | .CloneSmallArrayOp | .CloneSmallMutableArrayOp
+            | .FreezeSmallArrayOp | .ThawSmallArrayOp => c.is_small(values, 2, 8)
+        .CopyArrayOp | .CopyMutableArrayOp | .CopySmallArrayOp | .CopySmallMutableArrayOp => c.g.at(c.g.items(values)[4]) is .Lit { lit: .Int { .. } }
+        _ => false
+    }
+}
+
+/// Whether an argument is a literal number of things of `size` bytes that take little enough memory to allocate them here.
+fn Gen.is_small(c: Gen, values: fhc.exact.List, arg: u64, size: u64) -> bool {
+    if c.g.at(c.g.items(values)[arg]) is .Lit { lit: .Int { value, width } } {
+        let n = value.narrow_u(width.bits()).lo
+        return n <= (c.options.max_inline_alloc / size.to_i64()).to_u64()
+    }
+    false
+}
+
+/// `isComparisonPrimOp`
+fn is_comparison_op(tag: u32) -> bool { fhc.exact.builtin.PRIM_OPS[tag.to_u64()].flags & fhc.exact.builtin.COMPARE != 0 }
+
+fn is_prim_op(tag: u32, op: fhc.exact.builtin.PrimOp) -> bool { fhc.exact.builtin.PRIM_OPS[tag.to_u64()].op == op }
+
+fn bits(w: fhc.exact.cmm.Width) -> fhc.exact.cmm.Type { fhc.exact.cmm.cmm_bits(w) }
+
+fn floats(w: fhc.exact.cmm.Width) -> fhc.exact.cmm.Type { fhc.exact.cmm.cmm_float(w) }
+
+/// `emitPrimOp` for operations that are code of their own. `res` is a range of `Group.locals`.
+fn Gen.prim_op(mut c: Gen, op: fhc.exact.builtin.PrimOp, res: fhc.exact.List, args: [u32]) {
+    match op {
+        // Arrays
+        .NewByteArrayOp_Char => c.do_new_byte_array(res, args[0])
+        .NewArrayOp => c.do_new_array(res, false, args[0], args[1])
+        .NewSmallArrayOp => c.do_new_array(res, true, args[0], args[1])
+        .CopyArrayOp => c.do_copy_array(false, args)
+        .CopyMutableArrayOp => c.do_copy_array(true, args)
+        .CopySmallArrayOp => c.do_copy_small_array(false, args)
+        .CopySmallMutableArrayOp => c.do_copy_small_array(true, args)
+        .CloneArrayOp | .FreezeArrayOp => c.emit_clone_array(res, false, "stg_MUT_ARR_PTRS_FROZEN_CLEAN", args)
+        .CloneMutableArrayOp | .ThawArrayOp => c.emit_clone_array(res, false, "stg_MUT_ARR_PTRS_DIRTY", args)
+        .CloneSmallArrayOp | .FreezeSmallArrayOp => c.emit_clone_array(res, true, "stg_SMALL_MUT_ARR_PTRS_FROZEN_CLEAN", args)
+        .CloneSmallMutableArrayOp | .ThawSmallArrayOp => c.emit_clone_array(res, true, "stg_SMALL_MUT_ARR_PTRS_DIRTY", args)
+        .UnsafeFreezeArrayOp => c.do_freeze(res, "stg_MUT_ARR_PTRS_FROZEN_DIRTY", args[0])
+        .UnsafeFreezeSmallArrayOp => c.do_freeze(res, "stg_SMALL_MUT_ARR_PTRS_FROZEN_DIRTY", args[0])
+        .ReadArrayOp | .IndexArrayOp => c.do_read_ptr_array(res, false, args)
+        .ReadSmallArrayOp | .IndexSmallArrayOp => c.do_read_ptr_array(res, true, args)
+        .WriteArrayOp => c.do_write_ptr_array(args)
+        .WriteSmallArrayOp => c.do_write_small_ptr_array(args)
+        .SizeofArrayOp | .SizeofMutableArrayOp | .SizeofSmallArrayOp | .SizeofSmallMutableArrayOp | .GetSizeofSmallMutableArrayOp
+            | .SizeofByteArrayOp | .SizeofMutableByteArrayOp | .GetSizeofMutableByteArrayOp => c.set(res, c.array_size(args[0]))
+        .ByteArrayContents_Char | .MutableByteArrayContents_Char => c.set(res, c.offset(args[0], ARR_WORDS_HEADER))
+        .CopyByteArrayOp | .CopyMutableByteArrayNonOverlappingOp => c.do_copy_byte_array(false, args)
+        .CopyMutableByteArrayOp => c.do_copy_byte_array(true, args)
+        .CopyByteArrayToAddrOp | .CopyMutableByteArrayToAddrOp => c.do_copy_byte_array_to_addr(args)
+        .CopyAddrToByteArrayOp => c.do_copy_addr_to_byte_array(args)
+        .CopyAddrToAddrOp => c.emit_prim_call(res, .Memmove(1), [args[1], args[0], args[2]])
+        .CopyAddrToAddrNonOverlappingOp => c.emit_checked_memcpy(args[1], args[0], args[2], 1)
+        .SetByteArrayOp => c.do_set_byte_array(args)
+        .SetAddrRangeOp => c.emit_prim_call(res, .Memset(1), [args[0], args[2], args[1]])
+        .CompareByteArraysOp => c.do_compare_byte_arrays(res, args)
+
+        // References, threads and others
+        .ReadMutVarOp => c.emit_prim_call(res, .AtomicRead { w: .W64, order: .Acquire }, [c.offset(args[0], 8)])
+        .WriteMutVarOp => c.do_write_mut_var(args)
+        .AtomicSwapMutVarOp => c.do_swap_mut_var(res, args)
+        .ParOp => c.emit_c_call(res, "newSpark", [Hinted { value: c.global(.BaseReg), hint: .Addr }, Hinted { value: args[0], hint: .Addr }], true)
+        .SparkOp => c.do_spark(res, args[0])
+        .GetCCSOfOp => c.set(res, c.word(0))
+        .GetCurrentCCSOp => c.set(res, c.global(.CCCS))
+        .MyThreadIdOp => c.set(res, c.global(.CurrentTSO))
+        .TouchOp => c.emit_prim_call(res, .Touch, args)
+        .StableNameToIntOp => c.set(res, c.load(c.offset(args[0], 8), fhc.exact.cmm.b_word()))
+        .ReallyUnsafePtrEqualityOp => c.set(res, c.g.op2(.Eq(.W64), args[0], args[1]))
+        .AddrToAnyOp | .AnyToAddrOp | .UnsafeFreezeByteArrayOp => c.set(res, args[0])
+        .AtomicReadAddrOp_Word => c.emit_prim_call(res, .AtomicRead { w: .W64, order: .SeqCst }, args)
+        .AtomicWriteAddrOp_Word => c.emit_prim_call(res, .AtomicWrite { w: .W64, order: .SeqCst }, args)
+        .AtomicReadByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRead { w: .W64, order: .SeqCst }, .W64, args)
+        .AtomicWriteByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicWrite { w: .W64, order: .SeqCst }, .W64, args)
+
+        // The rest
+        .EqStablePtrOp | .IntEqOp | .WordEqOp | .AddrEqOp | .Int64EqOp | .Word64EqOp | .CharEqOp => c.op_translate(res, args, .Eq(.W64))
+        .IndexOffAddrOp_Char | .ReadOffAddrOp_Char => c.do_index_off_addr(.Some(.UUConv { from: .W8, to: .W64 }), bits(.W8), res, args)
+        .IndexOffAddrOp_WideChar | .ReadOffAddrOp_WideChar => c.do_index_off_addr(.Some(.UUConv { from: .W32, to: .W64 }), bits(.W32), res, args)
+        .IndexOffAddrOp_Int | .IndexOffAddrOp_Word | .IndexOffAddrOp_Addr | .IndexOffAddrOp_StablePtr | .ReadOffAddrOp_Int
+            | .ReadOffAddrOp_Word | .ReadOffAddrOp_Addr | .ReadOffAddrOp_StablePtr | .IndexOffAddrOp_Int64 | .IndexOffAddrOp_Word64
+            | .ReadOffAddrOp_Int64 | .ReadOffAddrOp_Word64 => c.do_index_off_addr(.None, bits(.W64), res, args)
+        .IndexOffAddrOp_Float | .ReadOffAddrOp_Float => c.do_index_off_addr(.None, floats(.W32), res, args)
+        .IndexOffAddrOp_Double | .ReadOffAddrOp_Double => c.do_index_off_addr(.None, floats(.W64), res, args)
+        .IndexOffAddrOp_Int8 | .IndexOffAddrOp_Word8 | .ReadOffAddrOp_Int8 | .ReadOffAddrOp_Word8 => c.do_index_off_addr(.None, bits(.W8), res, args)
+        .IndexOffAddrOp_Int16 | .IndexOffAddrOp_Word16 | .ReadOffAddrOp_Int16 | .ReadOffAddrOp_Word16
+            => c.do_index_off_addr(.None, bits(.W16), res, args)
+        .IndexOffAddrOp_Int32 | .IndexOffAddrOp_Word32 | .ReadOffAddrOp_Int32 | .ReadOffAddrOp_Word32
+            => c.do_index_off_addr(.None, bits(.W32), res, args)
+        .IndexByteArrayOp_Char | .ReadByteArrayOp_Char => c.do_index_byte_array(.Some(.UUConv { from: .W8, to: .W64 }), bits(.W8), res, args)
+        .IndexByteArrayOp_WideChar | .ReadByteArrayOp_WideChar => c.do_index_byte_array(.Some(.UUConv { from: .W32, to: .W64 }), bits(.W32), res, args)
+        .IndexByteArrayOp_Int | .IndexByteArrayOp_Word | .IndexByteArrayOp_Addr | .IndexByteArrayOp_StablePtr | .ReadByteArrayOp_Int
+            | .ReadByteArrayOp_Word | .ReadByteArrayOp_Addr | .ReadByteArrayOp_StablePtr | .IndexByteArrayOp_Int64
+            | .IndexByteArrayOp_Word64 | .ReadByteArrayOp_Int64 | .ReadByteArrayOp_Word64 => c.do_index_byte_array(.None, bits(.W64), res, args)
+        .IndexByteArrayOp_Float | .ReadByteArrayOp_Float => c.do_index_byte_array(.None, floats(.W32), res, args)
+        .IndexByteArrayOp_Double | .ReadByteArrayOp_Double => c.do_index_byte_array(.None, floats(.W64), res, args)
+        .IndexByteArrayOp_Int8 | .IndexByteArrayOp_Word8 | .ReadByteArrayOp_Int8 | .ReadByteArrayOp_Word8
+            => c.do_index_byte_array(.None, bits(.W8), res, args)
+        .IndexByteArrayOp_Int16 | .IndexByteArrayOp_Word16 | .ReadByteArrayOp_Int16 | .ReadByteArrayOp_Word16
+            => c.do_index_byte_array(.None, bits(.W16), res, args)
+        .IndexByteArrayOp_Int32 | .IndexByteArrayOp_Word32 | .ReadByteArrayOp_Int32 | .ReadByteArrayOp_Word32
+            => c.do_index_byte_array(.None, bits(.W32), res, args)
+        .IndexByteArrayOp_Word8AsChar | .ReadByteArrayOp_Word8AsChar
+            => c.do_index_byte_array_as(.Some(.UUConv { from: .W8, to: .W64 }), bits(.W8), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsWideChar | .ReadByteArrayOp_Word8AsWideChar
+            => c.do_index_byte_array_as(.Some(.UUConv { from: .W32, to: .W64 }), bits(.W32), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsInt | .IndexByteArrayOp_Word8AsWord | .IndexByteArrayOp_Word8AsAddr | .IndexByteArrayOp_Word8AsStablePtr
+            | .ReadByteArrayOp_Word8AsInt | .ReadByteArrayOp_Word8AsWord | .ReadByteArrayOp_Word8AsAddr | .ReadByteArrayOp_Word8AsStablePtr
+            | .IndexByteArrayOp_Word8AsInt64 | .IndexByteArrayOp_Word8AsWord64 | .ReadByteArrayOp_Word8AsInt64
+            | .ReadByteArrayOp_Word8AsWord64 => c.do_index_byte_array_as(.None, bits(.W64), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsFloat | .ReadByteArrayOp_Word8AsFloat => c.do_index_byte_array_as(.None, floats(.W32), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsDouble | .ReadByteArrayOp_Word8AsDouble => c.do_index_byte_array_as(.None, floats(.W64), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsInt16 | .IndexByteArrayOp_Word8AsWord16 | .ReadByteArrayOp_Word8AsInt16
+            | .ReadByteArrayOp_Word8AsWord16 => c.do_index_byte_array_as(.None, bits(.W16), bits(.W8), res, args)
+        .IndexByteArrayOp_Word8AsInt32 | .IndexByteArrayOp_Word8AsWord32 | .ReadByteArrayOp_Word8AsInt32
+            | .ReadByteArrayOp_Word8AsWord32 => c.do_index_byte_array_as(.None, bits(.W32), bits(.W8), res, args)
+        .WriteOffAddrOp_Char => c.do_write_off_addr(.Some(.UUConv { from: .W64, to: .W8 }), bits(.W8), args)
+        .WriteOffAddrOp_WideChar => c.do_write_off_addr(.Some(.UUConv { from: .W64, to: .W32 }), bits(.W32), args)
+        .WriteOffAddrOp_Int | .WriteOffAddrOp_Word | .WriteOffAddrOp_Addr | .WriteOffAddrOp_StablePtr | .WriteOffAddrOp_Int64
+            | .WriteOffAddrOp_Word64 => c.do_write_off_addr(.None, bits(.W64), args)
+        .WriteOffAddrOp_Float => c.do_write_off_addr(.None, floats(.W32), args)
+        .WriteOffAddrOp_Double => c.do_write_off_addr(.None, floats(.W64), args)
+        .WriteOffAddrOp_Int8 | .WriteOffAddrOp_Word8 => c.do_write_off_addr(.None, bits(.W8), args)
+        .WriteOffAddrOp_Int16 | .WriteOffAddrOp_Word16 => c.do_write_off_addr(.None, bits(.W16), args)
+        .WriteOffAddrOp_Int32 | .WriteOffAddrOp_Word32 => c.do_write_off_addr(.None, bits(.W32), args)
+        .WriteByteArrayOp_Char | .WriteByteArrayOp_Word8AsChar => c.do_write_byte_array(.Some(.UUConv { from: .W64, to: .W8 }), bits(.W8), args)
+        .WriteByteArrayOp_WideChar => c.do_write_byte_array(.Some(.UUConv { from: .W64, to: .W32 }), bits(.W32), args)
+        .WriteByteArrayOp_Int | .WriteByteArrayOp_Word | .WriteByteArrayOp_Addr | .WriteByteArrayOp_StablePtr | .WriteByteArrayOp_Int64
+            | .WriteByteArrayOp_Word64 => c.do_write_byte_array(.None, bits(.W64), args)
+        .WriteByteArrayOp_Float => c.do_write_byte_array(.None, floats(.W32), args)
+        .WriteByteArrayOp_Double => c.do_write_byte_array(.None, floats(.W64), args)
+        .WriteByteArrayOp_Int8 | .WriteByteArrayOp_Word8 | .WriteByteArrayOp_Word8AsInt | .WriteByteArrayOp_Word8AsWord
+            | .WriteByteArrayOp_Word8AsAddr | .WriteByteArrayOp_Word8AsFloat | .WriteByteArrayOp_Word8AsDouble
+            | .WriteByteArrayOp_Word8AsStablePtr | .WriteByteArrayOp_Word8AsInt16 | .WriteByteArrayOp_Word8AsInt32
+            | .WriteByteArrayOp_Word8AsInt64 | .WriteByteArrayOp_Word8AsWord16 | .WriteByteArrayOp_Word8AsWord32
+            | .WriteByteArrayOp_Word8AsWord64 => c.do_write_byte_array(.None, bits(.W8), args)
+        .WriteByteArrayOp_Int16 | .WriteByteArrayOp_Word16 => c.do_write_byte_array(.None, bits(.W16), args)
+        .WriteByteArrayOp_Int32 | .WriteByteArrayOp_Word32 => c.do_write_byte_array(.None, bits(.W32), args)
+        .WriteByteArrayOp_Word8AsWideChar => c.do_write_byte_array(.Some(.UUConv { from: .W64, to: .W32 }), bits(.W8), args)
+        .BSwap16Op => c.emit_prim_call(res, .BSwap(.W16), args)
+        .BSwap32Op => c.emit_prim_call(res, .BSwap(.W32), args)
+        .BSwap64Op | .BSwapOp => c.emit_prim_call(res, .BSwap(.W64), args)
+        .BRev8Op => c.emit_prim_call(res, .BRev(.W8), args)
+        .BRev16Op => c.emit_prim_call(res, .BRev(.W16), args)
+        .BRev32Op => c.emit_prim_call(res, .BRev(.W32), args)
+        .BRev64Op | .BRevOp => c.emit_prim_call(res, .BRev(.W64), args)
+        .PopCnt8Op => c.emit_prim_call(res, .PopCnt(.W8), args)
+        .PopCnt16Op => c.emit_prim_call(res, .PopCnt(.W16), args)
+        .PopCnt32Op => c.emit_prim_call(res, .PopCnt(.W32), args)
+        .PopCnt64Op | .PopCntOp => c.emit_prim_call(res, .PopCnt(.W64), args)
+        .Pdep8Op => c.emit_prim_call(res, .Pdep(.W8), args)
+        .Pdep16Op => c.emit_prim_call(res, .Pdep(.W16), args)
+        .Pdep32Op => c.emit_prim_call(res, .Pdep(.W32), args)
+        .Pdep64Op | .PdepOp => c.emit_prim_call(res, .Pdep(.W64), args)
+        .Pext8Op => c.emit_prim_call(res, .Pext(.W8), args)
+        .Pext16Op => c.emit_prim_call(res, .Pext(.W16), args)
+        .Pext32Op => c.emit_prim_call(res, .Pext(.W32), args)
+        .Pext64Op | .PextOp => c.emit_prim_call(res, .Pext(.W64), args)
+        .Clz8Op => c.emit_prim_call(res, .Clz(.W8), args)
+        .Clz16Op => c.emit_prim_call(res, .Clz(.W16), args)
+        .Clz32Op => c.emit_prim_call(res, .Clz(.W32), args)
+        .Clz64Op | .ClzOp => c.emit_prim_call(res, .Clz(.W64), args)
+        .Ctz8Op => c.emit_prim_call(res, .Ctz(.W8), args)
+        .Ctz16Op => c.emit_prim_call(res, .Ctz(.W16), args)
+        .Ctz32Op => c.emit_prim_call(res, .Ctz(.W32), args)
+        .Ctz64Op | .CtzOp => c.emit_prim_call(res, .Ctz(.W64), args)
+        .WordToFloatOp => c.emit_prim_call(res, .UFConv(.W32), args)
+        .WordToDoubleOp => c.emit_prim_call(res, .UFConv(.W64), args)
+        .InterlockedExchange_Addr | .InterlockedExchange_Word => c.emit_prim_call(res, .Xchg(.W64), args)
+        .FetchAddAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .Add }, args)
+        .FetchSubAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .Sub }, args)
+        .FetchAndAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .And }, args)
+        .FetchNandAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .Nand }, args)
+        .FetchOrAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .Or }, args)
+        .FetchXorAddrOp_Word => c.emit_prim_call(res, .AtomicRMW { w: .W64, op: .Xor }, args)
+        .CasAddrOp_Addr | .CasAddrOp_Word | .CasAddrOp_Word64 => c.emit_prim_call(res, .Cmpxchg(.W64), args)
+        .CasAddrOp_Word8 => c.emit_prim_call(res, .Cmpxchg(.W8), args)
+        .CasAddrOp_Word16 => c.emit_prim_call(res, .Cmpxchg(.W16), args)
+        .CasAddrOp_Word32 => c.emit_prim_call(res, .Cmpxchg(.W32), args)
+        .PrefetchByteArrayOp3 | .PrefetchMutableByteArrayOp3 => c.do_prefetch(3, ARR_WORDS_HEADER, args)
+        .PrefetchAddrOp3 | .PrefetchValueOp3 => c.do_prefetch(3, 0, args)
+        .PrefetchByteArrayOp2 | .PrefetchMutableByteArrayOp2 => c.do_prefetch(2, ARR_WORDS_HEADER, args)
+        .PrefetchAddrOp2 | .PrefetchValueOp2 => c.do_prefetch(2, 0, args)
+        .PrefetchByteArrayOp1 | .PrefetchMutableByteArrayOp1 => c.do_prefetch(1, ARR_WORDS_HEADER, args)
+        .PrefetchAddrOp1 | .PrefetchValueOp1 => c.do_prefetch(1, 0, args)
+        .PrefetchByteArrayOp0 | .PrefetchMutableByteArrayOp0 => c.do_prefetch(0, ARR_WORDS_HEADER, args)
+        .PrefetchAddrOp0 | .PrefetchValueOp0 => c.do_prefetch(0, 0, args)
+        .FetchAddByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .Add }, .W64, args)
+        .FetchSubByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .Sub }, .W64, args)
+        .FetchAndByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .And }, .W64, args)
+        .FetchNandByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .Nand }, .W64, args)
+        .FetchOrByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .Or }, .W64, args)
+        .FetchXorByteArrayOp_Int => c.do_atomic_byte_array(res, .AtomicRMW { w: .W64, op: .Xor }, .W64, args)
+        .CasByteArrayOp_Int | .CasByteArrayOp_Int64 => c.do_atomic_byte_array(res, .Cmpxchg(.W64), .W64, args)
+        .CasByteArrayOp_Int8 => c.do_atomic_byte_array(res, .Cmpxchg(.W8), .W8, args)
+        .CasByteArrayOp_Int16 => c.do_atomic_byte_array(res, .Cmpxchg(.W16), .W16, args)
+        .CasByteArrayOp_Int32 => c.do_atomic_byte_array(res, .Cmpxchg(.W32), .W32, args)
+        .Int8ToWord8Op | .Word8ToInt8Op | .Int16ToWord16Op | .Word16ToInt16Op | .Int32ToWord32Op | .Word32ToInt32Op | .Int64ToWord64Op
+            | .Word64ToInt64Op | .IntToWordOp | .WordToIntOp | .IntToAddrOp | .AddrToIntOp | .ChrOp | .OrdOp => c.set(res, args[0])
+        .Narrow8IntOp => c.op_narrow(res, args[0], true, .W8)
+        .Narrow16IntOp => c.op_narrow(res, args[0], true, .W16)
+        .Narrow32IntOp => c.op_narrow(res, args[0], true, .W32)
+        .Narrow8WordOp => c.op_narrow(res, args[0], false, .W8)
+        .Narrow16WordOp => c.op_narrow(res, args[0], false, .W16)
+        .Narrow32WordOp => c.op_narrow(res, args[0], false, .W32)
+        .DoublePowerOp => c.math(res, .Pwr, true, args)
+        .DoubleSinOp => c.math(res, .Sin, true, args)
+        .DoubleCosOp => c.math(res, .Cos, true, args)
+        .DoubleTanOp => c.math(res, .Tan, true, args)
+        .DoubleSinhOp => c.math(res, .Sinh, true, args)
+        .DoubleCoshOp => c.math(res, .Cosh, true, args)
+        .DoubleTanhOp => c.math(res, .Tanh, true, args)
+        .DoubleAsinOp => c.math(res, .Asin, true, args)
+        .DoubleAcosOp => c.math(res, .Acos, true, args)
+        .DoubleAtanOp => c.math(res, .Atan, true, args)
+        .DoubleAsinhOp => c.math(res, .Asinh, true, args)
+        .DoubleAcoshOp => c.math(res, .Acosh, true, args)
+        .DoubleAtanhOp => c.math(res, .Atanh, true, args)
+        .DoubleLogOp => c.math(res, .Log, true, args)
+        .DoubleLog1POp => c.math(res, .Log1P, true, args)
+        .DoubleExpOp => c.math(res, .Exp, true, args)
+        .DoubleExpM1Op => c.math(res, .ExpM1, true, args)
+        .DoubleSqrtOp => c.math(res, .Sqrt, true, args)
+        .DoubleFabsOp => c.math(res, .Fabs, true, args)
+        .FloatPowerOp => c.math(res, .Pwr, false, args)
+        .FloatSinOp => c.math(res, .Sin, false, args)
+        .FloatCosOp => c.math(res, .Cos, false, args)
+        .FloatTanOp => c.math(res, .Tan, false, args)
+        .FloatSinhOp => c.math(res, .Sinh, false, args)
+        .FloatCoshOp => c.math(res, .Cosh, false, args)
+        .FloatTanhOp => c.math(res, .Tanh, false, args)
+        .FloatAsinOp => c.math(res, .Asin, false, args)
+        .FloatAcosOp => c.math(res, .Acos, false, args)
+        .FloatAtanOp => c.math(res, .Atan, false, args)
+        .FloatAsinhOp => c.math(res, .Asinh, false, args)
+        .FloatAcoshOp => c.math(res, .Acosh, false, args)
+        .FloatAtanhOp => c.math(res, .Atanh, false, args)
+        .FloatLogOp => c.math(res, .Log, false, args)
+        .FloatLog1POp => c.math(res, .Log1P, false, args)
+        .FloatExpOp => c.math(res, .Exp, false, args)
+        .FloatExpM1Op => c.math(res, .ExpM1, false, args)
+        .FloatSqrtOp => c.math(res, .Sqrt, false, args)
+        .FloatFabsOp => c.math(res, .Fabs, false, args)
+        .IntAddOp | .WordAddOp | .AddrAddOp | .Int64AddOp | .Word64AddOp => c.op_translate(res, args, .Add(.W64))
+        .IntSubOp | .WordSubOp | .AddrSubOp | .Int64SubOp | .Word64SubOp => c.op_translate(res, args, .Sub(.W64))
+        .IntNeOp | .WordNeOp | .AddrNeOp | .Int64NeOp | .Word64NeOp | .CharNeOp => c.op_translate(res, args, .Ne(.W64))
+        .WordAndOp | .IntAndOp | .Word64AndOp => c.op_translate(res, args, .And(.W64))
+        .WordOrOp | .IntOrOp | .Word64OrOp => c.op_translate(res, args, .Or(.W64))
+        .WordXorOp | .IntXorOp | .Word64XorOp => c.op_translate(res, args, .Xor(.W64))
+        .WordNotOp | .IntNotOp | .Word64NotOp => c.op_translate(res, args, .Not(.W64))
+        .WordSllOp | .IntSllOp | .Int64SllOp | .Word64SllOp => c.op_translate(res, args, .Shl(.W64))
+        .WordSrlOp | .IntSrlOp | .Int64SrlOp | .Word64SrlOp => c.op_translate(res, args, .UShr(.W64))
+        .AddrRemOp | .WordRemOp | .Word64RemOp => c.op_translate(res, args, .URem(.W64))
+        .IntMulOp | .WordMulOp | .Int64MulOp | .Word64MulOp => c.op_translate(res, args, .Mul(.W64))
+        .IntMulMayOfloOp => c.op_translate(res, args, .SMulMayOflo(.W64))
+        .IntQuotOp | .Int64QuotOp => c.op_translate(res, args, .SQuot(.W64))
+        .IntRemOp | .Int64RemOp => c.op_translate(res, args, .SRem(.W64))
+        .IntNegOp | .Int64NegOp => c.op_translate(res, args, .SNeg(.W64))
+        .IntGeOp | .Int64GeOp => c.op_translate(res, args, .SGe(.W64))
+        .IntLeOp | .Int64LeOp => c.op_translate(res, args, .SLe(.W64))
+        .IntGtOp | .Int64GtOp => c.op_translate(res, args, .SGt(.W64))
+        .IntLtOp | .Int64LtOp => c.op_translate(res, args, .SLt(.W64))
+        .IntSraOp | .Int64SraOp => c.op_translate(res, args, .SShr(.W64))
+        .WordGeOp | .AddrGeOp | .Word64GeOp | .CharGeOp => c.op_translate(res, args, .UGe(.W64))
+        .WordLeOp | .AddrLeOp | .Word64LeOp | .CharLeOp => c.op_translate(res, args, .ULe(.W64))
+        .WordGtOp | .AddrGtOp | .Word64GtOp | .CharGtOp => c.op_translate(res, args, .UGt(.W64))
+        .WordLtOp | .AddrLtOp | .Word64LtOp | .CharLtOp => c.op_translate(res, args, .ULt(.W64))
+        .WordQuotOp | .Word64QuotOp => c.op_translate(res, args, .UQuot(.W64))
+        .Int8ToIntOp => c.op_translate(res, args, .SSConv { from: .W8, to: .W64 })
+        .IntToInt8Op => c.op_translate(res, args, .SSConv { from: .W64, to: .W8 })
+        .Int8NegOp => c.op_translate(res, args, .SNeg(.W8))
+        .Int8AddOp | .Word8AddOp => c.op_translate(res, args, .Add(.W8))
+        .Int8SubOp | .Word8SubOp => c.op_translate(res, args, .Sub(.W8))
+        .Int8MulOp | .Word8MulOp => c.op_translate(res, args, .Mul(.W8))
+        .Int8QuotOp => c.op_translate(res, args, .SQuot(.W8))
+        .Int8RemOp => c.op_translate(res, args, .SRem(.W8))
+        .Int8SllOp | .Word8SllOp => c.op_translate(res, args, .Shl(.W8))
+        .Int8SraOp => c.op_translate(res, args, .SShr(.W8))
+        .Int8SrlOp | .Word8SrlOp => c.op_translate(res, args, .UShr(.W8))
+        .Int8EqOp | .Word8EqOp => c.op_translate(res, args, .Eq(.W8))
+        .Int8GeOp => c.op_translate(res, args, .SGe(.W8))
+        .Int8GtOp => c.op_translate(res, args, .SGt(.W8))
+        .Int8LeOp => c.op_translate(res, args, .SLe(.W8))
+        .Int8LtOp => c.op_translate(res, args, .SLt(.W8))
+        .Int8NeOp | .Word8NeOp => c.op_translate(res, args, .Ne(.W8))
+        .Word8ToWordOp => c.op_translate(res, args, .UUConv { from: .W8, to: .W64 })
+        .WordToWord8Op => c.op_translate(res, args, .UUConv { from: .W64, to: .W8 })
+        .Word8QuotOp => c.op_translate(res, args, .UQuot(.W8))
+        .Word8RemOp => c.op_translate(res, args, .URem(.W8))
+        .Word8AndOp => c.op_translate(res, args, .And(.W8))
+        .Word8OrOp => c.op_translate(res, args, .Or(.W8))
+        .Word8XorOp => c.op_translate(res, args, .Xor(.W8))
+        .Word8NotOp => c.op_translate(res, args, .Not(.W8))
+        .Word8GeOp => c.op_translate(res, args, .UGe(.W8))
+        .Word8GtOp => c.op_translate(res, args, .UGt(.W8))
+        .Word8LeOp => c.op_translate(res, args, .ULe(.W8))
+        .Word8LtOp => c.op_translate(res, args, .ULt(.W8))
+        .Int16ToIntOp => c.op_translate(res, args, .SSConv { from: .W16, to: .W64 })
+        .IntToInt16Op => c.op_translate(res, args, .SSConv { from: .W64, to: .W16 })
+        .Int16NegOp => c.op_translate(res, args, .SNeg(.W16))
+        .Int16AddOp | .Word16AddOp => c.op_translate(res, args, .Add(.W16))
+        .Int16SubOp | .Word16SubOp => c.op_translate(res, args, .Sub(.W16))
+        .Int16MulOp | .Word16MulOp => c.op_translate(res, args, .Mul(.W16))
+        .Int16QuotOp => c.op_translate(res, args, .SQuot(.W16))
+        .Int16RemOp => c.op_translate(res, args, .SRem(.W16))
+        .Int16SllOp | .Word16SllOp => c.op_translate(res, args, .Shl(.W16))
+        .Int16SraOp => c.op_translate(res, args, .SShr(.W16))
+        .Int16SrlOp | .Word16SrlOp => c.op_translate(res, args, .UShr(.W16))
+        .Int16EqOp | .Word16EqOp => c.op_translate(res, args, .Eq(.W16))
+        .Int16GeOp => c.op_translate(res, args, .SGe(.W16))
+        .Int16GtOp => c.op_translate(res, args, .SGt(.W16))
+        .Int16LeOp => c.op_translate(res, args, .SLe(.W16))
+        .Int16LtOp => c.op_translate(res, args, .SLt(.W16))
+        .Int16NeOp | .Word16NeOp => c.op_translate(res, args, .Ne(.W16))
+        .Word16ToWordOp => c.op_translate(res, args, .UUConv { from: .W16, to: .W64 })
+        .WordToWord16Op => c.op_translate(res, args, .UUConv { from: .W64, to: .W16 })
+        .Word16QuotOp => c.op_translate(res, args, .UQuot(.W16))
+        .Word16RemOp => c.op_translate(res, args, .URem(.W16))
+        .Word16AndOp => c.op_translate(res, args, .And(.W16))
+        .Word16OrOp => c.op_translate(res, args, .Or(.W16))
+        .Word16XorOp => c.op_translate(res, args, .Xor(.W16))
+        .Word16NotOp => c.op_translate(res, args, .Not(.W16))
+        .Word16GeOp => c.op_translate(res, args, .UGe(.W16))
+        .Word16GtOp => c.op_translate(res, args, .UGt(.W16))
+        .Word16LeOp => c.op_translate(res, args, .ULe(.W16))
+        .Word16LtOp => c.op_translate(res, args, .ULt(.W16))
+        .Int32ToIntOp => c.op_translate(res, args, .SSConv { from: .W32, to: .W64 })
+        .IntToInt32Op => c.op_translate(res, args, .SSConv { from: .W64, to: .W32 })
+        .Int32NegOp => c.op_translate(res, args, .SNeg(.W32))
+        .Int32AddOp | .Word32AddOp => c.op_translate(res, args, .Add(.W32))
+        .Int32SubOp | .Word32SubOp => c.op_translate(res, args, .Sub(.W32))
+        .Int32MulOp | .Word32MulOp => c.op_translate(res, args, .Mul(.W32))
+        .Int32QuotOp => c.op_translate(res, args, .SQuot(.W32))
+        .Int32RemOp => c.op_translate(res, args, .SRem(.W32))
+        .Int32SllOp | .Word32SllOp => c.op_translate(res, args, .Shl(.W32))
+        .Int32SraOp => c.op_translate(res, args, .SShr(.W32))
+        .Int32SrlOp | .Word32SrlOp => c.op_translate(res, args, .UShr(.W32))
+        .Int32EqOp | .Word32EqOp => c.op_translate(res, args, .Eq(.W32))
+        .Int32GeOp => c.op_translate(res, args, .SGe(.W32))
+        .Int32GtOp => c.op_translate(res, args, .SGt(.W32))
+        .Int32LeOp => c.op_translate(res, args, .SLe(.W32))
+        .Int32LtOp => c.op_translate(res, args, .SLt(.W32))
+        .Int32NeOp | .Word32NeOp => c.op_translate(res, args, .Ne(.W32))
+        .Word32ToWordOp => c.op_translate(res, args, .UUConv { from: .W32, to: .W64 })
+        .WordToWord32Op => c.op_translate(res, args, .UUConv { from: .W64, to: .W32 })
+        .Word32QuotOp => c.op_translate(res, args, .UQuot(.W32))
+        .Word32RemOp => c.op_translate(res, args, .URem(.W32))
+        .Word32AndOp => c.op_translate(res, args, .And(.W32))
+        .Word32OrOp => c.op_translate(res, args, .Or(.W32))
+        .Word32XorOp => c.op_translate(res, args, .Xor(.W32))
+        .Word32NotOp => c.op_translate(res, args, .Not(.W32))
+        .Word32GeOp => c.op_translate(res, args, .UGe(.W32))
+        .Word32GtOp => c.op_translate(res, args, .UGt(.W32))
+        .Word32LeOp => c.op_translate(res, args, .ULe(.W32))
+        .Word32LtOp => c.op_translate(res, args, .ULt(.W32))
+        .Int64ToIntOp | .IntToInt64Op => c.op_translate(res, args, .SSConv { from: .W64, to: .W64 })
+        .Word64ToWordOp | .WordToWord64Op => c.op_translate(res, args, .UUConv { from: .W64, to: .W64 })
+        .DoubleEqOp => c.op_translate(res, args, .FEq(.W64))
+        .DoubleNeOp => c.op_translate(res, args, .FNe(.W64))
+        .DoubleGeOp => c.op_translate(res, args, .FGe(.W64))
+        .DoubleLeOp => c.op_translate(res, args, .FLe(.W64))
+        .DoubleGtOp => c.op_translate(res, args, .FGt(.W64))
+        .DoubleLtOp => c.op_translate(res, args, .FLt(.W64))
+        .DoubleAddOp => c.op_translate(res, args, .FAdd(.W64))
+        .DoubleSubOp => c.op_translate(res, args, .FSub(.W64))
+        .DoubleMulOp => c.op_translate(res, args, .FMul(.W64))
+        .DoubleDivOp => c.op_translate(res, args, .FQuot(.W64))
+        .DoubleNegOp => c.op_translate(res, args, .FNeg(.W64))
+        .DoubleFMAdd => c.fma_op(res, args, .MAdd, .W64)
+        .DoubleFMSub => c.fma_op(res, args, .MSub, .W64)
+        .DoubleFNMAdd => c.fma_op(res, args, .NMAdd, .W64)
+        .DoubleFNMSub => c.fma_op(res, args, .NMSub, .W64)
+        .FloatEqOp => c.op_translate(res, args, .FEq(.W32))
+        .FloatNeOp => c.op_translate(res, args, .FNe(.W32))
+        .FloatGeOp => c.op_translate(res, args, .FGe(.W32))
+        .FloatLeOp => c.op_translate(res, args, .FLe(.W32))
+        .FloatGtOp => c.op_translate(res, args, .FGt(.W32))
+        .FloatLtOp => c.op_translate(res, args, .FLt(.W32))
+        .FloatAddOp => c.op_translate(res, args, .FAdd(.W32))
+        .FloatSubOp => c.op_translate(res, args, .FSub(.W32))
+        .FloatMulOp => c.op_translate(res, args, .FMul(.W32))
+        .FloatDivOp => c.op_translate(res, args, .FQuot(.W32))
+        .FloatNegOp => c.op_translate(res, args, .FNeg(.W32))
+        .FloatFMAdd => c.fma_op(res, args, .MAdd, .W32)
+        .FloatFMSub => c.fma_op(res, args, .MSub, .W32)
+        .FloatFNMAdd => c.fma_op(res, args, .NMAdd, .W32)
+        .FloatFNMSub => c.fma_op(res, args, .NMSub, .W32)
+        .IntToDoubleOp => c.op_translate(res, args, .SFConv { from: .W64, to: .W64 })
+        .DoubleToIntOp => c.op_translate(res, args, .FSConv { from: .W64, to: .W64 })
+        .IntToFloatOp => c.op_translate(res, args, .SFConv { from: .W64, to: .W32 })
+        .FloatToIntOp => c.op_translate(res, args, .FSConv { from: .W32, to: .W64 })
+        .FloatToDoubleOp => c.op_translate(res, args, .FFConv { from: .W32, to: .W64 })
+        .DoubleToFloatOp => c.op_translate(res, args, .FFConv { from: .W64, to: .W32 })
+        .IntQuotRemOp => c.generic_quot_rem(res, args, true, .W64)
+        .Int8QuotRemOp => c.generic_quot_rem(res, args, true, .W8)
+        .Int16QuotRemOp => c.generic_quot_rem(res, args, true, .W16)
+        .Int32QuotRemOp => c.generic_quot_rem(res, args, true, .W32)
+        .WordQuotRemOp => c.generic_quot_rem(res, args, false, .W64)
+        .WordQuotRem2Op => c.generic_word_quot_rem2(res, args)
+        .Word8QuotRemOp => c.generic_quot_rem(res, args, false, .W8)
+        .Word16QuotRemOp => c.generic_quot_rem(res, args, false, .W16)
+        .Word32QuotRemOp => c.generic_quot_rem(res, args, false, .W32)
+        .WordAdd2Op => c.generic_word_add2(res, args)
+        .WordAddCOp => c.generic_word_add_c(res, args)
+        .WordSubCOp => c.generic_word_sub_c(res, args)
+        .IntAddCOp => c.generic_int_add_c(res, args)
+        .IntSubCOp => c.generic_int_sub_c(res, args)
+        .WordMul2Op => c.generic_word_mul2(res, args)
+        .IntMul2Op => c.generic_int_mul2(res, args)
+        _ => c.refuse("a primitive operation that GHC's code generator doesn't have on arm64")
+    }
+}
+
+// ---- Simple operations ----
+
+/// `emitAssign` to the only result
+fn Gen.set(mut c: Gen, res: fhc.exact.List, value: u32) { c.emit_assign(.Local { reg: c.g.locals[res.from.to_u64()] }, value) }
+
+/// `opTranslate`
+fn Gen.op_translate(mut c: Gen, res: fhc.exact.List, args: [u32], op: fhc.exact.cmm.MachOp) {
+    let list = c.g.list(args)
+    let value = c.g.expr(.MachOp { op, args: list })
+    c.set_nth(res, 0, value)
+}
+
+/// `opNarrow`: to `w` and back.
+fn Gen.op_narrow(mut c: Gen, res: fhc.exact.List, arg: u32, signed: bool, w: fhc.exact.cmm.Width) {
+    let narrow = c.g.op1(if signed { .SSConv { from: .W64, to: w } } else { .UUConv { from: .W64, to: w } }, arg)
+    let wide = c.g.op1(if signed { .SSConv { from: w, to: .W64 } } else { .UUConv { from: w, to: .W64 } }, narrow)
+    c.set(res, wide)
+}
+
+/// A function of the C library's `math.h`.
+fn Gen.math(mut c: Gen, res: fhc.exact.List, fun: fhc.exact.cmm.MathFun, double: bool, args: [u32]) {
+    c.emit_prim_call(res, .Math { fun, double }, args)
+}
+
+/// `fmaOp`
+fn Gen.fma_op(mut c: Gen, res: fhc.exact.List, args: [u32], sign: fhc.exact.cmm.FmaSign, w: fhc.exact.cmm.Width) {
+    if c.options.fma {
+        c.op_translate(res, args, .Fma { sign, w })
+        return
+    }
+    let x = if sign is .NMAdd | .NMSub { c.g.op1(.FNeg { w }, args[0]) } else { args[0] }
+    let z = if sign is .MSub | .NMSub { c.g.op1(.FNeg { w }, args[2]) } else { args[2] }
+    let values = [Hinted { value: x, hint: .None }, Hinted { value: args[1], hint: .None }, Hinted { value: z, hint: .None }]
+    c.emit_c_call(res, if w == .W32 { "fmaf" } else { "fma" }, values, true)
+}
+
+/// `SparkOp`: tells the runtime system that something may be worth evaluating. The result is the argument.
+fn Gen.do_spark(mut c: Gen, res: fhc.exact.List, arg: u32) {
+    let kept = c.assign_temp(arg)
+    let ignored = c.local_list([c.temp(fhc.exact.cmm.b_word())])
+    c.emit_c_call(ignored, "newSpark", [Hinted { value: c.global(.BaseReg), hint: .Addr }, Hinted { value: c.local(kept), hint: .Addr }], true)
+    c.set(res, c.local(kept))
+}
+
+// ---- Arithmetic with two results, from operations with one ----
+
+/// An assignment by `mkAssign` to the result number `n`.
+fn Gen.set_nth(mut c: Gen, res: fhc.exact.List, n: u64, value: u32) {
+    c.mk_assign(.Local { reg: c.g.locals[res.from.to_u64() + n] }, value)
+}
+
+fn Gen.nth(mut c: Gen, res: fhc.exact.List, n: u64) -> u32 { c.local(c.g.locals[res.from.to_u64() + n]) }
+
+/// A register with a value (`mkAssign`), as an expression.
+fn Gen.assigned(mut c: Gen, reg: fhc.exact.cmm.LocalReg, value: u32) -> u32 {
+    c.mk_assign(.Local { reg }, value)
+    c.local(reg)
+}
+
+/// A binary operation on words.
+fn Gen.w2(mut c: Gen, op: fhc.exact.cmm.MachOp, a: u32, b: u32) -> u32 { c.g.op2(op, a, b) }
+
+/// `genericIntQuotRemOp`, `genericWordQuotRemOp`
+fn Gen.generic_quot_rem(mut c: Gen, res: fhc.exact.List, args: [u32], signed: bool, w: fhc.exact.cmm.Width) {
+    let quot = c.g.op2(if signed { .SQuot { w } } else { .UQuot { w } }, args[0], args[1])
+    c.set_nth(res, 0, quot)
+    let rem = c.g.op2(if signed { .SRem { w } } else { .URem { w } }, args[0], args[1])
+    c.set_nth(res, 1, rem)
+}
+
+/// `genericWordQuotRem2Op`: long division, one bit after the other.
+fn Gen.generic_word_quot_rem2(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (acc, high, low, by) = (c.word(0), args[0], args[1], args[2])
+    let ty = c.g.expr_type(c.labels, high)
+    for _bit in 0..64 {
+        let r_overflowed = c.temp(ty)
+        let r_high1 = c.temp(ty)
+        let r_high2 = c.temp(ty)
+        let r_low = c.temp(ty)
+        let r_is_ge = c.temp(ty)
+        let r_acc = c.temp(ty)
+        let (one, last) = (c.word(1), c.word(63))
+        let overflowed = c.assigned(r_overflowed, c.w2(.UShr(.W64), high, last))
+        let moved = c.w2(.Or(.W64), c.w2(.Shl(.W64), high, one), c.w2(.UShr(.W64), low, last))
+        let high1 = c.assigned(r_high1, moved)
+        let low1 = c.assigned(r_low, c.w2(.Shl(.W64), low, one))
+        let zero = c.word(0)
+        let is_ge = c.assigned(r_is_ge, c.w2(.Or(.W64), c.w2(.Ne(.W64), overflowed, zero), c.w2(.UGe(.W64), high1, by)))
+        let high2 = c.assigned(r_high2, c.w2(.Sub(.W64), high1, c.w2(.Mul(.W64), by, is_ge)))
+        acc = c.assigned(r_acc, c.w2(.Or(.W64), c.w2(.Shl(.W64), acc, one), is_ge))
+        high = high2
+        low = low1
+    }
+    c.set_nth(res, 0, acc)
+    c.set_nth(res, 1, high)
+}
+
+/// The upper half of a word, the lower half, and the lower half moved up.
+fn Gen.top_half(mut c: Gen, x: u32) -> u32 { c.w2(.UShr(.W64), x, c.word(32)) }
+
+fn Gen.bottom_half(mut c: Gen, x: u32) -> u32 { c.w2(.And(.W64), x, c.word(0xffff_ffff)) }
+
+fn Gen.to_top_half(mut c: Gen, x: u32) -> u32 { c.w2(.Shl(.W64), x, c.word(32)) }
+
+/// `genericWordAdd2Op`
+fn Gen.generic_word_add2(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (x, y) = (args[0], args[1])
+    let r1 = c.temp(c.g.expr_type(c.labels, x))
+    let r2 = c.temp(c.g.expr_type(c.labels, x))
+    let low = c.assigned(r1, c.w2(.Add(.W64), c.bottom_half(x), c.bottom_half(y)))
+    let tops = c.w2(.Add(.W64), c.top_half(x), c.top_half(y))
+    let high = c.assigned(r2, c.w2(.Add(.W64), c.top_half(low), tops))
+    c.set_nth(res, 0, c.top_half(high))
+    c.set_nth(res, 1, c.w2(.Or(.W64), c.to_top_half(high), c.bottom_half(low)))
+}
+
+/// The top bit of a word, as a number.
+fn Gen.top_bit(mut c: Gen, x: u32) -> u32 { c.w2(.UShr(.W64), x, c.word(63)) }
+
+fn Gen.not(mut c: Gen, x: u32) -> u32 { c.g.op1(.Not(.W64), x) }
+
+/// `genericWordAddCOp`
+fn Gen.generic_word_add_c(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (a, b) = (args[0], args[1])
+    c.set_nth(res, 0, c.w2(.Add(.W64), a, b))
+    let both = c.w2(.And(.W64), a, b)
+    let one = c.w2(.And(.W64), c.w2(.Or(.W64), a, b), c.not(c.nth(res, 0)))
+    c.set_nth(res, 1, c.top_bit(c.w2(.Or(.W64), both, one)))
+}
+
+/// `genericWordSubCOp`
+fn Gen.generic_word_sub_c(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (a, b) = (args[0], args[1])
+    c.set_nth(res, 0, c.w2(.Sub(.W64), a, b))
+    let borrow = c.w2(.And(.W64), c.not(a), b)
+    let passed = c.w2(.And(.W64), c.w2(.Or(.W64), c.not(a), b), c.nth(res, 0))
+    c.set_nth(res, 1, c.top_bit(c.w2(.Or(.W64), borrow, passed)))
+}
+
+/// `genericIntAddCOp`
+fn Gen.generic_int_add_c(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (a, b) = (args[0], args[1])
+    c.set_nth(res, 0, c.w2(.Add(.W64), a, b))
+    let same_sign = c.not(c.w2(.Xor(.W64), a, b))
+    c.set_nth(res, 1, c.top_bit(c.w2(.And(.W64), same_sign, c.w2(.Xor(.W64), a, c.nth(res, 0)))))
+}
+
+/// `genericIntSubCOp`
+fn Gen.generic_int_sub_c(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (a, b) = (args[0], args[1])
+    c.set_nth(res, 0, c.w2(.Sub(.W64), a, b))
+    let other_sign = c.w2(.Xor(.W64), a, b)
+    c.set_nth(res, 1, c.top_bit(c.w2(.And(.W64), other_sign, c.w2(.Xor(.W64), a, c.nth(res, 0)))))
+}
+
+/// `genericWordMul2Op`
+fn Gen.generic_word_mul2(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (x, y) = (args[0], args[1])
+    let t = c.g.expr_type(c.labels, x)
+    let r_low = c.temp(t)
+    let r_x_low = c.temp(t)
+    let r_x_high = c.temp(t)
+    let r_sum = c.temp(t)
+    let low = c.assigned(r_low, c.w2(.Mul(.W64), c.bottom_half(x), c.bottom_half(y)))
+    let x_low = c.assigned(r_x_low, c.w2(.Mul(.W64), c.bottom_half(x), c.top_half(y)))
+    let x_high = c.assigned(r_x_high, c.w2(.Mul(.W64), c.top_half(x), c.bottom_half(y)))
+    let carried = c.w2(.Add(.W64), c.top_half(low), c.bottom_half(x_high))
+    let sum = c.assigned(r_sum, c.w2(.Add(.W64), carried, c.bottom_half(x_low)))
+    c.set_nth(res, 1, c.w2(.Or(.W64), c.bottom_half(low), c.to_top_half(sum)))
+    let high = c.w2(.Mul(.W64), c.top_half(x), c.top_half(y))
+    high = c.w2(.Add(.W64), high, c.top_half(x_high))
+    high = c.w2(.Add(.W64), high, c.top_half(x_low))
+    c.set_nth(res, 0, c.w2(.Add(.W64), high, c.top_half(sum)))
+}
+
+/// `genericIntMul2Op`
+fn Gen.generic_int_mul2(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    let (x, y) = (args[0], args[1])
+    let p = c.temp(c.g.expr_type(c.labels, x))
+    let regs = c.local_list([p, c.g.locals[res.from.to_u64() + 2]])
+    c.prim_op_into(regs, .WordMul2Op, args)
+    let first = c.w2(.And(.W64), c.sign_word(x), y)
+    let second = c.w2(.And(.W64), c.sign_word(y), x)
+    c.set_nth(res, 1, c.w2(.Sub(.W64), c.w2(.Sub(.W64), c.local(p), first), second))
+    c.set_nth(res, 0, c.w2(.Ne(.W64), c.nth(res, 1), c.sign_word(c.nth(res, 2))))
+}
+
+/// A word full of the sign bit of `x`.
+fn Gen.sign_word(mut c: Gen, x: u32) -> u32 { c.w2(.SShr(.W64), x, c.word(63)) }
+
+/// `withSequel (AssignTo regs False) (cmmPrimOpApp ..)` for an operation with an unboxed tuple.
+fn Gen.prim_op_into(mut c: Gen, regs: fhc.exact.List, op: fhc.exact.builtin.PrimOp, args: [u32]) {
+    let (sequel, self_loop) = (c.sequel, c.self_loop)
+    c.sequel = .AssignTo { regs, adjust: false }
+    c.self_loop = no_self_loop()
+    c.prim_op(op, regs, args)
+    let out = c.locals_as_values(regs)
+    let _ = c.emit_returns(out)
+    c.sequel = sequel
+    c.self_loop = self_loop
+}

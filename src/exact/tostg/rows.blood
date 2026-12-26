@@ -1,0 +1,308 @@
+/// The tables of an STG program: what later stages ask about the variables, constructors and types of Core, worked out once.
+///
+/// `tools/oracle/stages/Stg.hs` writes the same for GHC's own programs, with GHC's functions.
+namespace fhc.exact.tostg
+
+/// A program on its way from Core to STG.
+pub struct ToStg {
+    pub s: fhc.exact.core.Store
+    pub m: fhc.exact.stg.Module
+    /// The Core variable behind each of `m.vars`, or none.
+    pub of: Vec<fhc.exact.core.Var>
+    /// The rows made so far, by the ids of Core's variables, constructors and type constructors; 0 for none.
+    priv vars: Vec<u32>
+    priv cons: Vec<u32>
+    priv tycons: Vec<u32>
+    /// By types: 1 + index into `facts`.
+    priv types: Vec<u32>
+    priv facts: Vec<TypeFacts>
+    /// The row of `coercionToken#`.
+    priv token: u32
+    /// What CoreToStg still has to do.
+    pub work: Vec<Task>
+    pub un: Unarise
+    /// By names: what `sort_and_annotate` noted of top-level ones, 0 for all others.
+    pub top: Vec<u32>
+    pub tags: Tags
+    /// Lists under construction.
+    pub stack: Vec<u32>
+}
+
+/// What STG keeps of a variable's type.
+@derive(Copy)
+priv struct TypeFacts { rep: fhc.exact.stg.Rep, may_be_function: bool, ask: u64, multi: u32 }
+
+pub fn ToStg.new(move s: fhc.exact.core.Store) -> ToStg {
+    ToStg {
+        s: move s, m: fhc.exact.stg.Module.new(), of: [fhc.exact.core.Var {}], vars: [], cons: [], tycons: [], types: [], facts: [], token: 0, work: [], un: Unarise.new()
+        top: [], tags: Tags.new(), stack: []
+    }
+}
+
+/// `stg2stg`, as it is without optimization.
+pub fn ToStg.stg_to_stg(mut t: ToStg) {
+    t.unarise()
+    t.sort_and_annotate()
+    t.infer_tags()
+    t.rewrite_tags()
+}
+
+/// The store and the program, without what was needed to make it.
+pub fn ToStg.done(move t: ToStg) -> (fhc.exact.core.Store, fhc.exact.stg.Module) {
+    let ToStg { s, m, .. } = move t
+    (move s, move m)
+}
+
+/// The entry of a table by ids, which grows as the ids do.
+fn entry(mut table: Vec<u32>, id: u32) -> u32 {
+    while table.len() <= id.to_u64() { table.push(0) }
+    table[id.to_u64()]
+}
+
+// ---- Variables ----
+
+/// The row of a variable, with what this version of it knows.
+pub fn ToStg.var(mut t: ToStg, v: fhc.exact.core.Var) -> u32 {
+    let made = entry(mut t.vars, v.id)
+    if made != 0 { return made }
+    let d = t.s.var(v)
+    let info = t.s.id_info(v)
+    let type_ = t.type_facts(d.ty)
+    let external = t.s.names.names[d.name.id.to_u64()].is_external()
+    let lf = if external { t.lf_info(info.lf) } else { 0 }
+    if external && lf == 0 && info.arity == 0 {
+        // `wkr_lf_info` and `wrap_lf_info`: the closure of a constructor without arguments, and that of its wrapper
+        let con = t.s.data_con_of_id(v)
+        if con.id != 0 {
+            t.m.lf_infos.push(.Con(t.con(con)))
+            lf = (t.m.lf_infos.len() - 1).to_u32()
+        }
+    }
+    let row = fhc.exact.stg.Var {
+        name: d.name.id, rep: type_.rep, may_be_function: type_.may_be_function, ask: type_.ask, multi: type_.multi, caf: info.may_have_cafs, dead: info.occ is .Dead
+        arity: info.arity, lf
+        rep_arity: if external && info.lf == 0 { t.s.count_fun_rep_args(info.arity, d.ty) } else { 0 }
+        tag: t.tag_sig(info.tag_sig)
+    }
+    let id = t.add_var(row, v)
+    t.vars[v.id.to_u64()] = id
+    id
+}
+
+pub fn ToStg.add_var(mut t: ToStg, row: fhc.exact.stg.Var, of: fhc.exact.core.Var) -> u32 {
+    let id = t.m.vars.len().to_u32()
+    t.m.vars.push(row)
+    t.of.push(of)
+    id
+}
+
+/// How a type's values are held, and whether they might be functions.
+priv fn ToStg.type_facts(mut t: ToStg, ty: fhc.exact.core.Ty) -> TypeFacts {
+    let known = entry(mut t.types, ty.id)
+    if known != 0 { return t.facts[(known - 1).to_u64()] }
+    let facts = TypeFacts { rep: .Void, may_be_function: true, ask: 0, multi: 0 }
+    // The type of something wired in can leave the representation open.
+    if t.s.type_prim_rep_maybe(ty) is .Some(reps) {
+        if reps.len() == 1 {
+            facts.rep = reps[0]
+            if reps[0] is .Boxed | .Lifted | .Unlifted {
+                let (may_be, ask) = t.might_be_fun_ty(ty)
+                facts.may_be_function = may_be
+                facts.ask = ask
+            }
+        }
+        // GHC asks the type itself only about the binder of a `MultiValAlt`: that would read a synonym.
+        if t.s.has_multi_rep(ty) {
+            let sum = t.s.is_unboxed_sum_type(ty)
+            if sum || t.s.is_unboxed_tuple_type(ty) {
+                facts.multi = t.m.multis.len().to_u32()
+                t.m.multis.push(fhc.exact.stg.Multi { sum, reps: t.reps(reps) })
+            }
+        }
+    }
+    t.facts.push(facts)
+    t.types[ty.id.to_u64()] = t.facts.len().to_u32()
+    facts
+}
+
+pub fn ToStg.reps(mut t: ToStg, reps: [fhc.exact.stg.Rep]) -> fhc.exact.List {
+    let from = t.m.reps.len().to_u32()
+    for r in reps { t.m.reps.push(r) }
+    fhc.exact.List { from, len: reps.len().to_u32() }
+}
+
+priv fn ToStg.lf_info(mut t: ToStg, lf: u32) -> u32 {
+    if lf == 0 { return 0 }
+    let x = t.s.lf_infos[lf.to_u64()]
+    let row: fhc.exact.stg.LfInfo = match x {
+        .Con { con } => .Con(t.con(fhc.exact.core.DataCon { id: con }))
+        .ReEntrant { top, arity, no_free, args: .Gen { live } } => {
+            let from = t.m.words.len().to_u32()
+            for i in live.from..live.from + live.len { t.m.words.push(t.s.words[i.to_u64()]) }
+            .ReEntrant { top, arity, no_free, args: .Gen(fhc.exact.List { from, len: live.len }) }
+        }
+        _ => x
+    }
+    t.m.lf_infos.push(row)
+    (t.m.lf_infos.len() - 1).to_u32()
+}
+
+/// A tag signature of the store as one of the module.
+priv fn ToStg.tag_sig(mut t: ToStg, sig: u32) -> u32 {
+    match t.s.tags[sig.to_u64()] {
+        .Tuple { parts } => {
+            let base = t.stack.len()
+            for i in parts.from..parts.from + parts.len {
+                let part = t.tag_sig(t.s.words[i.to_u64()])
+                t.stack.push(part)
+            }
+            let parts = t.pop(base)
+            t.m.tags.push(.Tuple(parts))
+            (t.m.tags.len() - 1).to_u32()
+        }
+        _ => sig
+    }
+}
+
+/// The words pushed since the stack had `base` entries, as a list.
+pub fn ToStg.pop(mut t: ToStg, base: u64) -> fhc.exact.List {
+    let l = t.m.list(t.stack[base..])
+    t.stack.truncate(base)
+    l
+}
+
+/// A row for something of the type `(# #)` that every program can refer to.
+pub fn ToStg.unit_var(mut t: ToStg, key: u64, text: str) -> u32 {
+    let id = t.wired_var(key, "GHC.Prim", text, .Void)
+    t.m.vars[id.to_u64()].multi = t.m.multis.len().to_u32()
+    t.m.multis.push(fhc.exact.stg.Multi { sum: false, reps: fhc.exact.List {} })
+    id
+}
+
+/// A row for something that every program can refer to. It has no CAFs.
+pub fn ToStg.wired_var(mut t: ToStg, key: u64, module_: str, text: str, rep: fhc.exact.stg.Rep) -> u32 {
+    let name = t.wired_name(key, module_, text, .Var)
+    t.add_var(fhc.exact.stg.Var { name, rep, caf: false }, fhc.exact.core.Var {})
+}
+
+/// The name in `ghc-prim` that always has this unique.
+pub fn ToStg.wired_name(mut t: ToStg, key: u64, module_: str, text: str, space: fhc.exact.Space) -> u32 {
+    let known = t.s.known_name(key).id
+    if known != 0 { return known }
+    let module_ = t.s.names.module_id(t.s.intern("ghc-prim").id, t.s.intern(module_).id)
+    let occ = t.s.intern(text).id
+    let name = t.s.names.external(module_, space, occ)
+    if name == 0 { name = t.s.names.add(fhc.exact.Name { unique: key, module_, occ, space, sort: .WiredIn }) }
+    t.s.names.know(name)
+    name
+}
+
+/// `coercionTokenId`: what stands for a coercion.
+pub fn ToStg.coercion_token(mut t: ToStg) -> u32 {
+    if t.token == 0 { t.token = t.unit_var(fhc.exact.builtin.COERCION_TOKEN_ID_KEY, "coercionToken#") }
+    t.token
+}
+
+// ---- Constructors and types ----
+
+pub fn ToStg.con(mut t: ToStg, c: fhc.exact.core.DataCon) -> u32 {
+    let made = entry(mut t.cons, c.id)
+    if made != 0 { return made }
+    let d = t.s.datacon(c)
+    let kind: fhc.exact.stg.ConKind = if t.s.is_unboxed_tuple_tycon(d.rep_tycon) { .UnboxedTuple } else if t.s.is_unboxed_sum_tycon(d.rep_tycon) { .UnboxedSum } else { .Ordinary }
+    let (fields, strict) = (fhc.exact.List {}, fhc.exact.List {})
+    if kind is .Ordinary {
+        let tys = t.s.data_con_rep_arg_tys(c)
+        fields.from = t.m.reps.len().to_u32()
+        for i in 0..tys.len { for r in t.s.type_prim_rep(t.s.ty_at(tys, i)) { t.m.reps.push(r) } }
+        fields.len = t.m.reps.len().to_u32() - fields.from
+        strict.from = t.m.words.len().to_u32()
+        for x in t.s.data_con_runtime_rep_strictness(c) { t.m.words.push(if x { 1 } else { 0 }) }
+        strict.len = t.m.words.len().to_u32() - strict.from
+    }
+    let row = fhc.exact.stg.DataCon {
+        name: d.name.id, worker: t.s.var_name(d.work_id).id, tag: d.tag, tycon: t.tycon(d.rep_tycon), arity: d.rep_arity, fields, strict, kind
+    }
+    let id = t.m.cons.len().to_u32()
+    t.m.cons.push(row)
+    t.cons[c.id.to_u64()] = id
+    id
+}
+
+pub fn ToStg.tycon(mut t: ToStg, tc: fhc.exact.core.TyCon) -> u32 {
+    let made = entry(mut t.tycons, tc.id)
+    if made != 0 { return made }
+    let name = t.s.tycon(tc).name.id
+    let id = t.m.tycons.len().to_u32()
+    t.m.tycons.push(fhc.exact.stg.TyCon { name, size: t.s.tycon_family_size(tc), enumeration: t.s.is_enumeration_tycon(tc) })
+    t.tycons[tc.id.to_u64()] = id
+    id
+}
+
+/// Notes the types that the module declares: code generation makes tables of constructors for those that have them.
+pub fn ToStg.declare(mut t: ToStg, tycons: [fhc.exact.core.TyCon]) {
+    for tc in tycons {
+        if !t.s.is_data_tycon(tc) { continue }
+        let row = t.tycon(tc)
+        let cons = t.s.tycon_data_cons(tc)
+        let base = t.stack.len()
+        for i in cons.from..cons.from + cons.len {
+            let con = t.con(fhc.exact.core.DataCon { id: t.s.words[i.to_u64()] })
+            t.stack.push(con)
+        }
+        let list = t.pop(base)
+        t.m.tycons[row.to_u64()].cons = list
+        t.m.declared.push(row)
+    }
+}
+
+// ---- Literals ----
+
+pub fn ToStg.lit(mut t: ToStg, l: fhc.exact.core.Literal) -> fhc.exact.stg.Lit {
+    match l {
+        .Char { c } => .Char(c)
+        .Number { kind, value } => .Number { kind: t.number_rep(kind), value: t.int(value) }
+        .String { s } => .String(s.id)
+        .NullAddr => .NullAddr
+        .Rubbish { rep, .. } => t.rubbish(rep)
+        .Float { num, den } => .Float { bits: float_bits(num.negative, t.limbs(num), t.limbs(den)), zero: num.len == 0 }
+        .Double { num, den } => .Double { bits: double_bits(num.negative, t.limbs(num), t.limbs(den)), zero: num.len == 0 }
+        .Label { s, suffix, function } => .Label { text: s.id, suffix, function }
+    }
+}
+
+/// `LitRubbish` of a type with this `RuntimeRep`.
+pub fn ToStg.rubbish(mut t: ToStg, rep: fhc.exact.core.Ty) -> fhc.exact.stg.Lit {
+    let reps: Vec<fhc.exact.stg.Rep> = []
+    if !t.s.add_runtime_rep(rep, mut reps) { t.s.panic("literal: LitRubbish") }
+    if reps.len() == 1 { .Rubbish(reps[0]) } else { .MultiRubbish(t.reps(reps)) }
+}
+
+priv fn ToStg.number_rep(mut t: ToStg, kind: fhc.exact.core.NumKind) -> fhc.exact.stg.Rep {
+    match kind {
+        .BigNat => {
+            t.s.panic("coreToStgExpr: LitNumBigNat")
+            .Unlifted
+        }
+        .Int => .Int
+        .Int8 => .Int8
+        .Int16 => .Int16
+        .Int32 => .Int32
+        .Int64 => .Int64
+        .Word => .Word
+        .Word8 => .Word8
+        .Word16 => .Word16
+        .Word32 => .Word32
+        .Word64 => .Word64
+    }
+}
+
+/// The digits of a number, least significant first.
+priv fn ToStg.limbs(t: ToStg, x: fhc.exact.core.Big) -> [u64] { t.s.limbs[x.from.to_u64()..x.from.to_u64() + x.len.to_u64()] }
+
+/// A number that a literal of a machine type can have.
+priv fn ToStg.int(t: ToStg, x: fhc.exact.core.Big) -> fhc.exact.Int {
+    let limbs = t.limbs(x)
+    let value = fhc.exact.Int { lo: if limbs.len() > 0 { limbs[0] } else { 0 }, hi: if limbs.len() > 1 { limbs[1] } else { 0 } }
+    if x.negative { value.neg() } else { value }
+}

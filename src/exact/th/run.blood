@@ -1,0 +1,310 @@
+/// Running splices. The splice's expression has the type `Q Exp`, `Q Pat`, `Q Type` or `Q [Dec]`. It becomes the object file of a module that has nothing else,
+/// and a process runs that and sends back the code (`SpliceHost`). GHC runs the same expression in its interpreter.
+///
+/// A splice that fails, reports an error or asks for something that isn't ported is no error here: then GHC has to compile the module. Its warnings are among
+/// the module's.
+///
+/// Ported from GHC.Rename.Splice (`runRnSplice`), GHC.Tc.Gen.Splice (`runMeta'`) and GHC.Driver.Main (`hscCompileCoreExpr'`).
+namespace fhc.exact.core
+
+// What the process is told about the type of a splice.
+const RUNS_EXP: u8 = 0
+const RUNS_PAT: u8 = 1
+const RUNS_TYPE: u8 = 2
+const RUNS_DECS: u8 = 3
+/// The value of an annotation
+const RUNS_ANNOTATION: u8 = 4
+
+/// The first bytes of the messages with a splice to run, and with a splice whose finalizers are to run.
+priv const RUN: u8 = 6
+priv const RUN_FINALIZERS: u8 = 7
+
+/// The first byte of a message with a splice's result. Other messages are questions.
+priv const RESULT: u8 = 1
+
+/// The middle of `runRnSplice`: type checks an expression of the type that belongs to `flavour`, runs it, and turns what it gives into parsed code.
+pub fn Tc.run_splice(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice, e: HsExpr) -> Spliced needs { SpliceHost } fails { Stop } {
+    let (runs, key) = match flavour {
+        .UntypedExpSplice => (RUNS_EXP, fhc.exact.builtin.EXP_Q_TYCON_KEY)
+        .UntypedPatSplice => (RUNS_PAT, fhc.exact.builtin.PAT_Q_TYCON_KEY)
+        .UntypedTypeSplice => (RUNS_TYPE, fhc.exact.builtin.TYPE_Q_TYCON_KEY)
+        .UntypedDeclSplice => (RUNS_DECS, fhc.exact.builtin.DECS_Q_TYCON_KEY)
+    }
+    let ty = tc.tc_meta_ty(key)
+    let q = tc.check_splice(e, ty)?
+    let c = tc.run_meta(runs, q)?
+    let out: Spliced = match flavour {
+        .UntypedExpSplice => .Expr { e: tc.cvt_exp(mut c)? }
+        .UntypedPatSplice => .Pat { pat: tc.cvt_pat(mut c)? }
+        .UntypedTypeSplice => .Type { ty: tc.cvt_type(mut c)? }
+        .UntypedDeclSplice => {
+            let decls = tc.cvt_decs(mut c)?
+            .Decls { decls: tc.s.hs.list(decls[..]) }
+        }
+    }
+    tc.end_splice(mut c.i, if flavour is .UntypedDeclSplice { HsSplice {} } else { splice })?
+    out
+}
+
+/// `zonkTopLExpr =<< tcTopSpliceExpr Untyped (tcCheckPolyExpr e ty)`
+priv fn Tc.check_splice(mut tc: Tc, e: HsExpr, ty: Ty) -> HsExpr needs { SpliceHost } fails { Stop } {
+    let aside = tc.begin_top_zonk()
+    let q = tc.tc_top_splice_expr(false, e, ty)?
+    tc.end_top_zonk(move aside)?
+    q
+}
+
+/// What of the module's own code waits for the zonk at its end, while a splice is checked and zonked.
+struct TopZonk { mark: ZonkMark, unread: Vec<Unread>, placed: u64, reps: Vec<HsExpr>, rules: Vec<u64> }
+
+fn Tc.begin_top_zonk(mut tc: Tc) -> TopZonk {
+    let (unread, reps, rules) = (std.mem.take(mut tc.unread), std.mem.take(mut tc.unread_reps), std.mem.take(mut tc.rule_vars))
+    let placed = tc.unread_placed
+    tc.unread_placed = 0
+    TopZonk { mark: tc.s.zonk_mark(), unread: move unread, placed, reps: move reps, rules: move rules }
+}
+
+/// `zonkTopLExpr`, for all that was made since `begin_top_zonk`
+fn Tc.end_top_zonk(mut tc: Tc, move z: TopZonk) needs { SpliceHost } fails { Stop } {
+    let TopZonk { mark, unread, placed, reps, rules } = move z
+    tc.run_typed_splices(mark)?
+    tc.zonk_top(mark)?
+    tc.unread = move unread
+    tc.unread_placed = placed
+    tc.unread_reps = move reps
+    tc.rule_vars = move rules
+}
+
+/// `runMeta'`: runs a checked expression. Gives the message with the code, which the caller converts and then ends with `end_splice`.
+fn Tc.run_meta(mut tc: Tc, runs: u8, e: HsExpr) -> ThCode needs { SpliceHost } fails { Stop } {
+    let span = tc.s.hs.expr_span(e)
+    let code = tc.prepare_meta(e)?
+    let i = tc.send_meta(runs, span, code)?
+    let origin: Origin = if tc.gbl.th_splice_warnings { .Source } else { .Generated { check: .SkipPmc } }
+    ThCode.new(move i, span, origin)
+}
+
+/// Compiles a checked expression, and notes which code it needs.
+fn Tc.prepare_meta(mut tc: Tc, e: HsExpr) -> SpliceObject needs { SpliceHost } fails { Stop } {
+    tc.gbl.th_splice_used = true
+    let core = tc.ds_splice(e)?
+    let code = tc.compile_splice(core)?
+    if !tc.th.counting {
+        tc.th.needed.start(SpliceHost.units() catch { NoSplice { why } => fail tc.lacks(why) })
+        tc.th.counting = true
+    }
+    tc.note_needed(code.mentioned)?
+    code
+}
+
+/// Has a process run it. Gives the message with the result.
+fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject) -> fhc.th.In needs { SpliceHost } fails { Stop } {
+    if !tc.th.begun { tc.begin_splices(span)? }
+    let at = tc.s.spans[span.id.to_u64()]
+    let o = fhc.th.Out.new()
+    o.byte(RUN)
+    let _ = o.fixed(tc.next_unique())
+    o.byte(runs)
+    o.text(tc.s.names.text_of(at.file.id))
+    for n in [at.line, at.col, at.end_line, at.end_col] { o.number(n.to_u64()) }
+    o.string(code.symbol)
+    o.text(code.object)
+    let i = tc.converse(mut o)?
+    if i.byte() != 0 { fail tc.failed_splice(mut i) }
+    i
+}
+
+/// `initDsTc (dsLExpr e)`: the desugarer takes its unique numbers from the type checker.
+priv fn Tc.ds_splice(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
+    tc.start_pmc()
+    let tag = tc.ds.tag
+    tc.ds.tag = 'a'
+    let core = tc.ds_expr(e)?
+    tc.ds.tag = tag
+    tc.still_fine()?
+    core
+}
+
+/// GHC would have panicked, or something isn't ported.
+fn Tc.still_fine(tc: Tc) fails { Stop } { if tc.s.refused != "" { fail tc.lacks("in a splice: ${tc.s.refused}") } }
+
+/// An expression as an object file.
+struct SpliceObject {
+    /// As the desugarer made it
+    core: Expr
+    object: Vec<u8>
+    /// The symbol of its value
+    symbol: str
+    /// The modules of all the things that it mentions, but for those that the compiler knows without reading an interface file
+    mentioned: Vec<ModId>
+}
+
+/// `hscCompileCoreExpr'`. Every splice has the same module and the same symbol: the process forgets them once it has the value.
+fn Tc.compile_splice(mut tc: Tc, e: Expr) -> SpliceObject fails { Stop } {
+    let m = tc.s.known_module("fhc-splice", "S")
+    let simple = tc.s.simplify_expr(tc.gbl.module_, tc.ds.flags, e)
+    tc.still_fine()?
+    // GHC calls it `BCO_toplevel`, and its place among the names is taken.
+    let name = NameId { id: tc.s.names.add(fhc.exact.Name { unique: tc.s.uniques.next('I'), module_: m.id, occ: tc.s.intern("x").id, space: .Var, sort: .External }) }
+    let v = tc.s.mk_exported_local_id(.Vanilla, name, tc.s.expr_type(simple))
+    let tidied = tc.s.tidy_expr(TidyEnv {}, simple)
+    fhc.exact.backend.open_config_files(mut tc.s, tc.gbl.module_.id)
+    let value = fhc.exact.tostg.core_prep_expr(mut tc.s, tidied)
+    // `StgBcPrep` keeps its supply in a strict field.
+    let _ = tc.s.uniques.next('g')
+    tc.still_fine()?
+    let prepared = [tc.s.non_rec(v, value)]
+    let mentioned = tc.s.mentioned_modules(prepared, m)
+    let object = fhc.exact.backend.compile_for_splice(mut tc.s, m.id, prepared, fhc.exact.stg.Options { ext_dyn_refs: true }) catch {
+        fhc.exact.backend.Refused { why } => fail tc.lacks("in a splice: $why")
+    }
+    SpliceObject { core: e, object: move object, symbol: "fhczmsplice_S_x_closure", mentioned: move mentioned }
+}
+
+/// The modules of the external names that are free in `bcoFreeNames`, each once, without those of `me`.
+priv fn Store.mentioned_modules(s: Store, binds: [Bind], me: ModId) -> Vec<ModId> {
+    let out: Vec<ModId> = []
+    let todo: Vec<Expr> = []
+    for b in binds { for p in s.pairs_of(b) {
+        todo.push(p.rhs)
+        while todo.try_pop() is .Some(e) {
+            match s.expr(e) {
+                .Var { v } => {
+                    let name = s.names.names[s.var_name(v).id.to_u64()]
+                    let m = ModId { id: name.module_ }
+                    if name.sort is .External && m != me && !out.contains(m) { out.push(m) }
+                }
+                .App { fun, arg } => {
+                    todo.push(arg)
+                    todo.push(fun)
+                }
+                .Lam { body, .. } => todo.push(body)
+                .Let { bind, body } => {
+                    todo.push(body)
+                    let pairs = s.pairs_of(bind)
+                    for i in 0..pairs.len() { todo.push(pairs[pairs.len() - 1 - i].rhs) }
+                }
+                .Case { scrut, alts, .. } => {
+                    for i in 0..alts.len { todo.push(s.alts[(alts.from + alts.len - 1 - i).to_u64()].rhs) }
+                    todo.push(scrut)
+                }
+                .Cast { e: x, .. } | .Tick { e: x, .. } => todo.push(x)
+                .Missing | .Lit { .. } | .Type { .. } | .Coercion { .. } => {}
+            }
+        }
+    } }
+    out
+}
+
+/// Tells the host which module this is.
+priv fn Tc.begin_splices(mut tc: Tc, at: Span) needs { SpliceHost } fails { Stop } {
+    let me = tc.s.names.modules[tc.gbl.module_.id.to_u64()]
+    let m = SpliceModule {
+        unit: std.text.from_utf8_lossy(tc.s.names.text_of(me.unit)), name: std.text.from_utf8_lossy(tc.s.names.text_of(me.name))
+        file: std.text.from_utf8_lossy(tc.s.names.text_of(tc.s.spans[at.id.to_u64()].file.id)), exts: tc.gbl.exts.ghc_places()
+    }
+    SpliceHost.begin(m) catch { NoSplice { why } => fail tc.lacks(why) }
+    tc.th.begun = true
+}
+
+/// The key that the next new name gets, with its tag. The process makes new names too, and then says what is next.
+priv fn Tc.next_unique(tc: Tc) -> u64 { fhc.exact.make_unique('a', tc.s.uniques.counter + 1) }
+
+priv fn Tc.set_next_unique(mut tc: Tc, next: u64) fails { Stop } {
+    let n = fhc.exact.unique_key(next)
+    if n <= tc.s.uniques.counter { fail tc.broken_th() }
+    tc.s.uniques.counter = n - 1
+}
+
+/// Sends a message and answers questions until the result is there.
+priv fn Tc.converse(mut tc: Tc, mut o: fhc.th.Out) -> fhc.th.In needs { SpliceHost } fails { Stop } {
+    loop {
+        let i = SpliceHost.ask(o.finish()) catch { NoSplice { why } => fail tc.lacks(why) }
+        let what = i.byte()
+        let question = if what == RESULT { 0 } else { i.byte() }
+        tc.set_next_unique(i.fixed())?
+        if what == RESULT { return i }
+        // One number says which of several splices asks.
+        let _ = i.number()
+        o = fhc.th.Out.new()
+        let next = o.fixed(0)
+        let end = o.end()
+        o.byte(0)
+        tc.th_answer(question, move i, mut o) catch { e => {
+            // The splice can go on after an error (`recover`), but not without something that we lack.
+            o = fhc.th.Out.new()
+            next = o.fixed(0)
+            o.byte(1)
+            o.string(if e.error { e.why } else { "" })
+        } }
+        if tc.s.refused != "" { fail tc.lacks("in an answer for a splice: ${tc.s.refused}") }
+        o.put_fixed(next, tc.next_unique())
+    }
+}
+
+/// Why a splice has no result.
+priv fn Tc.failed_splice(tc: Tc, mut i: fhc.th.In) -> Stop { if i.count() > 0 { tc.lacks("a splice that fails: ${i.note().text}") } else { tc.lacks("a splice that fails") } }
+
+/// What comes after the code of a splice (`trailer` in helper/Splice.hs). `waits` is an untyped splice whose result has yet to be type checked.
+fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice) needs { SpliceHost } fails { Stop } {
+    if i.short { fail tc.broken_th() }
+    // What isn't an error is a warning that can't be turned off.
+    for _ in 0..i.count() {
+        let n = i.note()
+        if n.is_error { fail tc.lacks("a splice that reports an error: ${n.text}") }
+        tc.warn("", tc.lcl.span)
+    }
+    if i.count() > 0 { fail tc.lacks("a splice that uses addTopDecls") }
+    let files = i.texts()
+    let lacking = i.texts()
+    if lacking.len() > 0 { fail tc.lacks("a splice that uses ${lacking[0]}") }
+    let loaded = i.texts()
+    tc.th.needed.note_loose(loaded)
+    if i.number() > 0 {
+        if waits.id == 0 { tc.th.finalizers.push(ThFinalizers { env: tc.lcl, splice: tc.th.finalized }) } else { tc.th.unchecked.insert(waits.id, tc.th.finalized) }
+        tc.th.finalized += 1
+    }
+    let printed = i.text()
+    if i.short { fail tc.broken_th() }
+    if files.len() > 0 {
+        files.reverse()
+        for f in tc.th.files { files.push(f.clone()) }
+        tc.th.files = move files
+    }
+    if printed != "" { tc.th.printed = "${tc.th.printed}$printed" }
+}
+
+/// `addModFinalizersWithLclEnv`, where the type checker meets what an untyped splice has become: its finalizers can ask for the types of local variables.
+pub fn Tc.add_finalizers(mut tc: Tc, splice: HsSplice) {
+    if tc.th.unchecked.remove(splice.id) is .Some(number) { tc.th.finalizers.push(ThFinalizers { env: tc.lcl, splice: number }) }
+}
+
+/// `run_th_modfinalizers`: runs what splices have left for the end of the module, the newest first; `from` is where the module starts.
+pub fn Tc.run_finalizers(mut tc: Tc, from: ZonkMark) needs { SpliceHost } fails { Stop } {
+    while !tc.th.finalizers.is_empty() {
+        tc.zonk_since(from)
+        let all = std.mem.take(mut tc.th.finalizers)
+        let outer = tc.lcl
+        tc.th.after_all = .Some(outer)
+        for k in 0..all.len() {
+            let f = all[all.len() - 1 - k]
+            tc.lcl = f.env
+            let at = tc.s.spans[f.env.span.id.to_u64()]
+            let o = fhc.th.Out.new()
+            o.byte(RUN_FINALIZERS)
+            let _ = o.fixed(tc.next_unique())
+            o.text(tc.s.names.text_of(at.file.id))
+            for n in [at.line, at.col, at.end_line, at.end_col] { o.number(n.to_u64()) }
+            o.number(f.splice.to_u64())
+            let i = tc.converse(mut o)?
+            if i.byte() != 0 { fail tc.failed_splice(mut i) }
+            tc.end_splice(mut i, HsSplice {})?
+        }
+        tc.lcl = outer
+        tc.th.after_all = .None
+        // GHC goes through all steps for declarations, although there are none.
+        let lie = tc.tc_rn_groups(tc.s.hs.list([]))?
+        let evs = tc.simplify_top(lie)?
+        tc.add_top_ev_binds(tc.s.hs.bag_of(evs))
+    }
+}

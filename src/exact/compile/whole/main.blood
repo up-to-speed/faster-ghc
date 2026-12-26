@@ -1,0 +1,213 @@
+/// `whole BUILTIN ORDER [OPTIONS] [MODULE..]`: compiles the modules of a package from their sources, one after the other in one session as fhc's worker does, and
+/// compares the object and interface files with GHC's. Unlike `src/exact/compile/tool` it gets nothing else from GHC: no dumps, only the interface files of what
+/// a module imports.
+///
+/// ORDER is what `tools/whole.py` writes. Without a MODULE all are compiled; `X.hi-boot` is the `hs-boot` file of `X`. `--show N`: at most N differences of each
+/// interface. `--keep`: leaves our files next to GHC's, as `B.hi.ours` and `B.o.ours`, if they differ. `--opened`: prints which interface files were read, in order.
+/// `--events`: what was read of interface files, and at which unique number; `--stop N` crashes at the N-th of these events, `--stop-number N` where the unique
+/// number N is taken: a development build then shows what caused it. `--part I/N`: only every N-th module, from the I-th.
+namespace fhc.exact.core.wholetool
+
+@derive(std.Json)
+priv struct Order {
+    units: Vec<Unit>
+    /// The unit that is compiled comes last in `units`.
+    modules: Vec<Module>
+    options: Vec<str>
+    /// `ghcversion.h`, the macros for the versions of packages, and the directories with the C headers of packages
+    header: str
+    macros: str
+    dirs: Vec<str>
+    /// Where GHC's files are
+    place: str
+    /// The units that GHC has loaded before it runs an annotation, in its order
+    loads: Vec<Load> = []
+    /// The C compiler, its flags, the program that merges object files, and its flags
+    tools: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct Load { id: str, library: str, depends: Vec<str> }
+
+@derive(std.Json)
+priv struct Unit {
+    id: str
+    package: str
+    offers: Vec<fhc.exact.core.PackOffer>
+    depends: Vec<str>
+    /// Its modules and their interface files, unless it is the unit that is compiled
+    names: Vec<str>
+    files: Vec<str>
+}
+
+/// `needs` are places in `modules`: what it imports from its own package.
+@derive(std.Json)
+priv struct Module { name: str, boot: bool, source: str, needs: Vec<u64> }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: whole BUILTIN ORDER [--show N] [--keep] [--events] [--stop N] [--stop-number N] [--opened] [--part I/N] [MODULE..]")
+            return 2u8
+        }
+        let o: Order = std.json.decode(std.sys.Fs.read_text(args[1])?) catch { _ => {
+            std.sys.Stdio.eprintln("${args[1]} is damaged")
+            return 2u8
+        } }
+        let loads = [fhc.exact.core.SpliceUnit { id: x.id.clone(), library: x.library.clone(), depends: x.depends.clone() } for x in o.loads]
+        provide { fhc.exact.core.SpliceHost.Installed(loads) } { compile(args, o)? }
+    }
+}
+
+priv fn compile(args: Vec<str>, o: Order) -> u8 needs { fhc.exact.core.SpliceHost, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let how = fhc.exact.core.compiletool.Comparing {}
+    let trace = fhc.exact.core.SessionTrace {}
+    let opened = false
+    let only: Set<str> = Set.new()
+    let (part, parts) = (0u64, 1u64)
+    let i = 2u64
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--keep" => how.keep = true
+            "--events" => trace.on = true
+            "--opened" => opened = true
+            "--show" | "--stop" | "--stop-number" | "--part" => {
+                let value = if i < args.len() { args[i].clone() } else { "" }
+                i += 1
+                if a == "--part" {
+                    let numbers = [number(x) for x in value.split("/")]
+                    if numbers.len() == 2 && numbers[1] > 0 {
+                        part = numbers[0]
+                        parts = numbers[1]
+                    }
+                }
+                if a == "--show" { how.show = number(value) }
+                if a == "--stop" { trace.stop_at = number(value) }
+                if a == "--stop-number" { trace.stop_number = number(value) }
+            }
+            _ => { let _ = only.insert(a) }
+        }
+    }
+    let w = try { Whole.new(move std.sys.Fs.read(args[0])?, o)? } catch {
+        fhc.exact.core.NoSession { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 2u8
+        }
+        _ => ?
+    }
+    let t = fhc.exact.core.compiletool.Totals {}
+    for i in 0..o.modules.len() {
+        let m = o.modules[i]
+        let name = "${m.name}${if m.boot { ".hi-boot" } else { "" }}"
+        if only.len() > 0 && !only.contains(name) { continue }
+        if i % parts != part { continue }
+        let out: Vec<u8> = []
+        w.module_(o, i, how, trace, opened, mut t, mut out)?
+        if out.len() > 0 { std.sys.Stdio.write_out("== $name\n${std.text.from_utf8_lossy(out)}")? }
+    }
+    std.sys.Stdio.write_out(t.text())?
+    if t.good() { 0u8 } else { 1u8 }
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0 } }
+
+/// A session that has the interface files of all units. `files` are those of the package's own modules, by their places in `Order.modules`.
+priv struct Whole { session: fhc.exact.core.Session, files: Vec<Option<u32>> }
+
+priv fn Whole.new(move image: Vec<u8>, o: Order) -> Whole needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.core.NoSession } {
+    let session = fhc.exact.core.Session.new(move image, [], [])?
+    for u in o.units {
+        session.add_unit(fhc.exact.core.HomeUnit { id: u.id.clone(), package: u.package.clone(), modules: u.names.clone(), offers: u.offers.clone(), depends: u.depends.clone() })
+    }
+    for i in 0..o.units.len() {
+        for k in 0..o.units[i].files.len() { let _ = session.add_iface(i, o.units[i].names[k], std.sys.Fs.read(o.units[i].files[k])?) }
+    }
+    let files: Vec<Option<u32>> = []
+    for m in o.modules {
+        // A module that GHC didn't compile has none, and what imports it can't be compiled either.
+        files.push(match std.sys.Fs.read(iface_of(o, m)) catch { _ => [] } { b => if b.len() == 0 { .None } else { .Some(session.add_iface(o.units.len() - 1, m.name, b)) } })
+    }
+    Whole { session: move session, files: move files }
+}
+
+priv fn iface_of(o: Order, m: Module) -> str { "${o.place}/${m.name.replace(".", "/")}.hi${if m.boot { "-boot" } else { "" }}" }
+
+/// The interface files of the package's modules that a module reaches, and those of `hs-boot` files whose modules it reaches as well.
+priv fn Whole.reached(w: Whole, o: Order, from: u64) -> (Vec<u32>, Vec<u32>) {
+    let seen: Set<u64> = Set.new()
+    let left: Vec<u64> = [from]
+    let names: Set<str> = Set.new()
+    let order: Vec<u64> = []
+    while left.len() > 0 {
+        let i = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        for n in o.modules[i].needs {
+            if !seen.insert(n) { continue }
+            left.push(n)
+            order.push(n)
+            if !o.modules[n].boot { let _ = names.insert(o.modules[n].name.clone()) }
+        }
+    }
+    let (reached, boots) = (Vec.new<u32>(), Vec.new<u32>())
+    for n in order {
+        let m = o.modules[n]
+        if m.name == o.modules[from].name { continue }
+        if w.files[n] is .Some(file) { if m.boot && names.contains(m.name) { boots.push(file) } else { reached.push(file) } }
+    }
+    (move reached, move boots)
+}
+
+priv fn Whole.module_(
+    mut w: Whole, o: Order, i: u64, how: fhc.exact.core.compiletool.Comparing, trace: fhc.exact.core.SessionTrace, opened: bool,
+    mut t: fhc.exact.core.compiletool.Totals, mut out: Vec<u8>
+) needs { fhc.exact.core.SpliceHost, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let m = o.modules[i]
+    let self_boot: Vec<u8> = []
+    if !m.boot { for x in o.modules { if x.boot && x.name == m.name { self_boot = std.sys.Fs.read(iface_of(o, x)) catch { _ => [] } } } }
+    let source = fhc.exact.core.ModuleSource {
+        path: m.source.clone(), boot: m.boot, options: o.options.clone(), version_header: o.header.clone(), package_macros: o.macros.clone(), package_dirs: o.dirs.clone()
+    }
+    let (reached, boots) = w.reached(o, i)
+    let task = fhc.exact.core.SessionModule { unit: o.units.len() - 1, name: m.name.clone(), source, reached: move reached, boots: move boots, self_boot: move self_boot }
+    w.session.trace(trace)
+    let ended = try w.session.compile(task, std.sys.Fs.read(m.source)?, { _ => () })
+    for e in w.session.events() { out.push_str("  event $e\n") }
+    match move ended {
+        .Ok(x) => {
+            let made = move x
+            if opened { for x in made.opened { out.push_str("  opened $x\n") } }
+            if made.stub.source.len() > 0 {
+                let said = tools_of(o).join(mut made) catch {
+                    fhc.exact.core.NoStub { why } => {
+                        t.failed += 1
+                        out.push_str("  $why\n")
+                        return
+                    }
+                    _ => ?
+                }
+                if said != "" { out.push_str("  the C compiler: $said\n") }
+            }
+            let store = fhc.exact.core.Store.new()
+            fhc.exact.core.compiletool.compare_iface(mut store, iface_of(o, m), made.iface, how, mut t, mut out)?
+            if m.boot { return }
+            let file = "${o.place}/${m.name.replace(".", "/")}"
+            fhc.exact.core.compiletool.compare_object("$file.o", made.object, how, mut t, mut out)?
+            fhc.exact.core.compiletool.compare_header("${file}_stub.h", made.stub.header, how, mut t, mut out)
+        }
+        .Err(fhc.exact.core.NotCompiled { stage, why, line, col, error, .. }) => {
+            if error { t.refused += 1 } else { t.lacking += 1 }
+            out.push_str("  ${if error { "refused" } else { "not ported" }} by the $stage: $line:$col: $why\n")
+        }
+    }
+}
+
+priv fn tools_of(o: Order) -> fhc.exact.core.StubTools {
+    if o.tools.len() < 4 { return fhc.exact.core.StubTools { cc: "cc", cc_flags: [], merge: "ld", merge_flags: ["-r"] } }
+    fhc.exact.core.StubTools {
+        cc: o.tools[0].clone(), cc_flags: [w.clone() for w in o.tools[1].split_whitespace()], merge: o.tools[2].clone(), merge_flags: [w.clone() for w in o.tools[3].split_whitespace()]
+    }
+}

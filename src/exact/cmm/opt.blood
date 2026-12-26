@@ -1,0 +1,323 @@
+/// Constant folding for Cmm.
+///
+/// Ported from GHC.Cmm.Opt. The rules are tried in GHC's order, and an expression that no rule
+/// matches stays as it is. Left out: the rules for x86 and for the PIC base register, which
+/// arm64 code never uses.
+namespace fhc.exact.cmm
+
+/// `cmmMachOpFold`: `op` applied to its arguments, simplified.
+pub fn Group.mach_op_fold(mut g: Group, op: MachOp, args: [u32]) -> u32 {
+    let folded = g.fold(op, args)
+    if folded != 0 { return folded }
+    let list = g.list(args)
+    g.expr(.MachOp { op, args: list })
+}
+
+/// `cmmMachOpFoldM`: what `op` applied to its arguments simplifies to, or 0 when no rule applies.
+pub fn Group.fold(mut g: Group, op: MachOp, args: [u32]) -> u32 {
+    match args.len() {
+        1 => g.fold_unary(op, args[0])
+        2 => g.fold_binary(op, args[0], args[1])
+        _ => 0
+    }
+}
+
+/// The number behind an integer literal.
+fn Group.int_of(g: Group, e: u32) -> Option<fhc.exact.Int> {
+    if g.at(e) is .Lit { lit: .Int { value, .. } } { .Some(value) } else { .None }
+}
+
+fn Group.is_lit(g: Group, e: u32) -> bool { g.at(e) is .Lit { .. } }
+
+fn Group.int(mut g: Group, value: fhc.exact.Int, width: Width) -> u32 { g.expr(.Lit { lit: .Int { value, width } }) }
+
+fn Group.fold_unary(mut g: Group, op: MachOp, x: u32) -> u32 {
+    if g.int_of(x) is .Some(value) {
+        let width: Width = if g.at(x) is .Lit { lit: .Int { width: w, .. } } { w } else { .W64 }
+        return match op {
+            .SNeg { .. } => g.int(value.neg(), width)
+            .Not { .. } => g.int(fhc.exact.Int { lo: ~value.lo, hi: ~value.hi }, width)
+            .SFConv { to, .. } => g.float_of_int(value, to)
+            .SSConv { from, to } => g.int(value.narrow_s(from.bits()), to)
+            .UUConv { from, to } => g.int(value.narrow_u(from.bits()), to)
+            .XXConv { from, to } => g.int(value.narrow_s(from.bits()), to)
+            // GHC panics.
+            _ => 0
+        }
+    }
+    let same = match op {
+        .SSConv { from, to } | .UUConv { from, to } | .XXConv { from, to } => from == to
+        _ => false
+    }
+    if same { return x }
+    // Two conversions between integers in a row.
+    if g.at(x) is .MachOp { op: inner, args } {
+        let y = g.items(args)[0]
+        if int_conversion(inner) is .Some((rep1, rep2, signed1)) {
+            if int_conversion(op) is .Some((_, rep3, signed2)) {
+                let conv: MachOp = if signed1 { .SSConv { from: rep1, to: rep3 } } else { .UUConv { from: rep1, to: rep3 } }
+                if rep1 < rep2 && rep1 == rep3 { return y }
+                if rep1 < rep2 && rep2 > rep3 { return g.mach_op_fold(conv, [y]) }
+                if rep1 < rep2 && rep2 < rep3 && signed1 == signed2 { return g.mach_op_fold(conv, [y]) }
+                if rep1 > rep2 && rep2 > rep3 { return g.mach_op_fold(.UUConv { from: rep1, to: rep3 }, [y]) }
+            }
+        }
+    }
+    0
+}
+
+/// `isIntConversion`
+fn int_conversion(op: MachOp) -> Option<(Width, Width, bool)> {
+    match op {
+        .UUConv { from, to } => .Some((from, to, false))
+        .SSConv { from, to } => .Some((from, to, true))
+        _ => .None
+    }
+}
+
+/// `CmmFloat (fromInteger x) to`
+fn Group.float_of_int(mut g: Group, value: fhc.exact.Int, to: Width) -> u32 {
+    let (m, up) = leading_bits(if value.is_negative() { value.neg() } else { value })
+    let scale = std.f64.from_bits((1023 + up.to_u64()) << 52)
+    let bits = 0u64
+    if to == .W32 {
+        let x = m.to_f32() * scale.to_f32()
+        bits = (if value.is_negative() { -x } else { x }).to_bits().to_u64()
+    } else {
+        let x = m.to_f64() * scale
+        bits = (if value.is_negative() { -x } else { x }).to_bits()
+    }
+    g.expr(.Lit { lit: .Float { bits, zero: value.is_zero(), width: to } })
+}
+
+/// `(m, up)` such that `m * 2^up` rounds to the same float as `x`: when something is lost, the last bit of `m`
+/// says so.
+fn leading_bits(x: fhc.exact.Int) -> (u64, u32) {
+    if x.hi == 0 { return (x.lo, 0) }
+    let up = 64 - x.hi.leading_zeros().to_u32()
+    let m = x.shr(up)
+    let back = m.shl(up)
+    (if back == x { m.lo } else { m.lo | 1 }, up)
+}
+
+fn Group.fold_binary(mut g: Group, op: MachOp, x: u32, y: u32) -> u32 {
+    let of_x = g.int_of(x)
+    let of_y = g.int_of(y)
+
+    if of_y is .Some(shift) {
+        let width: Option<Width> = match op {
+            .Shl { w } | .UShr { w } | .SShr { w } => .Some(w)
+            _ => .None
+        }
+        if width is .Some(w) {
+            if fhc.exact.Int.of_u64(w.bits().to_u64()).le(shift) { return g.int(fhc.exact.Int {}, w) }
+        }
+    }
+
+    if of_x is .Some(a) {
+        if of_y is .Some(b) {
+            let width: Width = if g.at(x) is .Lit { lit: .Int { width: w, .. } } { w } else { .W64 }
+            return g.fold_ints(op, a, b, width.bits())
+        }
+    }
+
+    if g.is_lit(x) && !g.is_lit(y) && op.is_commutable() { return g.mach_op_fold(op, [y, x]) }
+
+    if g.at(x) is .MachOp { op: inner, args } {
+        if args.len == 2 {
+            let (arg1, arg2) = (g.items(args)[0], g.items(args)[1])
+            let free = !g.is_lit(arg1)
+            let associates = (inner is .Add { .. } && op is .Sub { .. }) || (inner == op && inner.is_associative())
+            if associates && free {
+                let rest = g.mach_op_fold(op, [arg2, y])
+                return g.mach_op_fold(inner, [arg1, rest])
+            }
+            if op is .Add { .. } && inner is .Sub { .. } && free {
+                let rest = g.mach_op_fold(inner, [y, arg2])
+                return g.mach_op_fold(op, [arg1, rest])
+            }
+        }
+    }
+
+    let is_add = op is .Add { .. }
+    let is_sub = op is .Sub { .. }
+    if is_add || is_sub {
+        if g.at(y) is .Lit { lit: .Int { value, width } } {
+            let by = value.narrow_s(width.bits()).to_i64()
+            let moved = if is_add { by } else { wrapping_neg(by) }
+            match g.at(x) {
+                .Reg { reg } => return g.expr(cmm_reg_off(reg, moved))
+                .RegOff { reg, offset } => return g.expr(cmm_reg_off(reg, wrapping_add(offset, moved)))
+                .Lit { lit } => {
+                    let u = value.narrow_u(width.bits()).to_i64()
+                    let up = if is_add { u } else { wrapping_neg(u) }
+                    return g.expr(.Lit { lit: cmm_offset_lit(lit, up) })
+                }
+                _ => {}
+            }
+        }
+        if is_add {
+            if g.at(x) is .Lit { lit: .Int { value, width } } {
+                if g.at(y) is .Lit { lit } {
+                    return g.expr(.Lit { lit: cmm_offset_lit(lit, value.narrow_u(width.bits()).to_i64()) })
+                }
+            }
+        }
+    }
+
+    if of_y is .Some(n) {
+        let rep: Width = if g.at(y) is .Lit { lit: .Int { width, .. } } { width } else { .W64 }
+        if n.is_zero() { return g.fold_with_zero(op, x, y) }
+        if n == (fhc.exact.Int { lo: 1, hi: 0 }) { return g.fold_with_one(op, x, rep) }
+        return g.fold_with_power(op, x, n)
+    }
+    0
+}
+
+@overflow(wrap)
+fn wrapping_neg(x: i64) -> i64 { -x }
+
+@overflow(wrap)
+fn wrapping_add(x: i64, y: i64) -> i64 { x + y }
+
+/// An operator on two integers. `bits` is the width of the first.
+fn Group.fold_ints(mut g: Group, op: MachOp, x: fhc.exact.Int, y: fhc.exact.Int, bits: u32) -> u32 {
+    let (xu, yu) = (x.narrow_u(bits), y.narrow_u(bits))
+    let (xs, ys) = (x.narrow_s(bits), y.narrow_s(bits))
+    match op {
+        .Eq { .. } => g.truth(xu == yu)
+        .Ne { .. } => g.truth(xu != yu)
+        .UGt { .. } => g.truth(yu.lt(xu))
+        .UGe { .. } => g.truth(yu.le(xu))
+        .ULt { .. } => g.truth(xu.lt(yu))
+        .ULe { .. } => g.truth(xu.le(yu))
+        .SGt { .. } => g.truth(ys.lt(xs))
+        .SGe { .. } => g.truth(ys.le(xs))
+        .SLt { .. } => g.truth(xs.lt(ys))
+        .SLe { .. } => g.truth(xs.le(ys))
+        .Add { w } => g.int(x.add(y), w)
+        .Sub { w } => g.int(x.sub(y), w)
+        .Mul { w } => g.int(x.mul(y), w)
+        .UQuot { w } => if y.is_zero() || yu.is_zero() { 0 } else { g.int(fhc.exact.Int.of_u64(xu.lo / yu.lo), w) }
+        .URem { w } => if y.is_zero() || yu.is_zero() { 0 } else { g.int(fhc.exact.Int.of_u64(xu.lo % yu.lo), w) }
+        .SQuot { w } => {
+            if y.is_zero() || ys.is_zero() { return 0 }
+            // -2^63 / -1 does not fit 64 bits.
+            if ys == fhc.exact.Int.of_i64(-1) { return g.int(xs.neg(), w) }
+            g.int(fhc.exact.Int.of_i64(xs.to_i64() / ys.to_i64()), w)
+        }
+        .SRem { w } => {
+            if y.is_zero() || ys.is_zero() { return 0 }
+            if ys == fhc.exact.Int.of_i64(-1) { return g.int(fhc.exact.Int {}, w) }
+            g.int(fhc.exact.Int.of_i64(xs.to_i64() % ys.to_i64()), w)
+        }
+        .And { w } => g.int(fhc.exact.Int { lo: x.lo & y.lo, hi: x.hi & y.hi }, w)
+        .Or { w } => g.int(fhc.exact.Int { lo: x.lo | y.lo, hi: x.hi | y.hi }, w)
+        .Xor { w } => g.int(fhc.exact.Int { lo: x.lo ^ y.lo, hi: x.hi ^ y.hi }, w)
+        // A negative count is too much for GHC unless there is nothing to shift.
+        .Shl { w } => if y.lo < 64 { g.int(x.shl(y.lo.to_u32()), w) } else if x.is_zero() { g.int(x, w) } else { 0 }
+        .UShr { w } => g.int(shifted_right(xu, y.lo), w)
+        .SShr { w } => g.int(shifted_right(xs, y.lo), w)
+        _ => 0
+    }
+}
+
+/// `shiftR` for `Integer`. The rule for counts from 64 on has already been tried, so a big `by` stands for
+/// a negative count; that shifts a number of one word by the count modulo 64, and leaves nothing of a bigger one.
+fn shifted_right(x: fhc.exact.Int, by: u64) -> fhc.exact.Int {
+    if by >= 64 && !x.fits_i64() { return fhc.exact.Int {} }
+    x.shr((by & 63).to_u32())
+}
+
+/// The word GHC uses for a comparison known at compile time.
+fn Group.truth(mut g: Group, yes: bool) -> u32 { g.int(fhc.exact.Int { lo: if yes { 1 } else { 0 }, hi: 0 }, .W64) }
+
+fn Group.is_comparison(g: Group, e: u32) -> bool {
+    if g.at(e) is .MachOp { op, .. } { op.is_comparison() } else { false }
+}
+
+/// `maybeInvertCmmExpr`; 0 when `e` can't be inverted.
+fn Group.inverted(mut g: Group, e: u32) -> u32 {
+    if g.at(e) is .MachOp { op, args } {
+        if op.invert_comparison() is .Some(other) { return g.expr(.MachOp { op: other, args }) }
+    }
+    0
+}
+
+fn Group.fold_with_zero(mut g: Group, op: MachOp, x: u32, zero: u32) -> u32 {
+    match op {
+        .Add { .. } | .Sub { .. } | .Or { .. } | .Xor { .. } | .Shl { .. } | .SShr { .. } | .UShr { .. } => x
+        .Mul { .. } | .And { .. } => zero
+        .Ne { .. } | .UGt { .. } | .SGt { .. } => if g.is_comparison(x) { x } else { 0 }
+        .Eq { .. } | .ULe { .. } | .SLe { .. } => g.inverted(x)
+        .ULt { .. } | .SLt { .. } => if g.is_comparison(x) { g.truth(false) } else { 0 }
+        .UGe { .. } | .SGe { .. } => if g.is_comparison(x) { g.truth(true) } else { 0 }
+        _ => 0
+    }
+}
+
+fn Group.fold_with_one(mut g: Group, op: MachOp, x: u32, rep: Width) -> u32 {
+    match op {
+        .Mul { .. } | .SQuot { .. } | .UQuot { .. } => x
+        .SRem { .. } | .URem { .. } => g.int(fhc.exact.Int {}, rep)
+        .Ne { .. } | .ULt { .. } | .SLt { .. } => g.inverted(x)
+        .Eq { .. } | .UGe { .. } | .SGe { .. } => if g.is_comparison(x) { x } else { 0 }
+        .UGt { .. } | .SGt { .. } => if g.is_comparison(x) { g.truth(false) } else { 0 }
+        .ULe { .. } | .SLe { .. } => if g.is_comparison(x) { g.truth(true) } else { 0 }
+        _ => 0
+    }
+}
+
+/// Multiplications and divisions by a power of two.
+fn Group.fold_with_power(mut g: Group, op: MachOp, x: u32, n: fhc.exact.Int) -> u32 {
+    let p = exact_log2(n)
+    if p < 0 { return 0 }
+    let by = fhc.exact.Int.of_i64(p)
+    match op {
+        .Mul { w } => {
+            let k = g.int(by, .W64)
+            g.mach_op_fold(.Shl { w }, [x, k])
+        }
+        .UQuot { w } => {
+            let k = g.int(by, .W64)
+            g.mach_op_fold(.UShr { w }, [x, k])
+        }
+        .URem { w } => {
+            let k = g.int(n.sub(fhc.exact.Int { lo: 1, hi: 0 }), w)
+            g.mach_op_fold(.And { w }, [x, k])
+        }
+        .SQuot { w } => {
+            if !(g.at(x) is .Reg { .. }) { return 0 }
+            let rounded = g.rounded_towards_zero(x, n, p, w)
+            let k = g.int(by, .W64)
+            g.mach_op_fold(.SShr { w }, [rounded, k])
+        }
+        .SRem { w } => {
+            if !(g.at(x) is .Reg { .. }) { return 0 }
+            let rounded = g.rounded_towards_zero(x, n, p, w)
+            let mask = g.int(n.neg(), w)
+            let whole = g.mach_op_fold(.And { w }, [rounded, mask])
+            g.mach_op_fold(.Sub { w }, [x, whole])
+        }
+        _ => 0
+    }
+}
+
+/// `signedQuotRemHelper`: `x`, plus `n - 1` if it is negative.
+fn Group.rounded_towards_zero(mut g: Group, x: u32, n: fhc.exact.Int, p: i64, w: Width) -> u32 {
+    let sign_bit = g.int(fhc.exact.Int.of_i64(w.bits().to_i64() - 1), .W64)
+    let x1 = g.op2(if p == 1 { .UShr { w } } else { .SShr { w } }, x, sign_bit)
+    if p == 1 { return g.op2(.Add { w }, x, x1) }
+    let mask = g.int(n.sub(fhc.exact.Int { lo: 1, hi: 0 }), w)
+    let x2 = g.op2(.And { w }, x1, mask)
+    g.op2(.Add { w }, x, x2)
+}
+
+/// `exactLog2`: -1 unless `n` is a power of two below 2^31.
+fn exact_log2(n: fhc.exact.Int) -> i64 {
+    if n.is_negative() || n.is_zero() || n.hi != 0 || n.lo > 0x7FFF_FFFF { return -1 }
+    if n.lo & (n.lo - 1) != 0 { return -1 }
+    let p = 0
+    while (n.lo >> p.to_u64()) != 1 { p += 1 }
+    p
+}

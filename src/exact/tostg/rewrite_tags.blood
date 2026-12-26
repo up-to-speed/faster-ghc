@@ -1,0 +1,212 @@
+/// Puts to use what tag inference found: notes at variables that they are tagged, and evaluates others where a constructor or a function
+/// wants tagged ones.
+///
+/// Ported from GHC.Stg.InferTags.Rewrite.
+namespace fhc.exact.tostg
+
+@derive(Copy)
+priv enum RewriteStep { Expr { e: u32 }, Rhs { item: u32 } }
+
+/// `rewriteTopBinds`
+pub fn ToStg.rewrite_tags(mut t: ToStg) {
+    t.tags.us = t.s.uniques.supply('t')
+    let steps: Vec<RewriteStep> = []
+    for top in t.m.tops.clone() {
+        match top {
+            .String { .. } => {}
+            .Bind { bind } => {
+                t.push_items(mut steps, bind)
+                while steps.len() > 0 {
+                    let step = steps[steps.len() - 1]
+                    steps.truncate(steps.len() - 1)
+                    match step {
+                        .Expr { e } => t.rewrite_expr(mut steps, e)
+                        .Rhs { item } => t.rewrite_rhs(mut steps, item)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ToStg.push_items(t: ToStg, mut steps: Vec<RewriteStep>, bind: u32) {
+    let l = t.m.binds[bind.to_u64()].items
+    for i in 0..l.len { steps.push(.Rhs(l.from + l.len - 1 - i)) }
+}
+
+/// `rewriteRhs`
+priv fn ToStg.rewrite_rhs(mut t: ToStg, mut steps: Vec<RewriteStep>, item: u32) {
+    match t.m.rhss[item.to_u64()].rhs {
+        .Closure { params, body, .. } => {
+            t.bind_params(t.m.rhss[item.to_u64()].var, params)
+            steps.push(.Expr(body))
+        }
+        .Con { con, args } => {
+            t.look_at_args(args)
+            let untagged = t.untagged_fields(con, args)
+            if untagged.len() == 0 { return }
+            let body = t.m.add(.Missing)
+            let inner = t.put_evaluations(body, args, untagged)
+            t.m.exprs[inner.place.to_u64()] = .ConApp { con, args: inner.args, slots: fhc.exact.List {} }
+            // `fvArgs`
+            let set = fhc.exact.DMap {}
+            let mark = t.s.maps.mark()
+            for i in args.from..args.from + args.len {
+                match t.m.args[i.to_u64()] {
+                    .Var { id } => if t.is_local(id) { set = t.s.maps.dinsert(set, t.m.vars[id.to_u64()].name.to_u64(), id) }
+                    .Lit { .. } => {}
+                }
+            }
+            let base = t.stack.len()
+            for (_, var) in t.s.maps.dentries(set) { t.stack.push(var) }
+            t.s.maps.release(mark)
+            t.m.rhss[item.to_u64()].rhs = .Closure { free: t.pop(base), update: .Updatable, params: fhc.exact.List {}, body }
+        }
+    }
+}
+
+/// `rewriteExpr`
+priv fn ToStg.rewrite_expr(mut t: ToStg, mut steps: Vec<RewriteStep>, e: u32) {
+    match t.m.exprs[e.to_u64()] {
+        .Missing | .Lit { .. } => {}
+        .Case { scrut, alts, .. } => {
+            for i in 0..alts.len { steps.push(.Expr(t.m.alts[(alts.from + alts.len - 1 - i).to_u64()].body)) }
+            steps.push(.Expr(scrut))
+        }
+        .Let { bind, body } | .LetNoEscape { bind, body } => {
+            steps.push(.Expr(body))
+            t.push_items(mut steps, bind)
+        }
+        .ConApp { con, args, slots } => {
+            t.look_at_args(args)
+            let untagged = t.untagged_fields(con, args)
+            if untagged.len() == 0 { return }
+            let inner = t.put_evaluations(e, args, untagged)
+            t.m.exprs[inner.place.to_u64()] = .ConApp { con, args: inner.args, slots }
+        }
+        .App { fun, args } => {
+            if args.len == 0 {
+                t.m.exprs[e.to_u64()] = .App { fun: t.with_tag(fun), args }
+                return
+            }
+            let of = t.of[fun.to_u64()]
+            if of.id == 0 { return }
+            let marks = match t.s.id_cbv_marks(of) { .Some(marks) => marks, .None => return }
+            if t.s.words[marks.from.to_u64()..(marks.from + marks.len).to_u64()].any(|mark| mark != 0) { t.look_at_args(args) }
+            let untagged: Vec<u32> = []
+            for i in 0..std.num.min(args.len, marks.len) {
+                if t.s.words[(marks.from + i).to_u64()] == 0 { continue }
+                match t.m.args[(args.from + i).to_u64()] { .Var { id } => if !t.is_tagged(id) { untagged.push(id) }, .Lit { .. } => {} }
+            }
+            if untagged.len() == 0 { return }
+            let inner = t.put_evaluations(e, args, untagged)
+            t.m.exprs[inner.place.to_u64()] = .App { fun, args: inner.args }
+        }
+        .OpApp { op, args, results, tycon } => {
+            match op { .Prim { op } => if !(fhc.exact.builtin.PRIM_OPS[op.to_u64()].op is .DataToTagOp) { return }, _ => return }
+            let new: Vec<fhc.exact.stg.Arg> = []
+            for i in args.from..args.from + args.len {
+                let a = t.m.args[i.to_u64()]
+                new.push(match a { .Var { id } => .Var(t.with_tag(id)), .Lit { .. } => a })
+            }
+            t.m.exprs[e.to_u64()] = .OpApp { op, args: t.add_args(new), results, tycon }
+        }
+    }
+}
+
+/// `mapM isArgTagged`: GHC asks about all arguments, also about those that go into lazy fields.
+priv fn ToStg.look_at_args(mut t: ToStg, args: fhc.exact.List) {
+    for i in args.from..args.from + args.len {
+        match t.m.args[i.to_u64()] { .Var { id } => { let _ = t.is_tagged(id) }, .Lit { .. } => {} }
+    }
+}
+
+/// `isTagged`. About an imported variable without an arity GHC asks whether it may be a function (`mkLFArgument`), and what it reads for that
+/// takes its numbers here, before the code generator takes any.
+priv fn ToStg.is_tagged(mut t: ToStg, var: u32) -> bool {
+    if t.top_of(var) != 0 || t.is_local(var) {
+        if t.is_unlifted(var) { return true }
+        let sig = t.sig_of(var)
+        return sig != 0 && !(t.m.tags[sig.to_u64()] is .Dunno)
+    }
+    // `importedIdLFInfo`
+    let v = t.m.vars[var.to_u64()]
+    if v.lf != 0 { return !(t.m.lf_infos[v.lf.to_u64()] is .Thunk { .. } | .Unknown { .. }) }
+    if v.rep_arity > 0 || t.is_unlifted(var) { return true }
+    let _ = t.s.uniques.look(v.ask)
+    false
+}
+
+/// `rewriteId`
+priv fn ToStg.with_tag(mut t: ToStg, var: u32) -> u32 {
+    if !t.is_tagged(var) { return var }
+    let made = entry(mut t.tags.tagged, var)
+    if made != 0 { return made - 1 }
+    let row = t.m.vars[var.to_u64()]
+    row.tag = fhc.exact.stg.TAG_PROPER
+    let new = t.add_var(row, t.of[var.to_u64()])
+    t.tags.tagged[var.to_u64()] = new + 1
+    new
+}
+
+/// The arguments that go into strict fields of a constructor (`getStrictConArgs`) and may not be tagged.
+priv fn ToStg.untagged_fields(mut t: ToStg, con: u32, args: fhc.exact.List) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let c = t.m.cons[con.to_u64()]
+    if !(c.kind is .Ordinary) { return out }
+    for i in 0..std.num.min(args.len, c.strict.len) {
+        if t.m.words[(c.strict.from + i).to_u64()] == 0 { continue }
+        match t.m.args[(args.from + i).to_u64()] { .Var { id } => if !t.is_tagged(id) { out.push(id) }, .Lit { .. } => {} }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Evaluated { place: u32, args: fhc.exact.List }
+
+/// `mkSeqs`: puts a `case` for each of the variables around what goes to `to`. Returns the place inside them, and the arguments with the
+/// evaluated variables in place of the others.
+priv fn ToStg.put_evaluations(mut t: ToStg, to: u32, args: fhc.exact.List, untagged: [u32]) -> Evaluated {
+    let new: Vec<u32> = []
+    for var in untagged {
+        // `mkLocalArgId`. GHC takes two numbers for each.
+        let (mine, rest) = t.s.uniques.split(t.tags.us)
+        t.tags.us = rest
+        let name = t.s.names.names[t.m.vars[var.to_u64()].name.to_u64()]
+        name.unique = t.s.uniques.take(mut mine)
+        name.module_ = 0
+        if name.sort is .External | .WiredIn { name.sort = .Internal }
+        let row = t.m.vars[var.to_u64()]
+        row.name = t.s.names.add(name)
+        row.lf = 0
+        row.rep_arity = 0
+        new.push(t.add_var(row, t.of[var.to_u64()]))
+    }
+    let changed: Vec<fhc.exact.stg.Arg> = []
+    for i in args.from..args.from + args.len {
+        let a = t.m.args[i.to_u64()]
+        match a {
+            .Var { id } => for k in 0..untagged.len() {
+                if t.m.vars[untagged[k].to_u64()].name == t.m.vars[id.to_u64()].name {
+                    a = .Var(new[k])
+                    break
+                }
+            }
+            .Lit { .. } => {}
+        }
+        changed.push(a)
+    }
+    let place = to
+    for k in 0..untagged.len() {
+        // `mkSeq`
+        let scrut = t.m.add(.App { fun: untagged[k], args: fhc.exact.List {} })
+        let body = t.m.add(.Missing)
+        t.m.alts.push(fhc.exact.stg.Alt { con: .Default, vars: fhc.exact.List {}, body })
+        let alts = fhc.exact.List { from: (t.m.alts.len() - 1).to_u32(), len: 1 }
+        let of = t.of[untagged[k].to_u64()]
+        let type_: fhc.exact.stg.AltType = if of.id == 0 { .Poly } else { t.alt_type(of, fhc.exact.List {}) }
+        t.m.exprs[place.to_u64()] = .Case { scrut, binder: new[k], type_, alts }
+        place = body
+    }
+    Evaluated { place, args: t.add_args(changed) }
+}

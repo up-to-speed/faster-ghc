@@ -1,0 +1,120 @@
+/// Rewrites Cmm expressions the way GHC does before it selects instructions.
+///
+/// Ported from GHC.StgToCmm.CgUtils (`fixStgRegisters`), GHC.CmmToAsm (`cmmToCmm`) and
+/// GHC.CmmToAsm.PIC (`cmmMakeDynamicReference`).
+namespace fhc.exact.ncg
+
+/// The machine register of an STG register, if it has one (`globalRegMaybe`).
+fn real_reg(reg: fhc.exact.cmm.GlobalReg) -> Option<u32> {
+    match reg {
+        .BaseReg => .Some(19)
+        .Sp => .Some(20)
+        .Hp => .Some(21)
+        .Vanilla { n } => if n >= 1 && n <= 6 { .Some(21 + n.to_u32()) } else { .None }
+        .SpLim => .Some(28)
+        .Float { n } => if n >= 1 && n <= 4 { .Some(39 + n.to_u32()) } else { .None }
+        .Double { n } => if n >= 1 && n <= 4 { .Some(43 + n.to_u32()) } else { .None }
+        _ => .None
+    }
+}
+
+/// Where an STG register without a machine register is kept: its distance from `BaseReg` (`baseRegOffset`).
+fn table_offset(reg: fhc.exact.cmm.GlobalReg) -> i64 {
+    match reg {
+        .Vanilla { n } => 8 * (n.to_i64() - 1)
+        .Float { n } => 80 + 4 * (n.to_i64() - 1)
+        .Double { n } => 104 + 8 * (n.to_i64() - 1)
+        .Xmm { n } => 152 + 16 * (n.to_i64() - 1)
+        .Ymm { n } => 248 + 32 * (n.to_i64() - 1)
+        .Zmm { n } => 440 + 64 * (n.to_i64() - 1)
+        .Long { .. } => 824
+        .Sp => 832
+        .SpLim => 840
+        .Hp => 848
+        .HpLim => 856
+        .CCCS => 864
+        .CurrentTSO => 872
+        .CurrentNursery => 888
+        .HpAlloc => 904
+        .EagerBlackholeInfo => -24
+        .GCEnter1 => -16
+        .GCFun => -8
+        _ => 0
+    }
+}
+
+/// Whether the register is one that lives in the register table.
+fn in_table(reg: fhc.exact.cmm.GlobalReg) -> bool { real_reg(reg) is .None && reg != .MachSp }
+
+/// The address of an STG register in the register table.
+fn Ncg.table_address(mut n: Ncg, reg: fhc.exact.cmm.GlobalReg) -> u32 {
+    let base: fhc.exact.cmm.Reg = .Global { reg: .BaseReg, type_: fhc.exact.cmm.b_word() }
+    n.g.expr(fhc.exact.cmm.cmm_reg_off(base, table_offset(reg)))
+}
+
+/// `e` as instruction selection wants it: with loads for the STG registers that have no machine register,
+/// with constants folded, and with labels that go through the global offset table marked.
+fn Ncg.prepared(mut n: Ncg, e: u32) -> u32 {
+    match n.g.at(e) {
+        .Reg { reg: .Global { reg, .. } } => if in_table(reg) { n.table_load(reg) } else { e }
+        .RegOff { reg, offset } => {
+            if !(reg is .Global { reg: r, .. } && in_table(r)) { return e }
+            let from = n.g.expr(.Reg { reg })
+            let loaded = n.prepared(from)
+            let by = n.g.expr(fhc.exact.cmm.int_lit(offset, reg.width()))
+            n.g.mach_op_fold(.Add { w: reg.width() }, [loaded, by])
+        }
+        .Load { addr, type_, align } => {
+            let new = n.prepared(addr)
+            if new == addr { e } else { n.g.expr(.Load { addr: new, type_, align }) }
+        }
+        .Lit { lit } => {
+            match lit {
+                .Block { id } => {
+                    let label = n.labels.info_table_of(id)
+                    n.g.expr(.Lit { lit: .Label { label } })
+                }
+                .Label { label } => if n.through_got(label) { n.g.expr(.Lit { lit: .Label { label: n.got(label) } }) } else { e }
+                .LabelOff { label, offset } => {
+                    if n.through_got(label) { n.g.expr(.Lit { lit: .LabelOff { label: n.got(label), offset } }) } else { e }
+                }
+                _ => e
+            }
+        }
+        .MachOp { op, args } => {
+            let count = args.len.to_u64()
+            if count > 3 {
+                n.refuse("an operation with more than three arguments")
+                return e
+            }
+            let new: [u32; 3] = [0u32; 3]
+            let changed = false
+            for i in 0..count {
+                let old = n.g.items(args)[i]
+                new[i] = n.prepared(old)
+                if new[i] != old { changed = true }
+            }
+            let folded = n.g.fold(op, new[0..count])
+            if folded != 0 { return folded }
+            if !changed { return e }
+            let list = n.g.list(new[0..count])
+            n.g.expr(.MachOp { op, args: list })
+        }
+        _ => e
+    }
+}
+
+fn Ncg.table_load(mut n: Ncg, reg: fhc.exact.cmm.GlobalReg) -> u32 {
+    let addr = n.table_address(reg)
+    if reg == .BaseReg { return addr }
+    n.g.expr(.Load { addr, type_: reg.spill_type(), align: .Natural })
+}
+
+/// Whether references to the label go through the global offset table (`howToAccessLabel`).
+fn Ncg.through_got(n: Ncg, label: fhc.exact.cmm.Label) -> bool {
+    n.config.external_dynamic_refs && n.labels.dynamic(n.names, label, n.config.this_module, true)
+}
+
+fn Ncg.got(mut n: Ncg, label: fhc.exact.cmm.Label) -> fhc.exact.cmm.Label {
+    n.labels.of(.DynamicLinker { kind: .SymbolPtr, base: label })
+}

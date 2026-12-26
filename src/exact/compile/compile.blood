@@ -1,0 +1,420 @@
+/// All stages in a row: from a module's source file to the object and the interface file that GHC 9.8.4 makes of it with `-O0`.
+///
+/// `start_module` does what comes before the renamer. Then the caller says where the module's imports are (`tc.rn.finder.add`), and `finish_module`
+/// does the rest. Both fail with `NotCompiled` for wrong programs as well as for those with something that isn't ported: then GHC must compile the
+/// module, and it words the errors. `StartedModule.store` gives the store back, whatever became of the module.
+///
+/// Ported from GHC.Driver.Main (`hscTypecheckAndGetWarnings`, `hscDesugarAndSimplify`, `finish`, `hscGenHardCode`), and the parts of
+/// GHC.HsToCore (`deSugar`) and GHC.Iface.Make (`mkPartialIface`, `mkIfaceTc`) that collect what the interface file says.
+namespace fhc.exact.core
+
+/// Why there are no files. `stage` is where it stopped, `error` whether the program is wrong.
+pub struct NotCompiled { pub stage: str, pub why: str, pub file: str = "", pub line: u32 = 0, pub col: u32 = 0, pub error: bool = false }
+
+/// How GHC was called for a module.
+pub struct ModuleSource {
+    /// The source's path, as GHC was given it
+    pub path: str
+    pub boot: bool = false
+    pub options: Vec<str>
+    /// The path of `ghcversion.h`, as GHC finds it: in the first include directory of the `rts` package
+    pub version_header: str = ""
+    /// `MIN_VERSION_text` and the like for the packages that the options name, as GHC defines them (`fhc.cpp.version_macros`)
+    pub package_macros: str = ""
+    /// Where the C headers of packages are. GHC has the preprocessor look there after the directories in `options`.
+    pub package_dirs: Vec<str> = []
+    /// Whether messages must do without quotes and bullets outside of ASCII. GHC asks the locale.
+    pub ascii: bool = false
+    /// Whether messages go to a terminal that shows colours. GHC looks what its standard error is, and at `TERM` (`stderrSupportsAnsiColors`).
+    pub colours: bool = false
+    /// For tests that stop after the type checker: options that ask for something else than `-O0` or that we don't know are no reason to give up.
+    pub check_only: bool = false
+    /// For packages that fhc builds without optimization: what the module's own options say about optimization, dumps and files for editors doesn't count.
+    pub plain: bool = false
+}
+
+/// A parsed module, and what is known about it before it is renamed.
+pub struct StartedModule {
+    pub front: FrontModule
+    flags: fhc.exact.flags.Flags
+    src_hash: Fingerprint
+    /// `hpm_src_files`
+    files: Vec<IfaceUsage>
+    /// What is known about C code of foreign declarations before there is any
+    stub: StubFiles
+    laps: Laps
+}
+
+pub struct CompiledModule {
+    /// Empty for an `hs-boot` file. What the C compiler makes of `stub` isn't in it yet: `StubTools.join` puts it there.
+    pub object: Vec<u8>
+    pub iface: Vec<u8>
+    /// The files for dynamic libraries, if `-dynamic-too` asks for both. Else empty.
+    pub dyn_object: Vec<u8> = []
+    pub dyn_iface: Vec<u8> = []
+    /// The C code of its foreign declarations
+    pub stub: StubFiles = StubFiles {}
+    /// The modules whose interface files were read before the code generator began, in this order. GHC numbers imported names as it reads these files, and the
+    /// numbers decide the order of reference tables.
+    pub opened: Vec<str>
+    /// Each stage, and how many nanoseconds it took
+    pub laps: Vec<(str, u64)>
+    /// What its splices printed
+    pub printed: str = ""
+    /// The object files of units without a library that its splices needed
+    pub loose: Vec<str> = []
+    /// The warnings that are on, as GHC prints them. Those without a text only GHC can print.
+    pub messages: Vec<Told> = []
+    /// The first of those without a text, as `FILE:LINE:COL: FLAG`, or nothing. Where somebody reads warnings, GHC must compile such a module.
+    pub warned: str = ""
+}
+
+priv struct Laps { all: Vec<(str, u64)>, last: u64 }
+
+priv fn Laps.end(mut l: Laps, stage: str) {
+    let now = std.perf.now_ns()
+    l.all.push((stage.clone(), now - l.last))
+    l.last = now
+}
+
+/// Reads the options and the source, and parses it. `s` has the interface files of everything that the module's imports reach. The module takes it along
+/// (`StartedModule.store`); if this fails, it stays in `s`.
+pub fn start_module(mut s: Store, m: ModuleSource, move text: Vec<u8>) -> StartedModule needs { std.sys.Fs } fails { NotCompiled } {
+    let laps = Laps { all: [], last: std.perf.now_ns() }
+    let src_hash = md5_of(text)
+    let for_cpp = m.options.clone()
+    for d in m.package_dirs { for_cpp.push("-I$d") }
+    let source = fhc.parse.prepare_with(m.path, move text, for_cpp, m.package_macros)
+    if source.unknown_option != "" { fail NotCompiled { stage: "options", why: "-optP${source.unknown_option}" } }
+    for p in source.cpp_problems { if p.error { fail NotCompiled { stage: "preprocessor", why: p.text.clone(), file: p.path.clone(), line: p.line, col: p.col, error: true } } }
+    if source.failed() { fail NotCompiled { stage: "preprocessor", why: "a pragma", file: m.path.clone(), error: true } }
+    let flags = fhc.exact.flags.Flags.new()
+    flags.dumps_unread = m.plain
+    flags.add(m.options)
+    let pragmas: Vec<str> = []
+    for f in source.header.flags { pragmas.push(f.text.clone()) }
+    flags.add_pragmas(pragmas)
+    if m.plain { flags.keep_plain() }
+    if (if m.check_only { flags.lacks_to_check() } else { flags.lacks() }) is .Some(why) { fail NotCompiled { stage: "options", why } }
+    let options: Vec<str> = []
+    for o in m.options { options.push(o.clone()) }
+    let front = front_module(std.mem.replace(mut s, Store.new()), source, FrontOptions { path: m.path.clone(), unit: flags.unit.clone(), boot: m.boot, flags: options, warnings: flags.warnings.clone(), early_warnings: flags.early_warnings.clone(), remarks: flags.remarks.clone() })
+    let stopped: Option<NotCompiled> = if front.stopped is .Some(e) { .Some(front.tc.not_compiled("parser", e)) } else { .None }
+    front.tc.set_flags(flags)
+    front.tc.tell.unicode = !m.ascii
+    front.tc.tell.colours = flags.colours ?? m.colours
+    front.tc.s.hide_iface(front.tc.gbl.module_)
+    let files = front.tc.s.source_files(m, source, front.files)
+    let stub = StubFiles.new(flags, m, front.tc.s.shown_module(front.tc.gbl.module_))
+    laps.end("parser")
+    let started = StartedModule { front: move front, flags: move flags, src_hash, files: move files, stub: move stub, laps: move laps }
+    match move stopped {
+        .Some(why) => {
+            s = started.store()
+            fail why
+        }
+        .None => started
+    }
+}
+
+/// `hpm_src_files`: the files besides the source that the module's text comes from, the last one first. GHC takes them from the line markers in what it parses, so
+/// `LINE` pragmas count too. CPP reads `ghcversion.h` after the files that the options name (`-optP-include`) and before the source.
+priv fn Store.source_files(mut s: Store, m: ModuleSource, source: fhc.parse.Source, named: Vec<str>) -> Vec<IfaceUsage> needs { std.sys.Fs } {
+    let header = if source.exts.has(.CPP) { m.version_header.clone() } else { "" }
+    let paths: Vec<str> = []
+    if source.marked { for f in named { paths.push(if f == "" { header.clone() } else { f.clone() }) } } else {
+        for n in 0..source.includes.len() {
+            let i = source.includes.len() - 1 - n
+            if i + 1 == source.from_options { paths.push(header.clone()) }
+            paths.push(source.includes[i].clone())
+        }
+        if source.from_options == 0 { paths.push(header.clone()) }
+    }
+    let out: Vec<IfaceUsage> = []
+    let seen: Set<str> = Set.new()
+    seen.insert(normalised(m.path))
+    for path in paths {
+        let p = normalised(path)
+        if path == "" || path.starts_with("<") || !seen.insert(p.clone()) { continue }
+        let bytes = std.sys.Fs.read(p) catch { _ => { continue } }
+        out.push(.File { path: s.intern(p), hash: md5_of(bytes), label: Str {} })
+    }
+    out
+}
+
+/// `System.FilePath.normalise`, for macOS
+fn normalised(path: str) -> str {
+    let out = if path.starts_with("/") { "/" } else { "" }
+    let first = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        out = if first { "$out$part" } else { "$out/$part" }
+        first = false
+    }
+    if out == "" { out = "." }
+    if (path.ends_with("/") || path.ends_with("/.")) && !out.ends_with("/") { "$out/" } else { out }
+}
+
+/// Hands the options to the renamer, the type checker and the desugarer.
+priv fn Tc.set_flags(mut tc: Tc, f: fhc.exact.flags.Flags) {
+    let own = tc.s.names.modules[tc.gbl.module_.id.to_u64()].name
+    tc.gbl.is_main = tc.s.names.text_of(own) == std.bytes.of_str(f.main_module)
+    if f.main_fun != "" { tc.gbl.main_fun = tc.s.intern(f.main_fun) }
+    tc.gbl.limits = Limits {
+        reduction_depth: f.reduction_depth, solver_iterations: f.solver_iterations, givens_fuel: f.givens_fuel, wanteds_fuel: f.wanteds_fuel, qcs_fuel: f.qcs_fuel
+        pmcheck_models: f.pmcheck_models, uncovered_patterns: f.uncovered_patterns
+    }
+    tc.gbl.ignore_asserts = f.has(fhc.exact.flags.IGNORE_ASSERTS)
+    tc.gbl.no_typeable_binds = f.has(fhc.exact.flags.NO_TYPEABLE_BINDS)
+    tc.gbl.th_splice_warnings = f.has(fhc.exact.flags.ENABLE_TH_SPLICE_WARNINGS)
+    tc.gbl.specialise_incoherents = f.has(fhc.exact.flags.SPECIALISE_INCOHERENTS)
+    tc.gbl.inline_generics = if f.has(fhc.exact.flags.INLINE_GENERICS_AGGRESSIVELY) { .Always } else if f.has(fhc.exact.flags.INLINE_GENERICS) { .Useful } else { .Never }
+    tc.gbl.bangs = BangFlags {
+        unbox_disable: f.has(fhc.exact.flags.OMIT_INTERFACE_PRAGMAS), unbox_strict: f.has(fhc.exact.flags.UNBOX_STRICT_FIELDS)
+        unbox_small: f.has(fhc.exact.flags.UNBOX_SMALL_STRICT_FIELDS)
+    }
+    tc.rn.optimal_ado = f.has(fhc.exact.flags.OPTIMAL_APPLICATIVE_DO)
+    tc.tell = TellStyle { spans: f.has(fhc.exact.flags.ERROR_SPANS), columns: f.message_width.to_i32(), depth: f.message_depth.to_i32(), bindings: f.relevant_binds, odd: f.has_odd_messages() }
+    tc.ds.flags = CoreFlags {
+        rules: f.has(fhc.exact.flags.ENABLE_REWRITE_RULES), eta_expand: f.has(fhc.exact.flags.DO_LAMBDA_ETA_EXPANSION), eta_reduce: f.has(fhc.exact.flags.DO_ETA_REDUCTION)
+        dicts_cheap: f.has(fhc.exact.flags.DICTS_CHEAP)
+        pre_inline: f.has(fhc.exact.flags.SIMPL_PRE_INLINING), float_out: f.has(fhc.exact.flags.LOCAL_FLOAT_OUT)
+        float_out_top: f.has(fhc.exact.flags.LOCAL_FLOAT_OUT_TOP_LEVEL), phases: f.simplifier_phases, iterations: f.simplifier_iterations, tick_factor: f.tick_factor
+        ignore_pragmas: f.has(fhc.exact.flags.IGNORE_INTERFACE_PRAGMAS), strict: tc.xopt(.Strict), rebindable: tc.xopt(.RebindableSyntax)
+        linear_types: tc.xopt(.LinearTypes), static_pointers: tc.xopt(.StaticPointers)
+    }
+}
+
+/// The store, with everything that this module has put into it.
+pub fn StartedModule.store(move m: StartedModule) -> Store {
+    let StartedModule { front, .. } = move m
+    let FrontModule { tc, .. } = move front
+    let Tc { s, .. } = move tc
+    s
+}
+
+/// Everything after the parser. A module can be finished only once.
+pub fn finish_module(mut m: StartedModule) -> CompiledModule needs { SpliceHost } fails { NotCompiled } { m.finish_early({ _ => () }, { _, _ => .None })? }
+
+/// The same. `early` gets the module once its interface is there, before the code generator makes the object file. That can still refuse the module.
+/// `package_of` says how messages name the package of a module, if they must.
+pub fn StartedModule.finish_early(
+    mut m: StartedModule, early: |CompiledModule| -> (), package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>
+) -> CompiledModule needs { SpliceHost } fails { NotCompiled } {
+    m.laps.last = std.perf.now_ns()
+    finish(mut m.front.tc, m.front.tree, m.flags, std.mem.replace(mut m.stub, StubFiles {}), m.src_hash, std.mem.take(mut m.files), mut m.laps, early, package_of)?
+}
+
+priv fn finish(
+    mut tc: Tc, tree: HsModule, flags: fhc.exact.flags.Flags, move stub: StubFiles, src_hash: Fingerprint, move files: Vec<IfaceUsage>, mut laps: Laps
+    early: |CompiledModule| -> (), package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>
+) -> CompiledModule needs { SpliceHost } fails { NotCompiled } {
+    let checked = tc.tc_rn_module(tree) catch { e => fail tc.not_compiled("type checker", e) }
+    tc.s.is_fine("type checker")?
+    laps.end("type checker")
+    tc.s.trace_tc("end of: type checker")
+
+    // `hscCheckSafeImports`
+    let imports = std.mem.replace(mut tc.rn.imports, ImportAvails {})
+    let me = tc.gbl.module_
+    let x = NewIface { module_: me, source: if tc.gbl.is_boot { 1 } else { 0 }, src_hash, files: move files }
+    if tc.gbl.th_splice_used { tc.needed_by_splices(mut x)? }
+    x.trust = tc.check_safe_haskell(mut checked, mut imports) catch { e => fail tc.not_compiled("Safe Haskell", e) }
+    x.trust_pkg = imports.trust_own_pkg
+    x.deps = tc.s.mk_dependencies(me, imports, [])
+    let used = tc.used_names()
+    tc.declared_facts(mut x)
+    if flags.dynamic { x.ways = tc.s.intern("dyn") }
+    let fingerprints = flags.for_iface(mut tc.s, tc.gbl)
+    x.flag_hash = fingerprints.flag_hash(tc.s.names)
+    x.opt_hash = fingerprints.opt_hash()
+    x.hpc_hash = fingerprints.hpc_hash(tc.s.names)
+    x.plugin_hash = no_plugins_hash()
+    if tc.gbl.is_boot {
+        let messages = tc.messages(package_of)?
+        // `hscSimpleIface`
+        x.usages = tc.s.mk_module_usages(me, imports.mods, used, tc.gbl.safe_language)
+        let ModDetails { things, insts, fam_insts } = tc.mk_boot_mod_details(checked)
+        x.things = move things
+        x.insts = move insts
+        x.fam_insts = move fam_insts
+        let iface = tc.s.make_iface(x)
+        let dyn_iface = tc.s.dyn_iface(mut x, flags)
+        tc.s.is_fine("interface")?
+        laps.end("interface")
+        return CompiledModule { object: [], iface: move iface, dyn_iface: move dyn_iface, opened: tc.s.opened_modules(), laps: std.mem.take(mut laps.all), warned: first_untold(messages), messages: move messages }
+    }
+    laps.end("facts for the interface")
+
+    let guts = tc.de_sugar(checked) catch { e => fail tc.not_compiled("desugarer", e) }
+    tc.s.is_fine("desugarer")?
+    // `deSugar` does this after its own work and before anything looks at the code it made, which reads more declarations.
+    x.usages = tc.s.mk_module_usages(me, imports.mods, used, tc.gbl.safe_language)
+    let messages = tc.messages(package_of)?
+    laps.end("desugarer")
+    let made = CompiledModule { object: [], iface: [], opened: [], laps: [], printed: tc.th.printed.clone(), warned: first_untold(messages), messages: move messages, loose: [path.clone() for (path, _) in tc.th.needed.loose] }
+    // Without optimization the interface doesn't depend on the code.
+    let both = flags.has(fhc.exact.flags.BUILD_DYNAMIC_TOO)
+    if !both { if tc.s.iface_ahead(guts, mut x) is .Some(iface) {
+        tc.s.is_fine("interface")?
+        made.iface = move iface
+        early(made)
+    } }
+    tc.s.is_fine("interface")?
+    laps.end("interface")
+    let (binds, rules, _) = tc.s.simple_opt_pgm(guts.flags.simple_opts(), guts.binds, guts.rules)
+    guts.binds = move binds
+    guts.rules = move rules
+    tc.s.trace_tc("end of: desugarer")
+    let _ = tc.s.core_to_core(mut guts)
+    tc.s.is_fine("simplifier")?
+    laps.end("simplifier")
+    tc.s.trace_tc("end of: simplifier")
+    let (code, details) = tc.s.tidy_program(move guts, .None)
+    tc.s.is_fine("tidying")?
+    laps.end("tidying")
+    tc.s.trace_tc("end of: tidying")
+
+    if made.iface.is_empty() {
+        let ModDetails { things, insts, fam_insts } = move details
+        x.things = move things
+        x.insts = move insts
+        x.fam_insts = move fam_insts
+        made.iface = tc.s.make_iface(x)
+        made.dyn_iface = tc.s.dyn_iface(mut x, flags)
+        tc.s.is_fine("interface")?
+        laps.end("late interface")
+        early(made)
+    }
+    made.object = tc.s.generate_code(me, code, flags.for_code())?
+    // `hscBackendPipeline`: the whole code generator again, with what `setDynamicNow` changes.
+    if both { made.dyn_object = tc.s.generate_code(me, code, fhc.exact.stg.Options { ext_dyn_refs: true, ..flags.for_code() })? }
+    laps.end("code generator")
+    made.stub = move stub
+    made.stub.fill(code.foreign)
+    made.opened = tc.s.opened_modules()
+    made.laps = std.mem.take(mut laps.all)
+    made
+}
+
+/// The warnings of all stages up to the desugarer, which GHC prints then. If one of them is an error, GHC stops there. `package_of`: see `finish_early`.
+priv fn Tc.messages(mut tc: Tc, package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>) -> Vec<Told> fails { NotCompiled } {
+    if tc.has_fatal_warning() { fail NotCompiled { stage: "warnings", why: "-Werror" } }
+    let all = tc.tell_warnings(tc.tell)
+    for m in std.mem.take(mut tc.shown_modules) { if package_of(m, tc.s.names.modules[m.id.to_u64()]) is .Some(title) { tc.far_modules.push((m, title)) } }
+    if tc.far_modules.is_empty() { all } else { tc.tell_warnings(tc.tell) }
+}
+
+/// `CompiledModule.warned`
+priv fn first_untold(all: [Told]) -> str {
+    for x in all { if x.text.is_empty() { return "${x.file}:${x.place.line}:${x.place.col}: ${x.flag}" } }
+    ""
+}
+
+/// With `-dynamic-too`, the interface once more, for the other way.
+priv fn Store.dyn_iface(mut s: Store, mut x: NewIface, flags: fhc.exact.flags.Flags) -> Vec<u8> {
+    if !flags.has(fhc.exact.flags.BUILD_DYNAMIC_TOO) { return [] }
+    x.ways = s.intern("dyn")
+    s.make_iface(x)
+}
+
+priv fn Store.generate_code(mut s: Store, m: ModId, code: CgGuts, options: fhc.exact.stg.Options) -> Vec<u8> fails { NotCompiled } {
+    if code.static_pointers {
+        // Whoever looks at `CgGuts` first looks at its C code, a strict field, and that asks `StaticPtrOpts`.
+        fhc.exact.backend.open_config_files(mut s, m.id)
+        s.look_at_static_ptr_opts()
+    }
+    fhc.exact.backend.compile(mut s, m.id, code.binds, code.tycons, code.foreign.initializers, options) catch {
+        fhc.exact.backend.Refused { why } => fail NotCompiled { stage: "code generator", why }
+    }
+}
+
+/// The files that splices read or ran, for the interface.
+priv fn Tc.needed_by_splices(mut tc: Tc, mut x: NewIface) needs { SpliceHost } fails { NotCompiled } {
+    let files: Vec<IfaceUsage> = []
+    for path in tc.th.files {
+        let hash = tc.file_digest(path) catch { e => fail tc.not_compiled("type checker", e) }
+        files.push(.File { path: tc.s.intern(path), hash, label: Str {} })
+    }
+    for f in x.files { files.push(f.clone()) }
+    x.files = move files
+    x.objects = tc.mk_object_usages() catch { e => fail tc.not_compiled("type checker", e) }
+}
+
+/// The modules whose interface files were read
+priv fn Store.opened_modules(s: Store) -> Vec<str> { [s.shown_module(s.hi.files[file.to_u64()].module_) for file in s.hi.opened] }
+
+/// `mkUsedNames`. `Rn.used` has more: of what only the function uses that builds with a pattern synonym, GHC forgets names of other modules.
+priv fn Tc.used_names(tc: Tc) -> Vec<NameId> {
+    let used: Vec<bool> = Vec.filled(tc.s.names.names.len(), false)
+    for n in tc.rn.uses { used[n.id.to_u64()] = true }
+    let out: Vec<NameId> = []
+    for i in 0..used.len() { if used[i] { out.push(NameId { id: i.to_u32() }) } }
+    out
+}
+
+/// What the renamer and the type checker know that goes into the interface as it is: exports, fixities, warnings, `COMPLETE` pragmas.
+priv fn Tc.declared_facts(mut tc: Tc, mut x: NewIface) {
+    for a in tc.rn.exports { x.exports.push(a) }
+    let found: Vec<u32> = []
+    tc.s.maps.values(tc.rn.fix_env, mut found)
+    for i in found {
+        let f = tc.rn.fixities[i.to_u64()]
+        if f.name.id != 0 { x.fixities.push(OccFixity { occ: tc.occ_of(f.name), fixity: f.fixity }) }
+    }
+    x.warnings = std.mem.take(mut tc.rn.warns)
+    x.annotations = std.mem.take(mut tc.gbl.annotations)
+    x.used_th = tc.gbl.th_splice_used
+    for k in 0..tc.gbl.complete.len() {
+        let c = tc.gbl.complete[k]
+        let names: Vec<u32> = []
+        for i in 0..c.con_likes.len {
+            let con = tc.s.hs.at(c.con_likes, i).con_like()
+            names.push(tc.s.con_like_name(con).id)
+        }
+        let result = if c.result.id == 0 { NameId {} } else { tc.s.tycons[c.result.id.to_u64()].name }
+        x.complete.push(IfaceComplete { con_likes: tc.s.add_words(names), result })
+    }
+}
+
+/// What `fingerprintDynFlags`, `fingerprintOptFlags` and `fingerprintHpcFlags` look at
+priv fn fhc.exact.flags.Flags.for_iface(f: fhc.exact.flags.Flags, mut s: Store, g: Gbl) -> IfaceFlags {
+    let out = IfaceFlags {
+        is_main: g.is_main, main_fun: g.main_fun, safe: if f.safe_mode == 5 { 0 } else { f.safe_mode }, language: f.language, extensions: g.exts.ghc_places()
+        pic: f.has(fhc.exact.flags.PIC), hc_suffix: s.intern(f.hc_suffix), optimisations: f.those_on(fhc.exact.flags.OPTIMISATION_FLAGS)
+    }
+    for d in f.includes { out.includes.push(s.intern(normalised(d))) }
+    // `fingerprintStrings`
+    if f.cpp.len() > 0 {
+        let all: Vec<Fingerprint> = []
+        for o in f.cpp { all.push(string_hash(std.bytes.of_str(o))) }
+        out.cpp_hash = md5_of_md5s(all[..])
+    }
+    for x in [fhc.exact.flags.TICKY, fhc.exact.flags.TICKY_ALLOCD, fhc.exact.flags.TICKY_LNE, fhc.exact.flags.TICKY_DYN_THUNK, fhc.exact.flags.TICKY_TAG] { out.ticky.push(f.has(x)) }
+    for x in fhc.exact.flags.CODE_GEN_FLAGS { out.code_gen.push(f.has(x)) }
+    out
+}
+
+/// What the code generator reads
+priv fn fhc.exact.flags.Flags.for_code(f: fhc.exact.flags.Flags) -> fhc.exact.stg.Options {
+    fhc.exact.stg.Options {
+        ext_dyn_refs: f.has(fhc.exact.flags.EXTERNAL_DYNAMIC_REFS), loopification: f.has(fhc.exact.flags.LOOPIFICATION), fast_pap_calls: f.has(fhc.exact.flags.FAST_PAP_CALLS)
+        eager_black_hole: f.has(fhc.exact.flags.EAGER_BLACK_HOLING), omit_yields: f.has(fhc.exact.flags.OMIT_YIELDS), bounds_check: f.has(fhc.exact.flags.DO_BOUNDS_CHECKING)
+        omit_if_pragmas: f.has(fhc.exact.flags.OMIT_INTERFACE_PRAGMAS), fma: f.fma, max_inline_alloc: f.max_inline_alloc.to_i64()
+        blob_threshold: if f.blob_threshold == 0 { -1 } else { f.blob_threshold.to_i64() }
+    }
+}
+
+priv fn Tc.not_compiled(tc: Tc, stage: str, e: Stop) -> NotCompiled {
+    let p = tc.s.spans[e.span.id.to_u64()]
+    let more = if tc.s.refused == "" { "" } else { " (${tc.s.refused})" }
+    NotCompiled { stage: stage.clone(), why: "${e.why}$more", file: std.text.from_utf8_lossy(tc.s.names.text_of(p.file.id)), line: p.line, col: p.col, error: e.error }
+}
+
+/// Fails if a function has hit something that isn't ported, or where GHC would have panicked.
+priv fn Store.is_fine(s: Store, stage: str) fails { NotCompiled } { if s.refused != "" { fail NotCompiled { stage: stage.clone(), why: s.refused.clone() } } }
+
+test "paths as GHC writes them" {
+    assert normalised("./foo//bar/./x.h") == "foo/bar/x.h" && normalised("/a/b/") == "/a/b/" && normalised(".") == "." && normalised("src") == "src"
+    assert normalised("/a/b/.") == "/a/b/" && normalised("./") == "./" && normalised("./.") == "./" && normalised("/.") == "/" && normalised("//a") == "/a"
+}

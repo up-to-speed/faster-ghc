@@ -1,0 +1,596 @@
+/// Whether types, instances and equations of families are allowed: checks that change nothing.
+///
+/// Ported from GHC.Tc.Validity.
+namespace fhc.exact.core
+
+// ---- Ambiguity ----
+
+/// `checkAmbiguity`: a type whose variables can't be found when it is used.
+pub fn Tc.check_ambiguity(mut tc: Tc, ctxt: TypeCtxt, t: Ty) fails { Stop } {
+    // `wantAmbiguityCheck`
+    if ctxt is .TySyn { .. } | .TypeApp | .StandaloneKindSig { .. } { return }
+    tc.s.trace_tc("Ambiguity")
+    if tc.xopt(.AllowAmbiguousTypes) { return }
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.Ambiguity { ctxt, allowed: false })
+    let c = tc.begin_capture()
+    let _ = tc.tc_sub_type_ambiguity(ctxt, t, t)
+    let wanted = tc.end_capture(c)
+    tc.lcl.ctxt = around
+    tc.simplify_ambiguity_check(wanted)?
+}
+
+/// `checkUserTypeError`: `TypeError` in a type is an error, but not in a type synonym.
+priv fn Tc.check_user_type_error(mut tc: Tc, t: Ty) fails { Stop } {
+    if tc.s.user_type_error(t).id != 0 { fail tc.err("TcRnUserTypeError") }
+    if tc.s.split_for_all_ty_co_var(t) is .Some((_, body)) { return tc.check_user_type_error(body)? }
+    let (_, args) = tc.s.split_app_tys(t)
+    for i in 0..args.len { tc.check_user_type_error(tc.s.ty_at(args, i))? }
+}
+
+// ---- User-written types ----
+
+/// `Rank`: where a type may have a `forall` or a context.
+@derive(Copy, Eq)
+priv enum Rank {
+    /// `ArbitraryRank`
+    Anywhere
+    /// `LimitedRank True MonoTypeRankZero`: in front.
+    Front
+    /// `LimitedRank False MonoTypeRankZero`: not in front, and not in the types of arguments either.
+    Result
+    /// `MonoTypeRankZero`, `MonoTypeTyConArg`, `MonoTypeSynArg`, `MonoTypeConstraint`: nowhere.
+    Nowhere
+    /// `MustBeMonoType`: nowhere, whatever extensions are on.
+    Never
+}
+
+/// `ExpandMode`: which form of a type synonym is checked. With `LiberalTypeSynonyms` it is only the expanded one.
+@derive(Copy, Eq)
+priv enum ExpandMode { Expand, NoExpand, Both }
+
+/// `ValidityEnv`
+@derive(Copy)
+priv struct TypeRules { ctxt: TypeCtxt, rank: Rank, expand: ExpandMode }
+
+/// `initialExpandMode`
+priv fn Tc.initial_expand_mode(tc: Tc) -> ExpandMode { if tc.xopt(.LiberalTypeSynonyms) { .Expand } else { .Both } }
+
+/// `typeOrKindCtxt`: whether a type is expected here, and whether a kind is.
+priv fn TypeCtxt.type_or_kind(x: TypeCtxt) -> (bool, bool) {
+    match x {
+        .KindSig | .StandaloneKindSig { .. } | .TyVarBndrKind { .. } | .DataKind { .. } | .TySynKind { .. } | .TyFamResKind { .. } => (false, true)
+        .TySyn { .. } => (true, true)
+        _ => (true, false)
+    }
+}
+
+/// `checkValidType`: whether a type that the user wrote is allowed there. It is zonked.
+pub fn Tc.check_valid_type(mut tc: Tc, ctxt: TypeCtxt, t: Ty) fails { Stop } {
+    tc.s.trace_tc("checkValidType")
+    let any = tc.xopt(.RankNTypes)
+    let rank0: Rank = if any { .Anywhere } else { .Nowhere }
+    let rank1: Rank = if any { .Anywhere } else { .Front }
+    let rank: Rank = match ctxt {
+        .DefaultDecl => .Never
+        .PatSig | .TySyn { .. } | .TyVarBndrKind { .. } => rank0
+        .TypeApp => if tc.xopt(.ImpredicativeTypes) { .Anywhere } else { .Nowhere }
+        .RuleSig { .. } | .ExprSig { .. } | .KindSig | .StandaloneKindSig { .. } | .FunSig { .. } | .InfSig { .. } | .ConArg { .. } | .PatSyn { .. }
+            | .ForSig { .. } | .SpecInst | .DataKind { .. } | .TySynKind { .. } | .TyFamResKind { .. } => rank1
+        _ => {
+            tc.s.panic("checkValidType")
+            rank0
+        }
+    }
+    let said = tc.begin_group()
+    tc.check_type(TypeRules { ctxt, rank, expand: tc.initial_expand_mode() }, t)?
+    if !(ctxt is .TySyn { .. }) { tc.check_user_type_error(t)? }
+    tc.end_group(said)
+    tc.check_ambiguity(ctxt, t)?
+}
+
+/// `checkValidMonoType`
+pub fn Tc.check_valid_mono_type(mut tc: Tc, t: Ty) fails { Stop } {
+    tc.check_type(TypeRules { ctxt: .Sigma, rank: .Never, expand: tc.initial_expand_mode() }, t)?
+}
+
+/// `checkTySynRhs`: what a type synonym stands for, if it is a constraint.
+pub fn Tc.check_ty_syn_rhs(mut tc: Tc, ctxt: TypeCtxt, t: Ty) fails { Stop } {
+    let kind = tc.s.type_kind(t)
+    if !tc.s.returns_constraint_kind(kind) { return }
+    if !tc.xopt(.ConstraintKinds) { fail tc.err("TcRnIllegalConstraintSynonymOfKind") }
+    if tc.s.is_constraint_like_kind(kind) { tc.check_pred_ty(ctxt, tc.initial_expand_mode(), t)? }
+}
+
+/// `checkEscapingKind`: a type variable can't occur in the kind of the type it is bound in.
+pub fn Tc.check_escaping_kind(mut tc: Tc, poly: Ty) fails { Stop } {
+    let (tvs, tau) = tc.s.split_for_all_ty_vars(poly)
+    if tvs.len > 0 && tc.s.occ_check_expand(tvs, tc.s.type_kind(tau)).id == 0 { fail tc.err("TcRnForAllEscapeError") }
+}
+
+/// `check_type`
+priv fn Tc.check_type(mut tc: Tc, r: TypeRules, t: Ty) fails { Stop } {
+    match tc.s.ty(t) {
+        .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => return
+        .App { fun, arg } => {
+            tc.check_type(r, fun)?
+            return tc.check_arg_type(false, r, arg)?
+        }
+        .ConApp { tc: con, args } => {
+            if tc.s.is_type_synonym_tycon(con) || tc.s.is_type_family_tycon(con) { return tc.check_syn_tc_app(r, t, con, args)? }
+            let sum = tc.s.is_unboxed_sum_tycon(con)
+            if sum || tc.s.is_unboxed_tuple_tycon(con) { return tc.check_ubx_tuple_or_sum(sum, r, args)? }
+            for i in 0..args.len { tc.check_arg_type(false, r, tc.s.ty_at(args, i))? }
+            return
+        }
+        .Cast { ty, .. } => return tc.check_type(r, ty)?
+        .Missing | .Later { .. } | .Coercion { .. } => {
+            tc.s.panic("check_type")
+            return
+        }
+        .Fun { .. } | .ForAll { .. } => {}
+    }
+    let (binders, phi) = tc.s.split_for_alls(t, .All)
+    let (theta, tau) = tc.s.tc_split_phi_ty(phi)
+    let (type_here, kind_here) = r.ctxt.type_or_kind()
+    if binders.len > 0 || theta.len > 0 {
+        // `forAllAllowed`
+        if !(r.rank is .Anywhere | .Front) { fail tc.err("TcRnForAllRankErr") }
+        // `checkConstraintsOK`
+        if theta.len > 0 && !type_here { fail tc.err("TcRnConstraintInKind") }
+        // `checkVdqOK`
+        if !kind_here { for i in 0..binders.len { if tc.s.binder_at(binders, i).vis is .Required { fail tc.err("TcRnVDQInTermType") } } }
+        for i in 0..theta.len { tc.check_pred_ty(.Sigma, r.expand, tc.s.ty_at(theta, i))? }
+        return tc.check_type(r, tau)?
+    }
+    if tc.s.ty(t) is .Fun { mult, arg, res, .. } {
+        // `linearityAllowed`
+        if !type_here && !tc.s.is_many_ty(mult) { fail tc.err("TcRnLinearFuncInKind") }
+        // `funArgResRank`
+        let limited = r.rank is .Front | .Result
+        tc.check_type(TypeRules { rank: if limited { .Nowhere } else { r.rank }, ..r }, arg)?
+        tc.check_type(TypeRules { rank: if limited { .Result } else { r.rank }, ..r }, res)?
+    }
+}
+
+/// `check_syn_tc_app`: a synonym or a family has all its arguments.
+priv fn Tc.check_syn_tc_app(mut tc: Tc, r: TypeRules, t: Ty, con: TyCon, args: Tys) fails { Stop } {
+    if args.len < tc.s.tycon(con).arity { fail tc.err("TcRnArityMismatch") }
+    let family = tc.s.is_type_family_tycon(con)
+    if family || !(r.expand is .Expand) {
+        let mode: ExpandMode = if family { r.expand } else { .NoExpand }
+        for i in 0..args.len { tc.check_arg_type(!family, TypeRules { expand: mode, ..r }, tc.s.ty_at(args, i))? }
+    }
+    if !family && !(r.expand is .NoExpand) {
+        let around = tc.lcl.ctxt
+        tc.push_ctxt(.Expansion { con })
+        tc.check_type(r, tc.s.core_view(t))?
+        tc.lcl.ctxt = around
+    }
+}
+
+/// `check_ubx_tuple_or_sum`
+priv fn Tc.check_ubx_tuple_or_sum(mut tc: Tc, sum: bool, r: TypeRules, args: Tys) fails { Stop } {
+    if !(if sum { tc.xopt(.UnboxedSums) } else { tc.xopt(.UnboxedTuples) }) { fail tc.err("TcRnUnboxedTupleOrSumTypeFuncArg") }
+    let rank: Rank = if tc.xopt(.ImpredicativeTypes) { .Anywhere } else { .Nowhere }
+    for i in 0..args.len { tc.check_type(TypeRules { rank, ..r }, tc.s.ty_at(args, i))? }
+}
+
+/// `check_arg_type`
+priv fn Tc.check_arg_type(mut tc: Tc, type_syn: bool, r: TypeRules, t: Ty) fails { Stop } {
+    if tc.s.ty(t) is .Coercion { .. } { return }
+    let rank: Rank = if type_syn { .Nowhere } else { if r.rank is .Never { .Never } else { if tc.xopt(.ImpredicativeTypes) { .Anywhere } else { .Nowhere } } }
+    tc.check_type(TypeRules { rank, ..r }, t)?
+}
+
+// ---- Constraints ----
+
+/// `checkValidTheta`
+pub fn Tc.check_valid_theta(mut tc: Tc, ctxt: TypeCtxt, theta: Tys) fails { Stop } {
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.Theta { ctxt, theta })
+    tc.check_theta(ctxt, theta)?
+    tc.lcl.ctxt = around
+}
+
+/// `check_valid_theta`
+priv fn Tc.check_theta(mut tc: Tc, ctxt: TypeCtxt, theta: Tys) fails { Stop } {
+    let expand = tc.initial_expand_mode()
+    for i in 0..theta.len { tc.check_pred_ty(ctxt, expand, tc.s.ty_at(theta, i))? }
+}
+
+/// `check_pred_ty`
+priv fn Tc.check_pred_ty(mut tc: Tc, ctxt: TypeCtxt, expand: ExpandMode, pred: Ty) fails { Stop } {
+    let rank: Rank = if tc.xopt(.QuantifiedConstraints) { .Anywhere } else { .Nowhere }
+    tc.check_type(TypeRules { ctxt: .Sigma, rank, expand }, pred)?
+    tc.check_pred_help(false, ctxt, pred)?
+}
+
+/// `check_pred_help`; `under_syn`: the constraint comes from a type synonym.
+priv fn Tc.check_pred_help(mut tc: Tc, under_syn: bool, ctxt: TypeCtxt, pred: Ty) fails { Stop } {
+    let view = tc.s.core_view(pred)
+    if view.id != 0 { return tc.check_pred_help(true, ctxt, view)? }
+    match tc.s.classify_pred_type(pred) {
+        .Class { class_, tys } => {
+            if !tc.s.is_c_tuple_class(class_) { return tc.check_class_pred(ctxt, class_, tys)? }
+            // `check_tuple_pred`
+            if !under_syn && !tc.xopt(.ConstraintKinds) { fail tc.err("TcRnIllegalTupleConstraint") }
+            for i in 0..tys.len { tc.check_pred_help(under_syn, ctxt, tc.s.ty_at(tys, i))? }
+        }
+        .Eq { .. } => tc.s.panic("check_pred_help")
+        .ForAll { theta, head, .. } => tc.check_quant_pred(ctxt, pred, theta, head)?
+        .Irred { .. } => {}
+    }
+}
+
+/// `check_quant_pred`
+priv fn Tc.check_quant_pred(mut tc: Tc, ctxt: TypeCtxt, pred: Ty, theta: Tys, head: Ty) fails { Stop } {
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.Quantified { pred })
+    match tc.s.classify_pred_type(head) {
+        .Class { class_, tys } => {
+            tc.check_valid_inst_head(.Sigma, class_, tys)?
+            tc.check_pred_help(false, ctxt, head)?
+        }
+        .Irred { .. } => if !tc.s.has_ty_var_head(head) { fail tc.err("TcRnBadQuantPredHead") }
+        _ => fail tc.err("TcRnBadQuantPredHead")
+    }
+    if !tc.xopt(.UndecidableInstances) { tc.check_inst_termination(theta, head)? }
+    tc.lcl.ctxt = around
+}
+
+/// `check_class_pred`
+priv fn Tc.check_class_pred(mut tc: Tc, ctxt: TypeCtxt, c: Class, tys: Tys) fails { Stop } {
+    if tc.s.is_equality_class(c) { return }
+    if tys.len != tc.s.class(c).tvs.len { fail tc.err("TcRnArityMismatch") }
+    if tc.s.is_ip_class(c) {
+        // `okIPCtxt`
+        let bad = match ctxt {
+            .KindSig | .StandaloneKindSig { .. } | .ClassSC { .. } | .InstDecl { .. } | .SpecInst | .RuleSig { .. } | .DefaultDecl | .DerivClause
+                | .TyVarBndrKind { .. } | .DataKind { .. } | .TySynKind { .. } | .TyFamResKind { .. } => true
+            _ => false
+        }
+        if bad { fail tc.err("TcRnIllegalImplicitParam") }
+        return
+    }
+    // `checkSimplifiableClassConstraint`
+    let asked = tc.gbl.warnings.has(fhc.exact.flags.WARN_SIMPLIFIABLE_CLASS_CONSTRAINTS)
+    if asked && !tc.xopt(.MonoLocalBinds) && !(ctxt is .DataTy { .. }) && !tc.s.class_has_key(c, fhc.exact.builtin.COERCIBLE_TYCON_KEY) {
+        if tc.match_global_inst(c, tys)? is .One { what, .. } {
+            tc.warn_here("simplifiable-class-constraints", .SimplifiableConstraint { pred: tc.s.mk_class_pred(c, tys), what })
+        }
+    }
+    if !(ctxt is .SpecInst) && !tc.check_valid_cls_args(c, tys) { fail tc.err("TcRnNonTypeVarArgInConstraint") }
+}
+
+/// `checkValidClsArgs`
+priv fn Tc.check_valid_cls_args(mut tc: Tc, c: Class, tys: Tys) -> bool {
+    if tc.xopt(.FlexibleContexts) { return true }
+    let shown = tc.s.filter_out_invisible_types(tc.s.class(c).tycon, tys)
+    for i in 0..shown.len { if !tc.s.has_ty_var_head(tc.s.ty_at(shown, i)) { return false } }
+    true
+}
+
+// ---- Heads of instances ----
+
+/// `checkValidInstHead`
+pub fn Tc.check_valid_inst_head(mut tc: Tc, ctxt: TypeCtxt, c: Class, tys: Tys) fails { Stop } {
+    tc.check_special_inst_head(ctxt, c, tys)?
+    tc.check_valid_type_pats(tc.s.class(c).tycon, tys)?
+}
+
+/// `check_special_inst_head`: classes that nobody may write instances for, and what Haskell 98 wants.
+priv fn Tc.check_special_inst_head(mut tc: Tc, ctxt: TypeCtxt, c: Class, tys: Tys) fails { Stop } {
+    let d = tc.s.class(c)
+    if d.abstract_ && !tc.gbl.is_boot { fail tc.err("TcRnIllegalInstance") }
+    let hand_written = match ctxt { .InstDecl { standalone } => !standalone, .SpecInst | .DerivClause | .Sigma => false, _ => true }
+    let derived = match ctxt { .InstDecl { standalone } => standalone, .DerivClause => true, _ => false }
+    let quantified = ctxt is .Sigma
+    match tc.s.name_unique(d.name) {
+        fhc.exact.builtin.TYPEABLE_CLASS_KEY => if hand_written { fail tc.err("TcRnIllegalInstance") }
+        fhc.exact.builtin.KNOWN_NAT_CLASS_NAME_KEY | fhc.exact.builtin.KNOWN_SYMBOL_CLASS_NAME_KEY | fhc.exact.builtin.KNOWN_CHAR_CLASS_NAME_KEY =>
+            if hand_written || derived { fail tc.err("TcRnIllegalInstance") }
+        fhc.exact.builtin.HEQ_TYCON_KEY | fhc.exact.builtin.EQ_TYCON_KEY | fhc.exact.builtin.COERCIBLE_TYCON_KEY | fhc.exact.builtin.WITH_DICT_CLASS_KEY
+            | fhc.exact.builtin.UNSATISFIABLE_CLASS_NAME_KEY => if !quantified { fail tc.err("TcRnIllegalInstance") }
+        fhc.exact.builtin.GEN_CLASS_KEY | fhc.exact.builtin.GEN1_CLASS_KEY => if hand_written {
+            if tc.gbl.safe_language { fail tc.err("TcRnIllegalInstance") }
+            // `recordUnsafeInfer`
+            tc.gbl.safe_infer = false
+        }
+        fhc.exact.builtin.HAS_FIELD_CLASS_NAME_KEY => if !quantified { tc.check_has_field_inst(tys)? }
+        _ => {}
+    }
+    if tc.s.is_c_tuple_class(c) { fail tc.err("TcRnTupleConstraintInst") }
+    // `check_h98_arg_shape`
+    if ctxt is .SpecInst | .DerivClause | .Sigma { return }
+    let shown = tc.s.filter_out_invisible_types(d.tycon, tys)
+    if !tc.xopt(.TypeSynonymInstances) {
+        // `tcInstHeadTyNotSynonym`
+        for i in 0..shown.len {
+            if tc.s.ty(tc.s.ty_at(shown, i)) is .ConApp { tc: con, .. } && tc.s.is_type_synonym_tycon(con)
+                && !tc.s.has_key(con, fhc.exact.builtin.UNRESTRICTED_FUN_TYCON_KEY) { fail tc.err("TcRnIllegalInstance") }
+        }
+    }
+    if !tc.xopt(.FlexibleInstances) {
+        for i in 0..shown.len { if !tc.s.inst_head_is_flat(tc.s.ty_at(shown, i)) { fail tc.err("TcRnIllegalInstance") } }
+    }
+    if shown.len != 1 && !tc.xopt(.MultiParamTypeClasses) && !(tc.xopt(.NullaryTypeClasses) && shown.len == 0) { fail tc.err("TcRnIllegalInstance") }
+}
+
+/// `tcInstHeadTyAppAllTyVars`: a type constructor and different variables.
+priv fn Store.inst_head_is_flat(mut s: Store, t: Ty) -> bool {
+    let bare = s.drop_casts(t)
+    if s.tc_split_ty_con_app(bare) is .Some((con, all)) {
+        let args = s.filter_out_invisible_types(con, all)
+        if s.has_key(con, fhc.exact.builtin.FUN_TYCON_KEY) && args.len > 0 && s.is_many_ty(s.ty_at(args, 0)) { args = args.drop(1) }
+        let seen = fhc.exact.Map64 {}
+        for i in 0..args.len {
+            let v = s.get_ty_var(s.ty_at(args, i))
+            if v.id == 0 || s.in_set(seen, v) { return false }
+            seen = s.add_to_set(seen, v)
+        }
+        return true
+    }
+    s.ty(bare) is .Num { .. } | .Str { .. } | .Char { .. }
+}
+
+/// `dropCasts`
+priv fn Store.drop_casts(mut s: Store, t: Ty) -> Ty {
+    match s.ty(t) {
+        .Cast { ty, .. } => s.drop_casts(ty)
+        .App { fun, arg } => s.mk_app_ty(s.drop_casts(fun), s.drop_casts(arg))
+        .Fun { af, mult, arg, res } => s.mk_fun_ty(af, s.drop_casts(mult), s.drop_casts(arg), s.drop_casts(res))
+        .ConApp { tc, args } => {
+            let base = s.stack.len()
+            for i in 0..args.len { s.stack.push(s.drop_casts(s.ty_at(args, i)).id) }
+            s.mk_ty_con_app(tc, s.pop_tys(base))
+        }
+        .ForAll { v, flag, body } => s.mk_for_all_ty(v, flag, s.drop_casts(body))
+        _ => t
+    }
+}
+
+/// `checkHasFieldInst`: only for fields that the record type doesn't have itself.
+priv fn Tc.check_has_field_inst(mut tc: Tc, tys: Tys) fails { Stop } {
+    let label = tc.s.ty_at(tys, 1)
+    let (con, _) = match tc.s.split_ty_con_app(tc.s.ty_at(tys, 2)) { .Some(x) => x, .None => fail tc.err("TcRnIllegalInstance") }
+    if tc.s.is_family_tycon(con) { fail tc.err("TcRnIllegalInstance") }
+    match tc.s.is_str_lit_ty(label) {
+        .Some(text) => if tc.s.lookup_ty_con_field_label(text, con).id != 0 { fail tc.err("TcRnIllegalInstance") }
+        .None => if tc.s.tycon_fields(con).len != 0 && !tc.s.types_are_apart(tc.s.type_kind(label), tc.s.wired.symbol_kind) { fail tc.err("TcRnIllegalInstance") }
+    }
+}
+
+/// `validDerivPred`: whether deriving may infer this constraint for an instance whose head has this size.
+pub fn Store.valid_deriv_pred(mut s: Store, head: PatersonSize, pred: Ty) -> bool {
+    let none = fhc.exact.Map64 {}
+    match s.classify_pred_type(pred) {
+        .Eq { .. } | .ForAll { .. } => false
+        .Class { class_, tys } => {
+            if !s.lt_paterson_size(s.p_size_class_pred(none, class_, tys), head) { return false }
+            let shown = s.filter_out_invisible_types(s.class(class_).tycon, tys)
+            for i in 0..shown.len { if s.ty_cons_of_type(s.ty_at(shown, i)).root != 0 { return false } }
+            true
+        }
+        .Irred { .. } => s.lt_paterson_size(s.p_size_type(none, pred), head) && s.ty_cons_of_type(pred).root == 0
+    }
+}
+
+/// `checkValidInstance`: the head of an instance declaration and its context.
+pub fn Tc.check_valid_instance(mut tc: Tc, ctxt: TypeCtxt, sig: HsSigType, t: Ty) fails { Stop } {
+    let (theta, tau) = tc.s.split_inst_ty_for_validity(t)
+    let .ConApp { tc: con, args } = tc.s.ty(tau) else { fail tc.err("TcRnIllegalInstance") }
+    let c = tc.s.tycon_class(con)
+    if c.id == 0 { fail tc.err("TcRnIllegalInstance") }
+    let outer = tc.enter(tc.s.hs.type__span(tc.s.hs.inst_decl_head(sig)))
+    tc.check_valid_inst_head(ctxt, c, args)?
+    tc.leave(outer)
+    tc.check_theta(ctxt, theta)?
+    let undecidable = tc.xopt(.UndecidableInstances)
+    if undecidable { tc.check_ambiguity(ctxt, t)? } else { tc.check_inst_termination(theta, tau)? }
+    if !tc.s.check_inst_coverage(undecidable, c, theta, args) { fail tc.err("TcRnIllegalInstance") }
+}
+
+/// `splitInstTyForValidity`: the context and the head, synonyms not expanded.
+priv fn Store.split_inst_ty_for_validity(mut s: Store, t: Ty) -> (Tys, Ty) {
+    let at = t
+    while s.ty(at) is .ForAll { flag, body, .. } && flag.is_invisible() { at = body }
+    let theta: Vec<Ty> = []
+    while s.ty(at) is .Fun { af, arg, res, .. } && !af.is_visible() {
+        theta.push(arg)
+        at = res
+    }
+    (s.add_tys(theta), at)
+}
+
+/// `checkInstTermination`: the Paterson conditions.
+priv fn Tc.check_inst_termination(mut tc: Tc, theta: Tys, head: Ty) fails { Stop } {
+    let none = fhc.exact.Map64 {}
+    tc.check_paterson(none, theta, tc.s.p_size_type(none, head))?
+}
+
+priv fn Tc.check_paterson(mut tc: Tc, bound: fhc.exact.Map64, theta: Tys, head: PatersonSize) fails { Stop } {
+    for i in 0..theta.len {
+        let pred = tc.s.ty_at(theta, i)
+        let size = match tc.s.classify_pred_type(pred) {
+            .Eq { .. } => continue
+            .Irred { .. } => tc.s.p_size_type(bound, pred)
+            .Class { class_, tys } => {
+                if tc.s.is_c_tuple_class(class_) {
+                    tc.check_paterson(bound, tys, head)?
+                    continue
+                }
+                tc.s.p_size_class_pred(bound, class_, tys)
+            }
+            .ForAll { tvs, head: inner, .. } => {
+                let more = bound
+                for k in 0..tvs.len { more = tc.s.add_to_set(more, tc.s.var_at(tvs, k)) }
+                tc.check_paterson(more, tc.s.add_tys([inner]), head)?
+                continue
+            }
+        }
+        if !tc.s.lt_paterson_size(size, head) { fail tc.err("TcRnPatersonCondFailure") }
+    }
+}
+
+// ---- Equations of type families ----
+
+/// `checkValidCoAxiom`: the equations of a closed type family.
+pub fn Tc.check_valid_co_axiom(mut tc: Tc, ax: Axiom) fails { Stop } {
+    let con = tc.s.axiom(ax).tycon
+    let n = tc.s.axiom_branches(ax).len
+    for i in 0..n { tc.check_valid_co_ax_branch(con, tc.s.branch(ax, i))? }
+    let flags = tc.s.tycon_injectivity(con)
+    let injective = [x != 0 for x in tc.s.items(flags)]
+    // The equations that can apply, the newest last: GHC's list is this one backwards.
+    let earlier: Vec<Branch> = []
+    for i in 0..n {
+        let b = tc.s.branch(ax, i)
+        if tc.s.is_dominated_by(b.lhs, earlier[..]) {
+            tc.warn_of("inaccessible-code", b.loc, .InaccessibleCoAxBranch { con, branch: b })
+            continue
+        }
+        if injective.len() > 0 {
+            for k in 0..earlier.len() {
+                let at = earlier.len() - 1 - k
+                if tc.s.injective_branches(injective[..], b, earlier[at]) is .Some((new, old)) {
+                    let others = earlier.clone()
+                    others[at] = old
+                    if !tc.s.is_dominated_by(new.lhs, others[..]) { fail tc.err_at(earlier[at].loc, "TcRnFamInstNotInjective") }
+                }
+            }
+            tc.check_injective_equation(con, injective[..], b)?
+        }
+        earlier.push(b)
+    }
+}
+
+/// `checkValidCoAxBranch`
+pub fn Tc.check_valid_co_ax_branch(mut tc: Tc, fam: TyCon, branch: Branch) fails { Stop } {
+    let outer = tc.enter(branch.loc)
+    tc.check_valid_ty_fam_eqn(fam, branch.lhs, branch.rhs)?
+    tc.leave(outer)
+}
+
+/// `checkValidTyFamEqn`
+pub fn Tc.check_valid_ty_fam_eqn(mut tc: Tc, fam: TyCon, pats: Tys, rhs: Ty) fails { Stop } {
+    tc.check_valid_type_pats(fam, pats)?
+    if tc.s.is_type_family_tycon(fam) && pats.len > tc.s.tycon(fam).arity { fail tc.err("TcRnOversaturatedVisibleKindArg") }
+    tc.check_valid_mono_type(rhs)?
+    if tc.xopt(.UndecidableInstances) { return }
+    // `checkFamInstRhs`
+    let none = fhc.exact.Map64 {}
+    let zero = PatersonSize {}
+    let size = tc.s.p_size_types(none, zero, pats)
+    let calls: Vec<(TyCon, Tys)> = []
+    tc.s.ty_fam_insts(rhs, mut calls)
+    for (con, args) in calls {
+        if !tc.s.is_stuck_type_family(con) && !tc.s.lt_paterson_size(tc.s.p_size_types(none, zero, args), size) { fail tc.err("TcRnPatersonCondFailure") }
+    }
+}
+
+/// `tcTyFamInsts`: the applications of type families in a type, with as many arguments as they need.
+pub fn Store.ty_fam_insts(mut s: Store, t: Ty, mut out: Vec<(TyCon, Tys)>) {
+    let view = s.core_view(t)
+    if view.id != 0 { return s.ty_fam_insts(view, mut out) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => {}
+        .ConApp { tc, args } => {
+            if s.is_type_family_tycon(tc) { return out.push((tc, args.take(s.tycon(tc).arity))) }
+            for i in 0..args.len { s.ty_fam_insts(s.ty_at(args, i), mut out) }
+        }
+        .ForAll { v, body, .. } => {
+            s.ty_fam_insts(s.var_type(v), mut out)
+            s.ty_fam_insts(body, mut out)
+        }
+        .Fun { mult, arg, res, .. } => for x in [mult, arg, res] { s.ty_fam_insts(x, mut out) }
+        .App { fun, arg } => {
+            s.ty_fam_insts(fun, mut out)
+            s.ty_fam_insts(arg, mut out)
+        }
+        .Cast { ty, .. } => s.ty_fam_insts(ty, mut out)
+    }
+}
+
+/// `checkValidAssocTyFamDeflt`: the default of an associated type is for different variables.
+pub fn Tc.check_valid_assoc_ty_fam_deflt(mut tc: Tc, pats: Tys) fails { Stop } {
+    let seen = fhc.exact.Map64 {}
+    for i in 0..pats.len {
+        let v = tc.s.get_ty_var(tc.s.ty_at(pats, i))
+        if v.id == 0 || tc.s.in_set(seen, v) { fail tc.err("TcRnIllegalInstance") }
+        seen = tc.s.add_to_set(seen, v)
+    }
+}
+
+/// `checkTyFamEqnValidityInfo`
+pub fn Tc.check_ty_fam_eqn_validity_info(mut tc: Tc, fam: TyCon, check: EqnValidity) fails { Stop } {
+    let outer = tc.enter(check.loc)
+    tc.check_fam_pat_binders(fam, check.qtvs, check.non_user, check.pats, check.rhs)?
+    tc.leave(outer)
+}
+
+/// `checkFamPatBinders`: the patterns bind what the right side uses, and what the user's `forall` binds.
+pub fn Tc.check_fam_pat_binders(mut tc: Tc, fam: TyCon, tvs: Vars, non_user: fhc.exact.Map64, pats: Tys, rhs: Ty) fails { Stop } {
+    let _ = (fam, non_user)
+    let found = tc.s.injective_vars_of_types(false, pats)
+    let bound = found
+    for i in 0..tvs.len { bound = tc.s.add_to_set(bound, tc.s.var_at(tvs, i)) }
+    let used = tc.s.ty_co_vars_of_type_list(rhs)
+    for i in 0..used.len {
+        let v = tc.s.var_at(used, i)
+        if !tc.s.in_set(bound, v) { fail tc.err_at(tc.s.name_span(tc.s.var_name(v)), "TcRnIllegalInstance") }
+    }
+    for i in 0..tvs.len {
+        let v = tc.s.var_at(tvs, i)
+        if !tc.s.in_set(found, v) { fail tc.err_at(tc.s.name_span(tc.s.var_name(v)), "TcRnIllegalInstance") }
+    }
+}
+
+/// `checkValidTypePats`: no `forall` and no type family in the arguments of an instance.
+priv fn Tc.check_valid_type_pats(mut tc: Tc, con: TyCon, args: Tys) fails { Stop } {
+    let calls: Vec<(TyCon, Tys)> = []
+    for i in 0..args.len {
+        let t = tc.s.ty_at(args, i)
+        tc.check_valid_mono_type(t)?
+        tc.s.ty_fam_insts(t, mut calls)
+    }
+    let _ = con
+    if calls.len() > 0 { fail tc.err("TcRnIllegalInstance") }
+}
+
+/// `checkConsistentFamInst`: the arguments of an associated instance are those of the class instance it stands in.
+pub fn Tc.check_consistent_fam_inst(mut tc: Tc, assoc: AssocInst, fam: TyCon, branch: Branch) fails { Stop } {
+    if assoc.class_.id == 0 { return }
+    if tc.s.tycon_assoc(fam).id != tc.s.class(assoc.class_).tycon.id { fail tc.err("TcRnIllegalInstance") }
+    let binders = tc.s.tycon(fam).binders
+    let fixed = fhc.exact.Map64 {}
+    for i in 0..assoc.ty_vars.len { fixed = tc.s.add_to_set(fixed, tc.s.var_at(assoc.ty_vars, i)) }
+    let left = Subst {}
+    let right = Subst {}
+    // A data instance with a kind signature may have fewer arguments than the family has binders.
+    for i in 0..std.num.min(binders.len, branch.lhs.len + branch.eta_tvs.len) {
+        let wanted = tc.s.lookup_ty_var(assoc.inst_env, tc.s.binder_at(binders, i).v)
+        if wanted.id == 0 { continue }
+        // `etaExpandCoAxBranch`
+        let given = if i < branch.lhs.len { tc.s.ty_at(branch.lhs, i) } else { tc.s.mk_ty_var_ty(tc.s.var_at(branch.eta_tvs, i - branch.lhs.len)) }
+        let a = tc.s.add_tys([wanted])
+        let b = tc.s.add_tys([given])
+        let one = tc.s.tc_match_tys_x_bm(.AllBut { vars: fixed }, false, left, a, b)
+        let two = tc.s.tc_match_tys_x_bm(.AllBut { vars: fixed }, false, right, b, a)
+        if one is .Some(x) && two is .Some(y) {
+            left = x
+            right = y
+        } else { fail tc.err("TcRnIllegalInstance") }
+    }
+}
+
+/// `checkTyConTelescope`: a binder's kind mentions only binders before it.
+pub fn Tc.check_ty_con_telescope(mut tc: Tc, con: TyCon) fails { Stop } {
+    let binders = tc.s.tycon(con).binders
+    let bound = fhc.exact.Map64 {}
+    for i in 0..binders.len {
+        let v = tc.s.binder_at(binders, i).v
+        if !tc.s.maps.within(tc.s.ty_co_vars_of_type(tc.s.var_type(v)), bound) { fail tc.err("TcRnBadTyConTelescope") }
+        bound = tc.s.add_to_set(bound, v)
+    }
+}

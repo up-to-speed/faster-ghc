@@ -1,0 +1,828 @@
+/// Arrow notation: `proc` expressions.
+///
+/// A command becomes an arrow whose input is a tuple of the variables that the command needs (`env`) and a stack of arguments. Which variables it needs is known only
+/// when the command is done. GHC ties a knot there (`trimInput`), which works because nothing but types and tuples looks at them. Here a command is done in two
+/// steps: `ds_cmd` does everything that has an effect and finds the free variables, and leaves a `CmdCode`; `cmd_code` builds the arrow once `env` is known.
+///
+/// Ported from GHC.HsToCore.Arrows.
+namespace fhc.exact.core
+
+/// `DsCmdEnv`: variables for the methods of the arrow. One that the type checker left out is 0.
+@derive(Copy)
+pub struct CmdEnv {
+    pub arr: Var = Var {}
+    pub compose: Var = Var {}
+    pub first: Var = Var {}
+    pub app: Var = Var {}
+    pub choice: Var = Var {}
+    pub loop_: Var = Var {}
+}
+
+/// What is left to build of a command: index into `Ds.cmds`.
+@derive(Copy)
+pub struct CmdCode { pub id: u32 = 0 }
+
+/// `env_ty` is the type of the tuple of `env`.
+@derive(Copy)
+pub enum CmdNode {
+    Missing
+    /// `do_premap ids (envStackType env stack_ty) mid res (matchEnvStack env stack_id body) rest`
+    Premap { stack_ty: Ty, stack_id: Var, mid: Ty, res: Ty, body: Expr, rest: Expr, new: EnvNumbers }
+    /// `do_premap ids env_ty mid res (matchEnv env body) rest`
+    PremapEnv { mid: Ty, res: Ty, body: Expr, rest: Expr, new: EnvNumbers }
+    /// `do_arr ids env_ty res (matchEnv env body)`
+    Arr { res: Ty, body: Expr, new: EnvNumbers }
+    /// A `do` block: `do_premap ids (env_ty, stack_ty) env_ty res fst stmts`. The numbers are those of `mkFstExpr`.
+    Do { stack_ty: Ty, res: Ty, stmts: CmdCode, a: u64, b: u64, pair: u64 }
+    /// Its last statement: `do_premap ids env_ty (env_ty, ()) res (\v -> (v, ())) body`
+    Last { res: Ty, body: CmdCode, v: u64 }
+    /// A statement before others: `do_compose ids env_ty mid res stmt rest`
+    Then { mid: Ty, res: Ty, stmt: CmdCode, rest: Expr }
+    /// `HsCmdArrForm`: `args` is a range of `Ds.cmd_args`.
+    Form { op: Expr, args: fhc.exact.List }
+    Wrapped { wrap: DsWrap, cmd: CmdCode }
+}
+
+/// The unique numbers that `matchEnv` and `matchEnvStack` take: for the variable of the tuple, for taking the tuple apart, for the variable of the pair.
+@derive(Copy)
+pub struct EnvNumbers { pub tup: u64, pub parts: fhc.exact.Supply, pub pair: u64 = 0 }
+
+/// An argument of a control operator (`dsTrimCmdArg`), without its input: `binds` is a range of `Ds.binds`, `env` what the command needs.
+@derive(Copy)
+pub struct CmdArg { pub ids: CmdEnv, pub binds: fhc.exact.List, pub code: Expr, pub env: Vars, pub stack_ty: Ty, pub stack_id: Var, pub res_ty: Ty, pub new: EnvNumbers }
+
+/// `trimInput`: the arrow of a command, its free variables, and the same as a list: what its input has.
+@derive(Copy)
+pub struct TrimmedCmd { pub code: Expr, pub free: fhc.exact.DMap, pub env: Vars }
+
+priv fn Tc.new_cmd(mut tc: Tc, node: CmdNode) -> CmdCode {
+    tc.ds.cmds.push(node)
+    CmdCode { id: (tc.ds.cmds.len() - 1).to_u32() }
+}
+
+// ---- The arrow's methods ----
+
+/// `mkCmdEnv`: also gives the bindings of the variables.
+priv fn Tc.mk_cmd_env(mut tc: Tc, table: Seq<CmdName>) -> (Vec<Bind>, CmdEnv) fails { Stop } {
+    let binds: Vec<Bind> = []
+    let ids = CmdEnv {}
+    for i in 0..table.len {
+        let row = tc.s.hs.cmd_name(tc.s.hs.at(table, i))
+        let rhs = tc.ds_expr(row.e)?
+        let v = tc.new_many_local_ds(tc.s.expr_type(rhs))
+        binds.push(tc.s.non_rec(v, rhs))
+        let key = tc.s.name_unique(row.name)
+        if key == fhc.exact.builtin.ARR_A_ID_KEY { ids.arr = v }
+        if key == fhc.exact.builtin.COMPOSE_A_ID_KEY { ids.compose = v }
+        if key == fhc.exact.builtin.FIRST_A_ID_KEY { ids.first = v }
+        if key == fhc.exact.builtin.APP_A_ID_KEY { ids.app = v }
+        if key == fhc.exact.builtin.CHOICE_A_ID_KEY { ids.choice = v }
+        if key == fhc.exact.builtin.LOOP_A_ID_KEY { ids.loop_ = v }
+    }
+    (move binds, ids)
+}
+
+/// A method with its type arguments and its arguments.
+priv fn Store.call_method(mut s: Store, method: Var, tys: [Ty], args: [Expr]) -> Expr {
+    if method.id == 0 { s.panic("mkCmdEnv: not found") }
+    let e = s.mk_var(method)
+    for ty in tys { e = s.mk_app(e, s.add_expr(.Type { ty })) }
+    s.mk_apps(e, args)
+}
+
+/// `do_arr`: `arr :: forall b c. (b -> c) -> a b c`
+priv fn Store.do_arr(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, f: Expr) -> Expr { s.call_method(ids.arr, [b, c], [f]) }
+
+/// `do_compose`: `(>>>) :: forall b c d. a b c -> a c d -> a b d`
+priv fn Store.do_compose(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, d: Ty, f: Expr, g: Expr) -> Expr { s.call_method(ids.compose, [b, c, d], [f, g]) }
+
+/// `do_first`: `first :: forall b c d. a b c -> a (b, d) (c, d)`
+priv fn Store.do_first(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, d: Ty, f: Expr) -> Expr { s.call_method(ids.first, [b, c, d], [f]) }
+
+/// `do_app`: `app :: forall b c. a (a b c, b) c`
+priv fn Store.do_app(mut s: Store, ids: CmdEnv, b: Ty, c: Ty) -> Expr { s.call_method(ids.app, [b, c], []) }
+
+/// `do_choice`: `(|||) :: forall b d c. a b d -> a c d -> a (Either b c) d`
+priv fn Store.do_choice(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, d: Ty, f: Expr, g: Expr) -> Expr { s.call_method(ids.choice, [b, d, c], [f, g]) }
+
+/// `do_loop`: `loop :: forall b d c. a (b, d) (c, d) -> a b c`
+priv fn Store.do_loop(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, d: Ty, f: Expr) -> Expr { s.call_method(ids.loop_, [b, d, c], [f]) }
+
+/// `do_premap`: `arr f >>> g`
+priv fn Store.do_premap(mut s: Store, ids: CmdEnv, b: Ty, c: Ty, d: Ty, f: Expr, g: Expr) -> Expr {
+    let first = s.do_arr(ids, b, c, f)
+    s.do_compose(ids, b, c, d, first, g)
+}
+
+// ---- Pairs and environments ----
+
+/// `mkCorePairTy`
+priv fn Store.core_pair_ty(mut s: Store, a: Ty, b: Ty) -> Ty { s.mk_boxed_tuple_ty(s.add_tys([a, b])) }
+
+/// `mkCorePairExpr`
+priv fn Store.core_pair(mut s: Store, a: Expr, b: Expr) -> Expr { s.mk_core_tup([a, b]) }
+
+/// `mkCoreUnitExpr`
+priv fn Store.core_unit(mut s: Store) -> Expr { s.mk_core_tup([]) }
+
+/// `envStackType`
+priv fn Store.env_stack_type(mut s: Store, env: Vars, stack_ty: Ty) -> Ty { s.core_pair_ty(s.mk_big_core_var_tup_ty(env), stack_ty) }
+
+/// `buildEnvStack`
+priv fn Store.build_env_stack(mut s: Store, env: Vars, stack_id: Var) -> Expr {
+    let tuple = s.mk_big_core_var_tup(env)
+    s.core_pair(tuple, s.mk_var(stack_id))
+}
+
+/// `coreCasePair`
+priv fn Store.core_case_pair(mut s: Store, scrut: Var, a: Var, b: Var, body: Expr) -> Expr {
+    let con: AltCon = .Data { con: s.tuple_data_con(.Boxed, 2) }
+    let ty = s.expr_type(body)
+    let alts = s.add_alts([Alt { con, vars: s.add_vars([a, b]), rhs: body }])
+    s.add_expr(.Case { scrut: s.mk_var(scrut), binder: scrut, ty, alts })
+}
+
+/// `coreCaseTuple`
+priv fn Tc.core_case_tuple(mut tc: Tc, scrut: Var, vars: Vars, body: Expr) -> Expr {
+    let us = tc.ds_unique_supply()
+    tc.s.mk_big_tuple_case(mut us, vars, body, tc.s.mk_var(scrut))
+}
+
+/// The numbers of `matchEnv`
+priv fn Tc.new_env_numbers(mut tc: Tc) -> EnvNumbers {
+    let tup = tc.ds_unique()
+    EnvNumbers { tup, parts: tc.ds_unique_supply() }
+}
+
+/// The numbers of `matchEnvStack`
+priv fn Tc.new_env_stack_numbers(mut tc: Tc) -> EnvNumbers {
+    let new = tc.new_env_numbers()
+    EnvNumbers { pair: tc.ds_unique(), ..new }
+}
+
+/// `matchEnv`: `\(x1, .., xn) -> body`. Gives the variable and what is under the lambda.
+priv fn Store.open_env(mut s: Store, env: Vars, body: Expr, new: EnvNumbers) -> (Var, Expr) {
+    let v = s.mk_sys_local("ds", new.tup, s.wired.many_ty, s.mk_big_core_var_tup_ty(env))
+    let us = new.parts
+    let e = s.mk_big_tuple_case(mut us, env, body, s.mk_var(v))
+    (v, e)
+}
+
+/// `matchEnv`
+priv fn Store.match_env(mut s: Store, env: Vars, body: Expr, new: EnvNumbers) -> Expr {
+    let (v, e) = s.open_env(env, body, new)
+    s.mk_lams_of([v], e)
+}
+
+/// `matchEnvStack`: `\((x1, .., xn), stack_id) -> body`
+priv fn Store.match_env_stack(mut s: Store, env: Vars, stack_id: Var, body: Expr, new: EnvNumbers) -> Expr {
+    let (v, e) = s.open_env(env, body, new)
+    let ty = s.core_pair_ty(s.var_type(v), s.var_type(stack_id))
+    let pair = s.mk_sys_local("ds", new.pair, s.wired.many_ty, ty)
+    s.mk_lams_of([pair], s.core_case_pair(pair, v, stack_id, e))
+}
+
+/// `matchVarStack`: `body` with the parameters taken from the stack `(p1, .. (pn, stack_id) ..)`, whose variable it gives.
+priv fn Tc.match_var_stack(mut tc: Tc, params: Vars, stack_id: Var, body: Expr) -> (Var, Expr) {
+    let tail = stack_id
+    let e = body
+    for i in 0..params.len {
+        let p = tc.s.var_at(params, params.len - 1 - i)
+        let ty = tc.s.core_pair_ty(tc.s.var_type(p), tc.s.var_type(tail))
+        let pair = tc.new_many_local_ds(ty)
+        e = tc.s.core_case_pair(pair, p, tail, e)
+        tail = pair
+    }
+    (tail, e)
+}
+
+/// `splitTypeAt`: the types of the first `n` arguments on a stack, and of what is below them.
+priv fn Tc.split_type_at(mut tc: Tc, n: u32, ty: Ty) -> (Tys, Ty) fails { Stop } {
+    let tys: Vec<Ty> = []
+    let rest = ty
+    for _ in 0..n {
+        let (_, args) = tc.s.tc_split_ty_con_app(rest) ?? (TyCon {}, Tys {})
+        if args.len != 2 { fail tc.err("splitTypeAt") }
+        tys.push(tc.s.ty_at(args, 0))
+        rest = tc.s.ty_at(args, 1)
+    }
+    (tc.s.add_tys(tys), rest)
+}
+
+/// `foldr (uncurry bindNonRec) body (zip vars rhss)`
+priv fn Tc.bind_vars(mut tc: Tc, vars: Vars, rhss: [Expr], body: Expr) -> Expr {
+    let e = body
+    let n = std.num.min(vars.len.to_u64(), rhss.len())
+    for i in 0..n { e = tc.s.bind_non_rec(tc.s.var_at(vars, (n - 1 - i).to_u32()), rhss[n - 1 - i], e) }
+    e
+}
+
+/// The free variables of expressions that are among `local`: `exprsFreeIdsDSet es `uniqDSetIntersectUniqSet` local`
+priv fn Store.free_locals(mut s: Store, es: [Expr], local: fhc.exact.Map64) -> fhc.exact.DMap {
+    let all = s.d_var_set(s.exprs_free_ids_list(es))
+    fhc.exact.DMap { map: s.maps.common(all.map, local), next: all.next }
+}
+
+/// `uniqDSetMinusUniqSet`
+priv fn Store.without_set(mut s: Store, set: fhc.exact.DMap, other: fhc.exact.Map64) -> fhc.exact.DMap { fhc.exact.DMap { map: s.maps.minus(set.map, other), next: set.next } }
+
+// ---- proc ----
+
+/// `dsProcExpr`: `proc p -> c` becomes `arr (\p -> ((xs), ())) >>> c'`, with the variables `xs` that `c` needs.
+pub fn Tc.ds_proc_expr(mut tc: Tc, pat: HsPat, cmd: CmdTop) -> Expr fails { Stop } {
+    let top = tc.s.hs.cmd_top(cmd)
+    let (binds, ids) = tc.mk_cmd_env(top.table)?
+    let bound: Vec<Var> = []
+    tc.s.hs.collect_pat_vars_and_dicts(pat, mut bound)
+    let locals = tc.s.var_set(tc.s.add_vars(bound))
+    let unit_ty = tc.s.unit_ty()
+    let c = tc.ds_fix_cmd(ids, locals, unit_ty, top.res_ty, top.cmd)?
+    let env_stack_ty = tc.s.env_stack_type(c.env, unit_ty)
+    let tuple = tc.s.mk_big_core_var_tup(c.env)
+    let env_stack = tc.s.core_pair(tuple, tc.s.core_unit())
+    let ctxt = tc.s.hs.add_match_ctxt(Span {}, .Arrow { arrow: .Proc })
+    let fail_ = tc.mk_fail_expr(ctxt, env_stack_ty)?
+    let v = tc.select_match_var(tc.s.wired.many_ty, pat)
+    let code = tc.match_simply(tc.s.mk_var(v), ctxt, pat, env_stack, fail_)?
+    let pat_ty = tc.s.hs_pat_type(pat)
+    let fun = tc.s.mk_lams_of([v], code)
+    let e = tc.s.do_premap(ids, pat_ty, env_stack_ty, top.res_ty, fun, c.code)
+    tc.s.mk_lets(binds, e)
+}
+
+/// `dsfixCmd`
+priv fn Tc.ds_fix_cmd(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_ty: Ty, res_ty: Ty, cmd: HsExpr) -> TrimmedCmd fails { Stop } {
+    let (code, free) = tc.ds_cmd(ids, local, stack_ty, res_ty, cmd)?
+    tc.trim_input(ids, code, free)
+}
+
+/// `trimInput`, after its argument ran.
+priv fn Tc.trim_input(mut tc: Tc, ids: CmdEnv, code: CmdCode, free: fhc.exact.DMap) -> TrimmedCmd {
+    let env = tc.s.d_set_items(free)
+    TrimmedCmd { code: tc.cmd_code(ids, code, env), free, env }
+}
+
+/// Builds the arrow of a command whose input has the variables `env`.
+priv fn Tc.cmd_code(mut tc: Tc, ids: CmdEnv, code: CmdCode, env: Vars) -> Expr {
+    let env_ty = tc.s.mk_big_core_var_tup_ty(env)
+    match tc.ds.cmds[code.id.to_u64()] {
+        .Premap { stack_ty, stack_id, mid, res, body, rest, new } => {
+            let fun = tc.s.match_env_stack(env, stack_id, body, new)
+            tc.s.do_premap(ids, tc.s.core_pair_ty(env_ty, stack_ty), mid, res, fun, rest)
+        }
+        .PremapEnv { mid, res, body, rest, new } => {
+            let fun = tc.s.match_env(env, body, new)
+            tc.s.do_premap(ids, env_ty, mid, res, fun, rest)
+        }
+        .Arr { res, body, new } => {
+            let fun = tc.s.match_env(env, body, new)
+            tc.s.do_arr(ids, env_ty, res, fun)
+        }
+        .Do { stack_ty, res, stmts, a, b, pair } => {
+            let rest = tc.cmd_code(ids, stmts, env)
+            let pair_ty = tc.s.core_pair_ty(env_ty, stack_ty)
+            let many = tc.s.wired.many_ty
+            let v = tc.s.mk_sys_local("ds", a, many, env_ty)
+            let w = tc.s.mk_sys_local("ds", b, many, stack_ty)
+            let p = tc.s.mk_sys_local("ds", pair, many, pair_ty)
+            // `mkFstExpr`
+            let fst = tc.s.mk_lams_of([p], tc.s.core_case_pair(p, v, w, tc.s.mk_var(v)))
+            tc.s.do_premap(ids, pair_ty, env_ty, res, fst, rest)
+        }
+        .Last { res, body, v } => {
+            let rest = tc.cmd_code(ids, body, env)
+            let v = tc.s.mk_sys_local("ds", v, tc.s.wired.many_ty, env_ty)
+            let pair = tc.s.core_pair(tc.s.mk_var(v), tc.s.core_unit())
+            let fun = tc.s.mk_lams_of([v], pair)
+            tc.s.do_premap(ids, env_ty, tc.s.core_pair_ty(env_ty, tc.s.unit_ty()), res, fun, rest)
+        }
+        .Then { mid, res, stmt, rest } => {
+            let first = tc.cmd_code(ids, stmt, env)
+            tc.s.do_compose(ids, env_ty, mid, res, first, rest)
+        }
+        .Form { op, args } => {
+            let l: Vec<Expr> = []
+            for i in 0..args.len { l.push(tc.cmd_arg_code(tc.ds.cmd_args[(args.from + i).to_u64()], env)) }
+            tc.s.mk_apps(tc.s.mk_app(op, tc.s.add_expr(.Type { ty: env_ty })), l)
+        }
+        .Wrapped { wrap, cmd } => {
+            let e = tc.cmd_code(ids, cmd, env)
+            tc.ds_wrap(wrap, e)
+        }
+        .Missing => {
+            tc.s.panic("dsCmd")
+            Expr {}
+        }
+    }
+}
+
+/// The end of `dsTrimCmdArg`: an argument of a control operator gets the same input as the whole command, and takes what it needs from it.
+priv fn Tc.cmd_arg_code(mut tc: Tc, a: CmdArg, env: Vars) -> Expr {
+    let e = a.code
+    let same = a.env.len == env.len
+    if same { for i in 0..env.len { if !tc.s.same_var(tc.s.var_at(a.env, i), tc.s.var_at(env, i)) { same = false } } }
+    if !same {
+        let trim = tc.s.match_env_stack(env, a.stack_id, tc.s.build_env_stack(a.env, a.stack_id), a.new)
+        let in_ty = tc.s.env_stack_type(env, a.stack_ty)
+        let mid = tc.s.env_stack_type(a.env, a.stack_ty)
+        e = tc.s.do_premap(a.ids, in_ty, mid, a.res_ty, trim, e)
+    }
+    tc.s.mk_lets(tc.ds.binds[a.binds.from.to_u64()..(a.binds.from + a.binds.len).to_u64()].to_vec(), e)
+}
+
+// ---- Commands ----
+
+/// `dsCmd`: `D; xs |-a c : stk --> t` becomes `D |- c' :: a ((xs), stk) t`. Gives the free variables of the command that are among `local`.
+priv fn Tc.ds_cmd(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_ty: Ty, res_ty: Ty, cmd: HsExpr) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    match tc.s.hs.expr(cmd) {
+        .CmdArrApp { ty, fun, arg, higher, .. } => {
+            let (a_arg_ty, _) = tc.s.split_app_ty(ty) ?? { fail tc.err("tcSplitAppTy") }
+            let (_, arg_ty) = tc.s.split_app_ty(a_arg_ty) ?? { fail tc.err("tcSplitAppTy") }
+            let arrow = tc.ds_expr(fun)?
+            let x = tc.ds_expr(arg)?
+            let stack_id = tc.new_many_local_ds(stack_ty)
+            let new = tc.new_env_stack_numbers()
+            match higher {
+                // `f -< arg`: `arr (\((xs), _stk) -> arg) >>> f`
+                .FirstOrder => {
+                    let free = tc.s.free_locals([x], local)
+                    (tc.new_cmd(.Premap { stack_ty, stack_id, mid: arg_ty, res: res_ty, body: x, rest: arrow, new }), free)
+                }
+                // `f -<< arg`: `arr (\((xs), _stk) -> (f, arg)) >>> app`
+                .HigherOrder => {
+                    let free = tc.s.free_locals([arrow, x], local)
+                    let mid = tc.s.core_pair_ty(ty, arg_ty)
+                    let body = tc.s.core_pair(arrow, x)
+                    let rest = tc.s.do_app(ids, arg_ty, res_ty)
+                    (tc.new_cmd(.Premap { stack_ty, stack_id, mid, res: res_ty, body, rest, new }), free)
+                }
+            }
+        }
+        // `cmd e`: `arr (\((xs), stk) -> ((ys), (e, stk))) >>> cmd'`
+        .CmdApp { cmd, arg } => {
+            let x = tc.ds_expr(arg)?
+            let arg_ty = tc.s.expr_type(x)
+            let below = tc.s.core_pair_ty(arg_ty, stack_ty)
+            let c = tc.ds_fix_cmd(ids, local, below, res_ty, cmd)?
+            let stack_id = tc.new_many_local_ds(stack_ty)
+            let arg_id = tc.new_many_local_ds(arg_ty)
+            let stack = tc.s.core_pair(tc.s.mk_var(arg_id), tc.s.mk_var(stack_id))
+            let tuple = tc.s.mk_big_core_var_tup(c.env)
+            let body = tc.s.bind_non_rec(arg_id, x, tc.s.core_pair(tuple, stack))
+            let new = tc.new_env_stack_numbers()
+            let free = tc.s.free_locals([x], local)
+            let mid = tc.s.env_stack_type(c.env, below)
+            (tc.new_cmd(.Premap { stack_ty, stack_id, mid, res: res_ty, body, rest: c.code, new }), tc.s.maps.dplus(c.free, free))
+        }
+        .CmdLam { matches } => {
+            let g = tc.s.hs.match_group(matches)
+            if g.alts.len != 1 { fail tc.err("dsCmd") }
+            let m = tc.s.hs.match_(tc.s.hs.at(g.alts, 0))
+            if m.rhs.alts.len != 1 { fail tc.err("dsCmd") }
+            let rhs = tc.s.hs.grhs(tc.s.hs.at(m.rhs.alts, 0))
+            if rhs.guards.len != 0 { fail tc.err("dsCmd") }
+            tc.ds_cmd_lam(ids, local, stack_ty, res_ty, m.pats, rhs.body)?
+        }
+        .CmdPar { cmd } => tc.ds_cmd(ids, local, stack_ty, res_ty, cmd)?
+        .CmdIf { ite, cond, then_, else_ } => tc.ds_cmd_if(ids, local, stack_ty, res_ty, ite, cond, then_, else_)?
+        // `case e of { p -> c .. }`: `arr (\((xs), stk) -> case e of { p -> Left ((ys), stk) .. }) >>> (c' ||| ..)`
+        .CmdCase { scrut, matches } => {
+            let stack_id = tc.new_many_local_ds(stack_ty)
+            let (group, choices) = tc.ds_cases(ids, local, stack_id, stack_ty, res_ty, matches)?
+            let ctxt = tc.s.hs.add_match_ctxt(Span {}, .Arrow { arrow: .Case })
+            let e = tc.s.hs.add_expr(Span {}, .Case { ctxt, scrut, matches: group })
+            let body = tc.ds_expr(e)?
+            let new = tc.new_env_stack_numbers()
+            let free = tc.s.free_locals([body], local)
+            (tc.new_cmd(.Premap { stack_ty, stack_id, mid: tc.s.hs.match_group(group).res_ty, res: res_ty, body, rest: choices, new }), free)
+        }
+        .CmdLamCase { variant, matches } => tc.ds_cmd_lam_case(ids, local, stack_ty, res_ty, variant, matches)?
+        // `let binds in cmd`: `arr (\((xs), stk) -> let binds in ((ys), stk)) >>> c'`
+        .CmdLet { binds, body } => {
+            let bound: Vec<Var> = []
+            tc.s.hs.collect_local_vars(binds, mut bound)
+            let inner = tc.s.add_all_to_set(local, bound)
+            let c = tc.ds_fix_cmd(ids, inner, stack_ty, res_ty, body)?
+            let stack_id = tc.new_many_local_ds(stack_ty)
+            let e = tc.ds_local_binds(binds, tc.s.build_env_stack(c.env, stack_id))?
+            let new = tc.new_env_stack_numbers()
+            let free = tc.s.free_locals([e], local)
+            let mid = tc.s.env_stack_type(c.env, stack_ty)
+            (tc.new_cmd(.Premap { stack_ty, stack_id, mid, res: res_ty, body: e, rest: c.code, new }), free)
+        }
+        // `do { ss }`: `arr (\((xs), ()) -> (xs)) >>> ss'`
+        .CmdDo { stmts, .. } => {
+            let (code, free) = tc.ds_cmd_do(ids, local, res_ty, stmts)?
+            let a = tc.ds_unique()
+            let b = tc.ds_unique()
+            let pair = tc.ds_unique()
+            (tc.new_cmd(.Do { stack_ty, res: res_ty, stmts: code, a, b, pair }), free)
+        }
+        // `(|e c1 .. cn|)`: `e [t_xs] c1' .. cn'`
+        .CmdArrForm { op, args, .. } => {
+            let e = tc.ds_expr(op)?
+            let l: Vec<CmdArg> = []
+            let free = fhc.exact.DMap {}
+            for i in 0..args.len {
+                let (arg, one) = tc.ds_trim_cmd_arg(local, tc.s.hs.at(args, i))?
+                l.push(arg)
+                free = if i == 0 { one } else { tc.s.maps.dplus(free, one) }
+            }
+            let from = tc.ds.cmd_args.len().to_u32()
+            for a in l { tc.ds.cmd_args.push(a) }
+            (tc.new_cmd(.Form { op: e, args: fhc.exact.List { from, len: args.len } }), free)
+        }
+        .Wrap { wrap, e } => {
+            let (code, free) = tc.ds_cmd(ids, local, stack_ty, res_ty, e)?
+            let outer = tc.ds.unspecables
+            let w = tc.ds_hs_wrapper(wrap)?
+            tc.ds.unspecables = outer
+            (tc.new_cmd(.Wrapped { wrap: w, cmd: code }), free)
+        }
+        _ => fail tc.err("dsCmd")
+    }
+}
+
+/// `dsTrimCmdArg`
+priv fn Tc.ds_trim_cmd_arg(mut tc: Tc, local: fhc.exact.Map64, arg: CmdTop) -> (CmdArg, fhc.exact.DMap) fails { Stop } {
+    let top = tc.s.hs.cmd_top(arg)
+    let (binds, ids) = tc.mk_cmd_env(top.table)?
+    let c = tc.ds_fix_cmd(ids, local, top.stack_ty, top.res_ty, top.cmd)?
+    let stack_id = tc.new_many_local_ds(top.stack_ty)
+    let new = tc.new_env_stack_numbers()
+    let from = tc.ds.binds.len().to_u32()
+    for b in binds { tc.ds.binds.push(b) }
+    (CmdArg { ids, binds: fhc.exact.List { from, len: binds.len().to_u32() }, code: c.code, env: c.env, stack_ty: top.stack_ty, stack_id, res_ty: top.res_ty, new }, c.free)
+}
+
+/// `if e then c1 else c2`: `arr (\((xs), stk) -> if e then Left ((xs1), stk) else Right ((xs2), stk)) >>> c1' ||| c2'`
+priv fn Tc.ds_cmd_if(
+    mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_ty: Ty, res_ty: Ty, ite: SyntaxExpr, cond: HsExpr, then_: HsExpr, else_: HsExpr
+) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    let c = tc.ds_expr(cond)?
+    let t = tc.ds_fix_cmd(ids, local, stack_ty, res_ty, then_)?
+    let e = tc.ds_fix_cmd(ids, local, stack_ty, res_ty, else_)?
+    let stack_id = tc.new_many_local_ds(stack_ty)
+    let then_ty = tc.s.env_stack_type(t.env, stack_ty)
+    let else_ty = tc.s.env_stack_type(e.env, stack_ty)
+    let tys = tc.s.add_tys([then_ty, else_ty])
+    let sum_ty = tc.s.mk_ty_con_app(tc.s.known_tycon(fhc.exact.builtin.EITHER_TYCON_KEY), tys)
+    let (t1, t2) = (tc.s.add_expr(.Type { ty: then_ty }), tc.s.add_expr(.Type { ty: else_ty }))
+    let left = tc.s.mk_core_con_apps(tc.s.known_datacon(fhc.exact.builtin.LEFT_DATACON_KEY), [t1, t2, tc.s.build_env_stack(t.env, stack_id)])
+    let right = tc.s.mk_core_con_apps(tc.s.known_datacon(fhc.exact.builtin.RIGHT_DATACON_KEY), [t1, t2, tc.s.build_env_stack(e.env, stack_id)])
+    let body = if ite.id == 0 { tc.s.mk_if_then_else(c, left, right) } else { tc.ds_syntax_expr(ite, [c, left, right])? }
+    let new = tc.new_env_stack_numbers()
+    let rest = tc.s.do_choice(ids, then_ty, else_ty, res_ty, t.code, e.code)
+    let free = tc.s.maps.dplus(tc.s.maps.dplus(tc.s.free_locals([c], local), t.free), e.free)
+    (tc.new_cmd(.Premap { stack_ty, stack_id, mid: sum_ty, res: res_ty, body, rest, new }), free)
+}
+
+/// `dsCmdLam`: `\p1 .. pk -> c` becomes `arr (\((xs), (p1, .. (pk, stk) ..)) -> ((ys), stk)) >>> c'`.
+priv fn Tc.ds_cmd_lam(
+    mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_ty: Ty, res_ty: Ty, pats: Seq<HsPat>, body: HsExpr
+) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    let bound: Vec<Var> = []
+    for i in 0..pats.len { tc.s.hs.collect_pat_vars_and_dicts(tc.s.hs.at(pats, i), mut bound) }
+    let pat_vars = tc.s.add_all_to_set(fhc.exact.Map64 {}, bound)
+    let (pat_tys, below) = tc.split_type_at(pats.len, stack_ty)?
+    let c = tc.ds_fix_cmd(ids, tc.s.maps.plus(pat_vars, local), below, res_ty, body)?
+    let params: Vec<Var> = []
+    for i in 0..pat_tys.len { params.push(tc.new_many_local_ds(tc.s.ty_at(pat_tys, i))) }
+    let stack = tc.new_many_local_ds(below)
+    let mid = tc.s.env_stack_type(c.env, below)
+    let ctxt = tc.s.hs.add_match_ctxt(Span {}, .Arrow { arrow: .Kappa })
+    let fail_ = tc.mk_fail_expr(ctxt, mid)?
+    // `matchSimplys`
+    let e = tc.s.build_env_stack(c.env, stack)
+    for i in 0..pats.len {
+        let k = pats.len - 1 - i
+        e = tc.match_simply(tc.s.mk_var(params[k.to_u64()]), ctxt, tc.s.hs.at(pats, k), e, fail_)?
+    }
+    let (stack_id, select) = tc.match_var_stack(tc.s.add_vars(params), stack, e)
+    let new = tc.new_env_stack_numbers()
+    (tc.new_cmd(.Premap { stack_ty, stack_id, mid, res: res_ty, body: select, rest: c.code, new }), tc.s.without_set(c.free, pat_vars))
+}
+
+/// `\cases { ps -> c .. }`: takes the arguments from the stack, then goes on as `case` does.
+priv fn Tc.ds_cmd_lam_case(
+    mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_ty: Ty, res_ty: Ty, variant: LamCaseVariant, matches: MatchGroup
+) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    let (mults, tys) = tc.s.scaled_tys(tc.s.hs.match_group(matches).arg_tys)
+    let args = tc.new_sys_locals_ds(mults, tys)
+    let pat_vars = tc.s.var_set(args)
+    let inner = tc.s.maps.plus(pat_vars, local)
+    let (pat_tys, below) = tc.split_type_at(tys.len, stack_ty)?
+
+    let stack = tc.new_many_local_ds(below)
+    let (group, choices) = tc.ds_cases(ids, inner, stack, below, res_ty, matches)?
+    let discrims: Vec<HsExpr> = []
+    for i in 0..args.len { discrims.push(tc.s.nl_hs_var(tc.s.var_at(args, i))) }
+    let ctxt = tc.s.hs.add_match_ctxt(Span {}, .Arrow { arrow: .LamCase { variant } })
+    let (vars, matched) = tc.match_wrapper(ctxt, discrims, group)?
+    let rhss: Vec<Expr> = []
+    for x in discrims {
+        let e = tc.ds_expr(x)?
+        rhss.push(e)
+    }
+    let body = tc.bind_vars(vars, rhss, matched)
+    let new = tc.new_env_stack_numbers()
+    let free = tc.s.free_locals([body], inner)
+    let code = tc.new_cmd(.Premap { stack_ty: below, stack_id: stack, mid: tc.s.hs.match_group(group).res_ty, res: res_ty, body, rest: choices, new })
+    let c = tc.trim_input(ids, code, free)
+
+    let params: Vec<Var> = []
+    for i in 0..pat_tys.len { params.push(tc.new_many_local_ds(tc.s.ty_at(pat_tys, i))) }
+    let below_id = tc.new_many_local_ds(below)
+    let values = [tc.s.mk_var(p) for p in params]
+    let e = tc.bind_vars(args, values, tc.s.build_env_stack(c.env, below_id))
+    let (stack_id, select) = tc.match_var_stack(tc.s.add_vars(params), below_id, e)
+    let new = tc.new_env_stack_numbers()
+    let mid = tc.s.env_stack_type(c.env, below)
+    (tc.new_cmd(.Premap { stack_ty, stack_id, mid, res: res_ty, body: select, rest: c.code, new }), tc.s.without_set(c.free, pat_vars))
+}
+
+// ---- Alternatives ----
+
+/// A right side of a `case` command in `dsCases`: the values that choose it, their type, and the arrow for it.
+priv struct CmdBranch { builds: Vec<HsExpr>, ty: Ty, code: Expr }
+
+/// `dsCases`: each right side becomes a value that says which one it is, with what its command needs, as in `Left (Right ((ys), stk))`; the type of these values is
+/// the result type of the new matches. Also gives the arrow that runs the commands: `(c1 ||| c2) ||| ..`.
+priv fn Tc.ds_cases(
+    mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, stack_id: Var, stack_ty: Ty, res_ty: Ty, matches: MatchGroup
+) -> (MatchGroup, Expr) fails { Stop } {
+    let g = tc.s.hs.match_group(matches)
+    let branches: Vec<CmdBranch> = []
+    for i in 0..g.alts.len {
+        // `leavesMatch`
+        let m = tc.s.hs.match_(tc.s.hs.at(g.alts, i))
+        let bound: Vec<Var> = []
+        for k in 0..m.pats.len { tc.s.hs.collect_pat_vars_and_dicts(tc.s.hs.at(m.pats, k), mut bound) }
+        tc.s.hs.collect_local_vars(m.rhs.binds, mut bound)
+        let outer = tc.s.add_all_to_set(local, bound)
+        for k in 0..m.rhs.alts.len {
+            let rhs = tc.s.hs.grhs(tc.s.hs.at(m.rhs.alts, k))
+            let more: Vec<Var> = []
+            for j in 0..rhs.guards.len { tc.s.hs.collect_stmt_vars(tc.s.hs.at(rhs.guards, j), mut more) }
+            let c = tc.ds_fix_cmd(ids, tc.s.add_all_to_set(outer, more), stack_ty, res_ty, rhs.body)?
+            // `mkHsEnvStackExpr`
+            let vars: Vec<HsExpr> = []
+            for j in 0..c.env.len { vars.push(tc.s.nl_hs_var(tc.s.var_at(c.env, j))) }
+            let tuple = tc.s.mk_l_hs_tuple_expr(vars)
+            let build = tc.s.mk_l_hs_tuple_expr([tuple, tc.s.nl_hs_var(stack_id)])
+            branches.push(CmdBranch { builds: [build], ty: tc.s.env_stack_type(c.env, stack_ty), code: c.code })
+        }
+    }
+    if branches.len() == 0 {
+        // `\case {}`
+        let void_ty = tc.s.mk_ty_con_ty(tc.s.known_tycon(fhc.exact.builtin.VOID_TYCON_KEY))
+        let scaled = Scaled { mult: tc.s.wired.many_ty, ty: void_ty }
+        let none = tc.s.hs.add_match_group(Span {}, MatchGroupData { alts: Seq {}, origin: .Generated { check: .SkipPmc }, arg_tys: tc.s.hs.list([scaled]), res_ty })
+        let fun = tc.ds_expr(tc.s.hs.add_expr(Span {}, .LamCase { variant: .LamCase, matches: none }))?
+        return (tc.replace_leaves(matches, [], void_ty), tc.s.do_arr(ids, void_ty, res_ty, fun))
+    }
+    // `foldb merge_branches`
+    let either = tc.s.known_tycon(fhc.exact.builtin.EITHER_TYCON_KEY)
+    while branches.len() > 1 {
+        let next: Vec<CmdBranch> = []
+        for i in 0..branches.len() / 2 {
+            let (a, b) = (2 * i, 2 * i + 1)
+            let (ty1, ty2) = (branches[a].ty, branches[b].ty)
+            let tys = tc.s.add_tys([ty1, ty2])
+            let builds: Vec<HsExpr> = []
+            for (from, key) in [(a, fhc.exact.builtin.LEFT_DATACON_KEY), (b, fhc.exact.builtin.RIGHT_DATACON_KEY)] {
+                for k in 0..branches[from].builds.len() {
+                    let fun = tc.s.mk_hs_wrap(tc.s.mk_wp_ty_apps(tys), tc.s.nl_hs_data_con(tc.s.known_datacon(key)))
+                    builds.push(tc.s.hs.add_expr(Span {}, .App { fun, arg: branches[from].builds[k] }))
+                }
+            }
+            let code = tc.s.do_choice(ids, ty1, ty2, res_ty, branches[a].code, branches[b].code)
+            next.push(CmdBranch { builds: move builds, ty: tc.s.mk_ty_con_app(either, tys), code })
+        }
+        if branches.len() % 2 == 1 {
+            let last = branches.len() - 1
+            next.push(CmdBranch { builds: branches[last].builds.clone(), ty: branches[last].ty, code: branches[last].code })
+        }
+        branches = move next
+    }
+    (tc.replace_leaves(matches, branches[0].builds, branches[0].ty), branches[0].code)
+}
+
+/// `replaceLeavesMatch` for all matches: the same matches with other right sides, whose type is `ty`.
+priv fn Tc.replace_leaves(mut tc: Tc, matches: MatchGroup, leaves: [HsExpr], ty: Ty) -> MatchGroup {
+    let g = tc.s.hs.match_group(matches)
+    let next = 0u64
+    let alts: Vec<Match> = []
+    for i in 0..g.alts.len {
+        let old = tc.s.hs.at(g.alts, i)
+        let m = tc.s.hs.match_(old)
+        let rhss: Vec<Grhs> = []
+        for k in 0..m.rhs.alts.len {
+            let at = tc.s.hs.at(m.rhs.alts, k)
+            let rhs = tc.s.hs.grhs(at)
+            rhss.push(tc.s.hs.add_grhs(tc.s.hs.grhs_span(at), GrhsData { guards: rhs.guards, body: leaves[next] }))
+            next += 1
+        }
+        let rhs = Grhss { alts: tc.s.hs.list(rhss), binds: m.rhs.binds }
+        alts.push(tc.s.hs.add_match(tc.s.hs.match__span(old), MatchData { ctxt: m.ctxt, pats: m.pats, rhs }))
+    }
+    tc.s.hs.add_match_group(tc.s.hs.match_group_span(matches), MatchGroupData { alts: tc.s.hs.list(alts), res_ty: ty, ..g })
+}
+
+// ---- Statements ----
+
+/// `dsCmdDo`: `D; xs |-a do { ss } : t` becomes `D |- ss' :: a (xs) t`.
+priv fn Tc.ds_cmd_do(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, res_ty: Ty, stmts: Seq<Stmt>) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    if stmts.len == 0 { fail tc.err("dsCmdDo") }
+    let stmt = tc.s.hs.at(stmts, 0)
+    if stmts.len == 1 {
+        // `do { c }`: `arr (\(xs) -> ((xs), ())) >>> c'`
+        let .Last { body, .. } = tc.s.hs.stmt(stmt) else { fail tc.err("dsCmdDo") }
+        let (code, free) = tc.ds_cmd(ids, local, tc.s.unit_ty(), res_ty, body)?
+        let v = tc.ds_unique()
+        return (tc.new_cmd(.Last { res: res_ty, body: code, v }), free)
+    }
+    let bound: Vec<Var> = []
+    tc.s.hs.collect_stmt_vars(stmt, mut bound)
+    let (code, free) = tc.ds_cmd_do(ids, tc.s.add_all_to_set(local, bound), res_ty, stmts.drop(1))?
+    let rest = tc.trim_input(ids, code, free)
+    let (first, free) = tc.ds_cmd_stmt(ids, local, rest.env, stmt)?
+    let mid = tc.s.mk_big_core_var_tup_ty(rest.env)
+    (tc.new_cmd(.Then { mid, res: res_ty, stmt: first, rest: rest.code }), free)
+}
+
+/// `dsfixCmdStmts`, `dsCmdStmts`: the statements of a `rec` block, which give the variables `out`.
+priv fn Tc.ds_fix_cmd_stmts(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, out: Vars, stmts: Seq<Stmt>) -> TrimmedCmd fails { Stop } {
+    if stmts.len == 0 { fail tc.err("dsCmdStmts []") }
+    let stmt = tc.s.hs.at(stmts, 0)
+    if stmts.len == 1 {
+        let (code, free) = tc.ds_cmd_stmt(ids, local, out, stmt)?
+        return tc.trim_input(ids, code, free)
+    }
+    let bound: Vec<Var> = []
+    tc.s.hs.collect_stmt_vars(stmt, mut bound)
+    let rest = tc.ds_fix_cmd_stmts(ids, tc.s.add_all_to_set(local, bound), out, stmts.drop(1))?
+    let (first, free) = tc.ds_cmd_stmt(ids, local, rest.env, stmt)?
+    let mid = tc.s.mk_big_core_var_tup_ty(rest.env)
+    let res = tc.s.mk_big_core_var_tup_ty(out)
+    tc.trim_input(ids, tc.new_cmd(.Then { mid, res, stmt: first, rest: rest.code }), free)
+}
+
+/// `dsCmdStmt`: `D; xs |-a s : out` becomes `D |- s' :: a (xs) (out)`: what is needed later goes past the statement.
+priv fn Tc.ds_cmd_stmt(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, out: Vars, stmt: Stmt) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    let unit_ty = tc.s.unit_ty()
+    let out_ty = tc.s.mk_big_core_var_tup_ty(out)
+    match tc.s.hs.stmt(stmt) {
+        // `c`: `arr (\(xs) -> (((xs1), ()), (xs'))) >>> first c' >>> arr snd`
+        .Body { ty, body, .. } => {
+            let c = tc.ds_fix_cmd(ids, local, unit_ty, ty, body)?
+            let mux = tc.s.mux_env(c.env, out)
+            let new = tc.new_env_numbers()
+            let in_ty = tc.s.env_stack_type(c.env, unit_ty)
+            let before = tc.s.core_pair_ty(in_ty, out_ty)
+            let after = tc.s.core_pair_ty(ty, out_ty)
+            // `mkSndExpr`
+            let a = tc.new_many_local_ds(ty)
+            let b = tc.new_many_local_ds(out_ty)
+            let pair = tc.new_many_local_ds(after)
+            let snd = tc.s.mk_lams_of([pair], tc.s.core_case_pair(pair, a, b, tc.s.mk_var(b)))
+            let first = tc.s.do_first(ids, in_ty, ty, out_ty, c.code)
+            let last = tc.s.do_arr(ids, after, out_ty, snd)
+            let rest = tc.s.do_compose(ids, before, after, out_ty, first, last)
+            let free = c.free
+            for i in 0..out.len { free = tc.s.add_to_d_set(free, tc.s.var_at(out, i)) }
+            (tc.new_cmd(.PremapEnv { mid: before, res: out_ty, body: mux, rest, new }), free)
+        }
+        // `p <- c`: `arr (\(xs) -> (((xs1), ()), (xs2))) >>> first c' >>> arr (\(p, (xs2)) -> (xs'))`
+        .Bind { pat, body, .. } => {
+            let pat_ty = tc.s.hs_pat_type(pat)
+            let c = tc.ds_fix_cmd(ids, local, unit_ty, pat_ty, body)?
+            let bound: Vec<Var> = []
+            tc.s.hs.collect_pat_vars_and_dicts(pat, mut bound)
+            let pat_vars = tc.s.add_all_to_set(fhc.exact.Map64 {}, bound)
+            let kept = tc.s.vars_outside(out, pat_vars)
+            let kept_ty = tc.s.mk_big_core_var_tup_ty(kept)
+            let mux = tc.s.mux_env(c.env, kept)
+            let new = tc.new_env_numbers()
+
+            let env_id = tc.new_many_local_ds(kept_ty)
+            let after = tc.s.core_pair_ty(pat_ty, kept_ty)
+            let e = tc.core_case_tuple(env_id, kept, tc.s.mk_big_core_var_tup(out))
+            let ctxt = tc.do_stmt_ctxt(.Do { module_: Str {} })
+            let fail_ = tc.mk_fail_expr(ctxt, out_ty)?
+            let v = tc.select_match_var(tc.s.wired.many_ty, pat)
+            let code = tc.match_simply(tc.s.mk_var(v), ctxt, pat, e, fail_)?
+            let pair = tc.new_many_local_ds(after)
+            let proj = tc.s.mk_lams_of([pair], tc.s.core_case_pair(pair, v, env_id, code))
+
+            let in_ty = tc.s.env_stack_type(c.env, unit_ty)
+            let before = tc.s.core_pair_ty(in_ty, kept_ty)
+            let first = tc.s.do_first(ids, in_ty, pat_ty, kept_ty, c.code)
+            let last = tc.s.do_arr(ids, after, out_ty, proj)
+            let rest = tc.s.do_compose(ids, before, after, out_ty, first, last)
+            let free = tc.s.maps.dplus(c.free, tc.s.without_set(tc.s.d_var_set(out), pat_vars))
+            (tc.new_cmd(.PremapEnv { mid: before, res: out_ty, body: mux, rest, new }), free)
+        }
+        // `let binds`: `arr (\(xs) -> let binds in (xs'))`
+        .Let { binds } => {
+            let e = tc.ds_local_binds(binds, tc.s.mk_big_core_var_tup(out))?
+            let new = tc.new_env_numbers()
+            let free = tc.s.free_locals([e], local)
+            (tc.new_cmd(.Arr { res: out_ty, body: e, new }), free)
+        }
+        .Rec { stmt } => tc.ds_rec_stmt(ids, local, out, tc.s.hs.rec_stmt(stmt))?
+        _ => fail tc.err("dsCmdStmt")
+    }
+}
+
+/// `(((xs), ()), (ys))`
+priv fn Store.mux_env(mut s: Store, xs: Vars, ys: Vars) -> Expr {
+    let tuple = s.mk_big_core_var_tup(xs)
+    let first = s.core_pair(tuple, s.core_unit())
+    s.core_pair(first, s.mk_big_core_var_tup(ys))
+}
+
+/// `filterOut (`elemVarSet` set) vars`
+priv fn Store.vars_outside(mut s: Store, vars: Vars, set: fhc.exact.Map64) -> Vars {
+    let out: Vec<Var> = []
+    for i in 0..vars.len { if !s.in_set(set, s.var_at(vars, i)) { out.push(s.var_at(vars, i)) } }
+    s.add_vars(out)
+}
+
+/// The variables of a list in a statement's node.
+priv fn Store.id_vars(mut s: Store, l: Seq<IdP>) -> Vars { s.add_vars([s.hs.at(l, i).var_() for i in 0..l.len]) }
+
+/// `rec { ss }`: `arr (\(xs) -> ((ys1), (xs2))) >>> first (loop (..)) >>> arr (\((later), (xs2)) -> (xs'))`
+priv fn Tc.ds_rec_stmt(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, out: Vars, r: RecStmtData) -> (CmdCode, fhc.exact.DMap) fails { Stop } {
+    let later = tc.s.id_vars(r.later_ids)
+    let kept = tc.s.vars_outside(out, tc.s.var_set(later))
+    let kept_set = tc.s.d_var_set(kept)
+    let kept_ty = tc.s.mk_big_core_var_tup_ty(kept)
+    let env_id = tc.new_many_local_ds(kept_ty)
+    let later_ty = tc.s.mk_big_core_var_tup_ty(later)
+    let post_ty = tc.s.core_pair_ty(later_ty, kept_ty)
+    let body = tc.core_case_tuple(env_id, kept, tc.s.mk_big_core_var_tup(out))
+    let new = tc.new_env_stack_numbers()
+    let post = tc.s.match_env_stack(later, env_id, body, new)
+
+    let l = tc.ds_rec_cmd(ids, local, r)?
+    let env_ty = tc.s.mk_big_core_var_tup_ty(l.env)
+    let pre_ty = tc.s.core_pair_ty(env_ty, kept_ty)
+    let tuple = tc.s.mk_big_core_var_tup(l.env)
+    let pre = tc.s.core_pair(tuple, tc.s.mk_big_core_var_tup(kept))
+    let new = tc.new_env_numbers()
+    let out_ty = tc.s.mk_big_core_var_tup_ty(out)
+    let first = tc.s.do_first(ids, env_ty, later_ty, kept_ty, l.code)
+    let last = tc.s.do_arr(ids, post_ty, out_ty, post)
+    let rest = tc.s.do_compose(ids, pre_ty, post_ty, out_ty, first, last)
+    (tc.new_cmd(.PremapEnv { mid: pre_ty, res: out_ty, body: pre, rest, new }), tc.s.maps.dplus(l.free, kept_set))
+}
+
+/// `dsRecCmd`: `loop (arr (\((ys1), ~(rec_ids)) -> (ys)) >>> ss' >>> arr (\(out) -> ((later_rets), (rec_rets))))`, where `out` is what the results need.
+priv fn Tc.ds_rec_cmd(mut tc: Tc, ids: CmdEnv, local: fhc.exact.Map64, r: RecStmtData) -> TrimmedCmd fails { Stop } {
+    let later = tc.s.id_vars(r.later_ids)
+    let rec_ids = tc.s.id_vars(r.rec_ids)
+    let rec_set = tc.s.var_set(rec_ids)
+    let inner = tc.s.maps.plus(tc.s.maps.plus(rec_set, tc.s.var_set(later)), local)
+    let rets: Vec<Expr> = []
+    for i in 0..r.later_rets.len {
+        let e = tc.ds_expr(tc.s.hs.at(r.later_rets, i))?
+        rets.push(e)
+    }
+    let n = rets.len()
+    for i in 0..r.rec_rets.len {
+        let e = tc.ds_expr(tc.s.hs.at(r.rec_rets, i))?
+        rets.push(e)
+    }
+    let out = tc.s.exprs_free_ids_list(rets)
+    let out_ty = tc.s.mk_big_core_var_tup_ty(out)
+    let later_ty = tc.s.mk_big_core_var_tup_ty(later)
+    let rec_ty = tc.s.mk_big_core_var_tup_ty(rec_ids)
+    let later_tuple = tc.s.mk_big_core_tup(rets[0..n])
+    let out_pair = tc.s.core_pair(later_tuple, tc.s.mk_big_core_tup(rets[n..]))
+    let out_pair_ty = tc.s.core_pair_ty(later_ty, rec_ty)
+    let new = tc.new_env_numbers()
+    let mk_pair = tc.s.match_env(out, out_pair, new)
+
+    let c = tc.ds_fix_cmd_stmts(ids, inner, out, r.stmts)?
+    let rec_id = tc.new_many_local_ds(rec_ty)
+    let free = tc.s.without_set(c.free, rec_set)
+    let env = tc.s.d_set_items(free)
+    let env_ty = tc.s.mk_big_core_var_tup_ty(env)
+    let in_pair_ty = tc.s.core_pair_ty(env_ty, rec_ty)
+    let parts: Vec<Expr> = []
+    for i in 0..c.env.len {
+        // `selectVar`
+        let v = tc.s.var_at(c.env, i)
+        parts.push(if tc.s.in_set(rec_set, v) { tc.s.mk_big_tuple_selector(rec_ids, v, rec_id, tc.s.mk_var(rec_id)) } else { tc.s.mk_var(v) })
+    }
+    let body = tc.s.mk_big_core_tup(parts)
+    let new = tc.new_env_stack_numbers()
+    let squash = tc.s.match_env_stack(env, rec_id, body, new)
+
+    let inner_ty = tc.s.mk_big_core_var_tup_ty(c.env)
+    let last = tc.s.do_arr(ids, out_ty, out_pair_ty, mk_pair)
+    let rest = tc.s.do_compose(ids, inner_ty, out_ty, out_pair_ty, c.code, last)
+    let code = tc.s.do_loop(ids, env_ty, later_ty, rec_ty, tc.s.do_premap(ids, in_pair_ty, inner_ty, out_pair_ty, squash, rest))
+    TrimmedCmd { code, free, env }
+}

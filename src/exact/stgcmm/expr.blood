@@ -1,0 +1,781 @@
+/// Expressions. GHC's `cgExpr` calls itself for every `let` body and every alternative, and programs nest thousands of them,
+/// so here a loop takes one expression after the other and `Gen.frames` says what to do afterwards.
+///
+/// Ported from GHC.StgToCmm.Expr and the calls in GHC.StgToCmm.Layout. Left out: profiling, ticky counters, checks of tag
+/// inference.
+namespace fhc.exact.stgcmm
+
+/// What to do when an expression's code is done.
+@derive(Copy)
+enum Frame {
+    /// A heap check goes in front of the code.
+    Check { check: HeapCheck }
+    /// The expression was the scrutinee of a `case`: now come the alternatives.
+    Scrutinee { after: AfterScrutinee }
+    /// It was an alternative.
+    Alts { alts: Alternatives }
+    /// It was the only alternative, whose code GHC runs later. `looks` comes from `start_run_looks`.
+    Later { looks: u32 }
+    /// It was the body of a join point.
+    JoinBody { joins: JoinPoints }
+    /// It was the body of a `let-no-escape`: its join points come back here.
+    EndJoin { label: u64 }
+}
+
+/// What to do next.
+@derive(Copy)
+enum Step { Go { expr: u32 }, Done { ret: Returned } }
+
+/// `cgExpr`
+fn Gen.expr(mut c: Gen, e: u32) -> Returned {
+    let base = c.frames.len()
+    let step: Step = .Go { expr: e }
+    while true {
+        match step {
+            .Go { expr } => { step = c.step(expr) }
+            .Done { ret } => {
+                if c.frames.len() == base { return ret }
+                let frame = c.frames[c.frames.len() - 1]
+                c.frames.truncate(c.frames.len() - 1)
+                match frame {
+                    .Check { check } => c.end_heap_check(check)
+                    .EndJoin { label } => c.emit_label(label)
+                    .Scrutinee { after } => { step = c.after_scrutinee(after, ret) }
+                    .Alts { alts } => { step = c.after_alternative(alts) }
+                    .Later { looks } => {
+                        let last = c.end_run_looks(looks)
+                        if last != 0 { c.add_run_look(.Later { last }) }
+                    }
+                    .JoinBody { joins } => { step = c.after_join_body(joins) }
+                }
+            }
+        }
+    }
+    .Directly
+}
+
+fn Gen.step(mut c: Gen, e: u32) -> Step {
+    match c.program.exprs[e.to_u64()] {
+        .App { fun, args } => .Done { ret: c.id_app(fun, args) }
+        .Lit { lit } => {
+            let value = c.lit(lit)
+            .Done { ret: c.emit_return([value]) }
+        }
+        .ConApp { con, args, .. } => .Done { ret: c.con_app(con, args) }
+        .OpApp { op, args, results, tycon } => {
+            if op is .Prim { op: tag } {
+                // `seq# a s` is `a`, evaluated.
+                if is_prim_op(tag, .SeqOp) { return .Done { ret: c.id_app(c.first_var(args), fhc.exact.List {}) } }
+                if is_prim_op(tag, .DataToTagOp) { return .Done { ret: c.data_to_tag(c.first_var(args)) } }
+            }
+            .Done { ret: c.op_app(op, args, results, tycon) }
+        }
+        .Let { bind, body } => {
+            c.bind_group(bind)
+            .Go { expr: body }
+        }
+        .LetNoEscape { bind, body } => c.start_joins(bind, body)
+        .Case { .. } => c.start_case(e)
+        .Missing => {
+            c.refuse("an expression that is missing")
+            .Done { ret: .Directly }
+        }
+    }
+}
+
+// ---- Join points ----
+
+/// The join points of a `let-no-escape`, while their code is made.
+@derive(Copy)
+struct JoinPoints {
+    bind: u32
+    /// The body of the `let-no-escape`.
+    body: u32
+    /// The label after it, where all go in the end.
+    end: u64
+    /// Which one is next.
+    next: u32
+    before: Code
+    supply: fhc.exact.Supply
+    virt_hp: i64
+    real_hp: i64
+    undo: u64
+    /// `Gen.top_list` and `Gen.run_list`
+    tops: u64
+    run: u64
+}
+
+/// `cgExpr (StgLetNoEscape ..)`
+fn Gen.start_joins(mut c: Gen, bind: u32, body: u32) -> Step {
+    let end = c.unique()
+    let b = c.program.binds[bind.to_u64()]
+    if b.rec {
+        for i in b.items.from..b.items.from + b.items.len { c.bind_join(c.program.rhss[i.to_u64()]) }
+    }
+    c.next_join(JoinPoints { bind, body, end, next: 0, before: Code {}, supply: c.supply, virt_hp: 0, real_hp: 0, undo: 0, tops: c.top_list, run: c.run_list })
+}
+
+/// `lneIdInfo`: a join point goes by its variable's unique.
+fn Gen.bind_join(mut c: Gen, item: fhc.exact.stg.BindItem) {
+    let from = c.g.locals.len()
+    if item.rhs is .Closure { params, .. } {
+        for i in params.from.to_u64()..params.from.to_u64() + params.len.to_u64() {
+            let v = c.program.words[i]
+            if !c.is_void(v) { c.g.locals.push(c.reg_of(v)) }
+        }
+    }
+    let block = c.reg_of(item.var).unique
+    c.bind(item.var, Info { lf: .LetNoEscape, at: .Join { block, args: list_since(from, c.g.locals.len()) } })
+}
+
+/// `cgLneBinds` from the join point `j.next` on
+fn Gen.next_join(mut c: Gen, joins: JoinPoints) -> Step {
+    let j = joins
+    let b = c.program.binds[j.bind.to_u64()]
+    if j.next == b.items.len {
+        if !b.rec { c.bind_join(c.program.rhss[b.items.from.to_u64()]) }
+        c.frames.push(.EndJoin { label: j.end })
+        return .Go { expr: j.body }
+    }
+    // `forkLneBody`
+    let supply = c.new_supply()
+    j.supply = c.supply
+    j.before = c.start()
+    j.virt_hp = c.virt_hp
+    j.real_hp = c.real_hp
+    j.undo = c.undo.len()
+    c.supply = supply
+    c.virt_hp = 0
+    c.real_hp = 0
+    c.top_list = c.new_tops()
+    c.run_list = c.top_list
+    c.frames.push(.JoinBody { joins: j })
+    match c.program.rhss[(b.items.from + j.next).to_u64()].rhs {
+        .Closure { params, body, .. } => {
+            let regs = c.bind_args(params)
+            let check = c.start_alt_heap_check(true, regs)
+            c.frames.push(.Check { check })
+            .Go { expr: body }
+        }
+        .Con { con, args } => {
+            let check = c.start_alt_heap_check(true, fhc.exact.List {})
+            c.frames.push(.Check { check })
+            .Done { ret: c.con_app(con, args) }
+        }
+    }
+}
+
+fn Gen.after_join_body(mut c: Gen, joins: JoinPoints) -> Step {
+    let j = joins
+    c.mk_branch(j.end)
+    let code = c.finish(j.before)
+    c.unbind(j.undo)
+    c.supply = j.supply
+    c.virt_hp = j.virt_hp
+    c.real_hp = j.real_hp
+    c.top_list = j.tops
+    c.run_list = j.run
+    let b = c.program.binds[j.bind.to_u64()]
+    let label = c.reg_of(c.program.rhss[(b.items.from + j.next).to_u64()].var).unique
+    c.emit_out_of_line(label, code)
+    j.next += 1
+    c.next_join(j)
+}
+
+// ---- case ----
+
+/// `GcPlan`: check the heap in every alternative, with these registers alive, or leave that to the code around the `case`.
+@derive(Copy)
+enum GcPlan { GcInAlts { regs: fhc.exact.List }, NoGcInAlts }
+
+@derive(Copy)
+struct AfterScrutinee { case_: u32, plan: GcPlan, binders: fhc.exact.List, sequel: Sequel, self_loop: SelfLoop }
+
+/// `cgCase`, up to the alternatives
+fn Gen.start_case(mut c: Gen, e: u32) -> Step {
+    if c.program.exprs[e.to_u64()] is .Case { scrut, binder, type_, alts } {
+        // The variable that the scrutinee is, or 0.
+        let var = match c.program.exprs[scrut.to_u64()] {
+            .App { fun, args } if args.len == 0 => fun
+            .OpApp { op: .Prim { op }, args, .. } => if is_prim_op(op, .SeqOp) { c.first_var(args) } else { 0 }
+            _ => 0
+        }
+        if var != 0 && type_ is .Prim { .. } {
+            let v = c.program.vars[var.to_u64()]
+            let first = c.program.alts[alts.from.to_u64()]
+            if v.rep is .Void && alts.len == 1 && first.con is .Default { return .Go { expr: first.body } }
+            if !(v.rep is .Lifted) {
+                let info = c.info(var)
+                let value = c.amode(info)
+                c.emit_assign(.Local { reg: c.reg_of(binder) }, value)
+                let _ = c.bind_arg(binder)
+                return c.start_alternatives(e, .NoGcInAlts, .Directly)
+            }
+            // Such code can't be reached: enter the variable and never come back.
+            let from = c.g.locals.len()
+            c.g.locals.push(c.reg_of(var))
+            let (sequel, self_loop) = (c.sequel, c.self_loop)
+            c.sequel = .AssignTo { regs: list_since(from, from + 1), adjust: false }
+            c.self_loop = no_self_loop()
+            let _ = c.id_app(var, fhc.exact.List {})
+            c.sequel = sequel
+            c.self_loop = self_loop
+            let l = c.unique()
+            c.emit_label(l)
+            c.mk_branch(l)
+            return .Done { ret: .Directly }
+        }
+        return c.general_case(e, var)
+    }
+    .Done { ret: .Directly }
+}
+
+fn Gen.first_var(c: Gen, args: fhc.exact.List) -> u32 {
+    if args.len == 0 { return 0 }
+    if c.program.args[args.from.to_u64()] is .Var { id } { id } else { 0 }
+}
+
+/// The last clause of `cgCase`. `var` is the variable that the scrutinee is, or 0.
+fn Gen.general_case(mut c: Gen, e: u32, var: u32) -> Step {
+    if c.program.exprs[e.to_u64()] is .Case { scrut, binder, type_, alts } {
+        let used = c.virt_hp
+        // `chooseReturnBndrs`
+        let binders = if type_ is .MultiVal { .. } {
+            c.program.alts[alts.from.to_u64()].vars
+        } else {
+            c.program.list([binder])
+        }
+        let from = c.g.locals.len()
+        for i in binders.from.to_u64()..binders.from.to_u64() + binders.len.to_u64() {
+            let v = c.program.words[i]
+            if !c.is_void(v) { c.g.locals.push(c.reg_of(v)) }
+        }
+        let regs = list_since(from, c.g.locals.len())
+        let simple = c.is_simple_scrutinee(scrut, var)
+        let comparison = if c.program.exprs[scrut.to_u64()] is .OpApp { op: .Prim { op }, .. } { is_comparison_op(op) } else { false }
+        let gc = if comparison { false } else if !simple { true } else { alts.len != 1 && used == 0 }
+        if simple && !comparison && alts.len != 1 { c.look_at_sizes_now() }
+        let after = AfterScrutinee {
+            case_: e, plan: if gc { .GcInAlts { regs } } else { .NoGcInAlts }, binders, sequel: c.sequel, self_loop: c.self_loop
+        }
+        c.frames.push(.Scrutinee { after })
+        c.sequel = .AssignTo { regs, adjust: gc }
+        c.self_loop = no_self_loop()
+        if var != 0 { return .Done { ret: c.id_app(var, fhc.exact.List {}) } }
+        return .Go { expr: scrut }
+    }
+    .Done { ret: .Directly }
+}
+
+/// `isSimpleScrut`: whether evaluating it is just a few instructions, without calls.
+fn Gen.is_simple_scrutinee(mut c: Gen, scrut: u32, var: u32) -> bool {
+    if var != 0 {
+        if !c.is_tagged(c.program.vars[var.to_u64()]) { return false }
+        c.look_at_lf_now(var)
+        return true
+    }
+    match c.program.exprs[scrut.to_u64()] {
+        .OpApp { op, args, .. } => match op {
+            .Prim { op: prim } => {
+                if is_prim_op(prim, .DataToTagOp) { return false }
+                let values = c.arg_amodes(args)
+                c.is_inline_op(prim, values)
+            }
+            .PrimCall { .. } => false
+            .Foreign { call } => c.program.calls[call.to_u64()].safety == .Unsafe
+        }
+        .Lit { .. } => true
+        _ => false
+    }
+}
+
+fn Gen.after_scrutinee(mut c: Gen, after: AfterScrutinee, ret: Returned) -> Step {
+    c.sequel = after.sequel
+    c.self_loop = after.self_loop
+    let _ = c.bind_args(after.binders)
+    c.need_state()
+    c.start_alternatives(after.case_, after.plan, ret)
+}
+
+/// The alternatives of a `case`, while their code is made (`forkAlts`). That of those before `next` is in `Gen.alt_codes`.
+@derive(Copy)
+struct Alternatives {
+    case_: u32
+    plan: GcPlan
+    ret: Returned
+    next: u32
+    codes: u64
+    before: Code
+    supply: fhc.exact.Supply
+    /// The supply for the alternatives still to come.
+    rest: fhc.exact.Supply
+    virt_hp: i64
+    real_hp: i64
+    /// The most heap that any alternative uses.
+    high_water: i64
+    /// `Gen.sizes` before the alternatives, and with what all of them allocated.
+    sizes: u32
+    all_sizes: u32
+    undo: u64
+    /// `Gen.top_list`
+    tops: u64
+    /// From `start_run_looks`.
+    looks: u32
+}
+
+/// `cgAlts`
+fn Gen.start_alternatives(mut c: Gen, e: u32, plan: GcPlan, ret: Returned) -> Step {
+    if c.program.exprs[e.to_u64()] is .Case { type_, alts, .. } {
+        if type_ is .Poly | .MultiVal { .. } {
+            if plan is .GcInAlts { .. } { c.frames.push(.Later { looks: c.start_run_looks() }) }
+            c.start_check_in_alternative(plan, ret)
+            return .Go { expr: c.program.alts[alts.from.to_u64()].body }
+        }
+    }
+    let rest = c.new_supply()
+    let a = Alternatives {
+        case_: e, plan, ret, next: 0, codes: c.alt_codes.len(), before: c.start(), supply: c.supply, rest, virt_hp: c.virt_hp
+        real_hp: c.real_hp, high_water: c.virt_hp, sizes: c.sizes, all_sizes: c.sizes, undo: c.undo.len(), tops: c.top_list, looks: 0
+    }
+    c.next_alternative(a)
+}
+
+/// `cgAltRhss` from the alternative `a.next` on
+fn Gen.next_alternative(mut c: Gen, alternatives: Alternatives) -> Step {
+    let a = alternatives
+    if c.program.exprs[a.case_.to_u64()] is .Case { binder, alts, .. } {
+        if a.next == alts.len {
+            c.supply = a.supply
+            c.virt_hp = a.high_water
+            c.sizes = a.all_sizes
+            c.real_hp = a.real_hp
+            c.code = a.before
+            c.top_list = a.tops
+            c.choose(a)
+            c.alt_codes.truncate(a.codes)
+            return .Done { ret: .Directly }
+        }
+        let (first, rest) = c.uniques.split_later(a.rest)
+        let alt = c.program.alts[(alts.from + a.next).to_u64()]
+        a.rest = rest
+        a.next += 1
+        c.supply = first
+        c.virt_hp = a.virt_hp
+        c.real_hp = a.real_hp
+        c.sizes = a.sizes
+        c.code = Code {}
+        c.top_list = a.tops
+        c.top_list = c.new_tops()
+        a.looks = c.start_run_looks()
+        c.frames.push(.Alts { alts: a })
+        c.start_check_in_alternative(a.plan, a.ret)
+        if alt.con is .Data { con } { c.bind_con_args(con, c.reg_of(binder), alt.vars) }
+        return .Go { expr: alt.body }
+    }
+    .Done { ret: .Directly }
+}
+
+fn Gen.after_alternative(mut c: Gen, alternatives: Alternatives) -> Step {
+    let a = alternatives
+    c.alt_codes.push(c.code)
+    a.high_water = std.num.max(a.high_water, c.virt_hp)
+    let more = c.sizes_since(a.sizes)
+    c.sizes = a.all_sizes
+    for ask in more { c.add_size(ask) }
+    a.all_sizes = c.sizes
+    let last = c.end_run_looks(a.looks)
+    if last != 0 { c.add_run_look(.Part { last }) }
+    c.unbind(a.undo)
+    c.next_alternative(a)
+}
+
+/// `maybeAltHeapCheck`
+fn Gen.start_check_in_alternative(mut c: Gen, plan: GcPlan, ret: Returned) {
+    if plan is .GcInAlts { regs } {
+        let check = match ret {
+            .Directly => c.start_alt_heap_check(false, regs)
+            .To { block, offset } => c.start_alt_heap_check_returning_to(regs, block, offset)
+        }
+        c.frames.push(.Check { check })
+    }
+}
+
+/// `bindConArgs`: loads the fields of a constructor that something uses. `base` points to it.
+fn Gen.bind_con_args(mut c: Gen, con: u32, base: fhc.exact.cmm.LocalReg, vars: fhc.exact.List) {
+    let l = lay_out(.Std, c.reps_of_vars(vars), false)
+    let tag = c.tag_for_con(con)
+    for f in l.fields {
+        let var = c.program.words[vars.from.to_u64() + f.thing.to_u64()]
+        if c.program.vars[var.to_u64()].dead { continue }
+        c.load_field(c.reg_of(var), base, f.offset, tag)
+        let _ = c.bind_arg(var)
+    }
+}
+
+/// The rest of `cgAlts`: goes to the code of the right alternative.
+fn Gen.choose(mut c: Gen, a: Alternatives) {
+    if c.program.exprs[a.case_.to_u64()] is .Case { binder, type_, alts, .. } {
+        let on = c.local(c.reg_of(binder))
+        let first = c.program.alts[alts.from.to_u64()]
+        let has_default = first.con is .Default
+        let default = if has_default { c.alt_codes[a.codes] } else { Code {} }
+        if type_ is .Alg { tycon } {
+            let branches: Vec<Branch> = []
+            for i in 0..alts.len.to_u64() {
+                if c.program.alts[alts.from.to_u64() + i].con is .Data { con } {
+                    let tag = c.program.cons[con.to_u64()].tag.to_u64()
+                    branches.push(Branch { value: fhc.exact.Int.of_u64(tag), code: c.alt_codes[a.codes + i] })
+                }
+            }
+            c.choose_con(on, branches, default, has_default, c.program.tycons[tycon.to_u64()].size.to_i64())
+        } else {
+            if !has_default { c.refuse("a choice by literals without a default") }
+            let branches: Vec<LitBranch> = []
+            for i in 0..alts.len.to_u64() {
+                if c.program.alts[alts.from.to_u64() + i].con is .Lit { lit } { branches.push(LitBranch { lit, code: c.alt_codes[a.codes + i] }) }
+            }
+            c.emit_lit_switch(on, branches, default)
+        }
+    }
+}
+
+/// The clause of `cgAlts` for data types: a choice by the pointer's tag, by the number in the info table, or by both. The
+/// branches have the constructors' numbers from 1, and the type has `size` of them.
+fn Gen.choose_con(mut c: Gen, on: u32, branches: [Branch], default: Code, has_default: bool, size: i64) {
+    let one = fhc.exact.Int.of_u64(1)
+    let max_tag = fhc.exact.Int.of_i64(MAX_PTR_TAG)
+    let by_pointer: Vec<Branch> = []
+    let by_info: Vec<Branch> = []
+    for b in branches {
+        if b.value.lt(max_tag) { by_pointer.push(b) } else { by_info.push(Branch { value: b.value.sub(one), code: b.code }) }
+    }
+    let small = size <= MAX_PTR_TAG
+    if small || by_info.len() == 0 {
+        let bits = c.tag_bits(on)
+        c.emit_switch(bits, branches, default, has_default, 1, if small { size } else { MAX_PTR_TAG })
+        return
+    }
+    if by_pointer.len() == 0 {
+        let number = c.constr_tag(c.untag(on))
+        c.emit_switch(number, by_info, default, has_default, 0, size - 1)
+        return
+    }
+    let infos = c.unique()
+    let before = c.start()
+    c.mk_branch(infos)
+    let spill = c.finish(before)
+    let all: Vec<Branch> = []
+    all.push(Branch { value: max_tag, code: spill })
+    for b in by_pointer { all.push(b) }
+    let (shared, jump) = (Code {}, Code {})
+    if has_default {
+        let label = c.unique()
+        let _ = c.start()
+        c.mk_label(label)
+        c.append(default)
+        shared = c.finish(Code {})
+        c.mk_branch(label)
+        jump = c.finish(before)
+    }
+    let bits = c.tag_bits(on)
+    c.emit_switch(bits, all, shared, has_default, 1, MAX_PTR_TAG)
+    let join = c.unique()
+    c.mk_branch(join)
+    c.emit_label(infos)
+    let number = c.constr_tag(c.untag(on))
+    c.emit_switch(number, by_info, jump, has_default, MAX_PTR_TAG - 1, size - 1)
+    c.emit_label(join)
+}
+
+// ---- Results ----
+
+/// `emitReturn`
+fn Gen.emit_return(mut c: Gen, results: [u32]) -> Returned {
+    let values = c.g.list(results)
+    c.emit_returns(values)
+}
+
+/// The same for a list of expressions.
+fn Gen.emit_returns(mut c: Gen, results: fhc.exact.List) -> Returned {
+    match c.sequel {
+        .Return => {
+            c.adjust_hp_backwards()
+            let slot = c.g.expr(.StackSlot { area: .Old, offset: c.upd_frame })
+            let target = c.load(slot, fhc.exact.cmm.gc_word())
+            c.mk_return(target, results, c.upd_frame)
+        }
+        .AssignTo { regs, adjust } => {
+            if adjust { c.adjust_hp_backwards() }
+            c.multi_assign(regs, results)
+        }
+    }
+    .Directly
+}
+
+/// `cgConApp`
+fn Gen.con_app(mut c: Gen, con: u32, args: fhc.exact.List) -> Returned {
+    if c.program.cons[con.to_u64()].kind == .UnboxedTuple {
+        let values = c.arg_amodes(args)
+        return c.emit_returns(values)
+    }
+    if c.program.cons[con.to_u64()].kind == .UnboxedSum { c.refuse("an unboxed sum") }
+    let (info, plan) = c.plan_con(0, con, args)
+    c.allocate(plan)
+    let value = c.amode(info)
+    c.emit_return([value])
+}
+
+// ---- Calls ----
+
+/// `cgIdApp`
+fn Gen.id_app(mut c: Gen, fun: u32, args: fhc.exact.List) -> Returned {
+    let info = c.info(fun)
+    match c.call_method(fun, info, args.len) {
+        .ReturnIt => {
+            if c.is_void(fun) { return c.emit_return([]) }
+            let value = c.amode(info)
+            c.emit_return([value])
+        }
+        .InferedReturnIt => {
+            // Ticky's, which is taken without ticky too.
+            let _ = c.unique()
+            if c.is_void(fun) { return c.emit_return([]) }
+            let value = c.amode(info)
+            c.emit_return([value])
+        }
+        .EnterIt => {
+            let value = c.amode(info)
+            c.emit_enter(value)
+        }
+        .SlowCall => {
+            let value = c.amode(info)
+            c.slow_call(value, args)
+        }
+        .DirectEntry { label, arity } => {
+            let values: Vec<CallArg> = []
+            let node = node_must_point(info.lf)
+            if node { values.push(CallArg { rep: .P, value: c.amode(info) }) }
+            c.call_args(mut values, args)
+            let target = c.label_expr(label)
+            c.direct_call(if node { .NativeNodeCall } else { .NativeDirectCall }, target, arity.to_u64(), values)
+        }
+        .JumpToIt { block, args: regs } => {
+            c.adjust_hp_backwards()
+            let values = c.arg_amodes(args)
+            c.multi_assign(regs, values)
+            c.mk_branch(block)
+            .Directly
+        }
+    }
+}
+
+/// An argument with the runtime system's name for its kind. A void one has no value.
+@derive(Copy)
+struct CallArg { rep: ArgRep, value: u32 }
+
+/// `getArgRepsAmodes`
+fn Gen.call_args(mut c: Gen, mut values: Vec<CallArg>, args: fhc.exact.List) {
+    for i in args.from.to_u64()..args.from.to_u64() + args.len.to_u64() {
+        let arg = c.program.args[i]
+        let rep = arg_rep(c.rep_of_arg(arg))
+        values.push(CallArg { rep, value: if rep == .V { 0 } else { c.arg_amode(arg) } })
+    }
+}
+
+/// `direct_call`: calls a function with all arguments its code takes, and leaves the rest on the stack for its result.
+fn Gen.direct_call(mut c: Gen, conv: Convention, target: u32, arity: u64, args: [CallArg]) -> Returned {
+    let real_arity = if conv == .NativeNodeCall { arity + 1 } else { arity }
+    let fast = std.num.min(real_arity, args.len())
+    let values: Vec<u32> = []
+    for i in 0..fast { if args[i].rep != .V { values.push(args[i].value) } }
+    let list = c.g.list(values)
+    // `slowArgs`
+    let extra: Vec<u32> = []
+    let at = fast
+    while at < args.len() {
+        let (pattern, n) = slow_call_pattern(args[at..args.len()])
+        let label = c.cmm_label(pattern, .RetInfo)
+        extra.push(c.label_expr(label))
+        let end = std.num.min(at + n, args.len())
+        for i in at..end { if args[i].rep != .V { extra.push(args[i].value) } }
+        at = end
+    }
+    let rest = c.g.list(extra)
+    c.emit_call(conv, .NativeReturn, target, list, rest)
+}
+
+/// `slowCall`: calls something about which nothing is known.
+fn Gen.slow_call(mut c: Gen, fun: u32, args: fhc.exact.List) -> Returned {
+    let values: Vec<CallArg> = []
+    values.push(CallArg { rep: .P, value: fun })
+    c.call_args(mut values, args)
+    let (pattern, arity) = slow_call_pattern(values[1..values.len()])
+    let text = c.names.str(std.bytes.of_str(pattern))
+    let label = c.labels.of(.Rts { label: .ApFast { pattern: text } })
+    let target = c.label_expr(label)
+    let before = c.start()
+    let ret = c.direct_call(.NativeNodeCall, target, arity, values)
+    let slow = c.finish(before)
+    if c.options.fast_pap_calls && args.len.to_u64() > arity {
+        c.try_fast_call(slow, args.len.to_i64(), move values)
+    } else {
+        c.append(slow)
+    }
+    ret
+}
+
+/// With `-ffast-pap-calls`: calls the function's own code if it is evaluated and has the right number of parameters. Otherwise
+/// it runs `slow`.
+fn Gen.try_fast_call(mut c: Gen, slow: Code, count: i64, move values: Vec<CallArg>) {
+    let fun = c.assign_temp(values[0].value)
+    // `cmmUntag` does so, which `assignTemp` evaluates.
+    c.look_now(fun.unique)
+    let info = c.assign_temp(c.load(c.untag(c.local(fun)), fhc.exact.cmm.b_word()))
+    let entry = c.local(info)
+    let before = c.start()
+    values[0].value = c.local(fun)
+    let args: Vec<u32> = []
+    for a in values { if a.rep != .V { args.push(a.value) } }
+    let _ = c.emit_call(.NativeNodeCall, .NativeReturn, entry, c.g.list(args), fhc.exact.List {})
+    let fast = c.finish(before)
+    let slow_label = c.unique()
+    let fast_label = c.unique()
+    let tagged_label = c.unique()
+    let end = c.unique()
+    // `funInfoArity`: the info table of a function starts 16 + 24 bytes before its code.
+    let arity = c.load(c.offset(c.offset(entry, -40), 20), fhc.exact.cmm.cmm_bits(.W32))
+    let arity_word = c.g.op1(.UUConv { from: .W32, to: .W64 }, arity)
+    let same = c.g.op2(.Eq { w: .W64 }, arity_word, c.word(count))
+    let tagged = c.is_tagged_expr(c.local(fun))
+    c.mk_cbranch(tagged, tagged_label, slow_label, .Yes)
+    c.mk_label(tagged_label)
+    c.mk_cbranch(same, fast_label, slow_label, .Yes)
+    c.mk_label(fast_label)
+    c.append(fast)
+    c.mk_branch(end)
+    c.mk_label(slow_label)
+    c.append(slow)
+    c.mk_label(end)
+}
+
+/// `slowCallPattern`: which of the runtime system's functions applies something to such arguments, and to how many of them.
+fn slow_call_pattern(args: [CallArg]) -> (str, u64) {
+    let pointers = 0u64
+    while pointers < args.len() && pointers < 6 && args[pointers].rep == .P { pointers += 1 }
+    let then_void = pointers < args.len() && args[pointers].rep == .V
+    match pointers {
+        6 => ("stg_ap_pppppp", 6)
+        5 => ("stg_ap_ppppp", 5)
+        4 => ("stg_ap_pppp", 4)
+        3 => if then_void { ("stg_ap_pppv", 4) } else { ("stg_ap_ppp", 3) }
+        2 => if then_void { ("stg_ap_ppv", 3) } else { ("stg_ap_pp", 2) }
+        1 => if then_void { ("stg_ap_pv", 2) } else { ("stg_ap_p", 1) }
+        _ => {
+            if args.len() == 0 { return ("stg_ap_0", 0) }
+            match args[0].rep {
+                .N => ("stg_ap_n", 1)
+                .F => ("stg_ap_f", 1)
+                .D => ("stg_ap_d", 1)
+                .V16 => ("stg_ap_v16", 1)
+                .V32 => ("stg_ap_v32", 1)
+                .V64 => ("stg_ap_v64", 1)
+                _ => ("stg_ap_v", 1)
+            }
+        }
+    }
+}
+
+/// `emitCallWithExtraStack`; without `extra` it is `emitCall`.
+fn Gen.emit_call(mut c: Gen, conv: Convention, ret_conv: Convention, target: u32, args: fhc.exact.List, extra: fhc.exact.List) -> Returned {
+    c.adjust_hp_backwards()
+    match c.sequel {
+        .Return => {
+            c.mk_jump(conv, target, args, c.upd_frame, extra)
+            .Directly
+        }
+        .AssignTo { regs, .. } => {
+            let none = fhc.exact.List {}
+            let k = c.unique()
+            let in_ = c.arguments(ret_conv, regs, none)
+            c.mk_call_returns_to(.Call, target, conv, args, k, in_.size, c.upd_frame, extra)
+            c.mk_label(k)
+            c.copy_in(.Young { block: k }, in_, regs, none)
+            .To { block: k, offset: in_.size }
+        }
+    }
+}
+
+/// `emitEnter`: evaluates a closure, unless the tag says that it is evaluated.
+fn Gen.emit_enter(mut c: Gen, fun: u32) -> Returned {
+    c.adjust_hp_backwards()
+    let none = fhc.exact.List {}
+    match c.sequel {
+        .Return => {
+            let entry = c.load(c.node(), fhc.exact.cmm.b_word())
+            let args = c.g.list([c.untag(fun)])
+            c.mk_jump(.NativeNodeCall, entry, args, c.upd_frame, none)
+            .Directly
+        }
+        .AssignTo { regs, .. } => {
+            let ret = c.unique()
+            let call = c.unique()
+            let in_ = c.arguments(.NativeReturn, regs, none)
+            let args = c.g.list([fun])
+            let (size, out_regs) = c.copy_out(.NativeNodeCall, .Call, .Young { block: ret }, args, c.upd_frame, none)
+            let tagged = c.is_tagged_expr(c.node())
+            c.mk_cbranch(tagged, ret, call, .Unknown)
+            let before = c.start()
+            let entry = c.load(c.node(), fhc.exact.cmm.b_word())
+            c.to_call(entry, ret, c.upd_frame, in_.size, size, out_regs)
+            let the_call = c.finish(before)
+            c.mk_out_of_line(call, the_call)
+            c.mk_label(ret)
+            c.copy_in(.Young { block: ret }, in_, regs, none)
+            .To { block: ret, offset: in_.size }
+        }
+    }
+}
+
+/// `cgExpr` for `dataToTag#`: the number of the constructor, from the pointer's tag if that says it.
+fn Gen.data_to_tag(mut c: Gen, var: u32) -> Returned {
+    let info = c.info(var)
+    let closure = c.amode(info)
+    let tag_reg = c.assign_temp(c.tag_bits(closure))
+    let result = c.temp(fhc.exact.cmm.b_word())
+    let zero = c.word(0)
+    let tagged = c.g.op2(.Ne { w: .W64 }, c.local(tag_reg), zero)
+    let mask = c.word(MAX_PTR_TAG)
+    let too_big = c.g.op2(.Eq { w: .W64 }, c.local(tag_reg), mask)
+
+    let before = c.start()
+    let one = c.word(1)
+    let from_pointer = c.g.op2(.Sub { w: .W64 }, c.local(tag_reg), one)
+    c.emit_assign(.Local { reg: result }, from_pointer)
+    let by_pointer = c.finish(Code {})
+    let from_info = c.constr_tag(c.untag(closure))
+    c.emit_assign(.Local { reg: result }, from_info)
+    let by_info = c.finish(Code {})
+    c.emit_if(too_big, by_info, by_pointer, .No)
+    let fast = c.finish(before)
+
+    if c.is_tagged(c.program.vars[var.to_u64()]) {
+        c.append(fast)
+    } else {
+        let _ = c.start()
+        let temp = c.temp(fhc.exact.cmm.b_word())
+        let from = c.g.locals.len()
+        c.g.locals.push(temp)
+        let (sequel, self_loop) = (c.sequel, c.self_loop)
+        c.sequel = .AssignTo { regs: list_since(from, from + 1), adjust: false }
+        c.self_loop = no_self_loop()
+        let _ = c.id_app(var, fhc.exact.List {})
+        c.sequel = sequel
+        c.self_loop = self_loop
+        let number = c.constr_tag(c.untag(c.local(temp)))
+        c.emit_assign(.Local { reg: result }, number)
+        let slow = c.finish(before)
+        c.emit_if(tagged, fast, slow, .Yes)
+    }
+    let value = c.local(result)
+    c.emit_return([value])
+}

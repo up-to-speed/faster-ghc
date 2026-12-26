@@ -1,0 +1,879 @@
+/// CorePrep: brings Core into the shape from which STG can be read off. Arguments become variables or literals, with a `let` or a `case`
+/// for all others; constructors and primitive operations get all their arguments; every local variable gets a number of its own.
+///
+/// Expressions nest deeply (long lists, long `do` blocks), so there is a stack of frames instead of recursion.
+///
+/// Ported from GHC.CoreToStg.Prep. Ticks aren't ported.
+namespace fhc.exact.tostg
+
+/// `OkToSpec`
+@derive(Copy)
+priv enum OkToSpec { Ok, IfUnboxed, No }
+
+/// `Floats`: bindings to put around an expression. `list` is an index into `Prep.ropes`, 0 for none.
+@derive(Copy)
+priv struct Floats { spec: OkToSpec, list: u32 }
+
+/// `evalDmd` as interface files have it
+const EVAL_DMD: [u8; 4] = [4, 0, 1, 2]
+
+const NO_FLOATS: Floats = Floats { spec: .Ok, list: 0 }
+
+@derive(Copy)
+priv enum Rope { One { f: Floating }, Two { a: u32, b: u32 } }
+
+/// `FloatingBind`
+@derive(Copy)
+priv enum Floating {
+    Let { bind: fhc.exact.core.Bind }
+    /// A `case` with nothing but a default alternative.
+    Case { rhs: fhc.exact.core.Expr, v: fhc.exact.core.Var, ok: bool }
+}
+
+/// `CorePrepEnv`
+@derive(Copy)
+priv struct Env {
+    /// What stands for a variable, by its unique: an expression.
+    ids: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `cpe_tyco_env`; `types` is false while there is none.
+    subst: fhc.exact.core.Subst = fhc.exact.core.Subst {}
+    types: bool = false
+    rec_ids: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+/// `ArgInfo`
+@derive(Copy)
+priv enum ArgInfo { Arg { e: fhc.exact.core.Expr }, Cast { co: fhc.exact.core.Co } }
+
+/// An application whose arguments are being done (`rebuild_app`). Those that are left are on `Prep.args` above `args`.
+@derive(Copy)
+priv struct App {
+    env: Env
+    /// Where the arguments were written.
+    top: Env
+    args: u64
+    fun: fhc.exact.core.Expr
+    floats: Floats
+    /// The demands of the arguments that are left: those on `Prep.demands` from `demands` to `demands_end`. `first_demand` is where they began.
+    first_demand: u64
+    demands: u64
+    demands_end: u64
+    /// The function if it is a variable, and how many arguments it has.
+    head: fhc.exact.core.Var
+    count: u32
+}
+
+@derive(Copy)
+priv struct CaseOf { env: Env, floats: Floats, scrut: fhc.exact.core.Expr, binder: fhc.exact.core.Var, of: fhc.exact.core.Expr, done: u32, vars: fhc.exact.core.Vars }
+
+/// A recursive group. What is done of it is on `Prep.pairs`.
+@derive(Copy)
+priv struct Group { top: bool, env: Env, inside: Env, bind: fhc.exact.core.Bind, vars: fhc.exact.core.Vars, floats: u32, done: u32, body: fhc.exact.core.Expr }
+
+/// What to do with a result.
+@derive(Copy)
+priv enum Frame {
+    /// The rest of `cpeBodyNF`, `cpeBody`.
+    BodyNF
+    Body
+    /// The rest of `cpeRhsE`, by the kind of expression.
+    Let { floats: Floats }
+    LetJoin { bind: fhc.exact.core.Bind }
+    Cast { co: fhc.exact.core.Co }
+    Tick { tick: fhc.exact.core.Tick }
+    Lam { vars: fhc.exact.core.Vars }
+    NoAlts { ty: fhc.exact.core.Ty }
+    Scrut { e: fhc.exact.core.Expr, env: Env }
+    Alt
+    /// The rest of `cpeArg`, for the topmost application.
+    Arg { dmd: u32, env: Env }
+    Fun { env: Env }
+    /// The rest of `cpePair` and `cpeBind`.
+    NonRec { top: bool, env: Env, after: Env, v: fhc.exact.core.Var, new: fhc.exact.core.Var, body: fhc.exact.core.Expr }
+    Rec
+    /// The rest of `cpeJoinPair`; `vars` are the join point's parameters.
+    Join { env: Env, v: fhc.exact.core.Var, new: fhc.exact.core.Var, vars: fhc.exact.core.Vars, body: fhc.exact.core.Expr }
+    RecJoin { vars: fhc.exact.core.Vars }
+}
+
+/// CorePrep of one module.
+priv struct Prep {
+    us: fhc.exact.Supply
+    /// What is to be done next, if `going`; otherwise the last result is in `floats` and `expr`.
+    going: bool
+    env: Env
+    expr: fhc.exact.core.Expr
+    floats: Floats
+    ropes: Vec<Rope>
+    frames: Vec<Frame>
+    apps: Vec<App>
+    args: Vec<ArgInfo>
+    demands: Vec<u32>
+    cases: Vec<CaseOf>
+    alts: Vec<fhc.exact.core.Alt>
+    groups: Vec<Group>
+    pairs: Vec<fhc.exact.core.Pair>
+}
+
+/// `corePrepPgm`. `tycons` are the types declared in the module.
+pub fn core_prep(mut s: fhc.exact.core.Store, binds: [fhc.exact.core.Bind], tycons: [fhc.exact.core.TyCon]) -> Vec<fhc.exact.core.Bind> {
+    let p = Prep.new(mut s)
+    let all: Vec<Floating> = []
+    // `corePrepTopBinds`
+    for b in binds { p.top_bind(mut s, b, mut all) }
+    // `mkDataConWorkers`
+    p.env = Env {}
+    for tc in tycons {
+        if !s.is_data_tycon(tc) { continue }
+        let cons = s.tycon_data_cons(tc)
+        for i in cons.from..cons.from + cons.len {
+            let v = s.data_con_work_id(fhc.exact.core.DataCon { id: s.words[i.to_u64()] })
+            let e = s.mk_var(v)
+            let b = s.non_rec(v, e)
+            p.top_bind(mut s, b, mut all)
+        }
+    }
+    // `deFloatTop`
+    let out: Vec<fhc.exact.core.Bind> = []
+    for f in all {
+        let bind = match f { .Let { bind } => bind, .Case { rhs, v, .. } => s.non_rec(v, rhs) }
+        for i in bind.pairs.from..bind.pairs.from + bind.pairs.len { s.pairs[i.to_u64()].rhs = s.occur_analyse_expr(s.pairs[i.to_u64()].rhs) }
+        out.push(bind)
+    }
+    out
+}
+
+/// `corePrepExpr`
+pub fn core_prep_expr(mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> fhc.exact.core.Expr {
+    let p = Prep.new(mut s)
+    p.frames.push(.BodyNF)
+    p.go(Env {}, e)
+    p.run(mut s)
+    p.expr
+}
+
+priv fn Prep.new(mut s: fhc.exact.core.Store) -> Prep {
+    Prep {
+        us: s.uniques.supply('s'), going: false, env: Env {}, expr: fhc.exact.core.Expr {}, floats: NO_FLOATS, ropes: [.Two { a: 0, b: 0 }], frames: []
+        apps: [], args: [], demands: [], cases: [], alts: [], groups: [], pairs: []
+    }
+}
+
+/// `cpeBind` of a top-level binding, whose floats go to `all`.
+priv fn Prep.top_bind(mut p: Prep, mut s: fhc.exact.core.Store, b: fhc.exact.core.Bind, mut all: Vec<Floating>) {
+    p.bind(mut s, true, b, fhc.exact.core.Expr {})
+    p.run(mut s)
+    p.flatten(p.floats.list, mut all)
+    p.ropes.truncate(1)
+}
+
+/// Goes on until nothing is left to do.
+priv fn Prep.run(mut p: Prep, mut s: fhc.exact.core.Store) {
+    while p.going || p.frames.len() > 0 {
+        if p.going {
+            p.step(mut s)
+        } else {
+            let frame = p.frames[p.frames.len() - 1]
+            p.frames.truncate(p.frames.len() - 1)
+            p.back(mut s, frame)
+        }
+    }
+}
+
+// ---- Floats ----
+
+priv fn Prep.one(mut p: Prep, f: Floating) -> u32 {
+    p.ropes.push(.One(f))
+    (p.ropes.len() - 1).to_u32()
+}
+
+priv fn Prep.both(mut p: Prep, a: u32, b: u32) -> u32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    p.ropes.push(.Two { a, b })
+    (p.ropes.len() - 1).to_u32()
+}
+
+/// `combine`
+priv fn worse(a: OkToSpec, b: OkToSpec) -> OkToSpec { if a is .No || b is .No { .No } else if a is .IfUnboxed || b is .IfUnboxed { .IfUnboxed } else { .Ok } }
+
+/// `addFloat`
+priv fn Prep.add_float(mut p: Prep, floats: Floats, f: Floating) -> Floats {
+    let spec: OkToSpec = match f { .Let { .. } => .Ok, .Case { ok, .. } => if ok { .IfUnboxed } else { .No } }
+    Floats { spec: worse(floats.spec, spec), list: p.both(floats.list, p.one(f)) }
+}
+
+/// `appendFloats`
+priv fn Prep.append(mut p: Prep, a: Floats, b: Floats) -> Floats { Floats { spec: worse(a.spec, b.spec), list: p.both(a.list, b.list) } }
+
+/// Adds the bindings of a rope to a list, the outermost first.
+priv fn Prep.flatten(p: Prep, list: u32, mut out: Vec<Floating>) {
+    if list == 0 { return }
+    let stack: Vec<u32> = [list]
+    while stack.len() > 0 {
+        let at = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        match p.ropes[at.to_u64()] {
+            .One { f } => out.push(f)
+            .Two { a, b } => {
+                stack.push(b)
+                stack.push(a)
+            }
+        }
+    }
+}
+
+/// `wrapBinds`
+priv fn Prep.wrap(mut p: Prep, mut s: fhc.exact.core.Store, floats: Floats, body: fhc.exact.core.Expr) -> fhc.exact.core.Expr {
+    if floats.list == 0 { return body }
+    let binds: Vec<Floating> = []
+    p.flatten(floats.list, mut binds)
+    let e = body
+    // All that is built here has the type of `body`.
+    let ty = fhc.exact.core.Ty {}
+    for i in 0..binds.len() {
+        match binds[binds.len() - 1 - i] {
+            .Let { bind } => e = s.add_expr(.Let { bind, body: e })
+            .Case { rhs, v, .. } => {
+                if ty.id == 0 { ty = s.expr_type(e) }
+                let alts = s.add_alts([fhc.exact.core.Alt { con: .Default, vars: fhc.exact.core.Vars {}, rhs: e }])
+                e = s.add_expr(.Case { scrut: rhs, binder: v, ty, alts })
+            }
+        }
+    }
+    e
+}
+
+/// `mkFloat`
+priv fn mk_float(mut s: fhc.exact.core.Store, env: Env, dmd: u32, unlifted: bool, v: fhc.exact.core.Var, rhs: fhc.exact.core.Expr) -> Floating {
+    let hnf = s.expr_is_hnf(rhs)
+    if !hnf {
+        let ok = s.expr_ok_for_spec_eval(env.rec_ids, rhs)
+        if ok || s.is_str_used_dmd(dmd) { return .Case { rhs, v, ok } }
+    }
+    if unlifted { return .Case { rhs, v, ok: true } }
+    .Let(s.non_rec(if hnf { v } else { s.set_id_demand(v, dmd) }, rhs))
+}
+
+/// `wantFloatNested`
+priv fn want_float_nested(mut s: fhc.exact.core.Store, rec: bool, dmd: u32, unlifted: bool, floats: Floats, rhs: fhc.exact.core.Expr) -> bool {
+    if floats.list == 0 || unlifted || s.is_str_used_dmd(dmd) { return true }
+    // `allLazyNested`
+    (floats.spec is .Ok || (floats.spec is .IfUnboxed && !rec)) && s.expr_is_hnf(rhs)
+}
+
+// ---- Variables ----
+
+/// `getUniqueM`
+priv fn Prep.next_unique(mut p: Prep, mut s: fhc.exact.core.Store) -> u64 { s.uniques.take(mut p.us) }
+
+/// `newVar`
+priv fn Prep.new_var(mut p: Prep, mut s: fhc.exact.core.Store, ty: fhc.exact.core.Ty) -> fhc.exact.core.Var {
+    let v = s.mk_sys_local_or_co_var("sat", p.next_unique(mut s), s.wired.many_ty, ty)
+    s.look_through_synonym(ty)
+    v
+}
+
+/// `cpCloneBndr`
+priv fn Prep.clone_bndr(mut p: Prep, mut s: fhc.exact.core.Store, mut env: Env, v: fhc.exact.core.Var) -> fhc.exact.core.Var {
+    if s.is_ty_var(v) {
+        // `cpSubstTyVarBndr`
+        if !env.types { return v }
+        let new = s.mk_ty_var(s.var_name(v), s.subst_ty(env.subst, s.var_type(v)))
+        env.subst = s.extend_tv_subst(env.subst, v, s.mk_ty_var_ty(new))
+        return new
+    }
+    if s.is_co_var(v) {
+        // `cpSubstCoVarBndr`
+        if !env.types { return v }
+        let new = s.mk_co_var(s.var_name(v), s.subst_ty(env.subst, s.var_type(v)))
+        env.subst = s.extend_cv_subst(env.subst, v, s.mk_co_var_co(new))
+        return new
+    }
+    let new = v
+    if s.is_local_id(v) {
+        if env.types { new = s.set_var_type(new, s.subst_ty(env.subst, s.var_type(v))) }
+        new = s.set_var_unique(new, p.next_unique(mut s))
+    }
+    // `trimUnfolding`
+    let info = s.id_info(new)
+    if info.unfolding != 0 || info.rules.len != 0 {
+        info.unfolding = if fhc.exact.core.is_evald_unfolding(s.real_id_unfolding(new)) { fhc.exact.core.EVALD } else { 0 }
+        info.rules = fhc.exact.List {}
+        new = s.set_id_info(new, info)
+    }
+    extend(mut s, mut env, v, new)
+    new
+}
+
+/// `cpCloneBndrs`
+priv fn Prep.clone_bndrs(mut p: Prep, mut s: fhc.exact.core.Store, mut env: Env, vars: [fhc.exact.core.Var]) -> fhc.exact.core.Vars {
+    let new: Vec<fhc.exact.core.Var> = []
+    for v in vars { new.push(p.clone_bndr(mut s, mut env, v)) }
+    s.add_vars(new)
+}
+
+/// `extendCorePrepEnv`
+priv fn extend(mut s: fhc.exact.core.Store, mut env: Env, v: fhc.exact.core.Var, new: fhc.exact.core.Var) { extend_expr(mut s, mut env, v, s.mk_var(new)) }
+
+/// `extendCorePrepEnvExpr`
+priv fn extend_expr(mut s: fhc.exact.core.Store, mut env: Env, v: fhc.exact.core.Var, e: fhc.exact.core.Expr) { env.ids = s.maps.insert(env.ids, s.unique(v), e.id) }
+
+// ---- One step ----
+
+priv fn Prep.give(mut p: Prep, floats: Floats, expr: fhc.exact.core.Expr) {
+    p.going = false
+    p.floats = floats
+    p.expr = expr
+}
+
+/// Goes on with `cpeRhsE env e`.
+priv fn Prep.go(mut p: Prep, env: Env, e: fhc.exact.core.Expr) {
+    p.going = true
+    p.env = env
+    p.expr = e
+}
+
+/// `cpeRhsE`
+priv fn Prep.step(mut p: Prep, mut s: fhc.exact.core.Store) {
+    let (env, e) = (p.env, p.expr)
+    match s.expr(e) {
+        .Type { ty } => p.give(NO_FLOATS, if env.types { s.add_expr(.Type(s.subst_ty(env.subst, ty))) } else { e })
+        .Coercion { co } => p.give(NO_FLOATS, if env.types { s.add_expr(.Coercion(s.subst_co(env.subst, co))) } else { e })
+        .Lit { lit: .Number { kind: .BigNat, value } } => p.go(env, big_nat(mut s, value))
+        .Lit { .. } => p.give(NO_FLOATS, e)
+        .Var { .. } | .App { .. } => p.app(mut s, e)
+        .Let { bind, body } => p.bind(mut s, false, bind, body)
+        // Floatable ticks come only with `-g`.
+        .Tick { tick, e: inner } => {
+            p.frames.push(.Tick(tick))
+            p.frames.push(.BodyNF)
+            p.expr = inner
+        }
+        .Cast { e: inner, co } => {
+            p.frames.push(.Cast(if env.types { s.subst_co(env.subst, co) } else { co }))
+            p.expr = inner
+        }
+        .Lam { .. } => {
+            let (vars, body) = s.collect_binders(e)
+            let inside = env
+            let new = p.clone_bndrs(mut s, mut inside, vars)
+            p.frames.push(.Lam(new))
+            p.frames.push(.BodyNF)
+            p.go(inside, body)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            if alts.len == 0 {
+                p.frames.push(.NoAlts(if env.types { s.subst_ty(env.subst, ty) } else { ty }))
+                p.expr = scrut
+                return
+            }
+            if alts.len == 1 && s.is_unsafe_equality_proof(scrut) && s.is_dead_binder(binder) {
+                let a = s.alts[alts.from.to_u64()]
+                if a.vars.len == 1 {
+                    let v = s.var_at(a.vars, 0)
+                    let (_, _, lhs, rhs, _) = s.co_var_kinds_types_role(v)
+                    let inside = env
+                    let co = s.mk_univ_co(.CorePrep(true), .Nominal, s.subst_ty(env.subst, lhs), s.subst_ty(env.subst, rhs))
+                    inside.subst = s.extend_cv_subst(env.subst, v, co)
+                    inside.types = true
+                    p.go(inside, a.rhs)
+                    return
+                }
+            }
+            p.frames.push(.Scrut { e, env })
+            p.frames.push(.Body)
+            p.expr = scrut
+        }
+        .Missing => {
+            s.panic("cpeRhsE")
+            p.give(NO_FLOATS, e)
+        }
+    }
+}
+
+/// Goes on with a result.
+priv fn Prep.back(mut p: Prep, mut s: fhc.exact.core.Store, frame: Frame) {
+    let (floats, e) = (p.floats, p.expr)
+    match frame {
+        .BodyNF => {
+            let (more, body) = p.rhs_to_body(mut s, e)
+            let inner = p.wrap(mut s, more, body)
+            p.give(NO_FLOATS, p.wrap(mut s, floats, inner))
+        }
+        .Body => {
+            let (more, body) = p.rhs_to_body(mut s, e)
+            p.give(p.append(floats, more), body)
+        }
+        .Let { floats: first } => p.floats = p.append(first, floats)
+        .LetJoin { bind } => p.expr = s.add_expr(.Let { bind, body: e })
+        .Cast { co } => p.expr = s.add_expr(.Cast { e, co })
+        .Tick { tick } => p.give(NO_FLOATS, s.mk_tick(tick, e))
+        .Lam { vars } => p.expr = s.mk_lams(vars, e)
+        .NoAlts { ty } => {
+            let co = s.mk_univ_co(.CorePrep(false), .Representational, s.expr_type(e), ty)
+            p.expr = s.add_expr(.Cast { e, co })
+        }
+        .Scrut { e: of, env } => match s.expr(of) {
+            .Case { binder, .. } => {
+                let inside = env
+                let new = p.clone_bndr(mut s, mut inside, binder)
+                p.cases.push(CaseOf { env: inside, floats, scrut: e, binder: new, of, done: 0, vars: fhc.exact.core.Vars {} })
+                p.next_alt(mut s)
+            }
+            _ => {}
+        }
+        .Alt => {
+            let c = p.cases[p.cases.len() - 1]
+            match s.expr(c.of) {
+                .Case { ty, alts, .. } => {
+                    let con = s.alts[(alts.from + c.done).to_u64()].con
+                    p.alts.push(fhc.exact.core.Alt { con, vars: c.vars, rhs: e })
+                    c.done += 1
+                    p.cases[p.cases.len() - 1] = c
+                    if c.done < alts.len { return p.next_alt(mut s) }
+                    let from = p.alts.len() - alts.len.to_u64()
+                    let new = s.add_alts(p.alts[from..])
+                    p.alts.truncate(from)
+                    p.cases.truncate(p.cases.len() - 1)
+                    p.give(c.floats, s.add_expr(.Case { scrut: c.scrut, binder: c.binder, ty, alts: new }))
+                }
+                _ => {}
+            }
+        }
+        .Arg { dmd, env } => {
+            let (more, arg) = p.arg(mut s, env, dmd, floats, e)
+            let at = p.apps.len() - 1
+            p.apps[at].fun = s.mk_app(p.apps[at].fun, arg)
+            p.apps[at].floats = p.append(more, p.apps[at].floats)
+            p.rebuild(mut s)
+        }
+        .Fun { env } => {
+            let eval = s.add_demand(EVAL_DMD[..])
+            let (more, fun) = p.arg(mut s, env, eval, floats, e)
+            let at = p.apps.len() - 1
+            p.apps[at].fun = fun
+            p.apps[at].floats = more
+            p.rebuild(mut s)
+        }
+        .NonRec { top, env, after, v, new, body } => {
+            let dmd = s.id_info(v).demand
+            let unlifted = s.is_unlifted_type(s.var_type(v))
+            let (more, rhs) = p.pair(mut s, top, false, dmd, unlifted, env, new, floats, e)
+            let trivial = s.expr_is_trivial(rhs)
+            let outside = after
+            if trivial { extend_expr(mut s, mut outside, v, rhs) }
+            if !trivial || s.names.names[s.var_name(v).id.to_u64()].is_external() { more = p.add_float(more, mk_float(mut s, env, dmd, unlifted, new, rhs)) }
+            if top {
+                p.env = outside
+                p.floats = more
+                return
+            }
+            p.frames.push(.Let(more))
+            p.go(outside, body)
+        }
+        .Rec => {
+            let g = p.groups[p.groups.len() - 1]
+            let new = s.var_at(g.vars, g.done)
+            let (more, rhs) = p.pair(mut s, g.top, true, 0, false, g.inside, new, floats, e)
+            p.pairs.push(fhc.exact.core.Pair { v: new, rhs })
+            g.floats = p.both(g.floats, more.list)
+            g.done += 1
+            p.groups[p.groups.len() - 1] = g
+            p.next_pair(mut s)
+        }
+        .Join { env, v, new, vars, body } => {
+            let pair = join_pair(mut s, new, vars, e)
+            let outside = env
+            extend(mut s, mut outside, v, pair.v)
+            p.frames.push(.LetJoin(fhc.exact.core.Bind { rec: false, pairs: s.add_pairs([pair]) }))
+            p.go(outside, body)
+        }
+        .RecJoin { vars } => {
+            let g = p.groups[p.groups.len() - 1]
+            let v = s.var_at(g.vars, g.done)
+            p.pairs.push(join_pair(mut s, v, vars, e))
+            g.done += 1
+            p.groups[p.groups.len() - 1] = g
+            p.next_join_pair(mut s)
+        }
+    }
+}
+
+/// `sat_alt`, for the next alternative of the topmost `case`.
+priv fn Prep.next_alt(mut p: Prep, mut s: fhc.exact.core.Store) {
+    let at = p.cases.len() - 1
+    match s.expr(p.cases[at].of) {
+        .Case { alts, .. } => {
+            let a = s.alts[(alts.from + p.cases[at].done).to_u64()]
+            let inside = p.cases[at].env
+            let vars = s.vars_of(a.vars).to_vec()
+            p.cases[at].vars = p.clone_bndrs(mut s, mut inside, vars)
+            p.frames.push(.Alt)
+            p.frames.push(.BodyNF)
+            p.go(inside, a.rhs)
+        }
+        _ => {}
+    }
+}
+
+/// `rhsToBody`
+priv fn Prep.rhs_to_body(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> (Floats, fhc.exact.core.Expr) {
+    // The casts and ticks around it.
+    let around: Vec<Frame> = []
+    let inner = e
+    while true { match s.expr(inner) {
+        .Cast { e: below, co } => {
+            around.push(.Cast(co))
+            inner = below
+        }
+        .Tick { tick, e: below } if fhc.exact.core.tickish_no_scope(tick) => {
+            around.push(.Tick(tick))
+            inner = below
+        }
+        _ => break
+    } }
+    if !(s.expr(inner) is .Lam { .. }) { return (NO_FLOATS, e) }
+    let (vars, _) = s.collect_binders(inner)
+    let types = true
+    for v in vars { if !s.is_ty_var(v) { types = false } }
+    if types { return (NO_FLOATS, e) }
+    let arity = s.expr_arity(inner)
+    let rhs = eta_expanded(mut s, arity, inner)
+    let fun_ty = s.expr_type(rhs)
+    let fun = p.new_var(mut s, fun_ty)
+    let floats = p.add_float(NO_FLOATS, .Let(s.non_rec(fun, rhs)))
+    let body = s.mk_var(fun)
+    for i in 0..around.len() {
+        body = match around[around.len() - 1 - i] {
+            .Cast { co } => s.add_expr(.Cast { e: body, co })
+            .Tick { tick } => s.mk_tick(tick, body)
+            _ => body
+        }
+    }
+    (floats, body)
+}
+
+/// `dontFloat`
+priv fn Prep.dont_float(mut p: Prep, mut s: fhc.exact.core.Store, floats: Floats, rhs: fhc.exact.core.Expr) -> (Floats, fhc.exact.core.Expr) {
+    let (more, body) = p.rhs_to_body(mut s, rhs)
+    let inner = p.wrap(mut s, more, body)
+    (NO_FLOATS, p.wrap(mut s, floats, inner))
+}
+
+/// `cpeEtaExpand`
+priv fn eta_expanded(mut s: fhc.exact.core.Store, arity: u32, e: fhc.exact.core.Expr) -> fhc.exact.core.Expr { if arity == 0 { e } else { s.eta_expand(arity, e) } }
+
+// ---- Bindings ----
+
+/// `cpeBind`, and `body` after it if it isn't a top-level binding. At the top the new environment is left in `env`.
+priv fn Prep.bind(mut p: Prep, mut s: fhc.exact.core.Store, top: bool, b: fhc.exact.core.Bind, body: fhc.exact.core.Expr) {
+    let env = p.env
+    let first = s.pairs[b.pairs.from.to_u64()]
+    let join = s.join_arity(first.v)
+    if !b.rec {
+        let after = env
+        let new = p.clone_bndr(mut s, mut after, first.v)
+        match join {
+            .None => {
+                p.frames.push(.NonRec { top, env, after, v: first.v, new, body })
+                p.go(env, first.rhs)
+            }
+            .Some(arity) => {
+                let (vars, inner) = s.collect_n_binders(arity, first.rhs)
+                let inside = env
+                let new_vars = p.clone_bndrs(mut s, mut inside, vars)
+                p.frames.push(.Join { env, v: first.v, new, vars: new_vars, body })
+                p.frames.push(.BodyNF)
+                p.go(inside, inner)
+            }
+        }
+        return
+    }
+    let after = env
+    let binders = s.bind_vars(b)
+    let vars = p.clone_bndrs(mut s, mut after, binders)
+    // `enterRecGroupRHSs`
+    let inside = after
+    for i in 0..vars.len { inside.rec_ids = s.add_to_set(inside.rec_ids, s.var_at(vars, i)) }
+    p.groups.push(Group { top, env: after, inside, bind: b, vars, floats: 0, done: 0, body })
+    if join is .None { p.next_pair(mut s) } else { p.next_join_pair(mut s) }
+}
+
+/// The next right-hand side of the topmost group, or the group's end.
+priv fn Prep.next_pair(mut p: Prep, mut s: fhc.exact.core.Store) {
+    let g = p.groups[p.groups.len() - 1]
+    if g.done < g.bind.pairs.len {
+        p.frames.push(.Rec)
+        p.go(g.inside, s.pairs[(g.bind.pairs.from + g.done).to_u64()].rhs)
+        return
+    }
+    // The floats come before the group's own bindings.
+    let all: Vec<fhc.exact.core.Pair> = []
+    let floats: Vec<Floating> = []
+    p.flatten(g.floats, mut floats)
+    for f in floats {
+        match f { .Let { bind } => for i in bind.pairs.from..bind.pairs.from + bind.pairs.len { all.push(s.pairs[i.to_u64()]) }, .Case { .. } => s.panic("cpeBind") }
+    }
+    let from = p.pairs.len() - g.done.to_u64()
+    for pair in p.pairs[from..] { all.push(pair) }
+    p.pairs.truncate(from)
+    p.groups.truncate(p.groups.len() - 1)
+    let made = p.add_float(NO_FLOATS, .Let(s.rec(all)))
+    if g.top {
+        p.going = false
+        p.env = g.env
+        p.floats = made
+        return
+    }
+    p.frames.push(.Let(made))
+    p.go(g.env, g.body)
+}
+
+/// The same for a group of join points.
+priv fn Prep.next_join_pair(mut p: Prep, mut s: fhc.exact.core.Store) {
+    let g = p.groups[p.groups.len() - 1]
+    if g.done < g.bind.pairs.len {
+        let pair = s.pairs[(g.bind.pairs.from + g.done).to_u64()]
+        let arity = match s.join_arity(pair.v) { .Some(arity) => arity, .None => 0 }
+        let (vars, inner) = s.collect_n_binders(arity, pair.rhs)
+        let inside = g.inside
+        let new_vars = p.clone_bndrs(mut s, mut inside, vars)
+        p.frames.push(.RecJoin(new_vars))
+        p.frames.push(.BodyNF)
+        p.go(inside, inner)
+        return
+    }
+    let from = p.pairs.len() - g.done.to_u64()
+    let outside = g.env
+    for i in 0..g.done { extend(mut s, mut outside, s.pairs[(g.bind.pairs.from + i).to_u64()].v, p.pairs[from + i.to_u64()].v) }
+    let made = s.rec(p.pairs[from..])
+    p.pairs.truncate(from)
+    p.groups.truncate(p.groups.len() - 1)
+    p.frames.push(.LetJoin(made))
+    p.go(outside, g.body)
+}
+
+/// The end of `cpeJoinPair`
+priv fn join_pair(mut s: fhc.exact.core.Store, new: fhc.exact.core.Var, vars: fhc.exact.core.Vars, body: fhc.exact.core.Expr) -> fhc.exact.core.Pair {
+    let arity = 0u32
+    for i in 0..vars.len { if s.is_id(s.var_at(vars, i)) { arity += 1 } }
+    let info = s.id_info(new)
+    info.unfolding = fhc.exact.core.EVALD
+    info.arity = arity
+    fhc.exact.core.Pair { v: s.set_id_info(new, info), rhs: s.mk_lams(vars, body) }
+}
+
+/// The rest of `cpePair`, when `cpeRhsE` has done the right-hand side.
+priv fn Prep.pair(
+    mut p: Prep, mut s: fhc.exact.core.Store, top: bool, rec: bool, dmd: u32, unlifted: bool, env: Env, v: fhc.exact.core.Var, floats: Floats, rhs: fhc.exact.core.Expr
+) -> (Floats, fhc.exact.core.Expr) {
+    let arity = s.id_info(v).arity
+    let (floats2, rhs2) = (floats, rhs)
+    if floats.list != 0 {
+        // `float_top`, `float_nested`
+        let keep = if top { floats.spec is .Ok } else { want_float_nested(mut s, rec, dmd, unlifted, floats, rhs) }
+        if !keep {
+            let (f, e) = p.dont_float(mut s, floats, rhs)
+            floats2 = f
+            rhs2 = e
+        }
+    }
+    if s.manifest_arity(rhs) <= arity { return (floats2, eta_expanded(mut s, arity, rhs2)) }
+    // "CorePrep: silly extra arguments"
+    let ty = s.var_type(v)
+    let new = p.new_var(mut s, ty)
+    let float = mk_float(mut s, env, 0, false, new, rhs2)
+    let e = s.mk_var(new)
+    (p.add_float(floats2, float), eta_expanded(mut s, arity, e))
+}
+
+// ---- Applications ----
+
+/// `collect_args`: puts the arguments on `args`, the first one on top, and returns the function.
+priv fn Prep.collect(mut p: Prep, s: fhc.exact.core.Store, from: fhc.exact.core.Expr) -> fhc.exact.core.Expr {
+    let e = from
+    while true { match s.expr(e) {
+        .App { fun, arg } => {
+            p.args.push(.Arg(arg))
+            e = fun
+        }
+        .Cast { e: fun, co } => {
+            p.args.push(.Cast(co))
+            e = fun
+        }
+        _ => break
+    } }
+    e
+}
+
+/// The argument `back` places below the top of `args`, or 0 if that is a cast or not there.
+priv fn Prep.nth_arg(p: Prep, base: u64, back: u64) -> fhc.exact.core.Expr {
+    if p.args.len() - base <= back { return fhc.exact.core.Expr {} }
+    match p.args[p.args.len() - 1 - back] { .Arg { e } => e, .Cast { .. } => fhc.exact.core.Expr {} }
+}
+
+/// `cpeApp`, up to the first argument that isn't a type.
+priv fn Prep.app(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) {
+    let top = p.env
+    let env = top
+    let base = p.args.len()
+    let fun = p.collect(s, e)
+    let head = fhc.exact.core.Var {}
+    // `cpe_app`
+    while true {
+        head = match s.expr(fun) { .Var { v } => v, _ => fhc.exact.core.Var {} }
+        if head.id == 0 { break }
+        let (first, second, third) = (p.nth_arg(base, 0), p.nth_arg(base, 1), p.nth_arg(base, 2))
+        let first_is_type = first.id != 0 && s.is_type_arg(first)
+        let key = s.unique(head)
+        if first_is_type && second.id != 0 && (key == fhc.exact.builtin.LAZY_ID_KEY || key == fhc.exact.builtin.NOINLINE_ID_KEY
+            || key == fhc.exact.builtin.NOINLINE_CONSTRAINT_ID_KEY || key == fhc.exact.builtin.NOSPEC_ID_KEY) {
+            p.args.truncate(p.args.len() - 2)
+            fun = p.collect(s, second)
+            continue
+        }
+        if key == fhc.exact.builtin.RUN_RW_KEY && first_is_type && second.id != 0 && s.is_type_arg(second) && third.id != 0 && p.has_value_arg(s, base, 2) {
+            p.args.truncate(p.args.len() - 3)
+            let world = s.known_id(fhc.exact.builtin.REAL_WORLD_PRIM_ID_KEY)
+            match s.expr(third) {
+                .Lam { v, body } => {
+                    extend(mut s, mut env, v, world)
+                    fun = body
+                }
+                _ => {
+                    p.args.push(.Arg(s.mk_var(world)))
+                    fun = third
+                }
+            }
+            continue
+        }
+        break
+    }
+    if head.id == 0 {
+        if p.args.len() == base { return p.go(env, fun) }
+        p.apps.push(App { env, top, args: base, fun, floats: NO_FLOATS, first_demand: p.demands.len(), demands: 0, demands_end: 0, head, count: 0 })
+        p.frames.push(.Fun { env })
+        return p.go(env, fun)
+    }
+    // `fiddleCCall`
+    if s.id_details(head) is .FCall { .. } {
+        let new = s.set_var_unique(head, p.next_unique(mut s))
+        fun = s.mk_var(new)
+    } else {
+        let known = s.maps.get(env.ids, s.unique(head))
+        if known != 0 { fun = fhc.exact.core.Expr { id: known } }
+    }
+    let count = 0u32
+    for i in base..p.args.len() { match p.args[i] { .Arg { e: a } => if s.is_val_arg(a) { count += 1 }, .Cast { .. } => {} } }
+    let demands = p.demands.len()
+    if count > 0 { s.look_at_info(head) }
+    let sig = s.id_info(head).dmd_sig
+    if s.sig_depth(sig) <= count {
+        let (dmds, _) = s.split_dmd_sig(sig)
+        for d in dmds { p.demands.push(d) }
+    }
+    p.apps.push(App {
+        env, top, args: base, fun, floats: NO_FLOATS, first_demand: demands, demands, demands_end: p.demands.len(), head: s.id_from_trivial_expr(fun), count
+    })
+    p.rebuild(mut s)
+}
+
+/// `has_value_arg`, from the argument `back` places below the top.
+priv fn Prep.has_value_arg(p: Prep, s: fhc.exact.core.Store, base: u64, back: u64) -> bool {
+    for i in back..p.args.len() - base { match p.args[p.args.len() - 1 - i] { .Arg { e } => if !s.is_ty_co_arg(e) { return true }, .Cast { .. } => {} } }
+    false
+}
+
+/// `rebuild_app`: the rest of the topmost application, up to the next argument that has to be worked on.
+priv fn Prep.rebuild(mut p: Prep, mut s: fhc.exact.core.Store) {
+    let a = p.apps[p.apps.len() - 1]
+    while p.args.len() > a.args {
+        let next = p.args[p.args.len() - 1]
+        p.args.truncate(p.args.len() - 1)
+        match next {
+            .Cast { co } => a.fun = s.add_expr(.Cast { e: a.fun, co: if a.env.types { s.subst_co(a.env.subst, co) } else { co } })
+            .Arg { e } => match s.expr(e) {
+                .Type { ty } => a.fun = s.mk_app(a.fun, if a.env.types { s.add_expr(.Type(s.subst_ty(a.env.subst, ty))) } else { e })
+                .Coercion { co } => {
+                    a.fun = s.mk_app(a.fun, if a.env.types { s.add_expr(.Coercion(s.subst_co(a.env.subst, co))) } else { e })
+                    if a.demands < a.demands_end { a.demands += 1 }
+                }
+                _ => {
+                    let dmd = 0u32
+                    if a.demands < a.demands_end {
+                        if !is_lazy_expr(s, e) { dmd = p.demands[a.demands] }
+                        a.demands += 1
+                    }
+                    p.apps[p.apps.len() - 1] = a
+                    p.frames.push(.Arg { dmd, env: a.top })
+                    return p.go(a.top, e)
+                }
+            }
+        }
+    }
+    p.apps.truncate(p.apps.len() - 1)
+    p.demands.truncate(a.first_demand)
+    p.give(a.floats, if a.head.id == 0 { a.fun } else { maybe_saturate(mut s, a.head, a.fun, a.count) })
+}
+
+/// `isLazyExpr`
+priv fn is_lazy_expr(s: fhc.exact.core.Store, from: fhc.exact.core.Expr) -> bool {
+    let e = from
+    while true { match s.expr(e) { .Cast { e: inner, .. } | .Tick { e: inner, .. } => e = inner, _ => break } }
+    match s.expr(e) {
+        .App { fun, .. } => match s.expr(fun) {
+            .App { fun: f, .. } => match s.expr(f) { .Var { v } => s.unique(v) == fhc.exact.builtin.LAZY_ID_KEY, _ => false }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// The rest of `cpeArg`, when `cpeRhsE` has done the argument.
+priv fn Prep.arg(mut p: Prep, mut s: fhc.exact.core.Store, env: Env, dmd: u32, floats: Floats, arg: fhc.exact.core.Expr) -> (Floats, fhc.exact.core.Expr) {
+    // `okCpeArg`
+    if floats.list == 0 && (s.expr(arg) is .Lit { .. } || s.expr_is_trivial(arg)) { return (floats, arg) }
+    let ty = s.expr_type(arg)
+    let unlifted = s.is_unlifted_type(ty)
+    let (floats2, arg2) = (floats, arg)
+    if !want_float_nested(mut s, false, dmd, unlifted, floats, arg) {
+        let (f, e) = p.dont_float(mut s, floats, arg)
+        floats2 = f
+        arg2 = e
+    }
+    if s.expr(arg2) is .Lit { .. } || s.expr_is_trivial(arg2) { return (floats2, arg2) }
+    let v = p.new_var(mut s, ty)
+    let arity = s.expr_arity(arg2)
+    let arg3 = eta_expanded(mut s, arity, arg2)
+    let float = mk_float(mut s, env, dmd, unlifted, v, arg3)
+    (p.add_float(floats2, float), s.var_to_core_expr(v))
+}
+
+/// `maybeSaturate`
+priv fn maybe_saturate(mut s: fhc.exact.core.Store, fun: fhc.exact.core.Var, e: fhc.exact.core.Expr, args: u32) -> fhc.exact.core.Expr {
+    let marks = match s.id_cbv_marks(fun) { .Some(l) => l, .None => fhc.exact.List {} }
+    if !s.has_no_binding(fun) {
+        // How many arguments the last mark needs.
+        let needed = marks.len
+        while needed > 0 && s.words[(marks.from + needed - 1).to_u64()] == 0 { needed -= 1 }
+        if args >= needed { return e }
+    }
+    let arity = std.num.max(s.id_info(fun).arity, marks.len)
+    if arity > args { eta_expanded(mut s, arity - args, e) } else { e }
+}
+
+/// `convertBignatPrim`: a call that makes a big number from its digits, the most significant first.
+priv fn big_nat(mut s: fhc.exact.core.Store, x: fhc.exact.core.Big) -> fhc.exact.core.Expr {
+    let con = s.known_datacon(fhc.exact.builtin.WORD_DATACON_KEY)
+    let ty = s.add_expr(.Type(s.mk_ty_con_ty(s.known_tycon(fhc.exact.builtin.WORD_TYCON_KEY))))
+    let cons = s.known_datacon(fhc.exact.builtin.CONS_DATACON_KEY)
+    let list = s.mk_core_con_apps(s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY), [ty])
+    for i in x.from..x.from + x.len {
+        let digit = s.limbs[i.to_u64()]
+        let value = if digit == 0 { s.add_big(false, []) } else { s.add_big(false, [digit]) }
+        let word = s.mk_core_con_apps(con, [s.add_expr(.Lit(.Number { kind: .Word, value }))])
+        list = s.mk_core_con_apps(cons, [ty, word, list])
+    }
+    s.mk_app(s.mk_var(s.known_id(fhc.exact.builtin.BIGNAT_FROM_WORD_LIST_ID_KEY)), list)
+}

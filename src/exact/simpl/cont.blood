@@ -1,0 +1,520 @@
+/// Continuations: what the simplifier still has to do with an expression, and what is known about a call whose arguments it collects.
+///
+/// Ported from GHC.Core.Opt.Simplify.Utils (`SimplCont`, `ArgInfo` and the questions about them).
+namespace fhc.exact.core
+
+/// A type that is worked out only when something asks for it: a place in `Simplifier.types`.
+@derive(Copy)
+pub struct LazyTy { at: u32 = 0 }
+
+@derive(Copy)
+enum LazyTyOf {
+    Ready { ty: Ty }
+    /// `substTy env (exprType e)`
+    ExprType { env: u32, e: Expr }
+    /// `funArgTy of`
+    ArgOf { of: LazyTy }
+}
+
+/// `CallCtxt`
+@derive(Copy, Eq)
+pub enum CallCtxt { Boring, Rhs { rec: bool }, DiscArg, RuleArg, ValApp, Case }
+
+/// `DupFlag`
+@derive(Copy, Eq)
+pub enum DupFlag { No, Simplified, Ok }
+
+/// `FromWhat`
+@derive(Copy)
+pub enum FromWhat { Let, Beta { arg_ty: LazyTy } }
+
+/// `SimplCont`, without ticks. `env` is a place in `Simplifier.envs`, `next` one in `Simplifier.conts`.
+@derive(Copy)
+pub enum SimplCont {
+    Stop { ty: LazyTy, context: CallCtxt, demand: SubDmd }
+    /// `CastIt`
+    Cast { co: Co, next: u32 }
+    /// `ApplyToVal`
+    Val { dup: DupFlag, hole: LazyTy, arg: Expr, env: u32, next: u32 }
+    /// `ApplyToTy`
+    Ty { arg: Ty, hole: LazyTy, next: u32 }
+    Select { dup: DupFlag, binder: Var, alts: fhc.exact.List, env: u32, next: u32 }
+    StrictBind { dup: DupFlag, from: FromWhat, binder: Var, body: Expr, env: u32, next: u32 }
+    /// `fun` is a place in `Simplifier.calls`.
+    StrictArg { dup: DupFlag, fun: u32, fun_ty: LazyTy, next: u32 }
+}
+
+/// `ArgSpec`
+@derive(Copy)
+enum ArgSpec { Val { demand: u32, arg: Expr, hole: LazyTy }, Ty { arg: Ty, hole: LazyTy }, Cast { co: Co } }
+
+/// An argument of a call, and the place of those before it in `Simplifier.specs`, or 0.
+@derive(Copy)
+struct CallArg { spec: ArgSpec, before: u32 }
+
+/// `RewriteCall`: the rules are those of the function.
+@derive(Copy, Eq)
+enum RewriteCall { Rules { wanted: i32 }, Inlining, Nothing }
+
+/// `ai_dmds`: the demands on the arguments still to come: those of `list`, then top for ever if `more`.
+@derive(Copy)
+struct ArgDmds {
+    list: fhc.exact.List = fhc.exact.List {}
+    more: bool = true
+    /// For `add_type_strictness`: the rest of the function's type after `skip` more arguments; 0 when it has nothing more to say.
+    ty: Ty = Ty {}
+    skip: u32 = 0
+}
+
+/// `ArgInfo`
+@derive(Copy)
+struct ArgInfo {
+    fun: Var
+    /// The last argument so far, a place in `Simplifier.specs`.
+    args: u32 = 0
+    rewrite: RewriteCall = .Nothing
+    encl: bool = false
+    dmds: ArgDmds = ArgDmds {}
+    /// `ai_discs`: those of the unfolding, then 0 for ever.
+    discs: fhc.exact.List = fhc.exact.List {}
+}
+
+/// `ArgSummary`
+@derive(Copy, Eq)
+enum ArgSummary { Triv, NonTriv, Value }
+
+// ---- Types on demand ----
+
+fn Simplifier.lazy_ty(mut z: Simplifier, of: LazyTyOf) -> LazyTy {
+    z.types.push(of)
+    LazyTy { at: (z.types.len() - 1).to_u32() }
+}
+
+fn Simplifier.ready_ty(mut z: Simplifier, ty: Ty) -> LazyTy { z.lazy_ty(.Ready { ty }) }
+
+fn Simplifier.force_ty(mut z: Simplifier, mut s: Store, x: LazyTy) -> Ty {
+    let ty = match z.types[x.at.to_u64()] {
+        .Ready { ty: known } => return known
+        .ExprType { env, e } => s.simpl_type(z.envs[env.to_u64()], s.expr_type(e))
+        .ArgOf { of } => s.fun_arg_ty(z.force_ty(mut s, of))
+    }
+    z.types[x.at.to_u64()] = .Ready { ty }
+    ty
+}
+
+/// Keeps an environment and gives its place.
+fn Simplifier.save(mut z: Simplifier, env: SimplEnv) -> u32 {
+    let last = z.envs.len() - 1
+    if z.envs[last] == env { return last.to_u32() }
+    z.envs.push(env)
+    (last + 1).to_u32()
+}
+
+fn Simplifier.cont(mut z: Simplifier, k: SimplCont) -> u32 {
+    z.conts.push(k)
+    (z.conts.len() - 1).to_u32()
+}
+
+fn Simplifier.save_call(mut z: Simplifier, info: ArgInfo) -> u32 {
+    z.calls.push(info)
+    (z.calls.len() - 1).to_u32()
+}
+
+// ---- Making continuations ----
+
+/// `mkBoringStop`
+fn Simplifier.boring_stop(mut z: Simplifier, ty: LazyTy) -> u32 { z.cont(.Stop { ty, context: .Boring, demand: SubDmd {} }) }
+
+/// `mkRhsStop`
+fn Simplifier.rhs_stop(mut z: Simplifier, mut s: Store, ty: LazyTy, rec: bool, demand: u32) -> u32 {
+    let (_, sd) = s.view_demand(demand)
+    z.cont(.Stop { ty, context: .Rhs { rec }, demand: sd })
+}
+
+/// `mkLazyArgStop`
+fn Simplifier.lazy_arg_stop(mut z: Simplifier, mut s: Store, ty: LazyTy, info: ArgInfo) -> u32 {
+    let d = info.dmds
+    let (_, sd) = s.view_demand(s.next_demand(mut d))
+    z.cont(.Stop { ty, context: s.arg_context(info, .Boring), demand: sd })
+}
+
+/// `pushSimplifiedArg`
+fn Simplifier.push_simplified(mut z: Simplifier, env: SimplEnv, spec: ArgSpec, next: u32) -> u32 {
+    match spec {
+        .Ty { arg, hole } => z.cont(.Ty { arg, hole, next })
+        .Val { arg, hole, .. } => {
+            let env = z.save(env)
+            z.cont(.Val { dup: .Simplified, hole, arg, env, next })
+        }
+        .Cast { co } => z.cont(.Cast { co, next })
+    }
+}
+
+/// `pushSimplifiedRevArgs`
+fn Simplifier.push_simplified_args(mut z: Simplifier, env: SimplEnv, args: u32, next: u32) -> u32 {
+    let k = next
+    let at = args
+    while at != 0 {
+        let a = z.specs[at.to_u64()]
+        k = z.push_simplified(env, a.spec, k)
+        at = a.before
+    }
+    k
+}
+
+// ---- Questions about continuations ----
+
+/// `contIsRhs`: whether it is that of a right side.
+fn Simplifier.cont_is_rhs(z: Simplifier, from: u32) -> bool {
+    let k = from
+    while z.conts[k.to_u64()] is .Cast { next, .. } { k = next }
+    z.conts[k.to_u64()] is .Stop { context: .Rhs { .. }, .. }
+}
+
+/// `contIsStop`
+fn Simplifier.cont_is_stop(z: Simplifier, k: u32) -> bool { z.conts[k.to_u64()] is .Stop { .. } }
+
+/// `contIsDupable`
+fn Simplifier.cont_is_dupable(z: Simplifier, from: u32) -> bool {
+    let k = from
+    while true { match z.conts[k.to_u64()] {
+        .Stop { .. } => return true
+        .Ty { next, .. } | .Cast { next, .. } => k = next
+        .Val { dup, .. } | .Select { dup, .. } | .StrictArg { dup, .. } => return dup is .Ok
+        .StrictBind { .. } => return false
+    } }
+    false
+}
+
+/// Where the type arguments and casts end, and with `values` the value arguments.
+fn Simplifier.skip_args(z: Simplifier, from: u32, values: bool) -> u32 {
+    let k = from
+    while true { match z.conts[k.to_u64()] {
+        .Ty { next, .. } | .Cast { next, .. } => k = next
+        .Val { next, .. } => {
+            if !values { return k }
+            k = next
+        }
+        _ => return k
+    } }
+    k
+}
+
+/// `contIsTrivial`
+fn Simplifier.cont_is_trivial(z: Simplifier, from: u32) -> bool {
+    z.cont_is_stop(z.skip_args(from, false))
+}
+
+/// The continuation after this one, or 0.
+fn SimplCont.next(k: SimplCont) -> u32 {
+    match k { .Stop { .. } => 0, .Cast { next, .. } | .Val { next, .. } | .Ty { next, .. } | .Select { next, .. } | .StrictBind { next, .. } | .StrictArg { next, .. } => next }
+}
+
+/// `contResultType`
+fn Simplifier.cont_result_ty(z: Simplifier, from: u32) -> LazyTy {
+    let k = from
+    while true { match z.conts[k.to_u64()] { .Stop { ty, .. } => return ty, other => k = other.next() } }
+    LazyTy {}
+}
+
+/// `contHoleType`
+fn Simplifier.cont_hole_ty(mut z: Simplifier, mut s: Store, k: u32) -> LazyTy {
+    match z.conts[k.to_u64()] {
+        .Stop { ty, .. } => ty
+        .Cast { co, .. } => z.ready_ty(s.coercion_l_kind(co))
+        .StrictBind { dup, binder, env, .. } | .Select { dup, binder, env, .. } => {
+            let ty = s.var_type(binder)
+            z.ready_ty(if dup is .No { s.simpl_type(z.envs[env.to_u64()], ty) } else { ty })
+        }
+        .StrictArg { fun_ty, .. } => z.lazy_ty(.ArgOf { of: fun_ty })
+        .Ty { hole, .. } | .Val { hole, .. } => hole
+    }
+}
+
+/// `contHoleScaling`
+fn Simplifier.cont_hole_scaling(mut z: Simplifier, mut s: Store, from: u32) -> Ty {
+    let factors: Vec<Ty> = []
+    let k = from
+    while true {
+        match z.conts[k.to_u64()] {
+            .Stop { .. } => break
+            .StrictBind { binder, .. } | .Select { binder, .. } => factors.push(s.id_mult(binder))
+            .StrictArg { fun_ty, .. } => if s.split_fun_ty(z.force_ty(mut s, fun_ty)) is .Some(f) { factors.push(f.mult) }
+            _ => {}
+        }
+        k = z.conts[k.to_u64()].next()
+    }
+    let out = s.wired.one_ty
+    factors.reverse()
+    for m in factors { out = s.mk_mult_mul(m, out) }
+    out
+}
+
+/// `countArgs`, and with `values` `countValArgs`.
+fn Simplifier.count_args(z: Simplifier, from: u32, values: bool) -> u32 {
+    let k = from
+    let n = 0u32
+    while true { match z.conts[k.to_u64()] {
+        .Ty { next, .. } => {
+            if !values { n += 1 }
+            k = next
+        }
+        .Val { next, .. } => {
+            n += 1
+            k = next
+        }
+        .Cast { next, .. } => k = next
+        _ => return n
+    } }
+    n
+}
+
+/// `contArgs`: whether there are none at all, what is known about the value arguments, and what follows them.
+fn Simplifier.cont_args(mut z: Simplifier, mut s: Store, from: u32) -> (bool, Vec<ArgSummary>, u32) {
+    let k = from
+    let out: Vec<ArgSummary> = []
+    while true { match z.conts[k.to_u64()] {
+        .Val { arg, env, next, .. } => {
+            out.push(z.interesting_arg(mut s, z.envs[env.to_u64()], arg))
+            k = next
+        }
+        .Ty { next, .. } | .Cast { next, .. } => k = next
+        _ => break
+    } }
+    (k == from, move out, k)
+}
+
+/// `contEvalContext`
+fn Simplifier.cont_eval_context(mut z: Simplifier, mut s: Store, from: u32) -> SubDmd {
+    match z.conts[z.skip_args(from, false).to_u64()] {
+        .Stop { demand, .. } => demand
+        .StrictArg { fun, .. } => {
+            let d = z.calls[fun.to_u64()].dmds
+            let (_, sd) = s.view_demand(s.next_demand(mut d))
+            sd
+        }
+        .StrictBind { binder, .. } => {
+            let (_, sd) = s.view_demand(s.id_info(binder).demand)
+            sd
+        }
+        // `Select` tells nothing, and nobody asks about a function that is applied.
+        _ => SubDmd {}
+    }
+}
+
+/// `interestingCallContext`
+fn Simplifier.interesting_call_context(z: Simplifier, s: Store, env: SimplEnv, from: u32) -> CallCtxt {
+    match z.conts[z.skip_args(from, false).to_u64()] {
+        .Select { alts, binder, .. } => {
+            if !env.mode.case_case { return .Boring }
+            if alts.len == 1 && !s.is_dead_binder(binder) && s.all_dead(s.alts[alts.from.to_u64()].vars) { return .Boring }
+            .Case
+        }
+        .Val { .. } => .ValApp
+        .StrictArg { fun, .. } => s.arg_context(z.calls[fun.to_u64()], .Rhs { rec: false })
+        .StrictBind { .. } => .Boring
+        .Stop { context, .. } => context
+        _ => .Boring
+    }
+}
+
+/// `contHasRules`
+fn Simplifier.cont_has_rules(z: Simplifier, from: u32) -> bool {
+    match z.conts[z.skip_args(from, true).to_u64()] {
+        .StrictArg { fun, .. } => z.calls[fun.to_u64()].encl
+        .Stop { context, .. } => context is .RuleArg
+        _ => false
+    }
+}
+
+/// `lazyArgContext`, `strictArgContext`: `other` is what they differ in.
+priv fn Store.arg_context(s: Store, info: ArgInfo, other: CallCtxt) -> CallCtxt {
+    if info.encl { .RuleArg } else if info.discs.len > 0 && s.words[info.discs.from.to_u64()] > 0 { .DiscArg } else { other }
+}
+
+/// `interestingArg`
+fn Simplifier.interesting_arg(z: Simplifier, mut s: Store, from_env: SimplEnv, from: Expr) -> ArgSummary {
+    let env = from_env
+    let e = from
+    let n = 0u32
+    // Whether it is the body of a `let`, which is worth nothing if it isn't a value.
+    let in_let = false
+    while true {
+        let out = match s.expr(e) {
+            .Var { v } => match z.subst_id(mut s, env, v) {
+                .DoneId { v: w } => s.interesting_var(n, w)
+                .DoneEx { e: x, .. } => {
+                    env = env.zap()
+                    e = x
+                    continue
+                }
+                .ContEx { tvs, cvs, ids, e: x } => {
+                    env = SimplEnv { tvs, cvs, ids, ..env }
+                    e = x
+                    continue
+                }
+            }
+            .Lit { lit } => if lit.is_rubbish() { ArgSummary.Triv } else { ArgSummary.Value }
+            .Type { .. } | .Coercion { .. } | .Missing => ArgSummary.Triv
+            .App { fun, arg } => {
+                if !s.is_type_arg(arg) { n += 1 }
+                e = fun
+                continue
+            }
+            .Tick { e: x, .. } | .Cast { e: x, .. } => {
+                e = x
+                continue
+            }
+            .Lam { v, body } => if s.is_ty_var(v) {
+                e = body
+                continue
+            } else if n > 0 { ArgSummary.NonTriv } else { ArgSummary.Value }
+            .Case { .. } => ArgSummary.NonTriv
+            .Let { bind, body } => {
+                env = s.add_new_in_scope_ids(env, s.bind_vars(bind))
+                in_let = true
+                e = body
+                continue
+            }
+        }
+        return if in_let && !(out is .Value) { .NonTriv } else { out }
+    }
+    .Triv
+}
+
+/// `go_var` of `interestingArg`
+priv fn Store.interesting_var(mut s: Store, n: u32, v: Var) -> ArgSummary {
+    if s.is_con_like_id(v) || s.id_info(v).arity > n { return .Value }
+    if n > 0 { return .NonTriv }
+    if is_con_like_unfolding(s.id_unfolding(v)) { .Value } else { .Triv }
+}
+
+// ---- Calls ----
+
+/// `mkArgInfo`
+fn Simplifier.mk_arg_info(mut z: Simplifier, mut s: Store, env: SimplEnv, fun: Var, k: u32) -> ArgInfo {
+    let n = z.count_args(k, true)
+    let old = s.id_info(fun)
+    let rewrite = z.mk_rewrite_call(mut s, fun)
+    if n < old.arity { return ArgInfo { fun, rewrite } }
+    let discs = s.id_discounts(fun)
+    let dmds = ArgDmds { ty: s.var_type(fun) }
+    if env.mode.inline && old.dmd_sig != 0 {
+        let (demands, div) = s.split_dmd_sig(old.dmd_sig)
+        if demands.len() <= n.to_u64() {
+            dmds.list = s.add_words(demands)
+            dmds.more = div == DUNNO
+        }
+    }
+    ArgInfo { fun, rewrite, encl: rewrite is .Rules { .. } || z.cont_has_rules(k), dmds, discs }
+}
+
+/// `mkRewriteCall`
+priv fn Simplifier.mk_rewrite_call(z: Simplifier, mut s: Store, fun: Var) -> RewriteCall {
+    match z.rules_arity(s, fun) {
+        .Some(wanted) => .Rules { wanted: wanted.to_i32() }
+        .None => if s.can_unfold_id(fun) { .Inlining } else { .Nothing }
+    }
+}
+
+/// Whether there are no more demands, which is so after the last argument of a function that never returns.
+fn ArgDmds.is_empty(d: ArgDmds) -> bool { !d.more && d.list.len == 0 }
+
+/// Takes the demand on the next argument away.
+fn Store.take_demand(mut s: Store, mut d: ArgDmds) -> u32 {
+    let demand = s.next_demand(mut d)
+    if d.list.len > 0 { d.list = fhc.exact.List { from: d.list.from + 1, len: d.list.len - 1 } }
+    if d.ty.id != 0 { d.skip += 1 }
+    demand
+}
+
+/// The demand on the next argument
+fn Store.next_demand(mut s: Store, mut d: ArgDmds) -> u32 {
+    let raw = if d.list.len > 0 { s.words[d.list.from.to_u64()] } else { 0 }
+    let arg = s.next_arg_ty(mut d)
+    if arg.id != 0 && s.definitely_unlifted_type(arg) { s.strictify_demand(raw) } else { raw }
+}
+
+/// The type of the next argument, or 0 if the function's type has no more. Remembers how far it went into the type.
+fn Store.next_arg_ty(mut s: Store, mut d: ArgDmds) -> Ty {
+    while d.ty.id != 0 {
+        while s.split_for_all_ty_co_var(d.ty) is .Some((_, body)) { d.ty = body }
+        match s.split_fun_ty(d.ty) {
+            .Some(f) => {
+                if d.skip == 0 { return f.arg }
+                d.skip -= 1
+                d.ty = f.res
+            }
+            .None => d.ty = Ty {}
+        }
+    }
+    Ty {}
+}
+
+/// `isStrictArgInfo`
+fn Store.is_strict_arg(mut s: Store, mut info: ArgInfo) -> bool {
+    if info.dmds.is_empty() { return false }
+    let d = info.dmds
+    let demand = s.next_demand(mut d)
+    info.dmds = d
+    s.is_str_used_dmd(demand)
+}
+
+/// `addValArgTo`
+fn Simplifier.add_val_arg(mut z: Simplifier, mut s: Store, info: ArgInfo, arg: Expr, hole: LazyTy) -> ArgInfo {
+    let out = info
+    let d = info.dmds
+    let demand = s.take_demand(mut d)
+    out.dmds = d
+    if out.discs.len > 0 { out.discs = fhc.exact.List { from: out.discs.from + 1, len: out.discs.len - 1 } }
+    out.rewrite = one_less(info.rewrite)
+    z.with_spec(out, .Val { demand, arg, hole })
+}
+
+/// `addTyArgTo`
+fn Simplifier.add_ty_arg(mut z: Simplifier, info: ArgInfo, arg: Ty, hole: LazyTy) -> ArgInfo {
+    let out = info
+    out.rewrite = one_less(info.rewrite)
+    z.with_spec(out, .Ty { arg, hole })
+}
+
+/// `addCastTo`
+fn Simplifier.add_cast(mut z: Simplifier, info: ArgInfo, co: Co) -> ArgInfo { z.with_spec(info, .Cast { co }) }
+
+/// The call with one more argument.
+fn Simplifier.with_spec(mut z: Simplifier, info: ArgInfo, spec: ArgSpec) -> ArgInfo {
+    z.specs.push(CallArg { spec, before: info.args })
+    ArgInfo { args: (z.specs.len() - 1).to_u32(), ..info }
+}
+
+/// `decArgCount`
+priv fn one_less(r: RewriteCall) -> RewriteCall { match r { .Rules { wanted } => .Rules { wanted: wanted - 1 }, _ => r } }
+
+/// The arguments so far, the first one first.
+fn Simplifier.call_args(z: Simplifier, args: u32) -> Vec<ArgSpec> {
+    let out: Vec<ArgSpec> = []
+    let at = args
+    while at != 0 {
+        let a = z.specs[at.to_u64()]
+        out.push(a.spec)
+        at = a.before
+    }
+    out.reverse()
+    out
+}
+
+/// `argInfoExpr`
+fn Simplifier.call_expr(z: Simplifier, mut s: Store, info: ArgInfo) -> Expr {
+    let e = s.mk_var(info.fun)
+    for a in z.call_args(info.args) {
+        e = match a {
+            .Val { arg, .. } => s.add_expr(.App { fun: e, arg })
+            .Ty { arg, .. } => {
+                let ty = s.add_expr(.Type { ty: arg })
+                s.add_expr(.App { fun: e, arg: ty })
+            }
+            .Cast { co } => s.mk_cast(e, co)
+        }
+    }
+    e
+}

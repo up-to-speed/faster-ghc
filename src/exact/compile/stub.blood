@@ -1,0 +1,128 @@
+/// The C code that foreign declarations bring: the files that GHC writes for it, and how it gets into the module's object file.
+///
+/// The compiler makes the texts. Whoever calls it has `StubTools.join` do the rest, because that starts other programs.
+///
+/// Ported from GHC.Driver.CodeOutput (`outputForeignStubs`), GHC.Driver.Pipeline.Execute (`runCcPhase`, `runMergeForeign`, `joinObjectFiles`) and
+/// GHC.SysTools.Tasks (`runCc`, `runMergeObjects`).
+namespace fhc.exact.core
+
+/// The C code of a module. `header` and `source` are empty if it has none.
+pub struct StubFiles {
+    /// `M_stub.h`, which says what exported functions look like in C, and where GHC writes it (`mkStubPaths`)
+    pub header: Vec<u8> = []
+    pub header_path: str = ""
+    pub source: Vec<u8> = []
+    /// What the C compiler is told besides the names of files: by GHC, and by the module's own options (`-optc`)
+    pub options: Vec<str> = []
+    pub user_options: Vec<str> = []
+}
+
+/// What is known before there is any code. `name` is the module's.
+fn StubFiles.new(f: fhc.exact.flags.Flags, m: ModuleSource, name: str) -> StubFiles {
+    let base = if f.stub_dir != "" { "${f.stub_dir}/${name.replace(".", "/")}" } else if m.path.ends_with(".lhs") { m.path[..m.path.len() - 4].clone() } else { m.path[..m.path.len() - 3].clone() }
+    StubFiles { header_path: "${base}_stub.h", options: cc_options(f, m), user_options: [f.cc[f.cc.len() - 1 - i].clone() for i in 0..f.cc.len()] }
+}
+
+/// `outputForeignStubs`. The lines about the runtime system are those that its package description asks for.
+fn StubFiles.fill(mut s: StubFiles, f: ForeignStubs) {
+    s.header = with_frame(b"#include <HsFFI.h>\n", f.header)
+    s.source = with_frame(b"#define IN_STG_CODE 0\n#include <Rts.h>\n#include \"Rts.h\"\n#include \"rts/ghc_ffi.h\"\n", f.source)
+}
+
+/// `outputForeignStubs_help`
+priv fn with_frame(head: [u8], text: [u8]) -> Vec<u8> {
+    if text.len() == 0 { return [] }
+    let out = head.to_vec()
+    out.push_str("#if defined(__cplusplus)\nextern \"C\" {\n#endif\n")
+    out.push_bytes(text)
+    out.push_str("\n#if defined(__cplusplus)\n}\n#endif\n\n")
+    out
+}
+
+/// What `runCcPhase` tells the C compiler about a module's C code.
+priv fn cc_options(f: fhc.exact.flags.Flags, m: ModuleSource) -> Vec<str> {
+    let out: Vec<str> = if f.has(fhc.exact.flags.PIC) { ["-fno-common", "-U__PIC__", "-D__PIC__"] } else { ["-mdynamic-no-pic"] }
+    out.push("-Wimplicit")
+    out.push("-include")
+    out.push(m.version_header.clone())
+    let folder = std.path.parent(m.path) catch { _ => "" }
+    out.push("-iquote${if folder == "" { "." } else { folder }}")
+    for d in f.includes { out.push("-I$d") }
+    for d in m.package_dirs { out.push("-I$d") }
+    for i in 0..f.cpp.len() {
+        out.push("-Xpreprocessor")
+        out.push(f.cpp[f.cpp.len() - 1 - i].clone())
+    }
+    out
+}
+
+/// The programs that GHC has for C code, by its settings.
+pub struct StubTools {
+    /// `C compiler command` and `C compiler flags`
+    pub cc: str
+    pub cc_flags: Vec<str>
+    /// `Merge objects command` and `Merge objects flags`
+    pub merge: str
+    pub merge_flags: Vec<str>
+}
+
+/// Why the C code of a module isn't in its object.
+pub struct NoStub { pub why: str }
+
+/// `compileForeign`, then `runMergeForeign`: puts the C code of a module into its object files. Gives what the C compiler said.
+pub fn StubTools.join(t: StubTools, mut m: CompiledModule) -> str needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { NoStub, std.sys.IoError } {
+    if m.stub.source.len() == 0 { return "" }
+    let dir = std.os.temp_dir("/tmp", "fhc_stub") catch { _ => fail NoStub { why: "no folder for C code" } }
+    defer { let _ = (try std.os.remove_all(dir)).ok() }
+    std.sys.Fs.write("$dir/stub.c", m.stub.source)?
+    let args: Vec<str> = ["-x", "c", "-c", "$dir/stub.c", "-o", "$dir/stub.o"]
+    for o in m.stub.options { args.push(o.clone()) }
+    // `opt_c` has the last one first, those of the settings included.
+    for i in 0..t.cc_flags.len() { args.push(t.cc_flags[t.cc_flags.len() - 1 - i].clone()) }
+    for o in m.stub.user_options { args.push(o.clone()) }
+    let said = run_tool(t.cc, move args)?
+    m.object = t.merged(m.object, dir)?
+    if m.dyn_object.len() > 0 { m.dyn_object = t.merged(m.dyn_object, dir)? }
+    said
+}
+
+priv fn StubTools.merged(t: StubTools, object: [u8], dir: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { NoStub, std.sys.IoError } {
+    std.sys.Fs.write("$dir/own.o", object.to_vec())?
+    std.sys.Fs.write("$dir/list", std.bytes.of_str("$dir/own.o\n$dir/stub.o\n"))?
+    let args = t.merge_flags.clone()
+    for a in ["-o", "$dir/all.o", "-filelist", "$dir/list"] { args.push(a.clone()) }
+    let _ = run_tool(t.merge, move args)?
+    std.sys.Fs.read("$dir/all.o")?
+}
+
+/// Runs a program to its end. Gives what it wrote to its standard error.
+priv fn run_tool(program: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { NoStub } {
+    let c = std.sys.command(program)
+    c.args = move args
+    let out = std.sys.Process.run_status(c) catch { _ => fail NoStub { why: "$program can't be started" } }
+    if out.status is .Code { code: 0 } { return out.stderr.clone() }
+    fail NoStub { why: "$program failed: ${out.stderr}" }
+}
+
+test "the files that GHC writes for C code" {
+    let files = StubFiles {}
+    files.fill(ForeignStubs { any: true, header: [], source: b"int x;".to_vec(), initializers: [], finalizers: [] })
+    assert files.header.len() == 0
+    assert files.source == b"#define IN_STG_CODE 0\n#include <Rts.h>\n#include \"Rts.h\"\n#include \"rts/ghc_ffi.h\"\n#if defined(__cplusplus)\nextern \"C\" {\n#endif\nint x;\n#if defined(__cplusplus)\n}\n#endif\n\n"
+}
+
+test "options for the C compiler" {
+    let f = fhc.exact.flags.Flags.new()
+    f.add(["-Iinclude", "-optP-include", "-optPmacros.h", "-DX=1", "-optc-O2", "-optc", "-g"])
+    let m = ModuleSource { path: "src/A/B.hs", options: [], version_header: "/rts/ghcversion.h", package_dirs: ["/base/include"] }
+    let files = StubFiles.new(f, m, "A.B")
+    assert files.options == [
+        "-fno-common", "-U__PIC__", "-D__PIC__", "-Wimplicit", "-include", "/rts/ghcversion.h", "-iquotesrc/A", "-Iinclude", "-I/base/include", "-Xpreprocessor", "-include", "-Xpreprocessor", "macros.h"
+        "-Xpreprocessor", "-DX=1"
+    ]
+    assert files.user_options == ["-O2", "-g"] && files.header_path == "src/A/B_stub.h"
+    let near = StubFiles.new(f, ModuleSource { path: "B.hs", options: [], version_header: "" }, "B")
+    assert near.options.contains("-iquote.") && near.header_path == "B_stub.h"
+    f.add(["-stubdir", "dist"])
+    assert StubFiles.new(f, m, "A.B").header_path == "dist/A/B_stub.h"
+}

@@ -1,0 +1,1270 @@
+/// Unifying types, subsumption, and the scopes of skolems.
+///
+/// Where GHC passes a function that runs inside of something, there are two functions here, and what lies between them runs inside:
+///
+/// | GHC | Here |
+/// |---|---|
+/// | `pushLevelAndCaptureConstraints m` | `let e = tc.begin_level(); ..; let wanted = tc.end_level(e)`; the level was `e.level()` |
+/// | `checkConstraints info tvs given m` | `let e = tc.begin_constraints(info, tvs, given); ..; let binds = tc.end_constraints(e)` |
+/// | `checkTvConstraints info tvs m` | `let e = tc.begin_level(); ..; tc.end_tv_constraints(e, info, tvs)` |
+/// | `tcTopSkolemise ctxt ty (\rho -> m)` | `let (sk, rho) = tc.begin_top_skolemise(ctxt, ty); ..; let wrap = tc.end_skolemise(sk)` |
+/// | `tcSkolemiseScoped`, `tcSkolemiseExpType` | `begin_skolemise_scoped`, `begin_skolemise_exp_type`, both with `end_skolemise` |
+/// | `matchExpectedFunTys ctxt n ty (\args res -> m)` | `let m = tc.begin_match_expected_fun_tys(ctxt, n, ty); ..; let wrap = tc.end_match_expected_fun_tys(m)` |
+///
+/// Whether a mismatch is in a visible argument isn't noted in the constraint's origin, because only messages say so.
+///
+/// Ported from GHC.Tc.Utils.Unify.
+namespace fhc.exact.core
+
+// ---- Scopes ----
+
+/// What `begin_level` or `begin_constraints` opened. `needed` is false if nothing was: then the code inside runs as if there were no scope.
+@derive(Copy)
+pub struct Enclosed { pub needed: bool, pub outer: Lcl, pub info: SkolInfo = SkolInfo {}, pub tvs: Vars = Vars {}, pub given: Vars = Vars {} }
+
+/// The level inside.
+pub fn Enclosed.level(e: Enclosed) -> u32 { if e.needed { e.outer.level + 1 } else { e.outer.level } }
+
+/// `pushLevelAndCaptureConstraints`
+pub fn Tc.begin_level(mut tc: Tc) -> Enclosed {
+    let outer = tc.lcl
+    let _ = tc.begin_capture()
+    tc.lcl.level += 1
+    Enclosed { needed: true, outer }
+}
+
+/// The constraints that were emitted inside.
+pub fn Tc.end_level(mut tc: Tc, e: Enclosed) -> Wanted {
+    let got = if e.needed { tc.end_capture(e.outer.lie) } else { Wanted {} }
+    tc.lcl = e.outer
+    got
+}
+
+/// `checkConstraints`. GHC also makes an implication at the outermost level when type errors are deferred: we leave such modules to GHC.
+pub fn Tc.begin_constraints(mut tc: Tc, info: SkolInfo, tvs: Vars, given: Vars) -> Enclosed {
+    if tvs.len == 0 && given.len == 0 { return Enclosed { needed: false, outer: tc.lcl } }
+    let e = tc.begin_level()
+    e.info = info
+    e.tvs = tvs
+    e.given = given
+    e
+}
+
+pub fn Tc.end_constraints(mut tc: Tc, e: Enclosed) -> EvBinds {
+    let wanted = tc.end_level(e)
+    if !e.needed { return tc.s.no_ev_binds() }
+    let (implics, binds) = tc.build_implication_for(e.level(), e.info, e.tvs, e.given, wanted)
+    tc.emit_implications(implics)
+    binds
+}
+
+/// `buildImplicationFor`
+pub fn Tc.build_implication_for(mut tc: Tc, level: u32, info: SkolInfo, tvs: Vars, given: Vars, wanted: Wanted) -> (Bag<Implic>, EvBinds) {
+    if wanted.is_empty() && given.len == 0 { return (Bag {}, tc.s.no_ev_binds()) }
+    let binds = tc.new_tc_ev_binds()
+    let d = tc.new_implication()
+    d.level = level
+    d.skols = tvs
+    d.given = given
+    d.wanted = wanted
+    d.binds = binds
+    d.info = info
+    let i = tc.add_implic(d)
+    (tc.s.hs.unit_bag(i), tc.s.ev_binds_of(binds))
+}
+
+pub fn Tc.end_tv_constraints(mut tc: Tc, e: Enclosed, info: SkolInfo, tvs: Vars) {
+    let wanted = tc.end_level(e)
+    tc.emit_residual_tv_constraint(info, tvs, e.level(), wanted)
+}
+
+/// `emitResidualTvConstraint`
+pub fn Tc.emit_residual_tv_constraint(mut tc: Tc, info: SkolInfo, tvs: Vars, level: u32, wanted: Wanted) {
+    if wanted.is_empty() && !tc.skol_info(info).is_telescope() { return }
+    tc.emit_implication(tc.build_tv_implication(info, tvs, level, wanted))
+}
+
+/// `buildTvImplication`
+pub fn Tc.build_tv_implication(mut tc: Tc, info: SkolInfo, tvs: Vars, level: u32, wanted: Wanted) -> Implic {
+    let binds = tc.new_no_tc_ev_binds()
+    let d = tc.new_implication()
+    d.level = level
+    d.skols = tvs
+    d.given_eqs = .No
+    d.wanted = wanted
+    d.binds = binds
+    d.info = info
+    tc.add_implic(d)
+}
+
+// ---- Skolemising ----
+
+/// What a type becomes when its variables become skolems: `names` are the type's own names of `tvs`.
+@derive(Copy)
+pub struct SkolemisedTy { pub wrap: Wrapper, pub names: Seq<NameId>, pub tvs: Vars, pub given: Vars, pub rho: Ty }
+
+/// A scope of skolems; `wrap` is around it. `any` is false if the type had none.
+@derive(Copy)
+pub struct Skolemised { pub any: bool, pub wrap: Wrapper = Wrapper {}, pub e: Enclosed, pub info: SkolInfo = SkolInfo {} }
+
+/// `tcTopSkolemise`
+pub fn Tc.begin_top_skolemise(mut tc: Tc, ctxt: TypeCtxt, t: Ty) -> (Skolemised, Ty) {
+    if tc.s.is_rho_ty(t) { return (tc.no_skolems(), t) }
+    let (sk, x) = tc.open_skolems(ctxt, t, false)
+    (sk, x.rho)
+}
+
+/// `tcDeeplySkolemise`
+pub fn Tc.begin_deeply_skolemise(mut tc: Tc, ctxt: TypeCtxt, t: Ty) -> (Skolemised, Ty) {
+    if tc.s.is_tau_ty(t) { return (tc.no_skolems(), t) }
+    let (sk, x) = tc.open_skolems(ctxt, t, true)
+    (sk, x.rho)
+}
+
+/// `tcSkolemiseScoped`: the type's variables are in scope inside.
+pub fn Tc.begin_skolemise_scoped(mut tc: Tc, ctxt: TypeCtxt, t: Ty) -> (Skolemised, Ty) {
+    let (sk, x) = tc.open_skolems(ctxt, t, tc.xopt(.DeepSubsumption))
+    tc.tc_extend_name_ty_var_env(x.names, x.tvs)
+    (sk, x.rho)
+}
+
+/// `tcSkolemiseExpType`
+pub fn Tc.begin_skolemise_exp_type(mut tc: Tc, ctxt: TypeCtxt, x: ExpType) -> (Skolemised, ExpType) {
+    match x {
+        .Infer { hole: _ } => (tc.no_skolems(), x)
+        .Check { ty } => {
+            let (sk, rho) = if tc.xopt(.DeepSubsumption) { tc.begin_deeply_skolemise(ctxt, ty) } else { tc.begin_top_skolemise(ctxt, ty) }
+            (sk, rho.check())
+        }
+    }
+}
+
+/// The wrapper from the type inside to the whole type.
+pub fn Tc.end_skolemise(mut tc: Tc, sk: Skolemised) -> Wrapper {
+    let binds = tc.end_constraints(sk.e)
+    if !sk.any { return Wrapper {} }
+    tc.s.wp_compose(sk.wrap, tc.s.mk_wp_let(binds))
+}
+
+pub fn Tc.no_skolems(tc: Tc) -> Skolemised { Skolemised { any: false, e: Enclosed { needed: false, outer: tc.lcl } } }
+
+priv fn Tc.open_skolems(mut tc: Tc, ctxt: TypeCtxt, t: Ty, deep: bool) -> (Skolemised, SkolemisedTy) {
+    let info = tc.add_skol_info(.Unk)
+    let x = if deep { tc.deeply_skolemise(info, t) } else { tc.top_skolemise(info, t) }
+    tc.set_skolem_info(info, .Sig { ctxt, ty: t, names: x.names, tvs: x.tvs })
+    let e = tc.begin_constraints(info, x.tvs, x.given)
+    (Skolemised { any: true, wrap: x.wrap, e, info }, x)
+}
+
+/// `deeplySkolemise`
+pub fn Tc.deeply_skolemise(mut tc: Tc, info: SkolInfo, t: Ty) -> SkolemisedTy {
+    let names: Vec<NameId> = []
+    let tvs: Vec<Var> = []
+    let given: Vec<Var> = []
+    let (wrap, rho) = tc.deeply_skolemise_in(info, Subst { in_scope: Scope.deep(t, Tys {}) }, t, mut names, mut tvs, mut given)
+    SkolemisedTy { wrap, names: tc.s.hs.list(names[..]), tvs: tc.s.add_vars(tvs[..]), given: tc.s.add_vars(given[..]), rho }
+}
+
+priv fn Tc.deeply_skolemise_in(mut tc: Tc, info: SkolInfo, u: Subst, t: Ty, mut names: Vec<NameId>, mut tvs: Vec<Var>, mut given: Vec<Var>) -> (Wrapper, Ty) {
+    if tc.s.tc_deep_split_sigma_ty(t) is .Some(d) {
+        let args = tc.s.subst_tys(u, d.args)
+        let mults = tc.s.subst_tys(u, d.mults)
+        tc.unread_sys_local_ids(args)
+        let (inner, new) = tc.tc_inst_skol_ty_vars_x(info, u, d.tvs)
+        let evs = tc.new_ev_vars(tc.s.subst_tys(inner, d.theta))
+        for i in 0..d.tvs.len {
+            names.push(tc.s.var_name(tc.s.var_at(d.tvs, i)))
+            tvs.push(tc.s.var_at(new, i))
+        }
+        for i in 0..evs.len { given.push(tc.s.var_at(evs, i)) }
+        let (wrap, rho) = tc.deeply_skolemise_in(info, inner, d.rho, mut names, mut tvs, mut given)
+        let lams = tc.s.wp_compose(tc.s.mk_wp_ty_lams(new), tc.s.mk_wp_ev_lams(evs))
+        let whole = tc.s.mk_wp_eta(mults, args, tc.s.wp_compose(lams, wrap))
+        return (whole, tc.s.mk_scaled_fun_tys(mults, args, rho))
+    }
+    (Wrapper {}, tc.s.subst_ty(u, t))
+}
+
+/// `deeplyInstantiate`
+pub fn Tc.deeply_instantiate(mut tc: Tc, origin: CtOrigin, t: Ty) -> (Wrapper, Ty) {
+    tc.deeply_instantiate_in(origin, Subst { in_scope: Scope.deep(t, Tys {}) }, t)
+}
+
+priv fn Tc.deeply_instantiate_in(mut tc: Tc, origin: CtOrigin, u: Subst, t: Ty) -> (Wrapper, Ty) {
+    if tc.s.tc_deep_split_sigma_ty(t) is .Some(d) {
+        let (inner, tvs) = tc.new_meta_ty_vars_x(u, d.tvs)
+        let args = tc.s.subst_tys(inner, d.args)
+        let mults = tc.s.subst_tys(inner, d.mults)
+        let theta = tc.s.subst_tys(inner, d.theta)
+        tc.unread_sys_local_ids(args)
+        let wrap1 = tc.inst_call(origin, tc.s.mk_ty_var_tys(tvs), theta)
+        let (wrap2, rho) = tc.deeply_instantiate_in(origin, inner, d.rho)
+        let whole = tc.s.mk_wp_eta(mults, args, tc.s.wp_compose(wrap2, wrap1))
+        return (whole, tc.s.mk_scaled_fun_tys(mults, args, rho))
+    }
+    (Wrapper {}, tc.s.subst_ty(u, t))
+}
+
+/// `tcDeepSplitSigmaTy_maybe`: `args -> forall tvs. theta => rho`.
+@derive(Copy)
+pub struct DeepSigma { pub mults: Tys, pub args: Tys, pub tvs: Vars, pub theta: Tys, pub rho: Ty }
+
+pub fn Store.tc_deep_split_sigma_ty(mut s: Store, t: Ty) -> Option<DeepSigma> {
+    let mults: Vec<Ty> = []
+    let args: Vec<Ty> = []
+    let now = t
+    while s.tc_split_fun_ty(now) is .Some((arg, res)) {
+        mults.push(arg.mult)
+        args.push(arg.ty)
+        now = res
+    }
+    let (tvs, theta, rho) = s.tc_split_sigma_ty(now)
+    if tvs.len == 0 && theta.len == 0 { return .None }
+    .Some(DeepSigma { mults: s.add_tys(mults[..]), args: s.add_tys(args[..]), tvs, theta, rho })
+}
+
+// ---- Matching the shape of a type ----
+
+/// `matchActualFunTySigma`: the type of a function that is applied to an argument.
+pub fn Tc.match_actual_fun_ty_sigma(mut tc: Tc, thing: TypedThing, t: Ty) -> (Wrapper, Scaled, Ty) {
+    let now = tc.s.core_full_view(t)
+    match tc.s.ty(now) {
+        .Fun { af: _, mult, arg, res } => {
+            tc.has_fixed_runtime_rep_syntactic(.ExpectedFunTy { arg: 1 }, arg)
+            return (Wrapper {}, Scaled { mult, ty: arg }, res)
+        }
+        .Var { v } => {
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.match_actual_fun_ty_sigma(thing, filled) }
+        }
+        _ => {}
+    }
+    let arg = tc.new_open_flexi_ty_var_ty()
+    let res = tc.new_open_flexi_ty_var_ty()
+    let mult = tc.new_flexi_ty_var_ty(tc.s.wired.multiplicity_ty)
+    let co = tc.unify_type(thing, now, tc.s.mk_vis_fun_ty(mult, arg, res))
+    tc.has_fixed_runtime_rep_syntactic(.ExpectedFunTy { arg: 1 }, arg)
+    (tc.s.mk_wp_cast_n(co), Scaled { mult, ty: arg }, res)
+}
+
+/// `matchActualFunTysRho`: the type of a function that is applied to `n` arguments: their types, and the result.
+pub fn Tc.match_actual_fun_tys_rho(mut tc: Tc, origin: CtOrigin, thing: TypedThing, n: u32, t: Ty) -> (Wrapper, Vec<Scaled>, Ty) {
+    let args: Vec<Scaled> = []
+    let (wrap, res) = tc.match_actual_from(origin, thing, n, t, mut args)
+    (wrap, args, res)
+}
+
+priv fn Tc.match_actual_from(mut tc: Tc, origin: CtOrigin, thing: TypedThing, n: u32, t: Ty, mut args: Vec<Scaled>) -> (Wrapper, Ty) {
+    if !tc.s.is_rho_ty(t) {
+        let (wrap1, rho) = tc.top_instantiate(origin, t)
+        let (wrap2, res) = tc.match_actual_from(origin, thing, n, rho, mut args)
+        return (tc.s.wp_compose(wrap2, wrap1), res)
+    }
+    if n == 0 { return (Wrapper {}, t) }
+    let (wrap1, arg, rest) = tc.match_actual_fun_ty_sigma(thing, t)
+    args.push(arg)
+    let (inner, res) = tc.match_actual_from(origin, thing, n - 1, rest, mut args)
+    let wrap2 = tc.s.mk_wp_fun(Wrapper {}, inner, arg, res)
+    (tc.s.wp_compose(wrap2, wrap1), res)
+}
+
+/// `Scaled ExpType`
+@derive(Copy)
+pub struct ScaledExp { pub mult: Ty, pub ty: ExpType }
+
+/// What `begin_match_expected_fun_tys` found: what to expect of each argument, and of the result.
+pub struct FunTysMatch {
+    pub args: Vec<ScaledExp>
+    pub res: ExpType
+    ctxt: TypeCtxt
+    steps: Vec<FunTysStep>
+    /// If only some of the arguments were found, their number, and the type of the rest.
+    found: u32
+    rest: Option<ExpType>
+}
+
+@derive(Copy)
+enum FunTysStep { Skolems { sk: Skolemised }, Arg { co: Co, arg: Scaled, res: Ty } }
+
+/// `matchExpectedFunTys`
+pub fn Tc.begin_match_expected_fun_tys(mut tc: Tc, ctxt: TypeCtxt, arity: u32, t: ExpType) -> FunTysMatch {
+    let m = FunTysMatch { args: [], res: t, ctxt, steps: [], found: 0, rest: .None }
+    match t {
+        .Infer { hole: _ } => tc.match_rest(mut m, arity, t)
+        .Check { ty } => {
+            let now = ty
+            loop {
+                let (tvs, theta, _) = tc.s.tc_split_sigma_ty(now)
+                if tvs.len > 0 || theta.len > 0 {
+                    let (sk, rho) = tc.begin_top_skolemise(ctxt, now)
+                    m.steps.push(.Skolems { sk })
+                    now = rho
+                    continue
+                }
+                let n = m.args.len().to_u32()
+                if n == arity {
+                    m.res = now.check()
+                    break
+                }
+                let seen = tc.s.core_full_view(now)
+                match tc.s.ty(seen) {
+                    .Fun { af: _, mult, arg, res } => {
+                        let (co, fixed) = tc.has_fixed_runtime_rep(.ExpectedFunTy { arg: n + 1 }, arg)
+                        m.args.push(ScaledExp { mult, ty: fixed.check() })
+                        m.steps.push(.Arg { co, arg: Scaled { mult, ty: fixed }, res })
+                        now = res
+                        continue
+                    }
+                    .Var { v } => {
+                        let filled = tc.s.filled_meta(v)
+                        if filled.id != 0 {
+                            now = filled
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                tc.match_rest(mut m, arity - n, seen.check())
+                break
+            }
+        }
+    }
+    m
+}
+
+/// `defer`: makes up expected types for the `n` arguments that are missing, and the result.
+priv fn Tc.match_rest(mut tc: Tc, mut m: FunTysMatch, n: u32, t: ExpType) {
+    m.found = m.args.len().to_u32()
+    for i in 0..n {
+        let mult = tc.new_flexi_ty_var_ty(tc.s.wired.multiplicity_ty)
+        let ty = tc.new_infer_exp_type_frr(.ExpectedFunTy { arg: m.found + i + 1 })
+        m.args.push(ScaledExp { mult, ty })
+    }
+    m.res = tc.new_infer_exp_type()
+    m.rest = .Some(t)
+}
+
+/// The wrapper from the function type that was built inside to the expected one.
+pub fn Tc.end_match_expected_fun_tys(mut tc: Tc, m: FunTysMatch) -> Wrapper {
+    let wrap = Wrapper {}
+    if m.rest is .Some(t) {
+        let mults: Vec<Ty> = []
+        let args: Vec<Ty> = []
+        for i in m.found.to_u64()..m.args.len() {
+            mults.push(m.args[i].mult)
+            args.push(tc.read_exp_type(m.args[i].ty))
+        }
+        let res = tc.read_exp_type(m.res)
+        let fun = tc.s.mk_scaled_fun_tys(tc.s.add_tys(mults[..]), tc.s.add_tys(args[..]), res)
+        wrap = tc.tc_sub_type(tc.add_origin(.App), m.ctxt, fun, t)
+    }
+    for i in 0..m.steps.len() {
+        match m.steps[m.steps.len() - 1 - i] {
+            .Skolems { sk } => {
+                let outer = tc.end_skolemise(sk)
+                wrap = tc.s.wp_compose(outer, wrap)
+            }
+            .Arg { co, arg, res } => {
+                let to_arg = tc.s.mk_wp_cast_n(co)
+                wrap = tc.s.mk_wp_fun(to_arg, wrap, arg, res)
+            }
+        }
+    }
+    wrap
+}
+
+/// `matchExpectedListTy`
+pub fn Tc.match_expected_list_ty(mut tc: Tc, t: Ty) -> (Co, Ty) {
+    let (co, args) = tc.match_expected_ty_con_app(tc.s.known_tycon(fhc.exact.builtin.LIST_TYCON_KEY), t)
+    (co, tc.s.ty_at(args, 0))
+}
+
+/// `matchExpectedTyConApp`: the arguments, and a coercion from `con args` to the type.
+pub fn Tc.match_expected_ty_con_app(mut tc: Tc, con: TyCon, t: Ty) -> (Co, Tys) {
+    let now = t
+    loop {
+        now = tc.s.core_full_view(now)
+        match tc.s.ty(now) {
+            .ConApp { tc: c, args } if tc.s.same_tycon(c, con) => return (tc.s.mk_nom_refl_co(now), args)
+            .Var { v } => {
+                let filled = tc.s.filled_meta(v)
+                if filled.id == 0 { break }
+                now = filled
+            }
+            _ => break
+        }
+    }
+    let (_, tvs) = tc.new_meta_ty_vars(tc.s.tycon_ty_vars(con))
+    let args = tc.s.mk_ty_var_tys(tvs)
+    let co = tc.unify_type(.None, tc.s.mk_ty_con_app(con, args), t)
+    (co, args)
+}
+
+/// `matchExpectedAppTy`: function and argument, and a coercion from their application to the type.
+pub fn Tc.match_expected_app_ty(mut tc: Tc, t: Ty) -> (Co, Ty, Ty) {
+    let now = t
+    loop {
+        now = tc.s.core_full_view(now)
+        if tc.s.tc_split_app_ty(now) is .Some((fun, arg)) { return (tc.s.mk_nom_refl_co(t), fun, arg) }
+        if tc.s.ty(now) is .Var { v } {
+            let filled = tc.s.filled_meta(v)
+            if filled.id == 0 { break }
+            now = filled
+        } else { break }
+    }
+    let kind = tc.s.type_kind(t)
+    let fun = tc.new_flexi_ty_var_ty(tc.s.mk_vis_fun_ty_many(tc.s.wired.lifted_type_kind, kind))
+    let arg = tc.new_flexi_ty_var_ty(tc.s.wired.lifted_type_kind)
+    let co = tc.unify_type(.None, tc.s.mk_app_ty(fun, arg), t)
+    (co, fun, arg)
+}
+
+/// `matchExpectedFunKind`: a coercion from the kind to `k1 -> .. -> kn -> res`, for a type that is applied to `n` arguments.
+pub fn Tc.match_expected_fun_kind(mut tc: Tc, thing: TypedThing, n: u32, k: Ty) -> Co {
+    if n == 0 { return tc.s.mk_nom_refl_co(k) }
+    let now = tc.s.core_full_view(k)
+    match tc.s.ty(now) {
+        .Var { v } => {
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.match_expected_fun_kind(thing, n, filled) }
+        }
+        .Fun { af, mult, arg, res } if af.is_visible() => {
+            let co = tc.match_expected_fun_kind(thing, n - 1, res)
+            let m = tc.s.mk_nom_refl_co(mult)
+            let a = tc.s.mk_nom_refl_co(arg)
+            return tc.s.mk_fun_co(.Nominal, af, m, a, co)
+        }
+        _ => {}
+    }
+    let args = tc.new_meta_kind_vars(n)
+    let res = tc.new_meta_kind_var()
+    let fun = tc.s.mk_vis_fun_tys_many(args, res)
+    let origin = tc.add_origin(.TypeEq { actual: now, expected: fun, thing, visible: true })
+    tc.unify_type_and_emit(.KindLevel, origin, now, fun)
+}
+
+// ---- Results ----
+
+/// `fillInferResult`: a coercion from the actual type to the one that is inferred.
+pub fn Tc.fill_infer_result(mut tc: Tc, actual: Ty, hole: u32) -> Co {
+    let h = tc.infer_holes[hole.to_u64()]
+    if h.ty.id != 0 {
+        if tc.lcl.level != h.level { tc.ensure_mono_type(actual) }
+        return tc.unify_type(.None, actual, h.ty)
+    }
+    let (co, t) = tc.promote_tc_type(h.level, actual)
+    if h.frr.id != 0 {
+        let (rep_co, fixed) = tc.has_fixed_runtime_rep(tc.frr(h.frr).ctxt, t)
+        co = tc.s.mk_trans_co(co, rep_co)
+        t = fixed
+    }
+    tc.infer_holes[hole.to_u64()].ty = t
+    co
+}
+
+/// `tcWrapResult`: the checked expression with what makes its actual type the expected one.
+pub fn Tc.tc_wrap_result(mut tc: Tc, rn: HsExpr, e: HsExpr, actual: Ty, res: ExpType) -> HsExpr {
+    tc.tc_wrap_result_o(tc.expr_origin(rn), rn, e, actual, res)
+}
+
+/// `tcWrapResultO`
+pub fn Tc.tc_wrap_result_o(mut tc: Tc, origin: CtOrigin, rn: HsExpr, e: HsExpr, actual: Ty, res: ExpType) -> HsExpr {
+    let wrap = tc.tc_sub_type_nc(origin, .GenSig, .HsExpr { e: rn }, actual, res)
+    tc.s.mk_hs_wrap(wrap, e)
+}
+
+/// `tcWrapResultMono`: for an actual type without outer `forall`s.
+pub fn Tc.tc_wrap_result_mono(mut tc: Tc, rn: HsExpr, e: HsExpr, actual: Ty, res: ExpType) -> HsExpr {
+    let co = tc.unify_expected_type(rn, actual, res)
+    tc.s.mk_hs_wrap_co(co, e)
+}
+
+/// `unifyExpectedType`
+pub fn Tc.unify_expected_type(mut tc: Tc, rn: HsExpr, actual: Ty, res: ExpType) -> Co {
+    match res {
+        .Infer { hole } => tc.fill_infer_result(actual, hole)
+        .Check { ty } => tc.unify_type(.HsExpr { e: rn }, actual, ty)
+    }
+}
+
+// ---- Subsumption ----
+
+/// How `tc_sub_type` compares in the end: with `unifyType thing` or `unifyTypeET`.
+@derive(Copy)
+enum UnifyWhat { Of { thing: TypedThing }, Expected }
+
+priv fn Tc.unify_by(mut tc: Tc, how: UnifyWhat, a: Ty, b: Ty) -> Co {
+    match how {
+        .Of { thing } => tc.unify_type(thing, a, b)
+        .Expected => tc.unify_type_et(a, b)
+    }
+}
+
+/// `tcSubTypePat`
+pub fn Tc.tc_sub_type_pat(mut tc: Tc, origin: CtOrigin, ctxt: TypeCtxt, actual: ExpType, expected: Ty) -> Wrapper {
+    match actual {
+        .Check { ty } => tc.sub_type(.Expected, origin, ctxt, ty, expected)
+        .Infer { hole } => {
+            let co = tc.fill_infer_result(expected, hole)
+            tc.s.mk_wp_cast_n(tc.s.mk_sym_co(co))
+        }
+    }
+}
+
+/// `tcSubType`
+pub fn Tc.tc_sub_type(mut tc: Tc, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: ExpType) -> Wrapper {
+    // `addSubTypeCtxt`: without a `forall` or a context the equality says enough.
+    let around = tc.lcl.ctxt
+    let simple = tc.s.is_rho_ty(actual) && match expected { .Check { ty } => tc.s.is_rho_ty(ty), .Infer { .. } => true }
+    if !simple { tc.push_ctxt(.Subtype { actual, expected }) }
+    let wrap = tc.tc_sub_type_nc(origin, ctxt, .None, actual, expected)
+    tc.lcl.ctxt = around
+    wrap
+}
+
+/// `tcSubTypeDS`: the actual type has no outer `forall`s.
+pub fn Tc.tc_sub_type_ds(mut tc: Tc, rn: HsExpr, actual: Ty, res: ExpType) -> Wrapper {
+    match res {
+        .Check { ty } => tc.sub_type_deep(.Of { thing: .HsExpr { e: rn } }, tc.expr_origin(rn), .GenSig, actual, ty)
+        .Infer { hole } => {
+            let co = tc.fill_infer_result(actual, hole)
+            tc.s.mk_wp_cast_n(co)
+        }
+    }
+}
+
+/// `tcSubTypeNC`
+pub fn Tc.tc_sub_type_nc(mut tc: Tc, origin: CtOrigin, ctxt: TypeCtxt, thing: TypedThing, actual: Ty, res: ExpType) -> Wrapper {
+    match res {
+        .Check { ty } => tc.sub_type(.Of { thing }, origin, ctxt, actual, ty)
+        .Infer { hole } => {
+            let (wrap, rho) = tc.top_instantiate(origin, actual)
+            let co = tc.fill_infer_result(rho, hole)
+            let cast = tc.s.mk_wp_cast_n(co)
+            tc.s.wp_compose(cast, wrap)
+        }
+    }
+}
+
+/// `tcSubTypeSigma`
+pub fn Tc.tc_sub_type_sigma(mut tc: Tc, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    tc.sub_type(.Of { thing: .None }, origin, ctxt, actual, expected)
+}
+
+/// `tcSubTypeAmbiguity`
+pub fn Tc.tc_sub_type_ambiguity(mut tc: Tc, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    tc.sub_type_shallow(.Of { thing: .None }, tc.add_origin(.AmbiguityCheck { ctxt }), ctxt, actual, expected)
+}
+
+/// `tc_sub_type`
+priv fn Tc.sub_type(mut tc: Tc, how: UnifyWhat, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    if tc.xopt(.DeepSubsumption) { return tc.sub_type_deep(how, origin, ctxt, actual, expected) }
+    tc.sub_type_shallow(how, origin, ctxt, actual, expected)
+}
+
+/// `tc_sub_type_shallow`
+priv fn Tc.sub_type_shallow(mut tc: Tc, how: UnifyWhat, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    if tc.s.is_definitely_poly(expected) && tc.s.is_rho_ty(actual) {
+        let co = tc.unify_by(how, actual, expected)
+        return tc.s.mk_wp_cast_n(co)
+    }
+    let (sk, sk_rho) = tc.begin_top_skolemise(ctxt, expected)
+    let (wrap, rho) = tc.top_instantiate(origin, actual)
+    let co = tc.unify_by(how, rho, sk_rho)
+    let cast = tc.s.mk_wp_cast_n(co)
+    let inner = tc.s.wp_compose(cast, wrap)
+    let outer = tc.end_skolemise(sk)
+    tc.s.wp_compose(outer, inner)
+}
+
+/// `tc_sub_type_deep`
+priv fn Tc.sub_type_deep(mut tc: Tc, how: UnifyWhat, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    if tc.s.is_definitely_poly(expected) && tc.s.is_definitely_mono_deep(actual) {
+        let co = tc.unify_by(how, actual, expected)
+        return tc.s.mk_wp_cast_n(co)
+    }
+    let (sk, sk_rho) = tc.begin_deeply_skolemise(ctxt, expected)
+    let inner = tc.sub_type_ds(how, origin, ctxt, actual, sk_rho)
+    let outer = tc.end_skolemise(sk)
+    tc.s.wp_compose(outer, inner)
+}
+
+/// `tc_sub_type_ds`
+priv fn Tc.sub_type_ds(mut tc: Tc, how: UnifyWhat, origin: CtOrigin, ctxt: TypeCtxt, actual: Ty, expected: Ty) -> Wrapper {
+    let a = tc.s.core_full_view(actual)
+    let e = tc.s.core_full_view(expected)
+    let unify = false
+    match (tc.s.ty(a), tc.s.ty(e)) {
+        (.Var { v }, _) => {
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.sub_type_ds(how, origin, ctxt, filled, e) }
+            unify = true
+        }
+        (.Fun { af: af1, mult: mult1, arg: arg1, res: res1 }, .Fun { af: af2, mult: mult2, arg: arg2, res: res2 }) if af1.is_visible() && af2.is_visible() => {
+            if tc.s.is_tau_ty(a) && tc.s.is_tau_ty(e) {
+                unify = true
+            } else {
+                let info = tc.add_skol_info(.Sig { ctxt: .GenSig, ty: arg2, names: Seq {}, tvs: Vars {} })
+                let given = tc.add_origin(.Given { info })
+                let arg_wrap = tc.sub_type_deep(how, given, .GenSig, arg2, arg1)
+                let res_wrap = tc.sub_type_ds(how, origin, ctxt, res1, res2)
+                let mult_wrap = tc.tc_eq_mult(origin, mult1, mult2)
+                let fun = tc.s.mk_wp_fun(arg_wrap, res_wrap, Scaled { mult: mult2, ty: arg2 }, res2)
+                return tc.s.wp_compose(mult_wrap, fun)
+            }
+        }
+        _ => {}
+    }
+    if unify {
+        let co = tc.unify_by(how, actual, expected)
+        return tc.s.mk_wp_cast_n(co)
+    }
+    let (tvs, theta, _) = tc.s.tc_split_sigma_ty(a)
+    if tvs.len > 0 || theta.len > 0 {
+        let (in_wrap, rho) = tc.top_instantiate(origin, a)
+        let body_wrap = tc.sub_type_ds(how, origin, ctxt, rho, e)
+        return tc.s.wp_compose(body_wrap, in_wrap)
+    }
+    let (inst_wrap, rho) = tc.deeply_instantiate(origin, actual)
+    let co = tc.unify_by(how, rho, expected)
+    let cast = tc.s.mk_wp_cast_n(co)
+    tc.s.wp_compose(cast, inst_wrap)
+}
+
+/// `definitely_mono_deep`
+priv fn Store.is_definitely_mono_deep(mut s: Store, t: Ty) -> bool {
+    let now = t
+    loop {
+        if !s.is_rho_ty(now) { return false }
+        if s.tc_split_fun_ty(now) is .Some((_, res)) { now = res } else { return true }
+    }
+}
+
+/// `definitely_poly`
+priv fn Store.is_definitely_poly(mut s: Store, t: Ty) -> bool {
+    let (tvs, theta, tau) = s.tc_split_sigma_ty(t)
+    tvs.len > 0 && theta.len == 0 && s.is_injective_in_type(s.var_at(tvs, 0), tau)
+}
+
+/// `tcSubMult`: the actual multiplicity must be at most the expected one.
+pub fn Tc.tc_sub_mult(mut tc: Tc, origin: CtOrigin, actual: Ty, expected: Ty) -> Wrapper {
+    if tc.s.split_mult_mul(actual) is .Some((a, b)) {
+        let wrap1 = tc.tc_sub_mult(origin, a, expected)
+        let wrap2 = tc.tc_sub_mult(origin, b, expected)
+        return tc.s.wp_compose(wrap1, wrap2)
+    }
+    if tc.s.submult(actual, expected) { return Wrapper {} }
+    tc.tc_eq_mult(origin, actual, expected)
+}
+
+/// `tcEqMult`
+pub fn Tc.tc_eq_mult(mut tc: Tc, origin: CtOrigin, actual: Ty, expected: Ty) -> Wrapper {
+    let co = tc.unify_type_and_emit(.TypeLevel, origin, actual, expected)
+    if tc.s.is_refl_co(co) { Wrapper {} } else { tc.s.mk_wp_mult_coercion(co) }
+}
+
+/// `isMultMul`
+pub fn Store.split_mult_mul(mut s: Store, t: Ty) -> Option<(Ty, Ty)> {
+    if s.split_ty_con_app(t) is .Some((tc, args)) && args.len == 2 && s.has_key(tc, fhc.exact.builtin.MULT_MUL_TYCON_KEY) {
+        return .Some((s.ty_at(args, 0), s.ty_at(args, 1)))
+    }
+    .None
+}
+
+// ---- Unifying ----
+
+/// `unifyType`: makes the types equal, now or later: the coercion goes from `a`, the actual one, to `b`.
+pub fn Tc.unify_type(mut tc: Tc, thing: TypedThing, a: Ty, b: Ty) -> Co {
+    let origin = tc.add_origin(.TypeEq { actual: a, expected: b, thing, visible: true })
+    tc.unify_type_and_emit(.TypeLevel, origin, a, b)
+}
+
+/// `unifyInvisibleType`
+pub fn Tc.unify_invisible_type(mut tc: Tc, a: Ty, b: Ty) -> Co {
+    let origin = tc.add_origin(.TypeEq { actual: a, expected: b, thing: .None, visible: false })
+    tc.unify_type_and_emit(.TypeLevel, origin, a, b)
+}
+
+/// `unifyTypeET`: `a` is the expected type.
+pub fn Tc.unify_type_et(mut tc: Tc, a: Ty, b: Ty) -> Co {
+    let origin = tc.add_origin(.TypeEq { actual: b, expected: a, thing: .None, visible: true })
+    tc.unify_type_and_emit(.TypeLevel, origin, a, b)
+}
+
+/// `unifyKind`
+pub fn Tc.unify_kind(mut tc: Tc, thing: TypedThing, a: Ty, b: Ty) -> Co {
+    let origin = tc.add_origin(.TypeEq { actual: a, expected: b, thing, visible: true })
+    tc.unify_type_and_emit(.KindLevel, origin, a, b)
+}
+
+/// `unifyTypeAndEmit`
+pub fn Tc.unify_type_and_emit(mut tc: Tc, level: TypeOrKind, origin: CtOrigin, a: Ty, b: Ty) -> Co {
+    let loc = tc.ct_loc_m(origin, level)
+    let base = tc.deferred.len()
+    let co = tc.u_type(UEnv { loc }, a, b)
+    if tc.deferred.len() > base { tc.emit_simples(tc.take_deferred(base)) }
+    co
+}
+
+/// `UEnv`. Constraints for what can't be unified now (`u_defer`) are added to `Tc.deferred`; if `note` is set, each variable that was unified is
+/// added to `Tc.unified` (`u_unified`, which has the last one first).
+@derive(Copy)
+pub struct UEnv { pub loc: Loc, pub role: Role = .Nominal, pub rewriters: fhc.exact.Map64 = fhc.exact.Map64 {}, pub note: bool = false }
+
+/// Takes the constraints away that were added to `Tc.deferred` since it had `base` elements.
+pub fn Tc.take_deferred(mut tc: Tc, base: u64) -> Bag<Ct> {
+    let l = tc.s.hs.list(tc.deferred[base..])
+    tc.deferred.truncate(base)
+    tc.s.hs.bag_of(l)
+}
+
+/// `mkKindEnv`
+priv fn Tc.mk_kind_env(mut tc: Tc, env: UEnv, a: Ty, b: Ty) -> UEnv {
+    let inner = env
+    inner.role = .Nominal
+    inner.loc = tc.mk_kind_eq_loc(a, b, env.loc)
+    inner
+}
+
+/// `uType_defer`
+priv fn Tc.u_type_defer(mut tc: Tc, env: UEnv, a: Ty, b: Ty) -> Co {
+    let pred = tc.s.mk_prim_eq_pred_role(env.role, a, b)
+    let hole = tc.new_coercion_hole(env.loc, pred)
+    let ev = tc.add_ev(EvData { pred, dest: .Hole { hole }, loc: env.loc, rewriters: env.rewriters })
+    tc.deferred.push(tc.mk_non_canonical(ev))
+    tc.s.add_co(.Hole { hole })
+}
+
+/// `unSwap swapped (uType_defer env)`
+priv fn Tc.u_type_defer_swapped(mut tc: Tc, env: UEnv, swapped: bool, a: Ty, b: Ty) -> Co {
+    if swapped { tc.u_type_defer(env, b, a) } else { tc.u_type_defer(env, a, b) }
+}
+
+/// `uType`
+pub fn Tc.u_type(mut tc: Tc, env: UEnv, orig1: Ty, orig2: Ty) -> Co {
+    if env.role is .Phantom {
+        let inner = tc.mk_kind_env(env, orig1, orig2)
+        let k1 = tc.s.type_kind(orig1)
+        let kind_co = tc.u_type(inner, k1, tc.s.type_kind(orig2))
+        return tc.s.mk_phantom_co(kind_co, orig1, orig2)
+    }
+    let t1 = orig1
+    let t2 = orig2
+    // This loop goes round only to look through a synonym.
+    loop {
+        let n1 = tc.s.ty(t1)
+        let n2 = tc.s.ty(t2)
+        if n1 is .Cast { ty, co } {
+            let rest = tc.u_type(env, ty, t2)
+            return tc.s.mk_coherence_left_co(env.role, ty, co, rest)
+        }
+        if n2 is .Cast { ty, co } {
+            let rest = tc.u_type(env, t1, ty)
+            return tc.s.mk_coherence_right_co(env.role, ty, co, rest)
+        }
+        if n1 is .Var { v } {
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.u_type(env, filled, orig2) }
+            return tc.u_unfilled_var(env, false, v, t2)
+        }
+        if n2 is .Var { v } {
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.u_type(env, orig1, filled) }
+            return tc.u_unfilled_var(env, true, v, t1)
+        }
+        if n1 is .ConApp { tc: c1, args: args1 } && n2 is .ConApp { tc: c2, args: args2 } {
+            if args1.len == 0 && args2.len == 0 && tc.s.same_tycon(c1, c2) { return tc.s.mk_refl_co(env.role, t1) }
+        }
+        let seen1 = tc.s.core_view(t1)
+        if seen1.id != 0 {
+            t1 = seen1
+            continue
+        }
+        let seen2 = tc.s.core_view(t2)
+        if seen2.id != 0 {
+            t2 = seen2
+            continue
+        }
+        break
+    }
+    let fam1 = tc.is_family_app(t1)
+    let fam2 = tc.is_family_app(t2)
+    match (tc.s.ty(t1), tc.s.ty(t2)) {
+        (.Fun { af: af1, mult: mult1, arg: arg1, res: res1 }, .Fun { af: af2, mult: mult2, arg: arg2, res: res2 }) if af1 == af2 && af1.is_visible() => {
+            let inner = env
+            inner.role = Role.of_fun(env.role, .FunMult)
+            let mult = tc.u_type(inner, mult1, mult2)
+            inner.role = Role.of_fun(env.role, .FunArg)
+            let arg = tc.u_type(inner, arg1, arg2)
+            inner.role = Role.of_fun(env.role, .FunRes)
+            let res = tc.u_type(inner, res1, res2)
+            return tc.s.mk_fun_co(env.role, af1, mult, arg, res)
+        }
+        _ if fam1 || fam2 => {}
+        (.ConApp { tc: c1, args: args1 }, .ConApp { tc: c2, args: args2 }) => {
+            if tc.s.same_tycon(c1, c2) && args1.len == args2.len && tc.s.is_injective_tycon(c1, env.role) {
+                let base = tc.s.stack.len()
+                for i in 0..args1.len {
+                    let inner = env
+                    inner.role = tc.s.ty_con_role(env.role, c1, i)
+                    let co = tc.u_type(inner, tc.s.ty_at(args1, i), tc.s.ty_at(args2, i))
+                    tc.s.stack.push(co.id)
+                }
+                return tc.s.mk_ty_con_app_co(env.role, c1, tc.s.pop_cos(base))
+            }
+        }
+        (.Num { value: a }, .Num { value: b }) => { if tc.s.cmp_big(a, b) == 0 { return tc.s.mk_refl_co(env.role, t2) } }
+        (.Str { s: a }, .Str { s: b }) => { if a == b { return tc.s.mk_refl_co(env.role, t2) } }
+        (.Char { c: a }, .Char { c: b }) => { if a == b { return tc.s.mk_refl_co(env.role, t2) } }
+        (.App { fun: fun1, arg: arg1 }, .App { fun: fun2, arg: arg2 }) => { if env.role is .Nominal { return tc.u_type_app(env, fun1, arg1, fun2, arg2) } }
+        (.App { fun: fun1, arg: arg1 }, .ConApp { tc: c2, args: args2 }) if args2.len > 0 => {
+            if env.role is .Nominal {
+                let fun2 = tc.s.mk_ty_con_app(c2, args2.take(args2.len - 1))
+                return tc.u_type_app(env, fun1, arg1, fun2, tc.s.ty_at(args2, args2.len - 1))
+            }
+        }
+        (.ConApp { tc: c1, args: args1 }, .App { fun: fun2, arg: arg2 }) if args1.len > 0 => {
+            if env.role is .Nominal {
+                let fun1 = tc.s.mk_ty_con_app(c1, args1.take(args1.len - 1))
+                return tc.u_type_app(env, fun1, tc.s.ty_at(args1, args1.len - 1), fun2, arg2)
+            }
+        }
+        (.Coercion { co: co1 }, .Coercion { co: co2 }) => {
+            let inner = tc.mk_kind_env(env, t1, t2)
+            let k1 = tc.s.coercion_type(co1)
+            let kind_co = tc.u_type(inner, k1, tc.s.coercion_type(co2))
+            return tc.s.mk_proof_irrel_co(env.role, kind_co, co1, co2)
+        }
+        _ => {}
+    }
+    if tc.s.tc_eq_type(t1, t2) { return tc.s.mk_refl_co(env.role, t1) }
+    tc.u_type_defer(env, orig1, orig2)
+}
+
+priv fn Tc.is_family_app(mut tc: Tc, t: Ty) -> bool { match tc.s.ty(t) { .ConApp { tc: c, .. } => tc.s.is_type_family_tycon(c), _ => false } }
+
+/// `go_app`: the arguments first.
+priv fn Tc.u_type_app(mut tc: Tc, env: UEnv, fun1: Ty, arg1: Ty, fun2: Ty, arg2: Ty) -> Co {
+    let arg = tc.u_type(env, arg1, arg2)
+    let fun = tc.u_type(env, fun1, fun2)
+    tc.s.mk_app_co(fun, arg)
+}
+
+/// `uUnfilledVar`: `swapped` if the variable is on the right side.
+priv fn Tc.u_unfilled_var(mut tc: Tc, env: UEnv, swapped: bool, tv1: Var, t: Ty) -> Co {
+    if !(env.role is .Nominal) { return tc.u_type_defer_swapped(env, swapped, tc.s.mk_ty_var_ty(tv1), t) }
+    let t2 = tc.s.zonk_tc_type(t)
+    let tv2 = tc.s.get_ty_var(t2)
+    if tv2.id == 0 { return tc.u_unfilled_var2(env, swapped, tv1, t2) }
+    if tc.s.same_var(tv1, tv2) { return tc.s.mk_nom_refl_co(tc.s.mk_ty_var_ty(tv1)) }
+    if tc.s.swap_over_ty_vars(false, tv1, tv2) {
+        let new = tc.s.zonk_ty_co_var_kind(tv1)
+        return tc.u_unfilled_var2(env, !swapped, tv2, tc.s.mk_ty_var_ty(new))
+    }
+    tc.u_unfilled_var2(env, swapped, tv1, t2)
+}
+
+/// `uUnfilledVar2`
+priv fn Tc.u_unfilled_var2(mut tc: Tc, env: UEnv, swapped: bool, tv: Var, t: Ty) -> Co {
+    let this = tc.s.mk_ty_var_ty(tv)
+    if tc.s.touchability_and_shape_test(tc.lcl.level, tv, t) && tc.s.simple_unify_check(false, tv, t) {
+        let base = tc.deferred.len()
+        let from = tc.s.type_kind(t)
+        let to = tc.s.var_type(tv)
+        let kinds_agree = tc.s.is_same_nullary(from, to)
+        if !kinds_agree {
+            let inner = tc.mk_kind_env(env, this, t)
+            let co = tc.u_type(inner, from, to)
+            kinds_agree = tc.s.is_refl_co(co)
+        }
+        if kinds_agree {
+            tc.s.write_meta_ty_var(tv, t)
+            if env.note { tc.unified.push(tv) }
+            return tc.s.mk_nom_refl_co(t)
+        }
+        tc.deferred.truncate(base)
+    }
+    tc.u_type_defer_swapped(env, swapped, this, t)
+}
+
+/// Whether both types are the same constructor without arguments, as nearly all kinds are.
+priv fn Store.is_same_nullary(mut s: Store, a: Ty, b: Ty) -> bool {
+    if s.ty(a) is .ConApp { tc: c1, args: args1 } && s.ty(b) is .ConApp { tc: c2, args: args2 } {
+        return args1.len == 0 && args2.len == 0 && s.same_tycon(c1, c2)
+    }
+    false
+}
+
+/// `swapOverTyVars`: whether it is better to unify `tv2` with `tv1` than the other way round.
+pub fn Store.swap_over_ty_vars(s: Store, is_given: bool, tv1: Var, tv2: Var) -> bool {
+    let pri1 = s.lhs_priority(tv1)
+    let pri2 = s.lhs_priority(tv2)
+    if !is_given && pri1 == 0 && pri2 > 0 { return true }
+    if !is_given && pri2 == 0 && pri1 > 0 { return false }
+    let level1 = s.tc_ty_var_level(tv1)
+    let level2 = s.tc_ty_var_level(tv2)
+    if level1 != level2 { return level2 > level1 }
+    if pri1 != pri2 { return pri2 > pri1 }
+    s.has_system_name(tv2) && !s.has_system_name(tv1)
+}
+
+/// `isSystemName (varName v)`
+pub fn Store.has_system_name(s: Store, v: Var) -> bool { s.names.names[s.var_name(v).id.to_u64()].sort is .System }
+
+/// `lhsPriority`
+priv fn Store.lhs_priority(s: Store, tv: Var) -> u32 {
+    match s.meta_of(tv) {
+        .None => 0
+        .Some(m) => match m.info { .CycleBreaker => 0, .TyVarTv => 1, .Concrete { origin: _ } => 2, .Tau => 3, .RuntimeUnk => 4 }
+    }
+}
+
+// ---- May a variable stand for a type? ----
+
+/// `touchabilityAndShapeTest`
+pub fn Store.touchability_and_shape_test(mut s: Store, given_eq_level: u32, tv: Var, t: Ty) -> bool {
+    s.meta_of(tv) is .Some(m) && s.check_top_shape(m.info, t) && m.level >= given_eq_level
+}
+
+/// `checkTopShape`
+pub fn Store.check_top_shape(mut s: Store, info: MetaInfo, t: Ty) -> bool {
+    match info {
+        .TyVarTv => {
+            let tv = s.get_ty_var(t)
+            if tv.id == 0 { return false }
+            match s.meta_of(tv) { .Some(m) => m.info is .TyVarTv, .None => true }
+        }
+        .CycleBreaker => false
+        _ => true
+    }
+}
+
+/// What `simple_unify_check` knows about the left side.
+@derive(Copy)
+struct SimpleCheck { tv: Var, level: u32, concrete: bool, for_all_ok: bool, fam_ok: bool }
+
+/// `simpleUnifyCheck`: a quick test that is sure if it says yes.
+pub fn Store.simple_unify_check(mut s: Store, fam_ok: bool, tv: Var, t: Ty) -> bool {
+    let for_all_ok = s.meta_of(tv) is .Some(m) && m.info is .RuntimeUnk
+    s.simple_check(SimpleCheck { tv, level: s.tc_ty_var_level(tv), concrete: s.is_concrete_ty_var(tv), for_all_ok, fam_ok }, t)
+}
+
+priv fn Store.simple_check(mut s: Store, x: SimpleCheck, t: Ty) -> bool {
+    match s.ty(t) {
+        .Var { v } => {
+            if s.same_var(v, x.tv) || s.tc_ty_var_level(v) > x.level || x.concrete && !s.is_concrete_ty_var(v) { return false }
+            !s.occurs_or_hole(x.tv, fhc.exact.Map64 {}, s.var_type(v))
+        }
+        .Fun { af, mult, arg, res } => {
+            if !af.is_visible() && !x.for_all_ok { return false }
+            s.simple_check(x, mult) && s.simple_check(x, arg) && s.simple_check(x, res)
+        }
+        .ConApp { tc, args } => {
+            if x.concrete && !s.is_concrete_tycon(tc) || !s.is_tau_tycon(tc) || !x.fam_ok && !s.is_fam_free_tycon(tc) { return false }
+            for i in 0..args.len { if !s.simple_check(x, s.ty_at(args, i)) { return false } }
+            true
+        }
+        .App { fun, arg } => s.simple_check(x, fun) && s.simple_check(x, arg)
+        .ForAll { v, flag: _, body } => x.for_all_ok && s.simple_check(x, s.var_type(v)) && (s.same_var(v, x.tv) || s.simple_check(x, body))
+        .Cast { ty, co } => !s.occurs_or_hole_co(x.tv, fhc.exact.Map64 {}, co) && s.simple_check(x, ty)
+        .Coercion { co } => !s.occurs_or_hole_co(x.tv, fhc.exact.Map64 {}, co)
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => true
+    }
+}
+
+/// `mkOccFolders`, for types: whether the variable occurs in the type, also in kinds, or a coercion hole does.
+priv fn Store.occurs_or_hole(mut s: Store, tv: Var, bound: fhc.exact.Map64, t: Ty) -> bool {
+    if s.is_closed(t) { return false }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => false
+        .Var { v } => s.same_var(v, tv) && !s.in_set(bound, v) || s.occurs_or_hole(tv, bound, s.var_type(v))
+        .App { fun, arg } => s.occurs_or_hole(tv, bound, fun) || s.occurs_or_hole(tv, bound, arg)
+        .ConApp { tc: _, args } => {
+            for i in 0..args.len { if s.occurs_or_hole(tv, bound, s.ty_at(args, i)) { return true } }
+            false
+        }
+        .Fun { mult, arg, res, .. } => s.occurs_or_hole(tv, bound, mult) || s.occurs_or_hole(tv, bound, arg) || s.occurs_or_hole(tv, bound, res)
+        .ForAll { v, flag: _, body } => s.occurs_or_hole(tv, bound, s.var_type(v)) || s.occurs_or_hole(tv, s.add_to_set(bound, v), body)
+        .Cast { ty, co } => s.occurs_or_hole(tv, bound, ty) || s.occurs_or_hole_co(tv, bound, co)
+        .Coercion { co } => s.occurs_or_hole_co(tv, bound, co)
+    }
+}
+
+/// `mkOccFolders`, for coercions.
+priv fn Store.occurs_or_hole_co(mut s: Store, tv: Var, bound: fhc.exact.Map64, c: Co) -> bool {
+    if s.is_closed_co(c) { return false }
+    match s.co(c) {
+        .Missing => false
+        .Hole { .. } => true
+        .Refl { ty } => s.occurs_or_hole(tv, bound, ty)
+        .GRefl { role: _, ty, co } => s.occurs_or_hole(tv, bound, ty) || s.occurs_or_hole_co(tv, bound, co)
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => {
+            for i in 0..args.len { if s.occurs_or_hole_co(tv, bound, s.co_at(args, i)) { return true } }
+            false
+        }
+        .App { fun: a, arg: b } | .Trans { first: a, second: b } | .Inst { co: a, arg: b } => {
+            s.occurs_or_hole_co(tv, bound, a) || s.occurs_or_hole_co(tv, bound, b)
+        }
+        .ForAll { v, kind_co, body } => {
+            s.occurs_or_hole_co(tv, bound, kind_co) || s.occurs_or_hole(tv, bound, s.var_type(v)) || s.occurs_or_hole_co(tv, s.add_to_set(bound, v), body)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.occurs_or_hole_co(tv, bound, mult) || s.occurs_or_hole_co(tv, bound, arg) || s.occurs_or_hole_co(tv, bound, res)
+        }
+        .Var { v } => s.same_var(v, tv) || s.occurs_or_hole(tv, bound, s.var_type(v))
+        .Univ { prov, role: _, lhs, rhs } => {
+            let inner = match prov { .Phantom { co } | .ProofIrrel { co } => co, _ => Co {} }
+            if inner.id != 0 && s.occurs_or_hole_co(tv, bound, inner) { return true }
+            s.occurs_or_hole(tv, bound, lhs) || s.occurs_or_hole(tv, bound, rhs)
+        }
+        .Sym { co } | .Kind { co } | .Sub { co } | .Sel { sel: _, co } | .LR { left: _, co } => s.occurs_or_hole_co(tv, bound, co)
+    }
+}
+
+// ---- The full check of an equality's right side ----
+
+/// `TyEqFlags`
+@derive(Copy)
+pub struct TyEqFlags {
+    /// `tef_foralls`: `forall`s are allowed.
+    pub for_alls: bool = false
+    pub lhs: CanEqLhs
+    pub unifying: Unifying = .No
+    pub fam_app: FamAppCheck
+    /// The problem to note if the left side occurs on the right: a `CTE_` bit.
+    pub occurs: u32
+}
+
+/// `AreUnifying`: the kind and the level of the variable on the left.
+@derive(Copy)
+pub enum Unifying { No, Yes { info: MetaInfo, level: u32, check: LevelCheck } }
+
+/// `LevelCheck`
+@derive(Copy, Eq)
+pub enum LevelCheck { None, Check, Promote }
+
+/// `TyEqFamApp`: what to do with a type family application on the right. GHC's two functions for `TEFA_Break` are here:
+/// `BreakWanted` makes a variable for it and a wanted equality with evidence like `ev`'s, `BreakGiven` a cycle breaker variable.
+@derive(Copy)
+pub enum FamAppCheck { Fail, Recurse, BreakWanted { ev: Ev }, BreakGiven }
+
+/// `PuResult a Reduction`. The new constraints are in `Tc.deferred`, and pairs of a cycle breaker variable and the type it stands for in
+/// `Tc.cycle_breakers`; if there is a problem, the caller must cut both back to the lengths they had.
+@derive(Copy)
+pub struct RhsCheck { pub problem: CheckResult, pub redn: Redn }
+
+/// A cycle breaker variable, and the type family application it stands for.
+@derive(Copy)
+pub struct CycleBreaker { pub tv: Var, pub ty: Ty }
+
+priv fn problem(bit: u32) -> RhsCheck { RhsCheck { problem: CheckResult { bits: bit }, redn: Redn { co: Co {}, ty: Ty {} } } }
+
+/// `okCheckRefl`
+priv fn Tc.ok_refl(mut tc: Tc, t: Ty) -> RhsCheck { RhsCheck { problem: CheckResult {}, redn: tc.s.mk_refl_redn(.Nominal, t) } }
+
+/// `famAppArgFlags`: the flags for the arguments of a type family application.
+pub fn TyEqFlags.for_fam_app_args(x: TyEqFlags) -> TyEqFlags {
+    let y = x
+    y.fam_app = .Recurse
+    if x.unifying is .Yes { info, level, check: .Promote } { y.unifying = .Yes { info, level, check: .Check } }
+    y.occurs = CTE_SOLUBLE_OCCURS
+    y
+}
+
+/// `checkTyEqRhs`
+pub fn Tc.check_ty_eq_rhs(mut tc: Tc, x: TyEqFlags, t: Ty) -> RhsCheck {
+    match tc.s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => tc.ok_refl(t)
+        .ConApp { tc: con, args } => tc.check_ty_con_app(x, t, con, args)
+        .Var { v } => tc.check_ty_var(x, v)
+        .Fun { af, mult, arg, res } => {
+            if !af.is_visible() && !x.for_alls { return problem(CTE_IMPREDICATIVE) }
+            let m = tc.check_ty_eq_rhs(x, mult)
+            let a = tc.check_ty_eq_rhs(x, arg)
+            let r = tc.check_ty_eq_rhs(x, res)
+            let all = m.problem.and(a.problem).and(r.problem)
+            if !all.is_ok() { return problem(all.bits) }
+            RhsCheck { problem: all, redn: tc.s.mk_fun_redn(.Nominal, af, m.redn, a.redn, r.redn) }
+        }
+        .App { fun, arg } => {
+            let f = tc.check_ty_eq_rhs(x, fun)
+            let a = tc.check_ty_eq_rhs(x, arg)
+            let all = f.problem.and(a.problem)
+            if !all.is_ok() { return problem(all.bits) }
+            RhsCheck { problem: all, redn: tc.s.mk_app_redn(f.redn, a.redn) }
+        }
+        .Cast { ty, co } => {
+            let inner = tc.check_ty_eq_rhs(x, ty)
+            let all = tc.check_co(x, co).and(inner.problem)
+            if !all.is_ok() { return problem(all.bits) }
+            RhsCheck { problem: all, redn: tc.s.mk_cast_redn1(.Nominal, ty, co, inner.redn) }
+        }
+        .Coercion { co } => {
+            let found = tc.check_co(x, co)
+            if !found.is_ok() { return problem(found.bits) }
+            RhsCheck { problem: found, redn: tc.s.mk_refl_co_redn(.Nominal, co) }
+        }
+        .ForAll { .. } => if x.for_alls { tc.ok_refl(t) } else { problem(CTE_IMPREDICATIVE) }
+    }
+}
+
+/// `checkCo`
+priv fn Tc.check_co(mut tc: Tc, x: TyEqFlags, co: Co) -> CheckResult {
+    if x.lhs is .TyVar { tv } {
+        if tc.s.has_coercion_hole_co(co) { return CheckResult { bits: CTE_COERCION_HOLE } }
+        let vs = tc.s.ty_co_vars_of_co(co)
+        if x.unifying is .Yes { info: _, level, check: .Promote } { return tc.check_promote_free_vars(x.occurs, tv, level, vs) }
+        if tc.s.in_set(vs, tv) { return CheckResult { bits: x.occurs } }
+    }
+    CheckResult {}
+}
+
+/// `checkTyConApp`
+priv fn Tc.check_ty_con_app(mut tc: Tc, x: TyEqFlags, t: Ty, con: TyCon, args: Tys) -> RhsCheck {
+    if tc.s.is_type_family_tycon(con) {
+        let arity = tc.s.tycon_arity(con)
+        if args.len == arity { return tc.check_fam_app(x, t, con, args) }
+        let own = args.take(arity)
+        let fun = tc.check_fam_app(x, tc.s.mk_ty_con_app(con, own), con, own)
+        let (found, rest) = tc.check_each(x, args.drop(arity))
+        let all = fun.problem.and(found)
+        if !all.is_ok() { return problem(all.bits) }
+        return RhsCheck { problem: all, redn: tc.s.mk_app_redns(fun.redn, rest) }
+    }
+    let seen = tc.s.rewriter_view(t)
+    if seen.id != 0 { return tc.check_ty_eq_rhs(x, seen) }
+    if !tc.s.is_tau_tycon(con) && !x.for_alls { return problem(CTE_IMPREDICATIVE) }
+    if x.unifying is .Yes { info: .Concrete { origin: _ }, .. } && !tc.s.is_concrete_tycon(con) { return problem(CTE_CONCRETE) }
+    tc.recurse_into_ty_con_app(x, con, args)
+}
+
+/// `mapCheck (checkTyEqRhs flags)`
+priv fn Tc.check_each(mut tc: Tc, x: TyEqFlags, args: Tys) -> (CheckResult, Redns) {
+    let all = CheckResult {}
+    let redns: Vec<Redn> = []
+    for i in 0..args.len {
+        let one = tc.check_ty_eq_rhs(x, tc.s.ty_at(args, i))
+        all = all.and(one.problem)
+        redns.push(one.redn)
+    }
+    if !all.is_ok() { return (all, Redns { cos: Cos {}, tys: Tys {} }) }
+    (all, tc.s.unzip_redns(redns[..]))
+}
+
+/// `recurseIntoTyConApp`
+pub fn Tc.recurse_into_ty_con_app(mut tc: Tc, x: TyEqFlags, con: TyCon, args: Tys) -> RhsCheck {
+    let (found, redns) = tc.check_each(x, args)
+    if !found.is_ok() { return problem(found.bits) }
+    RhsCheck { problem: found, redn: tc.s.mk_ty_con_app_redn(.Nominal, con, redns) }
+}
+
+/// `checkFamApp`
+priv fn Tc.check_fam_app(mut tc: Tc, x: TyEqFlags, t: Ty, con: TyCon, args: Tys) -> RhsCheck {
+    if x.fam_app is .Fail { return problem(CTE_TYPE_FAMILY) }
+    if x.lhs is .TyFam { tc: lhs_con, args: lhs_args } && tc.s.tc_eq_ty_con_apps(lhs_con, lhs_args, con, args) {
+        return if x.fam_app is .Recurse { problem(x.occurs) } else { tc.break_fam_app(x, t) }
+    }
+    if x.unifying is .Yes { info: .Concrete { origin: _ }, .. } {
+        return if x.fam_app is .Recurse { problem(CTE_CONCRETE) } else { tc.break_fam_app(x, t) }
+    }
+    let cts = tc.deferred.len()
+    let breakers = tc.cycle_breakers.len()
+    let inner = tc.recurse_into_ty_con_app(x.for_fam_app_args(), con, args)
+    if inner.problem.is_ok() || x.fam_app is .Recurse { return inner }
+    tc.deferred.truncate(cts)
+    tc.cycle_breakers.truncate(breakers)
+    tc.break_fam_app(x, t)
+}
+
+/// `break_wanted` and `break_given` of GHC.Tc.Solver.Monad.
+priv fn Tc.break_fam_app(mut tc: Tc, x: TyEqFlags, t: Ty) -> RhsCheck {
+    let kind = tc.s.type_kind(t)
+    match x.fam_app {
+        .BreakWanted { ev } => {
+            if x.unifying is .Yes { info, level, check: _ } && x.lhs is .TyVar { tv } {
+                let found = tc.check_promote_free_vars(CTE_INSOLUBLE_OCCURS, tv, level, tc.s.ty_co_vars_of_type(kind))
+                if !found.is_ok() { return problem(found.bits) }
+                let new = match info {
+                    .Concrete { origin } => tc.new_concrete_ty_var_ty_at_level(Frr { id: origin }, level, kind)
+                    _ => tc.new_meta_ty_var_ty_at_level(level, kind)
+                }
+                let pred = tc.s.mk_prim_eq_pred_role(.Nominal, t, new)
+                let hole = tc.new_vanilla_coercion_hole(pred)
+                let e = tc.add_ev(EvData { pred, dest: .Hole { hole }, loc: tc.cycle_breaker_loc(ev), rewriters: tc.ev(ev).rewriters })
+                tc.deferred.push(tc.mk_non_canonical(e))
+                return RhsCheck { problem: found, redn: Redn { co: tc.s.add_co(.Hole { hole }), ty: new } }
+            }
+            tc.s.panic("break_wanted")
+            tc.ok_refl(t)
+        }
+        _ => {
+            let tv = tc.new_cycle_breaker_ty_var(kind)
+            tc.cycle_breakers.push(CycleBreaker { tv, ty: t })
+            tc.ok_refl(tc.s.mk_ty_var_ty(tv))
+        }
+    }
+}
+
+/// `updateCtLocOrigin (ctEvLoc ev) CycleBreakerOrigin`
+pub fn Tc.cycle_breaker_loc(mut tc: Tc, ev: Ev) -> Loc {
+    let loc = tc.ev(ev).loc
+    tc.set_loc_origin(loc, tc.add_origin(.CycleBreaker { origin: tc.loc(loc).origin }))
+}
+
+/// `checkTyVar`
+priv fn Tc.check_ty_var(mut tc: Tc, x: TyEqFlags, occ: Var) -> RhsCheck {
+    let ok = tc.s.mk_ty_var_ty(occ)
+    if x.lhs is .TyVar { tv } {
+        if x.unifying is .Yes { info, level, check } {
+            if tc.s.filled_meta(occ).id != 0 { return tc.ok_refl(ok) }
+            if info is .Concrete { origin: _ } && !tc.s.is_concrete_ty_var(occ) {
+                let can = tc.s.meta_of(occ) is .Some(m) && m.info is .Concrete { origin: _ } | .Tau
+                return if can { tc.promote_occ(x.occurs, tv, info, level, occ) } else { problem(CTE_CONCRETE) }
+            }
+            if tc.s.tc_ty_var_level(occ) > level {
+                if check == .None { tc.s.panic("check_unif") }
+                if check == .Check || tc.s.is_skolem_ty_var(occ) { return problem(CTE_SKOLEM_ESCAPE) }
+                return tc.promote_occ(x.occurs, tv, info, level, occ)
+            }
+        }
+        if tc.s.same_var(tv, occ) || tc.s.occurs_or_hole(tv, fhc.exact.Map64 {}, tc.s.var_type(occ)) { return problem(x.occurs) }
+    }
+    tc.ok_refl(ok)
+}
+
+/// `promote` of `checkTyVar`
+priv fn Tc.promote_occ(mut tc: Tc, occurs: u32, tv: Var, info: MetaInfo, level: u32, occ: Var) -> RhsCheck {
+    if tc.s.meta_of(occ) is .Some(m) {
+        let found = tc.check_promote_free_vars(occurs, tv, level, tc.s.ty_co_vars_of_type(tc.s.var_type(occ)))
+        if !found.is_ok() { return problem(found.bits) }
+        let new_info = if info is .Concrete { origin: _ } { info } else { m.info }
+        return tc.ok_refl(tc.promote_to(new_info, std.num.min(level, m.level), occ))
+    }
+    tc.s.panic("promote")
+    problem(CTE_SKOLEM_ESCAPE)
+}
+
+/// `checkPromoteFreeVars`: variables that are too deep move to `level`.
+pub fn Tc.check_promote_free_vars(mut tc: Tc, occurs: u32, tv: Var, level: u32, vs: fhc.exact.Map64) -> CheckResult {
+    let l = tc.s.set_items(vs)
+    let all = CheckResult {}
+    for i in 0..l.len {
+        let v = tc.s.var_at(l, i)
+        if tc.s.is_co_var(v) { continue }
+        if tc.s.same_var(v, tv) {
+            all = all.and(CheckResult { bits: occurs })
+        } else if tc.s.tc_ty_var_level(v) > level {
+            if tc.s.is_meta_ty_var(v) { let _ = tc.promote_to(.Tau, level, v) } else { all = all.and(CheckResult { bits: CTE_SKOLEM_ESCAPE }) }
+        }
+    }
+    all
+}
+
+/// `promote_meta_tyvar`
+priv fn Tc.promote_to(mut tc: Tc, info: MetaInfo, level: u32, tv: Var) -> Ty {
+    let filled = tc.s.filled_meta(tv)
+    if filled.id != 0 { return filled }
+    let new = tc.s.mk_ty_var_ty(tc.clone_meta_ty_var_with_info(info, level, tv))
+    tc.s.write_meta_ty_var(tv, new)
+    new
+}

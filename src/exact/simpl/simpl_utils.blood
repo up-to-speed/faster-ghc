@@ -1,0 +1,613 @@
+/// What the simplifier does with one binding, one lambda or one `case` once their parts are simplified.
+///
+/// Ported from GHC.Core.Opt.Simplify.Utils, and from GHC.Core.Opt.Simplify.Iteration what makes right sides and arguments trivial.
+namespace fhc.exact.core
+
+/// `BindContext`: `k` is what follows the body of a join point.
+@derive(Copy)
+enum BindContext { Let { top: bool, rec: bool }, Join { rec: bool, k: u32 } }
+
+/// `isTopLevel . bindContextLevel`
+fn BindContext.is_top(c: BindContext) -> bool { c is .Let { top: true, .. } }
+
+/// `bindContextRec`
+fn BindContext.is_rec(c: BindContext) -> bool { match c { .Let { rec, .. } | .Join { rec, .. } => rec } }
+
+// ---- Phases ----
+
+/// `updModeForStableUnfoldings`
+fn SimplMode.for_stable_unfolding(m: SimplMode, act: Activation) -> SimplMode {
+    SimplMode { phase: act.phase(), eta_expand: false, inline: true, ..m }
+}
+
+/// `phaseFromActivation`
+priv fn Activation.phase(act: Activation) -> Phase { match act { .ActiveAfter { n, .. } => .Phase { n }, _ => .Initial } }
+
+/// `updModeForRules`
+fn SimplMode.for_rules(m: SimplMode) -> SimplMode { SimplMode { phase: .Initial, inline: false, rules: false, cast_swizzle: false, eta_expand: false, ..m } }
+
+/// `activeUnfolding`
+fn Store.active_unfolding(mut s: Store, m: SimplMode, v: Var) -> bool {
+    if m.inline && m.phase.is_active(s.id_activation(v)) { return true }
+    s.is_compulsory_at(s.id_info(v).unfolding)
+}
+
+/// `getUnfoldingInRuleMatch`
+fn SimplEnv.for_matching(env: SimplEnv) -> InScopeEnv { InScopeEnv { in_scope: Scope.of(env.in_scope), phase: .Some(env.mode.phase) } }
+
+// ---- Inlining without a look at the size ----
+
+/// `isExitJoinId`
+fn Store.is_exit_join_id(s: Store, v: Var) -> bool { s.is_join_id(v) && s.id_occ(v) is .One { in_lam: true, .. } }
+
+/// `preInlineUnconditionally`: the environment in which `v` stands for its right side.
+fn Simplifier.pre_inline(mut z: Simplifier, mut s: Store, env: SimplEnv, top: bool, v: Var, rhs: Expr, rhs_env: SimplEnv) -> Option<SimplEnv> {
+    let once = match s.id_occ(v) {
+        .Dead => true
+        .One { branches: 1, in_lam: false, .. } => !top || !(env.mode.phase is .Final)
+        .One { branches: 1, in_lam: true, interesting: true, .. } => s.can_inline_in_lam(rhs)
+        _ => false
+    }
+    if !once || !env.mode.pre_inline { return .None }
+    let pragma = s.id_inline_pragma(v)
+    if !env.mode.phase.is_active(pragma.act) || top && s.is_dead_end_id(v) || s.is_co_var(v) || s.is_exit_join_id(v) { return .None }
+    let e = rhs
+    if s.is_stable_at(s.id_info(v).unfolding) {
+        if pragma.spec is .Inline { return .None }
+        e = s.unfolding_template(s.id_unfolding(v))
+        if e.id == 0 { return .None }
+    }
+    .Some(z.extend_ids(mut s, env, v, .ContEx { tvs: rhs_env.tvs, cvs: rhs_env.cvs, ids: rhs_env.ids, e }))
+}
+
+/// `canInlineInLam`
+priv fn Store.can_inline_in_lam(s: Store, from: Expr) -> bool {
+    let e = from
+    while true { match s.expr(e) {
+        .Lit { .. } => return true
+        .Lam { v, body } => {
+            if s.is_id(v) { return true }
+            e = body
+        }
+        .Tick { tick, e: x } => {
+            if tickish_is_code(tick) { return false }
+            e = x
+        }
+        _ => return false
+    } }
+    false
+}
+
+/// `postInlineUnconditionally`
+fn Store.post_inline(mut s: Store, env: SimplEnv, c: BindContext, v: Var, occ: Occ, rhs: Expr) -> bool {
+    let info = s.id_info(v)
+    let in_final = env.mode.phase is .Final
+    if !env.mode.phase.is_active(s.inlines[info.inline.to_u64()].act) || occ is .LoopBreaker { .. } || c.is_top() || s.is_stable_at(info.unfolding) { return false }
+    if s.expr_is_trivial(rhs) { return true }
+    if c is .Join { .. } && !in_final { return false }
+    match occ {
+        .One { in_lam, interesting, branches, .. } => {
+            if branches >= 100 || in_lam && !interesting { return false }
+            let u = s.id_unfolding(v)
+            small_enough_to_inline(u) && (!in_lam || is_cheap_unfolding(u))
+        }
+        .Dead => true
+        _ => false
+    }
+}
+
+/// `smallEnoughToInline`
+priv fn small_enough_to_inline(u: Unfolding) -> bool {
+    match u { .Core { guidance, .. } => match guidance { .IfGoodArgs { size, .. } => size.to_i32() <= USE_THRESHOLD, .When { .. } => true, .Never => false }, _ => false }
+}
+
+// ---- Lambdas ----
+
+/// `rebuildLam`
+fn Simplifier.rebuild_lam(mut z: Simplifier, mut s: Store, env: SimplEnv, vars: Vars, body: Expr, k: u32) -> Expr {
+    if vars.len == 0 { return body }
+    if env.mode.eta_reduce {
+        let reduced = s.try_eta_reduce(env.rec_ids, s.vars_of(vars).to_vec(), body, z.cont_eval_context(mut s, k))
+        if reduced.id != 0 {
+            z.ticks += 1
+            return reduced
+        }
+    }
+    let any = false
+    for i in 0..vars.len { if s.is_id(s.var_at(vars, i)) { any = true } }
+    if any && env.mode.eta_expand && !z.cont_is_rhs(k) { if s.expr_eta_expand_arity(body, env.mode.dicts_cheap) is .Some(at) {
+        z.ticks += 1
+        return s.simpl_lams(env, vars, s.eta_expand_at(Scope.of(env.in_scope), at, body))
+    } }
+    s.simpl_lams(env, vars, body)
+}
+
+/// `mk_lams`: moves casts outwards.
+priv fn Store.simpl_lams(mut s: Store, env: SimplEnv, vars: Vars, from: Expr) -> Expr {
+    let all = s.vars_of(vars).to_vec()
+    let body = from
+    // The casts, and how many binders each one is under; the outermost first.
+    let casts: Vec<(Co, u64)> = []
+    while true { match s.expr(body) {
+        .Lam { v, body: inner } => {
+            all.push(v)
+            body = inner
+        }
+        .Cast { e, co } if env.mode.cast_swizzle => {
+            let free = fhc.exact.Map64 {}
+            let bad = false
+            let known = false
+            for v in all { if s.is_co_var(v) {
+                if !known { free = s.ty_co_vars_of_co(co) }
+                known = true
+                if s.in_set(free, v) { bad = true }
+            } }
+            if bad { break }
+            casts.push((co, all.len()))
+            body = e
+        }
+        _ => break
+    } }
+    let e = s.mk_lams_of(all, body)
+    casts.reverse()
+    for (co, n) in casts { e = s.mk_cast(e, s.mk_pi_cos(.Representational, s.add_vars(all[0..n]), co)) }
+    e
+}
+
+/// `tryEtaExpandRhs`
+fn Simplifier.try_eta_expand_rhs(mut z: Simplifier, mut s: Store, env: SimplEnv, rec: bool, v: Var, rhs: Expr) -> (ArityType, Expr) {
+    let (expand, at) = s.find_rhs_arity(rec, v, rhs, env.mode.dicts_cheap)
+    if !expand || !env.mode.eta_expand || !s.want_eta_expansion(rhs) { return (at, rhs) }
+    z.ticks += 1
+    (at, s.eta_expand_at(Scope.of(env.in_scope), at, rhs))
+}
+
+/// `wantEtaExpansion`
+priv fn Store.want_eta_expansion(s: Store, from: Expr) -> bool {
+    let e = from
+    while true { match s.expr(e) {
+        .Cast { e: x, .. } | .Tick { e: x, .. } | .App { fun: x, .. } => e = x
+        .Lam { v, body } => {
+            if !s.is_ty_var(v) { return true }
+            e = body
+        }
+        .Var { .. } | .Lit { .. } => return false
+        _ => return true
+    } }
+    true
+}
+
+// ---- What is known about a new binder ----
+
+/// `mkLetUnfolding`, made when somebody looks at it.
+fn Store.let_unfolding(mut s: Store, top: bool, v: Var, rhs: Expr) -> u32 { s.add_unfolding(.Later { of: .Rhs { top, bottoming: s.is_dead_end_id(v), e: rhs } }) }
+
+/// `addLetBndrInfo`
+fn Store.add_let_bndr_info(mut s: Store, v: Var, at: ArityType, unfolding: u32) -> Var {
+    let info = s.id_info(v)
+    info.arity = at.arity()
+    info.unfolding = unfolding
+    if info.demand != 0 && is_evald_unfolding(s.unfolding(unfolding)) { info.demand = 0 }
+    if s.bot_sigs(at) is .Some((_, sig, cpr)) {
+        info.dmd_sig = sig
+        info.cpr = cpr
+    }
+    s.set_id_info(v, info)
+}
+
+/// `simplLetUnfolding`
+fn Simplifier.simpl_let_unfolding(mut z: Simplifier, mut s: Store, env: SimplEnv, c: BindContext, v: Var, rhs: Expr, ty: Ty, at: ArityType) -> u32 {
+    let old = s.id_info(v).unfolding
+    if s.is_stable_at(old) { return z.stable_unfolding(mut s, env, c, v, ty, at, old) }
+    if s.is_exit_join_id(v) { 0 } else { s.let_unfolding(c.is_top(), v, rhs) }
+}
+
+/// `simplStableUnfolding`
+priv fn Simplifier.stable_unfolding(mut z: Simplifier, mut s: Store, from: SimplEnv, c: BindContext, v: Var, ty: Ty, at: ArityType, old: u32) -> u32 {
+    let env = SimplEnv { mode: from.mode.for_stable_unfolding(s.id_activation(v)), ..from }
+    match s.unfolding(old) {
+        .DFun { binders, con, args } => {
+            let (inner, new) = z.binders(mut s, env, s.vars_of(binders).to_vec())
+            let out: Vec<Expr> = []
+            for i in 0..args.len { out.push(z.expr(mut s, inner, Expr { id: s.words[(args.from + i).to_u64()] })) }
+            s.add_unfolding(s.mk_dfun_unfolding(s.add_vars(new), con, out))
+        }
+        .Core { template, source, guidance, .. } => {
+            let e = match c {
+                .Join { k, .. } => z.join_rhs(mut s, env, v, template, k)
+                .Let { rec, .. } => {
+                    let k = z.rhs_stop(mut s, z.ready_ty(ty), rec, 0)
+                    let new = z.expr_c(mut s, env, template, k)
+                    // `eta_expand`, which the mode outside decides.
+                    if from.mode.eta_expand && s.expr_arity(new) < at.arity() && s.want_eta_expansion(new) { s.eta_expand_at(Scope.of(env.in_scope), at, new) } else { new }
+                }
+            }
+            match guidance {
+                .When { arity, unsat_ok, boring_ok } => {
+                    let boring = boring_ok || s.inline_boring_ok(e)
+                    s.add_unfolding(s.mk_core_unfolding(source, c.is_top(), e, .None, .When { arity, unsat_ok, boring_ok: boring }))
+                }
+                _ => s.add_unfolding(s.mk_unfolding(source, c.is_top(), s.is_dead_end_id(v), e, .None))
+            }
+        }
+        _ => old
+    }
+}
+
+// ---- Naming arguments ----
+
+/// What `Simplifier.name_arguments` does next.
+@derive(Copy)
+priv enum AnfStep {
+    /// `makeTrivial`
+    Trivial { demand: u32, e: Expr }
+    /// `prepareRhs`
+    Prepare { e: Expr }
+    Done { e: Expr }
+}
+
+/// Where it goes on with the expression that is done.
+@derive(Copy)
+priv enum AnfFrame {
+    /// `anfise`: the nodes of an application whose function is done are those from `base` on, the innermost one last. `before` are the
+    /// floats that aren't its own.
+    Spine { base: u64, before: LetFloats }
+    /// The argument of `fun` is done.
+    Arg { base: u64, before: LetFloats, fun: Expr, was: Expr }
+    Cast { co: Co, was: Expr }
+    /// Bind it to a new variable.
+    Name { demand: u32, ty: Ty }
+}
+
+/// `prepareRhs`: names the arguments of a constructor application or the like.
+fn Simplifier.prepare_rhs(mut z: Simplifier, mut s: Store, env: SimplEnv, top: bool, occ: Str, e: Expr) -> (LetFloats, Expr) { z.name_arguments(mut s, env, top, occ, .Prepare { e }) }
+
+/// `makeTrivial`: names an expression unless it is trivial.
+fn Simplifier.make_trivial(mut z: Simplifier, mut s: Store, env: SimplEnv, top: bool, demand: u32, occ: Str, e: Expr) -> (LetFloats, Expr) {
+    if s.expr_is_trivial(e) { return (LetFloats {}, e) }
+    z.name_arguments(mut s, env, top, occ, .Trivial { demand, e })
+}
+
+/// `prepareRhs` and `makeTrivial`, which call each other as deep as a list literal is long.
+priv fn Simplifier.name_arguments(mut z: Simplifier, mut s: Store, env: SimplEnv, top: bool, occ: Str, from: AnfStep) -> (LetFloats, Expr) {
+    let floats = LetFloats {}
+    let frames: Vec<AnfFrame> = []
+    let nodes: Vec<Expr> = []
+    let step = from
+    while true { match step {
+        .Trivial { demand, e } => {
+            if s.expr_is_trivial(e) {
+                step = .Done { e }
+                continue
+            }
+            let ty = s.expr_type(e)
+            // `bindingOk`
+            if top && !s.expr_is_top_level_bindable(e, ty) {
+                step = .Done { e }
+                continue
+            }
+            if s.expr(e) is .Cast { e: x, co } {
+                frames.push(.Cast { co, was: e })
+                step = .Trivial { demand, e: x }
+                continue
+            }
+            frames.push(.Name { demand, ty })
+            step = .Prepare { e }
+        }
+        .Prepare { e } => {
+            let base = nodes.len()
+            let x = e
+            let n = 0u32
+            // Whether `anfise` doesn't go further than `inside`.
+            let stop = false
+            let inside = e
+            let expandable = false
+            while true { match s.expr(x) {
+                .App { fun, arg } => {
+                    if !s.is_type_arg(arg) { n += 1 }
+                    if !stop { nodes.push(x) }
+                    x = fun
+                }
+                .Cast { e: inner, .. } => {
+                    if !stop { nodes.push(x) }
+                    x = inner
+                }
+                .Tick { tick, e: inner } => {
+                    if !stop && !tickish_no_scope(tick) && tickish_counts(tick) && !tickish_can_split(tick) {
+                        stop = true
+                        inside = x
+                    }
+                    if !stop { nodes.push(x) }
+                    x = inner
+                }
+                .Var { v } => {
+                    expandable = s.is_expandable_app(v, n)
+                    break
+                }
+                _ => break
+            } }
+            if expandable && nodes.len() > base {
+                frames.push(.Spine { base, before: floats })
+                floats = LetFloats {}
+                step = .Done { e: if stop { inside } else { x } }
+            } else {
+                nodes.truncate(base)
+                step = .Done { e }
+            }
+        }
+        .Done { e } => {
+            let f = frames.pop() catch { _ => return (floats, e) }
+            match f {
+                .Spine { base, before } => {
+                    let x = e
+                    while nodes.len() > base {
+                        let node = nodes.pop() catch { _ => break }
+                        match s.expr(node) {
+                            .App { fun, arg } => {
+                                if s.is_type_arg(arg) {
+                                    if fun == x { x = node } else { x = s.add_expr(.App { fun: x, arg }) }
+                                    continue
+                                }
+                                frames.push(.Arg { base, before, fun: x, was: node })
+                                step = .Trivial { demand: 0, e: arg }
+                                break
+                            }
+                            .Cast { e: inner, co } => if inner == x { x = node } else { x = s.add_expr(.Cast { e: x, co }) }
+                            .Tick { tick, e: inner } => {
+                                if !tickish_no_scope(tick) && floats.binds != 0 { floats.binds = z.tick_floats(mut s, floats.binds, mk_no_count(tick)) }
+                                if inner == x { x = node } else { x = s.add_expr(.Tick { tick, e: x }) }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if step is .Done { .. } {
+                        floats = z.add_let_flts(before, floats)
+                        step = .Done { e: x }
+                    }
+                }
+                .Arg { base, before, fun, was } => {
+                    let new = was
+                    if s.expr(was) is .App { fun: old_fun, arg } { if old_fun != fun || arg != e { new = s.add_expr(.App { fun, arg: e }) } }
+                    if nodes.len() > base { frames.push(.Spine { base, before }) } else { floats = z.add_let_flts(before, floats) }
+                    step = .Done { e: new }
+                }
+                .Cast { co, was } => {
+                    let new = was
+                    if s.expr(was) is .Cast { e: old, .. } { if old != e { new = s.add_expr(.Cast { e, co }) } }
+                    step = .Done { e: new }
+                }
+                .Name { demand, ty } => {
+                    let unique = s.uniques.next('s')
+                    let v = s.mk_local_id(s.mk_system_name(unique, .Var, occ), s.wired.many_ty, ty)
+                    if demand != 0 { v = s.set_id_demand(v, demand) }
+                    let (at, rhs) = z.try_eta_expand_rhs(mut s, env, false, v, e)
+                    let named = s.add_let_bndr_info(v, at, s.let_unfolding(top, v, rhs))
+                    let bind = s.non_rec(named, rhs)
+                    let one = z.unit_let_float(mut s, bind)
+                    floats = z.add_let_flts(floats, one)
+                    step = .Done { e: s.mk_var(named) }
+                }
+            }
+        }
+    } }
+    (floats, Expr {})
+}
+
+/// `getOccFS`
+fn Store.occ_text(s: Store, v: Var) -> Str { s.field_label(s.var_name(v)) }
+
+/// `prepareBinding`: names the arguments of a right side and decides whether its floats leave it.
+fn Simplifier.prepare_binding(mut z: Simplifier, mut s: Store, env: SimplEnv, top: bool, rec: bool, strict: bool, v: Var, floats: SimplFloats, rhs: Expr) -> (SimplFloats, Expr) {
+    // `wrapJoinFloatsX`
+    let inner = z.wrap_joins(mut s, floats.joins, rhs)
+    let lets = SimplFloats { joins: 0, ..floats }
+    let (named, new) = z.prepare_rhs(mut s, env.within(floats.in_scope), top, s.occ_text(v), inner)
+    let all = if named.binds == 0 { lets } else { z.add_let_floats(mut s, lets, named) }
+    if s.do_float_from_rhs(env.mode.float_enable, top, rec, strict, all, new) {
+        z.ticks += 1
+        return (all, new)
+    }
+    (env.no_floats(), z.wrap_floats(mut s, lets, inner))
+}
+
+// ---- Floats out of type lambdas ----
+
+/// `abstractFloats`
+fn Simplifier.abstract_floats(mut z: Simplifier, mut s: Store, top: bool, tvs: Vars, floats: SimplFloats, body: Expr) -> (Vec<Bind>, Expr) {
+    let u = Subst { in_scope: Scope.of(floats.in_scope) }
+    let out: Vec<Bind> = []
+    for b in z.binds_of(floats.lets.binds) {
+        if !b.rec {
+            let p = s.pairs[b.pairs.from.to_u64()]
+            let rhs = s.subst_expr(u, p.rhs)
+            let here = s.abstracted(tvs, s.type_vars_in(rhs, fhc.exact.Map64 {}))
+            let (v, app) = s.mk_poly_id(here, p.v)
+            u = s.extend_id_subst(u, p.v, app)
+            let new = s.mk_poly_pair(top, v, here, rhs)
+            out.push(s.non_rec(new.v, new.rhs))
+            continue
+        }
+        let pairs = s.pairs_of(b)
+        let free = fhc.exact.Map64 {}
+        for p in pairs {
+            free = s.maps.plus(free, s.ty_co_vars_of_type(s.var_type(p.v)))
+            // `get_rec_rhs_tvs`
+            for v in s.set_vars(s.expr_free_vars(p.rhs)) {
+                if s.is_ty_var(v) { free = s.add_to_set(free, v) } else if !s.is_co_var(v) {
+                    let app = s.lookup_id_subst_maybe(u, v)
+                    if app.id != 0 { free = s.type_vars_in(app, free) }
+                }
+            }
+        }
+        let here = s.abstracted(tvs, free)
+        let ids: Vec<Var> = []
+        for p in pairs {
+            let (v, app) = s.mk_poly_id(here, p.v)
+            ids.push(v)
+            u = s.extend_id_subst(u, p.v, app)
+        }
+        let new: Vec<Pair> = []
+        for i in 0..pairs.len() { new.push(s.mk_poly_pair(top, ids[i], here, s.subst_expr(u, pairs[i].rhs))) }
+        out.push(s.rec(new))
+    }
+    (move out, s.subst_expr(u, body))
+}
+
+/// The variables of a set.
+priv fn Store.set_vars(mut s: Store, set: fhc.exact.Map64) -> Vec<Var> { s.vars_of(s.set_items(set)).to_vec() }
+
+/// `exprSomeFreeVars isTyVar`, and those in `more`.
+priv fn Store.type_vars_in(mut s: Store, e: Expr, more: fhc.exact.Map64) -> fhc.exact.Map64 {
+    let out = more
+    for v in s.set_vars(s.expr_free_vars(e)) { if s.is_ty_var(v) { out = s.add_to_set(out, v) } }
+    out
+}
+
+/// `choose_tvs`
+priv fn Store.abstracted(mut s: Store, tvs: Vars, free: fhc.exact.Map64) -> Vars {
+    let all = s.close_over_kinds(free)
+    let out: Vec<Var> = []
+    for v in s.vars_of(tvs).to_vec() { if s.in_set(all, v) { out.push(v) } }
+    s.add_vars(out)
+}
+
+/// `mk_poly1`
+priv fn Store.mk_poly_id(mut s: Store, tvs: Vars, v: Var) -> (Var, Expr) {
+    let name = s.names.names[s.var_name(v).id.to_u64()]
+    name.unique = s.uniques.next('s')
+    let ty = s.mk_flagged_for_all_tys(tvs, .Inferred, s.var_type(v))
+    let new = s.mk_local_id(NameId { id: s.names.add(name) }, s.id_mult(v), ty)
+    let poly = s.transfer_poly_id_info(v, s.vars_of(tvs).to_vec(), new)
+    (poly, s.mk_ty_apps(s.mk_var(poly), s.mk_ty_var_tys(tvs)))
+}
+
+/// `mk_poly2`
+priv fn Store.mk_poly_pair(mut s: Store, top: bool, v: Var, tvs: Vars, body: Expr) -> Pair {
+    let rhs = s.mk_lams(tvs, body)
+    Pair { v: s.set_id_unfolding(v, s.add_unfolding(.Later { of: .Rhs { top, bottoming: false, e: rhs } })), rhs }
+}
+
+// ---- Alternatives ----
+
+/// `prepareAlts`
+fn Simplifier.prepare_alts(mut z: Simplifier, mut s: Store, scrut: Expr, binder: Var, alts: [Alt]) -> (Vec<AltCon>, Vec<Alt>, LatePat) {
+    let (tc, tys) = match s.split_ty_con_app(s.var_type(binder)) { .Some(x) => x, .None => return ([], alts.to_vec(), LatePat.none()) }
+    let impossible: Vec<AltCon> = []
+    if s.expr(scrut) is .Var { v } { if s.unfoldings[s.id_unfolding_at(v).to_u64()] is .OtherCon { cons } { for i in 0..cons.len { impossible.push(s.alt_cons[(cons.from + i).to_u64()]) } } }
+    let (idcs1, alts1) = s.filter_alts(tys, impossible, alts)
+    let (found, alts2) = s.refine_default_alt(s.uniques.supply('s'), s.id_mult(binder), tc, tys, idcs1, alts1)
+    let refined = found ?? LatePat.none()
+    if refined.con.id != 0 {
+        z.ticks += 1
+        // `combineIdenticalAlts` looks whether the first variable of the first alternative is dead, and if it is, or there is none, at that of all others.
+        if s.is_refined(alts2[0], refined) || s.all_dead(alts2[0].vars) {
+            for i in 0..alts2.len() { if s.is_refined(alts2[i], refined) { alts2[i].vars = s.late_pat_vars(refined, true) } }
+        }
+    }
+    let (merged, idcs3, alts3) = s.combine_identical_alts(idcs1, alts2)
+    if merged { z.ticks += 1 }
+    (move idcs3, move alts3, refined)
+}
+
+/// Entries for `Store.alt_cons`.
+fn Store.add_alt_cons(mut s: Store, cons: [AltCon]) -> fhc.exact.List {
+    let from = s.alt_cons.len().to_u32()
+    for c in cons { s.alt_cons.push(c) }
+    fhc.exact.List { from, len: cons.len().to_u32() }
+}
+
+priv fn Store.is_refined(s: Store, a: Alt, r: LatePat) -> bool { match a.con { .Data { con } => con == r.con, _ => false } }
+
+/// Makes the variables of a refined alternative.
+fn Store.settle_refined(mut s: Store, a: Alt, r: LatePat) -> Alt { if r.con.id == 0 || !s.is_refined(a, r) { a } else { Alt { vars: s.late_pat_vars(r, false), ..a } } }
+
+/// `mkCase`, of which `-O0` leaves only the last steps: `sm_case_merge` and `sm_case_folding` are off.
+fn Simplifier.mk_case(mut z: Simplifier, mut s: Store, scrut: Expr, binder: Var, ty: Ty, alts: [Alt]) -> Expr {
+    if alts.len() > 0 && s.is_identity_case(binder, alts) {
+        z.ticks += 1
+        // `re_cast`, which stops at ticks.
+        let casts: Vec<Co> = []
+        let rhs = alts[0].rhs
+        while s.expr(rhs) is .Cast { e, co } {
+            casts.push(co)
+            rhs = e
+        }
+        let ticks: Vec<Tick> = []
+        for i in 1..alts.len() { s.floatable_ticks(alts[i].rhs, mut ticks) }
+        casts.reverse()
+        let e = scrut
+        for co in casts { e = s.add_expr(.Cast { e, co }) }
+        return s.mk_ticks(ticks, e)
+    }
+    s.add_expr(.Case { scrut, binder, ty, alts: s.add_alts(alts) })
+}
+
+/// Whether every alternative gives back what was looked at.
+priv fn Store.is_identity_case(mut s: Store, binder: Var, alts: [Alt]) -> bool {
+    for a in alts {
+        let e = a.rhs
+        while true { match s.expr(e) {
+            .Cast { e: x, co } => {
+                if a.vars.len > 0 {
+                    let free = s.ty_co_vars_of_co(co)
+                    for i in 0..a.vars.len { if s.in_set(free, s.var_at(a.vars, i)) { return false } }
+                }
+                e = x
+            }
+            .Tick { tick, e: x } => {
+                if !tickish_floatable(tick) { return false }
+                e = x
+            }
+            _ => break
+        } }
+        let head = Var {}
+        match s.expr(e) {
+            .Lit { lit } => if a.con is .Lit { lit: other } {
+                if !s.same_literal(lit, other) { return false }
+                continue
+            }
+            .Var { v } => {
+                if s.same_var(v, binder) { continue }
+                head = v
+            }
+            .App { .. } => {
+                let (fun, _) = s.collect_args(e)
+                if s.expr(fun) is .Var { v } { head = v }
+            }
+            _ => {}
+        }
+        let con = match a.con { .Data { con } => con, _ => return false }
+        if head.id == 0 || s.unique(head) != s.unique(s.data_con_work_id(con)) { return false }
+        let app = s.con_app_of(con, s.ty_con_app_args(s.var_type(binder)), a.vars)
+        if !s.cheap_eq_ticked(e, app) { return false }
+    }
+    true
+}
+
+/// `mkConApp2`
+fn Store.con_app_of(mut s: Store, con: DataCon, tys: Tys, vars: Vars) -> Expr { s.mk_var_apps(s.mk_ty_apps(s.mk_var(s.data_con_work_id(con)), tys), vars) }
+
+/// `mkStrictFieldSeqs`: evaluates the marked variables.
+fn Store.mk_strict_field_seqs(mut s: Store, vars: [(Var, bool)], rhs: Expr) -> Expr {
+    let e = rhs
+    let ty = Ty {}
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        let (v, strict) = vars[i]
+        if !strict || !s.wants_cbv(v, false) { continue }
+        if ty.id == 0 { ty = s.expr_type(rhs) }
+        let alts = s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: e }])
+        e = s.add_expr(.Case { scrut: s.mk_var(s.zap_id_unfolding(v)), binder: v, ty, alts })
+    }
+    e
+}
+
+/// `wantCbvForId`: whether a function gains by getting this argument evaluated. `for_strict` says whether strict ones count.
+fn Store.wants_cbv(mut s: Store, v: Var, for_strict: bool) -> bool {
+    if !s.is_id(v) { return false }
+    let ty = s.var_type(v)
+    if s.is_zero_bit_ty(ty) || !s.might_be_lifted_type(ty) || s.is_fun_ty(ty) { return false }
+    let card = s.demand_card(s.id_info(v).demand)
+    (for_strict || !card_is_strict(card)) && !card_is_abs(card)
+}

@@ -1,0 +1,184 @@
+/// The assembler as a program.
+///
+/// `asmtool IN.s OUT.o` assembles one file. `asmtool .. -x assembler -c IN.s -o OUT.o` is how GHC
+/// calls it in place of clang (`-pgma asmtool`). A file that isn't GHC's own assembly goes to the C
+/// compiler: `$FHC_CC`, or `cc`.
+///
+/// `asmtool --compare FILE.s..` assembles each file and compares the result with the `FILE.o` next
+/// to it. `asmtool --time FILE.s..` measures the assembler, and the builder without the reading.
+namespace fhc.exact.asm.tool
+
+pub bundle Files = { std.sys.Fs, std.sys.Env }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln("usage: asmtool IN.s OUT.o")
+            return 2
+        }
+        if args[0] == "--compare" { return compare(args)? }
+        if args[0] == "--time" { return time(args)? }
+        if args.len() > 2 { return for_ghc(args)? }
+        let object = try { object_of(args[0])? } catch {
+            fhc.exact.asm.Unreadable { line, why } => {
+                std.sys.Stdio.eprintln("${args[0]}:$line: $why")
+                return 1
+            }
+            _ => ?
+        }
+        std.sys.Fs.write_atomic(args[1], object)?
+        0
+    }
+}
+
+/// The oldest macOS the object is for: `MACOSX_DEPLOYMENT_TARGET`, or what nixpkgs gives clang.
+priv fn options() -> fhc.exact.asm.Options needs { std.sys.Env } {
+    let usual = fhc.exact.asm.Options {}
+    let wanted = std.sys.Env.var_non_empty("MACOSX_DEPLOYMENT_TARGET") ?? return usual
+    let parts = std.text.split(wanted, ".")
+    let version: u32 = 0
+    for i in 0..3u64 {
+        let n = if i < parts.len() { std.num.parse_u32(parts[i]) ?? return usual } else { 0 }
+        version = version << 8 | n
+    }
+    // The first part has 16 bits.
+    fhc.exact.asm.Options { min_os: version }
+}
+
+priv fn object_of(path: str) -> Vec<u8> needs { Files } fails { std.sys.IoError, fhc.exact.asm.Unreadable } {
+    let text = std.sys.Fs.read(path)?
+    fhc.exact.asm.assemble(text, options(), |file| std.sys.Fs.read(file)?)?
+}
+
+/// What GHC asks of an assembler: `args` are the ones it would give clang.
+pub fn for_ghc(args: [str]) -> u8 needs { Files, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let from = ""
+    let to = ""
+    let plain = false
+    for i in 0..args.len() - 1 {
+        match args[i] {
+            "-c" => { from = args[i + 1].clone() }
+            "-o" => { to = args[i + 1].clone() }
+            "-x" => { plain = args[i + 1] == "assembler" }
+            _ => {}
+        }
+    }
+    if plain && from != "" && to != "" {
+        let object = object_of(from) catch { _ => { return compiler(args)? } }
+        std.sys.Fs.write_atomic(to, object)?
+        return 0
+    }
+    compiler(args)?
+}
+
+/// Lets the C compiler do it.
+priv fn compiler(args: [str]) -> u8 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(std.sys.Env.var_non_empty("FHC_CC") ?? "cc")
+    for a in args { c.args.push(a.clone()) }
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let out = std.sys.Process.run_status(c)?
+    if out.status is .Code { code } { code } else { 1 }
+}
+
+priv fn compare(args: [str]) -> u8 needs { Files, std.sys.Stdio } fails { std.sys.IoError } {
+    let same = 0u64
+    for i in 1..args.len() {
+        let path = args[i]
+        let object = try { object_of(path)? } catch {
+            fhc.exact.asm.Unreadable { line, why } => {
+                std.sys.Stdio.eprintln("$path:$line: $why")
+                continue
+            }
+            _ => ?
+        }
+        let wanted = std.sys.Fs.read("${std.text.strip_suffix(path, ".s") ?? path}.o")?
+        if object == wanted { same += 1 } else { std.sys.Stdio.eprintln("$path: different, ${object.len()} and ${wanted.len()} bytes") }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$same of ${args.len() - 1} identical\n"))?
+    if same == args.len() - 1 { 0 } else { 1 }
+}
+
+/// What some work took.
+@derive(Copy)
+priv struct Cost { ns: u64 = 0, instructions: u64 = 0 }
+
+priv fn now(hw: std.perf.HwCounters) -> Cost {
+    let instructions = hw.read().instructions ?? 0
+    Cost { ns: std.perf.now_ns(), instructions }
+}
+
+/// Adds the median of `rounds` pieces of work that lie between `marks`, `step` marks apart, to `sum`.
+priv fn add_median(mut sum: Cost, marks: Vec<Cost>, from: u64, step: u64) {
+    let ns: Vec<u64> = []
+    let instructions: Vec<u64> = []
+    let i = from
+    while i + 1 < marks.len() {
+        ns.push(marks[i + 1].ns - marks[i].ns)
+        instructions.push(marks[i + 1].instructions - marks[i].instructions)
+        i += step
+    }
+    ns.sort()
+    instructions.sort()
+    sum.ns += ns[ns.len() / 2]
+    sum.instructions += instructions[instructions.len() / 2]
+}
+
+/// Measures the assembler as a whole, then the builder's calls and its `finish` without the reading.
+priv fn time(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let hw = std.perf.HwCounters.open()
+    defer hw.close()
+    let bytes = 0u64
+    let calls = 0u64
+    let whole = Cost {}
+    let build = Cost {}
+    let finish = Cost {}
+    for i in 1..args.len() {
+        let text = std.sys.Fs.read(args[i])?
+        let calls_of_file = fhc.exact.asm.Recording.of(text)
+        bytes += text.len()
+        calls += calls_of_file.len()
+        // A round has three pieces of work, and so has four marks.
+        let marks: Vec<Cost> = []
+        for _r in 0..9u64 {
+            marks.push(now(hw))
+            let object = try { fhc.exact.asm.assemble(text, fhc.exact.asm.Options {}, |file| std.sys.Fs.read(file)?)? } catch {
+                fhc.exact.asm.Unreadable { line, why } => {
+                    std.sys.Stdio.eprintln("${args[i]}:$line: $why")
+                    return 1
+                }
+                _ => ?
+            }
+            marks.push(now(hw))
+            let a = calls_of_file.play(fhc.exact.asm.Options {})
+            marks.push(now(hw))
+            let again = try { a.finish()? } catch { fhc.exact.asm.Refused { why } => {
+                std.sys.Stdio.eprintln("${args[i]}: $why")
+                return 1
+            } }
+            marks.push(now(hw))
+            if again != object {
+                std.sys.Stdio.eprintln("${args[i]}: the recording makes another object")
+                return 1
+            }
+        }
+        add_median(mut whole, marks, 0, 4)
+        add_median(mut build, marks, 1, 4)
+        add_median(mut finish, marks, 2, 4)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${args.len() - 1} files, ${bytes / 1000} kB, $calls calls\n")
+    out.push_str("assemble  ${whole.ns / 1000} us, ${whole.instructions / 1000} thousand instructions, ${bytes * 1000 / whole.ns} MB/s\n")
+    out.push_str("calls     ${build.ns / 1000} us, ${build.instructions / 1000} thousand instructions, ${tenths(build.ns, calls)} ns a call\n")
+    out.push_str("finish    ${finish.ns / 1000} us, ${finish.instructions / 1000} thousand instructions, ${tenths(finish.ns, calls)} ns a call\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+/// `n / by` with one digit after the point.
+priv fn tenths(n: u64, by: u64) -> str {
+    let t = n * 10 / by
+    "${t / 10}.${t % 10}"
+}

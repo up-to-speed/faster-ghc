@@ -1,0 +1,231 @@
+/// Turns every `switch` into comparisons and jump tables.
+///
+/// Ported from GHC.Cmm.{Switch, Switch.Implement}.
+namespace fhc.exact.cmm
+
+/// Greater holes between two cases split a jump table.
+const MAX_JUMP_TABLE_HOLE: i64 = 7
+/// A jump table has more cases than this.
+const MIN_JUMP_TABLE_SIZE: u32 = 5
+
+/// `SwitchPlan`. Plans are named by their index in `Switches.plans`, blocks by number.
+@derive(Copy)
+enum Plan {
+    Goto { to: u32 }
+    IfEqual { value: fhc.exact.Int, to: u32, rest: u32 }
+    IfLess { value: fhc.exact.Int, left: u32, right: u32 }
+    /// `first..first + len` are its cases in `Group.cases`.
+    Table { lo: fhc.exact.Int, hi: fhc.exact.Int, default: u32, cases: fhc.exact.List }
+}
+
+/// One entry of a `FlatSwitchPlan`: from the value `from` on, `plan`. The first entry's `from` means nothing.
+@derive(Copy)
+struct Step { from: fhc.exact.Int, plan: u32 }
+
+/// Memory for one `switch` at a time.
+pub struct Switches {
+    priv plans: Vec<Plan>
+    priv flat: Vec<Step>
+    priv steps: Vec<Step>
+    /// What is switched on: an expression and its width.
+    priv on: u32
+    priv width: Width
+    priv signed: bool
+}
+
+pub fn Switches.new() -> Switches {
+    Switches { plans: [], flat: [], steps: [], on: 0, width: .W64, signed: false }
+}
+
+/// `cmmImplementSwitchPlans`
+pub fn Switches.implement(mut s: Switches, mut f: Flow, mut g: Group, labels: Labels, mut uniques: fhc.exact.Uniques) {
+    let supply = uniques.supply('u')
+    for b in 1..f.len() {
+        if f.gone[b] { continue }
+        if b == f.old_entry.to_u64() { f.look_at_starts(g, mut uniques) }
+        if f.last[b] is .Switch { on, targets } {
+            g.look_at(mut uniques, on)
+            let plan = s.create_plan(mut g, targets)
+            s.on = on
+            s.signed = targets.signed
+            s.width = g.expr_width(labels, on)
+            if !(g.at(on) is .Reg { .. }) {
+                // `floatSwitchExpr`: work the value out once.
+                let unique = uniques.take(mut supply)
+                let reg: Reg = .Local(LocalReg { unique, type_: g.expr_type(labels, on) })
+                s.on = g.expr(.Reg { reg })
+                let m = f.middle[b]
+                let from = g.nodes.len().to_u32()
+                for i in m.from..m.from + m.len {
+                    let node = g.nodes[i.to_u64()]
+                    g.nodes.push(node)
+                }
+                g.nodes.push(.Assign { reg, value: on })
+                f.middle[b] = fhc.exact.List { from, len: m.len + 1 }
+            }
+            let last = s.implement_plan(mut f, mut g, mut uniques, mut supply, plan)
+            f.last[b] = last
+        }
+    }
+}
+
+// ---- Making a plan ----
+
+priv fn Switches.plan(mut s: Switches, p: Plan) -> u32 {
+    s.plans.push(p)
+    (s.plans.len() - 1).to_u32()
+}
+
+/// `createSwitchPlan`
+priv fn Switches.create_plan(mut s: Switches, mut g: Group, t: SwitchTargets) -> u32 {
+    s.plans.clear()
+    s.flat.clear()
+    s.steps.clear()
+    let default = t.default.to_u32()
+    let n = t.cases.len
+    if n > 0 && n <= 2 {
+        let first = g.cases[t.cases.from.to_u64()]
+        let second = g.cases[(t.cases.from + n - 1).to_u64()]
+        if n == 1 && default != 0 {
+            let rest = s.plan(.Goto(default))
+            return s.plan(.IfEqual { value: first.value, to: first.to.to_u32(), rest })
+        }
+        if n == 2 && default == 0 && t.hi.sub(t.lo) == fhc.exact.Int.of_i64(1) {
+            let rest = s.plan(.Goto(second.to.to_u32()))
+            return s.plan(.IfEqual { value: first.value, to: first.to.to_u32(), rest })
+        }
+        if n == 2 && default != 0 {
+            let rest = s.plan(.Goto(default))
+            let next = s.plan(.IfEqual { value: second.value, to: second.to.to_u32(), rest })
+            return s.plan(.IfEqual { value: first.value, to: first.to.to_u32(), rest: next })
+        }
+    }
+    s.flat_plan(mut g, t)
+    s.find_single_values()
+    s.build_tree(0, s.flat.len() - 1)
+}
+
+/// `splitAtHoles`, `breakTooSmall` and `mkFlatSwitchPlan`; fills `steps`.
+priv fn Switches.flat_plan(mut s: Switches, mut g: Group, t: SwitchTargets) {
+    let one = fhc.exact.Int.of_i64(1)
+    let hole = fhc.exact.Int.of_i64(MAX_JUMP_TABLE_HOLE)
+    let default = t.default.to_u32()
+    let end = t.cases.from + t.cases.len
+    // From here on, no step covers the values yet.
+    let lo = t.lo
+    let i = t.cases.from
+    while i < end {
+        // A piece without big holes.
+        let j = i + 1
+        while j < end && g.cases[j.to_u64()].value.sub(g.cases[(j - 1).to_u64()].value).le(hole) { j += 1 }
+        let size = if j - i > MIN_JUMP_TABLE_SIZE { j - i } else { 1 }
+        while i < j {
+            let (min, max) = (g.cases[i.to_u64()].value, g.cases[(i + size - 1).to_u64()].value)
+            if default != 0 && lo.lt(min) {
+                let plan = s.plan(.Goto(default))
+                s.steps.push(Step { from: lo, plan })
+            }
+            let plan = s.leaf_plan(mut g, default, fhc.exact.List { from: i, len: size })
+            s.steps.push(Step { from: min, plan })
+            lo = max.add(one)
+            i += size
+        }
+    }
+    if default != 0 && lo.le(t.hi) {
+        let plan = s.plan(.Goto(default))
+        s.steps.push(Step { from: lo, plan })
+    }
+}
+
+/// `mkLeafPlan`, with `mkSwitchTargets`.
+priv fn Switches.leaf_plan(mut s: Switches, mut g: Group, default: u32, cases: fhc.exact.List) -> u32 {
+    let first = g.cases[cases.from.to_u64()]
+    if cases.len == 1 { return s.plan(.Goto(first.to.to_u32())) }
+    let (lo, hi) = (first.value, g.cases[(cases.from + cases.len - 1).to_u64()].value)
+    let from = g.cases.len().to_u32()
+    for i in cases.from..cases.from + cases.len {
+        let c = g.cases[i.to_u64()]
+        if default == 0 || c.to != default.to_u64() { g.cases.push(c) }
+    }
+    let len = g.cases.len().to_u32() - from
+    let full = fhc.exact.Int.of_u64(len.to_u64()) == hi.sub(lo).add(fhc.exact.Int.of_i64(1))
+    s.plan(.Table { lo, hi, default: if full { 0 } else { default }, cases: fhc.exact.List { from, len } })
+}
+
+/// `findSingleValues`: moves `steps` to `flat`. One value between two ranges that go to the same block needs
+/// one comparison, not two.
+priv fn Switches.find_single_values(mut s: Switches) {
+    let one = fhc.exact.Int.of_i64(1)
+    let now = s.steps[0]
+    let i = 1u64
+    while true {
+        if s.plans[now.plan.to_u64()] is .Goto { to } {
+            if i + 1 < s.steps.len() {
+                let (a, b) = (s.steps[i], s.steps[i + 1])
+                if s.plans[a.plan.to_u64()] is .Goto { to: single } {
+                    if s.plans[b.plan.to_u64()] is .Goto { to: after } {
+                        if after == to && a.from.add(one) == b.from {
+                            let plan = s.plan(.IfEqual { value: a.from, to: single, rest: now.plan })
+                            now = Step { from: now.from, plan }
+                            i += 2
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        s.flat.push(now)
+        if i == s.steps.len() { break }
+        now = s.steps[i]
+        i += 1
+    }
+}
+
+/// `buildTree` for the entries `first` to `last` of `flat`.
+priv fn Switches.build_tree(mut s: Switches, first: u64, last: u64) -> u32 {
+    if first == last { return s.flat[first].plan }
+    let middle = first + (last - first) / 2 + 1
+    let left = s.build_tree(first, middle - 1)
+    let right = s.build_tree(middle, last)
+    s.plan(.IfLess { value: s.flat[middle].from, left, right })
+}
+
+// ---- From plans to blocks ----
+
+/// `implementSwitchPlan`: how the block with the switch ends.
+priv fn Switches.implement_plan(mut s: Switches, mut f: Flow, mut g: Group, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, plan: u32) -> Last {
+    match s.plans[plan.to_u64()] {
+        .Goto { to } => .Branch(to.to_u64())
+        .Table { lo, hi, default, cases } => {
+            let targets = SwitchTargets { signed: s.signed, lo, hi, default: default.to_u64(), cases }
+            .Switch { on: s.on, targets }
+        }
+        .IfLess { value, left, right } => {
+            let yes = s.block_of(mut f, mut g, mut uniques, mut supply, left).to_u64()
+            let no = s.block_of(mut f, mut g, mut uniques, mut supply, right).to_u64()
+            let w = s.width
+            let cond = s.compare(mut g, if s.signed { .SLt { w } } else { .ULt { w } }, value)
+            .CondBranch { cond, yes, no, likely: .Unknown }
+        }
+        .IfEqual { value, to, rest } => {
+            let yes = s.block_of(mut f, mut g, mut uniques, mut supply, rest).to_u64()
+            let cond = s.compare(mut g, .Ne { w: s.width }, value)
+            .CondBranch { cond, yes, no: to.to_u64(), likely: .Unknown }
+        }
+    }
+}
+
+/// The block that carries out a plan. A new one gets its unique before the blocks it needs.
+priv fn Switches.block_of(mut s: Switches, mut f: Flow, mut g: Group, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, plan: u32) -> u32 {
+    if s.plans[plan.to_u64()] is .Goto { to } { return to }
+    let id = uniques.take(mut supply)
+    let b = f.add(id, fhc.exact.List {}, .Branch(0))
+    let last = s.implement_plan(mut f, mut g, mut uniques, mut supply, plan)
+    f.last[b.to_u64()] = last
+    b
+}
+
+priv fn Switches.compare(s: Switches, mut g: Group, op: MachOp, value: fhc.exact.Int) -> u32 {
+    let n = g.expr(.Lit { lit: .Int { value, width: s.width } })
+    g.op2(op, s.on, n)
+}

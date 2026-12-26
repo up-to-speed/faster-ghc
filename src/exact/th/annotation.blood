@@ -1,0 +1,134 @@
+/// Annotations (`{-# ANN f value #-}`). GHC runs the value and writes it into the interface file, taken apart by its `Data` instance.
+///
+/// Most annotations are strings for other tools, such as "HLint: ignore". These are known without running anything.
+///
+/// Ported from GHC.Tc.Gen.Annotation, GHC.Tc.Gen.Splice (`runAnnotation`), GHC.Serialized and GHC.Utils.Binary.Typeable.
+namespace fhc.exact.core
+
+/// `tcAnnotations`
+pub fn Tc.tc_annotations(mut tc: Tc, decls: Seq<AnnDecl>) needs { SpliceHost } fails { Stop } {
+    for i in 0..decls.len {
+        let node = tc.s.hs.at(decls, i)
+        let outer = tc.enter(tc.s.hs.ann_decl_span(node))
+        if tc.gbl.safe_language { fail tc.err("TcRnAnnotationInSafeHaskell") }
+        let d = tc.s.hs.ann_decl(node)
+        let payload = tc.run_annotation(d.e)?
+        // `annProvenanceToTarget`
+        let occ = match d.target { .Value { name } | .Type { name } => tc.occ_of(name.id.name()), .Module => OccName {} }
+        tc.gbl.annotations.push(NewAnnotation { occ, payload })
+        tc.leave(outer)
+    }
+}
+
+/// `runAnnotation`: the value of an annotation, as an interface file has it.
+priv fn Tc.run_annotation(mut tc: Tc, e: HsExpr) -> Str needs { SpliceHost } fails { Stop } {
+    let span = tc.lcl.span
+    let data_class = tc.tc_lookup_class(tc.s.known_name(fhc.exact.builtin.DATA_CLASS_KEY))?
+    let to_wrapper = tc.tc_lookup_id(tc.s.known_name(fhc.exact.builtin.TO_ANNOTATION_WRAPPER_ID_KEY))?
+    let aside = tc.begin_top_zonk()
+    let t = tc.begin_top_splice(false)
+    let (value, ty) = tc.tc_infer_rho(e)?
+    let tys = tc.s.add_tys([ty])
+    let pred = tc.s.mk_class_pred(data_class, tys)
+    let origin = tc.add_origin(.Ann)
+    let wrap = tc.inst_call(origin, tys, tc.s.add_tys([pred]))
+    let fun = tc.s.mk_hs_wrap(wrap, tc.s.hs.add_expr(span, .Var { v: LId.of(to_wrapper.idp(), span) }))
+    let whole = tc.end_top_splice(t, tc.s.hs.add_expr(span, .App { fun, arg: value }))?
+    tc.end_top_zonk(move aside)?
+
+    let code = tc.prepare_meta(whole)?
+    if tc.string_annotation(code.core) is .Some(text) {
+        let payload = serialized_string(tc.pm_chars(text))
+        return Str { id: tc.s.names.str(payload) }
+    }
+    let i = tc.send_meta(RUNS_ANNOTATION, span, code)?
+    let bytes = i.part()
+    let payload = Str { id: tc.s.names.str(i.bytes_of(bytes)) }
+    tc.end_splice(mut i, HsSplice {})?
+    payload
+}
+
+/// The text of an annotation that is only a string: `toAnnotationWrapper @String dict "text"`, with evidence around it.
+priv fn Tc.string_annotation(mut tc: Tc, core: Expr) -> Option<Str> {
+    let e = core
+    while tc.s.expr(e) is .Let { body, .. } { e = body }
+    let (fun, args) = tc.s.collect_args(e)
+    if args.len() != 3 { return .None }
+    if tc.s.expr(fun) is .Var { v } { if tc.s.unique(v) != fhc.exact.builtin.TO_ANNOTATION_WRAPPER_ID_KEY { return .None } } else { return .None }
+    let is_string = match tc.s.expr(args[0]) { .Type { ty } => tc.s.is_string_ty(ty), _ => false }
+    if !is_string { return .None }
+    let (unpack, parts) = tc.s.collect_args(args[2])
+    if parts.len() != 1 { return .None }
+    // `[] @Char`
+    if tc.s.expr(unpack) is .Var { v } { if v == tc.s.data_con_work_id(tc.s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY)) { return .Some(Str { id: tc.s.names.str(b"") }) } }
+    let known = match tc.s.expr(unpack) {
+        .Var { v } => tc.s.unique(v) == fhc.exact.builtin.UNPACK_C_STRING_ID_KEY || tc.s.unique(v) == fhc.exact.builtin.UNPACK_C_STRING_UTF8_ID_KEY
+        _ => false
+    }
+    if !known { return .None }
+    match tc.s.expr(parts[0]) { .Lit { lit: .String { s } } => .Some(s), _ => .None }
+}
+
+// ---- The bytes of a string ----
+
+/// `put_` of `toSerialized serializeWithData text`
+fn serialized_string(text: [u32]) -> Vec<u8> {
+    let value: Vec<u8> = []
+    for c in text {
+        // The second constructor of lists, then a character as `show` writes it.
+        value.push(1)
+        push_int64(mut value, 2)
+        value.push(4)
+        let shown: Vec<u8> = []
+        fhc.haskell.push_show_char(mut shown, c)
+        push_int64(mut value, shown.len())
+        for b in shown { push_int64(mut value, b.to_u64()) }
+    }
+    value.push(1)
+    push_int64(mut value, 1)
+
+    let out: Vec<u8> = []
+    push_type_rep_of_string(mut out)
+    push_length(mut out, value.len())
+    out.push_bytes(value)
+    out
+}
+
+/// `serializeInt`
+priv fn push_int64(mut out: Vec<u8>, n: u64) { for i in 0u32..8 { out.push(((n >> (8 * i)) & 0xff).to_u8()) } }
+
+/// The length of a list, as `Binary` writes it: `Int` in signed LEB128.
+priv fn push_length(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 64 {
+        out.push(((left & 0x7f) | 0x80).to_u8())
+        left = left >> 7
+    }
+    out.push(left.to_u8())
+}
+
+/// `putTypeRep` of `[Char]`: `List` applied to `Char`
+priv fn push_type_rep_of_string(mut out: Vec<u8>) {
+    out.push(2)
+    push_ty_con_rep(mut out, "List", true)
+    push_ty_con_rep(mut out, "Char", false)
+}
+
+/// A `Con'` with no kind arguments: the constructor's package, module, name, number of kind variables, and kind.
+priv fn push_ty_con_rep(mut out: Vec<u8>, name: str, takes_type: bool) {
+    out.push(1)
+    for text in ["ghc-prim", "GHC.Types", name.clone()] {
+        let bytes = std.bytes.of_str(text)
+        push_length(mut out, bytes.len())
+        out.push_bytes(bytes)
+    }
+    push_length(mut out, 0)
+    // `KindRepFun`, twice `KindRepTYPE LiftedRep`
+    if takes_type { out.push(3) }
+    let types: u32 = if takes_type { 2 } else { 1 }
+    for _ in 0..types {
+        out.push(4)
+        out.push(3)
+    }
+    push_length(mut out, 0)
+}

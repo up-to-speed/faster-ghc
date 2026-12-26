@@ -1,0 +1,404 @@
+/// Literals, assignments of several registers at once, switches, and calls of the runtime system.
+///
+/// Ported from GHC.StgToCmm.{Utils, Lit} and GHC.Cmm.Utils. Left out: info table maps. On arm64 no register of the STG machine
+/// needs saving around a call of C, so `callerSaveVolatileRegs` has no counterpart.
+namespace fhc.exact.stgcmm
+
+// ---- Literals ----
+
+/// `newByteStringCLit`: a string of its own, by its id.
+fn Gen.string_lit(mut c: Gen, text: u32) -> fhc.exact.cmm.Lit {
+    let label = c.labels.of(.StringLit { unique: c.unique() })
+    c.emit_string(label, text)
+    .Label { label }
+}
+
+/// `emitDecl` of `mkByteStringCLit`
+fn Gen.emit_string(mut c: Gen, label: fhc.exact.cmm.Label, text: u32) {
+    let kind: fhc.exact.cmm.SectionType = .CString
+    for b in c.names.text_of(text) { if b == 0 { kind = .ReadOnlyData } }
+    c.emit_statics(label, kind, .String { text })
+}
+
+fn Gen.emit_statics(mut c: Gen, label: fhc.exact.cmm.Label, kind: fhc.exact.cmm.SectionType, one: fhc.exact.cmm.Static) {
+    let from = c.g.statics.len()
+    c.g.statics.push(one)
+    c.emit_decl(.Data { section: fhc.exact.cmm.Section { kind, label }, statics: .Raw { label, items: list_since(from, from + 1) } })
+}
+
+/// `cgLit`
+fn Gen.lit(mut c: Gen, lit: fhc.exact.stg.Lit) -> u32 {
+    match lit {
+        .String { text } => {
+            let l = c.string_lit(text)
+            c.g.expr(.Lit { lit: l })
+        }
+        .Rubbish { rep } => c.rubbish(rep)
+        _ => {
+            let l = c.simple_lit(lit)
+            c.g.expr(.Lit { lit: l })
+        }
+    }
+}
+
+/// `cgLit (LitRubbish ..)`: any value will do.
+fn Gen.rubbish(mut c: Gen, rep: fhc.exact.stg.Rep) -> u32 {
+    match rep {
+        .Boxed | .Lifted | .Unlifted => {
+            for i in 1..c.program.cons.len() {
+                let d = c.program.cons[i]
+                let name = c.names.names[d.name.to_u64()]
+                if c.names.text_of(name.occ) == b"()" && name.is_external() {
+                    let label = c.closure_label(d.worker, false)
+                    return c.g.expr(.Lit { lit: .LabelOff { label, offset: 1 } })
+                }
+            }
+            c.refuse("a rubbish literal for a pointer")
+            0
+        }
+        .Float => c.lit(.Float { bits: 0, zero: true })
+        .Double => c.lit(.Double { bits: 0, zero: true })
+        .Addr => c.lit(.NullAddr)
+        .Vec { .. } | .Void => {
+            c.refuse("a rubbish literal for a vector")
+            0
+        }
+        _ => c.lit(.Number { kind: rep, value: fhc.exact.Int {} })
+    }
+}
+
+/// `mkSimpleLit`
+fn Gen.simple_lit(mut c: Gen, lit: fhc.exact.stg.Lit) -> fhc.exact.cmm.Lit {
+    match lit {
+        .Char { value } => .Int { value: fhc.exact.Int.of_u64(value.to_u64()), width: .W64 }
+        .Number { kind, value } => .Int { value, width: rep_type(kind).width }
+        .NullAddr => .Int { value: fhc.exact.Int {}, width: .W64 }
+        .Float { bits, zero } => .Float { bits: bits.to_u64(), zero, width: .W32 }
+        .Double { bits, zero } => .Float { bits, zero, width: .W64 }
+        .Label { text, suffix, function } => .Label { label: c.labels.of(.Foreign { text, suffix, source: .ThisPackage, function }) }
+        .String { .. } | .Rubbish { .. } | .MultiRubbish { .. } => {
+            c.refuse("a literal that isn't simple")
+            .HighStackMark
+        }
+    }
+}
+
+/// `getArgAmode`
+fn Gen.arg_amode(mut c: Gen, arg: fhc.exact.stg.Arg) -> u32 {
+    match arg {
+        .Var { id } => {
+            let info = c.info(id)
+            c.amode(info)
+        }
+        .Lit { lit } => c.lit(lit)
+    }
+}
+
+/// `getNonVoidArgAmodes`: a list of expressions. `args` is a range of `Module.args`.
+fn Gen.arg_amodes(mut c: Gen, args: fhc.exact.List) -> fhc.exact.List {
+    let values: Vec<u32> = []
+    for i in args.from.to_u64()..args.from.to_u64() + args.len.to_u64() {
+        let arg = c.program.args[i]
+        if c.rep_of_arg(arg) is .Void { continue }
+        values.push(c.arg_amode(arg))
+    }
+    c.g.list(values)
+}
+
+// ---- Temporaries ----
+
+/// `assignTemp`: the register that holds the value, a new one unless it is in one already.
+fn Gen.assign_temp(mut c: Gen, e: u32) -> fhc.exact.cmm.LocalReg {
+    c.look_at_head_now(e)
+    if c.g.at(e) is .Reg { reg: .Local { reg } } { return reg }
+    let reg = c.temp(c.g.expr_type(c.labels, e))
+    c.emit_assign(.Local { reg }, e)
+    reg
+}
+
+/// `assignTemp'`: the value itself if it is a literal or in a register.
+fn Gen.trivial(mut c: Gen, e: u32) -> u32 {
+    if c.g.at(e) is .Lit { .. } | .Reg { .. } | .RegOff { .. } { return e }
+    let reg = c.temp(c.g.expr_type(c.labels, e))
+    c.emit_assign(.Local { reg }, e)
+    c.local(reg)
+}
+
+/// `mkTaggedObjectLoad`: reads a field of the closure that `base` points to with a tag.
+fn Gen.load_field(mut c: Gen, reg: fhc.exact.cmm.LocalReg, base: fhc.exact.cmm.LocalReg, offset: i64, tag: i64) {
+    let addr = c.g.expr(fhc.exact.cmm.cmm_reg_off(.Local { reg: base }, offset - tag))
+    let value = c.load(addr, reg.type_)
+    c.mk_assign(.Local { reg }, value)
+}
+
+/// `CmmLoad addr type NaturallyAligned`
+fn Gen.load(mut c: Gen, addr: u32, type_: fhc.exact.cmm.Type) -> u32 { c.g.expr(.Load { addr, type_, align: .Natural }) }
+
+/// `cmmUntag`
+fn Gen.untag(mut c: Gen, e: u32) -> u32 {
+    if c.g.at(e) is .Lit { lit: .Label { .. } } { return e }
+    let mask = c.word(~MAX_PTR_TAG)
+    c.g.op2(.And { w: .W64 }, e, mask)
+}
+
+/// `cmmConstrTag1`
+fn Gen.tag_bits(mut c: Gen, e: u32) -> u32 {
+    let mask = c.word(MAX_PTR_TAG)
+    c.g.op2(.And { w: .W64 }, e, mask)
+}
+
+/// `cmmIsTagged`
+fn Gen.is_tagged_expr(mut c: Gen, e: u32) -> u32 {
+    let bits = c.tag_bits(e)
+    let zero = c.word(0)
+    c.g.op2(.Ne { w: .W64 }, bits, zero)
+}
+
+/// `getConstrTag`: the constructor's number, from 0, in the info table of the closure at an address without a tag.
+fn Gen.constr_tag(mut c: Gen, closure: u32) -> u32 {
+    let info = c.load(closure, fhc.exact.cmm.b_word())
+    // `stdSrtBitmapOffset`, from the start of the table, which is in front of the code.
+    let table = c.offset(info, -16)
+    let at = c.offset(table, 12)
+    let tag = c.load(at, fhc.exact.cmm.cmm_bits(.W32))
+    c.g.op1(.UUConv { from: .W32, to: .W64 }, tag)
+}
+
+// ---- Several assignments at once ----
+
+/// `emitMultiAssign`: `regs` is a range of `Group.locals`, `values` a list of expressions.
+fn Gen.multi_assign(mut c: Gen, regs: fhc.exact.List, values: fhc.exact.List) {
+    if regs.len != values.len {
+        c.refuse("another number of results than registers")
+        return
+    }
+    if regs.len == 0 { return }
+    let stmts: Vec<Stmt> = []
+    for i in 0..regs.len {
+        stmts.push(Stmt { reg: c.g.locals[(regs.from + i).to_u64()], value: c.g.words[(values.from + i).to_u64()] })
+    }
+    if stmts.len() == 1 {
+        c.emit_assign(.Local { reg: stmts[0].reg }, stmts[0].value)
+        return
+    }
+    c.unscramble(stmts)
+}
+
+@derive(Copy)
+struct Stmt { reg: fhc.exact.cmm.LocalReg, value: u32 }
+
+/// `unscramble`: puts the assignments in an order in which none overwrites what a later one reads. A cycle is broken with a
+/// temporary.
+fn Gen.unscramble(mut c: Gen, stmts: [Stmt]) {
+    let graph = fhc.exact.Digraph.new()
+    for s in stmts {
+        graph.vertex()
+        for i in 0..stmts.len() {
+            // `regUsedIn` compares registers.
+            if c.compares(stmts[i].value) { c.look_now(s.reg.unique) }
+            if c.reads(stmts[i].value, s.reg) { graph.edge(i.to_u32()) }
+        }
+    }
+    graph.components()
+    for part in graph.parts {
+        let from = part.from.to_u64()
+        let first = stmts[graph.members[from].to_u64()]
+        if part.len == 1 {
+            c.emit_assign(.Local { reg: first.reg }, first.value)
+            continue
+        }
+        let temp = c.temp(c.g.expr_type(c.labels, first.value))
+        c.emit_assign(.Local { reg: temp }, first.value)
+        let rest: Vec<Stmt> = []
+        for i in from + 1..from + part.len.to_u64() { rest.push(stmts[graph.members[i].to_u64()]) }
+        c.unscramble(rest)
+        let value = c.local(temp)
+        c.emit_assign(.Local { reg: first.reg }, value)
+    }
+}
+
+/// Whether `regUsedIn` finds a register that it compares. GHC looks at those up to the first that is the same.
+fn Gen.compares(mut c: Gen, e: u32) -> bool {
+    match c.g.at(e) {
+        .Load { addr, .. } => c.compares(addr)
+        .Reg { reg } | .RegOff { reg, .. } => {
+            if reg is .Local { reg: r } { c.look_now(r.unique) }
+            true
+        }
+        .MachOp { args, .. } => {
+            let any = false
+            for i in args.from..args.from + args.len { if c.compares(c.g.words[i.to_u64()]) { any = true } }
+            any
+        }
+        _ => false
+    }
+}
+
+/// `regUsedIn` for a local register
+fn Gen.reads(c: Gen, e: u32, reg: fhc.exact.cmm.LocalReg) -> bool {
+    match c.g.at(e) {
+        .Load { addr, .. } => c.reads(addr, reg)
+        .Reg { reg: .Local { reg: r } } | .RegOff { reg: .Local { reg: r }, .. } => r.unique == reg.unique
+        .MachOp { args, .. } => {
+            for a in c.g.items(args) { if c.reads(a, reg) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+// ---- Switches ----
+
+/// A branch of a switch, before it has a label.
+@derive(Copy)
+struct Branch { value: fhc.exact.Int, code: Code }
+
+/// `emitSwitch`: a choice by constructor. `default` is empty code when `has_default` is false.
+fn Gen.emit_switch(mut c: Gen, on: u32, branches: [Branch], default: Code, has_default: bool, lo: i64, hi: i64) {
+    if branches.len() == 0 && has_default {
+        c.append(default)
+        return
+    }
+    if branches.len() == 1 && !has_default {
+        c.append(branches[0].code)
+        return
+    }
+    let join = c.unique()
+    let default_label = if has_default { c.label_code(join, default) } else { 0 }
+    let cases = c.label_branches(join, branches)
+    let value = c.trivial(on)
+    c.discrete_switch(false, value, move cases, default_label, fhc.exact.Int.of_i64(lo), fhc.exact.Int.of_i64(hi))
+    c.emit_label(join)
+}
+
+/// `label_branches`
+fn Gen.label_branches(mut c: Gen, join: u64, branches: [Branch]) -> Vec<fhc.exact.cmm.SwitchCase> {
+    let cases: Vec<fhc.exact.cmm.SwitchCase> = []
+    for b in branches { cases.push(fhc.exact.cmm.SwitchCase { value: b.value, to: c.label_code(join, b.code) }) }
+    cases
+}
+
+/// `label_code`: puts the code out of the way, followed by a jump to `join`.
+fn Gen.label_code(mut c: Gen, join: u64, code: Code) -> u64 {
+    let label = c.unique()
+    let before = c.start()
+    c.append(code)
+    c.mk_branch(join)
+    let whole = c.finish(before)
+    c.emit_out_of_line(label, whole)
+    label
+}
+
+/// `mk_discrete_switch` with `mkSwitchTargets`
+fn Gen.discrete_switch(
+    mut c: Gen, signed: bool, on: u32, move cases: Vec<fhc.exact.cmm.SwitchCase>, default: u64, lo: fhc.exact.Int, hi: fhc.exact.Int
+) {
+    if cases.len() == 1 && (lo == hi || default == 0) {
+        c.mk_branch(cases[0].to)
+        return
+    }
+    sort_cases(mut cases)
+    let from = c.g.cases.len()
+    for i in 0..cases.len() {
+        if cases[i].value.lt(lo) || hi.lt(cases[i].value) { continue }
+        // Of two with the same value the last one counts (`M.fromList`).
+        if i + 1 < cases.len() && cases[i + 1].value == cases[i].value { continue }
+        c.g.cases.push(cases[i])
+    }
+    let kept = list_since(from, c.g.cases.len())
+    let full = fhc.exact.Int.of_u64(kept.len.to_u64()) == hi.sub(lo).add(fhc.exact.Int.of_u64(1))
+    c.mk_last(.Switch { on, targets: fhc.exact.cmm.SwitchTargets { signed, lo, hi, default: if full { 0 } else { default }, cases: kept } })
+}
+
+/// Sorts by value, keeping the order of equal ones. They are nearly always sorted.
+fn sort_cases(mut cases: Vec<fhc.exact.cmm.SwitchCase>) {
+    let sorted = true
+    for i in 1..cases.len() { if cases[i].value.lt(cases[i - 1].value) { sorted = false } }
+    if sorted { return }
+    let size = 1u64
+    while size < cases.len() {
+        let merged: Vec<fhc.exact.cmm.SwitchCase> = []
+        let start = 0u64
+        while start < cases.len() {
+            let middle = std.num.min(start + size, cases.len())
+            let end = std.num.min(middle + size, cases.len())
+            let (a, b) = (start, middle)
+            while a < middle || b < end {
+                if b == end || (a < middle && cases[a].value.le(cases[b].value)) {
+                    merged.push(cases[a])
+                    a += 1
+                } else {
+                    merged.push(cases[b])
+                    b += 1
+                }
+            }
+            start = end
+        }
+        cases = move merged
+        size *= 2
+    }
+}
+
+/// A branch of a choice by literal.
+@derive(Copy)
+struct LitBranch { lit: fhc.exact.stg.Lit, code: Code }
+
+/// `emitCmmLitSwitch`. Floating point literals aren't allowed as patterns, so there is no `mk_float_switch` here.
+fn Gen.emit_lit_switch(mut c: Gen, on: u32, branches: [LitBranch], default: Code) {
+    if branches.len() == 0 {
+        c.append(default)
+        return
+    }
+    let value = c.trivial(on)
+    let join = c.unique()
+    let default_label = c.label_code(join, default)
+    let cases: Vec<fhc.exact.cmm.SwitchCase> = []
+    for b in branches {
+        let n = match b.lit {
+            .Char { value: n } => fhc.exact.Int.of_u64(n.to_u64())
+            .Number { value: n, .. } => n
+            _ => {
+                c.refuse("a choice by a literal that isn't a number")
+                fhc.exact.Int {}
+            }
+        }
+        cases.push(fhc.exact.cmm.SwitchCase { value: n, to: c.label_code(join, b.code) })
+    }
+    let kind: fhc.exact.stg.Rep = if branches[0].lit is .Number { kind, .. } { kind } else { .Word }
+    let signed = kind is .Int | .Int8 | .Int16 | .Int32 | .Int64
+    let bits = rep_type(kind).width.bits()
+    let one = fhc.exact.Int.of_u64(1)
+    let lo = if signed { one.shl(bits - 1).neg() } else { fhc.exact.Int {} }
+    let hi = one.shl(if signed { bits - 1 } else { bits }).sub(one)
+    c.discrete_switch(signed, value, move cases, default_label, lo, hi)
+    c.emit_label(join)
+}
+
+// ---- Calls of the runtime system ----
+
+/// A value passed to C, or a register that gets a result.
+@derive(Copy)
+struct Hinted { value: u32, hint: fhc.exact.cmm.Hint }
+
+/// `emitRtsCallGen` for an unsafe call. `results` is a range of `Group.locals` with a hint for each in `result_hints`.
+fn Gen.emit_rts_call(mut c: Gen, results: fhc.exact.List, result_hints: [fhc.exact.cmm.Hint], label: fhc.exact.cmm.Label, args: [Hinted]) {
+    let hints: Vec<u32> = []
+    let values: Vec<u32> = []
+    for a in args {
+        hints.push(a.hint.code())
+        values.push(a.value)
+    }
+    let arg_hints = c.g.list(hints)
+    let arg_list = c.g.list(values)
+    hints.clear()
+    for h in result_hints { hints.push(h.code()) }
+    let res_hints = c.g.list(hints)
+    let fun = c.label_expr(label)
+    let target = c.target(.Foreign { fun, conv: .CCall, args: arg_hints, results: res_hints, returns: true })
+    c.mk_middle(.UnsafeCall { target, results, args: arg_list })
+}
+
+fn Gen.target(mut c: Gen, t: fhc.exact.cmm.Target) -> u32 {
+    c.g.targets.push(t)
+    (c.g.targets.len() - 1).to_u32()
+}

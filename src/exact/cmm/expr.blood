@@ -1,0 +1,330 @@
+/// Types and properties of Cmm's expressions and operators, and small functions that build them.
+///
+/// Ported from GHC.Cmm.{Expr, Type, MachOp, Reg, Utils}, for a 64-bit machine.
+namespace fhc.exact.cmm
+
+// ---- Widths and types ----
+
+pub fn Width.bits(w: Width) -> u32 {
+    match w {
+        .W8 => 8
+        .W16 => 16
+        .W32 => 32
+        .W64 => 64
+        .W128 => 128
+        .W256 => 256
+        .W512 => 512
+    }
+}
+
+pub fn Width.bytes(w: Width) -> u32 { w.bits() / 8 }
+
+/// The logarithm of the number of bytes.
+pub fn Width.log(w: Width) -> u32 {
+    match w {
+        .W8 => 0
+        .W16 => 1
+        .W32 => 2
+        .W64 => 3
+        .W128 => 4
+        .W256 => 5
+        .W512 => 6
+    }
+}
+
+/// `cmmBits`
+pub fn cmm_bits(width: Width) -> Type { Type { cat: .Bits, width } }
+
+/// `cmmFloat`
+pub fn cmm_float(width: Width) -> Type { Type { cat: .Float, width } }
+
+/// `bWord`: a word that isn't a pointer the garbage collector follows.
+pub fn b_word() -> Type { Type { cat: .Bits, width: .W64 } }
+
+/// `gcWord`: a pointer the garbage collector follows.
+pub fn gc_word() -> Type { Type { cat: .GcPtr, width: .W64 } }
+
+/// `isFloatType`: false for vectors, as in GHC.
+pub fn Type.is_float(t: Type) -> bool { t.cat == .Float && t.lanes == 0 }
+
+pub fn Type.is_gc_ptr(t: Type) -> bool { t.cat == .GcPtr && t.lanes == 0 }
+
+/// `typeWidth`: of a vector, that of all its elements together.
+pub fn Type.whole_width(t: Type) -> Width {
+    if t.lanes == 0 { return t.width }
+    match t.lanes.to_u32() * t.width.bits() {
+        128 => .W128
+        256 => .W256
+        _ => .W512
+    }
+}
+
+// ---- Registers ----
+
+/// `cmmRegType`
+pub fn Reg.type_of(r: Reg) -> Type {
+    match r {
+        .Local { reg } => reg.type_
+        .Global { type_, .. } => type_
+    }
+}
+
+/// `cmmRegWidth`
+pub fn Reg.width(r: Reg) -> Width { r.type_of().whole_width() }
+
+/// GHC's `==` on `CmmReg`: local registers are equal when their uniques are, global ones when they
+/// are the same at the same type.
+pub fn Reg.same(a: Reg, b: Reg) -> bool {
+    if a is .Local { reg: x } {
+        if b is .Local { reg: y } { return x.unique == y.unique }
+        return false
+    }
+    if a is .Global { reg: x, type_: t } {
+        if b is .Global { reg: y, type_: u } { return x == y && t == u }
+    }
+    false
+}
+
+/// `globalRegSpillType`: the type a global register has in the register table.
+pub fn GlobalReg.spill_type(r: GlobalReg) -> Type {
+    match r {
+        .Vanilla { .. } | .Hp => gc_word()
+        .Float { .. } => cmm_float(.W32)
+        .Double { .. } => cmm_float(.W64)
+        .Long { .. } => cmm_bits(.W64)
+        .Xmm { .. } => Type { cat: .Bits, width: .W32, lanes: 4 }
+        .Ymm { .. } => Type { cat: .Bits, width: .W32, lanes: 8 }
+        .Zmm { .. } => Type { cat: .Bits, width: .W32, lanes: 16 }
+        _ => b_word()
+    }
+}
+
+// ---- Expressions ----
+
+/// `cmmLitType`
+pub fn Group.lit_type(g: Group, labels: Labels, lit: Lit) -> Type {
+    match lit {
+        .Int { width, .. } => cmm_bits(width)
+        .Float { width, .. } => cmm_float(width)
+        .Vec { items } => {
+            let one = g.lit_type(labels, g.lits[items.from.to_u64()])
+            Type { cat: one.cat, width: one.width, lanes: items.len.to_u8() }
+        }
+        .Label { label } => if labels.is_gc_ptr(label) { gc_word() } else { b_word() }
+        .LabelOff { label, .. } => if labels.is_gc_ptr(label) { gc_word() } else { b_word() }
+        .LabelDiffOff { width, .. } => cmm_bits(width)
+        .Block { .. } | .HighStackMark => b_word()
+    }
+}
+
+/// `cmmExprType`
+pub fn Group.expr_type(g: Group, labels: Labels, e: u32) -> Type {
+    match g.at(e) {
+        .Lit { lit } => g.lit_type(labels, lit)
+        .Load { type_, .. } => type_
+        .Reg { reg } => reg.type_of()
+        .RegOff { reg, .. } => reg.type_of()
+        .StackSlot { .. } | .Missing => b_word()
+        .MachOp { op, args } => {
+            if op.keeps_first_type() { return g.expr_type(labels, g.items(args)[0]) }
+            op.result_type()
+        }
+    }
+}
+
+/// `cmmExprWidth`
+pub fn Group.expr_width(g: Group, labels: Labels, e: u32) -> Width { g.expr_type(labels, e).whole_width() }
+
+/// Whether two expressions are equal: GHC's `==` on `CmmExpr`.
+pub fn Group.same_expr(g: Group, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    match g.at(a) {
+        .Missing => g.at(b) is .Missing
+        .Lit { lit } => if g.at(b) is .Lit { lit: other } { g.same_lit(lit, other) } else { false }
+        // GHC leaves the alignment out.
+        .Load { addr, type_, .. } => {
+            if g.at(b) is .Load { addr: other, type_: t, .. } { type_ == t && g.same_expr(addr, other) } else { false }
+        }
+        .Reg { reg } => if g.at(b) is .Reg { reg: other } { reg.same(other) } else { false }
+        .RegOff { reg, offset } => {
+            if g.at(b) is .RegOff { reg: other, offset: o } { offset == o && reg.same(other) } else { false }
+        }
+        .StackSlot { area, offset } => {
+            if g.at(b) is .StackSlot { area: other, offset: o } { area == other && offset == o } else { false }
+        }
+        .MachOp { op, args } => {
+            if g.at(b) is .MachOp { op: other, args: more } {
+                if op != other || args.len != more.len { return false }
+                for i in 0..args.len.to_u64() {
+                    if !g.same_expr(g.items(args)[i], g.items(more)[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// GHC's `==` on `CmmLit`.
+pub fn Group.same_lit(g: Group, a: Lit, b: Lit) -> bool {
+    match a {
+        .Int { value, width } => if b is .Int { value: v, width: w } { value == v && width == w } else { false }
+        .Float { bits, zero, width } => {
+            if b is .Float { bits: x, zero: z, width: w } { bits == x && zero == z && width == w } else { false }
+        }
+        .Vec { items } => {
+            if b is .Vec { items: more } {
+                if items.len != more.len { return false }
+                for i in 0..items.len {
+                    if !g.same_lit(g.lits[(items.from + i).to_u64()], g.lits[(more.from + i).to_u64()]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Label { label } => if b is .Label { label: l } { label == l } else { false }
+        .LabelOff { label, offset } => if b is .LabelOff { label: l, offset: o } { label == l && offset == o } else { false }
+        .LabelDiffOff { label, minus, offset, width } => {
+            if b is .LabelDiffOff { label: l, minus: m, offset: o, width: w } {
+                label == l && minus == m && offset == o && width == w
+            } else {
+                false
+            }
+        }
+        .Block { id } => if b is .Block { id: other } { id == other } else { false }
+        .HighStackMark => b is .HighStackMark
+    }
+}
+
+// ---- Building expressions ----
+
+/// An integer literal.
+pub fn int_lit(value: i64, width: Width) -> Expr { .Lit { lit: .Int { value: fhc.exact.Int.of_i64(value), width } } }
+
+/// `CmmMachOp op [a, b]`
+pub fn Group.op2(mut g: Group, op: MachOp, a: u32, b: u32) -> u32 {
+    let args = g.list([a, b])
+    g.expr(.MachOp { op, args })
+}
+
+/// `CmmMachOp op [a]`
+pub fn Group.op1(mut g: Group, op: MachOp, a: u32) -> u32 {
+    let args = g.list([a])
+    g.expr(.MachOp { op, args })
+}
+
+/// `cmmRegOff`
+pub fn cmm_reg_off(reg: Reg, offset: i64) -> Expr { if offset == 0 { .Reg { reg } } else { .RegOff { reg, offset } } }
+
+/// `cmmLabelOff`
+pub fn cmm_label_off(label: Label, offset: i64) -> Lit {
+    if offset == 0 { .Label { label } } else { .LabelOff { label, offset } }
+}
+
+/// `cmmOffsetLit`
+pub fn cmm_offset_lit(lit: Lit, by: i64) -> Lit {
+    match lit {
+        .Label { label } => cmm_label_off(label, by)
+        .LabelOff { label, offset } => cmm_label_off(label, offset + by)
+        .LabelDiffOff { label, minus, offset, width } => .LabelDiffOff { label, minus, offset: offset + by, width }
+        .Int { value, width } => .Int { value: value.add(fhc.exact.Int.of_i64(by)), width }
+        // GHC panics on the others.
+        _ => lit
+    }
+}
+
+/// `cmmOffset`: `e` moved by some bytes.
+pub fn Group.cmm_offset(mut g: Group, labels: Labels, e: u32, by: i64) -> u32 {
+    if by == 0 { return e }
+    match g.at(e) {
+        .Reg { reg } => g.expr(cmm_reg_off(reg, by))
+        .RegOff { reg, offset } => g.expr(cmm_reg_off(reg, offset + by))
+        .Lit { lit } => g.expr(.Lit { lit: cmm_offset_lit(lit, by) })
+        .StackSlot { area, offset } => g.expr(.StackSlot { area, offset: offset - by.to_i32() })
+        _ => {
+            if g.at(e) is .MachOp { op: .Add { w }, args } {
+                let (first, second) = (g.items(args)[0], g.items(args)[1])
+                if g.at(second) is .Lit { lit: .Int { value, .. } } {
+                    let sum = value.add(fhc.exact.Int.of_i64(by))
+                    let n = g.expr(.Lit { lit: .Int { value: sum, width: w } })
+                    return g.op2(.Add { w }, first, n)
+                }
+            }
+            let w = g.expr_width(labels, e)
+            let n = g.expr(int_lit(by, w))
+            g.op2(.Add { w }, e, n)
+        }
+    }
+}
+
+// ---- Operators ----
+
+/// Whether the result has the type of the first argument (`machOpResultType` gives `ty1`).
+pub fn MachOp.keeps_first_type(op: MachOp) -> bool {
+    match op {
+        .Add { .. } | .Sub { .. } | .And { .. } | .Or { .. } | .Xor { .. } | .AlignmentCheck { .. } => true
+        _ => false
+    }
+}
+
+/// `machOpResultType` for the other operators.
+pub fn MachOp.result_type(op: MachOp) -> Type {
+    match op {
+        .Mul { w } | .SMulMayOflo { w } | .SQuot { w } | .SRem { w } | .SNeg { w } | .UQuot { w } | .URem { w }
+            | .Not { w } | .Shl { w } | .UShr { w } | .SShr { w } => cmm_bits(w)
+        .FAdd { w } | .FSub { w } | .FNeg { w } | .FMul { w } | .FQuot { w } => cmm_float(w)
+        .Fma { w, .. } => cmm_float(w)
+        .SSConv { to, .. } | .UUConv { to, .. } | .XXConv { to, .. } | .FSConv { to, .. } => cmm_bits(to)
+        .SFConv { to, .. } | .FFConv { to, .. } => cmm_float(to)
+        .Vector { lanes, w, .. } => Type { cat: .Bits, width: w, lanes }
+        // Comparisons, and the ones that keep their argument's type.
+        _ => b_word()
+    }
+}
+
+/// `isCommutableMachOp`
+pub fn MachOp.is_commutable(op: MachOp) -> bool {
+    match op {
+        .Add { .. } | .Eq { .. } | .Ne { .. } | .Mul { .. } | .SMulMayOflo { .. } | .And { .. } | .Or { .. }
+            | .Xor { .. } | .FAdd { .. } | .FMul { .. } => true
+        _ => false
+    }
+}
+
+/// `isAssociativeMachOp`
+pub fn MachOp.is_associative(op: MachOp) -> bool {
+    op is .Add { .. } | .Mul { .. } | .And { .. } | .Or { .. } | .Xor { .. }
+}
+
+/// `isComparisonMachOp`
+pub fn MachOp.is_comparison(op: MachOp) -> bool {
+    match op {
+        .Eq { .. } | .Ne { .. } | .SGe { .. } | .SLe { .. } | .SGt { .. } | .SLt { .. } | .UGe { .. } | .ULe { .. }
+            | .UGt { .. } | .ULt { .. } => true
+        _ => op.is_float_comparison()
+    }
+}
+
+/// `isFloatComparison`
+pub fn MachOp.is_float_comparison(op: MachOp) -> bool {
+    op is .FEq { .. } | .FNe { .. } | .FGe { .. } | .FLe { .. } | .FGt { .. } | .FLt { .. }
+}
+
+/// `maybeInvertComparison`. Comparisons of floating point numbers can't be inverted: NaN.
+pub fn MachOp.invert_comparison(op: MachOp) -> Option<MachOp> {
+    match op {
+        .Eq { w } => .Some(.Ne { w })
+        .Ne { w } => .Some(.Eq { w })
+        .ULt { w } => .Some(.UGe { w })
+        .UGt { w } => .Some(.ULe { w })
+        .ULe { w } => .Some(.UGt { w })
+        .UGe { w } => .Some(.ULt { w })
+        .SLt { w } => .Some(.SGe { w })
+        .SGt { w } => .Some(.SLe { w })
+        .SLe { w } => .Some(.SGt { w })
+        .SGe { w } => .Some(.SLt { w })
+        _ => .None
+    }
+}

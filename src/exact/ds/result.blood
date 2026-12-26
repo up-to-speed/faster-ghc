@@ -1,0 +1,399 @@
+/// `MatchResult` and `DsWrapper` as data.
+///
+/// Ported from GHC.HsToCore.Monad (`MatchResult`) and GHC.HsToCore.Utils.
+namespace fhc.exact.core
+
+// ---- Wrappers ----
+
+/// `DsWrapper`, a function from expressions to expressions: index into `Ds.wraps`. 0 is `idDsWrapper`.
+@derive(Copy, Eq)
+pub struct DsWrap { pub id: u32 = 0 }
+
+@derive(Copy)
+pub enum DsWrapNode {
+    Same
+    /// `outer . inner`
+    Compose { outer: DsWrap, inner: DsWrap }
+    /// `\e -> App e (Type ty)`
+    TyApp { ty: Ty }
+    /// `Lam v`
+    Lam { v: Var }
+    /// `mkCoreLets binds`: a range of `Ds.binds`
+    Lets { binds: fhc.exact.List }
+    /// `bindNonRec v rhs`, `mkCoreLet (NonRec v rhs)`
+    Let { v: Var, rhs: Expr }
+    /// `wrapBind new old`
+    Rename { new: Var, old: Var }
+    /// `\e -> Lam x (res (mkCoreAppDs e arg))`
+    Fun { x: Var, arg: Expr, res: DsWrap }
+    /// `\e -> mkCastDs e co`
+    Cast { co: Co }
+    /// `\e -> app_ev specable e term`
+    EvApp { specable: bool, term: Expr }
+    /// `\e -> Case (Var v) v ty [Alt DEFAULT [] e]`
+    Eval { v: Var, ty: Ty }
+}
+
+pub fn Tc.new_ds_wrap(mut tc: Tc, node: DsWrapNode) -> DsWrap {
+    tc.ds.wraps.push(node)
+    DsWrap { id: (tc.ds.wraps.len() - 1).to_u32() }
+}
+
+/// `outer . inner`
+pub fn Tc.ds_compose(mut tc: Tc, outer: DsWrap, inner: DsWrap) -> DsWrap {
+    if outer.id == 0 { return inner }
+    if inner.id == 0 { return outer }
+    tc.new_ds_wrap(.Compose { outer, inner })
+}
+
+/// `mkCoreLets binds`
+pub fn Tc.ds_lets(mut tc: Tc, binds: [Bind]) -> DsWrap {
+    if binds.len() == 0 { return DsWrap {} }
+    let from = tc.ds.binds.len().to_u32()
+    for b in binds { tc.ds.binds.push(b) }
+    tc.new_ds_wrap(.Lets { binds: fhc.exact.List { from, len: binds.len().to_u32() } })
+}
+
+/// `wrapBind new old`
+pub fn Tc.ds_rename(mut tc: Tc, new: Var, old: Var) -> DsWrap { if tc.s.same_var(new, old) { DsWrap {} } else { tc.new_ds_wrap(.Rename { new, old }) } }
+
+/// `wrapBinds (zip new old)`
+pub fn Tc.ds_renames(mut tc: Tc, new: Vars, old: Vars) -> DsWrap {
+    let w = DsWrap {}
+    for i in 0..std.num.min(new.len, old.len) {
+        let one = tc.ds_rename(tc.s.var_at(new, i), tc.s.var_at(old, i))
+        w = tc.ds_compose(w, one)
+    }
+    w
+}
+
+/// Calls a wrapper.
+pub fn Tc.ds_wrap(mut tc: Tc, w: DsWrap, inner: Expr) -> Expr {
+    let e = inner
+    // What is still to be put around `e`, the innermost last.
+    let todo: Vec<DsWrap> = [w]
+    while todo.len() > 0 {
+        let now = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        match tc.ds.wraps[now.id.to_u64()] {
+            .Same => {}
+            .Compose { outer, inner } => {
+                todo.push(outer)
+                todo.push(inner)
+            }
+            .TyApp { ty } => e = tc.s.mk_app(e, tc.s.add_expr(.Type { ty }))
+            .Lam { v } => e = tc.s.mk_lams_of([v], e)
+            .Lets { binds } => for i in 0..binds.len { e = tc.s.mk_core_let(tc.ds.binds[(binds.from + binds.len - 1 - i).to_u64()], e) }
+            .Let { v, rhs } => e = tc.s.bind_non_rec(v, rhs, e)
+            .Rename { new, old } => {
+                let rhs = tc.s.var_to_core_expr(old)
+                e = tc.s.mk_let(tc.s.non_rec(new, rhs), e)
+            }
+            .Fun { x, arg, res } => {
+                let app = tc.mk_core_app_ds(e, arg)
+                e = tc.s.mk_lams_of([x], tc.ds_wrap(res, app))
+            }
+            .Cast { co } => e = tc.s.mk_cast_ds(e, co)
+            .EvApp { specable, term } => {
+                if !specable {
+                    let nospec = tc.s.mk_var(tc.s.known_id(fhc.exact.builtin.NOSPEC_ID_KEY))
+                    let ty = tc.s.expr_type(e)
+                    e = tc.s.mk_apps(nospec, [tc.s.add_expr(.Type { ty }), e])
+                }
+                e = tc.s.mk_app(e, term)
+            }
+            .Eval { v, ty } => {
+                let scrut = tc.s.mk_var(v)
+                e = tc.s.add_expr(.Case { scrut, binder: v, ty, alts: tc.s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: e }]) })
+            }
+        }
+    }
+    e
+}
+
+// ---- Match results ----
+
+/// `MatchResult CoreExpr`: an expression that may still lack what to do when nothing matches. Its number in `Ds.results` times 2, plus 1 if it can fail.
+@derive(Copy, Eq)
+pub struct MatchResult { priv bits: u32 = 0 }
+
+@derive(Copy)
+pub enum ResultNode {
+    Missing
+    /// `MR_Infallible (return e)`
+    Done { e: Expr }
+    /// `alwaysFailMatchResult`
+    Fail
+    /// `shareFailureHandler r`
+    Share { r: MatchResult }
+    /// `combineMatchResults first second`, where `first` can fail and shares its failure handler.
+    Combine { first: MatchResult, second: MatchResult }
+    /// `fmap wrap r`
+    Wrap { wrap: DsWrap, r: MatchResult }
+    /// `mkGuardedMatchResult cond r`
+    Guarded { cond: Expr, r: MatchResult }
+    /// `mkCoPrimCaseMatchResult`: `alts` is a range of `Ds.lit_alts`, sorted.
+    PrimCase { v: Var, ty: Ty, alts: fhc.exact.List }
+    /// `mkDataConCase`: `alts` is a range of `Ds.case_alts`, sorted.
+    DataCase { v: Var, ty: Ty, alts: fhc.exact.List, exhaustive: bool }
+    /// `mkPatSynCase`: `alt` is one of `Ds.case_alts`.
+    SynCase { v: Var, ty: Ty, alt: u32 }
+    /// `matchEmpty`
+    Empty { v: Var, ty: Ty }
+    /// `adjustMatchResultDs (dsLocalBinds binds) r`, where `known` is what is known at the bindings; without it that is what is known where this runs.
+    LocalBinds { binds: HsLocalBinds, known: Option<LdiId>, r: MatchResult }
+    /// `updPmNablasMatchResult known r`
+    Known { known: LdiId, r: MatchResult }
+    /// `MR_Infallible (goL stmts)` of `dsDo`
+    Do { flavour: DoFlavour, stmts: Seq<Stmt> }
+    /// `MR_Infallible (dsMcStmts stmts)`
+    Mc { stmts: Seq<Stmt> }
+}
+
+/// A case of a primitive literal.
+@derive(Copy)
+pub struct PrimAlt { pub lit: Literal, pub result: MatchResult }
+
+/// `CaseAlt`
+@derive(Copy)
+pub struct CaseAlt { pub con: ConLike, pub vars: Vars, pub wrap: Wrapper, pub result: MatchResult }
+
+/// `matchCanFail`
+pub fn MatchResult.can_fail(r: MatchResult) -> bool { r.bits & 1 == 1 }
+
+priv fn Tc.new_result(mut tc: Tc, can_fail: bool, node: ResultNode) -> MatchResult {
+    tc.ds.results.push(node)
+    MatchResult { bits: (tc.ds.results.len() - 1).to_u32() * 2 + (if can_fail { 1 } else { 0 }) }
+}
+
+/// `alwaysFailMatchResult`
+pub fn Tc.always_fail_match_result(mut tc: Tc) -> MatchResult { tc.new_result(true, .Fail) }
+
+/// `cantFailMatchResult`
+pub fn Tc.cant_fail_match_result(mut tc: Tc, e: Expr) -> MatchResult { tc.new_result(false, .Done { e }) }
+
+/// `MR_Infallible (goL stmts)`: the statements after a pattern in a `do` block.
+pub fn Tc.do_stmts_match_result(mut tc: Tc, flavour: DoFlavour, stmts: Seq<Stmt>) -> MatchResult { tc.new_result(false, .Do { flavour, stmts }) }
+
+/// `MR_Infallible (dsMcStmts stmts)`: the same in a monad comprehension.
+pub fn Tc.mc_stmts_match_result(mut tc: Tc, stmts: Seq<Stmt>) -> MatchResult { tc.new_result(false, .Mc { stmts }) }
+
+/// `shareFailureHandler`
+pub fn Tc.share_failure_handler(mut tc: Tc, r: MatchResult) -> MatchResult { if r.can_fail() { tc.new_result(true, .Share { r }) } else { r } }
+
+/// `combineMatchResults`
+pub fn Tc.combine_match_results(mut tc: Tc, first: MatchResult, second: MatchResult) -> MatchResult {
+    if !first.can_fail() { return first }
+    let shared = tc.share_failure_handler(first)
+    tc.new_result(true, .Combine { first: shared, second })
+}
+
+/// `foldr1 combineMatchResults`
+pub fn Tc.combine_all_match_results(mut tc: Tc, l: [MatchResult]) -> MatchResult {
+    let r = l[l.len() - 1]
+    for i in 1..l.len() { r = tc.combine_match_results(l[l.len() - 1 - i], r) }
+    r
+}
+
+/// `fmap wrap r`
+pub fn Tc.wrap_match_result(mut tc: Tc, wrap: DsWrap, r: MatchResult) -> MatchResult { if wrap.id == 0 { r } else { tc.new_result(r.can_fail(), .Wrap { wrap, r }) } }
+
+/// `mkCoLetMatchResult`, `mkViewMatchResult`, and `bindNonRec v rhs <$> r`
+pub fn Tc.let_match_result(mut tc: Tc, v: Var, rhs: Expr, r: MatchResult) -> MatchResult { tc.wrap_match_result(tc.new_ds_wrap(.Let { v, rhs }), r) }
+
+/// `mkEvalMatchResult`
+pub fn Tc.mk_eval_match_result(mut tc: Tc, v: Var, ty: Ty, r: MatchResult) -> MatchResult { tc.wrap_match_result(tc.new_ds_wrap(.Eval { v, ty }), r) }
+
+/// `mkGuardedMatchResult`
+pub fn Tc.mk_guarded_match_result(mut tc: Tc, cond: Expr, r: MatchResult) -> MatchResult { tc.new_result(true, .Guarded { cond, r }) }
+
+/// `adjustMatchResultDs (updPmNablas known . dsLocalBinds binds) r`
+pub fn Tc.local_binds_match_result(mut tc: Tc, binds: HsLocalBinds, known: Option<LdiId>, r: MatchResult) -> MatchResult {
+    if binds.id == 0 { r } else { tc.new_result(r.can_fail(), .LocalBinds { binds, known, r }) }
+}
+
+/// `updPmNablasMatchResult`
+pub fn Tc.known_match_result(mut tc: Tc, known: LdiId, r: MatchResult) -> MatchResult { tc.new_result(r.can_fail(), .Known { known, r }) }
+
+/// `matchEmpty`
+pub fn Tc.match_empty(mut tc: Tc, v: Var, ty: Ty) -> MatchResult { tc.new_result(true, .Empty { v, ty }) }
+
+/// `mkCoPrimCaseMatchResult`
+pub fn Tc.mk_co_prim_case_match_result(mut tc: Tc, v: Var, ty: Ty, alts: [PrimAlt]) -> MatchResult {
+    let sorted = alts.to_vec()
+    for i in 1..sorted.len() {
+        let x = sorted[i]
+        let k = i
+        while k > 0 && tc.s.cmp_literal(sorted[k - 1].lit, x.lit) > 0 {
+            sorted[k] = sorted[k - 1]
+            k -= 1
+        }
+        sorted[k] = x
+    }
+    let from = tc.ds.lit_alts.len().to_u32()
+    for a in sorted { tc.ds.lit_alts.push(a) }
+    tc.new_result(true, .PrimCase { v, ty, alts: fhc.exact.List { from, len: sorted.len().to_u32() } })
+}
+
+/// `mkCoAlgCaseMatchResult`
+pub fn Tc.mk_co_alg_case_match_result(mut tc: Tc, v: Var, ty: Ty, alts: [CaseAlt]) -> MatchResult {
+    let tags: Vec<u32> = []
+    let tycon = TyCon {}
+    let can_fail = false
+    for a in alts {
+        if a.con is .Data { con } {
+            let d = tc.s.datacon_header(con)
+            tags.push(d.tag)
+            tycon = d.rep_tycon
+        }
+        if a.result.can_fail() { can_fail = true }
+    }
+    if tc.s.is_new_tycon(tycon) {
+        let arg = tc.s.var_at(alts[0].vars, 0)
+        let (con, args) = tc.s.tc_split_ty_con_app(tc.s.var_type(v)) ?? (TyCon {}, Tys {})
+        let rhs = tc.s.unwrap_newtype_body(con, args, tc.s.mk_var(v))
+        return tc.let_match_result(arg, rhs, alts[0].result)
+    }
+    let order: Vec<u64> = [i for i in 0..alts.len()]
+    order.sort_by({ a, b => tags[a].cmp(tags[b]) })
+    let from = tc.ds.case_alts.len().to_u32()
+    for i in order { tc.ds.case_alts.push(alts[i]) }
+    // `matchConFamily` gives one alternative per constructor.
+    let exhaustive = tc.s.tycon_data_cons(tycon).len.to_u64() == alts.len()
+    tc.new_result(can_fail || !exhaustive, .DataCase { v, ty, alts: fhc.exact.List { from, len: alts.len().to_u32() }, exhaustive })
+}
+
+/// `mkCoSynCaseMatchResult`
+pub fn Tc.mk_co_syn_case_match_result(mut tc: Tc, v: Var, ty: Ty, alt: CaseAlt) -> MatchResult {
+    tc.ds.case_alts.push(alt)
+    tc.new_result(true, .SynCase { v, ty, alt: (tc.ds.case_alts.len() - 1).to_u32() })
+}
+
+/// `extractMatchResult`
+pub fn Tc.extract_match_result(mut tc: Tc, r: MatchResult, fail_: Expr) -> Expr fails { Stop } { tc.run_match_result(fail_, tc.share_failure_handler(r))? }
+
+/// `runMatchResult`: the expression, given what to do when nothing matches.
+pub fn Tc.run_match_result(mut tc: Tc, on_fail: Expr, result: MatchResult) -> Expr fails { Stop } {
+    let fail_ = on_fail
+    let r = result
+    // `combineMatchResults a (combineMatchResults b ..)`: the last comes first, and is what the one before does when it fails.
+    let earlier: Vec<MatchResult> = []
+    while tc.ds.results[(r.bits / 2).to_u64()] is .Combine { first, second } {
+        earlier.push(first)
+        r = second
+    }
+    let e = tc.run_one_match_result(fail_, r)?
+    for i in 0..earlier.len() { e = tc.run_one_match_result(e, earlier[earlier.len() - 1 - i])? }
+    e
+}
+
+priv fn Tc.run_one_match_result(mut tc: Tc, fail_: Expr, r: MatchResult) -> Expr fails { Stop } {
+    match tc.ds.results[(r.bits / 2).to_u64()] {
+        .Done { e } => e
+        .Fail => fail_
+        .Share { r } => {
+            let (bind, handler) = tc.mk_failure_pair(fail_)
+            let body = tc.run_match_result(handler, r)?
+            tc.s.mk_let(bind, body)
+        }
+        .Combine { .. } => tc.run_match_result(fail_, r)?
+        .Wrap { wrap, r } => {
+            let e = tc.run_match_result(fail_, r)?
+            tc.ds_wrap(wrap, e)
+        }
+        .Guarded { cond, r } => {
+            let body = tc.run_match_result(fail_, r)?
+            tc.s.mk_if_then_else(cond, body, fail_)
+        }
+        .PrimCase { v, ty, alts } => {
+            let out: Vec<Alt> = [Alt { con: .Default, vars: Vars {}, rhs: fail_ }]
+            for i in 0..alts.len {
+                let a = tc.ds.lit_alts[(alts.from + i).to_u64()]
+                let rhs = tc.run_match_result(fail_, a.result)?
+                out.push(Alt { con: .Lit { lit: a.lit }, vars: Vars {}, rhs })
+            }
+            let scrut = tc.s.mk_var(v)
+            tc.s.add_expr(.Case { scrut, binder: v, ty, alts: tc.s.add_alts(out) })
+        }
+        .DataCase { v, ty, alts, exhaustive } => {
+            let out: Vec<Alt> = []
+            if !exhaustive { out.push(Alt { con: .Default, vars: Vars {}, rhs: fail_ }) }
+            for i in 0..alts.len {
+                let alt = tc.data_case_alt(fail_, v, tc.ds.case_alts[(alts.from + i).to_u64()])?
+                out.push(alt)
+            }
+            let d = tc.s.var(v)
+            let scrut = tc.s.mk_var(v)
+            tc.s.mk_wild_case(scrut, d.mult, d.ty, ty, out)
+        }
+        .SynCase { v, ty, alt } => tc.pat_syn_case(fail_, v, ty, tc.ds.case_alts[alt.to_u64()])?
+        .Empty { v, ty } => {
+            let d = tc.s.var(v)
+            let scrut = tc.s.mk_var(v)
+            tc.s.mk_wild_case(scrut, d.mult, d.ty, ty, [Alt { con: .Default, vars: Vars {}, rhs: fail_ }])
+        }
+        .LocalBinds { binds, known, r } => {
+            let body = tc.run_match_result(fail_, r)?
+            let outer = tc.ds.ldi
+            tc.ds.ldi = known ?? outer
+            let e = tc.ds_local_binds(binds, body)?
+            tc.ds.ldi = outer
+            e
+        }
+        .Known { known, r } => {
+            let outer = tc.ds.ldi
+            tc.ds.ldi = known
+            let e = tc.run_match_result(fail_, r)?
+            tc.ds.ldi = outer
+            e
+        }
+        .Do { flavour, stmts } => tc.ds_do(flavour, stmts)?
+        .Mc { stmts } => tc.ds_mc_stmts(stmts)?
+        .Missing => fail tc.err("MatchResult")
+    }
+}
+
+/// `mk_alt` of `mkDataConCase`
+priv fn Tc.data_case_alt(mut tc: Tc, fail_: Expr, v: Var, a: CaseAlt) -> Alt fails { Stop } {
+    let body = tc.run_match_result(fail_, a.result)?
+    let con = match a.con { .Data { con } => con, .PatSyn { .. } => DataCon {} }
+    // `dataConBoxer`: constructors with a wrapper have one.
+    if tc.s.datacon(con).rep is .None { return Alt { con: .Data { con }, vars: a.vars, rhs: body } }
+    let d = tc.s.var(v)
+    let args = tc.s.ty_con_app_args(d.ty)
+    let (rep_ids, binds) = tc.s.box_data_con(tc.ds.tag, con, args, a.vars)
+    let scaled: Vec<Var> = []
+    for i in 0..rep_ids.len { scaled.push(tc.s.scale_var_by(d.mult, tc.s.var_at(rep_ids, i))) }
+    let rhs = body
+    for i in 0..binds.len() {
+        let p = binds[binds.len() - 1 - i]
+        rhs = tc.s.mk_let(tc.s.non_rec(p.v, p.rhs), rhs)
+    }
+    Alt { con: .Data { con }, vars: tc.s.add_vars(scaled), rhs }
+}
+
+/// `mkPatSynCase`
+priv fn Tc.pat_syn_case(mut tc: Tc, fail_: Expr, v: Var, ty: Ty, a: CaseAlt) -> Expr fails { Stop } {
+    let ps = match a.con { .PatSyn { ps } => ps, .Data { .. } => PatSyn {} }
+    let d = tc.s.patsyn(ps)
+    let matcher_id = tc.ds_lookup_id(d.matcher)?
+    let app = tc.s.nl_hs_ty_app(matcher_id, tc.s.add_tys([tc.s.runtime_rep(ty), ty]))
+    let matcher = tc.ds_expr(tc.s.mk_hs_wrap(a.wrap, app))?
+    let body = tc.run_match_result(fail_, a.result)?
+    let cont = tc.s.mk_lams(a.vars, body)
+    let void_arg = tc.s.void_arg_id()
+    if d.matcher_void { cont = tc.s.mk_lams_of([void_arg], cont) }
+    let failing = tc.s.mk_lams_of([void_arg], fail_)
+    tc.mk_core_apps_ds(matcher, [tc.s.mk_var(v), cont, failing])
+}
+
+/// `mkFailurePair`: a function for what to do when nothing matches, and its call.
+priv fn Tc.mk_failure_pair(mut tc: Tc, e: Expr) -> (Bind, Expr) {
+    let many = tc.s.wired.many_ty
+    let unit = tc.s.unboxed_unit_ty()
+    let fun_ty = tc.s.mk_vis_fun_ty_many(unit, tc.s.expr_type_later(e))
+    let fun = tc.new_fail_local_ds(many, fun_ty)
+    let arg = tc.s.set_id_one_shot(tc.new_sys_local_ds(many, unit), true)
+    let bind = tc.s.non_rec(fun, tc.s.mk_lams_of([arg], e))
+    (bind, tc.s.mk_app(tc.s.mk_var(fun), tc.s.unboxed_unit_expr()))
+}

@@ -1,0 +1,1029 @@
+/// Arity: how many arguments an expression can take before it does work, eta-expansion and eta-reduction, and moving casts out of the way
+/// of calls and constructors.
+///
+/// Ported from GHC.Core.Opt.Arity. Options are those of `-O0`, and `-fdicts-cheap` can be on. `-fpedantic-bottoms` isn't ported. Call arities come from an
+/// analysis that only `-O` runs.
+namespace fhc.exact.core
+
+// ---- Lambdas and types ----
+
+/// `exprBotStrictness_maybe`: for an expression that surely diverges, its arity, demand signature and CPR signature.
+pub fn Store.expr_bot_strictness(mut s: Store, e: Expr) -> Option<(u32, u32, u32)> { s.bot_sigs(s.cheap_arity_type(e)) }
+
+/// `arityTypeBotSigs_maybe`
+pub fn Store.bot_sigs(mut s: Store, at: ArityType) -> Option<(u32, u32, u32)> {
+    if at.div == DUNNO { return .None }
+    .Some((at.lams.len, s.mk_vanilla_dmd_sig(at.lams.len, DIVERGES), s.mk_bot_cpr_sig(at.lams.len)))
+}
+
+/// `typeOneShots`, at most `most` of them: for each argument of a function of this type whether it is called at most once, for each 1 or 0.
+fn Store.type_one_shots(mut s: Store, ty: Ty, most: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let rec = RecTc {}
+    let at = ty
+    while out.len() < most.to_u64() {
+        let t = s.core_full_view(at)
+        match s.ty(t) {
+            .ForAll { body, .. } => { at = body }
+            .Fun { arg, res, .. } => {
+                out.push(if s.is_state_hack_type(arg) { 1 } else { 0 })
+                at = res
+            }
+            .ConApp { tc, args } => {
+                let (inner, _) = match s.inst_new_ty_con(tc, args) { .Some(x) => x, .None => break }
+                rec = match s.check_rec_tc(rec, tc) { .Some(r) => r, .None => break }
+                at = inner
+            }
+            _ => break
+        }
+    }
+    out
+}
+
+/// `typeArity`: how many arguments a value of this type can take, looking through newtypes.
+pub fn Store.type_arity(mut s: Store, ty: Ty) -> u32 {
+    let n = 0u32
+    let rec = RecTc {}
+    let at = ty
+    while true {
+        let t = s.core_full_view(at)
+        match s.ty(t) {
+            .ForAll { body, .. } => { at = body }
+            .Fun { res, .. } => {
+                n += 1
+                at = res
+            }
+            .ConApp { tc, args } => {
+                let (inner, _) = match s.inst_new_ty_con(tc, args) { .Some(x) => x, .None => break }
+                rec = match s.check_rec_tc(rec, tc) { .Some(r) => r, .None => break }
+                at = inner
+            }
+            _ => break
+        }
+    }
+    n
+}
+
+/// `isStateHackType`: `State#`. Functions with such an argument are taken to be called once.
+pub fn Store.is_state_hack_type(mut s: Store, ty: Ty) -> bool { s.has_key(s.ty_con_app_ty_con(ty), fhc.exact.builtin.STATE_PRIM_TYCON_KEY) }
+
+/// `idStateHackOneShotInfo` of an Id.
+pub fn Store.is_one_shot_id(mut s: Store, v: Var) -> bool { s.id_info(v).one_shot || s.is_state_hack_type(s.var_type(v)) }
+
+/// `isOneShotBndr`
+pub fn Store.is_one_shot_bndr(mut s: Store, v: Var) -> bool { s.is_ty_var(v) || s.is_one_shot_id(v) }
+
+/// `zapLamBndrs`
+pub fn Store.zap_lam_bndrs(mut s: Store, args: u32, vars: [Var]) -> Vec<Var> {
+    let out: Vec<Var> = []
+    let needed = false
+    for i in 0..vars.len() {
+        if i >= args.to_u64() && !s.is_one_shot_bndr(vars[i]) { needed = true }
+        out.push(vars[i])
+    }
+    if needed { for i in 0..std.num.min(vars.len(), args.to_u64()) { if s.is_id(vars[i]) { out[i] = s.zap_lam_id_info(vars[i]) } } }
+    out
+}
+
+// ---- Arity types ----
+
+/// `ArityType`: a word of `Store.words` for each lambda, `LAM_ONE_SHOT` and `LAM_COSTLY`, the outermost first; and what happens after them
+/// (`DUNNO`, `EXN_OR_DIV`, `DIVERGES`).
+@derive(Copy)
+pub struct ArityType { pub lams: fhc.exact.List = fhc.exact.List {}, pub div: u8 = 0 }
+
+const LAM_ONE_SHOT: u32 = 1
+/// Work happens before this lambda's argument arrives.
+const LAM_COSTLY: u32 = 2
+
+/// `botArityType`
+priv fn bot_arity_type() -> ArityType { ArityType { div: DIVERGES } }
+
+/// `mkBotArityType`
+pub fn Store.mk_bot_arity_type(mut s: Store, one_shots: [u32]) -> ArityType { ArityType { lams: s.add_words(one_shots), div: DIVERGES } }
+
+/// The arity type after an argument.
+priv fn ArityType.after_one(x: ArityType) -> ArityType { ArityType { lams: fhc.exact.List { from: x.lams.from + 1, len: x.lams.len - 1 }, div: x.div } }
+
+/// `arityTypeArity`
+pub fn ArityType.arity(x: ArityType) -> u32 { x.lams.len }
+
+priv fn Store.lam_at(s: Store, l: fhc.exact.List, i: u32) -> u32 { s.words[(l.from + i).to_u64()] }
+
+priv fn Store.same_arity_type(s: Store, a: ArityType, b: ArityType) -> bool {
+    if a.div != b.div || a.lams.len != b.lams.len { return false }
+    for i in 0..a.lams.len { if s.lam_at(a.lams, i) != s.lam_at(b.lams, i) { return false } }
+    true
+}
+
+/// `safeArityType`: up to the first lambda that would repeat work.
+priv fn Store.safe_arity_type(s: Store, x: ArityType) -> ArityType {
+    let costly = false
+    for i in 0..x.lams.len {
+        let l = s.lam_at(x.lams, i)
+        if l & LAM_COSTLY != 0 { costly = true }
+        if costly && l & LAM_ONE_SHOT == 0 { return ArityType { lams: fhc.exact.List { from: x.lams.from, len: i } } }
+    }
+    x
+}
+
+/// `trimArityType`
+priv fn trim_arity_type(most: u32, x: ArityType) -> ArityType { if x.lams.len <= most { x } else { ArityType { lams: fhc.exact.List { from: x.lams.from, len: most } } } }
+
+/// `addWork`
+priv fn Store.add_work(mut s: Store, x: ArityType) -> ArityType {
+    if x.lams.len == 0 || s.lam_at(x.lams, 0) & LAM_COSTLY != 0 { return x }
+    let from = s.words.len().to_u32()
+    for i in 0..x.lams.len { s.words.push(s.lam_at(x.lams, i) | (if i == 0 { LAM_COSTLY } else { 0 })) }
+    ArityType { lams: fhc.exact.List { from, len: x.lams.len }, div: x.div }
+}
+
+/// `arityLam`
+priv fn Store.arity_lam(mut s: Store, v: Var, x: ArityType) -> ArityType {
+    let first = if x.div != DUNNO || s.is_one_shot_id(v) { LAM_ONE_SHOT } else { 0 }
+    let from = s.words.len().to_u32()
+    s.words.push(first)
+    for i in 0..x.lams.len { s.words.push(s.lam_at(x.lams, i)) }
+    ArityType { lams: fhc.exact.List { from, len: x.lams.len + 1 }, div: x.div }
+}
+
+/// `andArityType`
+priv fn Store.and_arity_type(mut s: Store, a: ArityType, b: ArityType) -> ArityType {
+    let both = std.num.min(a.lams.len, b.lams.len)
+    // The one that ends first says what comes after: `andWithTail`.
+    let (short, long) = if a.lams.len <= b.lams.len { (a, b) } else { (b, a) }
+    let dead = short.div != DUNNO
+    if both == 0 && (dead || long.lams.len == 0) { return if dead { long } else { ArityType {} } }
+    let from = s.words.len().to_u32()
+    for i in 0..long.lams.len {
+        let l = s.lam_at(long.lams, i)
+        s.words.push(if i < both { l | s.lam_at(short.lams, i) } else if dead { l } else { l | LAM_COSTLY })
+    }
+    ArityType { lams: fhc.exact.List { from, len: long.lams.len }, div: if dead { long.div } else { DUNNO } }
+}
+
+/// `combineWithDemandOneShots`
+priv fn Store.with_one_shots(mut s: Store, x: ArityType, shots: fhc.exact.List) -> ArityType {
+    if x.lams.len == 0 || shots.len == 0 { return x }
+    let from = s.words.len().to_u32()
+    for i in 0..x.lams.len { s.words.push(s.lam_at(x.lams, i) | (if i < shots.len { s.lam_at(shots, i) } else { 0 })) }
+    if x.div == DUNNO {
+        for i in x.lams.len..shots.len {
+            if s.lam_at(shots, i) == 0 { break }
+            s.words.push(LAM_COSTLY | LAM_ONE_SHOT)
+        }
+    }
+    ArityType { lams: fhc.exact.List { from, len: s.words.len().to_u32() - from }, div: x.div }
+}
+
+/// `idArityType`
+priv fn Store.id_arity_type(mut s: Store, v: Var) -> ArityType {
+    let info = s.id_info(v)
+    let n = info.arity
+    let div = DUNNO
+    if s.is_dead_end_sig(info.dmd_sig) {
+        n = s.sig_depth(info.dmd_sig)
+        div = s.sig_divergence(info.dmd_sig)
+    } else if s.is_empty_ty(s.var_type(v)) { return bot_arity_type() }
+    if n == 0 { return ArityType { div } }
+    let shots = s.type_one_shots(s.var_type(v), n)
+    ArityType { lams: s.add_words(shots), div }
+}
+
+/// `cheapArityType`
+pub fn Store.cheap_arity_type(mut s: Store, e: Expr) -> ArityType {
+    match s.expr(e) {
+        .Var { v } => s.id_arity_type(v)
+        .Cast { e: x, .. } => s.cheap_arity_type(x)
+        .Tick { tick, e: x } if !tickish_is_code(tick) => s.cheap_arity_type(x)
+        .Lam { v, body } => {
+            let x = s.cheap_arity_type(body)
+            if s.is_id(v) { s.arity_lam(v, x) } else { x }
+        }
+        .App { fun, arg } => {
+            let x = s.cheap_arity_type(fun)
+            if s.expr(arg) is .Type { .. } || x.lams.len == 0 { return x }
+            if x.div != DUNNO || s.expr_is_trivial(arg) { x.after_one() } else { ArityType {} }
+        }
+        .Case { alts, .. } if alts.len == 0 => bot_arity_type()
+        _ => ArityType {}
+    }
+}
+
+/// `exprArity`
+pub fn Store.expr_arity(s: Store, e: Expr) -> u32 {
+    let at = e
+    let lams = 0u32
+    let args = 0u32
+    while true {
+        match s.expr(at) {
+            .Var { v } => {
+                let n = s.id_info(v).arity
+                return lams + (if n > args { n - args } else { 0 })
+            }
+            .Lam { v, body } => {
+                if s.is_id(v) { if args > 0 { args -= 1 } else { lams += 1 } }
+                at = body
+            }
+            .Tick { tick, e: x } if !tickish_is_code(tick) => { at = x }
+            .Cast { e: x, .. } => { at = x }
+            .App { fun, arg } => {
+                if !(s.expr(arg) is .Type { .. }) {
+                    if !s.expr_is_trivial(arg) { return lams }
+                    args += 1
+                }
+                at = fun
+            }
+            _ => return lams
+        }
+    }
+    0
+}
+
+/// `exprIsDeadEnd`
+pub fn Store.expr_is_dead_end(mut s: Store, e: Expr) -> bool {
+    let at = e
+    let n = 0u32
+    while true {
+        match s.expr(at) {
+            .App { fun, arg } => {
+                if !(s.expr(arg) is .Type { .. }) { n += 1 }
+                at = fun
+            }
+            .Tick { e: x, .. } | .Cast { e: x, .. } => { at = x }
+            .Let { body, .. } => { at = body }
+            .Lam { v, body } => {
+                if s.is_id(v) { return false }
+                at = body
+            }
+            .Case { alts, .. } => return alts.len == 0
+            .Var { v } => return s.is_dead_end_app_sig(s.id_info(v).dmd_sig, n) || s.is_empty_ty(s.var_type(v))
+            _ => return false
+        }
+    }
+    false
+}
+
+// ---- Finding the arity type of an expression ----
+
+/// What `ArityEnv` says about a variable. Many are never asked for.
+@derive(Copy)
+priv enum AritySig { Known { at: ArityType }, OfRhs { rhs: Expr, env: fhc.exact.Map64 } }
+
+/// `am_sigs`: an environment is a map from uniques to places in `sigs`.
+priv struct Arities {
+    sigs: Vec<AritySig>
+    /// `ao_dicts_cheap`
+    dicts_cheap: bool
+}
+
+priv fn Arities.new(dicts_cheap: bool) -> Arities { Arities { sigs: [.Known { at: ArityType {} }], dicts_cheap } }
+
+/// `extendSigEnv`
+priv fn Arities.extend(mut a: Arities, mut s: Store, env: fhc.exact.Map64, v: Var, sig: AritySig) -> fhc.exact.Map64 {
+    a.sigs.push(sig)
+    s.maps.insert(env, s.unique(v), a.sigs.len().to_u32() - 1)
+}
+
+/// `delInScope`
+priv fn Store.without(mut s: Store, env: fhc.exact.Map64, v: Var) -> fhc.exact.Map64 { if env.is_empty() { env } else { s.maps.delete(env, s.unique(v)) } }
+
+/// `lookupSigEnv`
+priv fn Arities.look(mut a: Arities, mut s: Store, env: fhc.exact.Map64, v: Var) -> Option<ArityType> {
+    if env.is_empty() { return .None }
+    let i = s.maps.get(env, s.unique(v)).to_u64()
+    if i == 0 { return .None }
+    match a.sigs[i] {
+        .Known { at } => .Some(at)
+        .OfRhs { rhs, env: inner } => {
+            let x = a.arity_type(mut s, inner, rhs)
+            let at = s.safe_arity_type(x)
+            a.sigs[i] = .Known { at }
+            .Some(at)
+        }
+    }
+}
+
+/// `exprEtaExpandArity`
+pub fn Store.expr_eta_expand_arity(mut s: Store, e: Expr, dicts_cheap: bool) -> Option<ArityType> {
+    let a = Arities.new(dicts_cheap)
+    let x = a.arity_type(mut s, fhc.exact.Map64 {}, e)
+    let at = s.safe_arity_type(x)
+    if at.lams.len == 0 { .None } else { .Some(at) }
+}
+
+/// `findRhsArity`: whether eta-expansion makes a binding's arity larger, and its arity type.
+pub fn Store.find_rhs_arity(mut s: Store, rec: bool, v: Var, rhs: Expr, dicts_cheap: bool) -> (bool, ArityType) {
+    let join = s.is_join_id(v)
+    let ty = s.var_type(v)
+    if join && !rec {
+        let x = s.cheap_arity_type(rhs)
+        return (false, trim_arity_type(s.type_arity(ty), x))
+    }
+    let old_arity = s.expr_arity(rhs)
+    // `idDemandOneShots`
+    let shots = s.arg_one_shots(s.id_info(v).demand)
+    let a = Arities.new(dicts_cheap)
+    if !rec {
+        let x = a.arity_step(mut s, fhc.exact.Map64 {}, ty, rhs, shots)
+        return (x.lams.len > old_arity, x)
+    }
+    let cur = bot_arity_type()
+    // The arity only goes down.
+    let rounds = 0u32
+    while cur.div != DUNNO || cur.lams.len > old_arity {
+        rounds += 1
+        if rounds > 10_000 {
+            s.panic("findRhsArity: no end")
+            break
+        }
+        let env = a.extend(mut s, fhc.exact.Map64 {}, v, .Known { at: cur })
+        let next = a.arity_step(mut s, env, ty, rhs, shots)
+        if s.same_arity_type(next, cur) { break }
+        cur = next
+    }
+    (!join && cur.lams.len > old_arity, cur)
+}
+
+/// `step`
+priv fn Arities.arity_step(mut a: Arities, mut s: Store, env: fhc.exact.Map64, ty: Ty, rhs: Expr, shots: fhc.exact.List) -> ArityType {
+    let x = a.arity_type(mut s, env, rhs)
+    let at = s.safe_arity_type(s.with_one_shots(x, shots))
+    trim_arity_type(s.type_arity(ty), at)
+}
+
+/// `arityType`
+priv fn Arities.arity_type(mut a: Arities, mut s: Store, env0: fhc.exact.Map64, from: Expr) -> ArityType {
+    let env = env0
+    let e = from
+    while true {
+        match s.expr(e) {
+            .Cast { e: x, .. } => { e = x }
+            .Tick { tick, e: x } if !tickish_is_code(tick) => { e = x }
+            .Var { v } => return match a.look(mut s, env, v) { .Some(x) => x, .None => s.id_arity_type(v) }
+            .Lam { v, body } => {
+                let inner = s.without(env, v)
+                if !s.is_id(v) {
+                    env = inner
+                    e = body
+                    continue
+                }
+                let x = a.arity_type(mut s, inner, body)
+                return s.arity_lam(v, x)
+            }
+            .App { fun, arg } => {
+                if s.expr(arg) is .Type { .. } {
+                    e = fun
+                    continue
+                }
+                let x = a.arity_type(mut s, env, fun)
+                if x.lams.len == 0 { return x }
+                let rest = x.after_one()
+                if rest.lams.len == 0 { return rest }
+                let cheap = s.lam_at(x.lams, 0) & LAM_COSTLY == 0 && a.is_cheap(mut s, env, 0, arg)
+                return if cheap { rest } else { s.add_work(rest) }
+            }
+            .Case { scrut, binder, alts, .. } => {
+                if alts.len == 0 || s.expr_is_dead_end(scrut) { return bot_arity_type() }
+                let inner = s.without(env, binder)
+                let x = ArityType {}
+                let i = alts.len
+                while i > 0 {
+                    i -= 1
+                    let alt = s.alts[(alts.from + i).to_u64()]
+                    let below = inner
+                    for k in 0..alt.vars.len { below = s.without(below, s.var_at(alt.vars, k)) }
+                    let y = a.arity_type(mut s, below, alt.rhs)
+                    x = if i + 1 == alts.len { y } else { s.and_arity_type(y, x) }
+                }
+                if x.lams.len == 0 { return x }
+                let free = a.is_cheap_of(mut s, env, scrut, s.var_type(binder)) || s.expr_ok_for_speculation(scrut)
+                return if free { x } else { s.add_work(x) }
+            }
+            .Let { bind, body } => {
+                let inner = env
+                for i in 0..bind.pairs.len {
+                    let p = s.pairs[(bind.pairs.from + i).to_u64()]
+                    if bind.rec {
+                        let at = s.id_arity_type(p.v)
+                        inner = a.extend(mut s, inner, p.v, .Known { at })
+                    } else if s.is_id(p.v) { inner = a.extend(mut s, inner, p.v, .OfRhs { rhs: p.rhs, env }) }
+                }
+                let x = a.arity_type(mut s, inner, body)
+                if x.lams.len == 0 { return x }
+                for i in 0..bind.pairs.len {
+                    let p = s.pairs[(bind.pairs.from + i).to_u64()]
+                    if !a.is_cheap_of(mut s, if bind.rec { inner } else { env }, p.rhs, s.var_type(p.v)) { return s.add_work(x) }
+                }
+                return x
+            }
+            _ => return ArityType {}
+        }
+    }
+    ArityType {}
+}
+
+/// `myExprIsCheap`, for an expression whose type is known.
+priv fn Arities.is_cheap_of(mut a: Arities, mut s: Store, env: fhc.exact.Map64, e: Expr, ty: Ty) -> bool { a.dicts_cheap && s.is_dict_ty(ty) || s.is_call_stack_pred_ty(ty) || a.is_cheap(mut s, env, 0, e) }
+
+/// `exprIsCheapX (myIsCheapApp sigs)`, for an expression with `args` value arguments.
+priv fn Arities.is_cheap(mut a: Arities, mut s: Store, env0: fhc.exact.Map64, args: u32, from: Expr) -> bool {
+    if env0.is_empty() && args == 0 { return s.expr_is_cheap(from) }
+    let env = env0
+    let e = from
+    let n = args
+    while true {
+        match s.expr(e) {
+            .Var { v } => return match a.look(mut s, env, v) {
+                .Some(at) => at.div != DUNNO || n == 0 || n < at.lams.len
+                .None => s.is_cheap_app(v, n)
+            }
+            .Lit { .. } | .Type { .. } | .Coercion { .. } => return true
+            .Cast { e: x, .. } => { e = x }
+            .Tick { tick, e: x } => {
+                if tickish_counts(tick) { return false }
+                e = x
+            }
+            .Lam { v, body } => {
+                if s.is_id(v) {
+                    if n == 0 { return true }
+                    n -= 1
+                }
+                e = body
+            }
+            .App { fun, arg } => {
+                if s.expr(arg) is .Type { .. } {
+                    e = fun
+                    continue
+                }
+                if !a.is_cheap(mut s, env, n + 1, fun) { return false }
+                n = 0
+                e = arg
+            }
+            .Case { scrut, alts, .. } => {
+                if !a.is_cheap(mut s, env, 0, scrut) { return false }
+                for i in 0..alts.len { if !a.is_cheap(mut s, env, n, s.alts[(alts.from + i).to_u64()].rhs) { return false } }
+                return true
+            }
+            .Let { bind, body } => {
+                for i in 0..bind.pairs.len { if !a.is_cheap(mut s, env, 0, s.pairs[(bind.pairs.from + i).to_u64()].rhs) { return false } }
+                e = body
+            }
+            .Missing => return false
+        }
+    }
+    false
+}
+
+// ---- Eta-expansion ----
+
+/// `EtaInfo`: the new binders, and the coercion for the result or 0.
+@derive(Copy)
+priv struct EtaInfo { vars: Vars, co: Co }
+
+/// `etaExpand`
+pub fn Store.eta_expand(mut s: Store, n: u32, e: Expr) -> Expr {
+    let shots: Vec<u32> = []
+    for _ in 0..n { shots.push(0) }
+    // GHC looks at the free variables only where lambdas are missing: that can read what nothing has looked at yet.
+    s.eta_expand_with(Scope.of(if s.has_lambdas(n, e) { fhc.exact.Map64 {} } else { s.expr_free_vars(e) }), shots, e)
+}
+
+/// Whether an expression has `n` lambdas for values, under casts around it.
+priv fn Store.has_lambdas(s: Store, n: u32, e: Expr) -> bool {
+    let at = e
+    while s.expr(at) is .Cast { e: x, .. } { at = x }
+    let left = n
+    while left > 0 {
+        match s.expr(at) {
+            .Lam { v, body } => {
+                if !s.is_ty_var(v) { left -= 1 }
+                at = body
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+/// `etaExpandAT`
+pub fn Store.eta_expand_at(mut s: Store, in_scope: Scope, at: ArityType, e: Expr) -> Expr {
+    let shots: Vec<u32> = []
+    for i in 0..at.lams.len { shots.push(s.lam_at(at.lams, i) & LAM_ONE_SHOT) }
+    s.eta_expand_with(in_scope, shots, e)
+}
+
+/// `eta_expand`: `shots` has a word for each lambda wanted, 1 if it is called once.
+priv fn Store.eta_expand_with(mut s: Store, in_scope: Scope, shots: [u32], e: Expr) -> Expr {
+    if s.expr(e) is .Cast { e: x, co } { return s.mk_cast(s.eta_expand_with(in_scope, shots, x), co) }
+    let u = Subst { in_scope }
+    let top: Vec<Var> = []
+    let left = 0u64
+    let at = e
+    while left < shots.len() {
+        match s.expr(at) {
+            .Lam { v, body } => {
+                u = s.extend_in_scope(u, v)
+                if !s.is_ty_var(v) { left += 1 }
+                top.push(v)
+                at = body
+            }
+            _ => break
+        }
+    }
+    if left == shots.len() { return e }
+    let (scope, eis) = s.mk_eta_ww(shots[left..], u.in_scope, s.expr_type(at))
+    let (fun, args) = s.collect_args(at)
+    let (ticks, inner) = s.strip_floatable_ticks(fun)
+    if !ticks.is_empty() { at = s.mk_apps(inner, args) }
+    let new: Vec<Var> = []
+    for v in top { new.push(v) }
+    for i in 0..eis.vars.len { new.push(s.var_at(eis.vars, i)) }
+    let co = s.mk_pi_mcos(s.add_vars(top), eis.co)
+    let body = s.eta_info_app(Subst { in_scope: scope }, at, eis)
+    // `etaInfoAbs`
+    let made = s.mk_cast_mco(s.mk_lams(s.add_vars(new), body), s.mk_sym_mco(co))
+    s.mk_ticks(ticks, made)
+}
+
+/// `etaInfoApp`
+priv fn Store.eta_info_app(mut s: Store, u0: Subst, e0: Expr, eis0: EtaInfo) -> Expr {
+    let around = Around.new()
+    let u = u0
+    let e = e0
+    let eis = eis0
+    while true {
+        match s.expr(e) {
+            .Tick { tick, e: x } => {
+                around.frames.push(.Tick { tick })
+                e = x
+            }
+            .Cast { e: x, co } => {
+                eis.co = s.check_reflexive_mco(s.mk_trans_mco_r(s.subst_co(u, co), eis.co))
+                e = x
+            }
+            .Case { scrut, binder, ty, alts } => {
+                let new_scrut = s.subst_expr_sc(u, scrut)
+                let (inner, b) = s.subst_bndr(u, binder)
+                // `etaInfoAppTy`
+                let t = if eis.co.id == 0 { s.subst_ty(u, ty) } else { s.coercion_r_kind(eis.co) }
+                let args: Vec<Expr> = []
+                for i in 0..eis.vars.len { args.push(s.var_to_core_expr(s.var_at(eis.vars, i))) }
+                let new_ty = s.apply_type_to_args(t, args)
+                let made: Vec<Alt> = []
+                for i in 0..alts.len {
+                    let alt = s.alts[(alts.from + i).to_u64()]
+                    let (below, vars) = s.subst_bndrs(inner, alt.vars)
+                    made.push(Alt { con: alt.con, vars, rhs: s.eta_info_app(below, alt.rhs, eis) })
+                }
+                let new_alts = s.add_alts(made)
+                return s.close(mut around, s.add_expr(.Case { scrut: new_scrut, binder: b, ty: new_ty, alts: new_alts }))
+            }
+            .Let { bind, body } if !s.is_join_bind(bind) => {
+                let (inner, b) = s.subst_bind_sc(u, bind)
+                around.frames.push(.Let { bind: b })
+                u = inner
+                e = body
+            }
+            .Lam { v, body } if eis.vars.len > 0 => {
+                match s.push_mco_arg(eis.co, s.var_to_core_expr(s.var_at(eis.vars, 0))) {
+                    .Some((arg, co)) => {
+                        u = s.extend_subst(u, v, arg)
+                        e = body
+                        eis = EtaInfo { vars: eis.vars.drop(1), co }
+                    }
+                    .None => break
+                }
+            }
+            _ => break
+        }
+    }
+    let x = s.mk_cast_mco(s.subst_expr_sc(u, e), s.check_reflexive_mco(eis.co))
+    s.close(mut around, s.mk_var_apps(x, eis.vars))
+}
+
+/// What `mkEtaWW` goes through in a type.
+@derive(Copy)
+priv enum EtaStep { ForAll { v: Var }, Fun { v: Var }, Newtype { co: Co } }
+
+/// `mkEtaWW`: binders for the arguments of a function of this type, as many as `shots` asks for.
+priv fn Store.mk_eta_ww(mut s: Store, shots: [u32], in_scope: Scope, ty: Ty) -> (Scope, EtaInfo) {
+    let u = Subst { in_scope }
+    let steps: Vec<EtaStep> = []
+    let vars: Vec<Var> = []
+    let t = ty
+    let n = 0u32
+    let left = 0u64
+    while left < shots.len() {
+        if s.split_for_all_ty_co_var(t) is .Some((v, body)) {
+            let (inner, w) = s.subst_var_bndr(u, v)
+            if !s.is_ty_var(v) { left += 1 }
+            u = inner
+            steps.push(.ForAll { v: w })
+            vars.push(w)
+            t = body
+            continue
+        }
+        if s.split_fun_ty(t) is .Some(f) && s.type_has_fixed_runtime_rep(f.arg) {
+            let (inner, id) = s.fresh_eta_id(n, u, f.mult, f.arg)
+            let w = s.set_id_one_shot(id, shots[left] != 0)
+            u = inner
+            steps.push(.Fun { v: w })
+            vars.push(w)
+            n += 1
+            left += 1
+            t = f.res
+            continue
+        }
+        match s.top_normalise_new_type(t) {
+            .Some((co, inner)) => {
+                steps.push(.Newtype { co: s.subst_co(u, co) })
+                t = inner
+            }
+            .None => break
+        }
+    }
+    let co = Co {}
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        co = match steps[i] {
+            .ForAll { v } => s.mk_homo_for_all_mco(v, co)
+            .Fun { v } => s.mk_fun_res_mco(v, co)
+            .Newtype { co: c } => s.mk_trans_mco_r(c, co)
+        }
+    }
+    (u.in_scope, EtaInfo { vars: s.add_vars(vars), co })
+}
+
+/// `freshEtaId`
+priv fn Store.fresh_eta_id(mut s: Store, n: u32, u: Subst, mult: Ty, ty: Ty) -> (Subst, Var) {
+    let new_mult = s.subst_ty(u, mult)
+    let new_ty = s.subst_ty(u, ty)
+    let v = s.mk_sys_local_or_co_var("eta", fhc.exact.make_unique('B', n.to_u64()), new_mult, new_ty)
+    let id = s.uniq_away(s.force(u.in_scope), v)
+    (s.extend_in_scope(u, id), id)
+}
+
+/// `etaExpandToJoinPoint`: the binders of a join point with this arity, and its body.
+pub fn Store.eta_expand_to_join_point(mut s: Store, arity: u32, e: Expr) -> (Vec<Var>, Expr) {
+    let vars: Vec<Var> = []
+    let at = e
+    while vars.len() < arity.to_u64() {
+        match s.expr(at) {
+            .Lam { v, body } => {
+                vars.push(v)
+                at = body
+            }
+            _ => {
+                let (more, body) = s.eta_body_for_join_point(arity - vars.len().to_u32(), at)
+                for v in more { vars.push(v) }
+                at = body
+            }
+        }
+    }
+    (move vars, at)
+}
+
+/// `etaExpandToJoinPointRule`
+pub fn Store.eta_expand_to_join_point_rule(mut s: Store, arity: u32, rule: u32) -> u32 {
+    match s.rules[rule.to_u64()] {
+        .Rule { name, act, fun, rough, binders, args, rhs, auto, origin, orphan, local } => {
+            if arity <= args.len { return rule }
+            let (more, new_rhs) = s.eta_body_for_join_point(arity - args.len, rhs)
+            let all: Vec<u32> = []
+            for i in s.items(args) { all.push(i) }
+            for v in more { all.push(s.var_to_core_expr(v).id) }
+            let vars = s.append_vars(binders, s.add_vars(more))
+            s.add_rule(.Rule { name, act, fun, rough, binders: vars, args: s.add_words(all), rhs: new_rhs, auto, origin, orphan, local })
+        }
+        .Builtin { .. } => rule
+    }
+}
+
+/// `etaBodyForJoinPoint`
+priv fn Store.eta_body_for_join_point(mut s: Store, more: u32, body: Expr) -> (Vec<Var>, Expr) {
+    let t = s.expr_type(body)
+    let u = Subst { in_scope: Scope.of(s.maps.plus(s.expr_free_vars(body), s.ty_co_vars_of_type(t))) }
+    let vars: Vec<Var> = []
+    let e = body
+    let n = more
+    while n > 0 {
+        let v = Var {}
+        if s.split_for_all_ty_co_var(t) is .Some((tv, res)) {
+            let (inner, w) = s.subst_var_bndr(u, tv)
+            u = inner
+            v = w
+            t = res
+        } else if s.split_fun_ty(t) is .Some(f) {
+            let (inner, w) = s.fresh_eta_id(n, u, f.mult, f.arg)
+            u = inner
+            v = w
+            t = f.res
+        } else {
+            s.panic("etaBodyForJoinPoint")
+            break
+        }
+        vars.push(v)
+        e = s.mk_app(e, s.var_to_core_expr(v))
+        n -= 1
+    }
+    (move vars, e)
+}
+
+// ---- Eta-reduction ----
+
+/// `tryEtaReduce`: what is left of `\vars -> body`, or 0. `rec_ids` are the binders whose right sides are around; `sd` says how the function
+/// is used.
+pub fn Store.try_eta_reduce(mut s: Store, rec_ids: fhc.exact.Map64, vars: [Var], body: Expr, sd: SubDmd) -> Expr {
+    // Most bodies are not even a call that could be reduced.
+    let head = body
+    while true {
+        match s.expr(head) {
+            .App { fun, .. } => { head = fun }
+            .Cast { e: x, .. } | .Tick { e: x, .. } => { head = x }
+            _ => break
+        }
+    }
+    let fun_id = match s.expr(head) { .Var { v } => v, _ => return Expr {} }
+
+    let e = body
+    // None yet is `Refl` at the type of the body. GHC looks at that type only once an argument fits.
+    let co = Co {}
+    let left = vars.len()
+    // Ticks around the function (`false`) and those of its arguments (`true`), the outermost first.
+    let ticks: Vec<(bool, Tick)> = []
+    while true {
+        match s.expr(e) {
+            .Cast { e: x, co: c } => {
+                if co.id != 0 { co = s.mk_trans_co(c, co) } else { if !s.is_refl_co(c) { co = c } }
+                e = x
+                continue
+            }
+            .Tick { tick, e: x } if tickish_floatable(tick) => {
+                ticks.push((false, tick))
+                e = x
+                continue
+            }
+            .App { fun, arg } if left > 0 => {
+                let (of_arg, bare) = s.arg_ticks(arg)
+                let c = s.eta_arg_ok(vars[left - 1], bare, co, body, fun)
+                if c.id != 0 {
+                    for t in of_arg { ticks.push((true, t)) }
+                    co = c
+                    e = fun
+                    left -= 1
+                    continue
+                }
+            }
+            _ => {}
+        }
+        break
+    }
+    if left == vars.len() { return Expr {} }
+    for i in 0..left { if !s.is_ty_var(vars[i]) { return Expr {} } }
+    if !s.is_eta_reducible_fun(e) || !s.is_eta_reduction_sound(rec_ids, vars, fun_id, sd) { return Expr {} }
+    let gone = fhc.exact.Map64 {}
+    for i in left..vars.len() { gone = s.maps.insert(gone, s.unique(vars[i]), 1) }
+    if !s.maps.disjoint(s.expr_free_vars(e), gone) || !s.maps.disjoint(s.ty_co_vars_of_co(co), gone) { return Expr {} }
+    let out = s.mk_lams(s.add_vars(vars[0..left]), s.mk_cast(e, co))
+    for i in 0..ticks.len() {
+        let (made, tick) = ticks[ticks.len() - 1 - i]
+        out = if made { s.mk_tick(tick, out) } else { s.add_expr(.Tick { tick, e: out }) }
+    }
+    out
+}
+
+/// The floatable ticks around an argument or around the variable in its cast, and the argument without them.
+priv fn Store.arg_ticks(mut s: Store, arg: Expr) -> (Vec<Tick>, Expr) {
+    let (ticks, e) = s.strip_floatable_ticks(arg)
+    if s.expr(e) is .Cast { e: x, co } {
+        let (more, inner) = s.strip_floatable_ticks(x)
+        if !more.is_empty() {
+            for t in more { ticks.push(t) }
+            e = s.add_expr(.Cast { e: inner, co })
+        }
+    }
+    (move ticks, e)
+}
+
+/// `ok_fun`, but for its variable.
+priv fn Store.is_eta_reducible_fun(s: Store, e: Expr) -> bool {
+    let at = e
+    while true {
+        match s.expr(at) {
+            .App { fun, arg } => {
+                if !(s.expr(arg) is .Type { .. }) { return false }
+                at = fun
+            }
+            .Cast { e: x, .. } | .Tick { e: x, .. } => { at = x }
+            _ => return s.expr(at) is .Var { .. }
+        }
+    }
+    false
+}
+
+/// `is_eta_reduction_sound`
+priv fn Store.is_eta_reduction_sound(mut s: Store, rec_ids: fhc.exact.Map64, vars: [Var], fun: Var, sd: SubDmd) -> bool {
+    if s.maps.has(rec_ids, s.unique(fun)) || s.cant_eta_reduce_fun(fun) { return false }
+    let incoming = 0u32
+    let evidence = true
+    for v in vars { if s.is_id(v) {
+        incoming += 1
+        if !s.is_ev_var(v) { evidence = false }
+    } }
+    let arity = s.id_info(fun).arity
+    if arity == 0 && is_evald_unfolding(s.id_unfolding(fun)) { arity = 1 }
+    if arity >= incoming || evidence { return true }
+    let (card, _) = s.peel_many_calls(incoming, sd)
+    card_is_strict(card)
+}
+
+/// `cantEtaReduceFun`
+priv fn Store.cant_eta_reduce_fun(mut s: Store, fun: Var) -> bool {
+    s.is_join_id(fun) || !(s.id_cbv_marks(fun) is .None) || s.has_no_binding(fun) || s.is_linear_type(s.var_type(fun))
+}
+
+/// `ok_arg`: the coercion around the function if `arg` is just the binder, or 0. `co` is the one around the call: 0 for `Refl` at the type of `body`.
+priv fn Store.eta_arg_ok(mut s: Store, v: Var, arg: Expr, co: Co, body: Expr, fun: Expr) -> Co {
+    match s.expr(arg) {
+        .Type { ty } => {
+            let tv = s.get_ty_var(ty)
+            if tv.id != 0 && s.same_var(v, tv) { s.mk_homo_for_all_cos(s.add_vars([tv]), s.eta_co(co, body)) } else { Co {} }
+        }
+        .Var { v: w } if s.same_var(v, w) => {
+            let mult = match s.split_fun_ty(s.expr_type(fun)) { .Some(f) => f.mult, .None => return Co {} }
+            if s.eq_type(s.id_mult(v), mult) { s.mk_fun_res_co(.Representational, v, s.eta_co(co, body)) } else { Co {} }
+        }
+        .Cast { e: x, co: c } => match s.expr(x) {
+            .Var { v: w } if s.same_var(v, w) => {
+                let mult = match s.split_fun_ty(s.expr_type(fun)) { .Some(f) => f.mult, .None => return Co {} }
+                if s.eq_type(mult, s.id_mult(v)) { s.mk_fun_co_no_ftf(.Representational, s.mult_to_co(mult), s.mk_sym_co(c), s.eta_co(co, body)) } else { Co {} }
+            }
+            _ => Co {}
+        }
+        _ => Co {}
+    }
+}
+
+priv fn Store.eta_co(mut s: Store, co: Co, body: Expr) -> Co { if co.id == 0 { s.mk_rep_refl_co(s.expr_type(body)) } else { co } }
+
+/// `multToCo`
+pub fn Store.mult_to_co(mut s: Store, mult: Ty) -> Co { s.mk_nom_refl_co(mult) }
+
+// ---- Pushing casts ----
+
+/// `pushCoArgs`: a function's cast moved to its arguments; the coercion left for the result, or 0.
+pub fn Store.push_co_args(mut s: Store, co: Co, args: [Expr]) -> Option<(Vec<Expr>, Co)> {
+    let out: Vec<Expr> = []
+    let c = co
+    for arg in args {
+        if c.id == 0 {
+            out.push(arg)
+            continue
+        }
+        match s.push_co_arg(c, arg) {
+            .Some((a, rest)) => {
+                out.push(a)
+                c = rest
+            }
+            .None => return .None
+        }
+    }
+    .Some((move out, c))
+}
+
+/// `pushMCoArg`
+priv fn Store.push_mco_arg(mut s: Store, co: Co, arg: Expr) -> Option<(Expr, Co)> { if co.id == 0 { .Some((arg, co)) } else { s.push_co_arg(co, arg) } }
+
+/// `pushCoArg`
+pub fn Store.push_co_arg(mut s: Store, co: Co, arg: Expr) -> Option<(Expr, Co)> {
+    if s.expr(arg) is .Type { ty } {
+        return match s.push_co_ty_arg(co, ty) { .Some((t, rest)) => .Some((s.mk_ty_arg(t), rest)), .None => .None }
+    }
+    match s.push_co_val_arg(co) {
+        .Some((c, rest)) => .Some((s.mk_cast_mco(arg, s.check_reflexive_mco(c)), rest))
+        .None => .None
+    }
+}
+
+/// `pushCoTyArg`
+pub fn Store.push_co_ty_arg(mut s: Store, co: Co, ty: Ty) -> Option<(Ty, Co)> {
+    if s.is_refl_co(co) { return .Some((ty, Co {})) }
+    if !s.is_for_all_ty_ty(s.coercion_l_kind(co)) { return .None }
+    let co1 = s.mk_sym_co(s.mk_sel_co(.ForAll, co))
+    let co2 = s.mk_inst_co(co, s.mk_grefl_left_co(.Nominal, ty, co1))
+    .Some((s.mk_cast_ty(ty, co1), co2))
+}
+
+/// `pushCoValArg`: how to cast the argument, and the coercion left for the result; either may be 0.
+pub fn Store.push_co_val_arg(mut s: Store, co: Co) -> Option<(Co, Co)> {
+    if s.is_refl_co(co) { return .Some((Co {}, Co {})) }
+    let arrow = match s.split_fun_ty(s.coercion_l_kind(co)) { .Some(f) => f, .None => return .None }
+    if !s.type_has_fixed_runtime_rep(arrow.arg) { return .None }
+    let (_, co1, co2) = s.decompose_fun_co(co)
+    .Some((s.co_to_mco(s.mk_sym_co(co1)), s.co_to_mco(co2)))
+}
+
+/// `pushCoercionIntoLambda`: `(\v. e) |> co` as another lambda.
+pub fn Store.push_coercion_into_lambda(mut s: Store, in_scope: Scope, v: Var, e: Expr, co: Co) -> Option<(Var, Expr)> {
+    if s.split_fun_ty(s.coercion_l_kind(co)) is .None { return .None }
+    let to = match s.split_fun_ty(s.coercion_r_kind(co)) { .Some(f) => f, .None => return .None }
+    if !s.type_has_fixed_runtime_rep(to.arg) { return .None }
+    let (_, co1, co2) = s.decompose_fun_co(co)
+    let new = s.set_id_mult(s.set_var_type(v, to.arg), to.mult)
+    let u = s.extend_in_scope(Subst { in_scope }, new)
+    u = s.extend_id_subst(u, v, s.mk_cast(s.mk_var(new), s.mk_sym_co(co1)))
+    .Some((new, s.mk_cast(s.subst_expr(u, e), co2)))
+}
+
+/// `pushCoDataCon`: a constructor's application under a cast as one without: the types of the universal variables, and the other arguments.
+pub fn Store.push_co_data_con(mut s: Store, con: DataCon, args: [Expr], co: Co) -> Option<(Tys, Vec<Expr>)> {
+    let d = s.datacon_header(con)
+    let to_ty = if co.id == 0 { Ty {} } else { s.coercion_r_kind(co) }
+    let univs = d.univ_tvs.len.to_u64()
+    if co.id == 0 || s.is_refl_co(co) || s.eq_type(s.coercion_l_kind(co), to_ty) {
+        let tys: Vec<Ty> = []
+        let rest: Vec<Expr> = []
+        for i in 0..args.len() { if i < univs { tys.push(s.expr_to_type(args[i])) } else { rest.push(args[i]) } }
+        return .Some((s.add_tys(tys), move rest))
+    }
+    let (to_tc, to_args) = match s.split_ty_con_app(to_ty) { .Some(x) => x, .None => return .None }
+    if !s.same_tycon(to_tc, d.rep_tycon) { return .None }
+    let omegas = s.decompose_co(s.tycon_arity(to_tc), co, to_tc)
+    let arg_tys = s.data_con_rep_arg_tys(con)
+    let exs = d.ex_tcvs.len.to_u64()
+    let ex_tys: Vec<Ty> = []
+    for i in univs..std.num.min(univs + exs, args.len()) { ex_tys.push(s.expr_to_type(args[i])) }
+    let (psi, to_ex_tys) = s.lift_co_subst_with_ex(d.univ_tvs, omegas, d.ex_tcvs, s.add_tys(ex_tys))
+    let out: Vec<Expr> = []
+    for i in 0..to_ex_tys.len { out.push(s.mk_ty_arg(s.ty_at(to_ex_tys, i))) }
+    for i in 0..arg_tys.len {
+        let at = univs + exs + i.to_u64()
+        if at >= args.len() { break }
+        out.push(s.mk_cast(args[at], s.ty_co_subst(psi, .Representational, s.ty_at(arg_tys, i))))
+    }
+    .Some((to_args, move out))
+}
+
+/// `exprToType`
+pub fn Store.expr_to_type(mut s: Store, e: Expr) -> Ty {
+    match s.expr(e) {
+        .Type { ty } => ty
+        _ => {
+            s.panic("exprToType")
+            Ty {}
+        }
+    }
+}
+
+/// `decomposeCo arity co (tyConRolesRepresentational tc)`
+pub fn Store.decompose_co(mut s: Store, arity: u32, co: Co, tc: TyCon) -> Cos {
+    let out: Vec<Co> = []
+    for i in 0..arity { out.push(s.mk_sel_co(.TyCon { n: i, role: s.ty_con_role(.Representational, tc, i) }, co)) }
+    s.add_cos(out)
+}
+
+/// `collectBindersPushingCo`: the lambdas of an expression, also those under casts that don't change their arguments.
+pub fn Store.collect_binders_pushing_co(mut s: Store, e: Expr) -> (Vec<Var>, Expr) {
+    let vars: Vec<Var> = []
+    let at = e
+    while s.expr(at) is .Lam { v, body } {
+        vars.push(v)
+        at = body
+    }
+    let co = match s.expr(at) {
+        .Cast { e: x, co: c } => {
+            at = x
+            c
+        }
+        _ => return (move vars, at)
+    }
+    while true {
+        match s.expr(at) {
+            .Cast { e: x, co: c } => {
+                co = s.mk_trans_co(c, co)
+                at = x
+            }
+            .Lam { v, body } => {
+                let r = s.coercion_r_kind(co)
+                if s.is_ty_var(v) {
+                    if !s.is_for_all_ty_ty(r) || !s.is_refl_co(s.mk_sel_co(.ForAll, co)) { break }
+                    co = s.mk_inst_co(co, s.mk_nom_refl_co(s.mk_ty_var_ty(v)))
+                } else if s.is_co_var(v) {
+                    if !s.is_for_all_ty_co(r) || !s.is_refl_co(s.mk_sel_co(.ForAll, co)) { break }
+                    co = s.mk_inst_co(co, s.mk_nom_refl_co(s.mk_coercion_ty(s.mk_co_var_co(v))))
+                } else {
+                    if !s.is_fun_ty(r) { break }
+                    let (mult, arg, res) = s.decompose_fun_co(co)
+                    if !s.is_refl_co(mult) || !s.is_refl_co(arg) { break }
+                    co = res
+                }
+                vars.push(v)
+                at = body
+            }
+            _ => break
+        }
+    }
+    (move vars, s.mk_cast(at, co))
+}

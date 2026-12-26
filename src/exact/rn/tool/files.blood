@@ -1,0 +1,291 @@
+/// Finding what a dumped module needs: the interface files of its package and of those below, its source, and the module itself, parsed.
+namespace fhc.exact.core.rntool
+
+pub fn Files.new(move image: Vec<u8>) -> Files { Files { image: move image, units: Map.new(), modules: [], homes: [], sources: Map.new() } }
+
+/// Reads a list of source files: each line has the name of a dump, the file and GHC's flags, separated by tabs.
+pub fn Files.read_sources(mut f: Files, list: str) {
+    for line in list.split("\n") {
+        let fields: Vec<str> = []
+        for x in line.split("\t") { fields.push(x.clone()) }
+        if fields.len() < 2 { continue }
+        let name = file_name(fields[0])
+        f.sources.insert(name, fields)
+    }
+}
+
+/// The line of `--source` for the dump at `path` without its suffix: the dump, its source file, GHC's flags. Empty if there is none.
+pub fn Files.source_of(f: Files, path: str) -> Vec<str> { f.sources.get(file_name("$path.ps")) ?? [] }
+
+struct IfaceFile { unit: str, name: str, path: str }
+
+struct HomeFile { name: str, path: str, boot: bool }
+
+/// The files that a tool finds modules in.
+pub struct Files {
+    image: Vec<u8>
+    /// By unit: which of `modules` are its
+    units: Map<str, Vec<u64>>
+    modules: Vec<IfaceFile>
+    /// The interface files of the package itself, also those of `hs-boot` files
+    homes: Vec<HomeFile>
+    /// By the name of a dump: its line of `--source`
+    sources: Map<str, Vec<str>>
+}
+
+/// Reads the output of `hi-tool index`.
+pub fn Files.read_index(mut f: Files, list: str) {
+    for line in list.split("\n") {
+        let words: Vec<str> = []
+        for w in line.split(" ") { words.push(w.clone()) }
+        if words.len() != 3 { continue }
+        let known = f.units.get(words[0]) ?? []
+        known.push(f.modules.len())
+        f.units.insert(words[0].clone(), known)
+        f.modules.push(IfaceFile { unit: words[0].clone(), name: words[1].clone(), path: words[2].clone() })
+    }
+}
+
+/// Reads the paths of the package's own interface files: `o/Data/Map.hi`, `o/Data/Map.hi-boot`.
+pub fn Files.read_homes(mut f: Files, list: str) {
+    for path in list.split("\n") {
+        let boot = path.ends_with(".hi-boot")
+        if !boot && !path.ends_with(".hi") { continue }
+        let end = path.len() - (if boot { 8 } else { 3 })
+        let from = match std.text.find(path, "/o/") catch { _ => path.len() } { n => if n == path.len() { 2 } else { n + 3 } }
+        let dotted = path[from..end].clone()
+        f.homes.push(HomeFile { name: dotted.replace("/", "."), path: path.clone(), boot })
+    }
+}
+
+/// Everything that a store needs to rename the module of a dump: the interface files of its package, and of all packages below. The store itself opens none of
+/// them, because names get their numbers when a file is opened: a second store finds out what the files depend on.
+pub fn Files.store(f: Files, d: fhc.exact.core.NewIfaceDump) -> fhc.exact.core.Store needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let s = f.initial()?
+    let there: Map<u32, str> = Map.new()
+    f.add_files(mut s, mut there, d)?
+    f.add_boot(mut s, d)?
+    s
+}
+
+pub fn Files.initial(f: Files) -> fhc.exact.core.Store fails { fhc.exact.BadDump } { fhc.exact.core.Store.initial(f.image.clone())? }
+
+/// Adds the interface files that the module of a dump needs, as far as `there` doesn't say that they are in the store already: by `ModId`, their paths.
+pub fn Files.add_files(
+    f: Files, mut s: fhc.exact.core.Store, mut there: Map<u32, str>, d: fhc.exact.core.NewIfaceDump
+) needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let scout = f.initial()?
+    let me = d.store.names.modules[d.new.module_.id.to_u64()]
+    let unit = std.text.from_utf8_lossy(d.store.names.text_of(me.unit))
+    let own = std.text.from_utf8_lossy(d.store.names.text_of(me.name))
+    s.envs.unit = s.intern(unit).id
+    let boots: Vec<str> = []
+    for b in d.boots { boots.push(std.text.from_utf8_lossy(d.store.names.text_of(d.store.names.modules[b.id.to_u64()].name))) }
+    // The package's own modules, then all units they reach.
+    let wanted: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    seen.insert(unit.clone(), true)
+    for i in 1..d.store.names.modules.len() {
+        let u = std.text.from_utf8_lossy(d.store.names.text_of(d.store.names.modules[i].unit))
+        if seen.get(u) ?? false { continue }
+        seen.insert(u.clone(), true)
+        wanted.push(u)
+    }
+    // Only what the module imports, directly or not: others may come after it, and mention its names.
+    let homes: Vec<str> = []
+    for x in d.imports.mods {
+        let row = d.store.names.modules[x.module_.id.to_u64()]
+        if row.unit == me.unit { homes.push(std.text.from_utf8_lossy(d.store.names.text_of(row.name))) }
+    }
+    for b in boots { homes.push(b.clone()) }
+    let loaded: Map<str, bool> = Map.new()
+    loaded.insert(own.clone(), true)
+    let next = 0u64
+    while next < homes.len() {
+        let name = homes[next].clone()
+        next += 1
+        if loaded.get(name) ?? false { continue }
+        loaded.insert(name.clone(), true)
+        for h in f.homes {
+            if h.name != name || h.boot != boots.contains(name) { continue }
+            let m = add_file(mut s, mut there, mut scout, unit, h.name, h.path)?
+            add_packages(mut scout, m, mut wanted, mut seen)
+            let deps = scout.iface_deps(m)
+            for y in deps.direct_mods { homes.push(std.text.from_utf8_lossy(scout.names.text_of(y.name.id))) }
+            for y in deps.boot_mods { homes.push(std.text.from_utf8_lossy(scout.names.text_of(y.name.id))) }
+        }
+    }
+    f.add_wanted(mut s, mut there, mut scout, wanted, seen)?
+}
+
+/// Adds the interface files of these units and of those that they depend on, as far as they aren't in the store. A dump can mention more units than the
+/// module's interface.
+pub fn Files.add_units(
+    f: Files, mut s: fhc.exact.core.Store, mut there: Map<u32, str>, units: [str]
+) needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let scout = f.initial()?
+    let seen: Map<str, bool> = Map.new()
+    seen.insert(std.text.from_utf8_lossy(s.names.text_of(s.envs.unit)), true)
+    let wanted: Vec<str> = []
+    for u in units {
+        if seen.get(u) ?? false { continue }
+        seen.insert(u.clone(), true)
+        wanted.push(u.clone())
+    }
+    f.add_wanted(mut s, mut there, mut scout, wanted, seen)?
+}
+
+priv fn Files.add_wanted(
+    f: Files, mut s: fhc.exact.core.Store, mut there: Map<u32, str>, mut scout: fhc.exact.core.Store, first: Vec<str>, known: Map<str, bool>
+) needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let wanted = first.clone()
+    let seen = known.clone()
+    let at = 0u64
+    while at < wanted.len() {
+        let u = wanted[at].clone()
+        at += 1
+        for i in f.units.get(u) ?? [] {
+            let m = add_file(mut s, mut there, mut scout, u, f.modules[i].name, f.modules[i].path)?
+            add_packages(mut scout, m, mut wanted, mut seen)
+        }
+    }
+}
+
+/// Adds all interface files of a unit, as far as `there` doesn't have them.
+pub fn Files.add_unit(f: Files, mut s: fhc.exact.core.Store, mut there: Map<u32, str>, unit: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in f.units.get(unit) ?? [] {
+        let id = s.names.module_id(s.intern(unit).id, s.intern(f.modules[i].name).id)
+        if there.contains(id) { continue }
+        let _ = s.add_iface_file(fhc.exact.core.ModId { id }, std.sys.Fs.read(f.modules[i].path)?)
+        there.insert(id, f.modules[i].path.clone())
+    }
+}
+
+/// Adds the interface of the module's own `hs-boot` file, if there is one.
+pub fn Files.add_boot(f: Files, mut s: fhc.exact.core.Store, d: fhc.exact.core.NewIfaceDump) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if d.new.source == 1 { return }
+    let me = d.store.names.modules[d.new.module_.id.to_u64()]
+    let unit = s.names.str(d.store.names.text_of(me.unit))
+    let own = std.text.from_utf8_lossy(d.store.names.text_of(me.name))
+    for h in f.homes {
+        if h.name == own && h.boot { let _ = s.add_self_boot(fhc.exact.core.ModId { id: s.names.module_id(unit, s.intern(own).id) }, std.sys.Fs.read(h.path)?) }
+    }
+}
+
+/// Gives both stores an interface file, and the module as the second one knows it.
+priv fn add_file(
+    mut s: fhc.exact.core.Store, mut there: Map<u32, str>, mut scout: fhc.exact.core.Store, unit: str, name: str, path: str
+) -> fhc.exact.core.ModId needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let id = s.names.module_id(s.intern(unit).id, s.intern(name).id)
+    if there.get_cloned(id) is .Some(old) && old == path { () } else {
+        let _ = s.add_iface_file(fhc.exact.core.ModId { id }, bytes)
+        there.insert(id, path.clone())
+    }
+    let m = fhc.exact.core.ModId { id: scout.names.module_id(scout.intern(unit).id, scout.intern(name).id) }
+    let _ = scout.add_iface_file(m, bytes)
+    m
+}
+
+/// Adds the units that a module depends on to those that are wanted.
+priv fn add_packages(mut s: fhc.exact.core.Store, m: fhc.exact.core.ModId, mut wanted: Vec<str>, mut seen: Map<str, bool>) {
+    for p in s.iface_deps(m).direct_pkgs {
+        let next = std.text.from_utf8_lossy(s.names.text_of(p.id))
+        if seen.get(next) ?? false { continue }
+        seen.insert(next.clone(), true)
+        wanted.push(next)
+    }
+}
+
+pub fn file_name(path: str) -> str {
+    let end = path.len()
+    for i in 0..end {
+        if std.bytes.of_str(path)[end - 1 - i] == '/' { return path[end - i..end].clone() }
+    }
+    path.clone()
+}
+
+/// The parsed module: from its source file, or else from GHC's dump.
+pub fn Files.front(
+    f: Files, d: fhc.exact.core.NewIfaceDump, path: str, move parsed: Vec<u8>, move s: fhc.exact.core.Store, own: str
+) -> fhc.exact.core.FrontModule needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let line = f.sources.get(file_name("$path.ps")) ?? []
+    if line.len() < 2 {
+        let ps = fhc.exact.core.SyntaxDump.joined(move parsed, "ps", move s, own)?
+        let fhc.exact.core.SyntaxDump { store, module_, parsed: tree, .. } = move ps
+        let tc = fhc.exact.core.Tc.new(move store, module_, fhc.ext.Exts.from_ghc_places(d.flags.extensions))
+        tc.gbl.is_boot = d.new.source == 1
+        tc.rn.safe_mode = d.flags.safe
+        tc.gbl.safe_language = d.flags.safe == 3
+        set_optimisations(mut tc.gbl, d)
+        set_main(mut tc, d)
+        return fhc.exact.core.FrontModule { tc: move tc, tree, stopped: .None, files: [] }
+    }
+    let flags: Vec<str> = []
+    for i in 2..line.len() { flags.push(line[i].clone()) }
+    let source = fhc.parse.prepare(line[1], std.sys.Fs.read(line[1])?, flags)
+    let unit = std.text.from_utf8_lossy(d.store.names.text_of(d.store.names.modules[d.new.module_.id.to_u64()].unit))
+    let all = fhc.exact.flags.Flags.new()
+    all.add(flags)
+    all.add_pragmas([x.text.clone() for x in source.header.flags])
+    let front = fhc.exact.core.front_module(move s, source, fhc.exact.core.FrontOptions { path: line[1].clone(), unit, boot: d.new.source == 1, flags, warnings: all.warnings.clone(), early_warnings: all.early_warnings.clone(), remarks: all.remarks.clone() })
+    set_optimisations(mut front.tc.gbl, d)
+    set_main(mut front.tc, d)
+    front
+}
+
+/// What `-main-is` says.
+priv fn set_main(mut tc: fhc.exact.core.Tc, d: fhc.exact.core.NewIfaceDump) {
+    tc.gbl.is_main = d.flags.is_main
+    if d.flags.main_fun.id != 0 { tc.gbl.main_fun = fhc.exact.core.Str { id: tc.s.names.str(d.store.names.text_of(d.flags.main_fun.id)) } }
+}
+
+/// The flags of optimisation that the type checker reads, by their places in GHC's `GeneralFlag`.
+priv fn set_optimisations(mut g: fhc.exact.core.Gbl, d: fhc.exact.core.NewIfaceDump) {
+    g.bangs.unbox_disable = !d.optimised
+    if d.flags.code_gen.len() > 0 { g.no_typeable_binds = d.flags.code_gen[0] }
+    for place in d.flags.optimisations {
+        match place {
+            57 => { g.ignore_asserts = true }
+            61 => { g.bangs.unbox_strict = true }
+            62 => { g.bangs.unbox_small = true }
+            _ => {}
+        }
+    }
+}
+
+/// What the finder would say about the module's imports, from the modules that GHC found.
+pub fn fill_finder(mut tc: fhc.exact.core.Tc, d: fhc.exact.core.NewIfaceDump, parsed: fhc.exact.core.HsModule) {
+    let found: Vec<fhc.exact.core.ModId> = []
+    for x in d.imports.mods {
+        let m = d.store.names.modules[x.module_.id.to_u64()]
+        let unit = tc.s.names.str(d.store.names.text_of(m.unit))
+        let name = tc.s.names.str(d.store.names.text_of(m.name))
+        let id = fhc.exact.core.ModId { id: tc.s.names.module_id(unit, name) }
+        found.push(id)
+        tc.rn.finder.add(fhc.exact.core.Str {}, fhc.exact.core.Str { id: name }, fhc.exact.core.FoundImport { module_: id })
+    }
+    let imports = tc.s.hs.module(parsed).imports
+    for i in 0..imports.len {
+        let x = tc.s.hs.import_decl(tc.s.hs.at(imports, i))
+        let .Raw { text: _, name: q } = x.package else { continue }
+        for m in found {
+            let row = tc.s.names.modules[m.id.to_u64()]
+            if row.name != x.name.s.id { continue }
+            let unit = std.text.from_utf8_lossy(tc.s.names.text_of(row.unit))
+            let wanted = std.text.from_utf8_lossy(tc.s.names.text_of(q.id))
+            let home = row.unit == tc.s.envs.unit
+            if !is_unit_of(unit, wanted) && !(home && wanted == "this") { continue }
+            let u = fhc.exact.core.Str { id: row.unit }
+            let package: fhc.exact.core.PkgQual = if home { .This { unit: u } } else { .Other { unit: u } }
+            tc.rn.finder.add(q, x.name.s, fhc.exact.core.FoundImport { module_: m, package })
+        }
+    }
+}
+
+/// Whether a unit belongs to a package. cabal's names of units have no vowels on macOS.
+priv fn is_unit_of(unit: str, package: str) -> bool {
+    let short = package.clone()
+    for v in ["a", "e", "i", "o", "u"] { short = short.replace(v, "") }
+    unit == package || unit.starts_with("$package-") || unit.starts_with("$short-")
+}

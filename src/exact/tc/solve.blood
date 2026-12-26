@@ -1,0 +1,183 @@
+/// The solver's main loop, and what it does with constraints that are neither classes nor equalities.
+///
+/// Ported from GHC.Tc.Solver.{Solve, Irred}. Plugins aren't supported.
+namespace fhc.exact.core
+
+/// `solveSimpleGivens`
+pub fn Tc.solve_simple_givens(mut tc: Tc, givens: [Ct]) fails { Stop } { if givens.len() > 0 { tc.solve_simples(givens)? } }
+
+/// `solveSimpleWanteds`: what is left of these constraints, with new implications.
+pub fn Tc.solve_simple_wanteds(mut tc: Tc, simples: Bag<Ct>) -> Wanted fails { Stop } {
+    tc.s.trace_tc("solveSimpleWanteds")
+    if simples.is_empty() { return Wanted {} }
+    let outer = tc.begin_nest()
+    let items = tc.bag_items(simples)
+    tc.solve_simples(items[..])?
+    let (implics, simple) = tc.unsolved_inerts()
+    tc.end_nest(outer)
+    Wanted { simple, implics }
+}
+
+/// `solveSimples`
+priv fn Tc.solve_simples(mut tc: Tc, l: [Ct]) fails { Stop } {
+    tc.emit_work(l)
+    while true {
+        let c = tc.next_work_item()
+        if c.id == 0 { return }
+        // `solveOne`
+        let at = c
+        while true { match tc.solve_ct(at)? { .Again { c: next } => at = next, _ => break } }
+    }
+}
+
+/// `solveCt`
+priv fn Tc.solve_ct(mut tc: Tc, c: Ct) -> Progress fails { Stop } {
+    match tc.ct(c) {
+        .NonCanonical { ev } => tc.solve_nc(ev)?
+        .Irred { c: x } => tc.solve_nc(x.ev)?
+        .Eq { c: x } => {
+            let lhs = tc.eq_lhs_type(x.lhs)
+            tc.solve_equality(x.ev, x.rel, lhs, x.rhs)?
+        }
+        .Quant { q } => {
+            let ev = tc.rewrite_evidence(q.ev)?
+            if ev.id == 0 { return .Done }
+            match tc.s.classify_pred_type(tc.ev(ev).pred) {
+                .ForAll { tvs, theta, head } => tc.solve_for_all(ev, tvs, theta, head, q.fuel)?
+                _ => fail tc.lacks("solveCt: a quantified constraint that is none")
+            }
+        }
+        .Dict { d } => {
+            let ev = tc.rewrite_evidence(d.ev)?
+            if ev.id == 0 { return .Done }
+            if ev == d.ev { return tc.solve_dict(c)? }
+            match tc.s.classify_pred_type(tc.ev(ev).pred) {
+                .Class { class_, tys } => tc.solve_dict(tc.add_ct(.Dict { d: DictCt { ev, class_, tys, fuel: d.fuel } }))?
+                _ => fail tc.lacks("solveCt: a class constraint that is none")
+            }
+        }
+        .Missing => fail tc.lacks("solveCt: no constraint")
+    }
+}
+
+/// `solveNC`
+priv fn Tc.solve_nc(mut tc: Tc, ev: Ev) -> Progress fails { Stop } {
+    if tc.s.classify_pred_type(tc.ev(ev).pred) is .Eq { rel, lhs, rhs } { return tc.solve_equality(ev, rel, lhs, rhs)? }
+    let new = tc.rewrite_evidence(ev)?
+    if new.id == 0 { return .Done }
+    match tc.s.classify_pred_type(tc.ev(new).pred) {
+        .Class { class_, tys } => tc.solve_dict_nc(new, class_, tys)?
+        .ForAll { tvs, theta, head } => tc.solve_for_all_nc(new, tvs, theta, head)?
+        .Irred { ty: _ } => tc.solve_irred(tc.add_ct(.Irred { c: IrredCt { ev: new, reason: .Shape } }))?
+        .Eq { rel, lhs, rhs } => tc.solve_equality(new, rel, lhs, rhs)?
+    }
+}
+
+/// `rewriteEvidence`: evidence for the rewritten constraint, or 0 if that is solved already. It stays the same if nothing was rewritten.
+priv fn Tc.rewrite_evidence(mut tc: Tc, ev: Ev) -> Ev fails { Stop } {
+    let d = tc.ev(ev)
+    let (redn, rewriters) = tc.rewrite(ev, d.pred)?
+    if tc.s.is_refl_co(redn.co) { return if redn.ty == d.pred { ev } else { tc.set_ev_pred(ev, redn.ty) } }
+    let role = tc.ev_role(ev)
+    if d.dest is .Given { v } {
+        let co = tc.s.downgrade_role(.Representational, role, redn.co)
+        let term = tc.s.ev_cast(tc.s.mk_var(v), co)
+        return tc.new_given_ev_var(d.loc, redn.ty, term)
+    }
+    let (new, is_fresh) = tc.new_solver_wanted(d.loc, tc.s.maps.plus(d.rewriters, rewriters), redn.ty)
+    let co = tc.s.downgrade_role(.Representational, role, tc.s.mk_sym_co(redn.co))
+    let term = tc.s.ev_cast(tc.ev_expr(new), co)
+    tc.set_wanted_ev_term(d.dest, true, term)
+    if is_fresh { new } else { Ev {} }
+}
+
+// ---- Quantified constraints ----
+
+/// `solveForAllNC`
+priv fn Tc.solve_for_all_nc(mut tc: Tc, ev: Ev, tvs: Vars, theta: Tys, head: Ty) -> Progress fails { Stop } {
+    let fuel = 0u32
+    if tc.s.class_pred_tys_maybe(head) is .Some((c, tys)) {
+        if tc.is_given(ev) {
+            let scs = tc.mk_strict_superclasses(tc.gbl.limits.givens_fuel, ev, tvs, theta, c, tys)
+            tc.emit_work(scs[..])
+        } else if tc.s.class(c).superclass_sels.len > 0 { fuel = tc.gbl.limits.qcs_fuel }
+    }
+    tc.solve_for_all(ev, tvs, theta, head, fuel)?
+}
+
+/// `solveForAll`: a given one becomes inert, a wanted one an implication.
+priv fn Tc.solve_for_all(mut tc: Tc, ev: Ev, tvs: Vars, theta: Tys, head: Ty, fuel: u32) -> Progress fails { Stop } {
+    let d = tc.ev(ev)
+    if d.dest is .Given { v: _ } {
+        tc.add_inert_for_all(QcInst { ev, tvs, pred: head, fuel })
+        return .Done
+    }
+    let outer = tc.lcl
+    tc.at_loc(d.loc)
+    let base = tc.s.stack.len()
+    tc.s.stack.push(head.id)
+    for i in 0..theta.len { tc.s.stack.push(tc.s.ty_at(theta, i).id) }
+    let scope = tc.s.ty_co_vars_of_types(tc.s.pop_tys(base))
+    for i in 0..tvs.len { scope = tc.s.drop_from_set(scope, tc.s.var_at(tvs, i)) }
+    let qc = tc.loc(d.loc).origin
+    let info = tc.mk_skolem_info(.Unk)
+    let (u, skols) = tc.tc_inst_skol_ty_vars_x(info, Subst { in_scope: Scope.of(scope) }, tvs)
+    let inst_pred = tc.s.subst_ty(u, head)
+    let inst_theta = tc.s.subst_tys(u, theta)
+    let size = match tc.s.classify_pred_type(inst_pred) {
+        .Class { class_, tys } => tc.s.p_size_class_pred(fhc.exact.Map64 {}, class_, tys)
+        _ => tc.s.p_size_type(fhc.exact.Map64 {}, inst_pred)
+    }
+    tc.fill_skol_info(info, .Inst { qc, size })
+    let vars = tc.s.stack.len()
+    for i in 0..inst_theta.len { tc.s.stack.push(tc.new_ev_var(tc.s.ty_at(inst_theta, i)).id) }
+    let given = tc.s.pop_vars(vars)
+    let level = tc.lcl.level + 1
+    let loc = tc.set_loc_origin(d.loc, tc.add_origin(.Sc { qc, naked: true }))
+    let wanted = tc.new_wanted_ev_var_nc(loc, d.rewriters, inst_pred)
+    let body = tc.ev_id(wanted)
+    let binds = tc.emit_implication_tcs(level, info, skols, given, tc.s.hs.unit_bag(tc.mk_non_canonical(wanted)))
+    tc.set_wanted_ev_term(d.dest, true, tc.s.ev_fun(skols, given, binds, body))
+    tc.lcl = outer
+    .Done
+}
+
+// ---- Irreducible constraints ----
+
+/// `solveIrred`
+pub fn Tc.solve_irred(mut tc: Tc, c: Ct) -> Progress fails { Stop } {
+    if tc.try_inert_irreds(c) { return .Done }
+    // `tryQCsIrredCt`
+    let ev = tc.irred_ct(c).ev
+    let d = tc.ev(ev)
+    if tc.is_wanted(ev) && tc.match_local_inst(d.pred, d.loc) is .One { theta, how, canonical, what } {
+        return tc.choose_instance(ev, theta, how, canonical, what)?
+    }
+    tc.add_irred_to_cans(c)
+    .Done
+}
+
+/// `tryInertIrreds`: whether an inert constraint solves this one.
+priv fn Tc.try_inert_irreds(mut tc: Tc, c: Ct) -> bool {
+    let work = tc.irred_ct(c)
+    let (matching, others) = tc.matching_irreds(work.ev)
+    if matching.len() == 0 { return false }
+    let (inert, swapped) = matching[0]
+    let old = tc.ct_ev(inert)
+    if work.reason.is_insoluble() && !tc.is_given(old) && !tc.is_given(work.ev) { return false }
+    if tc.keep_inert(inert, c) {
+        tc.set_ev_bind_if_wanted(work.ev, true, tc.swapped_term(swapped, old))
+        return true
+    }
+    tc.set_ev_bind_if_wanted(old, true, tc.swapped_term(swapped, work.ev))
+    tc.tcs.inerts.cans.irreds = tc.bag_of_cts(others[..])
+    false
+}
+
+/// `swap_me`
+priv fn Tc.swapped_term(mut tc: Tc, swapped: bool, ev: Ev) -> EvTerm {
+    let term = tc.ev_term(ev)
+    if !swapped { return term }
+    let co = tc.s.ev_term_coercion(term)
+    tc.s.ev_coercion(tc.s.mk_sym_co(co))
+}

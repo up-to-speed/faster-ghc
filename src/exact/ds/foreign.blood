@@ -1,0 +1,344 @@
+/// Foreign declarations: calls of C functions with the boxing around them. The C source they need is made in foreign_c.blood.
+///
+/// Ported from GHC.HsToCore.Foreign.{Decl,Call,C,Prim,Utils}. Left out: `stdcall`, which the type checker turns into `ccall` here, and JavaScript.
+namespace fhc.exact.core
+
+/// `dsForeigns`: C source and bindings.
+pub fn Tc.ds_foreigns(mut tc: Tc, decls: Seq<ForeignDecl>) -> (ForeignStubs, Vec<Pair>) fails { Stop } {
+    let pairs: Vec<Pair> = []
+    if decls.len == 0 { return (ForeignStubs.none(), move pairs) }
+    let p = fhc.exact.ppr.Ppr.new()
+    let headers: Vec<fhc.exact.ppr.Doc> = []
+    let sources: Vec<fhc.exact.ppr.Doc> = []
+    let exported: Vec<Var> = []
+    for i in 0..decls.len {
+        let d = tc.s.hs.at(decls, i)
+        let outer = tc.lcl.span
+        tc.at(tc.s.hs.foreign_decl_span(d))
+        match tc.s.hs.foreign_decl(d) {
+            .Import { co, name, spec, .. } => {
+                let c = tc.ds_f_import(mut p, name.id.var_(), co, tc.s.hs.foreign_import(spec), mut pairs)?
+                headers.push(c.header)
+                sources.push(c.source)
+            }
+            .Export { co, name, label, .. } => {
+                let v = name.id.var_()
+                let c = tc.ds_f_export(mut p, v, co, tc.s.names.text_of(label.id).to_vec(), false)?
+                headers.push(c.header)
+                sources.push(c.source)
+                exported.push(v)
+            }
+            .Missing => fail tc.err("dsForeigns")
+        }
+        tc.lcl.span = outer
+    }
+    let initializers: Vec<fhc.exact.cmm.LabelInfo> = []
+    if exported.len() > 0 {
+        sources.push(tc.foreign_exports_initialiser(mut p, exported))
+        initializers.push(.Module { module_: tc.gbl.module_.id, part: .Initializer { text: tc.s.names.str(b"fexports") } })
+    }
+    let header = p.render(p.vcat(headers), 100)
+    let source = p.render(p.vcat(sources), 100)
+    (ForeignStubs { any: true, header: move header, source: move source, initializers: move initializers, finalizers: [] }, move pairs)
+}
+
+/// `dsFImport`, `dsCImport`: adds bindings to `pairs` and gives the C source.
+priv fn Tc.ds_f_import(mut tc: Tc, mut p: fhc.exact.ppr.Ppr, v: Var, co: Co, spec: ForeignImportData, mut pairs: Vec<Pair>) -> CBits fails { Stop } {
+    let source = fhc.exact.ppr.Doc {}
+    match spec.spec {
+        .Label { label } => {
+            let ty = tc.s.coercion_l_kind(co)
+            let (con, _) = tc.s.split_ty_con_app(tc.s.drop_for_alls(ty)) ?? (TyCon {}, Tys {})
+            let function = con.id != 0 && tc.s.has_key(con, fhc.exact.builtin.FUN_PTR_TYCON_KEY)
+            let r = tc.result_wrapper(ty)?
+            let rhs = tc.s.wrap_result(r, tc.s.add_expr(.Lit { lit: .Label { s: label, suffix: -1, function } }))
+            pairs.push(Pair { v, rhs: tc.s.add_expr(.Cast { e: rhs, co }) })
+        }
+        .Wrapper => return tc.ds_f_export_dynamic(mut p, v, co, mut pairs)?
+        .Static { text, label, is_function } => {
+            // The renamer has put this package's name into it (`patchForeignImport`).
+            let unit = tc.s.names.modules[tc.gbl.module_.id.to_u64()].unit
+            let call = fhc.exact.stg.ForeignCall { conv: c_conv(spec.conv), safety: c_safety(spec.safety), target: .Static { text: label.id, unit, function: is_function }, args: fhc.exact.List {}, source: text.id }
+            if spec.conv is .PrimCallConv { tc.ds_prim_call(v, co, call, mut pairs) } else { source = tc.ds_f_call(mut p, v, co, call, spec.header, mut pairs)? }
+        }
+        .Dynamic => {
+            let call = fhc.exact.stg.ForeignCall { conv: c_conv(spec.conv), safety: c_safety(spec.safety), target: .Dynamic, args: fhc.exact.List {}, source: 0 }
+            if spec.conv is .PrimCallConv { tc.ds_prim_call(v, co, call, mut pairs) } else { source = tc.ds_f_call(mut p, v, co, call, spec.header, mut pairs)? }
+        }
+    }
+    CBits { header: fhc.exact.ppr.Doc {}, source, types: [] }
+}
+
+priv fn c_conv(c: CallConv) -> fhc.exact.cmm.CConv { match c { .CCallConv => .CCall, .CApiConv => .CApi, .StdCallConv => .StdCall, .PrimCallConv => .Prim, .JavaScriptCallConv => .JavaScript } }
+priv fn c_safety(s: Safety) -> fhc.exact.stg.Safety { match s { .PlaySafe => .Safe, .PlayInterruptible => .Interruptible, .PlayRisky => .Unsafe } }
+
+/// `dsPrimCall`
+priv fn Tc.ds_prim_call(mut tc: Tc, v: Var, co: Co, call: fhc.exact.stg.ForeignCall, mut pairs: Vec<Pair>) {
+    let (tvs, fun_ty) = tc.s.tc_split_for_all_invis_ty_vars(tc.s.coercion_l_kind(co))
+    let (mults, arg_tys, res_ty) = tc.s.tc_split_fun_tys(fun_ty)
+    let args = tc.new_sys_locals_ds(mults, arg_tys)
+    let u = tc.ds_unique()
+    let app = tc.s.mk_f_call(u, call, tc.s.vars_as_exprs(args), res_ty)
+    let rhs = tc.s.mk_lams(tvs, tc.s.mk_lams(args, app))
+    pairs.push(Pair { v, rhs: tc.s.add_expr(.Cast { e: rhs, co }) })
+}
+
+/// `dsFCall`: a worker `$wccall` that calls C, and the function itself, which boxes and unboxes and is inlined.
+priv fn Tc.ds_f_call(mut tc: Tc, mut p: fhc.exact.ppr.Ppr, v: Var, co: Co, from: fhc.exact.stg.ForeignCall, header: Str, mut pairs: Vec<Pair>) -> fhc.exact.ppr.Doc fails { Stop } {
+    let call = from
+    let ty = tc.s.coercion_l_kind(co)
+    let (tvs, flags, rho) = tc.s.split_for_all_ty_binders(ty)
+    let (mults, arg_tys, io_res_ty) = tc.s.tc_split_fun_tys(rho)
+    let args = tc.new_sys_locals_ds(mults, arg_tys)
+    let val_args: Vec<Expr> = []
+    let wraps: Vec<ArgWrap> = []
+    for i in 0..args.len {
+        let a = tc.s.mk_var(tc.s.var_at(args, i))
+        let (val, w) = tc.unbox_arg(a)?
+        val_args.push(val)
+        wraps.push(w)
+    }
+    let work_ids: Vec<Var> = []
+    for a in val_args { if tc.s.expr(a) is .Var { v } { work_ids.push(v) } }
+    let result = tc.box_result(io_res_ty)?
+    let call_uniq = tc.ds_unique()
+    let work_uniq = tc.ds_unique()
+    let source = fhc.exact.ppr.Doc {}
+    if call.conv is .CApi { if call.target is .Static { text, unit, function } {
+        let c_name = tc.s.names.text_of(text).to_vec()
+        let name = tc.mk_wrapper_name("ghc_wrapper", c_name)
+        source = tc.capi_wrapper(mut p, name, c_name, function, tc.s.coercion_r_kind(co), arg_tys, io_res_ty, header)?
+        call.target = .Static { text: tc.s.names.str(name), unit, function: true }
+        call.source = 0
+    } }
+    let work_vars = tc.s.add_vars(work_ids)
+    let worker_ty = tc.s.mk_for_alls_as(tvs, flags, tc.s.mk_vis_fun_tys_many(tc.s.var_types(work_vars), result.call_ty))
+    let the_call = tc.s.mk_f_call(call_uniq, call, val_args, result.call_ty)
+    let work_rhs = tc.s.mk_lams(tvs, tc.s.mk_lams(work_vars, the_call))
+    let work_id = tc.s.mk_sys_local("$$wccall", work_uniq, tc.s.wired.many_ty, worker_ty)
+    let work_app = tc.s.mk_apps(tc.s.mk_var_apps(tc.s.mk_var(work_id), tvs), val_args)
+    let body = tc.s.box_call(result, work_app)
+    for i in 0..wraps.len() { body = tc.s.wrap_arg(wraps[wraps.len() - 1 - i], body) }
+    let wrap_rhs = tc.s.add_expr(.Cast { e: tc.s.mk_lams(tvs, tc.s.mk_lams(args, body)), co })
+    let unfolding = Unfolding.Later { of: .Written { how: .Arity { arity: args.len }, source: .StableSystem, opts: tc.ds.flags.simple_opts(), e: wrap_rhs } }
+    pairs.push(Pair { v: work_id, rhs: work_rhs })
+    pairs.push(Pair { v: tc.s.set_id_unfolding(v, tc.s.add_unfolding(unfolding)), rhs: wrap_rhs })
+    source
+}
+
+/// `tcSplitForAllTyVarBinders`: the variables, how each is shown, and what follows.
+priv fn Store.split_for_all_ty_binders(mut s: Store, ty: Ty) -> (Vars, Vec<ForAllFlag>, Ty) {
+    let vars: Vec<Var> = []
+    let flags: Vec<ForAllFlag> = []
+    let orig = ty
+    let at = ty
+    while true {
+        if s.ty(at) is .ForAll { v, flag, body } {
+            vars.push(v)
+            flags.push(flag)
+            orig = body
+            at = body
+            continue
+        }
+        at = s.core_view(at)
+        if at.id == 0 { break }
+    }
+    (s.add_vars(vars), move flags, orig)
+}
+
+priv fn Store.mk_for_alls_as(mut s: Store, tvs: Vars, flags: [ForAllFlag], body: Ty) -> Ty {
+    let t = body
+    for i in 0..tvs.len {
+        let at = tvs.len - 1 - i
+        t = s.mk_for_all_ty(s.var_at(tvs, at), flags[at.to_u64()], t)
+    }
+    t
+}
+
+/// `mkFCall`
+pub fn Store.mk_f_call(mut s: Store, unique: u64, call: fhc.exact.stg.ForeignCall, args: [Expr], res_ty: Ty) -> Expr {
+    let arg_tys = s.add_tys([s.expr_type(a) for a in args])
+    let body_ty = s.mk_vis_fun_tys_many(arg_tys, res_ty)
+    let tvs = s.ty_co_vars_of_type_well_scoped(body_ty)
+    let ty = s.mk_for_all_tys(s.binders_of(tvs, .Inferred), body_ty)
+    s.fcalls.push(call)
+    let v = s.mk_fcall_id(unique, (s.fcalls.len() - 1).to_u32(), ty)
+    s.mk_apps(s.mk_var_apps(s.mk_var(v), tvs), args)
+}
+
+/// `dsCCall`: a call of a C function by its name.
+pub fn Tc.ds_c_call(mut tc: Tc, name: [u8], args: [Expr], safety: fhc.exact.stg.Safety, res_ty: Ty) -> Expr fails { Stop } {
+    let vals: Vec<Expr> = []
+    let wraps: Vec<ArgWrap> = []
+    for a in args {
+        let (val, w) = tc.unbox_arg(a)?
+        vals.push(val)
+        wraps.push(w)
+    }
+    let result = tc.box_result(res_ty)?
+    let u = tc.ds_unique()
+    let call = fhc.exact.stg.ForeignCall { conv: .CCall, safety, target: .Static { text: tc.s.names.str(name), unit: 0, function: true }, args: fhc.exact.List {}, source: 0 }
+    let e = tc.s.box_call(result, tc.s.mk_f_call(u, call, vals, result.call_ty))
+    for i in 0..wraps.len() { e = tc.s.wrap_arg(wraps[wraps.len() - 1 - i], e) }
+    e
+}
+
+// ---- Arguments ----
+
+/// What goes around a call to unbox one argument.
+@derive(Copy)
+priv enum ArgWrap { None, Bool { arg: Expr, prim: Var }, Con { arg: Expr, binder: Var, con: DataCon, vars: Vars } }
+
+/// `unboxArg`: the argument as C gets it, and what must go around the call for that.
+priv fn Tc.unbox_arg(mut tc: Tc, from: Expr) -> (Expr, ArgWrap) fails { Stop } {
+    let arg = from
+    let ty = tc.s.expr_type(arg)
+    if tc.s.is_primitive_type(ty) { return (arg, .None) }
+    if tc.s.top_normalise_new_type(ty) is .Some((co, _)) {
+        arg = tc.s.mk_cast_ds(arg, co)
+        ty = tc.s.expr_type(arg)
+        if tc.s.is_primitive_type(ty) { return (arg, .None) }
+    }
+    if tc.s.is_tc_app(fhc.exact.builtin.BOOL_TYCON_KEY, ty) {
+        let prim = tc.new_many_local_ds(tc.s.wired.int_prim_ty)
+        return (tc.s.mk_var(prim), .Bool { arg, prim })
+    }
+    let (con, mults, tys) = tc.s.split_data_product_type(ty) ?? (DataCon {}, Tys {}, Tys {})
+    if con.id != 0 {
+        let arity = tc.s.datacon_args(con).orig_args.len
+        if arity == 1 {
+            let binder = tc.new_many_local_ds(ty)
+            let prim = tc.new_many_local_ds(tc.s.ty_at(tys, 0))
+            return (tc.s.mk_var(prim), .Con { arg, binder, con, vars: tc.s.add_vars([prim]) })
+        }
+        if arity == 3 && (tc.s.is_tc_app(fhc.exact.builtin.BYTE_ARRAY_PRIM_TYCON_KEY, tc.s.ty_at(tys, 2)) || tc.s.is_tc_app(fhc.exact.builtin.MUTABLE_BYTE_ARRAY_PRIM_TYCON_KEY, tc.s.ty_at(tys, 2))) {
+            let binder = tc.new_many_local_ds(ty)
+            let vars: Vec<Var> = []
+            for i in 0..tys.len { vars.push(tc.new_many_local_ds(tc.s.ty_at(tys, i))) }
+            return (tc.s.mk_var(vars[2]), .Con { arg, binder, con, vars: tc.s.add_vars(vars) })
+        }
+    }
+    fail tc.err("unboxArg")
+}
+
+priv fn Store.wrap_arg(mut s: Store, w: ArgWrap, body: Expr) -> Expr {
+    match w {
+        .None => body
+        .Bool { arg, prim } => {
+            let one = s.mk_int_lit(1)
+            let zero = s.mk_int_lit(0)
+            let scrut = s.mk_if_then_else(arg, one, zero)
+            s.add_expr(.Case { scrut, binder: prim, ty: s.expr_type(body), alts: s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: body }]) })
+        }
+        .Con { arg, binder, con, vars } => s.add_expr(.Case { scrut: arg, binder, ty: s.expr_type(body), alts: s.add_alts([Alt { con: .Data { con }, vars, rhs: body }]) })
+    }
+}
+
+/// `mkIntLit`
+pub fn Store.mk_int_lit(mut s: Store, n: u64) -> Expr { s.add_expr(.Lit { lit: s.lit_number_wrap(.Int, s.big_of_u64(n)) }) }
+
+/// `splitDataProductType_maybe`: the only constructor of a type, if it has no existential variables, and its fields' multiplicities and types.
+pub fn Store.split_data_product_type(mut s: Store, ty: Ty) -> Option<(DataCon, Tys, Tys)> {
+    let (tc, args) = s.split_ty_con_app(ty) ?? (TyCon {}, Tys {})
+    if tc.id == 0 { return .None }
+    let con = s.tycon_single_data_con(tc)
+    if con.id == 0 || s.datacon_header(con).ex_tcvs.len > 0 { return .None }
+    let (mults, tys) = s.data_con_inst_arg_tys(con, args)
+    .Some((con, mults, tys))
+}
+
+// ---- Results ----
+
+/// `resultWrapper`: the type that C returns, 0 for nothing, and how the Haskell value is made of it, the outermost step first.
+priv struct ResultWrap { prim_ty: Ty, steps: Vec<ResultStep> }
+
+@derive(Copy)
+priv enum ResultStep { Unit, Bool, Cast { co: Co }, Lam { v: Var }, Con { con: DataCon, tys: Tys } }
+
+priv fn Tc.result_wrapper(mut tc: Tc, from: Ty) -> ResultWrap fails { Stop } {
+    let steps: Vec<ResultStep> = []
+    let ty = from
+    while true {
+        if tc.s.is_primitive_type(ty) { return ResultWrap { prim_ty: ty, steps: move steps } }
+        let (con, args) = tc.s.split_ty_con_app(ty) ?? (TyCon {}, Tys {})
+        if con.id != 0 && tc.s.same_tycon(con, tc.s.tuple_tycon(.Boxed, 0)) {
+            steps.push(.Unit)
+            return ResultWrap { prim_ty: Ty {}, steps: move steps }
+        }
+        if con.id != 0 && tc.s.has_key(con, fhc.exact.builtin.BOOL_TYCON_KEY) {
+            steps.push(.Bool)
+            return ResultWrap { prim_ty: tc.s.wired.int_prim_ty, steps: move steps }
+        }
+        if tc.s.top_normalise_new_type(ty) is .Some((co, rep_ty)) {
+            steps.push(.Cast { co: tc.s.mk_sym_co(co) })
+            ty = rep_ty
+            continue
+        }
+        if tc.s.split_for_all_ty_co_var(ty) is .Some((v, rest)) {
+            steps.push(.Lam { v })
+            ty = rest
+            continue
+        }
+        if con.id != 0 && tc.s.is_alg_tycon(con) {
+            let data_con = tc.s.tycon_single_data_con(con)
+            if data_con.id != 0 && tc.s.datacon_header(data_con).ex_tcvs.len == 0 {
+                let (_, tys) = tc.s.data_con_inst_orig_arg_tys(data_con, args)
+                if tys.len == 1 {
+                    steps.push(.Con { con: data_con, tys: args })
+                    ty = tc.s.ty_at(tys, 0)
+                    continue
+                }
+            }
+        }
+        break
+    }
+    fail tc.err("resultWrapper")
+}
+
+priv fn Store.wrap_result(mut s: Store, r: ResultWrap, value: Expr) -> Expr {
+    let e = value
+    for i in 0..r.steps.len() {
+        match r.steps[r.steps.len() - 1 - i] {
+            .Unit => e = s.mk_core_tup([])
+            .Bool => {
+                let yes = Alt { con: .Default, vars: Vars {}, rhs: s.mk_var(s.data_con_wrap_id(s.known_datacon(fhc.exact.builtin.TRUE_DATACON_KEY))) }
+                let no = Alt { con: .Lit { lit: s.lit_number_wrap(.Int, s.big_of_u64(0)) }, vars: Vars {}, rhs: s.mk_var(s.data_con_wrap_id(s.known_datacon(fhc.exact.builtin.FALSE_DATACON_KEY))) }
+                e = s.mk_wild_case(e, s.wired.many_ty, s.wired.int_prim_ty, s.bool_ty(), [yes, no])
+            }
+            .Cast { co } => e = s.mk_cast_ds(e, co)
+            .Lam { v } => e = s.add_expr(.Lam { v, body: e })
+            .Con { con, tys } => e = s.mk_app(s.mk_ty_apps(s.mk_var(s.data_con_wrap_id(con)), tys), e)
+        }
+    }
+    e
+}
+
+/// `boxResult`: `call_ty` is the type of the call without its value arguments, `alt` takes its result apart. `io` is `IO`'s constructor, or 0 if
+/// the function isn't in `IO`; then `state` is 0 too.
+priv struct ResultBox { call_ty: Ty, tuple_ty: Ty, alt: Alt, io: DataCon, io_ty: Ty, state: Var }
+
+priv fn Tc.box_result(mut tc: Tc, result_ty: Ty) -> ResultBox fails { Stop } {
+    let io = tc.s.tc_split_io_type(result_ty)
+    let (io_tc, ty) = io ?? (TyCon {}, result_ty)
+    let r = tc.result_wrapper(ty)?
+    // `mk_alt`
+    let real_world = tc.s.mk_ty_con_ty(tc.s.known_tycon(fhc.exact.builtin.REAL_WORLD_TYCON_KEY))
+    let state_ty = tc.s.mk_ty_con_app(tc.s.known_tycon(fhc.exact.builtin.STATE_PRIM_TYCON_KEY), tc.s.add_tys([real_world]))
+    let result_id = if r.prim_ty.id == 0 { Var {} } else { tc.new_many_local_ds(r.prim_ty) }
+    let alt_state = tc.new_many_local_ds(state_ty)
+    let value = tc.s.wrap_result(r, if result_id.id == 0 { Expr {} } else { tc.s.mk_var(result_id) })
+    let rhs = if io_tc.id == 0 { value } else { tc.s.mk_core_unboxed_tuple([tc.s.mk_var(alt_state), value]) }
+    let vars = if result_id.id == 0 { tc.s.add_vars([alt_state]) } else { tc.s.add_vars([alt_state, result_id]) }
+    let tuple_ty = tc.s.mk_tuple_ty(.Unboxed, if result_id.id == 0 { tc.s.add_tys([state_ty]) } else { tc.s.add_tys([state_ty, r.prim_ty]) })
+    let alt = Alt { con: .Data { con: tc.s.tuple_data_con(.Unboxed, vars.len) }, vars, rhs }
+    let state = if io_tc.id == 0 { Var {} } else { tc.new_many_local_ds(state_ty) }
+    let con = if io_tc.id == 0 { DataCon {} } else { tc.s.tycon_single_data_con(io_tc) }
+    ResultBox { call_ty: tc.s.mk_vis_fun_ty_many(state_ty, tuple_ty), tuple_ty, alt, io: con, io_ty: ty, state }
+}
+
+priv fn Store.box_call(mut s: Store, r: ResultBox, call: Expr) -> Expr {
+    let state = if r.state.id == 0 { s.known_id(fhc.exact.builtin.REAL_WORLD_PRIM_ID_KEY) } else { r.state }
+    let e = s.mk_wild_case(s.add_expr(.App { fun: call, arg: s.mk_var(state) }), s.wired.many_ty, r.tuple_ty, s.core_alt_type(r.alt), [r.alt])
+    if r.io.id == 0 { return e }
+    s.mk_apps(s.mk_var(s.data_con_wrap_id(r.io)), [s.add_expr(.Type { ty: r.io_ty }), s.add_expr(.Lam { v: r.state, body: e })])
+}

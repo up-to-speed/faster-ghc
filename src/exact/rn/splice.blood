@@ -1,0 +1,376 @@
+/// Splices and quotes.
+///
+/// Ported from GHC.Rename.Splice. `Tc.run_splice` runs a splice (`src/exact/th/run.blood`).
+namespace fhc.exact.core
+
+// ---- Running a splice ----
+
+/// What a splice gives when it runs: parsed code, not renamed yet.
+@derive(Copy)
+pub enum Spliced {
+    Expr { e: HsExpr }
+    Pat { pat: HsPat }
+    Type { ty: HsType }
+    Decls { decls: Seq<HsDecl> }
+}
+
+/// `runRnSplice`
+fn Tc.run_rn_splice(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice) -> Spliced needs { SpliceHost } fails { Stop } {
+    let e = tc.splice_expr(flavour, splice)
+    let outer = tc.lcl.stage
+    tc.lcl.stage = tc.add_stage(.RunSplice)
+    let out = tc.run_splice(flavour, splice, e)?
+    tc.lcl.stage = outer
+    out
+}
+
+/// The expression that a splice runs. For a quasi-quote that is its quoter's part for this kind of code, applied to the text (`mkQuasiQuoteExpr`).
+fn Tc.splice_expr(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice) -> HsExpr {
+    match tc.s.hs.splice(splice) {
+        .Expr { e } => e
+        .Quasi { quoter, text } => {
+            let selector = tc.known(match flavour {
+                .UntypedExpSplice => fhc.exact.builtin.QUOTE_EXP_KEY
+                .UntypedPatSplice => fhc.exact.builtin.QUOTE_PAT_KEY
+                .UntypedTypeSplice => fhc.exact.builtin.QUOTE_TYPE_KEY
+                .UntypedDeclSplice => fhc.exact.builtin.QUOTE_DEC_KEY
+            })
+            let at = text.span
+            let fun = tc.s.hs.add_expr(at, .Var { v: LId.of(selector.idp(), at) })
+            let quoter = tc.s.hs.add_expr(at, .Var { v: LId.of(quoter, at) })
+            let app = tc.s.hs.add_expr(at, .App { fun, arg: quoter })
+            let lit = tc.s.hs.add_lit(Span {}, .String { value: text.s, text: Str {} })
+            tc.s.hs.add_expr(at, .App { fun: app, arg: tc.s.hs.add_expr(at, .Lit { lit }) })
+        }
+        .Missing => HsExpr {}
+    }
+}
+
+// ---- Quotes ----
+
+/// `rnTypedBracket`
+pub fn Tc.rn_typed_bracket(mut tc: Tc, body: HsExpr) -> HsExprNode needs { SpliceHost } fails { Stop } {
+    let (outer, around) = (tc.lcl.stage, tc.lcl.ctxt)
+    tc.push_ctxt(.Quotation { e: body })
+    tc.check_bracket(true)?
+    tc.gbl.th_used = true
+    tc.lcl.stage = tc.add_stage(.Brack { outer, pending: .RnTyped })
+    let e = tc.rn_lexpr(body)?
+    tc.lcl.stage = outer
+    tc.lcl.ctxt = around
+    .TypedBracket { bracket: BracketTc {}, e }
+}
+
+/// `rnUntypedBracket`
+pub fn Tc.rn_untyped_bracket(mut tc: Tc, quote: HsQuote) -> HsExprNode needs { SpliceHost } fails { Stop } {
+    let (outer, around) = (tc.lcl.stage, tc.lcl.ctxt)
+    tc.push_ctxt(.UntypedQuotation { quote })
+    tc.check_bracket(false)?
+    tc.gbl.th_used = true
+    let exts = tc.gbl.exts
+    tc.gbl.exts = exts.without(.RebindableSyntax)
+    let splices = tc.pending.len().to_u32()
+    tc.pending.push(Bag {})
+    tc.lcl.stage = tc.add_stage(.Brack { outer, pending: .RnUntyped { splices } })
+    let new = tc.rn_quote(outer, tc.s.hs.quote(quote))?
+    tc.lcl.stage = outer
+    tc.lcl.ctxt = around
+    tc.gbl.exts = exts
+    let all = tc.pending[splices.to_u64()]
+    let pending: Seq<PendingSplice> = if all.is_empty() { tc.s.hs.list([]) } else { tc.s.hs.elems(all) }
+    .UntypedBracket { pending, bracket: BracketTc {}, quote: tc.s.hs.add_quote(tc.s.hs.quote_span(quote), new) }
+}
+
+/// What both kinds of quotes check first: that they are allowed at all, and where they stand.
+fn Tc.check_bracket(mut tc: Tc, typed: bool) fails { Stop } {
+    if !tc.xopt(.TemplateHaskellQuotes) { fail tc.err("TcRnTHError: IllegalTHQuotes") }
+    match tc.stages[tc.lcl.stage.id.to_u64()] {
+        .Splice { typed: t } => if t != typed { fail tc.err("TcRnTHError: MismatchedSpliceType") }
+        .Brack { .. } => fail tc.err("TcRnTHError: NestedTHBrackets")
+        .RunSplice => {
+            tc.s.panic("rnUntypedBracket: Renaming a bracket when running a splice")
+            fail tc.err("bracket")
+        }
+        .Comp => {}
+    }
+}
+
+/// `rn_utbracket`; `outer` is the stage around the quote.
+fn Tc.rn_quote(mut tc: Tc, outer: Stage, quote: HsQuoteNode) -> HsQuoteNode needs { SpliceHost } fails { Stop } {
+    match quote {
+        .Var { is_value, name } => {
+            let n = tc.lookup_occ_rn(name.id.rdr())?
+            if (tc.occ_of(n).space is .Var | .Data | .Field) != is_value { fail tc.err("TcRnIncorrectNameSpace") }
+            if is_value && tc.is_local_or_from(n) {
+                if tc.th_binding(n) is .Some { value: (top, level) } {
+                    if top {
+                        if tc.s.names.names[n.id.to_u64()].is_external() { tc.keep_alive(n) }
+                    } else if tc.th_level(outer) + 1 != level { fail tc.err("TcRnTHError: QuotedNameWrongStage") }
+                }
+            }
+            tc.use_name(n)
+            .Var { is_value, name: LId.of(n.idp(), Span {}) }
+        }
+        .Exp { e } => .Exp { e: tc.rn_lexpr(e)? }
+        .Pat { pat } => {
+            let sc = tc.open_scope()
+            let ctxt = tc.s.hs.add_match_ctxt(Span {}, .ThPatQuote)
+            let new = tc.rn_pat(ctxt, pat)?
+            tc.close_scope(sc)
+            .Pat { pat: new }
+        }
+        .Type { ty } => .Type { ty: tc.rn_lhs_type(.TypBr, ty)? }
+        .DecList { decls } => {
+            let group = tc.group_decls(decls)?
+            // What the quote declares is gone after it.
+            let mark = tc.mark_env()
+            let sc = tc.open_scope()
+            let warns = tc.rn.warns.len()
+            let new = tc.rn_src_decls(group)?
+            tc.rn.warns.truncate(warns)
+            tc.close_scope(sc)
+            tc.forget_env(mark)
+            .DecGroup { group: new }
+        }
+        .DecGroup { .. } | .Done => {
+            tc.s.panic("rn_ut_bracket: unexpected DecBrG")
+            quote
+        }
+    }
+}
+
+/// `groupDecls`: all declarations of a quote as one group, splices included.
+fn Tc.group_decls(mut tc: Tc, decls: Seq<HsDecl>) -> HsGroup needs { SpliceHost } fails { Stop } {
+    let parts: Vec<DeclGroup> = []
+    let rest = decls
+    while true {
+        let g = tc.find_splice(rest)?
+        parts.push(g)
+        if g.splice.id == 0 { break }
+        rest = g.rest
+    }
+    let group = parts[parts.len() - 1].group
+    for i in 1..parts.len() {
+        let g = parts[parts.len() - 1 - i]
+        let splice = tc.s.hs.add_splice_decl(Span {}, tc.s.hs.splice_decl(g.splice))
+        let inner = tc.s.hs.group(group).splices
+        let x = tc.append_groups(g.group, group)
+        let l: Vec<SpliceDecl> = [splice]
+        for j in 0..inner.len { l.push(tc.s.hs.at(inner, j)) }
+        x.splices = tc.s.hs.list(l[..])
+        group = tc.s.hs.add_group(Span {}, x)
+    }
+    group
+}
+
+/// `appendGroups`, for parsed groups
+fn Tc.append_groups(mut tc: Tc, a: HsGroup, b: HsGroup) -> HsGroupData {
+    let (x, y) = (tc.s.hs.group(a), tc.s.hs.group(b))
+    // `plusHsValBinds`
+    let vals = match tc.s.hs.val_binds(x.vals) {
+        .Parsed { binds: b1, sigs: s1 } => match tc.s.hs.val_binds(y.vals) {
+            .Parsed { binds: b2, sigs: s2 } => tc.s.hs.add_val_binds(Span {}, .Parsed { binds: tc.s.hs.append(b1, b2), sigs: tc.s.hs.append(s1, s2) })
+            _ => x.vals
+        }
+        _ => y.vals
+    }
+    HsGroupData {
+        vals, splices: tc.s.hs.append(x.splices, y.splices), tycls: tc.s.hs.append(x.tycls, y.tycls), derivs: tc.s.hs.append(x.derivs, y.derivs)
+        fixities: tc.s.hs.append(x.fixities, y.fixities), defaults: tc.s.hs.append(x.defaults, y.defaults), foreigns: tc.s.hs.append(x.foreigns, y.foreigns)
+        warns: tc.s.hs.append(x.warns, y.warns), anns: tc.s.hs.append(x.anns, y.anns), rules: tc.s.hs.append(x.rules, y.rules)
+    }
+}
+
+// ---- Untyped splices ----
+
+/// A renamed splice. In a quote it is one of the quote's pending splices, and `point` is its name; elsewhere `point` is 0, and the splice must run now.
+@derive(Copy)
+struct RenamedSplice { splice: HsSplice, point: NameId }
+
+/// `rnUntypedSpliceGen`, up to where the splice runs
+fn Tc.rn_untyped_splice_gen(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice) -> RenamedSplice needs { SpliceHost } fails { Stop } {
+    let stage = tc.lcl.stage
+    match tc.stages[stage.id.to_u64()] {
+        .Brack { outer, pending: .RnUntyped { splices } } => {
+            tc.lcl.stage = outer
+            let new = tc.rn_untyped_splice(splice)?
+            tc.lcl.stage = stage
+            let point = tc.new_splice_name()
+            // `makePending`
+            let e = tc.splice_expr(flavour, new)
+            tc.add_pending(splices, PendingSpliceData { flavour, point, e })
+            RenamedSplice { splice: new, point }
+        }
+        .Brack { .. } => fail tc.err("TcRnTHError: MismatchedSpliceType")
+        _ => {
+            // `checkTopSpliceAllowed`
+            if tc.s.hs.splice(splice) is .Quasi { .. } {
+                if !tc.xopt(.QuasiQuotes) { fail tc.err("TcRnIllegalQuasiQuotes") }
+            } else if !tc.xopt(.TemplateHaskell) { fail tc.err("TcRnTHError: IllegalTHSplice") }
+            tc.lcl.stage = tc.add_stage(.Splice { typed: false })
+            let new = tc.rn_untyped_splice(splice)?
+            tc.lcl.stage = stage
+            RenamedSplice { splice: new, point: NameId {} }
+        }
+    }
+}
+
+fn Tc.new_splice_name(mut tc: Tc) -> NameId { tc.new_name_at(tc.var_occ("spn"), tc.lcl.span) }
+
+/// Adds to the pending splices of a quote: the newest is the first.
+fn Tc.add_pending(mut tc: Tc, slot: u32, x: PendingSpliceData) {
+    let p = tc.s.hs.add_pending_splice(Span {}, x)
+    tc.pending[slot.to_u64()] = tc.s.hs.cons(p, tc.pending[slot.to_u64()])
+}
+
+/// `rnUntypedSplice`
+fn Tc.rn_untyped_splice(mut tc: Tc, splice: HsSplice) -> HsSplice needs { SpliceHost } fails { Stop } {
+    let new: HsSpliceNode = match tc.s.hs.splice(splice) {
+        .Expr { e } => .Expr { e: tc.rn_lexpr(e)? }
+        .Quasi { quoter, text } => {
+            let n = tc.lookup_occ_rn(quoter.rdr())?
+            if tc.is_local_or_from(n) { tc.check_th_local_name(n)? }
+            tc.use_name(n)
+            .Quasi { quoter: n.idp(), text }
+        }
+        .Missing => .Missing
+    }
+    tc.s.hs.add_splice(tc.s.hs.splice_span(splice), new)
+}
+
+/// `rnUntypedSpliceExpr`
+pub fn Tc.rn_untyped_splice_expr(mut tc: Tc, splice: HsSplice) -> HsExprNode needs { SpliceHost } fails { Stop } {
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.UntypedSplice { splice })
+    let new = tc.rn_untyped_splice_expr_here(splice)?
+    tc.lcl.ctxt = around
+    new
+}
+
+fn Tc.rn_untyped_splice_expr_here(mut tc: Tc, splice: HsSplice) -> HsExprNode needs { SpliceHost } fails { Stop } {
+    let x = tc.rn_untyped_splice_gen(.UntypedExpSplice, splice)?
+    if x.point.id != 0 { return .UntypedSplice { result: HsExpr {}, point: x.point, splice: x.splice } }
+    let .Expr { e } = tc.run_rn_splice(.UntypedExpSplice, x.splice)? else { fail tc.lacks("splice") }
+    let new = tc.rn_lexpr(e)?
+    let bare = tc.s.hs.add_expr(Span {}, tc.s.hs.expr(new))
+    // `gHsPar`
+    .Par { e: tc.s.hs.add_expr(tc.s.hs.expr_span(new), .UntypedSplice { result: bare, point: NameId {}, splice: x.splice }) }
+}
+
+/// `rnSpliceType`
+pub fn Tc.rn_splice_type(mut tc: Tc, splice: HsSplice) -> HsTypeNode needs { SpliceHost } fails { Stop } {
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.UntypedSplice { splice })
+    let new = tc.rn_splice_type_here(splice)?
+    tc.lcl.ctxt = around
+    new
+}
+
+fn Tc.rn_splice_type_here(mut tc: Tc, splice: HsSplice) -> HsTypeNode needs { SpliceHost } fails { Stop } {
+    let x = tc.rn_untyped_splice_gen(.UntypedTypeSplice, splice)?
+    if x.point.id != 0 { return .Splice { result: HsType {}, point: x.point, kind: Ty {}, splice: x.splice } }
+    let .Type { ty } = tc.run_rn_splice(.UntypedTypeSplice, x.splice)? else { fail tc.lacks("splice") }
+    let new = tc.rn_lhs_type(.SpliceType { ty }, ty)?
+    // `mb_paren`
+    if tc.s.hs.type_needs_parens(new) { new = tc.s.hs.add_type(tc.s.hs.type__span(new), .Par { ty: new }) }
+    .Splice { result: new, point: NameId {}, kind: Ty {}, splice: x.splice }
+}
+
+/// `hsTypeNeedsParens maxPrec`: whether a type is more than one word or bracket.
+pub fn Tree.type_needs_parens(t: Tree, ty: HsType) -> bool {
+    match t.type_(ty) {
+        .ForAll { .. } | .Qual { .. } | .Bang { .. } | .Fun { .. } | .KindSig { .. } | .IParam { .. } | .Star { .. } | .App { .. } | .AppKind { .. } | .Op { .. } => true
+        .Tuple { tys, sort, .. } => tys.len == 1 && sort is .HsBoxedOrConstraintTuple
+        .ExplicitTuple { tys, .. } => tys.len == 1
+        .Doc { ty } => t.type_needs_parens(ty)
+        _ => false
+    }
+}
+
+/// What a pattern splice gives: a parsed pattern (`HsUntypedSpliceTop`), or in a quote the splice's name (`HsUntypedSpliceNested`) with `result` 0.
+@derive(Copy)
+pub struct SplicedPat { pub splice: HsSplice, pub result: HsPat, pub point: NameId }
+
+/// `rnSplicePat`
+pub fn Tc.rn_splice_pat(mut tc: Tc, splice: HsSplice) -> SplicedPat needs { SpliceHost } fails { Stop } {
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.UntypedSplice { splice })
+    let x = tc.rn_untyped_splice_gen(.UntypedPatSplice, splice)?
+    tc.lcl.ctxt = around
+    if x.point.id != 0 { return SplicedPat { splice: x.splice, result: HsPat {}, point: x.point } }
+    let .Pat { pat } = tc.run_rn_splice(.UntypedPatSplice, x.splice)? else { fail tc.lacks("splice") }
+    SplicedPat { splice: x.splice, result: pat, point: NameId {} }
+}
+
+/// `rnSpliceDecl`: a declaration splice in a quote.
+pub fn Tc.rn_splice_decl(mut tc: Tc, d: SpliceDecl) -> SpliceDecl needs { SpliceHost } fails { Stop } {
+    let (old, around) = (tc.s.hs.splice_decl(d), tc.lcl.ctxt)
+    tc.push_ctxt(.UntypedSplice { splice: old.splice })
+    let x = tc.rn_untyped_splice_gen(.UntypedDeclSplice, old.splice)?
+    tc.lcl.ctxt = around
+    if x.point.id == 0 { tc.s.panic("rnSpliceDecl") }
+    tc.s.hs.add_splice_decl(Span {}, SpliceDeclData { splice: x.splice, decoration: old.decoration })
+}
+
+/// `rnTopSpliceDecls`: renames a declaration splice at top level and runs it.
+pub fn Tc.rn_top_splice_decls(mut tc: Tc, splice: HsSplice) -> Seq<HsDecl> needs { SpliceHost } fails { Stop } {
+    let stage = tc.lcl.stage
+    // Declarations are never spliced where a splice could be pending.
+    tc.lcl.stage = Stage {}
+    let x = tc.rn_untyped_splice_gen(.UntypedDeclSplice, splice)?
+    let .Decls { decls } = tc.run_rn_splice(.UntypedDeclSplice, x.splice)? else { fail tc.lacks("splice") }
+    tc.lcl.stage = stage
+    decls
+}
+
+// ---- Typed splices ----
+
+/// `rnTypedSplice`
+pub fn Tc.rn_typed_splice(mut tc: Tc, e: HsExpr) -> HsExprNode needs { SpliceHost } fails { Stop } {
+    let stage = tc.lcl.stage
+    let quoted = false
+    match tc.stages[stage.id.to_u64()] {
+        .Brack { outer, pending: .RnTyped } => {
+            tc.lcl.stage = outer
+            quoted = true
+        }
+        .Brack { .. } => fail tc.err("TcRnTHError: MismatchedSpliceType")
+        _ => {
+            if !tc.xopt(.TemplateHaskell) { fail tc.err("TcRnTHError: IllegalTHSplice") }
+            tc.lcl.stage = tc.add_stage(.Splice { typed: true })
+        }
+    }
+    let point = tc.new_splice_name()
+    let new = tc.rn_lexpr(e)?
+    tc.lcl.stage = stage
+    if !quoted {
+        // Running it may use anything that is in scope here.
+        for n in tc.name_set_elems(tc.lcl.rdr.in_scope) { tc.use_name(n) }
+        for g in tc.global_rdr_env_elts() { if tc.gre(g).local { tc.use_name(tc.gre(g).name) } }
+    }
+    .TypedSplice { point, delayed: DelayedSplice {}, e: new }
+}
+
+// ---- Levels ----
+
+/// Whether anything can stand at another level than ordinary code, so that names must remember where they were bound.
+pub fn Tc.has_levels(tc: Tc) -> bool { tc.xopt(.TemplateHaskellQuotes) || tc.xopt(.TemplateHaskell) || tc.xopt(.QuasiQuotes) }
+
+/// `checkThLocalName`: a use of a local name, or one of this module, that may be bound at another level.
+pub fn Tc.check_th_local_name(mut tc: Tc, n: NameId) fails { Stop } {
+    if !tc.has_levels() { return }
+    let .Some { value: (top, bound) } = tc.th_binding(n) else { return }
+    let used = tc.th_level(tc.lcl.stage)
+    tc.check_well_staged(bound, used)?
+    // `checkCrossStageLifting`
+    if used <= bound { return }
+    let .Brack { pending: .RnUntyped { splices }, .. } = tc.stages[tc.lcl.stage.id.to_u64()] else { return }
+    if top {
+        if tc.s.names.names[n.id.to_u64()].is_external() { tc.keep_alive(n) }
+        return
+    }
+    tc.warn_here("implicit-lift", .ImplicitLift { name: n })
+    let lift = tc.nl_hs_var(tc.known(fhc.exact.builtin.LIFT_ID_KEY))
+    let e = tc.s.hs.add_expr(Span {}, .App { fun: lift, arg: tc.nl_hs_var(n) })
+    tc.add_pending(splices, PendingSpliceData { flavour: .UntypedExpSplice, point: n, e })
+}

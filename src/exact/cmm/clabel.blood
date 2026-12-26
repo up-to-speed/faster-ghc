@@ -1,0 +1,249 @@
+/// What the code generators need to know about labels: the names their symbols get, who can see
+/// them, and how to make some of them.
+///
+/// Ported from GHC.Cmm.CLabel, for arm64 macOS. Left out: cost centres, ticky counters, info
+/// table maps.
+namespace fhc.exact.cmm
+
+// ---- Making labels ----
+
+/// `CmmLabel rtsUnitId (NeedExternDecl False) text part`: something the runtime system defines.
+pub fn Labels.rts(mut l: Labels, mut names: fhc.exact.Names, text: str, part: CmmPart) -> Label {
+    let unit = names.str(b"rts")
+    let id = names.str(std.bytes.of_str(text))
+    l.of(.Cmm { unit, extern_: false, text: id, part })
+}
+
+/// `mkForeignLabel text Nothing ForeignLabelInThisPackage IsFunction`: a C function.
+pub fn Labels.c_function(mut l: Labels, mut names: fhc.exact.Names, text: str) -> Label {
+    let id = names.str(std.bytes.of_str(text))
+    l.of(.Foreign { text: id, suffix: -1, source: .ThisPackage, function: true })
+}
+
+/// `infoTblLbl`: the info table of the return point `block`.
+pub fn Labels.info_table_of(mut l: Labels, block: u64) -> Label { l.of(.BlockInfo { unique: block }) }
+
+/// `blockLbl`: the code of a block.
+pub fn Labels.block(mut l: Labels, block: u64) -> Label { l.of(.LocalBlock { unique: block }) }
+
+// ---- Asking about labels ----
+
+/// `externallyVisibleCLabel`: whether other object files may refer to the label.
+pub fn Labels.externally_visible(l: Labels, names: fhc.exact.Names, label: Label) -> bool {
+    match l.info(label) {
+        .Id { name, part, .. } => {
+            names.names[name.to_u64()].is_external() && !(part is .LocalInfoTable | .LocalEntry)
+        }
+        .Cmm { .. } | .Rts { .. } | .Foreign { .. } | .Module { .. } | .HpcTicks { .. } => true
+        _ => false
+    }
+}
+
+/// `isForeignLabel`
+pub fn Labels.is_foreign(l: Labels, label: Label) -> bool { l.info(label) is .Foreign { .. } }
+
+/// `isStaticClosureLabel`
+pub fn Labels.is_static_closure(l: Labels, label: Label) -> bool {
+    match l.info(label) {
+        .Id { part, .. } => part is .Closure
+        .Cmm { part, .. } => part is .Closure
+        _ => false
+    }
+}
+
+/// `isGcPtrLabel`: whether a reference to the label is a pointer the garbage collector follows.
+pub fn Labels.is_gc_ptr(l: Labels, label: Label) -> bool { l.is_static_closure(label) }
+
+/// `labelDynamic`: whether the label may be in another dynamic library. `external` is
+/// `-fexternal-dynamic-refs`, which `-dynamic` turns on.
+pub fn Labels.dynamic(l: Labels, names: fhc.exact.Names, label: Label, this_module: u32, external: bool) -> bool {
+    match l.info(label) {
+        .Rts { .. } => external && !(names.text_of(names.modules[this_module.to_u64()].unit) == b"rts")
+        .Id { name, .. } => external && is_dyn_link_name(names, this_module, name)
+        .Cmm { .. } => external
+        .Foreign { .. } => true
+        .HpcTicks { module_ } => external && module_ != this_module
+        _ => false
+    }
+}
+
+/// `isDynLinkName`: a name of another module, even one of the same package.
+fn is_dyn_link_name(names: fhc.exact.Names, this_module: u32, name: u32) -> bool {
+    let n = names.names[name.to_u64()]
+    n.is_external() && n.module_ != this_module
+}
+
+/// `mayRedirectTo`: whether the static indirection `symbol` can be an alias for `target` instead.
+pub fn Labels.may_redirect_to(l: Labels, names: fhc.exact.Names, symbol: Label, target: Label) -> bool {
+    if l.info(target) is .Id { name, part, .. } {
+        if !(part is .Closure) { return false }
+        let to = names.names[name.to_u64()]
+        if !to.is_external() { return true }
+        if l.info(symbol) is .Id { name: from, .. } {
+            let f = names.names[from.to_u64()]
+            return f.is_external() && f.module_ == to.module_
+        }
+    }
+    false
+}
+
+// ---- Names in the object file ----
+
+/// `pprAsmLabel`: append the label's name as the assembler sees it.
+pub fn Labels.push_name(l: Labels, names: fhc.exact.Names, label: Label, mut out: Vec<u8>) {
+    match l.info(label) {
+        .LocalBlock { unique } | .AsmTemp { unique } => {
+            out.push('L')
+            fhc.exact.push_unique(mut out, unique)
+        }
+        .AsmTempDerived { base, suffix } => {
+            out.push('L')
+            if l.info(base) is .LocalBlock { unique } {
+                fhc.exact.push_unique(mut out, unique)
+            } else if l.info(base) is .AsmTemp { unique } {
+                fhc.exact.push_unique(mut out, unique)
+            } else {
+                l.push_name(names, base, mut out)
+            }
+            out.push_bytes(names.text_of(suffix))
+        }
+        .DynamicLinker { base, .. } => l.push_name(names, base, mut out)
+        .PicBase => out.push_bytes(b"1b")
+        .DeadStripPreventer { base } => {
+            out.push_bytes(b"_dsp_")
+            l.push_name(names, base, mut out)
+            out.push_bytes(b"_dsp")
+        }
+        .StringLit { unique } => {
+            out.push('_')
+            fhc.exact.push_unique(mut out, unique)
+            out.push_bytes(b"_str")
+        }
+        .Foreign { text, .. } => {
+            out.push('_')
+            out.push_bytes(names.text_of(text))
+        }
+        .Id { name, part, .. } => {
+            out.push('_')
+            if !names.names[name.to_u64()].is_external() { out.push('L') }
+            push_name_code(names, name, mut out)
+            let suffix = match part {
+                .Closure => "_closure"
+                .InfoTable | .LocalInfoTable => "_info"
+                .Entry | .LocalEntry => "_entry"
+                .Slow => "_slow"
+                .ConEntry => "_con_entry"
+                .ConInfoTable => "_con_info"
+                .ClosureTable => "_closure_tbl"
+                .Bytes => "_bytes"
+            }
+            out.push_bytes(std.bytes.of_str(suffix))
+        }
+        .BlockInfo { unique } => {
+            out.push_bytes(b"_L")
+            fhc.exact.push_unique(mut out, unique)
+            out.push_bytes(b"_info")
+        }
+        .Srt { unique } => {
+            out.push_bytes(b"_L")
+            fhc.exact.push_unique(mut out, unique)
+            out.push_bytes(b"_srt")
+        }
+        .LargeBitmap { unique } => {
+            out.push_bytes(b"_Lb")
+            fhc.exact.push_unique(mut out, unique)
+            out.push_bytes(b"_btm")
+        }
+        .HpcTicks { module_ } => {
+            out.push_bytes(b"__hpc_tickboxes_")
+            push_module_code(names, module_, mut out)
+            out.push_bytes(b"_hpc")
+        }
+        .Module { module_, part } => {
+            out.push('_')
+            push_module_code(names, module_, mut out)
+            match part {
+                .InitializerArray => out.push_bytes(b"_init_arr")
+                .Initializer { text } => {
+                    out.push_bytes(b"_init__")
+                    out.push_bytes(names.text_of(text))
+                }
+                .FinalizerArray => out.push_bytes(b"_fini_arr")
+                .Finalizer { text } => {
+                    out.push_bytes(b"_fini__")
+                    out.push_bytes(names.text_of(text))
+                }
+                .IpeBuffer => out.push_bytes(b"_ipe_buf")
+            }
+        }
+        .Cmm { text, part, .. } => {
+            out.push('_')
+            out.push_bytes(names.text_of(text))
+            let suffix = match part {
+                .Code | .Data | .PrimCall => ""
+                .Info | .RetInfo => "_info"
+                .Entry => "_entry"
+                .Ret => "_ret"
+                .Closure => "_closure"
+            }
+            out.push_bytes(std.bytes.of_str(suffix))
+        }
+        .Rts { label: r } => push_rts(names, r, mut out)
+    }
+}
+
+fn push_rts(names: fhc.exact.Names, r: RtsLabel, mut out: Vec<u8>) {
+    match r {
+        .SelectorInfo { updatable, offset } => push_numbered(b"_stg_sel_", offset, updatable, b"_info", mut out)
+        .SelectorEntry { updatable, offset } => push_numbered(b"_stg_sel_", offset, updatable, b"_entry", mut out)
+        .ApInfo { updatable, arity } => push_numbered(b"_stg_ap_", arity, updatable, b"_info", mut out)
+        .ApEntry { updatable, arity } => push_numbered(b"_stg_ap_", arity, updatable, b"_entry", mut out)
+        .UnpackCStringInfo => out.push_bytes(b"_stg_unpack_cstring_info")
+        .UnpackCStringUtf8Info => out.push_bytes(b"_stg_unpack_cstring_utf8_info")
+        .PrimOp { text } => {
+            out.push_bytes(b"_stg_")
+            push_z(names.text_of(text), mut out)
+        }
+        .ApFast { pattern } => {
+            out.push('_')
+            out.push_bytes(names.text_of(pattern))
+            out.push_bytes(b"_fast")
+        }
+    }
+}
+
+fn push_numbered(before: [u8], n: u32, updatable: bool, after: [u8], mut out: Vec<u8>) {
+    out.push_bytes(before)
+    fhc.exact.Int.of_u64(n.to_u64()).push_to(mut out)
+    out.push_bytes(std.bytes.of_str(if updatable { "_upd" } else { "_noupd" }))
+    out.push_bytes(after)
+}
+
+/// Append a string in GHC's encoding for symbols (`zEncodeFS`).
+pub fn push_z(text: [u8], mut out: Vec<u8>) {
+    let encoded = std.bytes.Bytes.new()
+    fhc.db.zencode(text, mut encoded)
+    out.push_bytes(encoded.view_of())
+}
+
+/// `pprModule` in generated code: the unit, unless it is `main`, and the module, encoded.
+pub fn push_module_code(names: fhc.exact.Names, module_: u32, mut out: Vec<u8>) {
+    let m = names.modules[module_.to_u64()]
+    if !(names.text_of(m.unit) == b"main") {
+        push_z(names.text_of(m.unit), mut out)
+        out.push('_')
+    }
+    push_z(names.text_of(m.name), mut out)
+}
+
+/// `pprName` in generated code: module and name, encoded, or the unique of a local name.
+pub fn push_name_code(names: fhc.exact.Names, name: u32, mut out: Vec<u8>) {
+    let n = names.names[name.to_u64()]
+    if n.is_external() {
+        push_module_code(names, n.module_, mut out)
+        out.push('_')
+        push_z(names.text_of(n.occ), mut out)
+    } else {
+        fhc.exact.push_unique(mut out, n.unique)
+    }
+}

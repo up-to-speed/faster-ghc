@@ -1,0 +1,321 @@
+/// What a module exports.
+///
+/// Ported from GHC.Tc.Gen.Export.
+namespace fhc.exact.core
+
+/// An item of the export list with a warning, for one of the names it exports.
+@derive(Copy)
+struct ExportWarning { name: NameId, text: u32, span: Span }
+
+/// `ExportAccum`
+struct ExportAccum {
+    /// The names exported so far, each with the first item that exports it
+    exported: Vec<(NameId, IE)>
+    /// `expacc_exp_occs`: by occurrence, a place in `exported` plus 1
+    occs: Map<u64, u32>
+    /// The same for fields, by label alone
+    labels: Map<Str, Vec<u32>>
+    /// `expacc_mods`: what `module M` exported
+    mods: Map<u32, Vec<NameId>>
+    /// `expacc_warn_spans`, the last item's first, and the warnings themselves
+    warned: Vec<ExportWarning>
+    warnings: Vec<NewWarning>
+    /// `expacc_dont_warn`: names that some item exports without a warning, and the item's place
+    plain: Vec<(NameId, Span)>
+}
+
+/// `rnExports`: fills `Rn.exports`, adds the warnings on exports to `Rn.warns`, and uses what is exported.
+///
+/// Runs after the type checker, because pattern synonyms can only go with the type constructor of what they match. `has_header` says whether the
+/// module names itself. `main_fun` is what `-main-is` names as the main function if this is the main module, or 0.
+pub fn Tc.rn_exports(mut tc: Tc, has_header: bool, exports: Seq<IE>, main_fun: Str) fails { Stop } {
+    let list = exports
+    if !has_header {
+        let main = if main_fun.id != 0 { main_fun } else { tc.s.intern("main") }
+        let occ = OccName { space: .Var, text: main }
+        list = Seq {}
+        if tc.lookup_gre_rdr(.Unqual { occ }, WhichGres.fos(.Normal)).len() > 0 {
+            let name = LId.of(tc.mk_rdr_unqual(occ).idp(), Span {})
+            let item = tc.s.hs.add_ie_name(Span {}, .Plain { name })
+            list = tc.s.hs.list([tc.s.hs.add_ie(Span {}, .Var { warning: WarningText {}, name: item })])
+        }
+    }
+    let said = tc.begin_group()
+    let avails = if list.given() { tc.exports_of_list(list)? } else { tc.exports_of_everything() }
+    tc.end_group(said)
+    for a in avails { for n in tc.s.avail_names(a) { tc.use_name(n) } }
+    tc.rn.exports = avails
+}
+
+/// `exports_from_avail Nothing`: everything that the module declares.
+fn Tc.exports_of_everything(mut tc: Tc) -> Vec<Avail> {
+    tc.warn_of("missing-export-lists", tc.lcl.span, .MissingExportList)
+    let own: Vec<Gre> = []
+    for g in tc.global_rdr_env_elts() { if tc.gre(g).local { own.push(g) } }
+    let avails = tc.gres_to_avail_info(own[..])
+    for i in 0..avails.len() {
+        // The type of a data family instance's constructors is the family, which may be from elsewhere.
+        let a = avails[i]
+        if a.parent.id == 0 { continue }
+        let names = tc.s.avail_names(a)
+        if names.len() > 0 && names[0] == a.parent { continue }
+        let all: Vec<NameId> = [a.parent]
+        for n in names { all.push(n) }
+        avails[i] = tc.s.avail_tc(a.parent, all[..])
+    }
+    avails
+}
+
+/// `exports_from_avail`
+fn Tc.exports_of_list(mut tc: Tc, items: Seq<IE>) -> Vec<Avail> fails { Stop } {
+    let acc = ExportAccum { exported: [], occs: Map.new(), labels: Map.new(), mods: Map.new(), warned: [], warnings: [], plain: [] }
+    let all = tc.global_rdr_env_elts()
+    let kids = tc.kids_env(all)
+    let avails: Vec<Avail> = []
+    for i in 0..items.len {
+        let item = tc.s.hs.at(items, i)
+        let outer = tc.enter(tc.s.hs.ie_span(item))
+        tc.exports_from_item(mut acc, item, all, kids, mut avails)?
+        tc.leave(outer)
+    }
+    tc.aggregate_warnings(acc)?
+    tc.s.nub_avails(avails[..])
+}
+
+/// `kids_env`: what belongs to each parent, in the order of all entries. `first` has the place of the first child by the parent's name, `next` that of the next
+/// child for each place; both count from 1.
+struct Kids { first: Vec<u32>, next: Vec<u32> }
+
+fn Tc.kids_env(tc: Tc, all: [Gre]) -> Kids {
+    let k = Kids { first: [], next: std.Vec.filled(all.len(), 0u32) }
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let p = tc.gre(all[i]).parent.id.to_u64()
+        if p == 0 { continue }
+        make_room(mut k.first, p)
+        k.next[i] = k.first[p]
+        k.first[p] = (i + 1).to_u32()
+    }
+    k
+}
+
+/// `exports_from_item`
+fn Tc.exports_from_item(mut tc: Tc, mut acc: ExportAccum, item: IE, all: Vec<Gre>, kids: Kids, mut avails: Vec<Avail>) fails { Stop } {
+    let node = tc.s.hs.ie(item)
+    match node {
+        .Module { warning, name } => {
+            if acc.mods.get_cloned(name.s.id) is .Some { value } {
+                tc.warn_of("duplicate-exports", tc.lcl.span, .DupeModuleExport { module_: name.s })
+                return tc.process_warning(mut acc, value[..], warning)?
+            }
+            // `imported_modules`
+            let valid = tc.s.names.modules[tc.gbl.module_.id.to_u64()].name == name.s.id
+            for d in tc.rn.imp_decls { valid = valid || d.as_ == name.s }
+            if !valid || name.s.id == 0 { fail tc.err("TcRnExportedModNotImported") }
+            // `pickGREsModExp`: what is in scope both with the module's name and without.
+            let gres: Vec<Gre> = []
+            let names: Vec<NameId> = []
+            for g in all {
+                let x = tc.gre(g)
+                if tc.is_built_in_syntax(x.name) || !tc.unqual_ok(g) || !tc.qual_ok(name.s, g) { continue }
+                tc.add_used_gre(.Export, g, .Qual { module_: name.s })
+                tc.add_used_gre(.Export, g, .Unqual)
+                gres.push(g)
+                names.push(x.name)
+                let is_tc = tc.occ_of(x.name).space is .TcCls | .TyVar
+                if x.parent.id == 0 { avails.push(if is_tc { tc.s.avail_tc(x.name, [x.name]) } else { tc.s.avail(x.name) }) } else {
+                    avails.push(tc.s.avail_tc(x.parent, [x.name]))
+                    // `expand_tyty_gre`: an associated type also stands for itself.
+                    if is_tc { avails.push(tc.s.avail_tc(x.name, [x.name])) }
+                }
+            }
+            if gres.len() == 0 { tc.warn_of("dodgy-exports", tc.lcl.span, .NullExportedModule { module_: name.s }) }
+            tc.check_occs(mut acc, item, gres[..])?
+            tc.process_warning(mut acc, names[..], warning)?
+            acc.mods.insert(name.s.id, names)
+        }
+        .Var { warning, name } | .Abs { warning, name } => {
+            let found = tc.lookup_gre_avail_rn(tc.s.hs.rdr(tc.s.hs.ie_name_lid(name).id.rdr()))?
+            // `availFromGRE`
+            let x = tc.gre(found.gre)
+            let is_tc = tc.occ_of(x.name).space is .TcCls | .TyVar
+            avails.push(if x.parent.id != 0 { tc.s.avail_tc(x.parent, [x.name]) } else if is_tc { tc.s.avail_tc(x.name, [x.name]) } else { tc.s.avail(x.name) })
+            tc.check_occs(mut acc, item, [found.gre])?
+            tc.process_warning(mut acc, [x.name], warning)?
+        }
+        .All { warning, name } => {
+            let rdr = tc.s.hs.rdr(tc.s.hs.ie_name_lid(name).id.rdr())
+            let par = tc.lookup_gre_avail_rn(rdr)?
+            let gres: Vec<Gre> = [par.gre]
+            tc.export_all_kids(rdr, par, all, kids, mut gres)?
+            tc.export_with_kids(mut acc, item, par.name, gres[..], warning, mut avails)?
+        }
+        .With { warning, name, wildcard, subs } => {
+            let rdr = tc.s.hs.rdr(tc.s.hs.ie_name_lid(name).id.rdr())
+            let par = tc.lookup_gre_avail_rn(rdr)?
+            let gres: Vec<Gre> = [par.gre]
+            for i in 0..subs.len { gres.push(tc.lookup_child_export(par.name, tc.s.hs.at(subs, i))?) }
+            if wildcard != 0 { tc.export_all_kids(rdr, par, all, kids, mut gres)? }
+            tc.export_with_kids(mut acc, item, par.name, gres[..], warning, mut avails)?
+        }
+        .Doc | .Missing => {}
+    }
+}
+
+/// `lookup_ie_kids_all`: adds everything that belongs to the type or class.
+fn Tc.export_all_kids(mut tc: Tc, rdr: RdrName, par: FoundName, all: [Gre], kids: Kids, mut gres: Vec<Gre>) fails { Stop } {
+    let at = if par.name.id.to_u64() < kids.first.len() { kids.first[par.name.id.to_u64()] } else { 0 }
+    if at == 0 {
+        if !(tc.occ_of(par.name).space is .TcCls) { fail tc.err("TcRnExportHiddenComponents") }
+        return tc.warn_of("dodgy-exports", tc.lcl.span, .DodgyExport { parent: par.gre })
+    }
+    while at != 0 {
+        // `addUsedKids`
+        let g = all[(at - 1).to_u64()]
+        if tc.picks(rdr, g) { tc.add_used_gre(.Export, g, used_by(rdr)) }
+        gres.push(g)
+        at = kids.next[(at - 1).to_u64()]
+    }
+}
+
+/// The end of `lookup_ie` for a type or class with what belongs to it.
+fn Tc.export_with_kids(mut tc: Tc, mut acc: ExportAccum, item: IE, par: NameId, gres: [Gre], warning: WarningText, mut avails: Vec<Avail>) fails { Stop } {
+    let names: Vec<NameId> = Vec.with_capacity(gres.len())
+    for g in gres { names.push(tc.gre(g).name) }
+    tc.check_occs(mut acc, item, gres)?
+    tc.process_warning(mut acc, names[..], warning)?
+    avails.push(tc.s.avail_tc(par, names[..]))
+}
+
+/// `lookupChildrenExport`, for one name
+fn Tc.lookup_child_export(mut tc: Tc, parent: NameId, sub: IEName) -> Gre fails { Stop } {
+    let rdr = tc.s.hs.rdr(tc.s.hs.ie_name_lid(sub).id.rdr())
+    match tc.lookup_sub_bndr_occ_helper(false, .Export, parent, rdr, LookupChild { parent, data_con_first: true, prioritise_parent: false })? {
+        .Found { found } => {
+            tc.check_pat_syn_parent(parent, found.gre)?
+            found.gre
+        }
+        .NotFound => fail tc.err("TcRnNotInScope")
+        .IncorrectParent { .. } => fail tc.err("TcRnExportedParentChildMismatch")
+    }
+}
+
+/// `checkPatSynParent`: something without a parent can only be exported with a type if it is a pattern synonym of that type, or its field.
+fn Tc.check_pat_syn_parent(mut tc: Tc, parent: NameId, child: Gre) fails { Stop } {
+    let g = tc.gre(child)
+    if g.parent.id != 0 { return }
+    let ps = match tc.s.thing_of(g.name) {
+        .Some { value: .PatSyn { ps } } => ps
+        .Some { value: .Id { v } } => match tc.s.var(v).sort {
+            .Id { details: .RecSel { parent: p, of_patsyn: true, .. }, .. } => PatSyn { id: p }
+            _ => fail tc.err("TcRnExportedParentChildMismatch")
+        }
+        .None => {
+            // Only when nothing has type checked this module.
+            if tc.gre_info(child) is .ConLike { .. } | .RecField { .. } { return }
+            fail tc.err("TcRnExportedParentChildMismatch")
+        }
+        _ => fail tc.err("TcRnExportedParentChildMismatch")
+    }
+    let .Some { value: .TyCon { tc: con } } = tc.s.thing_of(parent) else { return }
+    // `isTyConWithSrcDataCons`
+    let with_cons = match tc.s.tycon_details(con) {
+        .Alg { rhs, flavour, .. } => flavour is .Vanilla { .. } && rhs is .Data { .. } | .New { .. } | .Tuple { .. }
+        .Family { .. } => tc.s.is_data_family_tycon(con)
+        _ => false
+    }
+    if !with_cons { fail tc.err("TcRnPatSynBundledWithNonDataCon") }
+    if tc.s.tc_split_ty_con_app(tc.s.patsyn(ps).result) is .Some { value: (found, _) } {
+        if found != con { fail tc.err("TcRnPatSynBundledWithWrongType") }
+    }
+}
+
+/// `check_occs`: two exports with one name must be the same thing.
+fn Tc.check_occs(mut tc: Tc, mut acc: ExportAccum, item: IE, gres: [Gre]) fails { Stop } {
+    for g in gres {
+        let child = tc.gre(g).name
+        let occ = tc.occ_of(child)
+        let old = acc.occs.get_cloned(occ.key()) ?? 0
+        if old != 0 {
+            let (name, first) = acc.exported[(old - 1).to_u64()]
+            if name != child { fail tc.err("TcRnConflictingExports") }
+            if !tc.dup_export_ok(child, item, first) { tc.warn_of("duplicate-exports", tc.lcl.span, .DuplicateExport { name: child, one: item, other: first }) }
+            continue
+        }
+        let at = acc.exported.len().to_u32() + 1
+        if occ.space is .Field {
+            let label = tc.env_text(occ)
+            let others = acc.labels.get(label) ?? []
+            if !tc.xopt(.DuplicateRecordFields) {
+                // `dupFieldExport_ok`: several from one `module M` are fine.
+                for i in others { if acc.exported[(i - 1).to_u64()].1 != item || !(tc.s.hs.ie(item) is .Module { .. }) { fail tc.err("TcRnDuplicateFieldExport") } }
+            }
+            others.push(at)
+            acc.labels.insert(label, others)
+        }
+        acc.occs.insert(occ.key(), at)
+        acc.exported.push((child, item))
+    }
+}
+
+/// `dupExport_ok`: whether nobody needs to hear that both items export this.
+fn Tc.dup_export_ok(tc: Tc, child: NameId, a: IE, b: IE) -> bool {
+    let (x, y) = (tc.s.hs.ie(a), tc.s.hs.ie(b))
+    let single = x is .Var { .. } | .Abs { .. } || y is .Var { .. } | .Abs { .. }
+    !(single || tc.names_explicitly(child, x) && tc.names_explicitly(child, y))
+}
+
+priv fn Tc.names_explicitly(tc: Tc, child: NameId, x: IENode) -> bool {
+    match x {
+        .Module { .. } => false
+        .All { name, .. } => tc.occ_of(child) == tc.occ_of_rdr(tc.s.hs.rdr(tc.s.hs.ie_name_lid(name).id.rdr()))
+        _ => true
+    }
+}
+
+/// `process_warning`
+fn Tc.process_warning(mut tc: Tc, mut acc: ExportAccum, names: [NameId], warning: WarningText) fails { Stop } {
+    if warning.id == 0 {
+        for n in names { acc.plain.push((n, tc.lcl.span)) }
+        return
+    }
+    let text = acc.warnings.len().to_u32()
+    acc.warnings.push(tc.rn_warning_txt(warning, .Module)?)
+    // The newest come first.
+    let all: Vec<ExportWarning> = []
+    for n in names { all.push(ExportWarning { name: n, text, span: tc.lcl.span }) }
+    for w in acc.warned { all.push(w) }
+    acc.warned = all
+}
+
+/// `aggregate_warnings`: a name has a warning if all items that export it have the same one.
+fn Tc.aggregate_warnings(mut tc: Tc, acc: ExportAccum) fails { Stop } {
+    let sorted: Vec<(u64, u32)> = []
+    for i in 0..acc.warned.len() { sorted.push((tc.unique_of(acc.warned[i].name), i.to_u32())) }
+    sorted.sort_by_key(|x: (u64, u32)| x.0)
+    let i = 0u64
+    while i < sorted.len() {
+        let first = acc.warned[sorted[i].1.to_u64()]
+        let w = acc.warnings[first.text.to_u64()].clone()
+        i += 1
+        while i < sorted.len() && sorted[i].0 == sorted[i - 1].0 {
+            if !same_warning(w, acc.warnings[acc.warned[sorted[i].1.to_u64()].text.to_u64()]) { fail tc.err_at(first.span, "TcRnDifferentExportWarnings") }
+            i += 1
+        }
+        let places: Vec<Span> = [x.1 for x in acc.plain if x.0 == first.name]
+        if places.len() > 0 {
+            tc.warn_of("incomplete-export-warnings", first.span, .IncompleteExportWarnings { name: first.name, places: move places })
+            continue
+        }
+        w.about = .Export { name: first.name }
+        tc.rn.warns.push(w)
+    }
+}
+
+/// `warningTxtSame`
+priv fn same_warning(a: NewWarning, b: NewWarning) -> bool {
+    if a.deprecated != b.deprecated || a.category != b.category || a.lines.len() != b.lines.len() { return false }
+    for i in 0..a.lines.len() { if a.lines[i].text != b.lines[i].text { return false } }
+    true
+}

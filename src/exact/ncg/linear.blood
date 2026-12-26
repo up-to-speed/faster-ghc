@@ -1,0 +1,715 @@
+/// Register allocation in one pass over the code.
+///
+/// The allocator goes through the blocks in an order in which most blocks come after those that jump to
+/// them. The first jump to a block settles where the values it needs are at its start; at any later jump
+/// that has them somewhere else, a new block in between moves them. When registers run out, values go to
+/// slots on the C stack.
+///
+/// Ported from GHC.CmmToAsm.Reg.Linear and the modules below it. Where GHC goes through a map, the order
+/// is that of the registers' uniques.
+namespace fhc.exact.ncg
+
+/// Where a virtual register's value is.
+@derive(Copy, Eq)
+enum Loc {
+    Nowhere
+    Reg { reg: u8 }
+    Mem { slot: u32 }
+    Both { reg: u8, slot: u32 }
+}
+
+/// Where everything is at the start of a block (`BlockAssignment`): a range of `Alloc.items`.
+@derive(Copy)
+struct Join { known: bool, free: u64, from: u32, len: u32 }
+
+/// A block of the allocated code: a range of `Alloc.out`.
+@derive(Copy)
+struct Placed { number: u32, from: u32, len: u32, info: u32 }
+
+struct Alloc {
+    supply: fhc.exact.Supply
+    /// The free machine registers.
+    free: u64
+    locs: Vec<Loc>
+    /// The virtual register in each machine register, or `NO_REG`.
+    owner: Vec<u32>
+    /// The virtual registers that may have a location.
+    touched: Vec<u32>
+    /// How far the C stack pointer has moved (`ra_delta`).
+    delta: i32
+    /// The stack slot of each virtual register plus 1, or 0.
+    slots: Vec<u32>
+    slots_used: u32
+    /// The machine register each virtual register had at the first jump that settled one, or `NONE`.
+    preferred: Vec<u8>
+    joins: Vec<Join>
+    items: Vec<(u32, Loc)>
+    out: Vec<Ins>
+    placed: Vec<Placed>
+    /// The blocks between a jump and its target, made for the current block, and their code.
+    fixups: Vec<Placed>
+    fixup_code: Vec<Ins>
+    /// Loads and stores for the current instruction, in groups; the last group goes first.
+    spills: Vec<Ins>
+    groups: Vec<u32>
+    blocks: u32
+}
+
+const NONE: u8 = 255
+
+/// The machine registers for integers and for floating point numbers.
+const INTEGER_CLASS: u64 = 0x0000_0000_0007_FFFF
+const FLOAT_CLASS: u64 = 0xFFFF_FFFF_0000_0000
+
+fn Alloc.new() -> Alloc {
+    Alloc {
+        supply: fhc.exact.Supply.none(), free: 0, locs: [], owner: Vec.filled(64, NO_REG), touched: [], delta: 0, slots: []
+        slots_used: 0, preferred: [], joins: [], items: [], out: [], placed: [], fixups: [], fixup_code: [], spills: []
+        groups: [], blocks: 0
+    }
+}
+
+/// The virtual register's place in arrays.
+fn index(reg: u32) -> u64 { (reg - fhc.exact.asm.FIRST_VIRTUAL).to_u64() }
+
+/// `regAlloc`: from `ins` and `blocks` to `alloc.out` and `alloc.placed`.
+fn Ncg.allocate(mut n: Ncg, mut supply: fhc.exact.Supply) {
+    n.liveness()
+    let (mine, rest) = n.uniques.split(supply)
+    supply = rest
+    n.alloc.start(mine, n.vregs.len(), n.blocks.len())
+    let pending: Vec<u32> = []
+    let p = n.live.graph.parts.len()
+    while p > 0 {
+        p -= 1
+        let part = n.live.graph.parts[p]
+        if !part.cyclic {
+            n.allocate_block(n.live.block[n.live.graph.items[part.from.to_u64()].to_u64()])
+            continue
+        }
+        // `process`: a block of a loop has to wait until something jumps to it.
+        pending.clear()
+        for i in part.from..part.from + part.len { pending.push(n.live.block[n.live.graph.items[i.to_u64()].to_u64()]) }
+        while pending.len() > 0 {
+            let later: Vec<u32> = []
+            let progress = false
+            for b in pending {
+                let entry = b == 0 || n.blocks[b.to_u64()].info != 0
+                if entry || n.alloc.joins[b.to_u64()].known {
+                    n.allocate_block(b)
+                    progress = true
+                } else {
+                    later.push(b)
+                }
+            }
+            // Blocks that nothing jumps to are dropped.
+            if !progress { break }
+            pending.clear()
+            let i = later.len()
+            while i > 0 {
+                i -= 1
+                pending.push(later[i])
+            }
+        }
+    }
+    n.alloc.entry_first()
+    if n.alloc.slots_used > SLOTS_READY { n.more_stack(n.alloc.slots_used - SLOTS_READY, mut supply) }
+}
+
+/// `maxSpillSlots`: the stack slots there is room for without moving the stack pointer.
+const SLOTS_READY: u32 = 2045
+
+fn Alloc.start(mut a: Alloc, supply: fhc.exact.Supply, vregs: u64, blocks: u64) {
+    a.supply = supply
+    a.forget()
+    a.locs.clear()
+    a.slots.clear()
+    a.preferred.clear()
+    for _i in 0..vregs {
+        a.locs.push(.Nowhere)
+        a.slots.push(0)
+        a.preferred.push(NONE)
+    }
+    a.slots_used = 0
+    a.delta = 0
+    a.joins.clear()
+    for _i in 0..blocks { a.joins.push(Join { known: false, free: 0, from: 0, len: 0 }) }
+    a.items.clear()
+    a.out.clear()
+    a.placed.clear()
+    a.blocks = blocks.to_u32()
+}
+
+/// Forgets where everything is.
+fn Alloc.forget(mut a: Alloc) {
+    for v in a.touched { a.locs[index(v)] = .Nowhere }
+    a.touched.clear()
+    for r in 0..64u64 { a.owner[r] = NO_REG }
+}
+
+/// Moves the procedure's first block to the front.
+fn Alloc.entry_first(mut a: Alloc) {
+    let i = 0u64
+    while i < a.placed.len() && a.placed[i].number != 0 { i += 1 }
+    if i == a.placed.len() { return }
+    let first = a.placed[i]
+    while i > 0 {
+        a.placed[i] = a.placed[i - 1]
+        i -= 1
+    }
+    a.placed[0] = first
+}
+
+/// The register in a location, or `NO_REG`.
+fn Loc.reg(l: Loc) -> u32 {
+    match l {
+        .Reg { reg } | .Both { reg, .. } => reg.to_u32()
+        _ => NO_REG
+    }
+}
+
+/// Changes where `v` is, and which register is whose. Doesn't touch the free registers.
+fn Alloc.move_to(mut a: Alloc, v: u32, to: Loc) {
+    let old = a.locs[index(v)]
+    if old == .Nowhere { a.touched.push(v) }
+    let r = old.reg()
+    if r != NO_REG && a.owner[r.to_u64()] == v { a.owner[r.to_u64()] = NO_REG }
+    a.locs[index(v)] = to
+    let r = to.reg()
+    if r != NO_REG { a.owner[r.to_u64()] = v }
+}
+
+/// `processBlock`
+fn Ncg.allocate_block(mut n: Ncg, b: u32) {
+    n.alloc.forget()
+    let join = n.alloc.joins[b.to_u64()]
+    if join.known {
+        n.alloc.free = join.free
+        for i in join.from..join.from + join.len {
+            let (v, l) = n.alloc.items[i.to_u64()]
+            n.alloc.move_to(v, l)
+        }
+    } else {
+        n.alloc.free = ALLOCATABLE & ~n.live.entry_real[b.to_u64()]
+    }
+    let block = n.blocks[b.to_u64()]
+    let from = n.alloc.out.len().to_u32()
+    n.alloc.fixups.clear()
+    n.alloc.fixup_code.clear()
+    for i in block.from..block.from + block.len { n.allocate_ins(i.to_u64()) }
+    n.alloc.placed.push(Placed { number: b, from, len: n.alloc.out.len().to_u32() - from, info: block.info })
+    let k = n.alloc.fixups.len()
+    while k > 0 {
+        k -= 1
+        let f = n.alloc.fixups[k]
+        let at = n.alloc.out.len().to_u32()
+        for i in f.from..f.from + f.len { n.alloc.out.push(n.alloc.fixup_code[i.to_u64()]) }
+        n.alloc.placed.push(Placed { number: f.number, from: at, len: f.len, info: 0 })
+    }
+}
+
+/// The virtual registers an instruction reads, each once, and the machine registers they get.
+@derive(Copy)
+struct Reads { regs: [u32; 8], real: [u32; 8], count: u64 }
+
+fn Reads.add(mut r: Reads, reg: u32) {
+    if reg == NO_REG || reg < 64 { return }
+    for i in 0..r.count { if r.regs[i] == reg { return } }
+    r.regs[r.count] = reg
+    r.count += 1
+}
+
+/// `raInsn` and `genRaInsn`
+fn Ncg.allocate_ins(mut n: Ncg, at: u64) {
+    let i = n.ins[at]
+    if i.op == .Delta {
+        if i.ops[0] is .Imm { value } { n.alloc.delta = value.to_i32() }
+        return
+    }
+    if i.is_meta() {
+        n.alloc.out.push(i)
+        return
+    }
+    let dying = n.live.dying[at]
+    let reads = Reads { regs: [NO_REG; 8], real: [0u32; 8], count: 0 }
+    let first = if i.has_result() { 1u64 } else { 0 }
+    for k in first..i.n.to_u64() {
+        let (x, y) = regs_of(i.ops[k])
+        reads.add(x)
+        reads.add(y)
+    }
+    let to_reg = if i.op >= .J && i.op <= .Bl { if i.to is .Reg { reg } { interesting(reg) } else { NO_REG } } else { NO_REG }
+    reads.add(to_reg)
+    let result = if i.has_result() { regs_of(i.ops[0]).0 } else { NO_REG }
+    let changed = if i.op == .Bl { ALLOCATABLE } else if result < 64 { bit(result) } else { 0 }
+
+    n.alloc.spills.clear()
+    n.alloc.groups.clear()
+    for k in 0..reads.count { reads.real[k] = n.find_register(true, reads.regs[0..reads.count], reads.regs[k]) }
+    if changed != 0 {
+        n.save_clobbered(changed, i, dying)
+    }
+    n.flush_spills()
+
+    let target = if i.dest() == NO_BLOCK { i.to } else { n.join_target(i.dest()) }
+
+    // `releaseRegs r_dying`
+    for k in first..i.n.to_u64() {
+        if (dying.operands >> k.to_u8()) & 1 == 1 {
+            let (x, y) = regs_of(i.ops[k])
+            // Only what the instruction doesn't write and nobody needs later: `operands` marks the operand, and an
+            // operand with two registers may have one of each.
+            if x != NO_REG && x != result { n.alloc.release(x) }
+            if y != NO_REG && y != result { n.alloc.release(y) }
+        }
+    }
+    if to_reg != NO_REG && dying.operands & 1 == 1 { n.alloc.release(to_reg) }
+    for k in dying.from..dying.from + dying.len { n.alloc.release(n.live.at_jumps[k.to_u64()]) }
+
+    if changed != 0 { n.alloc.clobber(changed) }
+    n.alloc.spills.clear()
+    n.alloc.groups.clear()
+    let real = result
+    if result != NO_REG && result >= fhc.exact.asm.FIRST_VIRTUAL {
+        real = n.find_register(false, [result], result)
+        n.flush_spills()
+    }
+    if dying.result && result != NO_REG { n.alloc.release(result) }
+    n.alloc.free = n.alloc.free | dying.unread
+
+    // `patchRegsOfInstr`
+    let new = i
+    new.to = target
+    for k in 0..i.n.to_u64() {
+        for j in 0..reads.count { new.ops[k] = renamed(new.ops[k], reads.regs[j], reads.real[j]) }
+    }
+    if real != result {
+        for k in 0..i.n.to_u64() { new.ops[k] = renamed(new.ops[k], result, real) }
+    }
+    if to_reg >= fhc.exact.asm.FIRST_VIRTUAL && to_reg != NO_REG {
+        for j in 0..reads.count { if reads.regs[j] == to_reg { new.to = .Reg { reg: reads.real[j] } } }
+    }
+    n.alloc.out.push(new)
+}
+
+/// `releaseRegs` for one register.
+fn Alloc.release(mut a: Alloc, reg: u32) {
+    if reg < 64 {
+        a.free = a.free | bit(reg)
+        return
+    }
+    let l = a.locs[index(reg)]
+    if l == .Nowhere { return }
+    if l.reg() != NO_REG { a.free = a.free | bit(l.reg()) }
+    a.move_to(reg, .Nowhere)
+}
+
+/// Starts the next group of loads and stores.
+fn Alloc.group(mut a: Alloc) { a.groups.push(a.spills.len().to_u32()) }
+
+/// Writes out the loads and stores, the last group first.
+fn Ncg.flush_spills(mut n: Ncg) {
+    let k = n.alloc.groups.len()
+    let end = n.alloc.spills.len().to_u32()
+    while k > 0 {
+        k -= 1
+        let from = n.alloc.groups[k]
+        for i in from..end { n.alloc.out.push(n.alloc.spills[i.to_u64()]) }
+        end = from
+    }
+}
+
+/// `saveClobberedTemps`: moves the values that are in registers the instruction changes, and are still
+/// needed, to other registers or to the stack.
+fn Ncg.save_clobbered(mut n: Ncg, changed: u64, i: Ins, dying: Dying) {
+    // GHC puts these before the loads and stores for the registers the instruction reads.
+    let threatened: Vec<u32> = []
+    let rest = changed
+    while rest != 0 {
+        let r = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let v = n.alloc.owner[r]
+        if v == NO_REG || !(n.alloc.locs[index(v)] is .Reg { .. }) { continue }
+        if n.dies_at(v, i, dying) { continue }
+        threatened.push(v)
+    }
+    if threatened.len() == 0 { return }
+    n.sort_by_unique(mut threatened)
+    for v in threatened {
+        let reg = n.alloc.locs[index(v)].reg()
+        let free = n.alloc.free & class_of(reg) & ~changed
+        n.alloc.group()
+        if free != 0 {
+            let to = highest(free)
+            n.alloc.free = n.alloc.free & ~bit(to)
+            n.alloc.move_to(v, .Reg { reg: to.to_u8() })
+            n.alloc.spills.push(kept_move(op(.W64, to), op(.W64, reg)))
+        } else {
+            let slot = n.alloc.slot_of(v)
+            n.alloc.spill(reg, slot)
+            n.alloc.move_to(v, .Both { reg: reg.to_u8(), slot })
+        }
+    }
+}
+
+/// Whether `v` is read by the instruction for the last time.
+fn Ncg.dies_at(n: Ncg, v: u32, i: Ins, dying: Dying) -> bool {
+    if i.op == .Bl { return i.to is .Reg { reg } && reg == v && dying.operands & 1 == 1 }
+    for k in 1..i.n.to_u64() {
+        if (dying.operands >> k.to_u8()) & 1 == 1 {
+            let (x, y) = regs_of(i.ops[k])
+            if x == v || y == v { return true }
+        }
+    }
+    false
+}
+
+fn Ncg.unique_of(n: Ncg, v: u32) -> u64 { n.vregs[index(v)].unique }
+
+fn Ncg.sort_by_unique(n: Ncg, mut regs: Vec<u32>) {
+    for i in 1..regs.len() {
+        let j = i
+        while j > 0 && n.unique_of(regs[j - 1]) > n.unique_of(regs[j]) {
+            let x = regs[j]
+            regs[j] = regs[j - 1]
+            regs[j - 1] = x
+            j -= 1
+        }
+    }
+}
+
+/// The registers of the same class as a machine register.
+fn class_of(reg: u32) -> u64 { if reg < fhc.exact.asm.FIRST_FLOAT { INTEGER_CLASS } else { FLOAT_CLASS } }
+
+/// The first of a set of registers in the order of `getFreeRegs`.
+fn highest(set: u64) -> u32 { (63 - set.leading_zeros()).to_u32() }
+
+/// `clobberRegs`: the instruction changes these registers, so what has a copy on the stack is only there.
+fn Alloc.clobber(mut a: Alloc, changed: u64) {
+    a.free = a.free & ~changed
+    let rest = changed
+    while rest != 0 {
+        let r = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let v = a.owner[r]
+        if v == NO_REG { continue }
+        if a.locs[index(v)] is .Both { slot, .. } { a.move_to(v, .Mem { slot }) }
+    }
+}
+
+/// `getStackSlotFor`
+fn Alloc.slot_of(mut a: Alloc, v: u32) -> u32 {
+    if a.slots[index(v)] == 0 {
+        a.slots_used += 1
+        a.slots[index(v)] = a.slots_used
+    }
+    a.slots[index(v)] - 1
+}
+
+/// `mkSpillInstr`
+fn Alloc.spill(mut a: Alloc, reg: u32, slot: u32) { stack_access(mut a.spills, .Str, reg, slot, a.delta) }
+
+/// `mkLoadInstr`
+fn Alloc.load(mut a: Alloc, reg: u32, slot: u32) { stack_access(mut a.spills, .Ldr, reg, slot, a.delta) }
+
+/// Loads a register from a stack slot or stores it there.
+fn stack_access(mut to: Vec<Ins>, o: Op, reg: u32, slot: u32, delta: i32) {
+    let at = 16 + 8 * slot.to_i32() - delta
+    if at <= 0xFFF {
+        to.push(ins2(o, op(.W64, reg), .AddrImm { base: fhc.exact.asm.SP, by: at }))
+        return
+    }
+    let ip0 = 16u32
+    to.push(ins3(.Add, op(.W64, ip0), op(.W64, fhc.exact.asm.SP), imm((at & ~0xFFF).to_i64())))
+    to.push(ins2(o, op(.W64, reg), .AddrImm { base: ip0, by: at & 0xFFF }))
+}
+
+/// `allocateRegsAndSpill` for one register: the machine register where `v` can be read or written. The
+/// registers in `keep` must stay where they are.
+fn Ncg.find_register(mut n: Ncg, reading: bool, keep: [u32], v: u32) -> u32 {
+    let old = n.alloc.locs[index(v)]
+    match old {
+        .Reg { reg } => return reg.to_u32()
+        .Both { reg, .. } => {
+            if !reading { n.alloc.move_to(v, .Reg { reg }) }
+            return reg.to_u32()
+        }
+        .Nowhere => if reading { n.refuse("a register is read that nothing has written") }
+        .Mem { .. } => {}
+    }
+    let class = if n.vregs[index(v)].float { FLOAT_CLASS } else { INTEGER_CLASS }
+    let free = n.alloc.free & class
+    n.alloc.group()
+    if free != 0 {
+        let reg = highest(free)
+        let wish = n.alloc.preferred[index(v)]
+        if wish != NONE && (free >> wish.to_u64()) & 1 == 1 { reg = wish.to_u32() }
+        n.alloc.free = n.alloc.free & ~bit(reg)
+        n.settle(v, old, reading, reg)
+        return reg
+    }
+    // Somebody has to go: a value that is on the stack as well if there is one.
+    let (both, only) = (NO_REG, NO_REG)
+    let rest = class & ALLOCATABLE
+    while rest != 0 {
+        let r = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let t = n.alloc.owner[r]
+        if t == NO_REG || is_in(keep, t) { continue }
+        if n.alloc.locs[index(t)] is .Both { .. } {
+            if both == NO_REG || n.unique_of(t) < n.unique_of(both) { both = t }
+        } else if only == NO_REG || n.unique_of(t) < n.unique_of(only) {
+            only = t
+        }
+    }
+    let out = if both != NO_REG { both } else { only }
+    if out == NO_REG {
+        n.refuse("no register can be spilled")
+        return 0
+    }
+    let reg = n.alloc.locs[index(out)].reg()
+    let slot = n.alloc.slot_of(out)
+    if both == NO_REG { n.alloc.spill(reg, slot) }
+    n.alloc.move_to(out, .Mem { slot })
+    n.settle(v, old, reading, reg)
+    reg
+}
+
+fn is_in(regs: [u32], v: u32) -> bool {
+    for r in regs { if r == v { return true } }
+    false
+}
+
+/// Puts `v`, which was at `old`, into `reg`: loads it if it is going to be read.
+fn Ncg.settle(mut n: Ncg, v: u32, old: Loc, reading: bool, reg: u32) {
+    if old is .Mem { slot } && reading {
+        n.alloc.load(reg, slot)
+        n.alloc.move_to(v, .Both { reg: reg.to_u8(), slot })
+    } else {
+        n.alloc.move_to(v, .Reg { reg: reg.to_u8() })
+    }
+}
+
+// ---- Jumps ----
+
+/// Whether block `b` needs the register at its start.
+fn Liveness.at_start(l: Liveness, b: u32, v: u32) -> bool {
+    let i = index(v)
+    (l.entry[b.to_u64() * l.words + (i >> 6)] >> (i & 63)) & 1 == 1
+}
+
+/// `joinToTargets`: makes sure that block `dest` finds everything where it expects it. Gives the block to jump
+/// to instead.
+fn Ncg.join_target(mut n: Ncg, dest: u32) -> fhc.exact.asm.Target {
+    let b = dest.to_u64()
+    let start = n.alloc.items.len().to_u32()
+    for w in 0..n.live.words {
+        let bits = n.live.entry[b * n.live.words + w]
+        while bits != 0 {
+            let v = fhc.exact.asm.FIRST_VIRTUAL + (w * 64 + bits.trailing_zeros()).to_u32()
+            bits = bits & (bits - 1)
+            let l = n.alloc.locs[index(v)]
+            if l != .Nowhere { n.alloc.items.push((v, l)) }
+        }
+    }
+    let len = n.alloc.items.len().to_u32() - start
+    let join = n.alloc.joins[b]
+    if !join.known {
+        // The first jump settles it.
+        let free = n.alloc.free
+        for r in 0..64u64 {
+            let v = n.alloc.owner[r]
+            if v != NO_REG && !n.live.at_start(dest, v) { free = free | 1u64 << r }
+        }
+        for i in start..start + len {
+            let (v, l) = n.alloc.items[i.to_u64()]
+            if n.alloc.preferred[index(v)] == NONE && l.reg() != NO_REG { n.alloc.preferred[index(v)] = l.reg().to_u8() }
+        }
+        n.alloc.joins[b] = Join { known: true, free, from: start, len }
+        return .Block { block: dest }
+    }
+    let same = len == join.len
+    for i in 0..len {
+        if !same { break }
+        same = n.alloc.items[(start + i).to_u64()] == n.alloc.items[(join.from + i).to_u64()]
+    }
+    let target: fhc.exact.asm.Target = if same { .Block { block: dest } } else { n.fix_up(dest, start, len, join) }
+    n.alloc.items.truncate(start.to_u64())
+    target
+}
+
+/// A value that has to go somewhere else: from `src` to one or two places.
+@derive(Copy)
+struct Move { reg: u32, src: Loc, to: Loc, also: Loc }
+
+/// `joinToTargets_again`: a block that moves values from where they are to where `dest` wants them.
+fn Ncg.fix_up(mut n: Ncg, dest: u32, start: u32, len: u32, join: Join) -> fhc.exact.asm.Target {
+    let regs: Vec<u32> = []
+    for i in 0..len { regs.push(n.alloc.items[(start + i).to_u64()].0) }
+    n.sort_by_unique(mut regs)
+    let moves: Vec<Move> = []
+    for v in regs {
+        for i in 0..join.len {
+            let (r, l) = n.alloc.items[(join.from + i).to_u64()]
+            if r == v { push_moves(mut moves, v, n.alloc.locs[index(v)], l) }
+        }
+    }
+    let from = n.alloc.fixup_code.len().to_u32()
+    std.mem.swap(mut n.alloc.spills, mut n.alloc.fixup_code)
+    n.make_moves(moves)
+    // GHC takes the unique even when it turns out that nothing has to move.
+    let _unique = n.uniques.take(mut n.alloc.supply)
+    let count = n.alloc.spills.len().to_u32() - from
+    if count > 0 { n.alloc.spills.push(jump(.B, .Always, .Block { block: dest })) }
+    std.mem.swap(mut n.alloc.spills, mut n.alloc.fixup_code)
+    if count == 0 { return .Block { block: dest } }
+    let number = n.alloc.blocks
+    n.alloc.blocks += 1
+    n.alloc.fixups.push(Placed { number, from, len: count + 1, info: 0 })
+    .Block { block: number }
+}
+
+/// `expandNode`
+fn push_moves(mut moves: Vec<Move>, reg: u32, src: Loc, dst: Loc) {
+    match src {
+        .Reg { reg: s } => {
+            if dst is .Both { reg: d, slot } {
+                if s == d {
+                    moves.push(Move { reg, src, to: .Mem { slot }, also: .Nowhere })
+                } else {
+                    moves.push(Move { reg, src, to: .Reg { reg: d }, also: .Mem { slot } })
+                }
+                return
+            }
+        }
+        .Mem { slot: s } => {
+            if dst is .Both { reg: d, slot } {
+                let also: Loc = if s == slot { .Nowhere } else { .Mem { slot } }
+                moves.push(Move { reg, src, to: .Reg { reg: d }, also })
+                return
+            }
+        }
+        .Both { reg: r, slot: s } => {
+            if dst is .Mem { slot } && s == slot { return }
+            if dst is .Reg { reg: d } && r == d { return }
+            push_moves(mut moves, reg, .Reg { reg: r }, dst)
+            return
+        }
+        .Nowhere => return
+    }
+    if src != dst { moves.push(Move { reg, src, to: dst, also: .Nowhere }) }
+}
+
+/// Writes the code for moves that happen at the same time, to `alloc.spills`.
+fn Ncg.make_moves(mut n: Ncg, moves: Vec<Move>) {
+    if moves.len() == 0 { return }
+    let g = Graph.new()
+    g.clear(moves.len().to_u32())
+    for i in 0..moves.len() {
+        for j in 0..moves.len() {
+            if moves[i].to == moves[j].src { g.edge(i.to_u32(), j.to_u32()) }
+            if moves[i].also != .Nowhere && moves[i].also == moves[j].src { g.edge(i.to_u32(), j.to_u32()) }
+        }
+    }
+    g.components()
+    for p in g.parts {
+        let first = moves[g.items[p.from.to_u64()].to_u64()]
+        if !p.cyclic {
+            n.make_move(first.src, first.to)
+            if first.also != .Nowhere { n.make_move(first.src, first.also) }
+            continue
+        }
+        // A circle: one value goes by way of the stack.
+        if first.src is .Reg { reg: from } && first.to is .Reg { reg: to } {
+            let slot = n.alloc.slot_of(first.reg)
+            n.alloc.spill(from.to_u32(), slot)
+            let rest: Vec<Move> = []
+            for i in p.from + 1..p.from + p.len { rest.push(moves[g.items[i.to_u64()].to_u64()]) }
+            n.make_moves(rest)
+            n.alloc.load(to.to_u32(), slot)
+        } else {
+            n.refuse("values on the stack that would have to change places")
+        }
+    }
+}
+
+/// `makeMove`
+fn Ncg.make_move(mut n: Ncg, src: Loc, dst: Loc) {
+    match src {
+        .Reg { reg: s } => {
+            if dst is .Reg { reg: d } {
+                n.alloc.spills.push(kept_move(op(.W64, d.to_u32()), op(.W64, s.to_u32())))
+                return
+            }
+            if dst is .Mem { slot } {
+                n.alloc.spill(s.to_u32(), slot)
+                return
+            }
+        }
+        .Mem { slot } => {
+            if dst is .Reg { reg: d } {
+                n.alloc.load(d.to_u32(), slot)
+                return
+            }
+        }
+        _ => {}
+    }
+    n.refuse("a value that would have to go from one stack slot to another")
+}
+
+// ---- More stack ----
+
+/// `allocMoreStack`: the slots don't fit into the room the C stack has for them, so every entry of the
+/// procedure moves the stack pointer down first, and every jump out of it moves it back.
+fn Ncg.more_stack(mut n: Ncg, slots: u32, mut supply: fhc.exact.Supply) {
+    let (mine, rest) = n.uniques.split(supply)
+    supply = rest
+    let by = (slots.to_i64() * 8 + 15) / 16 * 16
+    let sp = op(.W64, fhc.exact.asm.SP)
+    // The new number of each block that is an entry.
+    let new: Vec<u32> = Vec.filled(n.alloc.blocks.to_u64(), NO_BLOCK)
+    for p in n.alloc.placed {
+        if p.number == 0 || p.info != 0 {
+            let _unique = n.uniques.take(mut mine)
+            new[p.number.to_u64()] = n.alloc.blocks
+            n.alloc.blocks += 1
+        }
+    }
+    let out: Vec<Ins> = []
+    let placed: Vec<Placed> = []
+    for p in n.alloc.placed {
+        let number = p.number
+        let info = p.info
+        if new[number.to_u64()] != NO_BLOCK {
+            let from = out.len().to_u32()
+            move_stack(mut out, .Sub, sp, by)
+            out.push(jump(.B, .Always, .Block { block: new[number.to_u64()] }))
+            placed.push(Placed { number, from, len: out.len().to_u32() - from, info })
+            number = new[number.to_u64()]
+            info = 0
+        }
+        let from = out.len().to_u32()
+        for k in p.from..p.from + p.len {
+            let i = n.alloc.out[k.to_u64()]
+            if i.op == .J { move_stack(mut out, .Add, sp, by) }
+            let to = i.dest()
+            if i.op != .J && to != NO_BLOCK && to < new.len().to_u32() && new[to.to_u64()] != NO_BLOCK {
+                i.to = .Block { block: new[to.to_u64()] }
+            }
+            out.push(i)
+        }
+        placed.push(Placed { number, from, len: out.len().to_u32() - from, info })
+    }
+    n.alloc.out = move out
+    n.alloc.placed = move placed
+}
+
+/// `mkStackAllocInstr` and `mkStackDeallocInstr`
+fn move_stack(mut out: Vec<Ins>, o: Op, sp: fhc.exact.asm.Operand, by: i64) {
+    let left = by
+    while left > 0 {
+        let step = if left < 4096 { left } else { 4095 }
+        out.push(ins3(o, sp, sp, imm(step)))
+        left -= step
+    }
+}

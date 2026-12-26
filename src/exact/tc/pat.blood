@@ -1,0 +1,618 @@
+/// Checking patterns.
+///
+/// GHC's checkers take what runs inside of a pattern (the patterns after it, guards, the body) as a function. Here the patterns are checked first, and
+/// `Tc.pat_ends` lists what is left to do once the inside is done, for example closing the scope of a GADT constructor's evidence:
+///
+/// ```
+/// let mark = tc.pat_mark()
+/// let pats = tc.begin_pats(ctxt, pats, tys)?
+/// ..                                       // the variables of the patterns are in scope
+/// tc.end_pats(mark)
+/// ```
+///
+/// A pattern that has something left to do isn't in the tree before `end_pats`: its node is there, but filled only then.
+///
+/// Ported from GHC.Tc.Gen.Pat.
+namespace fhc.exact.core
+
+// ---- Environments ----
+
+/// `PatEnv`
+@derive(Copy)
+pub struct PatEnv {
+    /// Inside of a lazy pattern.
+    pub lazy: bool
+    pub ctxt: PatCtxt
+    pub orig: CtOrigin
+}
+
+/// `PatCtxt`
+@derive(Copy)
+pub enum PatCtxt {
+    /// `LamPat ctxt`
+    Lam { ctxt: MatchCtxt }
+    /// `LetPat level sig_fn new`: `ids` has the variables with a signature, by unique.
+    Let { level: u32, ids: fhc.exact.Map64, new: LetBndr }
+}
+
+/// `LetBndrSpec`
+@derive(Copy)
+pub enum LetBndr {
+    /// `LetLclBndr`: the bindings will be generalised, so the variables are the monomorphic ones and get a name of their own.
+    Local
+    /// `LetGblBndr prags`
+    Global { prags: PragEnv }
+}
+
+/// Where patterns begin, and the environment around them.
+@derive(Copy)
+pub struct PatMark { at: u64, outer: Lcl }
+
+/// What is left to do for the pattern `to` once its inside is done. `lcl` is the environment it was checked in.
+@derive(Copy)
+pub struct PatEnd { lcl: Lcl, to: HsPat, ty: ExpType, wrap: Wrapper, what: PatEndWhat }
+
+@derive(Copy)
+enum PatEndWhat {
+    /// A variable: how often it was used is only known now. `usage` is the slot outside.
+    Var { v: LId, name: NameId, mult: Ty, usage: u32 }
+    /// `_`, if nothing gave it a type.
+    Wild
+    /// A lazy pattern; the constraints of its inside are the last of `Tc.lazy_wanted`.
+    Lazy { pat: HsPat }
+    /// The end of a lazy pattern's inside.
+    LazyInside { lie: u32 }
+    /// A constructor with existential variables or constraints.
+    Con { e: Enclosed, con: LId, args: ConPatArgs, arg_tys: Tys, tvs: Vars, dicts: Vars, inst: Wrapper }
+}
+
+// ---- Entry points ----
+
+pub fn Tc.pat_mark(tc: Tc) -> PatMark { PatMark { at: tc.pat_ends.len(), outer: tc.lcl } }
+
+/// `tcLetPat`
+pub fn Tc.begin_let_pat(mut tc: Tc, ids: fhc.exact.Map64, new: LetBndr, pat: HsPat, t: ScaledExp) -> HsPat fails { Stop } {
+    let env = PatEnv { lazy: true, ctxt: .Let { level: tc.lcl.level, ids, new }, orig: tc.add_origin(.Pat) }
+    tc.tc_lpat(t, env, pat)?
+}
+
+/// `tcPats`
+pub fn Tc.begin_pats(mut tc: Tc, ctxt: MatchCtxt, pats: Seq<HsPat>, tys: [ScaledExp]) -> Seq<HsPat> fails { Stop } {
+    let env = PatEnv { lazy: false, ctxt: .Lam { ctxt }, orig: tc.add_origin(.Pat) }
+    let new: Vec<HsPat> = []
+    for i in 0..pats.len { new.push(tc.tc_lpat(tys[i.to_u64()], env, tc.s.hs.at(pats, i))?) }
+    tc.s.hs.list(new[..])
+}
+
+/// `tcInferPat`: read the type after `end_pats`.
+pub fn Tc.begin_infer_pat(mut tc: Tc, frr: FrrCtxt, ctxt: MatchCtxt, pat: HsPat) -> (HsPat, ExpType) fails { Stop } {
+    let env = PatEnv { lazy: false, ctxt: .Lam { ctxt }, orig: tc.add_origin(.Pat) }
+    let ty = tc.new_infer_exp_type_frr(frr)
+    let new = tc.tc_lpat(ScaledExp { mult: tc.s.wired.many_ty, ty }, env, pat)?
+    (new, ty)
+}
+
+/// `tcCheckPat`
+pub fn Tc.begin_check_pat(mut tc: Tc, ctxt: MatchCtxt, pat: HsPat, t: Scaled) -> HsPat fails { Stop } {
+    tc.begin_check_pat_o(ctxt, tc.add_origin(.Pat), pat, t)?
+}
+
+/// `tcCheckPat_O`
+pub fn Tc.begin_check_pat_o(mut tc: Tc, ctxt: MatchCtxt, orig: CtOrigin, pat: HsPat, t: Scaled) -> HsPat fails { Stop } {
+    tc.tc_lpat(ScaledExp { mult: t.mult, ty: t.ty.check() }, PatEnv { lazy: false, ctxt: .Lam { ctxt }, orig }, pat)?
+}
+
+/// Does what the patterns since the mark have left, the last one first, and goes back to the environment around them.
+pub fn Tc.end_pats(mut tc: Tc, mark: PatMark) {
+    while tc.pat_ends.len() > mark.at {
+        let at = tc.pat_ends.len() - 1
+        let x = tc.pat_ends[at]
+        tc.pat_ends.truncate(at)
+        match x.what {
+            .Var { v, name, mult, usage } => {
+                let used = tc.end_check_usage(usage, name, mult)
+                tc.lcl = x.lcl
+                let ty = tc.read_exp_type(x.ty)
+                tc.put_pat(x.to, .Var { v }, tc.s.wp_compose(x.wrap, used), ty)
+            }
+            .Wild => {
+                tc.lcl = x.lcl
+                let ty = tc.exp_type_to_type(x.ty)
+                tc.put_pat(x.to, .Wild { ty }, x.wrap, ty)
+            }
+            .LazyInside { lie } => {
+                tc.lazy_wanted.push(tc.end_capture(lie))
+                tc.lcl = x.lcl
+            }
+            .Lazy { pat } => {
+                tc.lcl = x.lcl
+                let last = tc.lazy_wanted.len() - 1
+                let wanted = tc.lazy_wanted[last]
+                tc.lazy_wanted.truncate(last)
+                tc.emit(wanted)
+                let ty = tc.read_exp_type(x.ty)
+                // An unlifted pattern can't be lazy.
+                let _ = tc.unify_type(.None, tc.s.type_kind(ty), tc.s.wired.lifted_type_kind)
+                tc.put_pat(x.to, .Lazy { pat }, x.wrap, ty)
+            }
+            .Con { e, con, args, arg_tys, tvs, dicts, inst } => {
+                let binds = tc.end_constraints(e)
+                tc.lcl = x.lcl
+                let ty = tc.read_exp_type(x.ty)
+                let c = tc.s.hs.add_con_pat_tc(Span {}, ConPatTcData { arg_tys, tvs, dicts, binds, wrap: inst })
+                tc.put_pat(x.to, .Con { tc: c, con, args }, x.wrap, ty)
+            }
+        }
+    }
+    tc.lcl = mark.outer
+}
+
+/// Fills in a pattern's node; `mkHsWrapPat`.
+fn Tc.put_pat(mut tc: Tc, to: HsPat, node: HsPatNode, wrap: Wrapper, ty: Ty) {
+    let at = to.id.to_u64()
+    if wrap.is_id() {
+        tc.s.hs.pat_nodes[at] = node
+        return
+    }
+    let pat = tc.s.hs.add_pat(tc.s.hs.pat_span(to), node)
+    tc.s.hs.pat_nodes[at] = .Co { wrap, pat, ty }
+}
+
+// ---- Variables ----
+
+pub fn PatEnv.in_pat_bind(e: PatEnv) -> bool { e.ctxt is .Let { .. } }
+
+/// `tcPatBndr`
+fn Tc.tc_pat_bndr(mut tc: Tc, env: PatEnv, name: NameId, t: ScaledExp) -> (Wrapper, Var) {
+    match env.ctxt {
+        .Lam { .. } => {
+            let ty = tc.exp_type_to_type(t.ty)
+            let v = tc.s.mk_local_id_or_co_var(name, t.mult, ty)
+            if tc.s.is_unread_synonym(ty) { tc.unread.push(.Var { v }) }
+            (Wrapper {}, v)
+        }
+        .Let { level, ids, new } => {
+            let known = Var { id: tc.s.maps.get(ids, tc.unique_of(name)) }
+            if known.id != 0 { return (tc.sub_type_in_pat(env, t.ty, tc.s.var(known).ty), known) }
+            let (co, ty) = match t.ty {
+                .Check { ty } => tc.promote_tc_type(level, ty)
+                .Infer { hole } => {
+                    let ty = tc.infer_result_to_type(hole)
+                    (tc.s.mk_nom_refl_co(ty), ty)
+                }
+            }
+            let v = tc.new_let_bndr(new, name, t.mult, ty)
+            (tc.s.mk_wp_cast_n(co), v)
+        }
+    }
+}
+
+/// `newLetBndr`
+pub fn Tc.new_let_bndr(mut tc: Tc, new: LetBndr, name: NameId, mult: Ty, ty: Ty) -> Var {
+    match new {
+        .Local => {
+            let mono = tc.clone_local_name(name)
+            tc.mk_local_id(mono, mult, ty)
+        }
+        .Global { prags } => {
+            let sigs = tc.lookup_prag_env(prags, name)
+            tc.add_inline_prags(tc.mk_local_id(name, mult, ty), sigs[..])
+        }
+    }
+}
+
+/// `tc_sub_type`
+fn Tc.sub_type_in_pat(mut tc: Tc, env: PatEnv, actual: ExpType, expected: Ty) -> Wrapper { tc.tc_sub_type_pat(env.orig, .GenSig, actual, expected) }
+
+/// `checkManyPattern`: patterns that use what they match any number of times.
+fn Tc.check_many_pattern(mut tc: Tc, t: ScaledExp) -> Wrapper {
+    if tc.s.is_many_ty(t.mult) { return Wrapper {} }
+    tc.tc_sub_mult(tc.add_origin(.NonLinearPattern), tc.s.wired.many_ty, t.mult)
+}
+
+// ---- Patterns ----
+
+/// `tc_lpat`
+fn Tc.tc_lpat(mut tc: Tc, t: ScaledExp, env: PatEnv, pat: HsPat) -> HsPat fails { Stop } {
+    let span = tc.s.hs.pat_span(pat)
+    let around = tc.lcl.ctxt
+    tc.at(span)
+    // `maybeWrapPatCtxt`: what follows the pattern isn't part of it.
+    if !(tc.s.hs.pat(pat) is .Var { .. } | .Par { .. } | .As { .. }) { tc.push_ctxt(.Pat { pat }) }
+    let to = tc.s.hs.add_pat(span, .Missing)
+    tc.tc_pat(t, env, pat, to)?
+    tc.lcl.ctxt = around
+    to
+}
+
+/// `t` with another type.
+priv fn ScaledExp.with(t: ScaledExp, ty: Ty) -> ScaledExp { ScaledExp { mult: t.mult, ty: ty.check() } }
+
+/// `tc_pat`: `to` is the node to fill.
+fn Tc.tc_pat(mut tc: Tc, t: ScaledExp, env: PatEnv, pat: HsPat, to: HsPat) fails { Stop } {
+    match tc.s.hs.pat(pat) {
+        .Var { v } => {
+            let name = v.id.name()
+            let (wrap, id) = tc.tc_pat_bndr(env, name, t)
+            let lcl = tc.lcl
+            let usage = tc.begin_usage()
+            tc.tc_extend_id_env1(name, id)
+            tc.pat_ends.push(PatEnd { lcl, to, ty: t.ty, wrap, what: .Var { v: LId.of(id.idp(), v.span), name, mult: t.mult, usage } })
+        }
+        .Par { pat: inner } => {
+            let new = tc.tc_lpat(t, env, inner)?
+            tc.s.hs.pat_nodes[to.id.to_u64()] = .Par { pat: new }
+        }
+        .Bang { pat: inner } => {
+            let new = tc.tc_lpat(t, env, inner)?
+            tc.s.hs.pat_nodes[to.id.to_u64()] = .Bang { pat: new }
+        }
+        .Lazy { pat: inner } => {
+            let wrap = tc.check_many_pattern(t)
+            let at = tc.pat_ends.len()
+            tc.pat_ends.push(PatEnd { lcl: tc.lcl, to, ty: t.ty, wrap, what: .Lazy { pat: HsPat {} } })
+            let lazy = env
+            lazy.lazy = true
+            let new = tc.tc_lpat(t, lazy, inner)?
+            tc.pat_ends[at].what = .Lazy { pat: new }
+            let lcl = tc.lcl
+            let lie = tc.begin_capture()
+            tc.pat_ends.push(PatEnd { lcl, to, ty: t.ty, wrap, what: .LazyInside { lie } })
+        }
+        .Wild { .. } => {
+            let wrap = tc.check_many_pattern(t)
+            match t.ty {
+                .Check { ty } => tc.put_pat(to, .Wild { ty }, wrap, ty)
+                .Infer { .. } => tc.pat_ends.push(PatEnd { lcl: tc.lcl, to, ty: t.ty, wrap, what: .Wild })
+            }
+        }
+        .As { v, pat: inner } => {
+            let used = tc.check_many_pattern(t)
+            let name = v.id.name()
+            let outer = tc.enter(v.span)
+            let (wrap, id) = tc.tc_pat_bndr(env, name, t)
+            tc.leave(outer)
+            tc.tc_extend_id_env1(name, id)
+            let new = tc.tc_lpat(t.with(tc.s.var(id).ty), env, inner)?
+            let ty = tc.read_exp_type(t.ty)
+            tc.put_pat(to, .As { v: LId.of(id.idp(), v.span), pat: new }, tc.s.wp_compose(wrap, used), ty)
+        }
+        .View { e, pat: inner, .. } => {
+            let used = tc.check_many_pattern(t)
+            let (fun, fun_ty) = tc.tc_infer_rho(e)?
+            let (wrap1, arg, res) = tc.match_actual_fun_ty_sigma(.HsExpr { e }, fun_ty)
+            let wrap2 = tc.sub_type_in_pat(env, t.ty, arg.ty)
+            let new = tc.tc_lpat(t.with(res), env, inner)?
+            let ty = tc.read_exp_type(t.ty)
+            let whole = tc.s.mk_wp_fun(wrap2, Wrapper {}, Scaled { mult: t.mult, ty }, res)
+            let wrap = tc.s.wp_compose(tc.s.wp_compose(whole, wrap1), used)
+            tc.s.hs.pat_nodes[to.id.to_u64()] = .View { ty, inverse: HsExpr {}, e: tc.s.mk_hs_wrap(wrap, fun), pat: new }
+        }
+        .Sig { pat: inner, sig, .. } => {
+            let (x, wrap) = tc.tc_pat_sig(env.in_pat_bind(), sig, t.ty)?
+            tc.tc_extend_name_ty_var_env(x.wc_names, x.wcs)
+            tc.tc_extend_name_ty_var_env(x.names, x.tvs)
+            let new = tc.tc_lpat(t.with(x.ty), env, inner)?
+            tc.put_pat(to, .Sig { ty: x.ty, pat: new, sig }, wrap, tc.read_exp_type(t.ty))
+        }
+        .List { pats, .. } => {
+            let (wrap, rho) = tc.pat_rho(env, t.ty)
+            let (co, elt) = tc.match_expected_list_ty(rho)
+            let all = tc.pat_wrap(co, wrap)
+            let new: Vec<HsPat> = []
+            for i in 0..pats.len { new.push(tc.tc_lpat(t.with(elt), env, tc.s.hs.at(pats, i))?) }
+            tc.put_pat(to, .List { ty: elt, pats: tc.s.hs.list(new[..]) }, all, tc.read_exp_type(t.ty))
+        }
+        .Tuple { pats, boxed, .. } => {
+            let n = pats.len
+            let con = tc.s.tuple_tycon(if boxed is .Boxed { .Boxed } else { .Unboxed }, n)
+            tc.check_tup_size(n)?
+            let (wrap, rho) = tc.pat_rho(env, t.ty)
+            let (co, args) = tc.match_expected_ty_con_app(con, rho)
+            let all = tc.pat_wrap(co, wrap)
+            let tys = if boxed is .Boxed { args } else { args.drop(n) }
+            let new: Vec<HsPat> = []
+            for i in 0..n { new.push(tc.tc_lpat(t.with(tc.s.ty_at(tys, i)), env, tc.s.hs.at(pats, i))?) }
+            tc.put_pat(to, .Tuple { tys, pats: tc.s.hs.list(new[..]), boxed }, all, tc.read_exp_type(t.ty))
+        }
+        .Sum { pat: inner, alt, arity, .. } => {
+            let con = tc.s.sum_tycon(arity)
+            let (wrap, rho) = tc.pat_rho(env, t.ty)
+            let (co, args) = tc.match_expected_ty_con_app(con, rho)
+            let all = tc.pat_wrap(co, wrap)
+            let tys = args.drop(arity)
+            let new = tc.tc_lpat(t.with(tc.s.ty_at(tys, alt - 1)), env, inner)?
+            tc.put_pat(to, .Sum { tys, pat: new, alt, arity }, all, tc.read_exp_type(t.ty))
+        }
+        .Con { con, args, .. } => match tc.tc_lookup_con_like(con.id.name())? {
+            .Data { con: c } => tc.tc_data_con_pat(con.span, c, t, env, args, to)?
+            .PatSyn { ps } => tc.tc_pat_syn_pat(con, ps, t, env, args, to)?
+        }
+        .Lit { lit } => {
+            let wrap = tc.sub_type_in_pat(env, t.ty, tc.s.hs_lit_type(lit))
+            tc.put_pat(to, .Lit { lit }, wrap, tc.read_exp_type(t.ty))
+        }
+        .N { lit, neg, eq, .. } => tc.tc_n_pat(t, lit, neg, eq, to)?
+        .NPlusK { v, lit, ge, minus, .. } => tc.tc_n_plus_k_pat(t, env, v, lit, ge, minus, to)?
+        .Splice { result, splice, .. } => {
+            if result.id == 0 { fail tc.lacks("tc_pat: nested splice in splice pat") }
+            tc.add_finalizers(splice)
+            tc.tc_pat(t, env, result, to)?
+        }
+        .Expanded { orig, expanded } => {
+            let new = tc.s.hs.add_pat(Span {}, .Missing)
+            tc.tc_pat(t, env, expanded, new)?
+            tc.s.hs.pat_nodes[to.id.to_u64()] = .Expanded { orig, expanded: new }
+        }
+        .Co { .. } | .Missing => tc.s.panic("tc_pat")
+    }
+}
+
+/// The part of `matchExpectedPatTy` before the match: the expected type, instantiated.
+priv fn Tc.pat_rho(mut tc: Tc, env: PatEnv, t: ExpType) -> (Wrapper, Ty) { tc.top_instantiate(env.orig, tc.exp_type_to_type(t)) }
+
+/// And the part after it.
+priv fn Tc.pat_wrap(mut tc: Tc, co: Co, wrap: Wrapper) -> Wrapper { tc.s.wp_compose(tc.s.mk_wp_cast_n(tc.s.mk_sym_co(co)), wrap) }
+
+/// `NPat`
+priv fn Tc.tc_n_pat(mut tc: Tc, t: ScaledExp, lit: HsOverLit, neg: SyntaxExpr, eq: SyntaxExpr, to: HsPat) fails { Stop } {
+    let used = tc.check_many_pattern(t)
+    let orig = tc.add_origin(.Literal { lit })
+    let bool_ty = tc.s.bool_ty()
+    let op = tc.begin_syntax_op(orig, eq, [.Type { ty: t.ty }, .Any], .Type { ty: bool_ty.check() })?
+    let new_lit = HsOverLit {}
+    let new_neg = SyntaxExpr {}
+    if neg.id == 0 { new_lit = tc.new_overloaded_lit(lit, op.tys[0].check())? } else {
+        let minus = tc.begin_syntax_op(orig, neg, [.Rho], .Type { ty: op.tys[0].check() })?
+        new_lit = tc.new_overloaded_lit(lit, minus.tys[0].check())?
+        new_neg = tc.end_syntax_op(minus)
+    }
+    let new_eq = tc.end_syntax_op(op)
+    let ty = tc.read_exp_type(t.ty)
+    tc.put_pat(to, .N { ty, lit: new_lit, neg: new_neg, eq: new_eq }, used, ty)
+}
+
+/// `NPlusKPat`
+priv fn Tc.tc_n_plus_k_pat(mut tc: Tc, t: ScaledExp, env: PatEnv, v: LId, lit: HsOverLit, ge: SyntaxExpr, minus: SyntaxExpr, to: HsPat) fails { Stop } {
+    let used = tc.check_many_pattern(t)
+    let orig = tc.add_origin(.Literal { lit })
+    let bool_ty = tc.s.bool_ty()
+    let op1 = tc.begin_syntax_op(orig, ge, [.Type { ty: t.ty }, .Rho], .Type { ty: bool_ty.check() })?
+    let lit1 = tc.new_overloaded_lit(lit, op1.tys[0].check())?
+    let new_ge = tc.end_syntax_op(op1)
+    let op2 = tc.begin_syntax_op(orig, minus, [.Type { ty: t.ty }, .Rho], .Any)?
+    let lit2 = tc.new_overloaded_lit(lit, op2.tys[0].check())?
+    let name = v.id.name()
+    let outer = tc.enter(v.span)
+    let (wrap, id) = tc.tc_pat_bndr(env, name, ScaledExp { mult: tc.s.wired.many_ty, ty: op2.tys[1].check() })
+    tc.leave(outer)
+    let made = tc.end_syntax_op(op2)
+    let ty = tc.read_exp_type(t.ty)
+    if !tc.xopt(.RebindableSyntax) {
+        // Not needed, but the Report asks for it.
+        let c = tc.s.known_class(fhc.exact.builtin.INTEGRAL_CLASS_KEY)
+        tc.inst_stupid_theta(orig, tc.s.add_tys([tc.s.mk_class_pred(c, tc.s.add_tys([ty]))]))
+    }
+    tc.tc_extend_id_env1(name, id)
+    let m = tc.s.hs.syntax_expr(made)
+    m.res_wrap = tc.s.wp_compose(wrap, m.res_wrap)
+    let new_minus = tc.s.hs.add_syntax_expr(Span {}, m)
+    tc.put_pat(to, .NPlusK { ty, v: LId.of(id.idp(), v.span), lit: lit1, lit2, ge: new_ge, minus: new_minus }, used, ty)
+}
+
+/// `tcPatSig`
+fn Tc.tc_pat_sig(mut tc: Tc, in_pat_bind: bool, sig: HsPatSigType, res: ExpType) -> (PatSig, Wrapper) fails { Stop } {
+    let x = tc.tc_hs_pat_sig_type(.PatSig, .Sig, sig, .Open)?
+    if in_pat_bind && x.names.len > 0 { fail tc.err("TcRnCannotBindScopedTyVarInPatSig") }
+    let around = tc.lcl.ctxt
+    tc.push_ctxt(.PatSig { sig: x.ty, res })
+    let wrap = tc.tc_sub_type_pat(tc.add_origin(.PatSig), .PatSig, res, x.ty)
+    tc.lcl.ctxt = around
+    (x, wrap)
+}
+
+// ---- Constructors ----
+
+/// `tcDataConPat`
+priv fn Tc.tc_data_con_pat(mut tc: Tc, con_span: Span, con: DataCon, t: ScaledExp, env: PatEnv, args: ConPatArgs, to: HsPat) fails { Stop } {
+    let (wrap, res_tys) = tc.match_expected_con_ty(env, tc.s.datacon_header(con).rep_tycon, t)
+    let ty = tc.read_exp_type(t.ty)
+    let outer = tc.enter(con_span)
+    tc.add_data_con_stupid_theta(con, res_tys)
+    tc.leave(outer)
+    let like: ConLike = .Data { con }
+    let head = tc.s.datacon_header(con)
+    if head.ex_tcvs.len > 0 && env.lazy && env.ctxt is .Lam { .. } {
+        let d = tc.s.datacon_args(con)
+        tc.check_gadt(like, d.ex_tcvs, tc.s.append_tys(tc.s.eq_spec_preds(d.eq_tvs, d.eq_tys), tc.s.append_tys(d.other_theta, d.orig_args)), env)?
+    } else { tc.check_gadt(like, Vars {}, Tys {}, env)? }
+    let u1 = tc.inst_ty_vars_with(env.orig, head.univ_tvs, res_tys)
+    let ctxt = match env.ctxt { .Lam { ctxt } => ctxt, .Let { .. } => tc.s.hs.add_match_ctxt(Span {}, .PatBindRhs) }
+    let info = tc.mk_skolem_info(.Pat { con: like, ctxt })
+    let (u, tvs) = tc.tc_inst_super_skol_ty_vars_x(info, u1, head.ex_tcvs)
+    // Only now GHC looks at the types of the arguments: the numbers above come before those of the files that it opens for them.
+    let d = tc.s.datacon_args(con)
+    let theta = if d.eq_tvs.len == 0 { d.other_theta } else { tc.s.append_tys(tc.s.eq_spec_preds(d.eq_tvs, d.eq_tys), d.other_theta) }
+    let arg_tys = tc.s.subst_tys(u, d.orig_args)
+    let mults = tc.s.scale_mults(t.mult, tc.s.subst_tys(u, d.orig_mults))
+    for i in 0..arg_tys.len { tc.has_fixed_runtime_rep_syntactic(.DataConPatArg { con, arg: i + 1 }, tc.s.ty_at(arg_tys, i)) }
+    let ty_args = tc.split_con_ty_args(like, args)?
+    let id = LId.of(like.idp(), con_span)
+    if d.ex_tcvs.len == 0 && theta.len == 0 {
+        tc.tc_con_ty_args(u, env, ty_args.univ[..])?
+        let new = tc.tc_con_val_args(like, mults, arg_tys, env, args)?
+        let binds = tc.s.no_ev_binds()
+        let c = tc.s.hs.add_con_pat_tc(Span {}, ConPatTcData { arg_tys: res_tys, tvs: Vars {}, dicts: Vars {}, binds, wrap: Wrapper {} })
+        tc.put_pat(to, .Con { tc: c, con: id, args: new }, wrap, ty)
+        return
+    }
+    if d.eq_tvs.len > 0 || tc.any_eq_pred(theta) { tc.warn_mono_local_binds() }
+    let dicts = tc.new_ev_vars(tc.s.subst_tys(u, theta))
+    let end = PatEndWhat.Con { e: tc.no_skolems().e, con: id, args, arg_tys: res_tys, tvs, dicts, inst: Wrapper {} }
+    let lcl = tc.lcl
+    tc.tc_con_in_scope(like, mults, arg_tys, u, env, args, info, ty_args, PatEnd { lcl, to, ty: t.ty, wrap, what: end })?
+}
+
+/// `tcPatSynPat`
+priv fn Tc.tc_pat_syn_pat(mut tc: Tc, con: LId, ps: PatSyn, t: ScaledExp, env: PatEnv, args: ConPatArgs, to: HsPat) fails { Stop } {
+    let d = tc.s.patsyn(ps)
+    let univ = tc.s.binder_vars(d.univ)
+    let ex = tc.s.binder_vars(d.ex)
+    let (u1, univ_new) = tc.new_meta_ty_vars(univ)
+    let like: ConLike = .PatSyn { ps }
+    tc.check_gadt(like, ex, tc.s.append_tys(tc.s.add_tys([d.result]), tc.s.append_tys(d.prov_theta, d.args)), env)?
+    let info = match env.ctxt { .Lam { ctxt } => tc.mk_skolem_info(.Pat { con: like, ctxt }), .Let { .. } => SkolInfo {} }
+    let (u, tvs) = tc.tc_inst_super_skol_ty_vars_x(info, u1, ex)
+    let res = tc.s.subst_ty(u, d.result)
+    let arg_tys = tc.s.subst_tys(u, d.args)
+    let mults = tc.s.scale_mults(t.mult, tc.s.many_times(d.args.len))
+    let prov = tc.s.subst_tys(u, d.prov_theta)
+    let req = tc.s.subst_tys(u, d.req_theta)
+    if tc.any_eq_pred(d.prov_theta) { tc.warn_mono_local_binds() }
+    let used = tc.check_many_pattern(t)
+    let ty_args = tc.split_con_ty_args(like, args)?
+    let wrap = tc.sub_type_in_pat(env, t.ty, res)
+    let new_tys = tc.s.mk_ty_var_tys(univ_new)
+    let inst = tc.inst_call(tc.add_origin(.OccurrenceOf { name: con.id.name() }), new_tys, req)
+    let dicts = tc.new_ev_vars(prov)
+    let end = PatEndWhat.Con { e: tc.no_skolems().e, con: LId.of(like.idp(), con.span), args, arg_tys: new_tys, tvs, dicts, inst }
+    let lcl = tc.lcl
+    tc.tc_con_in_scope(like, mults, arg_tys, u, env, args, info, ty_args, PatEnd { lcl, to, ty: t.ty, wrap: tc.s.wp_compose(wrap, used), what: end })?
+}
+
+/// The arguments of a constructor whose existential variables and constraints are in scope there. `end` is what to do afterwards, up to the arguments.
+priv fn Tc.tc_con_in_scope(mut tc: Tc, con: ConLike, mults: Tys, arg_tys: Tys, u: Subst, env: PatEnv, args: ConPatArgs, info: SkolInfo, ty_args: ConTyArgs, end: PatEnd) fails { Stop } {
+    tc.tc_con_ty_args(u, env, ty_args.univ[..])?
+    let last = end
+    if last.what is .Con { con: id, args: _, arg_tys: res_tys, tvs, dicts, inst, .. } {
+        last.lcl = tc.lcl
+        let e = tc.begin_constraints(info, tvs, dicts)
+        let at = tc.pat_ends.len()
+        tc.pat_ends.push(last)
+        tc.tc_con_ty_args(u, env, ty_args.ex[..])?
+        let new = tc.tc_con_val_args(con, mults, arg_tys, env, args)?
+        tc.pat_ends[at].what = .Con { e, con: id, args: new, arg_tys: res_tys, tvs, dicts, inst }
+    }
+}
+
+priv fn Tc.any_eq_pred(mut tc: Tc, theta: Tys) -> bool {
+    for i in 0..theta.len { if tc.s.is_eq_pred(tc.s.ty_at(theta, i)) { return true } }
+    false
+}
+
+/// `warnMonoLocalBinds`
+priv fn Tc.warn_mono_local_binds(mut tc: Tc) { if !tc.xopt(.MonoLocalBinds) { tc.warn_of("gadt-mono-local-binds", tc.lcl.span, .GadtMonoLocalBinds) } }
+
+/// `matchExpectedConTy`: the constructor's type arguments. For a data family instance these are of its representation type.
+priv fn Tc.match_expected_con_ty(mut tc: Tc, env: PatEnv, con: TyCon, t: ScaledExp) -> (Wrapper, Tys) {
+    let (wrap, rho) = tc.pat_rho(env, t.ty)
+    if tc.s.is_fam_inst_tycon(con) {
+        let (u, tvs) = tc.new_meta_ty_vars(tc.s.tycon_ty_vars(con))
+        let (fam, fam_args) = tc.s.tycon_fam_inst(con) ?? (con, Tys {})
+        let co1 = tc.unify_type(.None, tc.s.mk_ty_con_app(fam, tc.s.subst_tys(u, fam_args)), rho)
+        let tys = tc.s.mk_ty_var_tys(tvs)
+        let back = tc.s.mk_sym_co(co1)
+        let cast = tc.s.new_wrapper(.Cast { co: Co {} })
+        tc.unread.push(.InstCast { at: cast, co: tc.s.mk_sub_co(back), ax: tc.s.tycon_family_co(con), tys })
+        return (tc.s.wp_compose(cast, wrap), tys)
+    }
+    let (co, tys) = tc.match_expected_ty_con_app(con, rho)
+    (tc.pat_wrap(co, wrap), tys)
+}
+
+/// Type arguments of a constructor pattern with the variables they are for: universal ones, and existential ones.
+struct ConTyArgs { univ: Vec<(HsPatSigType, Var)>, ex: Vec<(HsPatSigType, Var)> }
+
+/// `splitConTyArgs`
+priv fn Tc.split_con_ty_args(mut tc: Tc, con: ConLike, args: ConPatArgs) -> ConTyArgs fails { Stop } {
+    let all = ConTyArgs { univ: [], ex: [] }
+    if args is .Prefix { ty_args, .. } && ty_args.len > 0 {
+        let ex = tc.s.con_like_ex_ty_co_vars(con)
+        let bndrs = tc.s.con_like_user_ty_var_binders(con)
+        let n = 0u32
+        for i in 0..bndrs.len {
+            let b = tc.s.binder_at(bndrs, i)
+            if !(b.vis is .Specified) { continue }
+            if n == ty_args.len { break }
+            let x = (tc.s.hs.at(ty_args, n), b.v)
+            n += 1
+            if tc.s.has_var(ex, b.v) { all.ex.push(x) } else { all.univ.push(x) }
+        }
+        if n < ty_args.len { fail tc.err("TcRnTooManyTyArgsInConPattern") }
+    }
+    all
+}
+
+/// `tcConTyArgs`
+priv fn Tc.tc_con_ty_args(mut tc: Tc, u: Subst, env: PatEnv, args: [(HsPatSigType, Var)]) fails { Stop } {
+    for i in 0..args.len() {
+        let (sig, tv) = args[i]
+        let x = tc.tc_hs_pat_sig_type(.TypeApp, .TyAppPat, sig, .Any)?
+        if x.names.len > 0 && env.in_pat_bind() { fail tc.err("TcRnCannotBindTyVarsInPatBind") }
+        let _ = tc.unify_type(.None, x.ty, tc.s.subst_ty_var(u, tv))
+        tc.tc_extend_name_ty_var_env(x.wc_names, x.wcs)
+        tc.tc_extend_name_ty_var_env(x.names, x.tvs)
+    }
+}
+
+/// `tcConValArgs`
+priv fn Tc.tc_con_val_args(mut tc: Tc, con: ConLike, mults: Tys, tys: Tys, env: PatEnv, args: ConPatArgs) -> ConPatArgs fails { Stop } {
+    match args {
+        .Prefix { ty_args, pats } => {
+            if tc.s.con_like_arity(con) != pats.len { fail tc.err("TcRnArityMismatch") }
+            let new: Vec<HsPat> = []
+            for i in 0..pats.len { new.push(tc.tc_con_arg(mults, tys, i, env, tc.s.hs.at(pats, i))?) }
+            .Prefix { ty_args, pats: tc.s.hs.list(new[..]) }
+        }
+        .Infix { left, right } => {
+            if tc.s.con_like_arity(con) != 2 { fail tc.err("TcRnArityMismatch") }
+            let l = tc.tc_con_arg(mults, tys, 0, env, left)?
+            let r = tc.tc_con_arg(mults, tys, 1, env, right)?
+            .Infix { left: l, right: r }
+        }
+        .Rec { fields } => {
+            let d = tc.s.hs.record_pats(fields)
+            let labels = tc.s.con_like_field_labels(con)
+            let new: Vec<RecordPat> = []
+            for i in 0..d.fields.len {
+                let f = tc.s.hs.at(d.fields, i)
+                let x = tc.s.hs.record_pat(f)
+                let sel = x.field.sel.name()
+                let v = tc.tc_lookup_id(sel)?
+                let at = 0u32
+                while at < labels.len && tc.s.field_at(labels, at).selector != sel { at += 1 }
+                if at == labels.len { fail tc.err_at(x.field.span, "TcRnNotInScope") }
+                let pat = tc.tc_con_arg(mults, tys, at, env, x.pat)?
+                x.field.sel = v.idp()
+                new.push(tc.s.hs.add_record_pat(tc.s.hs.record_pat_span(f), RecordPatData { field: x.field, pat, pun: x.pun }))
+            }
+            .Rec { fields: tc.s.hs.add_record_pats(tc.s.hs.record_pats_span(fields), RecordPatsData { fields: tc.s.hs.list(new[..]), dotdot: d.dotdot }) }
+        }
+    }
+}
+
+/// `tcConArg`, for the `i`th argument.
+priv fn Tc.tc_con_arg(mut tc: Tc, mults: Tys, tys: Tys, i: u32, env: PatEnv, pat: HsPat) -> HsPat fails { Stop } {
+    tc.tc_lpat(ScaledExp { mult: tc.s.ty_at(mults, i), ty: tc.s.ty_at(tys, i).check() }, env, pat)?
+}
+
+/// `addDataConStupidTheta`: the constraints of an old-style datatype context.
+pub fn Tc.add_data_con_stupid_theta(mut tc: Tc, con: DataCon, inst_tys: Tys) {
+    // Whether the type has a context at all is known without the types of the arguments.
+    if tc.s.tycon_stupid_theta(tc.s.datacon_header(con).rep_tycon).len == 0 { return }
+    let d = tc.s.datacon_args(con)
+    if d.stupid_theta.len == 0 { return }
+    let u = tc.s.zip_tv_subst(d.univ_tvs, inst_tys.take(d.univ_tvs.len))
+    tc.inst_stupid_theta(tc.add_origin(.OccurrenceOf { name: d.name }), tc.s.subst_tys(u, d.stupid_theta))
+}
+
+/// `checkGADT`
+priv fn Tc.check_gadt(mut tc: Tc, con: ConLike, ex: Vars, arg_tys: Tys, env: PatEnv) fails { Stop } {
+    match env.ctxt {
+        .Let { .. } => {}
+        .Lam { ctxt } => {
+            if tc.s.hs.match_ctxt(ctxt) is .Arrow { .. } && !tc.s.is_vanilla_con_like(con) { fail tc.err("TcRnArrowProcGADTPattern") }
+            if env.lazy && ex.len > 0 && !tc.s.maps.disjoint(tc.s.var_set(ex), tc.s.ty_co_vars_of_types(arg_tys)) { fail tc.err("TcRnLazyGADTPattern") }
+        }
+    }
+}

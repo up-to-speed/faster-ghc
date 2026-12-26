@@ -1,0 +1,135 @@
+/// The store a compilation starts with: everything GHC knows without reading a file.
+namespace fhc.exact.core
+
+/// Reads the image that `tools/oracle/stages/Core.hs` (`writeBuiltin`) wrote: the names with fixed uniques, the wired-in type constructors with
+/// what belongs to them, the wired-in functions, the primitive operations and their wrappers.
+pub fn Store.initial(move image: Vec<u8>) -> Store fails { fhc.exact.BadDump } {
+    let r = fhc.exact.DumpReader.new(move image)
+    let s = Store.new()
+    s.names = r.names("builtin")
+    let read = Reading { r: move r, s: move s }
+    read.tables()
+    read.s.wire()
+    read.s.settle_flags(1, 1)
+    read.r.expect("known")
+    for _ in 0..read.r.uint() {
+        let id = read.r.uint32()
+        read.s.names.know(id)
+    }
+    read.s.know_tuple_names()
+    read.s.hide_unknown()
+    read.things()
+    // GHC has a `Word8` of its own only to make `W8#` for quotations, and an `Ordering` for what it works out itself. Whoever asks for these names gets the
+    // types that GHC.Word and GHC.Types declare: they are the only ones built in whose names aren't marked so (`wiredInNameTyThing_maybe`).
+    let _ = read.s.things.remove(fhc.exact.builtin.WORD8_TYCON_KEY)
+    read.s.wired.lt = read.s.take_ordering(fhc.exact.builtin.ORD_LT_DATACON_KEY)
+    read.s.wired.eq = read.s.take_ordering(fhc.exact.builtin.ORD_EQ_DATACON_KEY)
+    read.s.wired.gt = read.s.take_ordering(fhc.exact.builtin.ORD_GT_DATACON_KEY)
+    let _ = read.s.things.remove(fhc.exact.builtin.ORDERING_TYCON_KEY)
+    read.r.expect("prim")
+    read.s.hi.prim_module = read.module_()
+    let exports = read.avails()
+    read.s.hi.prim_exports = move exports
+    for _ in 0..read.r.uint() {
+        let name = read.name()
+        let fixity = read.fixity()
+        read.s.hi.fixities.insert(name.id, fixity)
+    }
+    read.r.expect("end")
+    read.r.check()?
+    let Reading { r: _, s: store, to: _ } = move read
+    move store
+}
+
+priv fn Store.take_ordering(mut s: Store, key: u64) -> DataCon {
+    let con = match s.things.get_cloned(key) { .Some(.DataCon { con }) => con, _ => DataCon {} }
+    let _ = s.things.remove(key)
+    con
+}
+
+/// Whether GHC wouldn't find a name by its text. It looks for wired-in names among those it registered (`knownKeyNames`) and those with a syntax of
+/// their own. `MultMul`, `W8#`, `$tcWord8` and `$tc'W8#` are neither, though GHC has them built in: those that GHC.Types and GHC.Word declare get uniques like
+/// any other names.
+fn Store.is_unregistered(s: Store, n: fhc.exact.Name) -> bool {
+    let tag = fhc.exact.unique_tag(n.unique)
+    (n.sort is .WiredIn || n.sort is .External) && (tag == '3' || tag == '6') && s.names.known_name(n.unique) == 0 && s.names.text_of(n.occ) != b"->"
+}
+
+priv fn Store.hide_unknown(mut s: Store) {
+    for i in 0..s.names.names.len() {
+        if s.is_unregistered(s.names.names[i]) { s.names.hide(i.to_u32()) }
+    }
+}
+
+/// Finds out the labels of the fields among the store's names, as far as they came from a dump, which has only `$fld:Con:label`.
+fn Store.label_fields(mut s: Store) {
+    for i in 0..s.names.names.len() {
+        let n = s.names.names[i]
+        if !(n.space is .Field) || s.hi.field_parts.contains(n.occ) { continue }
+        let text = s.names.text_of(n.occ).to_vec()
+        // A constructor that is an operator starts with a colon and may have more of them. The label then comes after the last.
+        let colon = 5u64
+        while colon < text.len() && text[colon] != ':' { colon += 1 }
+        if colon == 5 {
+            colon = text.len() - 1
+            while text[colon] != ':' { colon -= 1 }
+        }
+        if colon <= 5 || colon >= text.len() { continue }
+        let con = Str { id: s.names.str(text[5..colon]) }
+        let label = Str { id: s.names.str(text[colon + 1..]) }
+        let _ = s.field_occ(con, label)
+    }
+}
+
+/// Notes the names of tuples and sums that the store has: GHC knows them all by their uniques, but `knownKeyNames` doesn't list them.
+priv fn Store.know_tuple_names(mut s: Store) {
+    for i in 0..s.names.names.len() {
+        let n = s.names.names[i]
+        // `->` has a syntax of its own, too, but GHC writes its name with module and text.
+        if !n.is_external() || fhc.exact.unique_tag(n.unique) == '3' || s.names.known_name(n.unique) != 0 { continue }
+        let part = s.tuple_part_name(fhc.exact.unique_tag(n.unique), fhc.exact.unique_key(n.unique))
+        if part.text.id == n.occ && part.space == n.space { s.names.know(i.to_u32()) }
+    }
+}
+
+/// Adds the names that GHC knows from the start to a store that was read from a dump, which has only some of them.
+pub fn Store.know_names(mut s: Store, all: Store) {
+    for id in all.names.known_ids() {
+        let n = all.names.names[id.to_u64()]
+        let m = s.same_module(all, ModId { id: n.module_ })
+        let occ = s.names.str(all.names.text_of(n.occ))
+        let mine = s.names.external(m.id, n.space, occ)
+        if mine == 0 { mine = s.names.add(fhc.exact.Name { unique: n.unique, module_: m.id, occ, space: n.space, sort: n.sort }) }
+        if s.names.names[mine.to_u64()].unique == n.unique { s.names.know(mine) }
+    }
+    // `all` has them only up to some size.
+    s.know_tuple_names()
+    s.hi.prim_module = s.same_module(all, all.hi.prim_module)
+    s.hide_unknown()
+    s.label_fields()
+}
+
+/// Pairs of a kind and an id, for `Store.things`.
+pub fn Reading.things(mut d: Reading) {
+    d.r.expect("things")
+    for _ in 0..d.r.uint() {
+        let x = d.thing()
+        d.s.add_thing(x)
+        if d.r.is_bad() { return }
+    }
+}
+
+pub fn Reading.thing(mut d: Reading) -> Thing {
+    let w = d.r.word()
+    match w {
+        "Id" => .Id { v: d.v() }
+        "DataCon" => .DataCon { con: d.con() }
+        "PatSyn" => .PatSyn { ps: d.patsyn() }
+        "TyCon" => .TyCon { tc: d.tc() }
+        "Axiom" => .Axiom { ax: d.axiom() }
+        _ => {
+            d.r.unknown("TyThing", w)
+            .Id { v: Var {} }
+        }
+    }
+}

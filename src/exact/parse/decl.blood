@@ -1,0 +1,772 @@
+/// Ported from GHC.Parser (`binds`, `decl`, `sigdecl`, `rhs`, `pattern_synonym_decl`, ..) and GHC.Parser.PostProcess (`checkValDef`, `isFunLhs`,
+/// `getMonoBindAll`, `cvBindsAndSigs`, `mkPatSynMatchGroup`, ..).
+///
+/// Bindings, signatures and pragmas about them, at top level, after `let` and `where`, and in classes and instances.
+namespace fhc.exact.core
+
+/// Where a declaration stands, which decides what may appear.
+@derive(Copy, Eq)
+enum DeclPlace { Top, Local, Class, Instance }
+
+/// A declaration of a body, until they are sorted by kind (`partitionBindsAndSigs`). Those at top level go to the stack of lists instead.
+@derive(Copy)
+enum BodyItem {
+    Bind { x: HsBind }
+    Sig { x: Sig }
+    Family { x: FamilyDecl }
+    TyFam { x: TyFamInst }
+    DataFam { x: DataFamInst }
+}
+
+/// The clauses of the function read last, which further ones may still join. They are the end of `Parser.clauses`, from `base` on.
+@derive(Copy)
+struct Clauses {
+    open: bool = false
+    fun: LId = LId {}
+    from: u64 = 0
+    end: u64 = 0
+    base: u64 = 0
+}
+
+// ---- Blocks ----
+
+/// `binds`: the block after `let` or `where`
+fn Parser.binds_block(mut p: Parser) -> HsLocalBinds {
+    if p.ahead(0) is .ImplicitParam || p.ahead(0) is .LBrace && p.ahead(1) is .ImplicitParam { return p.dbinds() }
+    let base = p.items.len()
+    p.decl_block(.Local)
+    let binds = p.binds_since(base)
+    let sigs = p.sigs_since(base)
+    p.items.truncate(base)
+    let v = p.s.hs.add_val_binds(Span {}, .Parsed { binds, sigs })
+    p.s.hs.add_local_binds(Span {}, .Val { binds: v })
+}
+
+/// `wherebinds`
+@inline
+fn Parser.where_binds(mut p: Parser) -> HsLocalBinds { if p.eat(.Where) { p.binds_block() } else { HsLocalBinds {} } }
+
+/// `dbinds`: bindings of implicit parameters
+priv fn Parser.dbinds(mut p: Parser) -> HsLocalBinds {
+    let block = p.open_block(false)
+    let base = p.base()
+    let first = true
+    while p.block_next(block, first) {
+        first = false
+        if !(p.kind is .ImplicitParam) {
+            p.block_stop(block)
+            break
+        }
+        let from = p.here
+        let name = p.str(p.word())
+        p.advance()
+        p.expect(.Equal)
+        let e = p.exp()
+        let span = p.from(from)
+        let b = p.s.hs.add_ip_bind(span, IPBindData { v: Var {}, name, e })
+        p.push(b)
+    }
+    let binds = p.seq(base)
+    p.s.hs.add_local_binds(Span {}, .Ip { ev_binds: EvBinds {}, binds })
+}
+
+/// `decllist`, `decllist_cls`, `decllist_inst`, `cvtopbody`. The declarations go to `items`, or for `.Top` to the stack of lists.
+fn Parser.decl_block(mut p: Parser, place: DeclPlace) {
+    let block = p.open_block(false)
+    let run = Clauses {}
+    let first = true
+    while p.block_next(block, first) {
+        first = false
+        if !p.at_decl() {
+            p.block_stop(block)
+            break
+        }
+        p.decl(place, mut run)
+    }
+    p.close_clauses(place, mut run)
+}
+
+/// False for the tokens that end an implicit block when they turn up in place of a declaration.
+@inline
+fn Parser.at_decl(p: Parser) -> bool {
+    match p.kind {
+        .RParen | .RBracket | .RBrace | .RUnboxed | .Comma | .Then | .Else | .Of | .In | .Where | .CloseQuote | .CloseTQuote | .Bar => false
+        .Equal | .RArrow | .DArrow | .DotDot | .DColon | .Eof | .ConSym | .Colon | .Backquote | .RBanana => false
+        .VarSym => p.is_minus()
+        _ => true
+    }
+}
+
+fn Parser.binds_since(mut p: Parser, from: u64) -> Seq<HsBind> {
+    let base = p.base()
+    for i in from..p.items.len() {
+        if p.items[i] is .Bind { x } { p.push(x) }
+    }
+    p.seq(base)
+}
+
+fn Parser.sigs_since(mut p: Parser, from: u64) -> Seq<Sig> {
+    let base = p.base()
+    for i in from..p.items.len() {
+        if p.items[i] is .Sig { x } { p.push(x) }
+    }
+    p.seq(base)
+}
+
+// ---- What a declaration becomes ----
+
+/// A declaration at top level
+fn Parser.emit_decl(mut p: Parser, span: Span, node: HsDeclNode) {
+    let d = p.s.hs.add_decl(span, node)
+    p.push(d)
+}
+
+fn Parser.emit_bind(mut p: Parser, place: DeclPlace, span: Span, node: HsBindNode) {
+    if place is .Top {
+        let d = p.s.hs.add_bind(Span {}, node)
+        p.emit_decl(span, .Val { d })
+    } else {
+        let x = p.s.hs.add_bind(span, node)
+        p.items.push(.Bind { x })
+    }
+}
+
+/// A signature or pragma that starts at a position and ends with the last token used
+priv fn Parser.emit_sig(mut p: Parser, place: DeclPlace, from: u64, node: SigNode) {
+    let span = p.from(from)
+    if place is .Top {
+        let d = p.s.hs.add_sig(Span {}, node)
+        p.emit_decl(span, .Sig { d })
+    } else {
+        let x = p.s.hs.add_sig(span, node)
+        p.items.push(.Sig { x })
+    }
+}
+
+/// Makes a function of the clauses read so far (`getMonoBind`).
+fn Parser.close_clauses(mut p: Parser, place: DeclPlace, mut run: Clauses) {
+    if !run.open { return }
+    run.open = false
+    let base = p.base()
+    for i in run.base..p.clauses.len() { p.push(p.clauses[i]) }
+    p.clauses.truncate(run.base)
+    let alts = p.seq(base)
+    let matches = p.s.hs.add_match_group(Span {}, MatchGroupData { alts, origin: .Source })
+    let span = p.span(run.from, run.end)
+    p.emit_bind(place, span, .Fun { fun: run.fun, matches, fvs: NameSet {}, wrap: Wrapper {}, scc: SccMark {} })
+}
+
+// ---- One declaration ----
+
+/// `decl_no_th` and what else may stand in this place
+fn Parser.decl(mut p: Parser, place: DeclPlace, mut run: Clauses) {
+    match p.kind {
+        .VarId | .LParen | .ConId | .LBracket | .PrefixBang | .PrefixTilde | .Underscore => return p.equation(place, mut run)
+        _ => {}
+    }
+    let from = p.here
+    let sig = match p.kind {
+        .Infix | .Infixl | .Infixr | .Pattern | .PragmaInline | .PragmaOpaque | .PragmaSpecialize | .PragmaScc | .PragmaMinimal | .PragmaComplete => true
+        _ => false
+    }
+    if sig {
+        p.close_clauses(place, mut run)
+        match p.kind {
+            .Pattern => p.pattern_synonym(place, from)
+            .Infix | .Infixl | .Infixr => p.fixity_sig(place, from)
+            _ => p.pragma_sig(place, from)
+        }
+        return
+    }
+    match place {
+        .Top => {
+            if p.at_top_decl() {
+                p.close_clauses(place, mut run)
+                return p.top_decl(from)
+            }
+        }
+        .Class => {
+            if p.kind is .Data | .Type {
+                p.close_clauses(place, mut run)
+                return p.class_family(from)
+            }
+            if p.eat(.Default) {
+                p.close_clauses(place, mut run)
+                let name = p.var(false)
+                p.expect(.DColon)
+                let ty = p.sigtype()
+                let names = p.one(name)
+                return p.emit_sig(place, from, .ClassOp { is_default: true, names, ty })
+            }
+        }
+        .Instance => {
+            if p.kind is .Data | .Newtype | .Type {
+                p.close_clauses(place, mut run)
+                return p.instance_family(from)
+            }
+        }
+        .Local => {}
+    }
+    p.equation(place, mut run)
+}
+
+/// `f :: t`, `f p q = e`, `p = e`, or at top level a bare splice
+priv fn Parser.equation(mut p: Parser, place: DeclPlace, mut run: Clauses) {
+    let from = p.here
+    // Signatures start with a name.
+    let after: u64 = if p.kind is .VarId { 1 } else if p.kind is .LParen && p.ahead(2) is .RParen && p.ahead(1) is .VarSym && p.var_symbol(1) { 3 } else { 0 }
+    if after > 0 && p.ahead(after) is .DColon | .Comma { return p.signature(place, from, mut run) }
+    if place is .Top && p.bare_splice() {
+        p.close_clauses(place, mut run)
+        return p.splice_decl(from)
+    }
+    let left = p.left_side(from)
+    if !left.fun.id.is_none() { return p.clause(place, from, left, .None, mut run) }
+    if !(p.kind is .DColon) && p.s.hs.pat(left.pat) is .Bang { pat } {
+        if p.s.hs.pat(pat) is .Var { v } {
+            let pats: Seq<HsPat> = p.s.hs.list([])
+            return p.clause(place, from, LeftSide { fun: v, pats }, .Strict, mut run)
+        }
+    }
+    p.close_clauses(place, mut run)
+    let pat = left.pat
+    if p.eat(.DColon) {
+        let ty = p.ctype()
+        let sig = p.pat_sig_type(ty)
+        pat = p.add_pat(from, .Sig { ty: Ty {}, pat, sig })
+    }
+    p.pattern_bind(place, from, pat)
+}
+
+/// `checkPatBind`, from the `=` or guards on
+priv fn Parser.pattern_bind(mut p: Parser, place: DeclPlace, from: u64, lhs: HsPat) {
+    let rhs = p.rhs()
+    let span = p.from(from)
+    p.emit_bind(place, span, .Pat { lhs, rhs, fvs: NameSet {}, ty: Ty {} })
+}
+
+/// `checkFunBind`, from the `=` or guards on. The clause joins the function before it when the names agree and that one's first clause has arguments.
+priv fn Parser.clause(mut p: Parser, place: DeclPlace, from: u64, left: LeftSide, strict: SrcStrict, mut run: Clauses) {
+    let ctxt = p.s.hs.add_match_ctxt(Span {}, .FunRhs { fun: left.fun, fixity: left.fixity, strict })
+    let rhs = p.rhs()
+    let span = p.from(from)
+    let m = p.s.hs.add_match(span, MatchData { ctxt, pats: left.pats, rhs })
+    if run.open && run.fun.id == left.fun.id {
+        p.clauses.push(m)
+        run.end = p.end
+        return
+    }
+    p.close_clauses(place, mut run)
+    if left.pats.len > 0 {
+        run = Clauses { open: true, fun: left.fun, from, end: p.end, base: p.clauses.len() }
+        p.clauses.push(m)
+        return
+    }
+    let alts = p.one(m)
+    let matches = p.s.hs.add_match_group(Span {}, MatchGroupData { alts, origin: .Source })
+    p.emit_bind(place, span, .Fun { fun: left.fun, matches, fvs: NameSet {}, wrap: Wrapper {}, scc: SccMark {} })
+}
+
+/// `rhs`: `= e` or guards, and `where`. Without guards the one body's place includes the `where`.
+priv fn Parser.rhs(mut p: Parser) -> Grhss {
+    if p.kind is .Bar {
+        let alts = p.gdpats(.Equal, false)
+        let binds = p.where_binds()
+        return Grhss { alts, binds }
+    }
+    let from = p.here
+    p.expect(.Equal)
+    let body = p.exp()
+    let binds = p.where_binds()
+    let guards: Seq<Stmt> = p.s.hs.list([])
+    let span = p.from(from)
+    let alt = p.s.hs.add_grhs(span, GrhsData { guards, body })
+    let alts = p.one(alt)
+    Grhss { alts, binds }
+}
+
+/// `f, g :: t`, or `x :: t = e`, which binds a pattern
+priv fn Parser.signature(mut p: Parser, place: DeclPlace, from: u64, mut run: Clauses) {
+    p.close_clauses(place, mut run)
+    let base = p.base()
+    loop {
+        let x = p.var(false)
+        p.push(x)
+        if !p.eat(.Comma) { break }
+    }
+    let names: Seq<LId> = p.seq(base)
+    p.expect(.DColon)
+    let ty = p.ctype()
+    if names.len == 1 && p.kind is .Equal | .Bar {
+        let v = p.s.hs.at(names, 0)
+        let var = p.s.hs.add_pat(v.span, .Var { v })
+        let sig = p.pat_sig_type(ty)
+        let pat = p.add_pat(from, .Sig { ty: Ty {}, pat: var, sig })
+        return p.pattern_bind(place, from, pat)
+    }
+    let body = p.to_sig_type(ty)
+    if place is .Class | .Instance {
+        // `mkClassOpSigs`
+        return p.emit_sig(place, from, .ClassOp { is_default: false, names, ty: body })
+    }
+    let sig = p.s.hs.add_sig_wc_type(Span {}, HsSigWcTypeData { wcs: Seq {}, body })
+    p.emit_sig(place, from, .Type { names, ty: sig })
+}
+
+/// Whether the top-level declaration here is an expression to splice: no `=` or `|` comes before it ends.
+priv fn Parser.bare_splice(p: Parser) -> bool {
+    let i = p.at
+    loop {
+        let t = p.toks[i]
+        if i != p.at && p.item_ends(i) { return true }
+        match t.kind {
+            .Equal | .Bar => return false
+            // Only an expression can hold these outside brackets.
+            .Backslash | .Let | .If | .Case | .Do | .Mdo | .Eof | .Semi | .CloseQuote => return true
+            .LParen | .LBracket | .LUnboxed | .LBrace | .QuoteExp | .QuoteTExp | .QuotePat | .QuoteDec | .QuoteType => {
+                if t.name == 0 { return false }
+                i = t.name.to_u64() + 1
+            }
+            _ => i += 1
+        }
+    }
+    false
+}
+
+/// `mkSpliceDecl`
+priv fn Parser.splice_decl(mut p: Parser, from: u64) {
+    let e = p.infix_exp()
+    let span = p.from(from)
+    let decoration: SpliceDecoration = .BareSplice
+    let splice = HsSplice {}
+    if p.s.hs.expr(e) is .UntypedSplice { splice: inner, .. } {
+        decoration = .DollarSplice
+        let node = p.s.hs.splice(inner)
+        splice = p.s.hs.add_splice(span, node)
+    } else {
+        splice = p.s.hs.add_splice(span, .Expr { e })
+    }
+    let d = p.s.hs.add_splice_decl(Span {}, SpliceDeclData { splice, decoration })
+    p.emit_decl(span, .Splice { d })
+}
+
+// ---- Left sides ----
+
+/// What the left side of an equation defines: the function `fun`, or without one what `pat` binds.
+@derive(Copy)
+struct LeftSide { fun: LId = LId {}, fixity: LexFixity = .Prefix, pats: Seq<HsPat> = Seq {}, pat: HsPat = HsPat {} }
+
+/// `isFunLhs`. `a op b` defines `op` when that is a variable; constructor operators after it belong to its right argument.
+priv fn Parser.left_side(mut p: Parser, from: u64) -> LeftSide {
+    let prefix = p.kind is .VarId | .QVarId && !(p.ahead(1) is .At) || p.kind is .LParen && p.ahead(2) is .RParen && p.var_symbol(1) && !(p.ahead(3) is .At)
+    if prefix {
+        let fun = p.var(true)
+        if p.at_qop() {
+            let left = p.s.hs.add_pat(fun.span, .Var { v: fun })
+            return p.infix_side(from, left)
+        }
+        let pats = p.apats()
+        if p.at_qop() { p.refuse("PsErrInPat") }
+        return LeftSide { fun, pats }
+    }
+    if p.kind is .LParen && p.function_in_parens() {
+        p.advance()
+        let left = p.left_side(p.here)
+        if left.fun.id.is_none() { p.refuse("PsErrInPat") }
+        p.expect(.RParen)
+        let more = p.apats()
+        let base = p.base()
+        for i in 0..left.pats.len { p.push(p.s.hs.at(left.pats, i)) }
+        for i in 0..more.len { p.push(p.s.hs.at(more, i)) }
+        let pats = p.seq(base)
+        return LeftSide { fun: left.fun, fixity: left.fixity, pats }
+    }
+    let left = p.applied_pat()
+    p.infix_side(from, left)
+}
+
+/// Whether the parentheses here hold a function's left side, `(f x) y = ..` or `(x + y) z = ..`: arguments follow them, which no pattern in
+/// parentheses can take.
+priv fn Parser.function_in_parens(p: Parser) -> bool {
+    let close = p.tok().name.to_u64()
+    if close == 0 || close + 1 >= p.toks.len() { return false }
+    let t = p.toks[close + 1]
+    if p.item_ends(close + 1) { return false }
+    t.kind is .VarId | .ConId | .QConId | .Underscore | .LParen | .LBracket | .LUnboxed | .PrefixBang | .PrefixTilde | .Integer | .Rational | .Char | .String | .PrimInteger | .PrimChar | .PrimString
+}
+
+/// The rest of a left side whose first operand has been read.
+priv fn Parser.infix_side(mut p: Parser, from: u64, first: HsPat) -> LeftSide {
+    let left = first
+    while p.at_con_op() {
+        let con = p.con_op()
+        let right = p.applied_pat()
+        left = p.add_pat(from, .Con { tc: ConPatTc {}, con, args: .Infix { left, right } })
+    }
+    if !p.at_qop() { return LeftSide { pat: left } }
+    let at = p.here
+    let quoted = p.eat(.Backquote)
+    let x = p.take_rdr(.Var)
+    if quoted { p.expect(.Backquote) }
+    let fun = p.lid(at, x)
+    let right = p.applied_pat()
+    while p.at_con_op() {
+        // GHC gives these patterns the place of the whole left side.
+        let con = p.con_op()
+        let next = p.applied_pat()
+        right = p.add_pat(from, .Con { tc: ConPatTc {}, con, args: .Infix { left: right, right: next } })
+    }
+    if p.at_qop() { p.refuse("PsErrInPat") }
+    let base = p.base()
+    p.push(left)
+    p.push(right)
+    let pats = p.seq(base)
+    LeftSide { fun, fixity: .Infix, pats }
+}
+
+// ---- Fixities ----
+
+/// `infixl 6 +, `op``
+priv fn Parser.fixity_sig(mut p: Parser, place: DeclPlace, from: u64) {
+    let dir: FixityDir = match p.kind { .Infixl => .Left, .Infixr => .Right, _ => .None }
+    p.advance()
+    let prec = 9u32
+    let text = Str {}
+    let at = p.token_span()
+    if p.kind is .Integer {
+        let t = p.tok()
+        prec = small_number(p.src[t.start.to_u64()..t.end.to_u64()])
+        text = p.token_text()
+        p.advance()
+    }
+    let special = true
+    let base = p.base()
+    loop {
+        if !(p.kind is .RArrow) { special = false }
+        let x = p.fixity_op()
+        p.push(x)
+        if !p.eat(.Comma) { break }
+    }
+    let names = p.seq(base)
+    if prec > 9 && !special { p.refuse_at(at, "PsErrPrecedenceOutOfRange") }
+    let sig = p.s.hs.add_fixity_sig(Span {}, FixitySigData { names, fixity: Fixity { prec, dir, text } })
+    p.emit_sig(place, from, .Fix { sig })
+}
+
+/// A decimal number's value, or something greater than 9999 when it is greater or written in another way. A negative one is `-n` as `u32`.
+priv fn small_number(digits: [u8]) -> u32 {
+    if digits.len() > 1 && digits[0] == '-' { return 0u32.wrapping_sub(small_number(digits[1..digits.len()])) }
+    let n = 0u32
+    for b in digits {
+        if b == '_' { continue }
+        if b < '0' || b > '9' { return 100_000 }
+        n = n * 10 + (b - '0').to_u32()
+        if n > 9999 { return 100_000 }
+    }
+    n
+}
+
+/// `op`
+priv fn Parser.fixity_op(mut p: Parser) -> LId {
+    let from = p.here
+    match p.kind {
+        .RArrow => {
+            p.advance()
+            let x = p.exact_rdr(fhc.exact.builtin.UNRESTRICTED_FUN_TYCON_KEY)
+            return p.lid(from, x)
+        }
+        .VarSym if p.var_symbol(0) => return p.take_lid(.Var)
+        .ConSym | .Colon => return p.take_lid(.Data)
+        .Backquote if p.ahead(1) is .VarId | .ConId => {
+            p.advance()
+            let x = p.take_rdr(if p.kind is .VarId { .Var } else { .Data })
+            p.expect(.Backquote)
+            return p.lid(from, x)
+        }
+        _ => {}
+    }
+    p.syntax_error()
+    LId {}
+}
+
+// ---- Pragmas ----
+
+priv fn Parser.pragma_sig(mut p: Parser, place: DeclPlace, from: u64) {
+    let text = p.token_text()
+    let kind = p.kind
+    let t = p.tok()
+    p.advance()
+    let node: SigNode = .Missing
+    match kind {
+        .PragmaInline => {
+            let (spec, conlike) = inline_spec(p.src[t.start.to_u64()..t.end.to_u64()])
+            let act = p.activation(if spec is .NoInline { .Never } else { .Always })
+            let name = if p.at_con() { p.con(true) } else { p.var(true) }
+            let inline = p.add_inline(InlinePragma { spec, sat: -1, act, conlike, text, spec_text: text })
+            node = .Inline { name, inline }
+        }
+        .PragmaOpaque => {
+            let name = p.var(true)
+            let inline = p.add_inline(InlinePragma { spec: .Opaque, sat: -1, act: .Never, conlike: false, text, spec_text: text })
+            node = .Inline { name, inline }
+        }
+        .PragmaScc => {
+            let name = p.var(true)
+            let label = Str {}
+            if p.kind is .String {
+                let (_, value) = p.string_token()
+                label = value
+                let bytes = p.s.names.text_of(value.id)
+                if std.bytes.find_byte(bytes, 0, bytes.len(), ' ') < bytes.len() { p.refuse("PsErrSpaceInSCC") }
+            }
+            node = .Scc { text, name, label }
+        }
+        .PragmaSpecialize => {
+            if p.eat(.Instance) {
+                let ty = p.sigtype()
+                node = .SpecInst { text, ty }
+            } else {
+                let (spec, _) = specialise_spec(p.src[t.start.to_u64()..t.end.to_u64()])
+                let act = p.activation(if spec is .NoInline { .Never } else { .Always })
+                let name = p.var(true)
+                p.expect(.DColon)
+                let base = p.base()
+                loop {
+                    let ty = p.sigtype()
+                    p.push(ty)
+                    if !p.eat(.Comma) { break }
+                }
+                let tys = p.seq(base)
+                let inline = p.add_inline(InlinePragma { spec, sat: -1, act, conlike: false, text, spec_text: if spec is .None { Str {} } else { text } })
+                node = .Spec { name, tys, inline }
+            }
+        }
+        .PragmaMinimal => {
+            let formula = HsFormula {}
+            if p.kind is .PragmaClose {
+                let parts: Seq<HsFormula> = p.s.hs.list([])
+                formula = p.s.hs.add_formula(Span {}, .And { parts })
+            } else { formula = p.formula() }
+            node = .Minimal { text, formula }
+        }
+        _ => {
+            let base = p.base()
+            loop {
+                let c = p.con(true)
+                p.push(c)
+                if !p.eat(.Comma) { break }
+            }
+            let cons = p.seq(base)
+            let ty = if p.eat(.DColon) { p.gtycon(true) } else { LId {} }
+            node = .Complete { text, cons, ty }
+        }
+    }
+    p.expect(.PragmaClose)
+    p.emit_sig(place, from, node)
+}
+
+fn Parser.add_inline(mut p: Parser, x: InlinePragma) -> Inline {
+    p.s.inlines.push(x)
+    Inline { id: (p.s.inlines.len() - 1).to_u32() }
+}
+
+/// What `{-# INLINE CONLIKE` and the like ask for, and whether they say `CONLIKE`.
+priv fn inline_spec(text: [u8]) -> (InlineSpec, bool) {
+    let conlike = pragma_says(text, "conlike")
+    if pragma_says(text, "noinline") || pragma_says(text, "notinline") { return (.NoInline, conlike) }
+    (if pragma_says(text, "inlinable") || pragma_says(text, "inlineable") { .Inlinable } else { .Inline }, conlike)
+}
+
+/// The same for `{-# SPECIALISE INLINE`
+priv fn specialise_spec(text: [u8]) -> (InlineSpec, bool) {
+    if pragma_says(text, "inline") { inline_spec(text) } else { (.None, false) }
+}
+
+/// Whether the opening of a pragma has these small letters in it, whatever their case there.
+priv fn pragma_says(text: [u8], word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    let i = 0u64
+    while i + w.len() <= text.len() {
+        let same = 0u64
+        while same < w.len() && (text[i + same] | 0x20) == w[same] { same += 1 }
+        if same == w.len() { return true }
+        i += 1
+    }
+    false
+}
+
+/// `activation`: `[1]`, `[~1]`, or nothing
+priv fn Parser.activation(mut p: Parser, default_: Activation) -> Activation {
+    if !(p.kind is .LBracket) || p.ahead(1) is .RBracket { return default_ }
+    p.explicit_activation(false)
+}
+
+/// `explicit_activation`, or for a rule also `[~]`
+fn Parser.explicit_activation(mut p: Parser, rule: bool) -> Activation {
+    p.expect(.LBracket)
+    let before = p.kind is .PrefixTilde || p.is_symbol(fhc.lex.N_TILDE)
+    if before {
+        p.advance()
+        if rule && p.eat(.RBracket) { return .Never }
+    }
+    let act: Activation = .Always
+    if p.kind is .Integer {
+        let t = p.tok()
+        let n = small_number(p.src[t.start.to_u64()..t.end.to_u64()])
+        if n > 9999 { p.lacks("a phase that isn't a small number") }
+        let text = p.token_text()
+        act = if before { .BeforePhase { n, text } } else { .ActiveAfter { n, text } }
+        p.advance()
+    } else { p.syntax_error() }
+    p.expect(.RBracket)
+    act
+}
+
+/// `name_boolformula`
+priv fn Parser.formula(mut p: Parser) -> HsFormula {
+    let from = p.here
+    let base = p.base()
+    loop {
+        let at = p.here
+        let part = HsFormula {}
+        if p.kind is .LParen && !p.paren_symbol(0) && !p.at_con() {
+            p.advance()
+            let inner = p.formula()
+            p.expect(.RParen)
+            let span = p.from(at)
+            part = p.s.hs.add_formula(span, .Parens { part: inner })
+        } else {
+            let name = p.name_var()
+            part = p.s.hs.add_formula(name.span, .Var { name })
+        }
+        p.push(part)
+        if !p.eat(.Comma) { break }
+    }
+    let parts = p.seq(base)
+    let span = p.from(from)
+    let all = p.s.hs.add_formula(span, .And { parts })
+    if !p.eat(.Bar) { return all }
+    let rest = p.formula()
+    let base = p.base()
+    p.push(all)
+    p.push(rest)
+    let parts = p.seq(base)
+    let span = p.from(from)
+    p.s.hs.add_formula(span, .Or { parts })
+}
+
+/// `name_var`: `var` or `con`
+fn Parser.name_var(mut p: Parser) -> LId { if p.at_con() { p.con(false) } else { p.var(false) } }
+
+// ---- Pattern synonyms ----
+
+/// `pattern P x = p`, `pattern P x <- p where ..`, `pattern P, Q :: t`
+priv fn Parser.pattern_synonym(mut p: Parser, place: DeclPlace, from: u64) {
+    p.advance()
+    let name = LId {}
+    let args: PatSynArgs = .Prefix { vars: Seq {} }
+    if p.kind is .VarId {
+        // `x :| y`
+        let left = p.take_lid(.Var)
+        name = p.con_op()
+        if !(p.kind is .VarId) { p.syntax_error() }
+        let right = p.take_lid(.Var)
+        args = .Infix { left, right }
+    } else {
+        name = p.con(false)
+        if p.kind is .DColon | .Comma {
+            let base = p.base()
+            p.push(name)
+            while p.eat(.Comma) {
+                let next = p.con(false)
+                p.push(next)
+            }
+            let names = p.seq(base)
+            p.expect(.DColon)
+            let ty = p.sigtype()
+            return p.emit_sig(place, from, .PatSyn { names, ty })
+        }
+        if p.kind is .LBrace {
+            p.open_brace()
+            let base = p.base()
+            loop {
+                let v = p.var(false)
+                let f = p.s.hs.add_pat_syn_field(Span {}, PatSynFieldData { field: FieldOcc { label: v.id.rdr_or_none(), span: v.span }, v })
+                p.push(f)
+                if !p.eat(.Comma) { break }
+            }
+            let fields = p.seq(base)
+            p.close_brace()
+            args = .Rec { fields }
+        } else {
+            let base = p.base()
+            while p.kind is .VarId {
+                let v = p.take_lid(.Var)
+                p.push(v)
+            }
+            let vars = p.seq(base)
+            args = .Prefix { vars }
+        }
+    }
+    let dir: PatSynDir = .Implicit
+    let pat = HsPat {}
+    if p.eat(.Equal) {
+        pat = p.pat()
+    } else {
+        p.expect(.LArrow)
+        pat = p.pat()
+        dir = .Uni
+        if p.eat(.Where) {
+            let matches = p.builder_clauses(name)
+            dir = .Explicit { matches }
+        }
+    }
+    let bind = p.s.hs.add_pat_syn_bind(Span {}, PatSynBindData { fvs: NameSet {}, name, args, pat, dir })
+    let span = p.from(from)
+    p.emit_bind(place, span, .PatSyn { bind })
+}
+
+/// `mkPatSynMatchGroup`: equations `P x y = e` for the pattern synonym `name`
+priv fn Parser.builder_clauses(mut p: Parser, name: LId) -> MatchGroup {
+    let block = p.open_block(false)
+    let base = p.base()
+    let first = true
+    while p.block_next(block, first) {
+        first = false
+        if !p.at_decl() {
+            p.block_stop(block)
+            break
+        }
+        let from = p.here
+        let left = p.infix_pat()
+        let fun = LId {}
+        let fixity: LexFixity = .Prefix
+        let pats: Seq<HsPat> = Seq {}
+        match p.s.hs.pat(left) {
+            .Con { con, args, .. } => {
+                fun = con
+                match args {
+                    .Prefix { pats: given, .. } => pats = given
+                    .Infix { left: a, right: b } => {
+                        fixity = .Infix
+                        let base = p.base()
+                        p.push(a)
+                        p.push(b)
+                        pats = p.seq(base)
+                    }
+                    .Rec { .. } => p.refuse("PsErrRecordSyntaxInPatSynDecl")
+                }
+            }
+            _ => p.refuse("PsErrNoSingleWhereBindInPatSynDecl")
+        }
+        if fun.id != name.id && !p.dead { p.refuse("PsErrInvalidWhereBindInPatSynDecl") }
+        let ctxt = p.s.hs.add_match_ctxt(Span {}, .FunRhs { fun, fixity, strict: .None })
+        let rhs = p.rhs()
+        let span = p.from(from)
+        let m = p.s.hs.add_match(span, MatchData { ctxt, pats, rhs })
+        p.push(m)
+    }
+    let alts: Seq<Match> = p.seq(base)
+    if alts.len == 0 { p.refuse_at(name.span, "PsErrEmptyWhereInPatSynDecl") }
+    p.s.hs.add_match_group(Span {}, MatchGroupData { alts, origin: .Source })
+}

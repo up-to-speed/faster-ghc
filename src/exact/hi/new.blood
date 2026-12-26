@@ -1,0 +1,582 @@
+/// A new interface file, from what the compiler knows when it is done with a module.
+///
+/// Ported from GHC.Iface.Make (`mkPartialIface`, `mkIface_`), GHC.Unit.Module.Deps (`mkDependencies`) and GHC.HsToCore.Usage (`mkUsageInfo`).
+namespace fhc.exact.core
+
+// ---- What the renamer finds out about imports ----
+
+/// A module that the source imports, or GHC for it (`ImportedMods`), whether one of its imports is marked `safe`, and whether another one isn't.
+@derive(Copy)
+pub struct ImportedMod { pub module_: ModId, pub safe: bool = false, pub mixed: bool = false }
+
+/// `ImportAvails`, without `imp_sig_mods` (Backpack). All lists are sets: nothing is in them twice, and the order doesn't matter.
+pub struct ImportAvails {
+    pub mods: Vec<ImportedMod> = []
+    /// The modules of this unit that are imported.
+    pub direct_dep_mods: Vec<DepModule> = []
+    pub dep_direct_pkgs: Vec<Str> = []
+    pub trust_own_pkg: bool = false
+    pub trust_pkgs: Vec<Str> = []
+    /// Modules below this one whose `hs-boot` files were read.
+    pub boot_mods: Vec<DepModule> = []
+    pub orphs: Vec<ModId> = []
+    pub finsts: Vec<ModId> = []
+}
+
+/// `mkDependencies`. `plugins` are the modules of compiler plugins that were loaded.
+pub fn Store.mk_dependencies(mut s: Store, me: ModId, imports: ImportAvails, plugins: [ModId]) -> Deps {
+    let d = Deps {}
+    let unit = s.names.modules[me.id.to_u64()].unit
+    for m in imports.direct_dep_mods { d.direct_mods.push(m) }
+    for p in plugins {
+        let m = s.names.modules[p.id.to_u64()]
+        if m.unit != unit {
+            if !d.plugin_pkgs.contains(Str { id: m.unit }) { d.plugin_pkgs.push(Str { id: m.unit }) }
+            continue
+        }
+        let dep = DepModule { unit: Str { id: m.unit }, name: Str { id: m.name } }
+        if !d.direct_mods.contains(dep) { d.direct_mods.push(dep) }
+    }
+    d.direct_mods = s.other_modules(me, d.direct_mods)
+    d.boot_mods = s.other_modules(ModId {}, imports.boot_mods)
+    d.direct_pkgs = imports.dep_direct_pkgs.clone()
+    d.trusted_pkgs = imports.trust_pkgs.clone()
+    s.sort_strs(mut d.direct_pkgs)
+    s.sort_strs(mut d.trusted_pkgs)
+    s.sort_strs(mut d.plugin_pkgs)
+    for m in imports.orphs { if m != me { d.orphs.push(m) } }
+    d.finsts = imports.finsts.clone()
+    d.orphs.sort_by(|a, b| s.cmp_module(a, b))
+    d.finsts.sort_by(|a, b| s.cmp_module(a, b))
+    d
+}
+
+/// The modules other than `me`, sorted.
+priv fn Store.other_modules(mut s: Store, me: ModId, all: [DepModule]) -> Vec<DepModule> {
+    let out: Vec<DepModule> = []
+    for d in all { if s.names.module_id(d.unit.id, d.name.id) != me.id { out.push(d) } }
+    out.sort_by(|a, b| s.cmp_dep_module(a, b))
+    out
+}
+
+priv fn Store.cmp_dep_module(s: Store, a: DepModule, b: DepModule) -> std.Ordering {
+    if a.unit != b.unit { return std.bytes.cmp(s.names.text_of(a.unit.id), s.names.text_of(b.unit.id)) }
+    if a.name != b.name { return std.bytes.cmp(s.names.text_of(a.name.id), s.names.text_of(b.name.id)) }
+    a.boot.cmp(b.boot)
+}
+
+priv fn Store.sort_strs(s: Store, mut l: Vec<Str>) { l.sort_by(|a, b| std.bytes.cmp(s.names.text_of(a.id), s.names.text_of(b.id))) }
+
+// ---- Safe Haskell ----
+
+/// What decides whether a module is safe, besides its imports.
+@derive(Copy)
+pub struct SafeHaskell {
+    /// `safeHaskell`: 0 if no flag says anything, 1 unsafe, 2 trustworthy, 3 safe, 5 for `-fno-safe-haskell`
+    pub mode: u8 = 0
+    /// `safeInfer`: whether GHC tries to find out itself
+    pub infer: bool = true
+    /// `safeInferred`: whether the flags are all right for a safe module
+    pub flags_ok: bool = true
+    /// `tcg_safe_infer`: whether the type checker found nothing that isn't
+    pub code_ok: bool = true
+    /// Whether the module has `RULES`
+    pub rules: bool = false
+}
+
+/// What `check_safe_imports` found.
+pub struct SafeVerdict {
+    /// `mi_trust`: as `SafeHaskell.mode`, or 4 if GHC finds that the module is safe, 0 if it doesn't
+    pub trust: u8 = 0
+    /// Whether the module is or could be a safe one
+    pub safe: bool = false
+    /// Why GHC marks it as unsafe (`markUnsafeInfer`), with a warning for each: what the options or the code say, imports, rules
+    pub unsafe_code: bool = false
+    pub unsafe_imports: Vec<ModId> = []
+    pub unsafe_rules: bool = false
+    /// Errors: a module imported both with `safe` and without, and one imported with `safe` that isn't safe
+    pub mixed: ModId = ModId {}
+    pub not_safe: ModId = ModId {}
+}
+
+/// The end of `tcRnModule'`, `hscCheckSafeImports` and `finalSafeMode`. Adds the packages that the module has to trust to `imports.trust_pkgs`.
+pub fn Store.check_safe_imports(mut s: Store, me: ModId, mut imports: ImportAvails, x: SafeHaskell) -> SafeVerdict {
+    let named = x.mode >= 1 && x.mode <= 3
+    let v = SafeVerdict { safe: x.code_ok }
+    if !named && !x.infer || x.infer && !(x.flags_ok && x.code_ok) {
+        // `markUnsafeInfer`
+        v.safe = false
+        v.unsafe_code = true
+        if !named { imports.trust_pkgs.truncate(0) }
+    } else {
+        // The packages of trustworthy modules: those imported with `safe`, and the others
+        let required: Vec<Str> = []
+        let inferred: Vec<Str> = []
+        let unit = s.names.modules[me.id.to_u64()].unit
+        for i in imports.mods { if i.mixed && v.mixed.id == 0 { v.mixed = i.module_ } }
+        for i in imports.mods {
+            if !i.safe && !x.infer { continue }
+            let trust = match s.iface(i.module_) { .Some(f) => f.trust, .None => 0 }
+            if trust < 2 {
+                if !i.safe { v.unsafe_imports.push(i.module_) } else if v.not_safe.id == 0 { v.not_safe = i.module_ }
+            }
+            let its = Str { id: s.names.modules[i.module_.id.to_u64()].unit }
+            if trust == 2 && its.id != unit { if i.safe { required.push(its) } else { inferred.push(its) } }
+        }
+        if v.unsafe_imports.len() > 0 { v.safe = false }
+        // `pkgTrustReqs`
+        if x.infer && !named && v.safe { for p in inferred { required.push(p) } }
+        if x.mode == 1 && !(x.infer && !named && v.safe) { required.truncate(0) }
+        for p in required { if !imports.trust_pkgs.contains(p) { imports.trust_pkgs.push(p) } }
+        // `checkRULES`
+        if x.mode != 3 && x.infer && x.rules {
+            v.safe = false
+            v.unsafe_rules = true
+            if !named { imports.trust_pkgs.truncate(0) }
+        }
+    }
+    v.trust = if named { x.mode } else if v.safe && x.mode != 5 { 4 } else { 0 }
+    v
+}
+
+// ---- What was used of other modules ----
+
+/// The fingerprint of something that a module used.
+@derive(Copy)
+pub struct UsedEntity { pub occ: OccName, pub hash: Fingerprint }
+
+/// `Usage`, without `UsageMergedRequirement` (Backpack).
+pub enum IfaceUsage {
+    /// A module of another package
+    Package { module_: ModId, mod_hash: Fingerprint, safe: bool }
+    /// A module of this one. `exports` is there if it is imported directly.
+    Home { module_: ModId, mod_hash: Fingerprint, exports: Option<Fingerprint>, entities: Vec<UsedEntity>, safe: bool }
+    /// A file that a splice or `addDependentFile` read, or an object file that a splice ran. `label` says what to print when it has changed.
+    File { path: Str, hash: Fingerprint, label: Str }
+    /// The interface of a module that a splice ran without an object file.
+    Interface { module_: ModId, hash: Fingerprint }
+}
+
+/// `mk_mod_usage_info`: what was used of other modules, which are those of the `used` names and those that are imported.
+/// `implicit_safe`: whether modules that aren't imported directly have to be safe (`uc_safe_implicit_imps_req`).
+pub fn Store.mk_module_usages(mut s: Store, me: ModId, imports: [ImportedMod], used: [NameId], implicit_safe: bool) -> Vec<IfaceUsage> {
+    // The modules, and of each the names that were used
+    let modules: Vec<ModId> = []
+    let names: Vec<Vec<NameId>> = []
+    let at: Map<u32, u32> = Map.new()
+    for n in used {
+        let x = s.names.names[n.id.to_u64()]
+        if x.sort is .WiredIn || x.module_ == 0 { continue }
+        match at.get_cloned(x.module_) {
+            .Some { value } => names[value.to_u64()].push(n)
+            .None => {
+                at.insert(x.module_, modules.len().to_u32())
+                modules.push(ModId { id: x.module_ })
+                names.push([n])
+            }
+        }
+    }
+    let direct: Map<u32, bool> = Map.new()
+    for i in imports {
+        direct.insert(i.module_.id, i.safe)
+        if at.contains(i.module_.id) { continue }
+        at.insert(i.module_.id, modules.len().to_u32())
+        modules.push(i.module_)
+        names.push([])
+    }
+    modules.sort_by(|a, b| s.cmp_module(a, b))
+
+    let out: Vec<IfaceUsage> = []
+    let unit = s.names.modules[me.id.to_u64()].unit
+    for m in modules {
+        if m == me { continue }
+        let (mod_hash, exp_hash, finsts) = match s.iface(m) {
+            .Some(f) => (f.mod_hash, f.exp_hash, f.finsts)
+            .None => {
+                // GHC.Prim has no file; its interface in GHC has empty hashes.
+                if m != s.hi.prim_module { s.panic("mkUsage: no interface of ${s.shown_module(m)}") }
+                (Fingerprint {}, Fingerprint {}, false)
+            }
+        }
+        let is_direct = direct.contains(m.id)
+        let safe = direct.get_cloned(m.id) ?? implicit_safe
+        if s.names.modules[m.id.to_u64()].unit != unit {
+            out.push(.Package { module_: m, mod_hash, safe })
+            continue
+        }
+        let mine = names[(at.get_cloned(m.id) ?? 0).to_u64()].clone()
+        if mine.len() == 0 && !is_direct && !finsts { continue }
+        let entities: Vec<UsedEntity> = []
+        for n in mine { entities.push(UsedEntity { occ: s.name_occ(n.id), hash: s.name_hash(n) }) }
+        entities.sort_by(|a, b| s.names.cmp_occ(s.hi, a.occ, b.occ))
+        out.push(.Home { module_: m, mod_hash, exports: if is_direct { .Some(exp_hash) } else { .None }, entities: move entities, safe })
+    }
+    out
+}
+
+// ---- The rest ----
+
+/// A `WARNING` or `DEPRECATED` pragma with its text. `category` is 0 if the pragma names none.
+pub struct NewWarning {
+    pub about: WarnedAbout
+    pub deprecated: bool
+    pub category: Str = Str {}
+    pub source: Str
+    pub lines: Vec<WarningLine>
+}
+
+@derive(Copy)
+pub enum WarnedAbout {
+    Module
+    Thing { occ: OccName }
+    /// Only this module's export of the name
+    Export { name: NameId }
+}
+
+/// A line of such a text, with the names that it mentions for Haddock.
+@derive(Copy)
+pub struct WarningLine { pub source: Str, pub text: Str, pub names: fhc.exact.List = fhc.exact.List {} }
+
+/// An `ANN` pragma: the name that it is about, none for the module, and the bytes that a file has for the payload.
+@derive(Copy)
+pub struct NewAnnotation { pub occ: OccName = OccName {}, pub payload: Str }
+
+/// The parts of an interface that a compilation makes (`ModDetails` and what `mkIface_` gets besides). Left out are `mi_sig_of` (Backpack),
+/// `mi_rules` (there are none at `-O0`) and `mi_docs` (only with `-haddock`).
+pub struct NewIface {
+    pub module_: ModId
+    /// `mi_hsc_src`: 0 for modules, 1 for `hs-boot` files
+    pub source: u8 = 0
+    /// The ways it is compiled for, such as `dyn` (`profileBuildTag`).
+    pub ways: Str = Str {}
+    pub src_hash: Fingerprint = Fingerprint {}
+    pub flag_hash: Fingerprint = Fingerprint {}
+    pub opt_hash: Fingerprint = Fingerprint {}
+    pub hpc_hash: Fingerprint = Fingerprint {}
+    pub plugin_hash: Fingerprint = Fingerprint {}
+    pub deps: Deps = Deps {}
+    /// `mi_usages`: modules (`Store.mk_module_usages`), then files
+    pub usages: Vec<IfaceUsage> = []
+    pub files: Vec<IfaceUsage> = []
+    /// The object files and libraries that splices needed (`Tc.mk_object_usages`)
+    pub objects: Vec<IfaceUsage> = []
+    pub exports: Vec<Avail> = []
+    pub used_th: bool = false
+    pub fixities: Vec<OccFixity> = []
+    pub warnings: Vec<NewWarning> = []
+    pub annotations: Vec<NewAnnotation> = []
+    /// The declarations that no other brings with it, in any order.
+    pub things: Vec<Thing> = []
+    pub insts: Vec<Inst> = []
+    pub fam_insts: Vec<FamInst> = []
+    pub complete: Vec<IfaceComplete> = []
+    pub hpc: bool = false
+    /// `IfaceTrustInfo`: 0 nothing, 1 unsafe, 2 trustworthy, 3 safe, 4 found to be safe
+    pub trust: u8 = 0
+    pub trust_pkg: bool = false
+}
+
+/// `mkPartialIface` and `mkFullIface`: the bytes of the module's interface file.
+pub fn Store.make_iface(mut s: Store, x: NewIface) -> Vec<u8> {
+    s.look_at_all_roles()
+    let draft = s.draft_iface(x)
+    let file = s.add_iface_file(x.module_, draft)
+    let tracing = s.hi.tracing
+    s.hi.tracing = false
+    if !s.open_iface(x.module_) { return [] }
+    s.hi.tracing = tracing
+    s.add_fingerprints(file)
+    s.write_iface(file)
+}
+
+/// `make_iface` for a module that only the desugarer is done with, so that others can go on with its interface. None if something isn't read yet that this needs:
+/// GHC makes the interface later, and when it reads something decides on the numbers of names. This leaves everything but `x` as it was.
+pub fn Store.iface_ahead(mut s: Store, g: ModGuts, mut x: NewIface) -> Option<Vec<u8>> {
+    let numbers = s.uniques.counter
+    let lengths = s.hi.lengths()
+    let (tables, modules, opened) = (s.hi.new_tables.len(), s.hi.new_modules.len(), s.hi.opened.len())
+    s.hi.frozen = s.hi.files.len().to_u32()
+    let iface: Vec<u8> = []
+    if s.details_ahead(g) is .Some(details) {
+        let ModDetails { things, insts, fam_insts } = move details
+        x.things = move things
+        x.insts = move insts
+        x.fam_insts = move fam_insts
+        iface = s.make_iface(x)
+    }
+    s.hi.frozen = 0
+    s.hi.new_tables.truncate(tables)
+    s.hi.forget_modules(modules)
+    s.hi.opened.truncate(opened)
+    s.hi.shorten(lengths)
+    s.hi.hashes.clear()
+    if s.uniques.counter != numbers { s.panic("the interface took numbers") } else if s.hi.missed {
+        s.hi.missed = false
+        s.refused = ""
+        return .None
+    }
+    if iface.is_empty() { .None } else { .Some(move iface) }
+}
+
+/// `mkIface_`: the interface as a file whose fingerprints are missing.
+fn Store.draft_iface(mut s: Store, x: NewIface) -> Vec<u8> {
+    let o = HiOut.new(.Numbered)
+    let tables = s.begin_iface(x.ways, x.src_hash, mut o)
+    let none = Fingerprint {}
+    o.module_(s.names, x.module_)
+    o.byte(0)
+    o.byte(x.source)
+    for h in [none, none, x.flag_hash, x.opt_hash, x.hpc_hash, x.plugin_hash] { o.fingerprint(h) }
+    // mi_orphan and mi_finsts
+    o.bool(false)
+    o.bool(false)
+    let p = o.begin_lazy()
+    s.put_deps(x.deps, mut o)
+    o.end_lazy(p)
+    p = o.begin_lazy()
+    o.count((x.usages.len() + x.files.len() + x.objects.len()).to_u32())
+    for l in [x.usages[..], x.files[..], x.objects[..]] { for u in l { s.put_usage(u, mut o) } }
+    o.end_lazy(p)
+    s.put_exports(x.exports, mut o)
+    o.fingerprint(none)
+    o.bool(x.used_th)
+    s.put_fixities(x.fixities, mut o)
+    p = o.begin_lazy()
+    s.put_warnings(x.warnings, mut o)
+    o.end_lazy(p)
+    p = o.begin_lazy()
+    o.count(x.annotations.len().to_u32())
+    for a in x.annotations {
+        o.byte(if a.occ.text.id == 0 { 1 } else { 0 })
+        if a.occ.text.id == 0 { o.module_(s.names, x.module_) } else { o.occ_name(s.hi, s.names, a.occ) }
+        o.bytes.push_bytes(s.names.text_of(a.payload.id))
+    }
+    o.end_lazy(p)
+    o.count(x.things.len().to_u32())
+    for t in x.things {
+        o.fingerprint(none)
+        s.put_decl(t, mut o)
+    }
+    // mi_extra_decls
+    o.byte(0)
+    s.put_insts(x, mut o)
+    s.put_fam_insts(x.fam_insts, mut o)
+    p = o.begin_lazy()
+    o.count(0)
+    o.end_lazy(p)
+    o.fingerprint(none)
+    o.bool(x.hpc)
+    o.byte(x.trust)
+    o.bool(x.trust_pkg)
+    o.count(x.complete.len().to_u32())
+    for c in x.complete {
+        o.count(c.con_likes.len)
+        for i in 0..c.con_likes.len { s.put_name(NameId { id: s.words[(c.con_likes.from + i).to_u64()] }, mut o) }
+        o.byte(if c.result.id == 0 { 0 } else { 1 })
+        if c.result.id != 0 {
+            match s.thing_of(c.result) {
+                .Some(.TyCon { tc }) => s.put_ty_con(tc, mut o)
+                _ => s.panic("mkIfaceCompleteMatch")
+            }
+        }
+    }
+    // mi_docs
+    o.byte(0)
+    s.end_iface(tables, mut o)
+    // No `mi_ext_fields`
+    o.count(0)
+    std.mem.take(mut o.bytes)
+}
+
+/// `Dependencies`
+priv fn Store.put_deps(s: Store, d: Deps, mut o: HiOut) {
+    s.put_dep_modules(d.direct_mods, mut o)
+    for l in [d.direct_pkgs[..], d.plugin_pkgs[..], d.trusted_pkgs[..]] {
+        o.count(l.len().to_u32())
+        for x in l { s.put_fs(x, mut o) }
+    }
+    // dep_sig_mods
+    o.count(0)
+    s.put_dep_modules(d.boot_mods, mut o)
+    for l in [d.orphs[..], d.finsts[..]] {
+        o.count(l.len().to_u32())
+        for m in l { o.module_(s.names, m) }
+    }
+}
+
+priv fn Store.put_dep_modules(s: Store, l: [DepModule], mut o: HiOut) {
+    o.count(l.len().to_u32())
+    for d in l {
+        s.put_fs(d.unit, mut o)
+        s.put_fs(d.name, mut o)
+        o.bool(d.boot)
+    }
+}
+
+/// `Usage`
+priv fn Store.put_usage(s: Store, u: IfaceUsage, mut o: HiOut) {
+    match u {
+        .Package { module_, mod_hash, safe } => {
+            o.byte(0)
+            o.module_(s.names, module_)
+            o.fingerprint(mod_hash)
+            o.bool(safe)
+        }
+        .Home { module_, mod_hash, exports, entities, safe } => {
+            o.byte(1)
+            s.put_home_module(module_, mut o)
+            o.fingerprint(mod_hash)
+            match exports {
+                .Some(h) => {
+                    o.byte(1)
+                    o.fingerprint(h)
+                }
+                .None => o.byte(0)
+            }
+            o.count(entities.len().to_u32())
+            for e in entities {
+                o.occ_name(s.hi, s.names, e.occ)
+                o.fingerprint(e.hash)
+            }
+            o.bool(safe)
+        }
+        .File { path, hash, label } => {
+            o.byte(2)
+            s.put_fs(path, mut o)
+            o.fingerprint(hash)
+            o.maybe_string(s.names, label)
+        }
+        .Interface { module_, hash } => {
+            o.byte(4)
+            s.put_home_module(module_, mut o)
+            o.fingerprint(hash)
+        }
+    }
+}
+
+/// A module's name, then its unit
+priv fn Store.put_home_module(s: Store, m: ModId, mut o: HiOut) {
+    let x = s.names.modules[m.id.to_u64()]
+    s.put_fs(Str { id: x.name }, mut o)
+    s.put_fs(Str { id: x.unit }, mut o)
+}
+
+/// `mkIfaceExports`: sorts them, and the names of each type but its own.
+priv fn Store.put_exports(mut s: Store, exports: [Avail], mut o: HiOut) {
+    let sorted: Vec<Avail> = []
+    for a in exports {
+        if a.parent.id == 0 || a.names.len < 2 {
+            sorted.push(a)
+            continue
+        }
+        let names: Vec<NameId> = []
+        for i in 0..a.names.len { names.push(NameId { id: s.words[(a.names.from + i).to_u64()] }) }
+        let own = names[0] == a.parent
+        // The parent goes first by having no competitor.
+        names.sort_by(|x, y| if own && x == a.parent { if y == a.parent { .Equal } else { .Less } } else if own && y == a.parent { .Greater } else { s.cmp_name(x, y) })
+        let ids: Vec<u32> = []
+        for n in names { ids.push(n.id) }
+        sorted.push(Avail { parent: a.parent, names: s.add_words(ids) })
+    }
+    sorted.sort_by(|a, b| s.cmp_avail(a, b))
+    o.count(sorted.len().to_u32())
+    for a in sorted {
+        if a.parent.id == 0 {
+            o.byte(0)
+            s.put_name(s.avail_name(a), mut o)
+            continue
+        }
+        o.byte(1)
+        s.put_name(a.parent, mut o)
+        s.put_names_of(a.names, mut o)
+    }
+}
+
+/// `[Name]`
+priv fn Store.put_names_of(s: Store, l: fhc.exact.List, mut o: HiOut) {
+    o.count(l.len)
+    for i in 0..l.len { s.put_name(NameId { id: s.words[(l.from + i).to_u64()] }, mut o) }
+}
+
+/// `mi_fixities`, sorted by name
+priv fn Store.put_fixities(s: Store, fixities: [OccFixity], mut o: HiOut) {
+    let sorted = fixities.to_vec()
+    sorted.sort_by(|a, b| s.names.cmp_occ(s.hi, a.occ, b.occ))
+    o.count(sorted.len().to_u32())
+    for f in sorted {
+        o.occ_name(s.hi, s.names, f.occ)
+        s.put_source_text(f.fixity.text, mut o)
+        o.int(f.fixity.prec.to_i32().to_i64())
+        o.byte(match f.fixity.dir { .Left => 0, .Right => 1, .None => 2 })
+    }
+}
+
+/// `toIfaceWarnings`
+priv fn Store.put_warnings(s: Store, l: [NewWarning], mut o: HiOut) {
+    let things = 0u32
+    let exports = 0u32
+    for w in l {
+        match w.about {
+            .Module => {
+                o.byte(0)
+                return s.put_warning(w, mut o)
+            }
+            .Thing { .. } => things += 1
+            .Export { .. } => exports += 1
+        }
+    }
+    o.byte(1)
+    o.count(things)
+    for w in l {
+        match w.about {
+            .Thing { occ } => {
+                o.occ_name(s.hi, s.names, occ)
+                s.put_warning(w, mut o)
+            }
+            _ => {}
+        }
+    }
+    o.count(exports)
+    for w in l {
+        match w.about {
+            .Export { name } => {
+                s.put_name(name, mut o)
+                s.put_warning(w, mut o)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `toIfaceWarningTxt`
+priv fn Store.put_warning(s: Store, w: NewWarning, mut o: HiOut) {
+    o.byte(if w.deprecated { 1 } else { 0 })
+    if !w.deprecated {
+        o.byte(if w.category.id == 0 { 0 } else { 1 })
+        if w.category.id != 0 { s.put_fs(w.category, mut o) }
+    }
+    s.put_source_text(w.source, mut o)
+    o.count(w.lines.len().to_u32())
+    for l in w.lines {
+        s.put_source_text(l.source, mut o)
+        s.put_fs(l.text, mut o)
+        s.put_names_of(l.names, mut o)
+    }
+}
+
+/// The instances, sorted by the names of their functions. In a safe module all of them are safe to overlap (`fixSafeInstances`).
+priv fn Store.put_insts(mut s: Store, x: NewIface, mut o: HiOut) {
+    if x.trust == 3 || x.trust == 4 { for i in x.insts { s.insts[i.id.to_u64()].safe = true } }
+    let sorted = x.insts.clone()
+    sorted.sort_by(|a, b| s.names.cmp_occ(s.hi, s.name_occ(s.insts[a.id.to_u64()].dfun_name.id), s.name_occ(s.insts[b.id.to_u64()].dfun_name.id)))
+    o.count(sorted.len().to_u32())
+    for i in sorted { s.put_inst(i, mut o) }
+}
+
+/// The instances of type families, sorted by the families' names. Those of one family stay in the order of the source.
+priv fn Store.put_fam_insts(mut s: Store, l: [FamInst], mut o: HiOut) {
+    let sorted = l.to_vec()
+    sorted.sort_by(|a, b| s.names.cmp_occ(s.hi, s.name_occ(s.fam_insts[a.id.to_u64()].family.id), s.name_occ(s.fam_insts[b.id.to_u64()].family.id)))
+    o.count(sorted.len().to_u32())
+    for i in sorted { s.put_fam_inst(i, mut o) }
+}

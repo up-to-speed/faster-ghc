@@ -1,0 +1,176 @@
+/// A compiler that stays for many modules of a project. It keeps what it has read of interface files, and each module still gives the bytes that a process of its
+/// own would give. fhc's driver runs several, each in a process (`src/drive/exact_worker.blood`).
+namespace fhc.exact.core
+
+pub struct Session {
+    s: Store
+    start: StoreStart
+    offers: Offers
+    units: Vec<SessionUnit>
+    /// The project's modules, by unit and name (`unit << 32 | name`, both strings of the store).
+    homes: Map<u64, ModId>
+    /// Whether the last module's things are still in the store.
+    used: bool
+}
+
+/// A unit of the project.
+pub struct HomeUnit {
+    pub id: str
+    /// The name of its package.
+    pub package: str
+    /// Its modules, as far as they are known, and what others can import from it. `add_iface` makes more of them known.
+    pub modules: Vec<str>
+    pub offers: Vec<PackOffer>
+    /// The ids of the units that its modules can import from.
+    pub depends: Vec<str>
+}
+
+/// `unit` is a string of the store, `visible` are places in `Offers`.
+priv struct SessionUnit { unit: u32, visible: Vec<u32> }
+
+/// A module to compile, with what is there for it.
+pub struct SessionModule {
+    /// The place of its unit, counted from 0 in the order of `add_unit`.
+    pub unit: u64
+    pub name: str
+    pub source: ModuleSource
+    /// The interface files of the project's modules that it reaches, as `add_iface` numbered them. If something reaches the module proper and something else its
+    /// `hs-boot` file, the module's own file is here, and the other one in `boots`.
+    pub reached: Vec<u32>
+    pub boots: Vec<u32>
+    /// The interface file of its own `hs-boot` file. Empty if it has none.
+    pub self_boot: Vec<u8>
+}
+
+/// Why there is no session.
+pub struct NoSession { pub why: str }
+
+/// Starts with the installed packages: `image` is what `Store.initial` reads, and `packs` says where in `bytes` the packs are and how long.
+pub fn Session.new(move image: Vec<u8>, move bytes: Vec<u8>, packs: [(u64, u64)]) -> Session fails { NoSession } {
+    let s = Store.initial(move image) catch { fhc.exact.BadDump { at, why } => fail NoSession { why: "the image of GHC's own names is damaged at byte $at: $why" } }
+    s.hi.bytes = move bytes
+    let offers = Offers.new()
+    let why = s.add_packs(packs, mut offers)
+    if why != "" { fail NoSession { why } }
+    let start = s.start_of_all()
+    Session { s: move s, start: move start, offers: move offers, units: [], homes: Map.new(), used: false }
+}
+
+/// Adds a unit of the project. Those that it depends on come first.
+pub fn Session.add_unit(mut c: Session, u: HomeUnit) {
+    c.tidy()
+    let unit = c.s.intern(u.id).id
+    for name in u.modules {
+        let text = c.s.intern(name).id
+        c.homes.insert(unit.to_u64() << 32 | text.to_u64(), ModId { id: c.s.names.module_id(unit, text) })
+    }
+    let visible: Vec<u32> = []
+    for d in u.depends {
+        let id = c.s.intern(d).id
+        if c.offers.unit(id) is .Some(place) { visible.push(place) }
+    }
+    c.units.push(SessionUnit { unit, visible: move visible })
+    c.s.add_home_offers(mut c.offers, unit, u)
+}
+
+/// Adds the interface file of a module of the project. `unit` is the place of its unit.
+pub fn Session.add_iface(mut c: Session, unit: u64, name: str, bytes: [u8]) -> u32 {
+    c.tidy()
+    let text = c.s.intern(name).id
+    let m = ModId { id: c.s.names.module_id(c.units[unit].unit, text) }
+    c.homes.insert(c.units[unit].unit.to_u64() << 32 | text.to_u64(), m)
+    c.s.add_iface_file(m, bytes)
+}
+
+/// Compiles a module. `early` gets it once its interface is there, before the code generator makes the object file.
+pub fn Session.compile(mut c: Session, m: SessionModule, move text: Vec<u8>, early: |CompiledModule| -> ()) -> CompiledModule needs { SpliceHost, std.sys.Fs } fails { NotCompiled } {
+    c.tidy()
+    c.s.keep()
+    c.used = true
+    for file in m.reached { c.s.use_iface_file(file) }
+    for file in m.boots { c.s.offer_boot_file(file) }
+    if m.self_boot.len() > 0 {
+        let name = c.s.intern(m.name).id
+        let _ = c.s.add_self_boot(ModId { id: c.s.names.module_id(c.units[m.unit].unit, name) }, m.self_boot)
+    }
+    let started = start_module(mut c.s, m.source, move text)?
+    c.find_imports(mut started, c.units[m.unit])
+    let made = try started.finish_early(early, { module_, x => c.package_shown(c.units[m.unit], module_, x) })
+    c.s = started.store()
+    made?
+}
+
+/// How messages name the package of a module of another unit. Nothing if the module's name alone will do, which is so if it is the only one with its name that
+/// `unit` can import (`mkQualModule`).
+priv fn Session.package_shown(c: Session, unit: SessionUnit, m: ModId, x: fhc.exact.ModuleName) -> Option<Str> {
+    let known = false
+    for place in unit.visible {
+        let .Some(found) = c.offers.module_(place, x.name) else { continue }
+        if found != m {
+            known = false
+            break
+        }
+        known = true
+    }
+    if known { return .None }
+    let title = c.offers.title_of(x.unit)
+    .Some(Str { id: if title == 0 { x.unit } else { title } })
+}
+
+/// What a tool can ask about the next module: to note when it reads parts of interface files, and to crash at the note `stop_at` or where the unique number
+/// `stop_number` is taken.
+@derive(Copy)
+pub struct SessionTrace { pub on: bool = false, pub stop_at: u64 = 0, pub stop_number: u64 = 0 }
+
+pub fn Session.trace(mut c: Session, t: SessionTrace) {
+    c.tidy()
+    c.s.hi.tracing = t.on
+    c.s.hi.stop_at = t.stop_at
+    c.s.uniques.stop_at = t.stop_number
+}
+
+/// The notes about the last module
+pub fn Session.events(mut c: Session) -> Vec<str> { if c.s.hi.tracing { c.s.shown_events() } else { [] } }
+
+/// Makes the store ready for the next module, if that hasn't happened. A process that waits for its next module can call this meanwhile.
+pub fn Session.tidy(mut c: Session) {
+    if c.used { c.start.renew(mut c.s) }
+    c.used = false
+}
+
+/// Says where the module's imports are (`findImportedModule`). What isn't found is left out, and then the renamer stops there.
+priv fn Session.find_imports(mut c: Session, mut m: StartedModule, unit: SessionUnit) {
+    let imports = m.front.tc.s.hs.module(m.front.tree).imports
+    for i in 0..imports.len {
+        let x = m.front.tc.s.hs.import_decl(m.front.tc.s.hs.at(imports, i))
+        let package = if x.package is .Raw { name, .. } { name } else { Str {} }
+        c.find_import(mut m.front.tc, unit, package, x.name.s)
+    }
+    let prelude = m.front.tc.s.intern("Prelude")
+    c.find_import(mut m.front.tc, unit, Str {}, prelude)
+}
+
+/// An import can name its package, or say `"this"` for the unit's own modules. Without that the unit's own come first.
+priv fn Session.find_import(c: Session, mut tc: Tc, unit: SessionUnit, package: Str, name: Str) {
+    let this = package.id != 0 && tc.s.names.text_of(package.id) == b"this"
+    if package.id == 0 || this {
+        // `GHC.Prim` has no file, not even for the package that it belongs to (`findInstalledHomeModule`).
+        let prim = tc.s.hi.prim_module
+        let x = tc.s.names.modules[prim.id.to_u64()]
+        let home: Option<ModId> = if x.unit == unit.unit && x.name == name.id { .Some(prim) } else { c.homes.get_cloned(unit.unit.to_u64() << 32 | name.id.to_u64()) }
+        if home is .Some(m) {
+            let means: PkgQual = if this { .This { unit: Str { id: unit.unit } } } else { .None }
+            tc.rn.finder.add(package, name, FoundImport { module_: m, package: means })
+            return
+        }
+    }
+    let found: Option<FoundImport> = .None
+    for place in unit.visible {
+        if package.id != 0 && c.offers.package(place) != package.id { continue }
+        let .Some(m) = c.offers.module_(place, name.id) else { continue }
+        // Several units may offer the same module, but not different ones.
+        if found is .Some(old) && old.module_ != m { return }
+        found = .Some(FoundImport { module_: m, package: if package.id == 0 { .None } else { .Other { unit: Str { id: c.offers.unit_name(place) } } } })
+    }
+    if found is .Some(x) { tc.rn.finder.add(package, name, x) }
+}

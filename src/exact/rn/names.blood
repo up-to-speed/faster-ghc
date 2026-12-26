@@ -1,0 +1,344 @@
+/// The names that a module declares at top level.
+///
+/// Ported from GHC.Rename.Names (`extendGlobalRdrEnvRn`, `getLocalNonValBinders`), GHC.Hs.Utils (binders of declarations) and
+/// GHC.Types.Name.Reader (`mkLocalFieldGREs`).
+namespace fhc.exact.core
+
+// ---- Making the environment larger ----
+
+/// `extendGlobalRdrEnvRn`: adds things that this module declares, with the fixities declared beside them.
+pub fn Tc.extend_global_rdr_env_rn(mut tc: Tc, new: [Gre], fixities: MiniFix) fails { Stop } {
+    let in_quote = tc.in_bracket()
+    if in_quote {
+        // What a quote declares hides local names and those of the module.
+        for g in new { tc.lcl.rdr.env = tc.s.maps.delete(tc.lcl.rdr.env, tc.occ_of(tc.gre(g).name).key()) }
+        tc.shadow_names(false, new)
+    }
+    let note_level = in_quote || tc.has_levels()
+    for g in new {
+        let x = tc.gre(g)
+        let occ = tc.occ_of(x.name)
+        for old in tc.lookup_gre_occ(occ, WhichGres.fos(.Both)) {
+            if tc.gre(old).local && tc.gre_clashes_with(g, old) { fail tc.err_at(tc.span_of(x.name), "TcRnDuplicateDecls") }
+        }
+        tc.extend_global_rdr_env(g)
+        if x.parent.id != 0 { tc.rn.children.push(RnChild { name: x.name, parent: x.parent }) }
+        if note_level { tc.lcl.th_bndrs = tc.s.maps.insert(tc.lcl.th_bndrs, tc.unique_of(x.name), tc.th_level(tc.lcl.stage) * 2 + 1) }
+        if !fixities.map.is_empty() {
+            let text = tc.env_text(occ)
+            let at = tc.s.maps.get(fixities.map, text.id.to_u64())
+            if at != 0 { tc.extend_fixity_env(x.name, tc.rn.fixities[at.to_u64()].fixity) }
+        }
+    }
+}
+
+// ---- What a declaration binds ----
+
+/// `LConsWithFields`: the constructors of a data type, and their fields.
+struct ConBinders {
+    cons: Vec<ConBinder>
+    /// Fields with the same label are the same one. GHC numbers them from the last to the first within a constructor.
+    fields: Vec<FieldOcc>
+    /// The numbers of the constructors' fields.
+    numbers: Vec<u32>
+}
+
+/// A constructor, with the place of its declaration.
+@derive(Copy)
+struct ConBinder { con: LId, shape: ConShape, first: u32, len: u32 }
+
+@derive(Copy)
+enum ConShape { Positional, Nullary, Fields }
+
+/// `hsDataDefnBinders`, `hsConDeclsBinders`
+fn Tc.con_binders(tc: Tc, defn: HsDataDefn) -> ConBinders {
+    let out = ConBinders { cons: [], fields: [], numbers: [] }
+    let known: Map<u64, u32> = Map.new()
+    match tc.s.hs.data_defn(defn).cons {
+        .Data { cons, .. } => for i in 0..cons.len { tc.add_con_binders(tc.s.hs.at(cons, i), mut known, mut out) }
+        .New { con } => tc.add_con_binders(con, mut known, mut out)
+    }
+    out
+}
+
+fn Tc.add_con_binders(tc: Tc, con: ConDecl, mut known: Map<u64, u32>, mut out: ConBinders) {
+    let span = tc.s.hs.con_decl_span(con)
+    match tc.s.hs.con_decl(con) {
+        .H98 { d } => {
+            let x = tc.s.hs.h98_con_decl(d)
+            tc.add_con_binder(x.args, mut known, mut out)
+            let b = out.cons[out.cons.len() - 1]
+            out.cons[out.cons.len() - 1] = ConBinder { con: LId.of(x.name.id, span), ..b }
+        }
+        .Gadt { d } => {
+            let x = tc.s.hs.gadt_con_decl(d)
+            tc.add_con_binder(x.args, mut known, mut out)
+            let b = out.cons.pop() ?? ConBinder { con: LId {}, shape: .Nullary, first: 0, len: 0 }
+            for i in 0..x.names.len { out.cons.push(ConBinder { con: LId.of(tc.s.hs.at(x.names, i).id, span), ..b }) }
+        }
+        .Missing => {}
+    }
+}
+
+/// Adds a constructor without a name (`get_flds_h98`, `get_flds_gadt`).
+fn Tc.add_con_binder(tc: Tc, args: ConDeclArgs, mut known: Map<u64, u32>, mut out: ConBinders) {
+    let first = out.numbers.len().to_u32()
+    match args {
+        .Prefix { args } => out.cons.push(ConBinder { con: LId {}, shape: if args.len == 0 { .Nullary } else { .Positional }, first, len: 0 })
+        .Infix { .. } => out.cons.push(ConBinder { con: LId {}, shape: .Positional, first, len: 0 })
+        .Rec { fields } => {
+            let all: Vec<FieldOcc> = []
+            for i in 0..fields.len {
+                let names = tc.s.hs.con_decl_field(tc.s.hs.at(fields, i)).names
+                for j in 0..names.len { all.push(tc.s.hs.at(names, j)) }
+            }
+            for _ in all { out.numbers.push(0) }
+            let i = all.len()
+            while i > 0 {
+                i -= 1
+                let key = tc.rdr_key(all[i].label)
+                let number = known.get(key) ?? {
+                    let next = out.fields.len().to_u32()
+                    out.fields.push(all[i])
+                    known.insert(key, next)
+                    next
+                }
+                out.numbers[first.to_u64() + i] = number
+            }
+            out.cons.push(ConBinder { con: LId {}, shape: if all.len() == 0 { .Nullary } else { .Fields }, first, len: all.len().to_u32() })
+        }
+    }
+}
+
+/// `hsForeignDeclsBinders`: the imported ones, with the places of their declarations.
+fn Tc.foreign_binders(tc: Tc, decls: Seq<ForeignDecl>) -> Vec<LId> {
+    let out: Vec<LId> = []
+    for i in 0..decls.len {
+        let d = tc.s.hs.at(decls, i)
+        if tc.s.hs.foreign_decl(d) is .Import { name, .. } { out.push(LId.of(name.id, tc.s.hs.foreign_decl_span(d))) }
+    }
+    out
+}
+
+// ---- Declaring them ----
+
+/// `getLocalNonValBinders`: declares everything but values. Gives the names back.
+pub fn Tc.get_local_non_val_binders(mut tc: Tc, fixities: MiniFix, g: HsGroupData) -> NameSet fails { Stop } {
+    let found: Vec<Gre> = []
+    for i in 0..g.tycls.len {
+        let tycls = tc.s.hs.ty_cl_group(tc.s.hs.at(g.tycls, i)).tycls
+        for j in 0..tycls.len { tc.declare_ty_cl(tc.s.hs.at(tycls, j), mut found)? }
+    }
+    tc.extend_global_rdr_env_rn(found[..], fixities)?
+    let more: Vec<Gre> = []
+    for i in 0..g.tycls.len {
+        let insts = tc.s.hs.ty_cl_group(tc.s.hs.at(g.tycls, i)).insts
+        for j in 0..insts.len { tc.declare_inst(tc.s.hs.at(insts, j), mut more)? }
+    }
+    let vals: Vec<LId> = []
+    if tc.gbl.is_boot {
+        let sigs = tc.sigs_of(g.vals)
+        for i in 0..sigs.len {
+            let sig = tc.s.hs.at(sigs, i)
+            if tc.s.hs.sig(sig) is .Type { names, .. } { for j in 0..names.len { vals.push(LId.of(tc.s.hs.at(names, j).id, tc.s.hs.sig_span(sig))) } }
+        }
+    } else { vals = tc.foreign_binders(g.foreigns) }
+    for l in vals {
+        let n = tc.new_top_src_binder(l)?
+        more.push(tc.mk_local_gre(.Vanilla, NameId {}, n))
+    }
+    tc.extend_global_rdr_env_rn(more[..], fixities)?
+    let names = NameSet {}
+    for x in found { names = tc.add_to_name_set(names, tc.gre(x).name) }
+    for x in more { names = tc.add_to_name_set(names, tc.gre(x).name) }
+    names
+}
+
+/// `new_tc` with `hsLTyClDeclBinders`: a type or class and what belongs to it.
+fn Tc.declare_ty_cl(mut tc: Tc, d: TyClDecl, mut out: Vec<Gre>) fails { Stop } {
+    let span = tc.s.hs.ty_cl_decl_span(d)
+    match tc.s.hs.ty_cl_decl(d) {
+        .Fam { d } => {
+            let x = tc.s.hs.family_decl(d)
+            let n = tc.new_top_src_binder(LId.of(x.name.id, span))?
+            out.push(tc.mk_local_gre(.TyCon { flavour: family_flavour(x.info, false) }, NameId {}, n))
+        }
+        .Syn { d } => {
+            let n = tc.new_top_src_binder(LId.of(tc.s.hs.syn_decl(d).name.id, span))?
+            out.push(tc.mk_local_gre(.TyCon { flavour: .TypeSynonym }, NameId {}, n))
+        }
+        .Class { d } => {
+            let x = tc.s.hs.class_decl(d)
+            let cls = tc.new_top_src_binder(LId.of(x.name.id, span))?
+            out.push(tc.mk_local_gre(.TyCon { flavour: .Class }, NameId {}, cls))
+            for i in 0..x.ats.len {
+                let at = tc.s.hs.at(x.ats, i)
+                let fam = tc.s.hs.family_decl(at)
+                let n = tc.new_top_src_binder(LId.of(fam.name.id, tc.s.hs.family_decl_span(at)))?
+                out.push(tc.mk_local_gre(.TyCon { flavour: family_flavour(fam.info, true) }, cls, n))
+            }
+            for i in 0..x.sigs.len {
+                let sig = tc.s.hs.at(x.sigs, i)
+                if tc.s.hs.sig(sig) is .ClassOp { is_default: false, names, .. } {
+                    for j in 0..names.len {
+                        let n = tc.new_top_src_binder(LId.of(tc.s.hs.at(names, j).id, tc.s.hs.sig_span(sig)))?
+                        out.push(tc.mk_local_gre(.Vanilla, cls, n))
+                    }
+                }
+            }
+        }
+        .Data { d } => {
+            let x = tc.s.hs.data_decl(d)
+            let n = tc.new_top_src_binder(LId.of(x.name.id, span))?
+            let flavour: TyConFlavour = if tc.s.hs.data_defn(x.defn).cons is .New { .. } { .Newtype } else { .Data }
+            out.push(tc.mk_local_gre(.TyCon { flavour }, NameId {}, n))
+            tc.declare_cons(n, tc.con_binders(x.defn), mut out)?
+        }
+        .Missing => {}
+    }
+}
+
+/// `familyInfoTyConFlavour`
+fn family_flavour(info: FamilyInfo, assoc: bool) -> TyConFlavour {
+    match info {
+        .Data => .OpenFamily { data: true, assoc }
+        .OpenType => .OpenFamily { data: false, assoc }
+        .ClosedType { .. } => .ClosedTypeFamily
+    }
+}
+
+/// The constructors and fields of a type or data family.
+fn Tc.declare_cons(mut tc: Tc, parent: NameId, x: ConBinders, mut out: Vec<Gre>) fails { Stop } {
+    let names: Vec<NameId> = []
+    for c in x.cons { names.push(tc.new_top_src_binder(c.con)?) }
+    let fields: Vec<u32> = []
+    for f in x.fields { fields.push(tc.new_record_field_label(names[0], f)?) }
+    // `add_dup_fld_errs`
+    for c in x.cons {
+        if c.len < 2 { continue }
+        let numbers: Vec<u64> = []
+        for i in c.first..c.first + c.len { numbers.push(x.numbers[i.to_u64()].to_u64()) }
+        if has_repeats(mut numbers) { fail tc.err_at(c.con.span, "TcRnDuplicateFieldName") }
+    }
+    for i in 0..x.cons.len() {
+        let c = x.cons[i]
+        let info: ConInfo = match c.shape {
+            .Positional => .Positional
+            .Nullary => .Nullary
+            .Fields => {
+                let words: Vec<u32> = []
+                for j in c.first..c.first + c.len { words.push(fields[x.numbers[j.to_u64()].to_u64()]) }
+                .Fields { fields: tc.s.add_words(words[..]) }
+            }
+        }
+        out.push(tc.mk_local_gre(.ConLike { info }, parent, names[i]))
+    }
+    // `mkLocalFieldGREs`: the constructors that have each field.
+    let having: Vec<Vec<ConLikeName>> = []
+    for _ in fields { having.push([]) }
+    for i in 0..x.cons.len() {
+        let c = x.cons[i]
+        for j in c.first..c.first + c.len { having[x.numbers[j.to_u64()].to_u64()].push(ConLikeName { name: names[i], is_patsyn: false }) }
+    }
+    tc.declare_fields(parent, fields, having, mut out)
+}
+
+/// `mkLocalFieldGREs`: entries for the fields, in the order of their selectors' unique numbers. `having` are the constructors with each field.
+fn Tc.declare_fields(mut tc: Tc, parent: NameId, fields: Vec<u32>, having: Vec<Vec<ConLikeName>>, mut out: Vec<Gre>) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..fields.len() { order.push((tc.unique_of(tc.s.fields[fields[i].to_u64()].selector), i)) }
+    order.sort_by_key(|x: (u64, u64)| x.0)
+    for (_, i) in order {
+        let cons = having[i].clone()
+        cons.sort_by_key(|c: ConLikeName| tc.s.names.names[c.name.id.to_u64()].unique)
+        let info: GreInfo = .RecField { field: fields[i], cons: tc.s.hs.list(cons[..]) }
+        out.push(tc.mk_local_gre(info, parent, tc.s.fields[fields[i].to_u64()].selector))
+    }
+}
+
+/// `newRecordFieldLabel`: a field of a type or pattern synonym whose first constructor is `con`. Gives its place in `Store.fields`.
+fn Tc.new_record_field_label(mut tc: Tc, con: NameId, f: FieldOcc) -> u32 fails { Stop } {
+    let rdr = tc.s.hs.rdr(f.label)
+    let r = if rdr is .Exact { .. } { f.label } else {
+        // `varToRecFieldOcc`
+        let occ = tc.s.field_occ(tc.occ_of(con).text, tc.env_text(tc.occ_of_rdr(rdr)))
+        tc.mk_rdr_unqual(occ)
+    }
+    let selector = tc.new_top_src_binder(LId.of(r.idp(), f.span))?
+    let field = Field { selector, label: tc.s.field_label(selector), duplicate_records: tc.xopt(.DuplicateRecordFields), has_selector: tc.xopt(.FieldSelectors) }
+    tc.s.fields.push(field)
+    (tc.s.fields.len() - 1).to_u32()
+}
+
+/// `new_assoc`: the constructors of data instances.
+fn Tc.declare_inst(mut tc: Tc, d: InstDecl, mut out: Vec<Gre>) fails { Stop } {
+    match tc.s.hs.inst_decl(d) {
+        .DataFam { d } => tc.declare_data_inst(NameId {}, d, mut out)?
+        .Class { d } => {
+            let x = tc.s.hs.cls_inst_decl(d)
+            // `getLHsInstDeclClass_maybe`. Looking up the class can read the interface file that says whether it is deprecated, so do it for every instance.
+            let head = tc.s.hs.hs_ty_get_app_head(tc.s.hs.inst_decl_head(x.ty))
+            if head.id.is_none() { return }
+            let outer = tc.enter(head.span)
+            let cls = tc.lookup_global_occ_rn_maybe(.SameNameSpace, tc.s.hs.rdr(head.id.rdr()))?
+            tc.leave(outer)
+            if cls.name.id == 0 { return }
+            for i in 0..x.data_fams.len { tc.declare_data_inst(cls.name, tc.s.hs.at(x.data_fams, i), mut out)? }
+        }
+        _ => {}
+    }
+}
+
+/// `new_di`
+fn Tc.declare_data_inst(mut tc: Tc, cls: NameId, d: DataFamInst, mut out: Vec<Gre>) fails { Stop } {
+    let x = tc.s.hs.data_fam_inst(d)
+    let family = tc.lookup_fam_inst_name(cls, x.tycon)?
+    tc.declare_cons(family.id.name(), tc.con_binders(x.defn), mut out)?
+}
+
+/// `extendPatSynEnv`: declares the pattern synonyms among a module's bindings. Gives their names and those of their fields back.
+pub fn Tc.extend_pat_syn_env(mut tc: Tc, binds: HsValBinds, fixities: MiniFix) -> Vec<NameId> fails { Stop } {
+    let all: Seq<HsBind> = match tc.s.hs.val_binds(binds) { .Parsed { binds, .. } => binds, _ => Seq {} }
+    // GHC goes from the last to the first (`foldrM`).
+    let found: Vec<PatSynNames> = []
+    let i = all.len
+    while i > 0 {
+        i -= 1
+        let b = tc.s.hs.at(all, i)
+        if tc.s.hs.bind(b) is .PatSyn { bind } {
+            let x = tc.s.hs.pat_syn_bind(bind)
+            let name = tc.new_top_src_binder(LId.of(x.name.id, tc.s.hs.bind_span(b)))?
+            let words: Vec<u32> = []
+            let arity = match x.args {
+                .Prefix { vars } => vars.len
+                .Infix { .. } => 2
+                .Rec { fields } => {
+                    for j in 0..fields.len { words.push(tc.new_record_field_label(name, tc.s.hs.pat_syn_field(tc.s.hs.at(fields, j)).field)?) }
+                    fields.len
+                }
+            }
+            found.push(PatSynNames { name, arity, fields: tc.s.add_words(words[..]) })
+        }
+    }
+    let gres: Vec<Gre> = []
+    let names: Vec<NameId> = []
+    let fields: Vec<u32> = []
+    let having: Vec<Vec<ConLikeName>> = []
+    while found.len() > 0 {
+        let x = found.pop() ?? break
+        names.push(x.name)
+        gres.push(tc.mk_local_gre(.ConLike { info: ConInfo.of(x.arity, x.fields) }, NameId {}, x.name))
+        for j in x.fields.from..x.fields.from + x.fields.len {
+            let f = tc.s.words[j.to_u64()]
+            names.push(tc.s.fields[f.to_u64()].selector)
+            fields.push(f)
+            having.push([ConLikeName { name: x.name, is_patsyn: true }])
+        }
+    }
+    tc.declare_fields(NameId {}, fields, having, mut gres)
+    tc.extend_global_rdr_env_rn(gres[..], fixities)?
+    names
+}
+
+@derive(Copy)
+struct PatSynNames { name: NameId, arity: u32, fields: fhc.exact.List }

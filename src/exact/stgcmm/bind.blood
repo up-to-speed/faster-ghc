@@ -1,0 +1,535 @@
+/// Bindings: static closures, closures and constructors on the heap, and the code of closures.
+///
+/// Ported from GHC.StgToCmm.{Bind, DataCon}. Left out: profiling, ticky counters, checks of tag inference, standard thunks for
+/// applications (`stg_ap_n_upd`), which GHC 9.8 makes only with `-ticky-ap-thunk`.
+namespace fhc.exact.stgcmm
+
+/// A closure whose code is still to be made (`forkClosureBody (closureCodeBody ..)`).
+@derive(Copy)
+struct Waiting {
+    cl: ClosureInfo
+    /// Parameters, a range of `Module.words`; none for a thunk.
+    params: fhc.exact.List
+    /// Index into `Module.exprs`.
+    body: u32
+    /// A range of `Gen.waiting_fvs`.
+    free: fhc.exact.List
+    supply: fhc.exact.Supply
+    /// Where its procedures go (`Gen.new_tops`).
+    tops: u64
+}
+
+/// A free variable, what is known about it, and where it is in the closure.
+@derive(Copy)
+struct FreeVar { var: u32, lf: fhc.exact.stg.LfInfo, offset: i64 }
+
+// ---- Static closures ----
+
+/// `cgTopRhs`: what is known about the variable. The code comes from `top_rhs`.
+fn Gen.top_info(mut c: Gen, item: fhc.exact.stg.BindItem) -> Info {
+    match item.rhs {
+        .Closure { free, update, params, .. } => {
+            if free.len != 0 { c.refuse("a top-level closure with free variables") }
+            let lf = c.closure_lf_info(item.var, true, false, update, params)
+            c.static_closure(item.var, lf)
+        }
+        .Con { con, args } => {
+            if c.precomputed_con(con, args) is .Some(info) { return info }
+            c.static_closure(item.var, .Con { con })
+        }
+    }
+}
+
+/// `litIdInfo` with the variable's own closure
+fn Gen.static_closure(mut c: Gen, var: u32, lf: fhc.exact.stg.LfInfo) -> Info {
+    let v = c.program.vars[var.to_u64()]
+    let label = c.closure_label(v.name, v.caf)
+    static_info(label, lf, c.tag_of(lf))
+}
+
+/// The rest of `cgTopRhs`. `info` is what `top_info` gave.
+fn Gen.top_rhs(mut c: Gen, item: fhc.exact.stg.BindItem, rec: bool, info: Info) {
+    let v = c.program.vars[item.var.to_u64()]
+    let label = c.closure_label(v.name, v.caf)
+    match item.rhs {
+        .Closure { params, body, .. } => {
+            if params.len == 0 {
+                if c.program.exprs[body.to_u64()] is .App { fun, args } {
+                    if args.len == 0 && !rec {
+                        c.static_indirection(label, fun)
+                        return
+                    }
+                    let name = c.program.vars[fun.to_u64()].name
+                    if args.len == 1 && name != 0 && (name == c.facts.unpack || name == c.facts.unpack_utf8) {
+                        c.static_string_thunk(label, name == c.facts.unpack_utf8, c.program.args[args.from.to_u64()])
+                        return
+                    }
+                }
+            }
+            let cl = c.closure_info(true, item.var, info.lf, 0, 0)
+            c.wait(cl, params, body, fhc.exact.List {})
+        }
+        .Con { con, args } => {
+            // One that shares a closure needs none of its own, unless others can see it.
+            if c.precomputed_con(con, args) is .Some(_) {
+                if !c.names.names[v.name.to_u64()].is_external() { return }
+            }
+            c.static_con(label, con, args)
+        }
+    }
+}
+
+/// `x = y` at top level: an indirection.
+fn Gen.static_indirection(mut c: Gen, label: fhc.exact.cmm.Label, to: u32) {
+    let info = c.info(to)
+    let target = c.static_lit(c.amode(info))
+    let rep = c.rep(.Heap { static_: true, ptrs: 1, nonptrs: 0, kind: .IndStatic })
+    let table = fhc.exact.cmm.InfoTable { label: c.labels.rts(mut c.names, "stg_IND_STATIC", .Info), rep }
+    let payload = c.lits([target])
+    c.emit_static_closure(label, table, payload, fhc.exact.List {})
+}
+
+/// `x = unpackCString# "..."#` at top level: a thunk that the runtime system has the code of.
+fn Gen.static_string_thunk(mut c: Gen, label: fhc.exact.cmm.Label, utf8: bool, arg: fhc.exact.stg.Arg) {
+    let string = c.static_lit(c.arg_amode(arg))
+    let rep = c.rep(.Heap { static_: true, ptrs: 0, nonptrs: 1, kind: .Thunk })
+    let table = fhc.exact.cmm.InfoTable { label: c.labels.of(.Rts { label: if utf8 { .UnpackCStringUtf8Info } else { .UnpackCStringInfo } }), rep }
+    let extra = c.lits([string])
+    c.emit_static_closure(label, table, fhc.exact.List {}, extra)
+}
+
+/// The literal that an expression is.
+fn Gen.static_lit(mut c: Gen, e: u32) -> fhc.exact.cmm.Lit {
+    if c.g.at(e) is .Lit { lit } {
+        c.look_now(c.g.ask_of(lit))
+        return lit
+    }
+    c.refuse("a static closure that refers to something that isn't static")
+    .HighStackMark
+}
+
+fn Gen.lits(mut c: Gen, items: [fhc.exact.cmm.Lit]) -> fhc.exact.List {
+    let from = c.g.lits.len()
+    for l in items { c.g.lits.push(l) }
+    list_since(from, c.g.lits.len())
+}
+
+/// `emitDataCon`, and other static closures
+fn Gen.emit_static_closure(mut c: Gen, label: fhc.exact.cmm.Label, info: fhc.exact.cmm.InfoTable, payload: fhc.exact.List, extra: fhc.exact.List) {
+    c.emit_decl(.Data { section: fhc.exact.cmm.Section { kind: .Data, label }, statics: .Closure { label, info, payload, extra } })
+}
+
+/// `gen_code` of `cgTopRhsCon`
+fn Gen.static_con(mut c: Gen, label: fhc.exact.cmm.Label, con: u32, args: fhc.exact.List) {
+    let l = lay_out(.Std, c.reps_of(args), true)
+    let table = c.con_info_table(con, true, l.pointers, l.words - l.pointers)
+    let items: Vec<fhc.exact.cmm.Lit> = []
+    for f in l.fields {
+        if f.padding == 0 {
+            items.push(c.static_lit(c.arg_amode(c.program.args[args.from.to_u64() + f.thing.to_u64()])))
+            continue
+        }
+        // `fix_padding`: pieces for which there is a width.
+        let left = f.padding
+        while left > 0 {
+            let piece = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1i64 }
+            let width: fhc.exact.cmm.Width = if piece == 8 { .W64 } else if piece == 4 { .W32 } else if piece == 2 { .W16 } else { .W8 }
+            items.push(.Int { value: fhc.exact.Int {}, width })
+            left -= piece
+        }
+    }
+    let payload = c.lits(items)
+    c.emit_static_closure(label, table, payload, fhc.exact.List {})
+}
+
+/// The reps of arguments, a range of `Module.args`.
+fn Gen.reps_of(c: Gen, args: fhc.exact.List) -> Vec<fhc.exact.stg.Rep> {
+    let reps: Vec<fhc.exact.stg.Rep> = []
+    for i in args.from..args.from + args.len { reps.push(c.rep_of_arg(c.program.args[i.to_u64()])) }
+    reps
+}
+
+/// `precomputedStaticConInfo_maybe`: a closure that exists already, for constructors without fields and small numbers and
+/// characters.
+fn Gen.precomputed_con(mut c: Gen, con: u32, args: fhc.exact.List) -> Option<Info> {
+    let d = c.program.cons[con.to_u64()]
+    let lf: fhc.exact.stg.LfInfo = .Con { con }
+    let tag = c.tag_for_con(con)
+    if args.len == 0 && d.arity == 0 {
+        let label = c.closure_label(d.name, false)
+        return .Some(static_info(label, lf, tag))
+    }
+    if args.len != 1 { return .None }
+    let first = 0i64
+    let value = fhc.exact.Int {}
+    let table = ""
+    if c.program.args[args.from.to_u64()] is .Lit { lit } {
+        if d.name == c.facts.int_con {
+            if lit is .Number { kind: .Int, value: n } {
+                value = n
+                first = -16
+                table = "stg_INTLIKE"
+            }
+        } else if d.name == c.facts.char_con {
+            if lit is .Char { value: n } {
+                value = fhc.exact.Int.of_u64(n.to_u64())
+                table = "stg_CHARLIKE"
+            }
+        }
+    }
+    if table == "" || !value.fits_i64() || value.to_i64() < first || value.to_i64() > 255 { return .None }
+    let label = c.cmm_label(table, .Closure)
+    .Some(static_info(label, lf, (value.to_i64() - first) * 16 + tag))
+}
+
+// ---- Bindings inside expressions ----
+
+/// How to allocate what a variable is bound to, after all variables of the group are known.
+@derive(Copy)
+enum Plan {
+    /// It exists already.
+    Nothing
+    Con { con: u32, args: fhc.exact.List }
+    /// A selector thunk: the variable it selects from.
+    Selector { from: u32 }
+    /// `free`: the free variables, a range of `Module.words`.
+    Closure { free: fhc.exact.List, params: fhc.exact.List, body: u32 }
+}
+
+@derive(Copy)
+struct Planned { var: u32, lf: fhc.exact.stg.LfInfo, reg: fhc.exact.cmm.LocalReg, plan: Plan }
+
+/// `cgBind`
+fn Gen.bind_group(mut c: Gen, bind: u32) {
+    let b = c.program.binds[bind.to_u64()]
+    let first = b.items.from.to_u64()
+    if !b.rec {
+        let item = c.program.rhss[first]
+        let (info, plan) = c.plan_rhs(item)
+        c.bind(item.var, info)
+        c.allocate(plan)
+        return
+    }
+    let plans: Vec<Planned> = []
+    let infos: Vec<Info> = []
+    for i in first..first + b.items.len.to_u64() {
+        let (info, plan) = c.plan_rhs(c.program.rhss[i])
+        infos.push(info)
+        plans.push(plan)
+    }
+    for i in 0..plans.len() { c.bind(c.program.rhss[first + i].var, infos[i]) }
+    // First all registers get their addresses, then the closures are filled in.
+    let before = c.start()
+    let inits: Vec<Code> = []
+    for p in plans { inits.push(c.fill(p)) }
+    let body = c.finish(before)
+    for i in inits { c.append(i) }
+    c.append(body)
+}
+
+/// `cgRhs`, up to what is known about the variable
+fn Gen.plan_rhs(mut c: Gen, item: fhc.exact.stg.BindItem) -> (Info, Planned) {
+    match item.rhs {
+        .Con { con, args } => c.plan_con(item.var, con, args)
+        .Closure { free, update, params, body } => {
+            if c.selector(item.var, free, update, params, body) is .Some((lf, from)) { return c.planned(item.var, lf, .Selector { from }) }
+            let any = false
+            for i in free.from..free.from + free.len { if !c.is_void(c.program.words[i.to_u64()]) { any = true } }
+            let lf = c.closure_lf_info(item.var, false, any, update, params)
+            c.planned(item.var, lf, .Closure { free, params, body })
+        }
+    }
+}
+
+/// `buildDynCon`, up to what is known about the variable
+fn Gen.plan_con(mut c: Gen, var: u32, con: u32, args: fhc.exact.List) -> (Info, Planned) {
+    if c.precomputed_con(con, args) is .Some(info) {
+        let none = fhc.exact.cmm.LocalReg { unique: 0, type_: fhc.exact.cmm.gc_word() }
+        return (info, Planned { var, lf: info.lf, reg: none, plan: .Nothing })
+    }
+    c.planned(var, .Con { con }, .Con { con, args })
+}
+
+/// `rhsIdInfo`
+fn Gen.planned(mut c: Gen, var: u32, lf: fhc.exact.stg.LfInfo, plan: Plan) -> (Info, Planned) {
+    let reg = c.temp(fhc.exact.cmm.gc_word())
+    (Info { lf, at: .Reg { reg } }, Planned { var, lf, reg, plan })
+}
+
+/// The special case of `mkRhsClosure` for thunks that select a field: `case x of K a b -> b`. The result is the closure's form and `x`.
+fn Gen.selector(c: Gen, var: u32, free: fhc.exact.List, update: fhc.exact.stg.Update, params: fhc.exact.List, body: u32) -> Option<(fhc.exact.stg.LfInfo, u32)> {
+    if params.len != 0 { return .None }
+    let from = 0u32
+    for i in free.from..free.from + free.len {
+        let v = c.program.words[i.to_u64()]
+        if c.is_void(v) { continue }
+        if from != 0 { return .None }
+        from = v
+    }
+    if from == 0 { return .None }
+    if c.program.exprs[body.to_u64()] is .Case { scrut, type_: .Alg { .. }, alts, .. } {
+        if alts.len != 1 { return .None }
+        let alt = c.program.alts[alts.from.to_u64()]
+        if !(alt.con is .Data { .. }) { return .None }
+        if c.program.exprs[scrut.to_u64()] is .App { fun, args } {
+            if args.len != 0 || !c.same_var(fun, from) { return .None }
+            if c.program.exprs[alt.body.to_u64()] is .App { fun: selected, args: more } {
+                if more.len != 0 { return .None }
+                let l = lay_out(.Std, c.reps_of_vars(alt.vars), false)
+                for f in l.fields {
+                    if !c.same_var(c.program.words[alt.vars.from.to_u64() + f.thing.to_u64()], selected) { continue }
+                    let offset = (f.offset + 7) / 8 - HEADER_WORDS
+                    if offset > MAX_SELECTEE { return .None }
+                    let v = c.program.vars[var.to_u64()]
+                    let lf: fhc.exact.stg.LfInfo = .Thunk {
+                        top: false, no_free: false, updatable: update == .Updatable, form: .Selector { offset: offset.to_u32() }
+                        may_be_function: v.may_be_function
+                    }
+                    return .Some((lf, from))
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn Gen.same_var(c: Gen, a: u32, b: u32) -> bool { c.program.vars[a.to_u64()].name == c.program.vars[b.to_u64()].name }
+
+/// The reps of variables, a range of `Module.words`.
+fn Gen.reps_of_vars(c: Gen, vars: fhc.exact.List) -> Vec<fhc.exact.stg.Rep> {
+    let reps: Vec<fhc.exact.stg.Rep> = []
+    for i in vars.from..vars.from + vars.len { reps.push(c.program.vars[c.program.words[i.to_u64()].to_u64()].rep) }
+    reps
+}
+
+/// Allocates what was planned for a binding that isn't recursive.
+fn Gen.allocate(mut c: Gen, p: Planned) {
+    let init = c.fill(p)
+    c.append(init)
+}
+
+/// The code half of `cgRhs`: emits the code that fills in the closure. The result is the code that puts its address into the register.
+fn Gen.fill(mut c: Gen, p: Planned) -> Code {
+    match p.plan {
+        .Nothing => Code {}
+        .Con { con, args } => {
+            let l = lay_out(.Std, c.reps_of(args), false)
+            let table = c.con_info_table(con, false, l.pointers, l.words - l.pointers)
+            let fields: Vec<Stored> = []
+            for f in l.fields {
+                fields.push(Stored { value: c.arg_amode(c.program.args[args.from.to_u64() + f.thing.to_u64()]), offset: f.offset })
+            }
+            c.new_closure(p, table, fields)
+        }
+        .Selector { from } => {
+            c.look_at_lf_now(p.var)
+            let cl = c.closure_info(false, p.var, p.lf, 1, 1)
+            let info = c.info(from)
+            let fields = [Stored { value: c.amode(info), offset: THUNK_HEADER_WORDS * 8 }]
+            c.new_closure(p, c.info_table(cl), fields)
+        }
+        .Closure { free, params, body } => {
+            let vars: Vec<u32> = []
+            let reps: Vec<fhc.exact.stg.Rep> = []
+            for i in free.from.to_u64()..free.from.to_u64() + free.len.to_u64() {
+                let v = c.program.words[i]
+                if c.is_void(v) || c.same_var(v, p.var) { continue }
+                vars.push(v)
+                reps.push(c.program.vars[v.to_u64()].rep)
+            }
+            let l = lay_out(if is_thunk(p.lf) { .Thunk } else { .Std }, reps, false)
+            let cl = c.closure_info(false, p.var, p.lf, l.words, l.pointers)
+            let first = c.waiting_fvs.len()
+            let infos: Vec<Info> = []
+            for f in l.fields {
+                let v = vars[f.thing.to_u64()]
+                let info = c.info(v)
+                infos.push(info)
+                c.waiting_fvs.push(FreeVar { var: v, lf: info.lf, offset: f.offset })
+            }
+            c.wait(cl, params, body, list_since(first, c.waiting_fvs.len()))
+            // Where the first field is depends on what header the closure has.
+            if is_thunk(p.lf) && infos.len() > 0 { c.look_at_lf_now(p.var) }
+            let fields: Vec<Stored> = []
+            for i in 0..infos.len() { fields.push(Stored { value: c.amode(infos[i]), offset: l.fields[i].offset }) }
+            c.new_closure(p, c.info_table(cl), fields)
+        }
+    }
+}
+
+/// `allocDynClosure` and `mkRhsInit`
+fn Gen.new_closure(mut c: Gen, p: Planned, table: fhc.exact.cmm.InfoTable, fields: [Stored]) -> Code {
+    let base = c.alloc_heap_closure(table.rep, table.label, fields)
+    if is_thunk(p.lf) { c.add_size(c.program.vars[p.var.to_u64()].ask) }
+    let before = c.start()
+    let value = c.offset(base, c.tag_of(p.lf))
+    c.mk_assign(.Local { reg: p.reg }, value)
+    c.finish(before)
+}
+
+// ---- The code of closures ----
+
+/// `forkClosureBody`: puts off the code of a closure.
+fn Gen.wait(mut c: Gen, cl: ClosureInfo, params: fhc.exact.List, body: u32, free: fhc.exact.List) {
+    let supply = c.new_supply()
+    c.waiting.push(Waiting { cl, params, body, free, supply, tops: c.new_tops() })
+}
+
+/// `closureCodeBody` with `emitClosureProcAndInfoTable`: the procedure of a closure.
+fn Gen.closure_code(mut c: Gen, w: Waiting) {
+    let mark = c.undo.len()
+    c.supply = w.supply
+    c.top_list = w.tops
+    c.run_list = w.tops
+    c.reset_code()
+
+    if is_thunk(w.cl.lf) { c.look_at_lf_now(w.cl.var) }
+    let node = c.reg_of(w.cl.var)
+    if !w.cl.static_ { let _ = c.bind_to_reg(w.cl.var, w.cl.lf) }
+    let points = node_must_point(w.cl.lf)
+    let args = c.bind_args(w.params)
+    let all = c.with_node(node, args)
+    let node_arg: Option<fhc.exact.cmm.LocalReg> = if points { .Some(node) } else { .None }
+
+    let check = if w.params.len == 0 {
+        c.start_entry_heap_check(w.cl, node_arg, 0, args)
+    } else {
+        c.slow_entry(w.cl, all)
+        let header = c.unique()
+        c.look_now(header)
+        c.self_loop = SelfLoop { name: c.program.vars[w.cl.var.to_u64()].name, arity: w.params.len, args, header }
+        c.start_entry_heap_check(w.cl, node_arg, w.params.len, args)
+    }
+    if w.params.len == 0 {
+        if c.options.eager_black_hole && !w.cl.static_ && is_updatable(w.cl.lf) { c.black_hole(node) }
+        c.set_up_update(w.cl, node)
+    }
+    let tag = c.tag_of(w.cl.lf)
+    let regs: Vec<fhc.exact.cmm.LocalReg> = []
+    for i in w.free.from..w.free.from + w.free.len {
+        let f = c.waiting_fvs[i.to_u64()]
+        regs.push(c.bind_to_reg(f.var, f.lf))
+    }
+    if points {
+        for i in 0..regs.len() { c.load_field(regs[i], node, c.waiting_fvs[w.free.from.to_u64() + i].offset, tag) }
+    }
+    let _ = c.expr(w.body)
+    c.end_heap_check(check)
+
+    let code = c.finish(Code {})
+    let label = c.entry_label(w.cl.label)
+    let table = c.info_table(w.cl)
+    if points {
+        c.emit_proc_with_convention(.NativeNodeCall, .Some(table), label, all, code)
+    } else {
+        c.emit_proc_with_convention(.NativeDirectCall, .Some(table), label, args, code)
+    }
+    c.unbind(mark)
+    c.cells.truncate(1)
+    c.lasts.clear()
+}
+
+/// The state in which a closure's code starts.
+fn Gen.reset_code(mut c: Gen) {
+    c.code = Code {}
+    c.virt_hp = 0
+    c.real_hp = 0
+    c.sizes = 0
+    c.sequel = .Return
+    c.self_loop = no_self_loop()
+    c.upd_frame = 8
+}
+
+/// A list of `Group.locals`: `node`, then those of `args`.
+fn Gen.with_node(mut c: Gen, node: fhc.exact.cmm.LocalReg, args: fhc.exact.List) -> fhc.exact.List {
+    let from = c.g.locals.len()
+    c.g.locals.push(node)
+    for i in args.from.to_u64()..args.from.to_u64() + args.len.to_u64() { c.g.locals.push(c.g.locals[i]) }
+    list_since(from, c.g.locals.len())
+}
+
+/// `mkSlowEntryCode`: for functions whose arguments the runtime system has no pattern for, code that takes them from the stack.
+fn Gen.slow_entry(mut c: Gen, cl: ClosureInfo, args: fhc.exact.List) {
+    if !(cl.lf is .ReEntrant { args: .Gen { .. }, .. }) { return }
+    if c.labels.info(cl.label) is .Id { name, caf, .. } {
+        let slow = c.labels.of(.Id { name, caf, part: .Slow })
+        let fast = c.labels.of(.Id { name, caf, part: .InfoTable })
+        let before = c.start()
+        let target = c.label_expr(fast)
+        let values: Vec<u32> = []
+        for i in args.from..args.from + args.len { values.push(c.local(c.g.locals[i.to_u64()])) }
+        let list = c.g.list(values)
+        c.mk_jump(.NativeNodeCall, target, list, c.upd_frame, fhc.exact.List {})
+        let jump = c.finish(before)
+        c.emit_proc_with_convention(.Slow, .None, slow, args, jump)
+    }
+}
+
+/// `setupUpdate`: pushes a frame that updates the thunk with its value.
+fn Gen.set_up_update(mut c: Gen, cl: ClosureInfo, node: fhc.exact.cmm.LocalReg) {
+    if !is_updatable(cl.lf) { return }
+    if cl.static_ {
+        let hole = c.link_caf(node)
+        c.push_update_frame("stg_bh_upd_frame", hole)
+    } else {
+        let updatee = c.local(node)
+        c.push_update_frame(if c.options.eager_black_hole { "stg_bh_upd_frame" } else { "stg_upd_frame" }, updatee)
+    }
+}
+
+/// `pushUpdateFrame`. The code after it runs with the frame on the stack.
+fn Gen.push_update_frame(mut c: Gen, label: str, updatee: u32) {
+    let frame = c.upd_frame + 16
+    let slot = c.g.expr(.StackSlot { area: .Old, offset: frame })
+    let info = c.label_expr(c.labels.rts(mut c.names, label, .Info))
+    c.emit_store(slot, info)
+    let field = c.g.expr(.StackSlot { area: .Old, offset: frame - 8 })
+    c.emit_store(field, updatee)
+    c.upd_frame = frame
+}
+
+/// `link_caf`: makes the static thunk an indirection to a black hole on the heap, which is the result, unless another thread was
+/// faster.
+fn Gen.link_caf(mut c: Gen, node: fhc.exact.cmm.LocalReg) -> u32 {
+    let hole = c.temp(fhc.exact.cmm.b_word())
+    let new_caf = c.names.str(b"newCAF")
+    let label = c.labels.of(.Foreign { text: new_caf, suffix: -1, source: .External, function: true })
+    let base = c.global(.BaseReg)
+    let closure = c.local(node)
+    let from = c.g.locals.len()
+    c.g.locals.push(hole)
+    c.emit_rts_call(list_since(from, from + 1), [.Addr], label, [Hinted { value: base, hint: .Addr }, Hinted { value: closure, hint: .Addr }])
+    let before = c.start()
+    let target = c.load(c.local(node), fhc.exact.cmm.b_word())
+    c.mk_jump(.NativeNodeCall, target, fhc.exact.List {}, c.upd_frame, fhc.exact.List {})
+    let jump = c.finish(before)
+    let zero = c.word(0)
+    let lost = c.g.op2(.Eq { w: .W64 }, c.local(hole), zero)
+    c.emit_if_then(lost, jump, .Unknown)
+    c.local(hole)
+}
+
+/// `emitBlackHoleCode` with `-feager-blackholing`
+fn Gen.black_hole(mut c: Gen, node: fhc.exact.cmm.LocalReg) {
+    let before = c.start()
+    let base = c.global(.BaseReg)
+    let closure = c.local(node)
+    let push = c.cmm_label("updateRemembSetPushThunk_", .Code)
+    c.emit_rts_call(fhc.exact.List {}, [], push, [Hinted { value: base, hint: .Addr }, Hinted { value: closure, hint: .Addr }])
+    let code = c.finish(before)
+    c.when_upd_rem_set_enabled(code)
+    let owner = c.g.expr(fhc.exact.cmm.cmm_reg_off(.Local { reg: node }, HEADER_WORDS * 8))
+    let tso = c.global(.CurrentTSO)
+    c.emit_prim_call(fhc.exact.List {}, .AtomicWrite { w: .W64, order: .Release }, [owner, tso])
+    let hole = c.global(.EagerBlackholeInfo)
+    c.emit_prim_call(fhc.exact.List {}, .AtomicWrite { w: .W64, order: .Release }, [closure, hole])
+}
+
+/// `whenUpdRemSetEnabled`: runs the code if the nonmoving collector is marking.
+fn Gen.when_upd_rem_set_enabled(mut c: Gen, code: Code) {
+    let label = c.labels.rts(mut c.names, "nonmoving_write_barrier_enabled", .Data)
+    let flag = c.load(c.label_expr(label), fhc.exact.cmm.b_word())
+    let zero = c.word(0)
+    let enabled = c.g.op2(.Ne { w: .W64 }, flag, zero)
+    c.emit_if(enabled, code, Code {}, .No)
+}

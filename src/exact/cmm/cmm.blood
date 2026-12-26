@@ -1,0 +1,577 @@
+/// GHC's low-level language, Cmm, as data. `fhc.exact.stgcmm` writes it, `fhc.exact.cmm` transforms it,
+/// `fhc.exact.ncg` turns it into machine code.
+///
+/// Everything belongs to one `Group`: expressions, literals and lists live in its arrays and are named by
+/// index (0 is a dummy). A group covers one top-level binding and is thrown away once its code has
+/// been written. Passes add new nodes and leave the old ones alone.
+///
+/// Ported from GHC.Cmm, GHC.Cmm.{Expr, Node, Type, MachOp, Reg, Switch, CLabel}, GHC.Runtime.Heap.Layout.
+namespace fhc.exact.cmm
+
+// ---- Types ----
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Width { W8, W16, W32, W64, W128, W256, W512 }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Cat { GcPtr, Bits, Float }
+
+/// `CmmType`. For a vector, `lanes` is its length and the rest describes one element.
+@derive(Copy, Eq, Ord, Show)
+pub struct Type { pub cat: Cat, pub width: Width, pub lanes: u8 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum Align { Natural, Unaligned }
+
+@derive(Copy, Eq, Show)
+pub enum Hint { None, Addr, Signed }
+
+// ---- Registers ----
+
+/// `GlobalReg`: STG's registers. The order of the variants is GHC's, and sets are kept in it.
+@derive(Copy, Eq, Ord, Show)
+pub enum GlobalReg {
+    Vanilla { n: u8 }
+    Float { n: u8 }
+    Double { n: u8 }
+    Long { n: u8 }
+    Xmm { n: u8 }
+    Ymm { n: u8 }
+    Zmm { n: u8 }
+    Sp
+    SpLim
+    Hp
+    HpLim
+    CCCS
+    CurrentTSO
+    CurrentNursery
+    HpAlloc
+    EagerBlackholeInfo
+    GCEnter1
+    GCFun
+    BaseReg
+    MachSp
+    UnwindReturnReg
+    PicBaseReg
+}
+
+/// `LocalReg`. Two are the same register when their uniques are equal.
+@derive(Copy)
+pub struct LocalReg { pub unique: u64, pub type_: Type }
+
+/// `CmmReg`. A global register comes with the type it is used at.
+@derive(Copy)
+pub enum Reg {
+    Local { reg: LocalReg }
+    Global { reg: GlobalReg, type_: Type }
+}
+
+// ---- Labels ----
+
+/// `CLabel`: index into `Labels.items`. Equal labels have equal ids.
+@derive(Copy, Eq, Hash)
+pub struct Label { pub id: u32 = 0 }
+
+@derive(Copy, Eq, Hash)
+pub enum LabelInfo {
+    /// `IdLabel`: something that belongs to the variable or constructor `name`.
+    Id { name: u32, caf: bool, part: IdPart }
+    /// `CmmLabel`: defined in a `.cmm` file. `unit` and `text` are string ids.
+    Cmm { unit: u32, extern_: bool, text: u32, part: CmmPart }
+    /// `RtsLabel`
+    Rts { label: RtsLabel }
+    /// `LocalBlockLabel`: a block of the procedure it appears in.
+    LocalBlock { unique: u64 }
+    /// `ForeignLabel`. `suffix` is the `@n` of stdcall, or -1.
+    Foreign { text: u32, suffix: i32, source: LabelSource, function: bool }
+    AsmTemp { unique: u64 }
+    AsmTempDerived { base: Label, suffix: u32 }
+    StringLit { unique: u64 }
+    Module { module_: u32, part: ModulePart }
+    DynamicLinker { kind: DynamicPart, base: Label }
+    PicBase
+    DeadStripPreventer { base: Label }
+    HpcTicks { module_: u32 }
+    Srt { unique: u64 }
+    LargeBitmap { unique: u64 }
+    /// The info table of the return point `unique` (`infoTblLbl`). In GHC an `IdLabel` with `BlockInfoTable`.
+    BlockInfo { unique: u64 }
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum IdPart {
+    Closure
+    InfoTable
+    Entry
+    Slow
+    LocalInfoTable
+    LocalEntry
+    ConEntry
+    ConInfoTable
+    ClosureTable
+    Bytes
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum CmmPart { Info, Entry, RetInfo, Ret, Data, Code, Closure, PrimCall }
+
+@derive(Copy, Eq, Ord, Hash)
+pub enum RtsLabel {
+    SelectorInfo { updatable: bool, offset: u32 }
+    SelectorEntry { updatable: bool, offset: u32 }
+    ApInfo { updatable: bool, arity: u32 }
+    ApEntry { updatable: bool, arity: u32 }
+    UnpackCStringInfo
+    UnpackCStringUtf8Info
+    /// The code of a primitive operation: `text` is the string id of its name, such as `newByteArray#`.
+    PrimOp { text: u32 }
+    /// `stg_ap_…_fast`: `pattern` is a string id, such as `stg_ap_pv`.
+    ApFast { pattern: u32 }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LabelSource { InPackage { unit: u32 }, External, ThisPackage }
+
+@derive(Copy, Eq, Hash)
+pub enum ModulePart { Initializer { text: u32 }, InitializerArray, Finalizer { text: u32 }, FinalizerArray, IpeBuffer }
+
+@derive(Copy, Eq, Hash)
+pub enum DynamicPart { CodeStub, SymbolPtr, GotSymbolPtr, GotSymbolOffset }
+
+/// The labels of a compilation.
+pub struct Labels {
+    pub items: Vec<LabelInfo>
+    index: Map<LabelInfo, u32>
+    /// The labels whose uniques have no numbers yet, for `settle`.
+    later: Vec<u32>
+}
+
+pub fn Labels.new() -> Labels {
+    let l = Labels { items: [], index: Map.new(), later: [] }
+    l.items.push(.PicBase)
+    l
+}
+
+/// The label for `info`, adding it if it is new.
+pub fn Labels.of(mut l: Labels, info: LabelInfo) -> Label {
+    if l.index.get_cloned(info) is .Some(id) { return Label { id } }
+    let id = l.items.len().to_u32()
+    l.items.push(info)
+    l.index.insert(info, id)
+    if fhc.exact.is_later(unique_in(info)) { l.later.push(id) }
+    Label { id }
+}
+
+pub fn Labels.info(l: Labels, label: Label) -> LabelInfo { l.items[label.id.to_u64()] }
+
+// ---- Expressions ----
+
+// A block's id (`BlockId`) is its unique, a plain `u64`; 0 means none.
+
+@derive(Copy)
+pub enum Lit {
+    /// The value isn't reduced to the width: GHC keeps `-1` and `2^64 - 1` apart until it prints them.
+    Int { value: fhc.exact.Int, width: Width }
+    /// `CmmFloat`: the number's bits as an IEEE float or double. `zero` says the literal is exactly 0.
+    Float { bits: u64, zero: bool, width: Width }
+    Vec { items: fhc.exact.List }
+    Label { label: Label }
+    LabelOff { label: Label, offset: i64 }
+    /// `label - minus + offset`
+    LabelDiffOff { label: Label, minus: Label, offset: i64, width: Width }
+    Block { id: u64 }
+    HighStackMark
+}
+
+@derive(Copy, Eq)
+pub enum Area {
+    /// The frame's old end: arguments, results and update frames of the procedure itself.
+    Old
+    /// The outgoing area of the call that returns to `block`.
+    Young { block: u64 }
+}
+
+/// `CmmExpr`. Children are indexes into `Group.exprs`, lists of them are in `Group.words`.
+@derive(Copy)
+pub enum Expr {
+    Missing
+    Lit { lit: Lit }
+    Load { addr: u32, type_: Type, align: Align }
+    Reg { reg: Reg }
+    MachOp { op: MachOp, args: fhc.exact.List }
+    StackSlot { area: Area, offset: i32 }
+    RegOff { reg: Reg, offset: i64 }
+}
+
+/// `MachOp`, names and order as in GHC without `MO_`.
+@derive(Copy, Eq, Show)
+pub enum MachOp {
+    Add { w: Width }
+    Sub { w: Width }
+    Eq { w: Width }
+    Ne { w: Width }
+    Mul { w: Width }
+    SMulMayOflo { w: Width }
+    SQuot { w: Width }
+    SRem { w: Width }
+    SNeg { w: Width }
+    UQuot { w: Width }
+    URem { w: Width }
+    SGe { w: Width }
+    SLe { w: Width }
+    SGt { w: Width }
+    SLt { w: Width }
+    UGe { w: Width }
+    ULe { w: Width }
+    UGt { w: Width }
+    ULt { w: Width }
+    FAdd { w: Width }
+    FSub { w: Width }
+    FNeg { w: Width }
+    FMul { w: Width }
+    FQuot { w: Width }
+    Fma { sign: FmaSign, w: Width }
+    FEq { w: Width }
+    FNe { w: Width }
+    FGe { w: Width }
+    FLe { w: Width }
+    FGt { w: Width }
+    FLt { w: Width }
+    And { w: Width }
+    Or { w: Width }
+    Xor { w: Width }
+    Not { w: Width }
+    Shl { w: Width }
+    UShr { w: Width }
+    SShr { w: Width }
+    SFConv { from: Width, to: Width }
+    FSConv { from: Width, to: Width }
+    SSConv { from: Width, to: Width }
+    UUConv { from: Width, to: Width }
+    XXConv { from: Width, to: Width }
+    FFConv { from: Width, to: Width }
+    /// Vector operations: GHC's native code generator refuses them on arm64.
+    Vector { code: u8, lanes: u8, w: Width }
+    AlignmentCheck { align: u32, w: Width }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FmaSign { MAdd, MSub, NMAdd, NMSub }
+
+/// `CallishMachOp`: operations that may become calls. Names as in GHC without `MO_`.
+@derive(Copy, Eq, Show)
+pub enum Callish {
+    /// `MO_F64_*` and `MO_F32_*`
+    Math { fun: MathFun, double: bool }
+    /// The `MO_I64_*`, `MO_W64_*` and `MO_x64_*` operations of 32-bit machines.
+    Wide { code: u8 }
+    UFConv { w: Width }
+    SMul2 { w: Width }
+    SQuotRem { w: Width }
+    UQuotRem { w: Width }
+    UQuotRem2 { w: Width }
+    Add2 { w: Width }
+    AddWordC { w: Width }
+    SubWordC { w: Width }
+    AddIntC { w: Width }
+    SubIntC { w: Width }
+    UMul2 { w: Width }
+    ReadBarrier
+    WriteBarrier
+    Touch
+    PrefetchData { level: u8 }
+    Memcpy { align: u32 }
+    Memset { align: u32 }
+    Memmove { align: u32 }
+    Memcmp { align: u32 }
+    PopCnt { w: Width }
+    Pdep { w: Width }
+    Pext { w: Width }
+    Clz { w: Width }
+    Ctz { w: Width }
+    BSwap { w: Width }
+    BRev { w: Width }
+    AtomicRMW { w: Width, op: Atomic }
+    AtomicRead { w: Width, order: Ordering_ }
+    AtomicWrite { w: Width, order: Ordering_ }
+    Cmpxchg { w: Width }
+    Xchg { w: Width }
+    SuspendThread
+    ResumeThread
+}
+
+@derive(Copy, Eq, Show)
+pub enum MathFun {
+    Pwr
+    Sin
+    Cos
+    Tan
+    Sinh
+    Cosh
+    Tanh
+    Asin
+    Acos
+    Atan
+    Asinh
+    Acosh
+    Atanh
+    Log
+    Log1P
+    Exp
+    ExpM1
+    Fabs
+    Sqrt
+}
+
+@derive(Copy, Eq, Show)
+pub enum Atomic { Add, Sub, And, Nand, Or, Xor }
+
+@derive(Copy, Eq, Show)
+pub enum Ordering_ { Relaxed, Acquire, Release, SeqCst }
+
+// ---- Statements ----
+
+/// The target of a foreign call.
+@derive(Copy)
+pub enum Target {
+    /// `ForeignTarget`. Hints are `Hint` codes in `Group.words`; both lists may be shorter than the call's.
+    Foreign { fun: u32, conv: CConv, args: fhc.exact.List, results: fhc.exact.List, returns: bool }
+    Prim { op: Callish }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CConv { CCall, CApi, StdCall, Prim, JavaScript }
+
+/// `CmmNode O O`: a statement in the middle of a block.
+@derive(Copy)
+pub enum Node {
+    /// `text` is a string id.
+    Comment { text: u32 }
+    /// `CmmTick`: a place in the source. Only `-g` uses it, but hand-written Cmm has them always. No code.
+    Tick
+    /// `CmmUnwind`: how to find the caller's registers. Also only for `-g`, and no code.
+    Unwind
+    Assign { reg: Reg, value: u32 }
+    /// The size is that of `value`'s type.
+    Store { addr: u32, value: u32, align: Align }
+    /// `CmmUnsafeForeignCall`. `results` lists `Group.locals`, `args` lists expressions.
+    UnsafeCall { target: u32, results: fhc.exact.List, args: fhc.exact.List }
+}
+
+/// `CmmNode O C`: how a block ends.
+@derive(Copy)
+pub enum Last {
+    Branch { to: u64 }
+    CondBranch { cond: u32, yes: u64, no: u64, likely: Likely }
+    Switch { on: u32, targets: SwitchTargets }
+    /// `CmmCall`. `cont` is 0 for a tail call. `regs` lists `Group.globals`.
+    Call { target: u32, cont: u64, regs: fhc.exact.List, args: i32, ret_args: i32, ret_off: i32 }
+    /// `CmmForeignCall`: a safe foreign call.
+    ForeignCall { target: u32, results: fhc.exact.List, args: fhc.exact.List, succ: u64, ret_args: i32, ret_off: i32, interruptible: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Likely { Unknown, Yes, No }
+
+/// `cases` is a range of `Group.cases`, sorted by value. `default` is 0 when there is none.
+@derive(Copy)
+pub struct SwitchTargets { pub signed: bool, pub lo: fhc.exact.Int, pub hi: fhc.exact.Int, pub default: u64, pub cases: fhc.exact.List }
+
+@derive(Copy)
+pub struct SwitchCase { pub value: fhc.exact.Int, pub to: u64 }
+
+/// `middle` is a range of `Group.nodes`.
+@derive(Copy)
+pub struct Block { pub id: u64, pub middle: fhc.exact.List, pub last: Last }
+
+/// A procedure's code. The blocks are a range of `Group.blocks` in the order of GHC's `LabelMap`: by
+/// unique, ascending.
+///
+/// `looks` is a range of `Group.looks`: uniques that may have no numbers yet, in the order in which GHC looks at them when it
+/// builds the graph. That happens when the first pass gets the procedure. All blocks must be among them.
+@derive(Copy)
+pub struct Graph { pub entry: u64, pub blocks: fhc.exact.List, pub looks: fhc.exact.List = fhc.exact.List {} }
+
+// ---- Info tables and static data ----
+
+/// `SMRep`: how a closure or stack frame is laid out, in words.
+@derive(Copy)
+pub enum Rep {
+    Heap { static_: bool, ptrs: u32, nonptrs: u32, kind: HeapKind }
+    ArrayPtrs { ptrs: u32, cards: u32 }
+    SmallArrayPtrs { ptrs: u32 }
+    ArrayWords { words: u32 }
+    /// `live` is a `Liveness`.
+    Stack { live: fhc.exact.List }
+    /// `RTSRep tag rep`: `rep` indexes `Group.reps`.
+    Rts { tag: u32, rep: u32 }
+}
+
+/// `ClosureTypeInfo`
+@derive(Copy)
+pub enum HeapKind {
+    /// `text` is the string id of the constructor's description, `unit:Module.Con`.
+    Constr { tag: u32, text: u32 }
+    Fun { arity: u32, args: ArgDescr }
+    Thunk
+    ThunkSelector { offset: u32 }
+    BlackHole
+    IndStatic
+}
+
+/// `ArgDescr`
+@derive(Copy)
+pub enum ArgDescr {
+    Spec { kind: u32 }
+    /// A `Liveness`.
+    Gen { live: fhc.exact.List }
+    Unknown
+}
+
+/// `CmmInfoTable`
+@derive(Copy)
+pub struct InfoTable {
+    pub label: Label
+    /// Index into `Group.reps`.
+    pub rep: u32
+    /// `Label { id: 0 }` when there is none.
+    pub srt: Label = Label {}
+    /// For a static closure: its variable's `Name`, and whether it may refer to CAFs. Otherwise 0.
+    pub closure: u32 = 0
+    pub closure_caf: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum SectionType {
+    Text
+    Data
+    ReadOnlyData
+    RelocatableReadOnlyData
+    UninitialisedData
+    InitArray
+    FiniArray
+    CString
+}
+
+@derive(Copy)
+pub struct Section { pub kind: SectionType, pub label: Label }
+
+/// `CmmStatic`
+@derive(Copy)
+pub enum Static {
+    Lit { lit: Lit }
+    Uninitialised { bytes: u32 }
+    /// A string id. The bytes don't include the terminating zero, which is added when printing.
+    String { text: u32 }
+    /// `CmmFileEmbed`, for string literals over 500,000 bytes: the string id of the file's contents, which GHC
+    /// includes with `.incbin`. Nothing is added after them.
+    FileEmbed { text: u32 }
+}
+
+/// `GenCmmStatics`
+@derive(Copy)
+pub enum Statics {
+    /// A closure: `payload` and `extra` are ranges of `Group.lits`.
+    Closure { label: Label, info: InfoTable, payload: fhc.exact.List, extra: fhc.exact.List }
+    /// `CmmStaticsRaw`: `items` is a range of `Group.statics`.
+    Raw { label: Label, items: fhc.exact.List }
+}
+
+/// One info table of a procedure, for the block `block`.
+@derive(Copy)
+pub struct ProcInfo { pub block: u64, pub table: InfoTable }
+
+/// One raw info table of a procedure: what precedes the code of `block`.
+@derive(Copy)
+pub struct RawInfo { pub block: u64, pub label: Label, pub items: fhc.exact.List }
+
+/// `GenCmmDecl`: a procedure or static data.
+@derive(Copy)
+pub enum Decl {
+    /// `infos` is a range of `Group.infos` sorted by block, `live` one of `Group.globals`.
+    Proc { infos: fhc.exact.List, arg_space: i32, do_layout: bool, label: Label, live: fhc.exact.List, graph: Graph }
+    /// `RawCmmDecl`'s procedure: `infos` is a range of `Group.raw_infos` sorted by block.
+    RawProc { infos: fhc.exact.List, label: Label, live: fhc.exact.List, graph: Graph }
+    Data { section: Section, statics: Statics }
+}
+
+/// The Cmm of one top-level binding (`CmmGroup`), or of a whole `.cmm` file.
+pub struct Group {
+    pub decls: Vec<Decl>
+    pub blocks: Vec<Block>
+    pub nodes: Vec<Node>
+    pub exprs: Vec<Expr>
+    pub targets: Vec<Target>
+    pub cases: Vec<SwitchCase>
+    pub infos: Vec<ProcInfo>
+    pub raw_infos: Vec<RawInfo>
+    pub reps: Vec<Rep>
+    pub statics: Vec<Static>
+    pub lits: Vec<Lit>
+    pub locals: Vec<LocalReg>
+    pub globals: Vec<GlobalReg>
+    /// Lists of expressions, hints and liveness bits (a `Liveness` has one word per slot, 1 = not a pointer).
+    pub words: Vec<u32>
+    pub looks: Vec<u64>
+    /// A range of `looks`: what GHC looks at after the graph of the last procedure, because static closures come after it, or because there is no procedure.
+    pub last_looks: fhc.exact.List
+    /// By the labels of closures from elsewhere: what GHC has to read before it knows the tag of a pointer to it (`Uniques.ask`).
+    pub asks: Map<u32, u64>
+}
+
+pub fn Group.new() -> Group {
+    let g = Group {
+        decls: [], blocks: [], nodes: [], exprs: [], targets: [], cases: [], infos: [], raw_infos: [], reps: []
+        statics: [], lits: [], locals: [], globals: [], words: [], looks: [], last_looks: fhc.exact.List {}, asks: Map.new()
+    }
+    g.clear()
+    g
+}
+
+/// Empty the group, keeping its memory.
+pub fn Group.clear(mut g: Group) {
+    g.decls.clear()
+    g.blocks.clear()
+    g.nodes.clear()
+    g.exprs.clear()
+    g.targets.clear()
+    g.cases.clear()
+    g.infos.clear()
+    g.raw_infos.clear()
+    g.reps.clear()
+    g.statics.clear()
+    g.lits.clear()
+    g.locals.clear()
+    g.globals.clear()
+    g.words.clear()
+    g.looks.clear()
+    g.last_looks = fhc.exact.List {}
+    if g.asks.len() > 0 { g.asks = Map.new() }
+    g.exprs.push(.Missing)
+    g.targets.push(.Prim(.Touch))
+    g.reps.push(.Stack { live: fhc.exact.List {} })
+    g.words.push(0)
+}
+
+pub fn Group.expr(mut g: Group, e: Expr) -> u32 {
+    let id = g.exprs.len().to_u32()
+    g.exprs.push(e)
+    id
+}
+
+pub fn Group.at(g: Group, id: u32) -> Expr { g.exprs[id.to_u64()] }
+
+/// The entry of `asks` for the literal, or 0.
+pub fn Group.ask_of(g: Group, lit: Lit) -> u64 {
+    if g.asks.len() == 0 { return 0 }
+    match lit { .Label { label } | .LabelOff { label, .. } => g.asks.get_cloned(label.id) ?? 0, _ => 0 }
+}
+
+pub fn Group.list(mut g: Group, items: [u32]) -> fhc.exact.List {
+    let from = g.words.len().to_u32()
+    for x in items { g.words.push(x) }
+    fhc.exact.List { from, len: items.len().to_u32() }
+}
+
+/// The words of a list.
+pub fn Group.items(g: Group, l: fhc.exact.List) -> [u32] { g.words[l.from.to_u64()..l.from.to_u64() + l.len.to_u64()] }

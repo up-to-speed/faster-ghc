@@ -1,0 +1,1166 @@
+/// The rules that GHC has built in: constant folding of the primitive operations and of the big numbers, strings, and class methods of known
+/// instances.
+///
+/// Ported from GHC.Core.Opt.ConstantFold and, for the choice of the rule, GHC.Core.Rules. Cut: what needs `-fnum-constant-folding`
+/// (`addFoldingRules` and its like), and `caseRules`, which needs `-fcase-folding`; both are off at `-O0`.
+namespace fhc.exact.core
+
+/// `getRules` and `ruleArity`: how many arguments the longest rule of a function takes, or nothing if it has no rules. Rules of other modules
+/// aren't there at `-O0`, but those of this module count, although plain `-O0` never uses them.
+fn Simplifier.rules_arity(z: Simplifier, s: Store, fun: Var) -> Option<u32> {
+    if s.id_details(fun) is .DataConWork { .. } | .DataConWrap { .. } { return .None }
+    let most: Option<u32> = .None
+    if builtin_rule(s.unique(fun)) is .Some(r) { most = .Some(r.arity()) }
+    let own = s.id_info(fun).rules
+    for i in 0..own.len { most = .Some(std.num.max(most ?? 0, s.rules[s.words[(own.from + i).to_u64()].to_u64()].arity())) }
+    let at = z.module_rules.get_cloned(s.unique(fun)) ?? 0
+    while at != 0 {
+        let (rule, before) = z.rule_chain[at.to_u64()]
+        most = .Some(std.num.max(most ?? 0, s.rules[rule.to_u64()].arity()))
+        at = before
+    }
+    most
+}
+
+/// `getRules`, without those that are built in.
+priv fn Simplifier.rules_of(z: Simplifier, s: Store, fun: Var) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.id_details(fun) is .DataConWork { .. } | .DataConWrap { .. } { return out }
+    let own = s.id_info(fun).rules
+    for i in 0..own.len { out.push(s.words[(own.from + i).to_u64()]) }
+    let at = z.module_rules.get_cloned(s.unique(fun)) ?? 0
+    while at != 0 {
+        let (rule, before) = z.rule_chain[at.to_u64()]
+        out.push(rule)
+        at = before
+    }
+    out
+}
+
+/// `ruleArity`
+fn Rule.arity(r: Rule) -> u32 { match r { .Rule { args, .. } => args.len, .Builtin { nargs, .. } => nargs } }
+
+/// `tryRules`: the result and the continuation for it.
+fn Simplifier.try_rules(mut z: Simplifier, mut s: Store, env: SimplEnv, info: ArgInfo, k: u32) -> Option<(Expr, u32)> {
+    let specs = z.call_args(info.args)
+    z.try_rules_with(mut s, env, info.fun, specs, k)
+}
+
+/// `trySeqRules`: the rules that the module has for `seq`. `rhs` is what comes after it.
+fn Simplifier.try_seq_rules(mut z: Simplifier, mut s: Store, env: SimplEnv, scrut: Expr, rhs: Expr, k: u32) -> Option<(Expr, u32)> {
+    let key = fhc.exact.builtin.SEQ_ID_KEY
+    if !env.mode.rules || !z.module_rules.contains(key) { return .None }
+    let bare = scrut
+    while s.expr(bare) is .Cast { e, .. } { bare = e }
+    let fun = s.known_id(key)
+    let (given, rhs_ty) = (s.expr_type(bare), s.subst_ty(env.subst(), s.expr_type(rhs)))
+    let ty1 = s.pi_result_ty(s.var_type(fun), s.runtime_rep(rhs_ty))
+    let ty2 = s.pi_result_ty(ty1, given)
+    let ty3 = s.pi_result_ty(ty2, rhs_ty)
+    let ty4 = s.fun_result_ty(ty3)
+    let specs: Vec<ArgSpec> = [
+        .Ty { arg: s.runtime_rep(rhs_ty), hole: z.ready_ty(s.var_type(fun)) }
+        .Ty { arg: given, hole: z.ready_ty(ty1) }
+        .Ty { arg: rhs_ty, hole: z.ready_ty(ty2) }
+        .Val { demand: 0, arg: bare, hole: z.ready_ty(ty3) }
+    ]
+    let at = z.save(env)
+    let after = z.cont(.Val { dup: .No, hole: z.ready_ty(ty4), arg: rhs, env: at, next: k })
+    z.try_rules_with(mut s, env, fun, specs, after)
+}
+
+/// `tryRules` for these arguments.
+priv fn Simplifier.try_rules_with(mut z: Simplifier, mut s: Store, env: SimplEnv, fun: Var, specs: [ArgSpec], k: u32) -> Option<(Expr, u32)> {
+    // `argInfoAppArgs`
+    let args: Vec<Expr> = []
+    for a in specs {
+        args.push(match a {
+            .Val { arg, .. } => arg
+            .Ty { arg, .. } => s.add_expr(.Type { ty: arg })
+            .Cast { .. } => break
+        })
+    }
+    let scope = env.for_matching()
+    let e = Expr {}
+    let used = 0u64
+    match s.id_details(fun) {
+        .ClassOp { .. } => {
+            used = s.class_op_arity(fun)
+            if used > 0 && used <= args.len() { e = s.dict_sel_rule(scope, fun, args[used - 1]) }
+        }
+        .PrimOp { op, .. } => {
+            used = args.len()
+            e = s.prim_op_rule(scope, op, args)
+        }
+        _ => if builtin_rule(s.unique(fun)) is .Some(r) {
+            used = r.arity().to_u64()
+            if used == args.len() && (z.bignum_rules || !r.is_about_bignums()) { e = s.apply_builtin_rule(scope, r, fun, args) }
+        }
+    }
+    if env.mode.rules {
+        let rules = z.rules_of(s, fun)
+        // A rule of the program goes before one that is built in.
+        if !rules.is_empty() { if s.lookup_rule(scope, env.mode.phase, args, rules) is .Some((at, new)) {
+            e = new
+            used = s.rules[at.to_u64()].arity().to_u64()
+        } }
+    }
+    if e.id == 0 { return .None }
+    z.checked_tick(mut s)
+    let zapped = env.zap()
+    let rest = k
+    let i = specs.len()
+    while i > used {
+        i -= 1
+        rest = z.push_simplified(zapped, specs[i], rest)
+    }
+    .Some((s.occur_analyse_expr(e), rest))
+}
+
+/// The arguments that the rule of a class's method takes, or 0 if it has none because the class is a newtype.
+priv fn Store.class_op_arity(s: Store, fun: Var) -> u64 {
+    let rules = s.id_info(fun).rules
+    for i in 0..rules.len { if s.rules[s.words[(rules.from + i).to_u64()].to_u64()] is .Builtin { nargs, .. } { return nargs.to_u64() } }
+    0
+}
+
+/// `dictSelRule`: the method, or superclass, of an instance that is known.
+priv fn Store.dict_sel_rule(mut s: Store, scope: InScopeEnv, fun: Var, dict: Expr) -> Expr {
+    let .ClassOp { class_, .. } = s.id_details(fun) else { return Expr {} }
+    let .Some(app) = s.expr_is_con_app(scope, dict) else { return Expr {} }
+    let (supers, ops) = (s.classes[class_.id.to_u64()].superclass_sels, s.classes[class_.id.to_u64()].ops)
+    let key = s.unique(fun)
+    for i in 0..supers.len { if s.unique(s.var_at(supers, i)) == key { return s.wrap_floats(app.floats, app.args[i.to_u64()]) } }
+    for i in 0..ops.len {
+        let sel = s.class_ops[(ops.from + i).to_u64()].sel
+        if s.unique(sel) == key { return s.wrap_floats(app.floats, app.args[(supers.len + i).to_u64()]) }
+    }
+    s.panic("dictSelRule: the class doesn't have the method")
+    Expr {}
+}
+
+/// `GHC.Core.Make.wrapFloats`
+fn Store.wrap_floats(mut s: Store, floats: [FloatBind], body: Expr) -> Expr {
+    let e = body
+    let i = floats.len()
+    while i > 0 {
+        i -= 1
+        e = s.wrap_float(floats[i], e)
+    }
+    e
+}
+
+/// `wrapFloat`
+fn Store.wrap_float(mut s: Store, f: FloatBind, body: Expr) -> Expr {
+    match f {
+        .Let { bind } => s.add_expr(.Let { bind, body })
+        .Case { scrut, binder, con, vars } => s.mk_single_alt_case(scrut, binder, con, vars, body)
+    }
+}
+
+// ---- Literals ----
+
+/// `Lit . mkLitNumberWrap kind`, but not for `BigNat`.
+priv fn Store.num(mut s: Store, kind: NumKind, x: fhc.exact.Int) -> Expr {
+    let value = s.big_of(kind.wrap(x))
+    s.add_expr(.Lit { lit: .Number { kind, value } })
+}
+
+priv fn Store.small_num(mut s: Store, kind: NumKind, x: i64) -> Expr { s.num(kind, fhc.exact.Int.of_i64(x)) }
+
+/// `trueValInt`, `falseValInt`
+priv fn Store.truth(mut s: Store, x: bool) -> Expr { s.small_num(.Int, if x { 1 } else { 0 }) }
+
+/// The value of a number, but not of a `BigNat`.
+priv fn Store.num_of(s: Store, e: Expr) -> Option<fhc.exact.Int> {
+    match s.expr(e) { .Lit { lit: .Number { kind, value } } if !(kind is .BigNat) => s.small_int(value), _ => .None }
+}
+
+priv fn Store.is_num(s: Store, e: Expr, x: i64) -> bool { s.num_of(e) is .Some(v) && v.cmp3(fhc.exact.Int.of_i64(x)) == 0 }
+
+/// The fraction that a literal stands for after `convFloating`.
+priv fn Store.float_of(mut s: Store, e: Expr) -> Option<(FloatKind, Ratio)> {
+    match s.expr(e) {
+        .Lit { lit: .Float { num, den } } => .Some((.Float, s.round_fraction(.Float, Ratio { num, den })))
+        .Lit { lit: .Double { num, den } } => .Some((.Double, s.round_fraction(.Double, Ratio { num, den })))
+        _ => .None
+    }
+}
+
+/// Whether it is the literal `x`, as it stands there.
+priv fn Store.is_float(s: Store, e: Expr, x: i64) -> bool {
+    let .Lit { lit } = s.expr(e) else { return false }
+    let (num, den) = match lit { .Float { num, den } | .Double { num, den } => (num, den), _ => return false }
+    s.small_int(den) is .Some(d) && d.cmp3(fhc.exact.Int.of_u64(1)) == 0 && s.small_int(num) is .Some(n) && n.cmp3(fhc.exact.Int.of_i64(x)) == 0
+}
+
+/// `mkFloatVal`, `mkDoubleVal`
+priv fn Store.float_num(mut s: Store, kind: FloatKind, f: Ratio) -> Expr { s.exact_float(kind, s.round_fraction(kind, f)) }
+
+/// `LitFloat`, `LitDouble`
+priv fn Store.exact_float(mut s: Store, kind: FloatKind, f: Ratio) -> Expr {
+    let lit = if kind is .Float { Literal.Float { num: f.num, den: f.den } } else { Literal.Double { num: f.num, den: f.den } }
+    s.add_expr(.Lit { lit })
+}
+
+// ---- The rules of the primitive operations ----
+
+/// The Id of a primitive operation.
+pub fn Store.prim_op_id(mut s: Store, op: fhc.exact.builtin.PrimOp) -> Var { s.known_id(prim_op_unique(op)) }
+
+pub fn Store.prim_op_name(mut s: Store, op: fhc.exact.builtin.PrimOp) -> NameId { s.known_name(prim_op_unique(op)) }
+
+/// `mkPrimOpIdUnique`
+priv fn prim_op_unique(op: fhc.exact.builtin.PrimOp) -> u64 {
+    let tag = 0u64
+    while fhc.exact.builtin.PRIM_OPS[tag].op != op { tag += 1 }
+    fhc.exact.make_unique('9', 2 * tag)
+}
+
+/// A call of a primitive operation.
+priv fn Store.prim_call(mut s: Store, op: fhc.exact.builtin.PrimOp, args: [Expr]) -> Expr { s.mk_apps(s.mk_var(s.prim_op_id(op)), args) }
+
+/// `isPrimOpId_maybe`, for a call with exactly `n` arguments: the operation, and its arguments.
+priv fn Store.view_prim_call(s: Store, e: Expr, n: u64) -> Option<(fhc.exact.builtin.PrimOp, [Expr; 2])> {
+    let args: [Expr; 2] = [Expr {}; 2]
+    let at = e
+    let i = n
+    while i > 0 {
+        i -= 1
+        let .App { fun, arg } = s.expr(at) else { return .None }
+        args[i] = arg
+        at = fun
+    }
+    let .Var { v } = s.expr(at) else { return .None }
+    match s.id_details(v) { .PrimOp { op, .. } => .Some((fhc.exact.builtin.PRIM_OPS[op.to_u64()].op, args)), _ => .None }
+}
+
+/// The argument of a call of `op`, or 0.
+priv fn Store.arg_of(s: Store, op: fhc.exact.builtin.PrimOp, e: Expr) -> Expr {
+    match s.view_prim_call(e, 1) { .Some((f, args)) if f == op => args[0], _ => Expr {} }
+}
+
+/// The kind of numbers that an operation gives.
+priv fn num_kind_of(rep: fhc.exact.stg.Rep) -> NumKind {
+    match rep {
+        .Int8 => .Int8
+        .Int16 => .Int16
+        .Int32 => .Int32
+        .Int64 => .Int64
+        .Word => .Word
+        .Word8 => .Word8
+        .Word16 => .Word16
+        .Word32 => .Word32
+        .Word64 => .Word64
+        _ => .Int
+    }
+}
+
+/// The comparisons.
+@derive(Copy, Eq)
+priv enum Compare { Eq, Ne, Gt, Ge, Lt, Le }
+
+priv fn Compare.holds(c: Compare, order: i32) -> bool {
+    match c {
+        .Eq => order == 0
+        .Ne => order != 0
+        .Gt => order > 0
+        .Ge => order >= 0
+        .Lt => order < 0
+        .Le => order <= 0
+    }
+}
+
+/// `FMASign`
+@derive(Copy, Eq)
+priv enum FmaSign { Add, Sub, NegAdd, NegSub }
+
+/// `primOpRules`: what the operation with this tag gives, or 0 if no rule fits.
+priv fn Store.prim_op_rule(mut s: Store, scope: InScopeEnv, tag: u32, args: [Expr]) -> Expr {
+    let info = fhc.exact.builtin.PRIM_OPS[tag.to_u64()]
+    let op = info.op
+    let kind = match info.result { .One { rep } => num_kind_of(rep), _ => NumKind.Int }
+    match args.len() {
+        1 => s.prim_op_rule_1(op, kind, args[0])
+        2 => s.prim_op_rule_2(scope, op, kind, args[0], args[1])
+        3 => match op {
+            .FloatFMAdd | .DoubleFMAdd => s.fma_rules(.Add, args)
+            .FloatFMSub | .DoubleFMSub => s.fma_rules(.Sub, args)
+            .FloatFNMAdd | .DoubleFNMAdd => s.fma_rules(.NegAdd, args)
+            .FloatFNMSub | .DoubleFNMSub => s.fma_rules(.NegSub, args)
+            _ => Expr {}
+        }
+        4 => match op {
+            // `seqRule`, `sparkRule`
+            .SeqOp | .SparkOp => if s.expr_is_hnf(args[2]) { s.mk_core_unboxed_tuple([args[3], args[2]]) } else { Expr {} }
+            _ => Expr {}
+        }
+        _ => Expr {}
+    }
+}
+
+/// The operations with one argument.
+priv fn Store.prim_op_rule_1(mut s: Store, op: fhc.exact.builtin.PrimOp, kind: NumKind, a: Expr) -> Expr {
+    match op {
+        .IntNegOp | .Int8NegOp | .Int16NegOp | .Int32NegOp | .Int64NegOp => {
+            if s.num_of(a) is .Some(x) { return s.num(kind, x.neg()) }
+            s.arg_of(op, a)
+        }
+        .IntNotOp | .WordNotOp | .Word8NotOp | .Word16NotOp | .Word32NotOp | .Word64NotOp => {
+            if s.num_of(a) is .Some(x) { return s.num(kind, x.neg().sub(fhc.exact.Int.of_u64(1))) }
+            s.arg_of(op, a)
+        }
+        .FloatNegOp | .DoubleNegOp => {
+            if s.float_of(a) is .Some((k, x)) { if x.num.len > 0 { return s.float_num(k, x.negated()) } }
+            s.arg_of(op, a)
+        }
+        .PopCnt8Op | .PopCnt16Op | .PopCnt32Op | .PopCnt64Op | .PopCntOp => match s.num_of(a) {
+            .Some(x) => s.small_num(.Word, x.narrow_u(op_width(op)).lo.popcount().to_i64())
+            .None => Expr {}
+        }
+        .Ctz8Op | .Ctz16Op | .Ctz32Op | .Ctz64Op | .CtzOp => match s.num_of(a) {
+            .Some(x) => {
+                let (w, low) = (op_width(op), x.narrow_u(op_width(op)).lo)
+                s.small_num(.Word, if low == 0 { w.to_i64() } else { low.trailing_zeros().to_i64() })
+            }
+            .None => Expr {}
+        }
+        .Clz8Op | .Clz16Op | .Clz32Op | .Clz64Op | .ClzOp => match s.num_of(a) {
+            .Some(x) => {
+                let (w, low) = (op_width(op), x.narrow_u(op_width(op)).lo)
+                s.small_num(.Word, if low == 0 { w.to_i64() } else { low.leading_zeros().to_i64() - 64 + w.to_i64() })
+            }
+            .None => Expr {}
+        }
+        .Int8ToIntOp | .Int16ToIntOp | .Int32ToIntOp | .Int64ToIntOp | .IntToInt64Op | .Word64ToWordOp | .WordToWord64Op | .Word8ToInt8Op | .Int8ToWord8Op
+        | .Word16ToInt16Op | .Int16ToWord16Op | .Word32ToInt32Op | .Int32ToWord32Op | .Word64ToInt64Op | .Int64ToWord64Op | .WordToIntOp | .IntToWordOp => s.convert_num(kind, a)
+        .IntToInt8Op | .IntToInt16Op | .IntToInt32Op | .WordToWord8Op | .WordToWord16Op | .WordToWord32Op => {
+            let e = s.convert_num(kind, a)
+            if e.id != 0 { return e }
+            s.narrow_subsumes_and(op, kind.bits(), a)
+        }
+        .Word8ToWordOp => s.extend_word(.WordToWord8Op, 0xff, a)
+        .Word16ToWordOp => s.extend_word(.WordToWord16Op, 0xffff, a)
+        .Word32ToWordOp => s.extend_word(.WordToWord32Op, 0xffff_ffff, a)
+        .Narrow8IntOp => s.narrow_rules(op, .Int8, [.Narrow8IntOp], [.Narrow16IntOp, .Narrow32IntOp], a)
+        .Narrow16IntOp => s.narrow_rules(op, .Int16, [.Narrow8IntOp, .Narrow16IntOp], [.Narrow32IntOp], a)
+        .Narrow32IntOp => s.narrow_rules(op, .Int32, [.Narrow8IntOp, .Narrow16IntOp, .Narrow32IntOp], [], a)
+        .Narrow8WordOp => s.narrow_rules(op, .Word8, [.Narrow8WordOp], [.Narrow16WordOp, .Narrow32WordOp], a)
+        .Narrow16WordOp => s.narrow_rules(op, .Word16, [.Narrow8WordOp, .Narrow16WordOp], [.Narrow32WordOp], a)
+        .Narrow32WordOp => s.narrow_rules(op, .Word32, [.Narrow8WordOp, .Narrow16WordOp, .Narrow32WordOp], [], a)
+        .OrdOp => match s.expr(a) { .Lit { lit: .Char { c } } => s.small_num(.Int, c.to_i64()), _ => s.arg_of(.ChrOp, a) }
+        .ChrOp => {
+            if s.num_of(a) is .Some(x) { if !x.is_negative() && x.lo <= 0x10ffff { return s.add_expr(.Lit { lit: .Char { c: x.lo.to_u32() } }) } }
+            s.arg_of(.OrdOp, a)
+        }
+        // These look at the literal as it stands there. The result needn't fit in `Int#`.
+        .FloatToIntOp | .DoubleToIntOp => match s.expr(a) {
+            .Lit { lit: .Float { num, den } } | .Lit { lit: .Double { num, den } } => {
+                let (value, _) = s.quot_rem_big(num, den)
+                s.add_expr(.Lit { lit: .Number { kind: .Int, value } })
+            }
+            _ => Expr {}
+        }
+        .IntToFloatOp | .IntToDoubleOp => match s.expr(a) {
+            .Lit { lit: .Number { value, .. } } => s.exact_float(if op is .IntToFloatOp { .Float } else { .Double }, Ratio { num: value, den: s.big_of_u64(1) })
+            _ => Expr {}
+        }
+        .FloatToDoubleOp => match s.expr(a) { .Lit { lit: .Float { num, den } } => s.add_expr(.Lit { lit: .Double { num, den } }), _ => Expr {} }
+        .DoubleToFloatOp => match s.expr(a) { .Lit { lit: .Double { num, den } } => s.add_expr(.Lit { lit: .Float { num, den } }), _ => Expr {} }
+        .FloatDecode_IntOp | .DoubleDecode_Int64Op => match s.float_of(a) {
+            .Some((k, x)) => {
+                let (m, e) = s.decode_fraction(k, x)
+                s.mk_core_unboxed_tuple([s.small_num(if k is .Float { .Int } else { .Int64 }, m), s.small_num(.Int, e)])
+            }
+            .None => Expr {}
+        }
+        _ => Expr {}
+    }
+}
+
+/// How many bits the operation looks at, for those that count bits.
+priv fn op_width(op: fhc.exact.builtin.PrimOp) -> u32 {
+    match op {
+        .PopCnt8Op | .Ctz8Op | .Clz8Op => 8
+        .PopCnt16Op | .Ctz16Op | .Clz16Op => 16
+        .PopCnt32Op | .Ctz32Op | .Clz32Op => 32
+        _ => 64
+    }
+}
+
+/// The literal in another kind of number: `litNumCoerce`, `convertToIntLit`, `narrowInt8Lit` and their like.
+priv fn Store.convert_num(mut s: Store, kind: NumKind, a: Expr) -> Expr { match s.num_of(a) { .Some(x) => s.num(kind, x), .None => Expr {} } }
+
+/// `convertToWordLit`, `extendNarrowPassthrough`
+priv fn Store.extend_word(mut s: Store, narrow: fhc.exact.builtin.PrimOp, mask: i64, a: Expr) -> Expr {
+    let e = s.convert_num(.Word, a)
+    if e.id != 0 { return e }
+    let x = s.arg_of(narrow, a)
+    if x.id == 0 { return x }
+    s.prim_call(.WordAndOp, [x, s.small_num(.Word, mask)])
+}
+
+/// `narrowSubsumesAnd`: narrowing makes a mask useless that keeps all of the bits.
+priv fn Store.narrow_subsumes_and(mut s: Store, op: fhc.exact.builtin.PrimOp, bits: u32, a: Expr) -> Expr {
+    let .Some((f, args)) = s.view_prim_call(a, 2) else { return Expr {} }
+    if !(f is .IntAndOp | .WordAndOp) { return Expr {} }
+    let mask = (1u64 << bits.to_u64()) - 1
+    for (x, m) in [(args[0], args[1]), (args[1], args[0])] { if s.num_of(m) is .Some(v) { if v.lo & mask == mask { return s.prim_call(op, [x]) } } }
+    Expr {}
+}
+
+/// The rules of `narrow8Int#` and its like: `less` keep at most as many bits, `more` keep more.
+priv fn Store.narrow_rules(mut s: Store, op: fhc.exact.builtin.PrimOp, to: NumKind, less: [fhc.exact.builtin.PrimOp], more: [fhc.exact.builtin.PrimOp], a: Expr) -> Expr {
+    // `litNumNarrow`
+    if s.expr(a) is .Lit { lit: .Number { kind, .. } } { if s.num_of(a) is .Some(x) { return s.num(kind, to.wrap(x)) } }
+    for f in less { if s.arg_of(f, a).id != 0 { return a } }
+    for f in more {
+        let x = s.arg_of(f, a)
+        if x.id != 0 { return s.prim_call(op, [x]) }
+    }
+    s.narrow_subsumes_and(op, to.bits(), a)
+}
+
+/// The operations with two arguments.
+priv fn Store.prim_op_rule_2(mut s: Store, scope: InScopeEnv, op: fhc.exact.builtin.PrimOp, kind: NumKind, a: Expr, b: Expr) -> Expr {
+    if compare_of(op) is .Some((c, floating)) { return if floating { s.compare_floats(c, a, b) } else { s.compare_rules(c, a, b) } }
+    let (x, y) = (s.num_of(a), s.num_of(b))
+    // Both numbers, if both are literals.
+    let both: Option<(fhc.exact.Int, fhc.exact.Int)> = .None
+    if x is .Some(p) { if y is .Some(q) { both = .Some((p, q)) } }
+    let signed = kind.is_signed()
+    match op {
+        .IntAddOp | .Int8AddOp | .Int16AddOp | .Int32AddOp | .Int64AddOp | .WordAddOp | .Word8AddOp | .Word16AddOp | .Word32AddOp | .Word64AddOp => {
+            if both is .Some((p, q)) { return s.num(kind, p.add(q)) }
+            s.identity(0, a, b)
+        }
+        .IntSubOp | .Int8SubOp | .Int16SubOp | .Int32SubOp | .Int64SubOp | .WordSubOp | .Word8SubOp | .Word16SubOp | .Word32SubOp | .Word64SubOp => {
+            if both is .Some((p, q)) { return s.num(kind, p.sub(q)) }
+            if s.is_num(b, 0) { return a }
+            s.if_equal(a, b, kind, 0)
+        }
+        .IntMulOp | .Int8MulOp | .Int16MulOp | .Int32MulOp | .Int64MulOp | .WordMulOp | .Word8MulOp | .Word16MulOp | .Word32MulOp | .Word64MulOp => {
+            if both is .Some((p, q)) { return s.num(kind, p.mul(q)) }
+            if signed && s.is_num(a, 0) { return a }
+            if signed && s.is_num(b, 0) { return b }
+            s.identity(1, a, b)
+        }
+        .IntQuotOp | .Int8QuotOp | .Int16QuotOp | .Int32QuotOp | .Int64QuotOp | .WordQuotOp | .Word8QuotOp | .Word16QuotOp | .Word32QuotOp | .Word64QuotOp => {
+            if both is .Some((p, q)) { if !q.is_zero() { return s.num(kind, quot_rem(p, q).0) } }
+            if signed && s.is_num(a, 0) { return a }
+            if s.is_num(b, 1) { return a }
+            if signed { s.if_equal(a, b, kind, 1) } else { Expr {} }
+        }
+        .IntRemOp | .Int8RemOp | .Int16RemOp | .Int32RemOp | .Int64RemOp | .WordRemOp | .Word8RemOp | .Word16RemOp | .Word32RemOp | .Word64RemOp => {
+            if both is .Some((p, q)) { if !q.is_zero() { return s.num(kind, quot_rem(p, q).1) } }
+            if s.is_num(a, 0) { return a }
+            if s.is_num(b, 1) { return s.small_num(kind, 0) }
+            s.if_equal(a, b, kind, 0)
+        }
+        .IntAndOp | .WordAndOp | .Word8AndOp | .Word16AndOp | .Word32AndOp | .Word64AndOp => {
+            if both is .Some((p, q)) { return s.num(kind, fhc.exact.Int { lo: p.lo & q.lo, hi: p.hi & q.hi }) }
+            if s.cheap_eq_expr(a, b) { return a }
+            if s.is_num(a, 0) { return a }
+            if s.is_num(b, 0) { return b }
+            // All bits set.
+            let ones = kind.wrap(fhc.exact.Int.of_i64(-1))
+            if x is .Some(p) && p.cmp3(ones) == 0 { return b }
+            if y is .Some(q) && q.cmp3(ones) == 0 { return a }
+            s.same_arg_idempotent(op, a, b)
+        }
+        .IntOrOp | .WordOrOp | .Word8OrOp | .Word16OrOp | .Word32OrOp | .Word64OrOp => {
+            if both is .Some((p, q)) { return s.num(kind, fhc.exact.Int { lo: p.lo | q.lo, hi: p.hi | q.hi }) }
+            if s.cheap_eq_expr(a, b) { return a }
+            let e = s.identity(0, a, b)
+            if e.id != 0 { return e }
+            s.same_arg_idempotent(op, a, b)
+        }
+        .IntXorOp | .WordXorOp | .Word8XorOp | .Word16XorOp | .Word32XorOp | .Word64XorOp => {
+            if both is .Some((p, q)) { return s.num(kind, fhc.exact.Int { lo: p.lo ^ q.lo, hi: p.hi ^ q.hi }) }
+            let e = s.identity(0, a, b)
+            if e.id != 0 { return e }
+            s.if_equal(a, b, kind, 0)
+        }
+        // `shiftRule`; `rightIdentity 0` after it never gets a turn.
+        .IntSllOp | .Int8SllOp | .Int16SllOp | .Int32SllOp | .Int64SllOp | .WordSllOp | .Word8SllOp | .Word16SllOp | .Word32SllOp | .Word64SllOp
+        | .IntSraOp | .Int8SraOp | .Int16SraOp | .Int32SraOp | .Int64SraOp
+        | .IntSrlOp | .Int8SrlOp | .Int16SrlOp | .Int32SrlOp | .Int64SrlOp | .WordSrlOp | .Word8SrlOp | .Word16SrlOp | .Word32SrlOp | .Word64SrlOp => {
+            let .Some(by) = y else { return Expr {} }
+            if by.is_zero() { return a }
+            if by.is_negative() || by.lo > kind.bits().to_u64() { return s.small_num(kind, 0) }
+            let .Some(p) = x else { return Expr {} }
+            let n = by.lo.to_u32()
+            s.num(kind, match op {
+                .IntSllOp | .Int8SllOp | .Int16SllOp | .Int32SllOp | .Int64SllOp | .WordSllOp | .Word8SllOp | .Word16SllOp | .Word32SllOp | .Word64SllOp => p.shl(n)
+                .IntSraOp | .Int8SraOp | .Int16SraOp | .Int32SraOp | .Int64SraOp => p.shr(n)
+                _ => p.narrow_u(kind.bits()).shr(n)
+            })
+        }
+        .IntAddCOp | .WordAddCOp => {
+            let k = carry_kind(op)
+            if both is .Some((p, q)) { return s.with_carry(k, p.add(q)) }
+            let e = s.identity(0, a, b)
+            if e.id == 0 { e } else { s.mk_core_unboxed_tuple([e, s.small_num(.Int, 0)]) }
+        }
+        .IntSubCOp | .WordSubCOp => {
+            let k = carry_kind(op)
+            if both is .Some((p, q)) { return s.with_carry(k, p.sub(q)) }
+            let e = if s.is_num(b, 0) { a } else { s.if_equal(a, b, k, 0) }
+            if e.id == 0 { e } else { s.mk_core_unboxed_tuple([e, s.small_num(.Int, 0)]) }
+        }
+        .IntMul2Op => {
+            if both is .Some((p, q)) {
+                let r = p.mul(q)
+                return s.mk_core_unboxed_tuple([s.small_num(.Int, if r.fits_i64() { 0 } else { 1 }), s.num(.Int, r.shr(64)), s.num(.Int, r)])
+            }
+            let zero = if s.is_num(a, 0) { a } else if s.is_num(b, 0) { b } else { Expr {} }
+            if zero.id != 0 { return s.mk_core_unboxed_tuple([zero, zero, zero]) }
+            let other = s.identity(1, a, b)
+            if other.id == 0 { return other }
+            let sign = s.prim_call(.IntSrlOp, [other, s.small_num(.Int, 63)])
+            let high = s.prim_call(.IntSubOp, [s.small_num(.Int, 0), sign])
+            s.mk_core_unboxed_tuple([s.small_num(.Int, 0), high, other])
+        }
+        .FloatAddOp | .DoubleAddOp => {
+            if s.two_floats(a, b) is .Some((k, p, q)) { return s.float_num(k, s.plus_fraction(p, q)) }
+            if s.is_float(a, 0) { b } else if s.is_float(b, 0) { a } else { Expr {} }
+        }
+        .FloatSubOp | .DoubleSubOp => {
+            if s.two_floats(a, b) is .Some((k, p, q)) { return s.float_num(k, s.plus_fraction(p, q.negated())) }
+            if s.is_float(b, 0) { a } else { Expr {} }
+        }
+        .FloatMulOp | .DoubleMulOp => {
+            if s.two_floats(a, b) is .Some((k, p, q)) { return s.float_num(k, s.times_fraction(p, q)) }
+            if s.is_float(a, 1) { return b }
+            if s.is_float(b, 1) { return a }
+            // `strengthReduction`
+            let twice = if s.is_float(b, 2) { a } else if s.is_float(a, 2) { b } else { return Expr {} }
+            s.prim_call(if op is .FloatMulOp { .FloatAddOp } else { .DoubleAddOp }, [twice, twice])
+        }
+        .FloatDivOp | .DoubleDivOp => {
+            // `guardFloatDiv` looks at the literals before they are rounded.
+            if s.expr(a) is .Lit { lit: n } && s.expr(b) is .Lit { lit: d } {
+                let positive = match d { .Float { num, .. } | .Double { num, .. } => num.len > 0 && !num.negative, _ => false }
+                if !d.is_zero() && (!n.is_zero() || positive) { if s.two_floats(a, b) is .Some((k, p, q)) { return s.float_num(k, s.divide_fraction(p, q)) } }
+            }
+            if s.is_float(b, 1) { a } else { Expr {} }
+        }
+        .AddrAddOp => if s.is_num(b, 0) { a } else { Expr {} }
+        .TagToEnumOp => s.tag_to_enum_rule(a, b)
+        .DataToTagOp => s.data_to_tag_rule(scope, a, b)
+        _ => Expr {}
+    }
+}
+
+/// `quotRem`, where `b` isn't 0. Both have at most 64 bits besides the sign.
+priv fn quot_rem(a: fhc.exact.Int, b: fhc.exact.Int) -> (fhc.exact.Int, fhc.exact.Int) {
+    let (x, y) = (if a.is_negative() { a.neg() } else { a }, if b.is_negative() { b.neg() } else { b })
+    let (q, r) = (fhc.exact.Int.of_u64(x.lo / y.lo), fhc.exact.Int.of_u64(x.lo % y.lo))
+    (if a.is_negative() != b.is_negative() { q.neg() } else { q }, if a.is_negative() { r.neg() } else { r })
+}
+
+/// `identity`: the other argument if one of them is `x`.
+priv fn Store.identity(s: Store, x: i64, a: Expr, b: Expr) -> Expr { if s.is_num(a, x) { b } else if s.is_num(b, x) { a } else { Expr {} } }
+
+/// `equalArgs`: the number if both arguments are the same.
+priv fn Store.if_equal(mut s: Store, a: Expr, b: Expr, kind: NumKind, x: i64) -> Expr { if s.cheap_eq_expr(a, b) { s.small_num(kind, x) } else { Expr {} } }
+
+/// `sameArgIdempotentCommut`: `op (op x y) y` is `op x y`.
+priv fn Store.same_arg_idempotent(mut s: Store, op: fhc.exact.builtin.PrimOp, a: Expr, b: Expr) -> Expr {
+    for (whole, other) in [(a, b), (b, a)] {
+        if s.view_prim_call(whole, 2) is .Some((f, args)) { if f == op {
+            return if s.cheap_eq_expr(args[1], other) || s.cheap_eq_expr(args[0], other) { whole } else { Expr {} }
+        } }
+    }
+    Expr {}
+}
+
+priv fn carry_kind(op: fhc.exact.builtin.PrimOp) -> NumKind { if op is .WordAddCOp | .WordSubCOp { .Word } else { .Int } }
+
+/// `intCResult`, `wordCResult`
+priv fn Store.with_carry(mut s: Store, kind: NumKind, x: fhc.exact.Int) -> Expr {
+    let carry = if kind.wrap(x).cmp3(x) == 0 { 0 } else { 1 }
+    s.mk_core_unboxed_tuple([s.num(kind, x), s.small_num(.Int, carry)])
+}
+
+/// `binaryLit` for floating point numbers.
+priv fn Store.two_floats(mut s: Store, a: Expr, b: Expr) -> Option<(FloatKind, Ratio, Ratio)> {
+    let .Some((k, x)) = s.float_of(a) else { return .None }
+    let .Some((_, y)) = s.float_of(b) else { return .None }
+    .Some((k, x, y))
+}
+
+/// The comparisons, and whether it is one of floating point numbers.
+priv fn compare_of(op: fhc.exact.builtin.PrimOp) -> Option<(Compare, bool)> {
+    match op {
+        .IntEqOp | .Int8EqOp | .Int16EqOp | .Int32EqOp | .Int64EqOp | .WordEqOp | .Word8EqOp | .Word16EqOp | .Word32EqOp | .Word64EqOp | .CharEqOp => .Some((.Eq, false))
+        .FloatEqOp | .DoubleEqOp => .Some((.Eq, true))
+        .IntNeOp | .Int8NeOp | .Int16NeOp | .Int32NeOp | .Int64NeOp | .WordNeOp | .Word8NeOp | .Word16NeOp | .Word32NeOp | .Word64NeOp | .CharNeOp => .Some((.Ne, false))
+        .FloatNeOp | .DoubleNeOp => .Some((.Ne, true))
+        .IntGtOp | .Int8GtOp | .Int16GtOp | .Int32GtOp | .Int64GtOp | .WordGtOp | .Word8GtOp | .Word16GtOp | .Word32GtOp | .Word64GtOp | .CharGtOp => .Some((.Gt, false))
+        .FloatGtOp | .DoubleGtOp => .Some((.Gt, true))
+        .IntGeOp | .Int8GeOp | .Int16GeOp | .Int32GeOp | .Int64GeOp | .WordGeOp | .Word8GeOp | .Word16GeOp | .Word32GeOp | .Word64GeOp | .CharGeOp => .Some((.Ge, false))
+        .FloatGeOp | .DoubleGeOp => .Some((.Ge, true))
+        .IntLtOp | .Int8LtOp | .Int16LtOp | .Int32LtOp | .Int64LtOp | .WordLtOp | .Word8LtOp | .Word16LtOp | .Word32LtOp | .Word64LtOp | .CharLtOp => .Some((.Lt, false))
+        .FloatLtOp | .DoubleLtOp => .Some((.Lt, true))
+        .IntLeOp | .Int8LeOp | .Int16LeOp | .Int32LeOp | .Int64LeOp | .WordLeOp | .Word8LeOp | .Word16LeOp | .Word32LeOp | .Word64LeOp | .CharLeOp => .Some((.Le, false))
+        .FloatLeOp | .DoubleLeOp => .Some((.Le, true))
+        _ => .None
+    }
+}
+
+/// `mkFloatingRelOpRule`: literals only, as `x == x` doesn't hold for every `x`.
+priv fn Store.compare_floats(mut s: Store, c: Compare, a: Expr, b: Expr) -> Expr {
+    match s.two_floats(a, b) { .Some((_, x, y)) => s.truth(c.holds(s.compare_fractions(x, y))), .None => Expr {} }
+}
+
+/// `mkRelOpRule`
+priv fn Store.compare_rules(mut s: Store, c: Compare, a: Expr, b: Expr) -> Expr {
+    if s.num_of(a) is .Some(x) { if s.num_of(b) is .Some(y) { return s.truth(c.holds(x.cmp3(y))) } }
+    if s.expr(a) is .Lit { lit: .Char { c: x } } { if s.expr(b) is .Lit { lit: .Char { c: y } } { return s.truth(c.holds(cmp_u64(x.to_u64(), y.to_u64()))) } }
+    if s.cheap_eq_expr(a, b) { return s.truth(c.holds(0)) }
+    match c { .Eq | .Ne => s.lit_eq(c is .Eq, a, b), _ => s.bounds_cmp(c, a, b) }
+}
+
+/// `litEq`: a comparison with a literal becomes a `case`.
+priv fn Store.lit_eq(mut s: Store, is_eq: bool, a: Expr, b: Expr) -> Expr {
+    for (l, other) in [(a, b), (b, a)] {
+        let .Lit { lit } = s.expr(l) else { continue }
+        if lit.is_lifted() { continue }
+        // `mkWildCase`
+        let binder = s.mk_wild_val_binder(s.wired.many_ty, s.literal_type(lit))
+        let alts = s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: s.truth(!is_eq) }, Alt { con: .Lit { lit }, vars: Vars {}, rhs: s.truth(is_eq) }])
+        return s.add_expr(.Case { scrut: other, binder, ty: s.wired.int_prim_ty, alts })
+    }
+    Expr {}
+}
+
+/// `boundsCmp`, `mkRuleFn`: comparisons with the smallest and the largest number.
+priv fn Store.bounds_cmp(mut s: Store, c: Compare, a: Expr, b: Expr) -> Expr {
+    if s.is_extreme(a, false) { if c is .Gt | .Le { return s.truth(c is .Le) } }
+    if s.is_extreme(b, false) { if c is .Ge | .Lt { return s.truth(c is .Ge) } }
+    if s.is_extreme(a, true) { if c is .Ge | .Lt { return s.truth(c is .Ge) } }
+    if s.is_extreme(b, true) { if c is .Gt | .Le { return s.truth(c is .Le) } }
+    Expr {}
+}
+
+/// `isMinBound`, and with `max` `isMaxBound`.
+priv fn Store.is_extreme(s: Store, e: Expr, max: bool) -> bool {
+    match s.expr(e) {
+        .Lit { lit: .Char { c } } => c == (if max { 0x10ffff } else { 0 })
+        .Lit { lit: .Number { kind, .. } } => {
+            let .Some(x) = s.num_of(e) else { return false }
+            let ones = kind.wrap(fhc.exact.Int.of_i64(-1))
+            // For signed numbers these are `0111..` and `1000..`.
+            let top = fhc.exact.Int.of_u64(1).shl(kind.bits() - 1)
+            let bound = if kind.is_signed() { if max { top.sub(fhc.exact.Int.of_u64(1)) } else { top.neg() } } else if max { ones } else { fhc.exact.Int {} }
+            x.cmp3(bound) == 0
+        }
+        _ => false
+    }
+}
+
+/// `fmaRules`
+priv fn Store.fma_rules(mut s: Store, sign: FmaSign, args: [Expr]) -> Expr {
+    let (x, y, z) = (args[0], args[1], args[2])
+    let negated = sign is .NegAdd | .NegSub
+    // `fmaLit`
+    if s.two_floats(x, y) is .Some((k, p, q)) { if s.float_of(z) is .Some((_, r)) {
+        let product = s.times_fraction(p, q)
+        return s.float_num(k, s.plus_fraction(if negated { product.negated() } else { product }, if sign is .Add | .NegAdd { r } else { r.negated() }))
+    } }
+    // Without a literal nothing below fits.
+    let double = false
+    for e in args { if s.expr(e) is .Lit { lit: .Double { .. } } { double = true } }
+    let neg: fhc.exact.builtin.PrimOp = if double { .DoubleNegOp } else { .FloatNegOp }
+    let add: fhc.exact.builtin.PrimOp = if double { .DoubleAddOp } else { .FloatAddOp }
+    let sub: fhc.exact.builtin.PrimOp = if double { .DoubleSubOp } else { .FloatSubOp }
+    // `fmaZero_z`
+    if s.is_float(z, 0) {
+        let product = s.prim_call(if double { .DoubleMulOp } else { .FloatMulOp }, [x, y])
+        return if negated { s.prim_call(neg, [product]) } else { product }
+    }
+    // `fmaOne`
+    let (minus, t) = if s.is_float(x, 1) { (false, y) } else if s.is_float(x, -1) { (true, y) } else if s.is_float(y, 1) { (false, x) } else if s.is_float(y, -1) { (true, x) } else { return Expr {} }
+    if sign is .Add | .NegAdd { return if minus == negated { s.prim_call(add, [t, z]) } else { s.prim_call(sub, [z, t]) } }
+    if minus == negated { s.prim_call(sub, [t, z]) } else { s.prim_call(neg, [s.prim_call(add, [t, z])]) }
+}
+
+/// `tagToEnumRule`
+priv fn Store.tag_to_enum_rule(mut s: Store, ty: Expr, tag: Expr) -> Expr {
+    let .Type { ty: t } = s.expr(ty) else { return Expr {} }
+    let .Some(i) = s.num_of(tag) else { return Expr {} }
+    if s.split_ty_con_app(t) is .Some((tc, tys)) { if s.is_enumeration_tycon(tc) {
+        let cons = s.tycon_data_cons(tc)
+        if i.is_negative() || i.lo >= cons.len.to_u64() { return Expr {} }
+        let con = DataCon { id: s.words[cons.from.to_u64() + i.lo] }
+        return s.mk_ty_apps(s.mk_var(s.data_con_work_id(con)), tys)
+    } }
+    s.mk_impossible_expr(t, "tagToEnum# on non-enumeration type")
+}
+
+/// `dataToTagRule`
+priv fn Store.data_to_tag_rule(mut s: Store, scope: InScopeEnv, ty: Expr, e: Expr) -> Expr {
+    let .Type { ty: t } = s.expr(ty) else { return Expr {} }
+    if s.view_prim_call(e, 2) is .Some((.TagToEnumOp, args)) {
+        if s.expr(args[0]) is .Type { ty: u } { if s.eq_type(t, u) { return args[1] } }
+    }
+    let .Some(app) = s.expr_is_con_app(scope, e) else { return Expr {} }
+    s.wrap_floats(app.floats, s.small_num(.Int, s.datacon_header(app.con).tag.to_i64() - 1))
+}
+
+/// `caseRules2`: `quotRem` of which only one result is used.
+fn Store.case_rules2(mut s: Store, scrut: Expr, binder: Var, a: Alt) -> Option<(Expr, Var, Alt)> {
+    let .Some((op, args)) = s.view_prim_call(scrut, 2) else { return .None }
+    let (quot, rem, kind): (fhc.exact.builtin.PrimOp, fhc.exact.builtin.PrimOp, NumKind) = match op {
+        .IntQuotRemOp => (.IntQuotOp, .IntRemOp, .Int)
+        .Int8QuotRemOp => (.Int8QuotOp, .Int8RemOp, .Int8)
+        .Int16QuotRemOp => (.Int16QuotOp, .Int16RemOp, .Int16)
+        .Int32QuotRemOp => (.Int32QuotOp, .Int32RemOp, .Int32)
+        .WordQuotRemOp => (.WordQuotOp, .WordRemOp, .Word)
+        .Word8QuotRemOp => (.Word8QuotOp, .Word8RemOp, .Word8)
+        .Word16QuotRemOp => (.Word16QuotOp, .Word16RemOp, .Word16)
+        .Word32QuotRemOp => (.Word32QuotOp, .Word32RemOp, .Word32)
+        _ => return .None
+    }
+    if !(a.con is .Data { .. }) || a.vars.len != 2 || !s.is_dead_binder(binder) { return .None }
+    let (q, r) = (s.var_at(a.vars, 0), s.var_at(a.vars, 1))
+    let alt = Alt { con: .Default, vars: Vars {}, rhs: a.rhs }
+    if s.is_dead_binder(q) { return .Some((s.prim_call(rem, args), r, alt)) }
+    if s.is_dead_binder(r) { return .Some((s.prim_call(quot, args), q, alt)) }
+    .None
+}
+
+// ---- The rules of functions ----
+
+/// `builtinRules` and `builtinBignumRules`. `natural` says that the result is a `Natural` and not an `Integer`.
+@derive(Copy)
+priv enum BuiltinRule {
+    /// `match_cstring_foldr_lit`
+    FoldrLit
+    /// `match_cstring_append_lit`
+    AppendLit { utf8: bool }
+    EqString
+    CStringLength
+    Inline
+    UnsafeEqualityProof
+    DivInt
+    ModInt
+    /// `lit_to_integer`
+    ToInteger
+    /// `integer_to_lit`
+    IntegerToNum { kind: NumKind }
+    IntegerToFloat { kind: FloatKind }
+    /// `integer_to_natural`
+    IntegerToNatural { throws: bool, clamps: bool }
+    NaturalToWord
+    BigNatEq
+    BigNatCompare
+    /// `integer_binop`, `natural_binop`
+    Binary { op: BigOp, natural: bool }
+    /// `natural_sub`
+    NaturalSubKnown
+    NaturalSub
+    /// `bignum_unop`
+    Unary { op: BigOp }
+    PopCount { natural: bool }
+    Bit { natural: bool }
+    TestBit
+    Shift { left: bool, natural: bool }
+    /// `divop_one`, `divop_both`: which of quotient and remainder it gives; `floor` as in `divMod`.
+    Divide { floor: bool, quot: bool, rem: bool, natural: bool }
+    /// `rational_to`
+    RationalTo { kind: FloatKind }
+    /// `integer_encode_float`
+    EncodeFloat { kind: FloatKind }
+}
+
+@derive(Copy, Eq)
+priv enum BigOp { Add, Sub, Mul, Gcd, Lcm, And, Or, Xor, Negate, Abs, Complement }
+
+/// The rule of the function with this key.
+priv fn builtin_rule(key: u64) -> Option<BuiltinRule> {
+    // The names that GHC knows by their keys have this tag.
+    if fhc.exact.unique_tag(key) != '0' { return .None }
+    for r in BUILTIN_RULES { if r.key == key { return .Some(r.rule) } }
+    .None
+}
+
+priv struct KeyedRule { key: u64, rule: BuiltinRule }
+
+
+priv const BUILTIN_RULES: [KeyedRule; 71] = [
+    KeyedRule { key: fhc.exact.builtin.UNPACK_C_STRING_FOLDR_ID_KEY, rule: .FoldrLit }
+    KeyedRule { key: fhc.exact.builtin.UNPACK_C_STRING_FOLDR_UTF8_ID_KEY, rule: .FoldrLit }
+    KeyedRule { key: fhc.exact.builtin.UNPACK_C_STRING_APPEND_ID_KEY, rule: .AppendLit { utf8: false } }
+    KeyedRule { key: fhc.exact.builtin.UNPACK_C_STRING_APPEND_UTF8_ID_KEY, rule: .AppendLit { utf8: true } }
+    KeyedRule { key: fhc.exact.builtin.EQ_STRING_ID_KEY, rule: .EqString }
+    KeyedRule { key: fhc.exact.builtin.CSTRING_LENGTH_ID_KEY, rule: .CStringLength }
+    KeyedRule { key: fhc.exact.builtin.INLINE_ID_KEY, rule: .Inline }
+    KeyedRule { key: fhc.exact.builtin.UNSAFE_EQUALITY_PROOF_ID_KEY, rule: .UnsafeEqualityProof }
+    KeyedRule { key: fhc.exact.builtin.DIV_INT_ID_KEY, rule: .DivInt }
+    KeyedRule { key: fhc.exact.builtin.MOD_INT_ID_KEY, rule: .ModInt }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_FROM_WORD_ID_KEY, rule: .ToInteger }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_FROM_INT64_ID_KEY, rule: .ToInteger }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_FROM_WORD64_ID_KEY, rule: .ToInteger }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_FROM_NATURAL_ID_KEY, rule: .ToInteger }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_WORD_ID_KEY, rule: .IntegerToNum { kind: .Word } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_INT_ID_KEY, rule: .IntegerToNum { kind: .Int } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_WORD64_ID_KEY, rule: .IntegerToNum { kind: .Word64 } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_INT64_ID_KEY, rule: .IntegerToNum { kind: .Int64 } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_FLOAT_ID_KEY, rule: .IntegerToFloat { kind: .Float } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_DOUBLE_ID_KEY, rule: .IntegerToFloat { kind: .Double } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_NATURAL_CLAMP_ID_KEY, rule: .IntegerToNatural { throws: false, clamps: true } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_NATURAL_ID_KEY, rule: .IntegerToNatural { throws: false, clamps: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TO_NATURAL_THROW_ID_KEY, rule: .IntegerToNatural { throws: true, clamps: false } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_TO_WORD_ID_KEY, rule: .NaturalToWord }
+    KeyedRule { key: fhc.exact.builtin.BIGNAT_EQ_ID_KEY, rule: .BigNatEq }
+    KeyedRule { key: fhc.exact.builtin.BIGNAT_COMPARE_ID_KEY, rule: .BigNatCompare }
+    KeyedRule { key: fhc.exact.builtin.BIGNAT_COMPARE_WORD_ID_KEY, rule: .BigNatCompare }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_ADD_ID_KEY, rule: .Binary { op: .Add, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_SUB_ID_KEY, rule: .Binary { op: .Sub, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_MUL_ID_KEY, rule: .Binary { op: .Mul, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_GCD_ID_KEY, rule: .Binary { op: .Gcd, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_LCM_ID_KEY, rule: .Binary { op: .Lcm, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_AND_ID_KEY, rule: .Binary { op: .And, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_OR_ID_KEY, rule: .Binary { op: .Or, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_XOR_ID_KEY, rule: .Binary { op: .Xor, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_ADD_ID_KEY, rule: .Binary { op: .Add, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_MUL_ID_KEY, rule: .Binary { op: .Mul, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_GCD_ID_KEY, rule: .Binary { op: .Gcd, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_LCM_ID_KEY, rule: .Binary { op: .Lcm, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_AND_ID_KEY, rule: .Binary { op: .And, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_OR_ID_KEY, rule: .Binary { op: .Or, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_XOR_ID_KEY, rule: .Binary { op: .Xor, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_SUB_UNSAFE_ID_KEY, rule: .NaturalSubKnown }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_SUB_THROW_ID_KEY, rule: .NaturalSubKnown }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_SUB_ID_KEY, rule: .NaturalSub }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_NEGATE_ID_KEY, rule: .Unary { op: .Negate } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_ABS_ID_KEY, rule: .Unary { op: .Abs } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_COMPLEMENT_ID_KEY, rule: .Unary { op: .Complement } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_POP_COUNT_ID_KEY, rule: .PopCount { natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_BIT_ID_KEY, rule: .Bit { natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_TEST_BIT_ID_KEY, rule: .TestBit }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_SHIFT_L_ID_KEY, rule: .Shift { left: true, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_SHIFT_R_ID_KEY, rule: .Shift { left: false, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_POP_COUNT_ID_KEY, rule: .PopCount { natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_BIT_ID_KEY, rule: .Bit { natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_TEST_BIT_ID_KEY, rule: .TestBit }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_SHIFT_L_ID_KEY, rule: .Shift { left: true, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_SHIFT_R_ID_KEY, rule: .Shift { left: false, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_QUOT_ID_KEY, rule: .Divide { floor: false, quot: true, rem: false, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_REM_ID_KEY, rule: .Divide { floor: false, quot: false, rem: true, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_DIV_ID_KEY, rule: .Divide { floor: true, quot: true, rem: false, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_MOD_ID_KEY, rule: .Divide { floor: true, quot: false, rem: true, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_DIV_MOD_ID_KEY, rule: .Divide { floor: true, quot: true, rem: true, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_QUOT_REM_ID_KEY, rule: .Divide { floor: false, quot: true, rem: true, natural: false } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_QUOT_ID_KEY, rule: .Divide { floor: false, quot: true, rem: false, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_REM_ID_KEY, rule: .Divide { floor: false, quot: false, rem: true, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.NATURAL_QUOT_REM_ID_KEY, rule: .Divide { floor: false, quot: true, rem: true, natural: true } }
+    KeyedRule { key: fhc.exact.builtin.RATIONAL_TO_FLOAT_ID_KEY, rule: .RationalTo { kind: .Float } }
+    KeyedRule { key: fhc.exact.builtin.RATIONAL_TO_DOUBLE_ID_KEY, rule: .RationalTo { kind: .Double } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_ENCODE_FLOAT_ID_KEY, rule: .EncodeFloat { kind: .Float } }
+    KeyedRule { key: fhc.exact.builtin.INTEGER_ENCODE_DOUBLE_ID_KEY, rule: .EncodeFloat { kind: .Double } }
+]
+
+/// `ruleArity`
+priv fn BuiltinRule.arity(r: BuiltinRule) -> u32 {
+    match r {
+        .FoldrLit => 4
+        .UnsafeEqualityProof => 3
+        .AppendLit { .. } | .EqString | .Inline | .DivInt | .ModInt | .BigNatEq | .BigNatCompare | .Binary { .. } | .NaturalSubKnown | .NaturalSub
+        | .TestBit | .Shift { .. } | .Divide { .. } | .RationalTo { .. } | .EncodeFloat { .. } => 2
+        _ => 1
+    }
+}
+
+/// Whether it is one of `builtinBignumRules`.
+priv fn BuiltinRule.is_about_bignums(r: BuiltinRule) -> bool {
+    !(r is .FoldrLit | .AppendLit { .. } | .EqString | .CStringLength | .Inline | .UnsafeEqualityProof | .DivInt | .ModInt)
+}
+
+/// What the rule gives, or 0. There are as many arguments as it takes.
+priv fn Store.apply_builtin_rule(mut s: Store, scope: InScopeEnv, r: BuiltinRule, fun: Var, args: [Expr]) -> Expr {
+    match r {
+        .FoldrLit => s.foldr_lit_rule(scope, s.unique(fun), args)
+        .AppendLit { utf8 } => s.append_lit_rule(scope, fun, utf8, args[0], args[1])
+        .EqString => {
+            // `match_eq_string`
+            let (.Some((f, x)), .Some((g, y))) = (s.unpacked_literal(scope, args[0]), s.unpacked_literal(scope, args[1])) else { return Expr {} }
+            if f != g || !is_unpack_c_string(f) { return Expr {} }
+            s.mk_var(s.data_con_work_id(s.known_datacon(if x == y { fhc.exact.builtin.TRUE_DATACON_KEY } else { fhc.exact.builtin.FALSE_DATACON_KEY })))
+        }
+        .CStringLength => {
+            // `match_cstring_length`
+            let .Some(.String { s: x }) = s.expr_is_literal(scope, args[0]) else { return Expr {} }
+            let text = s.names.text_of(x.id)
+            let n = 0u64
+            while n < text.len() && text[n] != 0 { n += 1 }
+            s.small_num(.Int, n.to_i64())
+        }
+        .Inline => {
+            // `match_inline`
+            let (head, rest) = s.collect_args(args[1])
+            let .Var { v } = s.expr(head) else { return Expr {} }
+            let template = s.unfolding_template(s.real_id_unfolding(v))
+            if template.id == 0 { template } else { s.mk_apps(template, rest) }
+        }
+        .UnsafeEqualityProof => {
+            // `unsafeEqualityProofRule`
+            let (.Type { ty: t1 }, .Type { ty: t2 }) = (s.expr(args[1]), s.expr(args[2])) else { return Expr {} }
+            if !s.eq_type(t1, t2) { return Expr {} }
+            let con = s.tycon_single_data_con(s.known_tycon(fhc.exact.builtin.UNSAFE_EQUALITY_TYCON_KEY))
+            s.mk_apps(s.mk_var(s.data_con_wrap_id(con)), [args[0], args[1]])
+        }
+        .DivInt | .ModInt => {
+            let (a, b) = (args[0], args[1])
+            let is_div = r is .DivInt
+            let .Some(d) = s.num_of(b) else { return if s.is_num(a, 0) { a } else { Expr {} } }
+            if s.num_of(a) is .Some(n) { if !d.is_zero() {
+                let (q, m) = quot_rem(n, d)
+                let down = !m.is_zero() && m.is_negative() != d.is_negative()
+                return s.num(.Int, if is_div { if down { q.sub(fhc.exact.Int.of_u64(1)) } else { q } } else if down { m.add(d) } else { m })
+            } }
+            if s.is_num(a, 0) { return a }
+            // `exactLog2`
+            if d.is_negative() || d.is_zero() || d.lo.popcount() != 1 { return Expr {} }
+            if is_div { s.prim_call(.IntSraOp, [a, s.small_num(.Int, d.lo.trailing_zeros().to_i64())]) } else { s.prim_call(.IntAndOp, [a, s.num(.Int, d.sub(fhc.exact.Int.of_u64(1)))]) }
+        }
+        _ => s.apply_bignum_rule(scope, r, args)
+    }
+}
+
+/// `builtinBignumRules`
+priv fn Store.apply_bignum_rule(mut s: Store, scope: InScopeEnv, r: BuiltinRule, args: [Expr]) -> Expr {
+    match r {
+        .ToInteger => match s.bignum_literal(scope, args[0]) { .Some(x) => s.mk_integer_expr(x), .None => Expr {} }
+        .IntegerToNum { kind } => match s.big_integer_literal(scope, args[0]) { .Some(x) => s.num(kind, s.low_bits(x)), .None => Expr {} }
+        .IntegerToFloat { kind } => match s.big_integer_literal(scope, args[0]) { .Some(x) => s.float_num(kind, Ratio { num: x, den: s.big_of_u64(1) }), .None => Expr {} }
+        .IntegerToNatural { throws, clamps } => match s.integer_literal(scope, args[0]) {
+            .Some(x) => if !x.negative { s.mk_natural_expr(x) } else if throws { Expr {} } else { s.mk_natural_expr(if clamps { Big {} } else { x.absolute() }) }
+            .None => Expr {}
+        }
+        .NaturalToWord => match s.natural_literal(scope, args[0]) { .Some(x) => s.num(.Word, s.low_bits(x)), .None => Expr {} }
+        .Unary { op } => match s.bignum_literal(scope, args[0]) {
+            .Some(x) => s.mk_integer_expr(match op { .Negate => x.negated(), .Abs => x.absolute(), _ => s.complement_big(x) })
+            .None => Expr {}
+        }
+        .PopCount { natural } => match s.bignum_literal(scope, args[0]) { .Some(x) => s.small_num(if natural { .Word } else { .Int }, s.pop_count_big(x)), .None => Expr {} }
+        .Bit { natural } => match s.number_literal(scope, args[0]) {
+            .Some(x) => {
+                let .Some(n) = s.small_int(x) else { return Expr {} }
+                if n.is_negative() || n.lo > 64 { return Expr {} }
+                s.bignum_expr(natural, s.shift_left_big(s.big_of_u64(1), n.lo))
+            }
+            .None => Expr {}
+        }
+        .BigNatEq | .BigNatCompare | .Binary { .. } | .NaturalSubKnown | .NaturalSub | .Divide { .. } | .RationalTo { .. } => {
+            let .Some(x) = s.bignum_operand(scope, r, args[0]) else { return Expr {} }
+            let .Some(y) = s.bignum_operand(scope, r, args[1]) else { return Expr {} }
+            s.fold_bignums(r, x, y)
+        }
+        .TestBit | .Shift { .. } | .EncodeFloat { .. } => {
+            let .Some(x) = (if r is .EncodeFloat { .. } { s.integer_literal(scope, args[0]) } else { s.bignum_literal(scope, args[0]) }) else { return Expr {} }
+            let .Some(y) = s.number_literal(scope, args[1]) else { return Expr {} }
+            let .Some(n) = s.small_int(y) else { return Expr {} }
+            match r {
+                .TestBit => if n.is_negative() || !n.fits_i64() { Expr {} } else { s.truth(s.test_bit_big(x, n.lo)) }
+                .Shift { left, natural } => {
+                    if n.is_negative() || n.lo > 4 { return Expr {} }
+                    s.bignum_expr(natural, if left { s.shift_left_big(x, n.lo) } else { s.shift_right_big(x, n.lo) })
+                }
+                .EncodeFloat { kind } => if n.fits_i64() { s.encode_float(kind, x, n.to_i64()) } else { Expr {} }
+                _ => Expr {}
+            }
+        }
+        _ => Expr {}
+    }
+}
+
+/// An argument of a rule with two of them.
+priv fn Store.bignum_operand(mut s: Store, scope: InScopeEnv, r: BuiltinRule, e: Expr) -> Option<Big> {
+    match r {
+        .Binary { natural: true, .. } | .NaturalSub | .NaturalSubKnown => s.natural_literal(scope, e)
+        .Binary { .. } | .RationalTo { .. } => s.integer_literal(scope, e)
+        _ => s.bignum_literal(scope, e)
+    }
+}
+
+/// The rules with two numbers of any size.
+priv fn Store.fold_bignums(mut s: Store, r: BuiltinRule, x: Big, y: Big) -> Expr {
+    match r {
+        .BigNatEq => s.truth(s.cmp_big(x, y) == 0)
+        .BigNatCompare => {
+            let order = s.cmp_big(x, y)
+            let key = if order < 0 { fhc.exact.builtin.ORD_LT_DATACON_KEY } else if order == 0 { fhc.exact.builtin.ORD_EQ_DATACON_KEY } else { fhc.exact.builtin.ORD_GT_DATACON_KEY }
+            // GHC takes its own constructors here. Alternatives name those of the interface, and we tell constructors apart by their ids.
+            let con = match s.things.get_cloned(key) {
+                .Some(.DataCon { con }) => con
+                _ => if order < 0 { s.wired.lt } else if order == 0 { s.wired.eq } else { s.wired.gt }
+            }
+            s.mk_var(s.data_con_work_id(con))
+        }
+        .Binary { op, natural } => s.bignum_expr(natural, match op {
+            .Add => s.plus_big(x, y)
+            .Sub => s.minus_big(x, y)
+            .Mul => s.mul_big(x, y)
+            .Gcd => s.gcd_big(x, y)
+            .Lcm => s.lcm_big(x, y)
+            .And => s.bits_big(.And, x, y)
+            .Or => s.bits_big(.Or, x, y)
+            _ => s.bits_big(.Xor, x, y)
+        })
+        .NaturalSubKnown => {
+            let d = s.minus_big(x, y)
+            if d.negative { Expr {} } else { s.mk_natural_expr(d) }
+        }
+        .NaturalSub => {
+            let d = s.minus_big(x, y)
+            let unit = s.mk_unboxed_tuple_ty(s.add_tys([]))
+            let tys = s.add_tys([unit, s.wired.natural_ty])
+            if d.negative { s.mk_core_unboxed_sum(1, tys, s.mk_core_unboxed_tuple([])) } else { s.mk_core_unboxed_sum(2, tys, s.mk_natural_expr(d)) }
+        }
+        .Divide { floor, quot, rem, natural } => {
+            if y.len == 0 { return Expr {} }
+            let (q, m) = if floor { s.div_mod_big(x, y) } else { s.quot_rem_big(x, y) }
+            if !rem { return s.bignum_expr(natural, q) }
+            if !quot { return s.bignum_expr(natural, m) }
+            let first = s.bignum_expr(natural, q)
+            s.mk_core_unboxed_tuple([first, s.bignum_expr(natural, m)])
+        }
+        .RationalTo { kind } => {
+            if y.len == 0 { return Expr {} }
+            let value = s.float_num(kind, Ratio { num: if y.negative { x.negated() } else { x }, den: y.absolute() })
+            let con = s.known_datacon(if kind is .Float { fhc.exact.builtin.FLOAT_DATACON_KEY } else { fhc.exact.builtin.DOUBLE_DATACON_KEY })
+            s.mk_core_con_apps(con, [value])
+        }
+        _ => Expr {}
+    }
+}
+
+/// `mk_lit $ encodeFloat m e`, as the runtime system computes it: a `Float` is rounded twice, first to a `Double`.
+priv fn Store.encode_float(mut s: Store, kind: FloatKind, m: Big, e: i64) -> Expr {
+    let one = s.big_of_u64(1)
+    let mantissa = m
+    let by = e
+    if m.len < 2 && s.low_bits(m).fits_i64() {
+        // `intToDouble#`, or `__int_encodeDouble`, which rounds the integer first and makes the smallest `Int` a positive number.
+        mantissa = s.round_fraction(.Double, Ratio { num: m, den: one }).num
+        if e != 0 && s.low_bits(m).lo == 1 << 63 { mantissa = mantissa.negated() }
+    } else {
+        // `integer_gmp_mpn_get_d` drops the bits after the first 53, and its exponent wraps to 32 bits.
+        let bits = m.len.to_u64() * 64 - s.limbs[(m.from + m.len - 1).to_u64()].leading_zeros()
+        let above = s.shift_right_big(m.absolute(), bits - 53)
+        mantissa = s.shift_left_big(above, bits - 53)
+        if m.negative { mantissa = mantissa.negated() }
+        if e != 0 {
+            let low = (bits.to_i64() + (e & 0xffff_ffff)) & 0xffff_ffff
+            by = (if low >= 1 << 31 { low - (1 << 32) } else { low }) - bits.to_i64()
+        }
+    }
+    // No number needs a bigger power of two than these.
+    by = std.num.max(-5000 - m.len.to_i64() * 64, std.num.min(by, 5000))
+    let power = if by >= 0 { Ratio { num: s.shift_left_big(one, by.to_u64()), den: one } } else { Ratio { num: one, den: s.shift_left_big(one, (-by).to_u64()) } }
+    let double = s.round_fraction(.Double, s.times_fraction(Ratio { num: mantissa, den: one }, power))
+    s.float_num(kind, double)
+}
+
+/// `mkIntegerExpr` or `mkNaturalExpr`
+priv fn Store.bignum_expr(mut s: Store, natural: bool, x: Big) -> Expr { if natural { s.mk_natural_expr(x) } else { s.mk_integer_expr(x) } }
+
+/// `isLitNumConApp`
+priv fn Store.lit_num_con_app(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<(u64, Big)> {
+    let .Some(app) = s.expr_is_con_app(scope, e) else { return .None }
+    if app.args.len() != 1 { return .None }
+    let .Some(.Number { value, .. }) = s.expr_is_literal(scope, app.args[0]) else { return .None }
+    .Some((s.name_unique(s.datacon_header(app.con).name), value))
+}
+
+/// `isBigIntegerLiteral`: an `Integer` that doesn't fit in an `Int`.
+priv fn Store.big_integer_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<Big> {
+    let .Some((con, x)) = s.lit_num_con_app(scope, e) else { return .None }
+    if con == fhc.exact.builtin.INTEGER_IN_DATACON_KEY { .Some(x.negated()) } else if con == fhc.exact.builtin.INTEGER_IP_DATACON_KEY { .Some(x) } else { .None }
+}
+
+/// `isIntegerLiteral`
+priv fn Store.integer_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<Big> {
+    let .Some((con, x)) = s.lit_num_con_app(scope, e) else { return .None }
+    if con == fhc.exact.builtin.INTEGER_IS_DATACON_KEY { .Some(x) } else { s.big_integer_literal(scope, e) }
+}
+
+/// `isNaturalLiteral`
+priv fn Store.natural_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<Big> {
+    let .Some((con, x)) = s.lit_num_con_app(scope, e) else { return .None }
+    if con == fhc.exact.builtin.NATURAL_NS_DATACON_KEY || con == fhc.exact.builtin.NATURAL_NB_DATACON_KEY { .Some(x) } else { .None }
+}
+
+/// `isNumberLiteral`
+priv fn Store.number_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<Big> {
+    match s.expr_is_literal(scope, e) { .Some(.Number { value, .. }) => .Some(value), _ => .None }
+}
+
+/// `isBignumLiteral`
+priv fn Store.bignum_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<Big> {
+    if s.number_literal(scope, e) is .Some(x) { return .Some(x) }
+    if s.integer_literal(scope, e) is .Some(x) { return .Some(x) }
+    s.natural_literal(scope, e)
+}
+
+// ---- Strings ----
+
+/// `stripStrTopTicks`: what a variable stands for, if that is worth duplicating.
+priv fn Store.expanded(mut s: Store, scope: InScopeEnv, e: Expr) -> Expr {
+    let .Var { v } = s.expr(e) else { return s.without_floatable_ticks(e) }
+    let u = s.unfolding_within(scope, v)
+    if !is_expandable_unfolding(u) { return e }
+    let template = s.unfolding_template(u)
+    s.without_floatable_ticks(template)
+}
+
+priv fn is_unpack_c_string(key: u64) -> bool { key == fhc.exact.builtin.UNPACK_C_STRING_ID_KEY || key == fhc.exact.builtin.UNPACK_C_STRING_UTF8_ID_KEY }
+
+/// For a function applied to a string literal and nothing else: the function's key and the string.
+priv fn Store.unpacked_literal(mut s: Store, scope: InScopeEnv, e: Expr) -> Option<(u64, Str)> {
+    let .App { fun, arg } = s.expr(s.expanded(scope, e)) else { return .None }
+    let .Var { v } = s.expr(fun) else { return .None }
+    match s.expr_is_literal(scope, arg) { .Some(.String { s: x }) => .Some((s.unique(v), x)), _ => .None }
+}
+
+/// The literal of both strings together.
+priv fn Store.joined_literal(mut s: Store, a: Str, b: Str) -> Expr {
+    let text = s.names.text_of(a.id).to_vec()
+    text.push_bytes(s.names.text_of(b.id))
+    s.add_expr(.Lit { lit: .String { s: s.str(text) } })
+}
+
+/// `match_cstring_append_lit`
+priv fn Store.append_lit_rule(mut s: Store, scope: InScopeEnv, fun: Var, utf8: bool, lit: Expr, rest: Expr) -> Expr {
+    let .Some(.String { s: x }) = s.expr_is_literal(scope, lit) else { return Expr {} }
+    let e = s.expanded(scope, rest)
+    let (head, args) = s.collect_args(e)
+    let .Var { v } = s.expr(head) else { return Expr {} }
+    let unpack = if utf8 { fhc.exact.builtin.UNPACK_C_STRING_UTF8_ID_KEY } else { fhc.exact.builtin.UNPACK_C_STRING_ID_KEY }
+    if !(args.len() == 1 && s.unique(v) == unpack || args.len() == 2 && s.unique(v) == s.unique(fun)) { return Expr {} }
+    let .Some(.String { s: y }) = s.expr_is_literal(scope, args[0]) else { return Expr {} }
+    args[0] = s.joined_literal(x, y)
+    s.mk_apps(head, args)
+}
+
+/// `match_cstring_foldr_lit`
+priv fn Store.foldr_lit_rule(mut s: Store, scope: InScopeEnv, key: u64, args: [Expr]) -> Expr {
+    let e = s.expanded(scope, args[3])
+    let (head, inner) = s.collect_args(e)
+    let .Var { v } = s.expr(head) else { return Expr {} }
+    if inner.len() != 4 || s.unique(v) != key { return Expr {} }
+    let .Some(.String { s: x }) = s.expr_is_literal(scope, args[1]) else { return Expr {} }
+    let .Some(.String { s: y }) = s.expr_is_literal(scope, inner[1]) else { return Expr {} }
+    if !s.eq_core_expr(args[2], inner[2]) { return Expr {} }
+    let fun = s.expanded(scope, args[2])
+    s.mk_apps(head, [args[0], s.joined_literal(x, y), fun, inner[3]])
+}
+
+/// `State# RealWorld`
+fn Store.real_world_state_ty(mut s: Store) -> Ty {
+    let world = s.mk_ty_con_ty(s.known_tycon(fhc.exact.builtin.REAL_WORLD_TYCON_KEY))
+    s.mk_ty_con_app(s.known_tycon(fhc.exact.builtin.STATE_PRIM_TYCON_KEY), s.add_tys([world]))
+}

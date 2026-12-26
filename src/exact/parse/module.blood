@@ -1,0 +1,401 @@
+/// Ported from GHC.Parser (`module`, `importdecl`, `export`, ..) and GHC.Parser.PostProcess (`mkModuleImpExp`, `mkImpExpSubSpec`,
+/// `checkImportDecl`, ..).
+///
+/// A file: header, imports, declarations. `parse_module` is what others call.
+namespace fhc.exact.core
+
+/// What the parser made of a file. The tree is in `store.hs`.
+pub struct ParsedModule {
+    pub store: Store
+    pub module_: HsModule
+    /// Why there's no tree: the constructor of GHC's message, or what our parser lacks. Empty when all went well.
+    pub why: str
+    /// False when our parser lacks something, not the module.
+    pub error: bool
+    pub at: Span
+    /// `srcfiles`: the files that line markers name, the last one first. One that several markers name stands where the last of them is. An empty text
+    /// stands for the first marker that names the source itself: what comes after it here comes before the source.
+    pub files: Vec<str>
+    /// What GHC's lexer and parser warn of, if the flag is on
+    pub warnings: Vec<Warning>
+}
+
+/// Parses the text of a file (`fhc.parse.prepare`). `path` is what places call it. `wanted` says which warnings are on.
+pub fn parse_module(move s: Store, src: [u8], path: str, exts: fhc.ext.Exts, wanted: fhc.exact.flags.Warnings) -> ParsedModule {
+    let o = fhc.lex.LexOptions.exact_of(exts)
+    o.spacing = wanted.has(fhc.exact.flags.WARN_OPERATOR_WHITESPACE)
+    let lexed = fhc.lex.lex(src, o)
+    let bad = lexed.errors.len() > 0
+    let bad_at = if bad { lexed.errors[0].end } else { 0 }
+    let remarks = std.mem.take(mut lexed.remarks)
+    let tabs = lexed.tabs
+    let p = Parser.new(move s, src, path, exts, move lexed)
+    p.warn_prepositive = wanted.has(fhc.exact.flags.WARN_PREPOSITIVE_QUALIFIED_MODULE)
+    p.warn_star = wanted.has(fhc.exact.flags.WARN_STAR_IS_TYPE)
+    if bad {
+        // The first token that can't be one: GHC meets it when it has read everything before it, if that has no error of its own.
+        p.token_error_at(bad_at)
+    }
+    let module_ = p.module_()
+    if !p.dead {
+        p.lexer_warnings(remarks, tabs)
+        if wanted.has(fhc.exact.flags.WARN_UNICODE_BIDIRECTIONAL_FORMAT_CHARACTERS) { p.warn_bidirectional() }
+    }
+    let named = p.named_files()
+    let Parser { s, why, error, error_at, dead, warnings, .. } = move p
+    ParsedModule {
+        store: move s, module_: if dead { HsModule {} } else { module_ }, why: move why, error, at: error_at, files: move named, warnings: move warnings
+    }
+}
+
+/// Turns the lexer's remarks into warnings.
+priv fn Parser.lexer_warnings(mut p: Parser, remarks: Vec<fhc.lex.LexRemark>, tabs: u32) {
+    for x in remarks {
+        let from = p.position_of(x.start)
+        let to = p.position_of(x.end)
+        let span = p.span(from, to)
+        let (start, end) = (x.start.to_u64(), x.end.to_u64())
+        match x.what {
+            .Tab => p.warn("tabs", span, .Tab { count: tabs })
+            .OperatorConflict => {
+                let symbol = p.text(x.start, x.end)
+                p.warn("operator-whitespace-ext-conflict", span, .OperatorWhitespaceExtConflict { symbol })
+            }
+            .OperatorSpacing { before, after } => {
+                if p.reserved_symbol(p.src[start..end]) { continue }
+                let symbol = p.text(x.start, x.end)
+                let how: Spacing = if !before { .Prefix } else if !after { .Suffix } else { .TightInfix }
+                p.warn("operator-whitespace", span, .OperatorWhitespace { symbol, how })
+            }
+            .UnknownPragma => {
+                // `clean_pragma`: the word after the brackets
+                let at = std.num.min(fhc.lex.spaces(p.src, start + 3), end)
+                let word = std.text.ascii_upper_str(std.text.from_utf8_lossy(p.src[at..end]))
+                let name = p.s.names.str(std.bytes.of_str(word))
+                p.warn("unrecognised-pragmas", span, .UnrecognisedPragma { name: Str { id: name } })
+            }
+            .MisplacedPragma { which } => {
+                // `pprFileHeaderPragmaType`
+                let word = match fhc.lex.HEAD_PRAGMAS[which.to_u64()] {
+                    "language" => "LANGUAGE"
+                    "include" => "INCLUDE"
+                    "options_haddock" => "OPTIONS_HADDOCK"
+                    _ => "OPTIONS"
+                }
+                let name = p.s.names.str(std.bytes.of_str(word))
+                p.warn("misplaced-pragmas", span, .MisplacedPragma { name: Str { id: name } })
+            }
+        }
+    }
+}
+
+/// Notes a warning. Nothing is in scope while a file is parsed.
+fn Parser.warn(mut p: Parser, flag: str, span: Span, move msg: Msg) { p.warnings.push(Warning { flag: flag.clone(), span, msg: move msg }) }
+
+/// Whether an extension, or the lack of one, makes the symbol a token of its own (`reservedSymsFM`). Those that always are one don't get here.
+priv fn Parser.reserved_symbol(p: Parser, text: [u8]) -> bool {
+    if text == b"-" { return !p.exts.has(.LexicalNegation) }
+    if text == b"*" { return p.exts.has(.StarIsType) }
+    if text[0] < 0x80 || !p.exts.has(.UnicodeSyntax) { return false }
+    text == std.bytes.of_str("∀") || text == std.bytes.of_str("⊸") || text == std.bytes.of_str("★") && p.exts.has(.StarIsType)
+}
+
+/// The position of a byte, in the parser's form
+priv fn Parser.position_of(p: Parser, at: u32) -> u64 {
+    let x = fhc.lex.place(p.src, p.lines, p.marks, at)
+    x.file.to_u64() << 52 | x.line.to_u64() << 24 | x.col.to_u64()
+}
+
+/// `checkBidirectionFormatChars`: one warning, at the first of them, for all characters that change the direction of the text around them, U+202A to U+202E and
+/// U+2066 to U+2069
+priv fn Parser.warn_bidirectional(mut p: Parser) {
+    let n = p.src.len()
+    // For each of them which character it is, and how many are before it
+    let found: Vec<u32> = []
+    let span = Span {}
+    let (chars, counted) = (0u32, 0u64)
+    let i = std.bytes.find_byte(p.src, 0, n, 0xE2)
+    while i + 2 < n {
+        let (b, c) = (p.src[i + 1], p.src[i + 2])
+        if b == 0x80 && c >= 0xAA && c <= 0xAE || b == 0x81 && c >= 0xA6 && c <= 0xA9 {
+            for x in p.src[counted..i] { if x & 0xC0 != 0x80 { chars += 1 } }
+            counted = i
+            if found.is_empty() {
+                let from = p.position_of(i.to_u32())
+                span = p.span(from, from + 1)
+            }
+            found.push(if b == 0x80 { (c - 0xAA).to_u32() } else { (c - 0xA6).to_u32() + 5 })
+            found.push(chars)
+        }
+        i = std.bytes.find_byte(p.src, i + 1, n, 0xE2)
+    }
+    if !found.is_empty() { p.warn("unicode-bidirectional-format-characters", span, .BidirectionalChars { found: p.s.add_words(found) }) }
+}
+
+/// See `ParsedModule.files`.
+priv fn Parser.named_files(p: Parser) -> Vec<str> {
+    let out: Vec<str> = []
+    let own = p.marks.len()
+    for i in 0..p.marks.len() { if p.marks[i].file == 0 && i < own { own = i } }
+    let seen: Vec<bool> = Vec.filled(p.files.len(), false)
+    for n in 0..p.marks.len() {
+        let i = p.marks.len() - 1 - n
+        let f = p.marks[i].file.to_u64()
+        if i == own { out.push("") }
+        if f == 0 || seen[f] { continue }
+        seen[f] = true
+        out.push(std.text.from_utf8_lossy(p.s.names.text_of(p.files[f].id)))
+    }
+    out
+}
+
+/// Refuses the module for a token that the lexer couldn't make sense of.
+@cold
+priv fn Parser.token_error_at(mut p: Parser, at: u32) {
+    let line = fhc.lex.line_of(p.lines, at)
+    let start = p.lines[line - 1]
+    let pos = line << 24 | (at - start + 1).to_u64()
+    p.refuse_at(p.span(pos, pos), "PsErrLexer")
+}
+
+/// `module`
+priv fn Parser.module_(mut p: Parser) -> HsModule {
+    let warning = WarningText {}
+    let name = LStr {}
+    let exports: Seq<IE> = Seq {}
+    let block: LayoutBlock = .Empty
+    // Both kinds of header can follow other tokens only in a file with an error.
+    if p.kind is .Module {
+        p.advance()
+        name = p.modid()
+        warning = p.warning_pragma()
+        if p.kind is .LParen { exports = p.export_list() }
+        p.expect(.Where)
+        block = p.open_block(false)
+    } else if p.is_word_text("signature") && p.ahead(1) is .ConId | .QConId {
+        p.lacks("signature")
+    } else { block = p.open_block(false) }
+
+    let base = p.base()
+    let first = true
+    // Whether an item can start here: the block hasn't ended.
+    let more = p.block_next(block, first)
+    while more && p.kind is .Import {
+        let d = p.import_decl()
+        p.push(d)
+        first = false
+        more = p.block_next(block, false)
+    }
+    let imports = p.seq(base)
+    let base = p.base()
+    let run = Clauses {}
+    while more {
+        if !p.at_decl() {
+            p.block_stop(block)
+            break
+        }
+        p.decl(.Top, mut run)
+        more = p.block_next(block, false)
+    }
+    p.close_clauses(.Top, mut run)
+    let decls = p.seq(base)
+    if !(p.kind is .Eof) { p.syntax_error() }
+    let at = p.file | 1 << 24 | 1
+    let span = p.span(at, at)
+    p.s.hs.add_module(span, HsModuleData { warning, name, exports, imports, decls })
+}
+
+/// Whether the current token is a name with this text. For words that rarely matter.
+@cold
+priv fn Parser.is_word_text(p: Parser, text: str) -> bool {
+    if !(p.kind is .VarId) { return false }
+    let t = p.tok()
+    p.src[t.start.to_u64()..t.end.to_u64()] == std.bytes.of_str(text)
+}
+
+/// `maybemodwarning`, `maybeexportwarning`
+priv fn Parser.warning_pragma(mut p: Parser) -> WarningText {
+    if !(p.kind is .PragmaDeprecated | .PragmaWarning) { return WarningText {} }
+    let from = p.here
+    let deprecated = p.kind is .PragmaDeprecated
+    let text = p.token_text()
+    p.advance()
+    let category = if deprecated { WarningCategory {} } else { p.warning_category() }
+    let strings = p.strings()
+    p.expect(.PragmaClose)
+    let span = p.from(from)
+    p.s.hs.add_warning_text(span, if deprecated { .Deprecated { text, strings } } else { .Warning { category, text, strings } })
+}
+
+// ---- Imports ----
+
+/// `importdecl`
+priv fn Parser.import_decl(mut p: Parser) -> ImportDecl {
+    let from = p.here
+    p.advance()
+    let text = Str {}
+    let source: BootInterface = .NotBoot
+    if p.kind is .PragmaSource {
+        text = p.token_text()
+        p.advance()
+        p.expect(.PragmaClose)
+        source = .IsBoot
+    }
+    let safe = p.is_word(fhc.lex.N_SAFE)
+    if safe { p.advance() }
+    let qualified: Qualified = .NotQualified
+    if p.is_word(fhc.lex.N_QUALIFIED) {
+        if p.warn_prepositive {
+            let span = p.token_span()
+            p.warn("prepositive-qualified-module", span, .ImportPreQualified)
+        }
+        p.advance()
+        qualified = .QualifiedPre
+    }
+    let package: PkgQual = .None
+    if p.kind is .String {
+        let at = p.token_span()
+        let (text, name) = p.string_token()
+        if !is_package_name(p.s.names.text_of(name.id)) { p.refuse_at(at, "PsErrInvalidPackageName") }
+        package = .Raw { text, name }
+    }
+    let name = p.modid()
+    if p.is_word(fhc.lex.N_QUALIFIED) {
+        if !p.exts.has(.ImportQualifiedPost) { p.refuse("PsErrImportPostQualified") }
+        if qualified is .QualifiedPre { p.refuse("PsErrImportQualifiedTwice") }
+        p.advance()
+        qualified = .QualifiedPost
+    }
+    let as_ = LStr {}
+    if p.is_word(fhc.lex.N_AS) {
+        p.advance()
+        as_ = p.modid()
+    }
+    let list: ImportList = .All
+    let hiding = p.is_word(fhc.lex.N_HIDING)
+    if hiding { p.advance() }
+    if hiding || p.kind is .LParen {
+        let items = p.ie_list(false)
+        list = if hiding { .EverythingBut { items } } else { .Exactly { items } }
+    }
+    let span = p.from(from)
+    p.s.hs.add_import_decl(span, ImportDeclData { text, implicit: false, name, package, source, safe, qualified, as_, list })
+}
+
+/// `looksLikePackageName`
+priv fn is_package_name(name: [u8]) -> bool {
+    let digits = true
+    for c in name {
+        if c == '-' {
+            // `split` drops nothing: `a--b` has an empty part, which counts as all digits.
+            if digits { return false }
+            digits = true
+            continue
+        }
+        if c >= 0x80 { digits = false; continue }
+        if !fhc.lex.is_alpha_num(c.to_u32()) { return false }
+        if c < '0' || c > '9' { digits = false }
+    }
+    !digits
+}
+
+// ---- Items of import and export lists ----
+
+priv fn Parser.export_list(mut p: Parser) -> Seq<IE> { p.ie_list(true) }
+
+/// `'(' exportlist ')'`, `'(' importlist ')'`: a comma may end the list, and may be all there is.
+priv fn Parser.ie_list(mut p: Parser, exports: bool) -> Seq<IE> {
+    p.expect(.LParen)
+    let base = p.base()
+    if !p.eat(.Comma) {
+        while !(p.kind is .RParen) {
+            let x = p.ie(exports)
+            p.push(x)
+            if !p.eat(.Comma) { break }
+        }
+    }
+    let items = p.seq(base)
+    p.expect(.RParen)
+    items
+}
+
+/// `export`, `import`
+priv fn Parser.ie(mut p: Parser, exports: bool) -> IE {
+    let from = p.here
+    let warning = if exports { p.warning_pragma() } else { WarningText {} }
+    if p.eat(.Module) {
+        let name = p.modid()
+        let span = p.from(from)
+        return p.s.hs.add_ie(span, .Module { warning, name })
+    }
+    if p.kind is .Pattern {
+        let at = p.here
+        p.advance()
+        let con = p.con(true)
+        let span = p.from(at)
+        let name = p.s.hs.add_ie_name(span, .Pattern { name: con })
+        let span = p.from(from)
+        return p.s.hs.add_ie(span, .Var { warning, name })
+    }
+    let at = p.here
+    let name = p.qcname_ext()
+    let place = p.from(at)
+    let var = !p.dead && p.names_variable(name)
+    if !p.eat(.LParen) {
+        let span = p.from(from)
+        return p.s.hs.add_ie(span, if var { .Var { warning, name } } else { .Abs { warning, name } })
+    }
+    let base = p.base()
+    let wildcard = 0u32
+    let extra = false
+    let count = 0u32
+    if !(p.kind is .RParen) {
+        loop {
+            count += 1
+            if p.eat(.DotDot) {
+                // Only the first `..` has a place in the list.
+                if wildcard == 0 { wildcard = count }
+            } else {
+                let sub = p.qcname_ext()
+                p.push(sub)
+            }
+            if !p.eat(.Comma) { break }
+        }
+    }
+    extra = count > 1
+    let subs = p.seq(base)
+    p.expect(.RParen)
+    let span = p.from(from)
+    let node: IENode = if wildcard > 0 && !extra { .All { warning, name } } else { .With { warning, name, wildcard, subs } }
+    if wildcard > 0 && extra {
+        if !p.exts.has(.PatternSynonyms) { p.refuse_at(place, "PsErrIllegalPatSynExport") }
+        if !exports { p.refuse_at(span, "PsErrIllegalImportBundleForm") }
+    }
+    if var { p.refuse_at(place, "PsErrVarForTyCon") }
+    p.s.hs.add_ie(span, node)
+}
+
+/// Whether an item's name is a variable's.
+priv fn Parser.names_variable(p: Parser, x: IEName) -> bool {
+    match p.s.hs.ie_name(x) {
+        .Plain { name } => p.rdr_space(name.id.rdr()) is .Var
+        _ => false
+    }
+}
+
+/// `qcname_ext`: a variable, a type, or `type` and a type
+priv fn Parser.qcname_ext(mut p: Parser) -> IEName {
+    let from = p.here
+    if p.eat(.Type) {
+        let v = p.tycon(true)
+        if !p.exts.has(.ExplicitNamespaces) { p.refuse_at(v.span, "PsErrIllegalExplicitNamespace") }
+        if p.dead { return IEName {} }
+        let name = LId { id: p.with_space(v.id.rdr(), .TcCls).idp(), span: v.span }
+        let span = p.from(from)
+        return p.s.hs.add_ie_name(span, .Type { name })
+    }
+    // Only constructor symbols are certain to be types.
+    let name = LId {}
+    if p.kind is .ConId | .QConId { name = p.take_lid(.TcCls) } else if p.kind is .LParen && p.con_symbol(1) && p.ahead(2) is .RParen { name = p.take_paren_symbol(.TcCls) } else { name = p.var(true) }
+    p.s.hs.add_ie_name(name.span, .Plain { name })
+}

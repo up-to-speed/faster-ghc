@@ -1,0 +1,239 @@
+/// Allocation, and the checks that there is room on the heap and the stack.
+///
+/// Ported from GHC.StgToCmm.Heap. Left out: profiling, ticky counters. The words of static closures are the business of the
+/// Cmm passes.
+namespace fhc.exact.stgcmm
+
+/// `allocHeapClosure`: fills in a new closure. `fields` is a list of values with their offsets in bytes; the result is the address.
+fn Gen.alloc_heap_closure(mut c: Gen, rep: u32, info: fhc.exact.cmm.Label, fields: [Stored]) -> u32 {
+    let virt = c.virt_hp
+    let base = c.hp_rel(virt + 1)
+    let info_ptr = c.label_expr(info)
+    c.emit_store(base, info_ptr)
+    for f in fields {
+        let addr = c.offset(base, f.offset)
+        c.emit_store(addr, f.value)
+    }
+    c.virt_hp = virt + c.closure_words(rep)
+    base
+}
+
+/// A value for a field of a closure.
+@derive(Copy)
+struct Stored { value: u32, offset: i64 }
+
+// ---- Heap checks ----
+
+/// What a heap check needs when the code it covers is done: it goes in front of that code.
+@derive(Copy)
+struct HeapCheck {
+    /// The code before the check.
+    before: Code
+    virt_hp: i64
+    real_hp: i64
+    /// Length of `Gen.pending`.
+    pending: u64
+    /// The check's own branch of the supply (`codeOnly`).
+    supply: fhc.exact.Supply
+    /// Check the stack too.
+    stack: bool
+    /// Stop here when a context switch is due, if yields aren't left out.
+    yields: bool
+    /// What to do when there is no room.
+    gc: Code
+    /// The declarations of the check's own code (`Gen.new_tops`): none, but GHC runs that code when it evaluates them.
+    tops: u64
+    /// `Gen.sizes`
+    sizes: u32
+}
+
+/// `heapCheck`, up to the code it covers.
+fn Gen.start_heap_check(mut c: Gen, stack: bool, yields: bool, gc: Code) -> HeapCheck {
+    let h = HeapCheck {
+        supply: c.new_supply(), before: c.start(), virt_hp: c.virt_hp, real_hp: c.real_hp, pending: c.pending.len(), stack, yields, gc
+        tops: c.new_tops(), sizes: c.sizes
+    }
+    c.virt_hp = 0
+    c.real_hp = UNKNOWN_HP
+    c.sizes = 0
+    h
+}
+
+/// The rest of `heapCheck`: now the code says how much it needs.
+fn Gen.end_heap_check(mut c: Gen, h: HeapCheck) {
+    let words = c.virt_hp
+    c.settle_hp(h.pending, words)
+    if words > BLOCKS_PER_MBLOCK * BLOCK_SIZE_WORDS { c.refuse("code that allocates more than a megablock at once") }
+    let code = c.finish(h.before)
+    let supply = c.supply
+    c.supply = h.supply
+    let before = c.start()
+    c.do_checks(h.stack, h.yields, words * 8, h.gc)
+    c.supply = supply
+    c.append(c.finish(before))
+    c.go_on_with(code)
+    // The check asks how much is allocated.
+    let list = c.run_list
+    c.run_list = h.tops
+    c.look_at_sizes_now()
+    c.run_list = list
+    c.virt_hp = h.virt_hp
+    c.real_hp = h.real_hp
+    c.sizes = h.sizes
+}
+
+const BLOCKS_PER_MBLOCK: i64 = 252
+const BLOCK_SIZE_WORDS: i64 = 512
+
+/// `do_checks`. `alloc` is 0 when nothing is allocated.
+fn Gen.do_checks(mut c: Gen, stack: bool, yields: bool, alloc: i64, gc: Code) {
+    let gc_id = c.unique()
+    if stack {
+        let start = c.g.expr(.StackSlot { area: .Old, offset: 0 })
+        let high = c.g.expr(.Lit { lit: .HighStackMark })
+        let sp = c.g.op2(.Sub { w: .W64 }, start, high)
+        let limit = c.global(.SpLim)
+        let overflow = c.g.op2(.ULt { w: .W64 }, sp, limit)
+        c.emit_if_goto(overflow, gc_id, .No)
+        if yields && c.self_loop.header != 0 { c.emit_label(c.self_loop.header) }
+    }
+    if alloc != 0 {
+        let hp_expr = c.global(.Hp)
+        let bumped = c.g.cmm_offset(c.labels, hp_expr, alloc)
+        c.emit_assign(hp(), bumped)
+        let old = c.global(.Hp)
+        let limit = c.global(.HpLim)
+        let overflow = c.g.op2(.UGt { w: .W64 }, old, limit)
+        // `mkCmmIfThen'` takes its uniques after nothing else, so the piece can be made first.
+        let before = c.start()
+        let amount = c.word(alloc)
+        c.mk_assign(global_reg(.HpAlloc), amount)
+        c.mk_branch(gc_id)
+        let then_ = c.finish(before)
+        c.emit_if_then(overflow, then_, .No)
+    } else if yields && !c.options.omit_yields {
+        let limit = c.global(.HpLim)
+        let zero = c.word(0)
+        let yielding = c.g.op2(.Eq { w: .W64 }, limit, zero)
+        c.emit_if_goto(yielding, gc_id, .No)
+    }
+    c.emit_out_of_line(gc_id, gc)
+}
+
+/// `entryHeapCheck`, up to the code it covers. `node` is the register that holds the closure, if its code needs one; `args` is a range
+/// of `Group.locals`.
+fn Gen.start_entry_heap_check(mut c: Gen, cl: ClosureInfo, node: Option<fhc.exact.cmm.LocalReg>, arity: u32, args: fhc.exact.List) -> HeapCheck {
+    let closure = if node is .Some(reg) {
+        c.local(reg)
+    } else {
+        let v = c.program.vars[cl.var.to_u64()]
+        let label = c.closure_label(v.name, v.caf)
+        c.label_expr(label)
+    }
+    let slow = cl.lf is .ReEntrant { args: .Gen { .. }, .. }
+    let loop_id = c.unique()
+    c.emit_label(loop_id)
+
+    let before = c.start()
+    if arity == 0 {
+        let target = c.global(.GCEnter1)
+        let values = c.g.list([closure])
+        c.mk_jump(.NativeNodeCall, target, values, c.upd_frame, fhc.exact.List {})
+    } else {
+        let target = c.global(.GCFun)
+        let values: Vec<u32> = []
+        values.push(closure)
+        for i in args.from..args.from + args.len { values.push(c.local(c.g.locals[i.to_u64()])) }
+        let list = c.g.list(values)
+        c.mk_jump(if slow { .Slow } else { .NativeNodeCall }, target, list, c.upd_frame, fhc.exact.List {})
+    }
+    c.mk_branch(loop_id)
+    let gc = c.finish(before)
+    c.start_heap_check(true, true, gc)
+}
+
+/// `altHeapCheck` and `noEscapeHeapCheck` (with `yields`), up to the code they cover. `regs` is a range of `Group.locals`.
+fn Gen.start_alt_heap_check(mut c: Gen, yields: bool, regs: fhc.exact.List) -> HeapCheck {
+    let entry = c.canned_gc(regs)
+    if entry == "" { return c.start_generic_gc(yields) }
+    let ret = c.unique()
+    let none = fhc.exact.List {}
+    let in_ = c.arguments(.NativeReturn, regs, none)
+    let cont = c.unique()
+    let before = c.start()
+    c.copy_in(.Young { block: ret }, in_, regs, none)
+    c.mk_branch(cont)
+    let copied = c.finish(before)
+    c.emit_out_of_line(ret, copied)
+    c.emit_label(cont)
+    c.start_canned_gc(yields, .Call, entry, regs, ret, in_.size)
+}
+
+/// `altHeapCheckReturnsTo`, up to the code it covers: the values are still where the call that returned to `ret` left them.
+fn Gen.start_alt_heap_check_returning_to(mut c: Gen, regs: fhc.exact.List, ret: u64, offset: i32) -> HeapCheck {
+    let entry = c.canned_gc(regs)
+    if entry == "" { return c.start_generic_gc(false) }
+    c.start_canned_gc(false, .JumpRet, entry, regs, ret, offset)
+}
+
+/// `cannedGCReturnsTo`. `transfer` is `JumpRet` when the continuation is on the stack already.
+fn Gen.start_canned_gc(mut c: Gen, yields: bool, transfer: Transfer, entry: str, regs: fhc.exact.List, ret: u64, offset: i32) -> HeapCheck {
+    let before = c.start()
+    let label = c.cmm_label(entry, .Code)
+    let target = c.label_expr(label)
+    let values: Vec<u32> = []
+    for i in regs.from..regs.from + regs.len { values.push(c.local(c.g.locals[i.to_u64()])) }
+    let list = c.g.list(values)
+    c.mk_call_returns_to(transfer, target, .NativeReturn, list, ret, offset, c.upd_frame, fhc.exact.List {})
+    let gc = c.finish(before)
+    c.start_heap_check(false, yields, gc)
+}
+
+/// `genericGC`, up to the code it covers
+fn Gen.start_generic_gc(mut c: Gen, yields: bool) -> HeapCheck {
+    let gc = c.generic_gc()
+    c.start_heap_check(false, yields, gc)
+}
+
+/// Emits the label to try again from. The result is the code that calls the garbage collector and goes there.
+fn Gen.generic_gc(mut c: Gen) -> Code {
+    let none = fhc.exact.List {}
+    let retry = c.unique()
+    c.emit_label(retry)
+    let before = c.start()
+    let label = c.cmm_label("stg_gc_noregs", .Code)
+    let target = c.label_expr(label)
+    c.mk_call(target, .GC, .GC, none, none, c.upd_frame)
+    c.mk_branch(retry)
+    c.finish(before)
+}
+
+/// `heapStackCheckGen` for a heap check of `bytes`.
+fn Gen.heap_check_gen(mut c: Gen, bytes: i64) {
+    let gc = c.generic_gc()
+    c.do_checks(false, false, bytes, gc)
+}
+
+/// `cannedGCEntryPoint`: the runtime system's code that saves such registers and calls the garbage collector, or "".
+fn Gen.canned_gc(c: Gen, regs: fhc.exact.List) -> str {
+    if regs.len == 0 { return "stg_gc_noregs" }
+    let first = c.g.locals[regs.from.to_u64()].type_
+    if regs.len == 1 && !first.is_gc_ptr() {
+        if first.lanes != 0 { return "" }
+        if first.cat == .Float { return if first.width == .W32 { "stg_gc_f1" } else { "stg_gc_d1" } }
+        return if first.width == .W64 { "stg_gc_unbx_r1" } else { "" }
+    }
+    for i in regs.from..regs.from + regs.len {
+        if !c.g.locals[i.to_u64()].type_.is_gc_ptr() { return "" }
+    }
+    match regs.len {
+        1 => "stg_gc_unpt_r1"
+        2 => "stg_gc_pp"
+        3 => "stg_gc_ppp"
+        4 => "stg_gc_pppp"
+        _ => ""
+    }
+}
+
+/// `mkIntExpr`
+fn Gen.word(mut c: Gen, n: i64) -> u32 { c.g.expr(fhc.exact.cmm.int_lit(n, .W64)) }

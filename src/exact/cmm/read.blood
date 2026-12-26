@@ -1,0 +1,1200 @@
+/// Reads the Cmm that `tools/oracle/stages --stage cmm,rawcmm` writes, one group at a time.
+namespace fhc.exact.cmm
+
+/// `Cmm`: what `cmmPipeline` gets. `RawCmm`: what the native code generator gets.
+@derive(Copy, Eq)
+pub enum Stage { Cmm, RawCmm }
+
+/// A dump of one module, open for reading.
+///
+///     let d = fhc.exact.cmm.Dump.open(move bytes, .RawCmm)?
+///     while d.next(mut group)? { .. }
+pub struct Dump {
+    priv r: fhc.exact.DumpReader
+    pub names: fhc.exact.Names
+    pub labels: Labels
+    /// The dump's label numbers, as labels of `labels`.
+    priv ids: Vec<Label>
+    /// Index into `names.modules`, 0 for a `.cmm` file.
+    pub module_: u32
+    /// Of a `.Cmm` dump: `-fexternal-dynamic-refs`, which `-dynamic` turns on.
+    pub external: bool = false
+    /// Of a `.Cmm` dump: some of the passes of `-O` are on, which `Passes` doesn't have.
+    pub optimize: bool = false
+    /// How many groups `next` hasn't read yet.
+    pub left: u64
+    /// GHC's unique counter when the next stage got the last group read, and when it was done with it.
+    pub before: u64 = 0
+    pub after: u64 = 0
+    /// Of a `.Cmm` dump: the nodes of StgToCmm's supply of uniques that have numbers, sorted by them.
+    pub supply: Vec<SupplyNode>
+    /// After `open_later`, the unique that stands for each of them.
+    pub later: Vec<u64>
+    /// How many of them have their numbers, after `catch_up`.
+    pub numbered: u64 = 0
+    /// How many of them GHC looked at until it had built the last graph read.
+    priv seen: u64 = 0
+}
+
+/// A node of the supply: its number, the place of the node above it in `Dump.supply` (from 1, 0 for the top), and on which
+/// side of that it hangs.
+@derive(Copy)
+pub struct SupplyNode { pub number: u64, pub above: u32, pub right: bool }
+
+/// Reads the tables at the front of a dump.
+pub fn Dump.open(move text: Vec<u8>, stage: Stage) -> Dump fails { fhc.exact.BadDump } {
+    let d = Dump.start(move text, stage)
+    d.read_labels(stage)
+    d.r.check()?
+    d
+}
+
+/// The same for a `.Cmm` dump, but the uniques of StgToCmm's supply come as StgToCmm gives them, without numbers. They
+/// belong to `uniques`, where `catch_up` has to give numbers to those that GHC looked at before the passes got a group.
+pub fn Dump.open_later(move text: Vec<u8>, mut uniques: fhc.exact.Uniques) -> Dump fails { fhc.exact.BadDump } {
+    let supply = uniques.supply('c')
+    Dump.open_beside(move text, mut uniques, supply)?
+}
+
+/// The same next to our own StgToCmm, which starts with `supply`: a unique from the same place of the supply is the same in both.
+pub fn Dump.open_beside(move text: Vec<u8>, mut uniques: fhc.exact.Uniques, supply: fhc.exact.Supply) -> Dump fails { fhc.exact.BadDump } {
+    let d = Dump.start(move text, .Cmm)
+    let nodes: Vec<fhc.exact.Supply> = []
+    for i in 0..d.supply.len() {
+        let n = d.supply[i]
+        let node = supply
+        if n.above != 0 {
+            let (left, right) = uniques.split_later(nodes[(n.above - 1).to_u64()])
+            node = if n.right { right } else { left }
+        }
+        nodes.push(node)
+        d.later.push(uniques.take_later(mut node))
+    }
+    d.read_labels(.Cmm)
+    d.r.check()?
+    d
+}
+
+priv fn Dump.start(move text: Vec<u8>, stage: Stage) -> Dump {
+    let r = fhc.exact.DumpReader.new(move text)
+    let names = r.names(if stage == .Cmm { "cmm" } else { "rawcmm" })
+    let d = Dump { r, names, labels: Labels.new(), ids: [], module_: 0, left: 0, supply: [], later: [] }
+    if stage == .RawCmm { return d }
+    d.r.expect("supply")
+    for _i in 0..d.r.uint() {
+        if d.r.is_bad() { break }
+        let number = d.r.uint()
+        let above = d.place(d.r.uint())
+        d.supply.push(SupplyNode { number, above, right: d.r.bool_() })
+    }
+    d
+}
+
+priv fn Dump.read_labels(mut d: Dump, stage: Stage) {
+    d.ids.push(Label {})
+    d.r.expect("labels")
+    let n = d.r.uint()
+    while d.ids.len() <= n && !d.r.is_bad() {
+        let info = d.label_info()
+        d.ids.push(d.labels.of(info))
+    }
+    d.module_ = d.r.uint32()
+    if stage == .Cmm {
+        d.external = d.r.bool_()
+        d.optimize = d.r.bool_()
+    }
+    d.left = d.r.uint()
+}
+
+/// The place of a number in `supply`, counted from 1, or 0.
+priv fn Dump.place(d: Dump, number: u64) -> u32 {
+    let (from, to) = (0u64, d.supply.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if d.supply[middle].number < number { from = middle + 1 } else { to = middle }
+    }
+    if from < d.supply.len() && d.supply[from].number == number { (from + 1).to_u32() } else { 0 }
+}
+
+priv fn Dump.unique(mut d: Dump) -> u64 {
+    let real = d.r.uint()
+    d.standing_for(real)
+}
+
+priv fn Dump.standing_for(d: Dump, unique: u64) -> u64 {
+    if d.later.len() == 0 { return unique }
+    let later = d.later_of(unique)
+    if later == 0 { unique } else { later }
+}
+
+/// The last number that GHC gave out for the graph whose blocks are `Group.blocks` from `from` on. That is the last label's, or
+/// one directly after it which belongs to
+/// - a register that is all of the right side of an assignment: `mkAssign` compares both sides;
+/// - a string that is an argument or a result: `copyOutOflow` needs its type, which depends on the kind of the label.
+priv fn Dump.end_of_graph(d: Dump, g: Group, from: u64, last_label: u64) -> u64 {
+    if d.later.len() == 0 || last_label == 0 { return last_label }
+    let seen: Vec<u64> = []
+    for i in from..g.blocks.len() {
+        let m = g.blocks[i].middle
+        for j in m.from..m.from + m.len {
+            match g.nodes[j.to_u64()] {
+                .Assign { reg, value } => {
+                    if g.at(value) is .Reg { reg: .Local { reg: r } } { seen.push(r.unique) }
+                    if reg is .Global { .. } { seen.push(d.string_typing(g, value)) }
+                }
+                .Store { addr, value, .. } => if g.at(addr) is .StackSlot { .. } { seen.push(d.string_typing(g, value)) }
+                _ => {}
+            }
+        }
+    }
+    let end = last_label
+    let number = last_label
+    let i = d.place(last_label).to_u64()
+    while i < d.supply.len() && d.supply[i].number == number + 1 {
+        number += 1
+        if seen.contains(d.later[i]) { end = number }
+        i += 1
+    }
+    end
+}
+
+/// The unique of the string whose label `cmmExprType` looks at, or 0.
+priv fn Dump.string_typing(d: Dump, g: Group, e: u32) -> u64 {
+    match g.at(e) {
+        .Lit { lit } => match lit {
+            .Label { label } | .LabelOff { label, .. } => {
+                if d.labels.info(label) is .StringLit { unique } { unique } else { 0 }
+            }
+            _ => 0
+        }
+        .MachOp { op, args } => match op {
+            .Add { .. } | .Sub { .. } | .And { .. } | .Or { .. } | .Xor { .. } => d.string_typing(g, g.words[args.from.to_u64()])
+            _ => 0
+        }
+        _ => 0
+    }
+}
+
+/// StgToCmm's uniques that GHC gave numbers to since the last procedure's graph, up to this number.
+///
+/// The numbers between them went to the passes, or elsewhere: StgToCmm is the first to look at some thunks of the stages
+/// before it, such as the types of imported functions, and reading a type from an interface takes numbers.
+priv fn Dump.looks_until(mut d: Dump, mut g: Group, number: u64) -> fhc.exact.List {
+    let from = g.looks.len().to_u32()
+    if d.later.len() == 0 { return list_from(from, 0) }
+    while d.seen < d.supply.len() && d.supply[d.seen].number <= number {
+        let next = d.supply[d.seen].number
+        if next > d.before {
+            let last = if d.seen == 0 { 0 } else { d.supply[d.seen - 1].number }
+            if next > std.num.max(last, d.before) + 1 { g.looks.push(fhc.exact.elsewhere(next - 1)) }
+            g.looks.push(d.later[d.seen])
+        }
+        d.seen += 1
+    }
+    list_from(from, g.looks.len() - from.to_u64())
+}
+
+/// After `open_later`: the unique that stands for a real one of StgToCmm's supply, or 0.
+pub fn Dump.later_of(d: Dump, unique: u64) -> u64 {
+    if fhc.exact.unique_tag(unique) != 'c' { return 0 }
+    let place = d.place(fhc.exact.unique_key(unique))
+    if place == 0 { 0 } else { d.later[(place - 1).to_u64()] }
+}
+
+/// After `open_later` and before the passes get a group: gives the numbers GHC has given by then.
+pub fn Dump.catch_up(mut d: Dump, mut uniques: fhc.exact.Uniques) {
+    while d.numbered < d.supply.len() && d.supply[d.numbered].number <= d.before {
+        uniques.give(d.later[d.numbered], fhc.exact.make_unique('c', d.supply[d.numbered].number))
+        d.numbered += 1
+    }
+    uniques.counter = d.before
+}
+
+/// Reads the next group into `g`, whose old contents go away. False at the end of the dump.
+pub fn Dump.next(mut d: Dump, mut g: Group) -> bool fails { fhc.exact.BadDump } {
+    if d.left == 0 {
+        d.r.expect("end")
+        d.r.check()?
+        return false
+    }
+    d.left -= 1
+    g.clear()
+    d.r.expect("Group")
+    d.before = d.r.uint()
+    d.after = d.r.uint()
+    for _i in 0..d.r.uint() {
+        if d.r.is_bad() { break }
+        let decl = d.decl(mut g)
+        g.decls.push(decl)
+    }
+    d.r.check()?
+    true
+}
+
+/// The groups of a whole dump.
+pub fn Dump.all(mut d: Dump) -> Vec<Group> fails { fhc.exact.BadDump } {
+    let out: Vec<Group> = []
+    while true {
+        let g = Group.new()
+        if !d.next(mut g)? { break }
+        out.push(move g)
+    }
+    out
+}
+
+priv fn Dump.label(mut d: Dump) -> Label {
+    let i = d.r.uint()
+    if i >= d.ids.len() {
+        d.r.wrong("no such label")
+        return Label {}
+    }
+    d.ids[i]
+}
+
+// ---- Declarations ----
+
+priv fn Dump.decl(mut d: Dump, mut g: Group) -> Decl {
+    let w = d.r.word()
+    match w {
+        "Proc" => {
+            let infos: Vec<ProcInfo> = []
+            for _i in 0..d.r.uint() {
+                let block = d.unique()
+                let table = d.info_table(mut g)
+                infos.push(ProcInfo { block, table })
+            }
+            let from = g.infos.len().to_u32()
+            for i in infos { g.infos.push(i) }
+            let arg_space = d.r.int32()
+            let do_layout = d.r.bool_()
+            let label = d.label()
+            let live = d.globals(mut g)
+            let graph = d.graph(mut g)
+            .Proc { infos: list_from(from, infos.len()), arg_space, do_layout, label, live, graph }
+        }
+        "RawProc" => {
+            let infos: Vec<RawInfo> = []
+            for _i in 0..d.r.uint() {
+                let block = d.unique()
+                let label = d.label()
+                let items = d.statics(mut g)
+                infos.push(RawInfo { block, label, items })
+            }
+            let from = g.raw_infos.len().to_u32()
+            for i in infos { g.raw_infos.push(i) }
+            let label = d.label()
+            let live = d.globals(mut g)
+            let graph = d.graph(mut g)
+            .RawProc { infos: list_from(from, infos.len()), label, live, graph }
+        }
+        "Data" => {
+            let kind = d.section()
+            let label = d.label()
+            let statics = d.data(mut g)
+            .Data { section: Section { kind, label }, statics }
+        }
+        _ => {
+            d.r.unknown("Decl", w)
+            .Data { section: Section { kind: .Text, label: Label {} }, statics: .Raw { label: Label {}, items: fhc.exact.List {} } }
+        }
+    }
+}
+
+priv fn list_from(from: u32, len: u64) -> fhc.exact.List { fhc.exact.List { from, len: len.to_u32() } }
+
+priv fn Dump.section(mut d: Dump) -> SectionType {
+    let w = d.r.word()
+    match w {
+        "Text" => .Text
+        "Data" => .Data
+        "ReadOnlyData" => .ReadOnlyData
+        "RelocatableReadOnlyData" => .RelocatableReadOnlyData
+        "UninitialisedData" => .UninitialisedData
+        "InitArray" => .InitArray
+        "FiniArray" => .FiniArray
+        "CString" => .CString
+        _ => {
+            d.r.unknown("SectionType", w)
+            .Text
+        }
+    }
+}
+
+priv fn Dump.data(mut d: Dump, mut g: Group) -> Statics {
+    let w = d.r.word()
+    let label = d.label()
+    match w {
+        "Closure" => {
+            let info = d.info_table(mut g)
+            let payload = d.lits(mut g)
+            let extra = d.lits(mut g)
+            .Closure { label, info, payload, extra }
+        }
+        "Raw" => {
+            let items = d.statics(mut g)
+            .Raw { label, items }
+        }
+        _ => {
+            d.r.unknown("Statics", w)
+            .Raw { label, items: fhc.exact.List {} }
+        }
+    }
+}
+
+priv fn Dump.statics(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let items: Vec<Static> = []
+    for _i in 0..d.r.uint() {
+        if d.r.is_bad() { break }
+        let s = d.static_(mut g)
+        items.push(s)
+    }
+    let from = g.statics.len().to_u32()
+    for s in items { g.statics.push(s) }
+    list_from(from, items.len())
+}
+
+priv fn Dump.static_(mut d: Dump, mut g: Group) -> Static {
+    let w = d.r.word()
+    match w {
+        "Lit" => .Lit(d.lit(mut g))
+        "Uninitialised" => .Uninitialised(d.r.uint32())
+        "String" => .String(d.r.uint32())
+        "FileEmbed" => .FileEmbed(d.r.uint32())
+        _ => {
+            d.r.unknown("Static", w)
+            .Uninitialised(0)
+        }
+    }
+}
+
+priv fn Dump.info_table(mut d: Dump, mut g: Group) -> InfoTable {
+    let label = d.label()
+    let rep = d.rep(mut g)
+    let srt = d.label()
+    let closure = d.r.uint32()
+    let closure_caf = d.r.bool_()
+    InfoTable { label, rep, srt, closure, closure_caf }
+}
+
+priv fn Dump.rep(mut d: Dump, mut g: Group) -> u32 {
+    let w = d.r.word()
+    let rep: Rep = match w {
+        "Heap" => {
+            let static_ = d.r.bool_()
+            let ptrs = d.r.uint32()
+            let nonptrs = d.r.uint32()
+            let kind = d.heap_kind(mut g)
+            .Heap { static_, ptrs, nonptrs, kind }
+        }
+        "ArrayPtrs" => {
+            let ptrs = d.r.uint32()
+            .ArrayPtrs { ptrs, cards: d.r.uint32() }
+        }
+        "SmallArrayPtrs" => .SmallArrayPtrs(d.r.uint32())
+        "ArrayWords" => .ArrayWords(d.r.uint32())
+        "Stack" => .Stack(d.liveness(mut g))
+        "Rts" => {
+            let tag = d.r.uint32()
+            .Rts { tag, rep: d.rep(mut g) }
+        }
+        _ => {
+            d.r.unknown("Rep", w)
+            .ArrayWords(0)
+        }
+    }
+    g.reps.push(rep)
+    (g.reps.len() - 1).to_u32()
+}
+
+priv fn Dump.heap_kind(mut d: Dump, mut g: Group) -> HeapKind {
+    let w = d.r.word()
+    match w {
+        "Constr" => {
+            let tag = d.r.uint32()
+            .Constr { tag, text: d.r.uint32() }
+        }
+        "Fun" => {
+            let arity = d.r.uint32()
+            .Fun { arity, args: d.arg_descr(mut g) }
+        }
+        "Thunk" => .Thunk
+        "ThunkSelector" => .ThunkSelector(d.r.uint32())
+        "BlackHole" => .BlackHole
+        "IndStatic" => .IndStatic
+        _ => {
+            d.r.unknown("HeapKind", w)
+            .Thunk
+        }
+    }
+}
+
+priv fn Dump.arg_descr(mut d: Dump, mut g: Group) -> ArgDescr {
+    let w = d.r.word()
+    match w {
+        "Spec" => .Spec(d.r.uint32())
+        "Gen" => .Gen(d.liveness(mut g))
+        "Unknown" => .Unknown
+        _ => {
+            d.r.unknown("ArgDescr", w)
+            .Unknown
+        }
+    }
+}
+
+priv fn Dump.liveness(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let from = g.words.len().to_u32()
+    let n = d.r.uint()
+    for _i in 0..n {
+        if d.r.is_bad() { break }
+        g.words.push(d.r.uint32())
+    }
+    list_from(from, n)
+}
+
+// ---- Blocks and statements ----
+
+priv fn Dump.graph(mut d: Dump, mut g: Group) -> Graph {
+    let entry = d.unique()
+    let from = g.blocks.len().to_u32()
+    let last_label = 0u64
+    let n = d.r.uint()
+    for _i in 0..n {
+        if d.r.is_bad() { break }
+        let real = d.r.uint()
+        if fhc.exact.unique_tag(real) == 'c' { last_label = std.num.max(last_label, fhc.exact.unique_key(real)) }
+        let id = d.standing_for(real)
+        let first = g.nodes.len().to_u32()
+        let len = d.r.uint()
+        for _j in 0..len {
+            if d.r.is_bad() { break }
+            let node = d.node(mut g)
+            g.nodes.push(node)
+        }
+        let last = d.last(mut g)
+        g.blocks.push(Block { id, middle: list_from(first, len), last })
+    }
+    let looks = d.looks_until(mut g, d.end_of_graph(g, from.to_u64(), last_label))
+    Graph { entry, blocks: list_from(from, n), looks }
+}
+
+priv fn Dump.node(mut d: Dump, mut g: Group) -> Node {
+    let w = d.r.word()
+    match w {
+        "Comment" => .Comment(d.r.uint32())
+        "Tick" => .Tick
+        "Unwind" => .Unwind
+        "Assign" => {
+            let reg = d.reg()
+            .Assign { reg, value: d.expr(mut g) }
+        }
+        "Store" => {
+            let addr = d.expr(mut g)
+            let value = d.expr(mut g)
+            .Store { addr, value, align: d.align() }
+        }
+        "UnsafeCall" => {
+            let target = d.target(mut g)
+            let results = d.locals(mut g)
+            .UnsafeCall { target, results, args: d.exprs(mut g) }
+        }
+        _ => {
+            d.r.unknown("Node", w)
+            .Comment(0)
+        }
+    }
+}
+
+priv fn Dump.last(mut d: Dump, mut g: Group) -> Last {
+    let w = d.r.word()
+    match w {
+        "Branch" => .Branch(d.unique())
+        "CondBranch" => {
+            let cond = d.expr(mut g)
+            let yes = d.unique()
+            let no = d.unique()
+            .CondBranch { cond, yes, no, likely: d.likely() }
+        }
+        "Switch" => {
+            let on = d.expr(mut g)
+            let signed = d.r.bool_()
+            let lo = d.r.wide()
+            let hi = d.r.wide()
+            let default = d.unique()
+            let from = g.cases.len().to_u32()
+            let n = d.r.uint()
+            for _i in 0..n {
+                if d.r.is_bad() { break }
+                let value = d.r.wide()
+                g.cases.push(SwitchCase { value, to: d.unique() })
+            }
+            .Switch { on, targets: SwitchTargets { signed, lo, hi, default, cases: list_from(from, n) } }
+        }
+        "Call" => {
+            let target = d.expr(mut g)
+            let cont = d.unique()
+            let regs = d.globals(mut g)
+            let args = d.r.int32()
+            let ret_args = d.r.int32()
+            .Call { target, cont, regs, args, ret_args, ret_off: d.r.int32() }
+        }
+        "ForeignCall" => {
+            let target = d.target(mut g)
+            let results = d.locals(mut g)
+            let args = d.exprs(mut g)
+            let succ = d.unique()
+            let ret_args = d.r.int32()
+            let ret_off = d.r.int32()
+            .ForeignCall { target, results, args, succ, ret_args, ret_off, interruptible: d.r.bool_() }
+        }
+        _ => {
+            d.r.unknown("Last", w)
+            .Branch(0)
+        }
+    }
+}
+
+priv fn Dump.likely(mut d: Dump) -> Likely {
+    let w = d.r.word()
+    match w {
+        "Unknown" => .Unknown
+        "Yes" => .Yes
+        "No" => .No
+        _ => {
+            d.r.unknown("Likely", w)
+            .Unknown
+        }
+    }
+}
+
+priv fn Dump.target(mut d: Dump, mut g: Group) -> u32 {
+    let w = d.r.word()
+    let t: Target = match w {
+        "Foreign" => {
+            let fun = d.expr(mut g)
+            let conv = d.cconv()
+            let args = d.hints(mut g)
+            let results = d.hints(mut g)
+            .Foreign { fun, conv, args, results, returns: d.r.bool_() }
+        }
+        "Prim" => .Prim(d.callish())
+        _ => {
+            d.r.unknown("Target", w)
+            .Prim(.Touch)
+        }
+    }
+    g.targets.push(t)
+    (g.targets.len() - 1).to_u32()
+}
+
+priv fn Dump.cconv(mut d: Dump) -> CConv {
+    let w = d.r.word()
+    match w {
+        "CCall" => .CCall
+        "CApi" => .CApi
+        "StdCall" => .StdCall
+        "Prim" => .Prim
+        "JavaScript" => .JavaScript
+        _ => {
+            d.r.unknown("CConv", w)
+            .CCall
+        }
+    }
+}
+
+priv fn Dump.hints(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let from = g.words.len().to_u32()
+    let n = d.r.uint()
+    for _i in 0..n {
+        if d.r.is_bad() { break }
+        let w = d.r.word()
+        let hint: Hint = match w {
+            "None" => .None
+            "Addr" => .Addr
+            "Signed" => .Signed
+            _ => {
+                d.r.unknown("Hint", w)
+                .None
+            }
+        }
+        g.words.push(hint.code())
+    }
+    list_from(from, n)
+}
+
+/// The number that stands for a hint in `Group.words`.
+pub fn Hint.code(h: Hint) -> u32 {
+    match h {
+        .None => 0
+        .Addr => 1
+        .Signed => 2
+    }
+}
+
+/// The hint that a number in `Group.words` stands for.
+pub fn Hint.of(code: u32) -> Hint { if code == 0 { .None } else if code == 1 { .Addr } else { .Signed } }
+
+// ---- Expressions ----
+
+priv fn Dump.exprs(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let items: Vec<u32> = []
+    for _i in 0..d.r.uint() {
+        if d.r.is_bad() { break }
+        items.push(d.expr(mut g))
+    }
+    g.list(items)
+}
+
+priv fn Dump.expr(mut d: Dump, mut g: Group) -> u32 {
+    let w = d.r.word()
+    let e: Expr = match w {
+        "Lit" => .Lit(d.lit(mut g))
+        "Load" => {
+            let addr = d.expr(mut g)
+            let type_ = d.type_()
+            .Load { addr, type_, align: d.align() }
+        }
+        "Reg" => .Reg(d.reg())
+        "MachOp" => {
+            let op = d.mach_op()
+            .MachOp { op, args: d.exprs(mut g) }
+        }
+        "StackSlot" => {
+            let area = d.area()
+            .StackSlot { area, offset: d.r.int32() }
+        }
+        "RegOff" => {
+            let reg = d.reg()
+            .RegOff { reg, offset: d.r.int() }
+        }
+        _ => {
+            d.r.unknown("Expr", w)
+            .Missing
+        }
+    }
+    g.expr(e)
+}
+
+priv fn Dump.area(mut d: Dump) -> Area {
+    let w = d.r.word()
+    match w {
+        "Old" => .Old
+        "Young" => .Young(d.unique())
+        _ => {
+            d.r.unknown("Area", w)
+            .Old
+        }
+    }
+}
+
+priv fn Dump.lits(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let items: Vec<Lit> = []
+    for _i in 0..d.r.uint() {
+        if d.r.is_bad() { break }
+        let l = d.lit(mut g)
+        items.push(l)
+    }
+    let from = g.lits.len().to_u32()
+    for l in items { g.lits.push(l) }
+    list_from(from, items.len())
+}
+
+priv fn Dump.lit(mut d: Dump, mut g: Group) -> Lit {
+    let w = d.r.word()
+    match w {
+        "Int" => {
+            let value = d.r.wide()
+            .Int { value, width: d.width() }
+        }
+        "Float" => {
+            // As a number the bits may be over 2^63: `wide` keeps them all.
+            let bits = d.r.wide().lo
+            let zero = d.r.bool_()
+            .Float { bits, zero, width: d.width() }
+        }
+        "Vec" => .Vec(d.lits(mut g))
+        "Label" => .Label(d.label())
+        "LabelOff" => {
+            let label = d.label()
+            .LabelOff { label, offset: d.r.int() }
+        }
+        "LabelDiffOff" => {
+            let label = d.label()
+            let minus = d.label()
+            let offset = d.r.int()
+            .LabelDiffOff { label, minus, offset, width: d.width() }
+        }
+        "Block" => .Block(d.unique())
+        "HighStackMark" => .HighStackMark
+        _ => {
+            d.r.unknown("Lit", w)
+            .HighStackMark
+        }
+    }
+}
+
+priv fn Dump.align(mut d: Dump) -> Align {
+    let w = d.r.word()
+    match w {
+        "Natural" => .Natural
+        "Unaligned" => .Unaligned
+        _ => {
+            d.r.unknown("Align", w)
+            .Natural
+        }
+    }
+}
+
+priv fn Dump.width(mut d: Dump) -> Width {
+    let w = d.r.word()
+    match w {
+        "W64" => .W64
+        "W8" => .W8
+        "W16" => .W16
+        "W32" => .W32
+        "W128" => .W128
+        "W256" => .W256
+        "W512" => .W512
+        _ => {
+            d.r.unknown("Width", w)
+            .W64
+        }
+    }
+}
+
+priv fn Dump.type_(mut d: Dump) -> Type {
+    let w = d.r.word()
+    let cat: Cat = match w {
+        "GcPtr" => .GcPtr
+        "Bits" => .Bits
+        "Float" => .Float
+        _ => {
+            d.r.unknown("Cat", w)
+            .Bits
+        }
+    }
+    let width = d.width()
+    Type { cat, width, lanes: d.r.uint32().to_u8() }
+}
+
+priv fn Dump.reg(mut d: Dump) -> Reg {
+    let w = d.r.word()
+    match w {
+        "Local" => .Local(d.local())
+        "Global" => {
+            let reg = d.global()
+            .Global { reg, type_: d.type_() }
+        }
+        _ => {
+            d.r.unknown("Reg", w)
+            .Local(LocalReg { unique: 0, type_: Type { cat: .Bits, width: .W64 } })
+        }
+    }
+}
+
+priv fn Dump.local(mut d: Dump) -> LocalReg {
+    let unique = d.unique()
+    LocalReg { unique, type_: d.type_() }
+}
+
+priv fn Dump.locals(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let from = g.locals.len().to_u32()
+    let n = d.r.uint()
+    for _i in 0..n {
+        if d.r.is_bad() { break }
+        g.locals.push(d.local())
+    }
+    list_from(from, n)
+}
+
+priv fn Dump.globals(mut d: Dump, mut g: Group) -> fhc.exact.List {
+    let from = g.globals.len().to_u32()
+    let n = d.r.uint()
+    for _i in 0..n {
+        if d.r.is_bad() { break }
+        g.globals.push(d.global())
+    }
+    list_from(from, n)
+}
+
+priv fn Dump.small(mut d: Dump) -> u8 { d.r.uint32().to_u8() }
+
+priv fn Dump.global(mut d: Dump) -> GlobalReg {
+    let w = d.r.word()
+    match w {
+        "Vanilla" => .Vanilla(d.small())
+        "Float" => .Float(d.small())
+        "Double" => .Double(d.small())
+        "Long" => .Long(d.small())
+        "Xmm" => .Xmm(d.small())
+        "Ymm" => .Ymm(d.small())
+        "Zmm" => .Zmm(d.small())
+        "Sp" => .Sp
+        "SpLim" => .SpLim
+        "Hp" => .Hp
+        "HpLim" => .HpLim
+        "CCCS" => .CCCS
+        "CurrentTSO" => .CurrentTSO
+        "CurrentNursery" => .CurrentNursery
+        "HpAlloc" => .HpAlloc
+        "EagerBlackholeInfo" => .EagerBlackholeInfo
+        "GCEnter1" => .GCEnter1
+        "GCFun" => .GCFun
+        "BaseReg" => .BaseReg
+        "MachSp" => .MachSp
+        "UnwindReturnReg" => .UnwindReturnReg
+        "PicBaseReg" => .PicBaseReg
+        _ => {
+            d.r.unknown("GlobalReg", w)
+            .Sp
+        }
+    }
+}
+
+priv fn Dump.mach_op(mut d: Dump) -> MachOp {
+    let w = d.r.word()
+    match w {
+        "Add" => .Add(d.width())
+        "Sub" => .Sub(d.width())
+        "Eq" => .Eq(d.width())
+        "Ne" => .Ne(d.width())
+        "Mul" => .Mul(d.width())
+        "SMulMayOflo" => .SMulMayOflo(d.width())
+        "SQuot" => .SQuot(d.width())
+        "SRem" => .SRem(d.width())
+        "SNeg" => .SNeg(d.width())
+        "UQuot" => .UQuot(d.width())
+        "URem" => .URem(d.width())
+        "SGe" => .SGe(d.width())
+        "SLe" => .SLe(d.width())
+        "SGt" => .SGt(d.width())
+        "SLt" => .SLt(d.width())
+        "UGe" => .UGe(d.width())
+        "ULe" => .ULe(d.width())
+        "UGt" => .UGt(d.width())
+        "ULt" => .ULt(d.width())
+        "FAdd" => .FAdd(d.width())
+        "FSub" => .FSub(d.width())
+        "FNeg" => .FNeg(d.width())
+        "FMul" => .FMul(d.width())
+        "FQuot" => .FQuot(d.width())
+        "Fma" => {
+            let sign = d.fma_sign()
+            .Fma { sign, w: d.width() }
+        }
+        "FEq" => .FEq(d.width())
+        "FNe" => .FNe(d.width())
+        "FGe" => .FGe(d.width())
+        "FLe" => .FLe(d.width())
+        "FGt" => .FGt(d.width())
+        "FLt" => .FLt(d.width())
+        "And" => .And(d.width())
+        "Or" => .Or(d.width())
+        "Xor" => .Xor(d.width())
+        "Not" => .Not(d.width())
+        "Shl" => .Shl(d.width())
+        "UShr" => .UShr(d.width())
+        "SShr" => .SShr(d.width())
+        "SFConv" => {
+            let from = d.width()
+            .SFConv { from, to: d.width() }
+        }
+        "FSConv" => {
+            let from = d.width()
+            .FSConv { from, to: d.width() }
+        }
+        "SSConv" => {
+            let from = d.width()
+            .SSConv { from, to: d.width() }
+        }
+        "UUConv" => {
+            let from = d.width()
+            .UUConv { from, to: d.width() }
+        }
+        "XXConv" => {
+            let from = d.width()
+            .XXConv { from, to: d.width() }
+        }
+        "FFConv" => {
+            let from = d.width()
+            .FFConv { from, to: d.width() }
+        }
+        "AlignmentCheck" => {
+            let align = d.r.uint32()
+            .AlignmentCheck { align, w: d.width() }
+        }
+        _ => {
+            d.r.unknown("MachOp", w)
+            .Add(.W64)
+        }
+    }
+}
+
+priv fn Dump.fma_sign(mut d: Dump) -> FmaSign {
+    let w = d.r.word()
+    match w {
+        "MAdd" => .MAdd
+        "MSub" => .MSub
+        "NMAdd" => .NMAdd
+        "NMSub" => .NMSub
+        _ => {
+            d.r.unknown("FmaSign", w)
+            .MAdd
+        }
+    }
+}
+
+priv fn Dump.callish(mut d: Dump) -> Callish {
+    let w = d.r.word()
+    match w {
+        "Math" => {
+            let fun = d.math_fun()
+            .Math { fun, double: d.r.bool_() }
+        }
+        "UFConv" => .UFConv(d.width())
+        "SMul2" => .SMul2(d.width())
+        "SQuotRem" => .SQuotRem(d.width())
+        "UQuotRem" => .UQuotRem(d.width())
+        "UQuotRem2" => .UQuotRem2(d.width())
+        "Add2" => .Add2(d.width())
+        "AddWordC" => .AddWordC(d.width())
+        "SubWordC" => .SubWordC(d.width())
+        "AddIntC" => .AddIntC(d.width())
+        "SubIntC" => .SubIntC(d.width())
+        "UMul2" => .UMul2(d.width())
+        "ReadBarrier" => .ReadBarrier
+        "WriteBarrier" => .WriteBarrier
+        "Touch" => .Touch
+        "PrefetchData" => .PrefetchData(d.small())
+        "Memcpy" => .Memcpy(d.r.uint32())
+        "Memset" => .Memset(d.r.uint32())
+        "Memmove" => .Memmove(d.r.uint32())
+        "Memcmp" => .Memcmp(d.r.uint32())
+        "PopCnt" => .PopCnt(d.width())
+        "Pdep" => .Pdep(d.width())
+        "Pext" => .Pext(d.width())
+        "Clz" => .Clz(d.width())
+        "Ctz" => .Ctz(d.width())
+        "BSwap" => .BSwap(d.width())
+        "BRev" => .BRev(d.width())
+        "AtomicRMW" => {
+            let width = d.width()
+            .AtomicRMW { w: width, op: d.atomic() }
+        }
+        "AtomicRead" => {
+            let width = d.width()
+            .AtomicRead { w: width, order: d.ordering() }
+        }
+        "AtomicWrite" => {
+            let width = d.width()
+            .AtomicWrite { w: width, order: d.ordering() }
+        }
+        "Cmpxchg" => .Cmpxchg(d.width())
+        "Xchg" => .Xchg(d.width())
+        "SuspendThread" => .SuspendThread
+        "ResumeThread" => .ResumeThread
+        _ => {
+            d.r.unknown("Callish", w)
+            .Touch
+        }
+    }
+}
+
+priv fn Dump.math_fun(mut d: Dump) -> MathFun {
+    let w = d.r.word()
+    match w {
+        "Pwr" => .Pwr
+        "Sin" => .Sin
+        "Cos" => .Cos
+        "Tan" => .Tan
+        "Sinh" => .Sinh
+        "Cosh" => .Cosh
+        "Tanh" => .Tanh
+        "Asin" => .Asin
+        "Acos" => .Acos
+        "Atan" => .Atan
+        "Asinh" => .Asinh
+        "Acosh" => .Acosh
+        "Atanh" => .Atanh
+        "Log" => .Log
+        "Log1P" => .Log1P
+        "Exp" => .Exp
+        "ExpM1" => .ExpM1
+        "Fabs" => .Fabs
+        "Sqrt" => .Sqrt
+        _ => {
+            d.r.unknown("MathFun", w)
+            .Pwr
+        }
+    }
+}
+
+priv fn Dump.atomic(mut d: Dump) -> Atomic {
+    let w = d.r.word()
+    match w {
+        "Add" => .Add
+        "Sub" => .Sub
+        "And" => .And
+        "Nand" => .Nand
+        "Or" => .Or
+        "Xor" => .Xor
+        _ => {
+            d.r.unknown("Atomic", w)
+            .Add
+        }
+    }
+}
+
+priv fn Dump.ordering(mut d: Dump) -> Ordering_ {
+    let w = d.r.word()
+    match w {
+        "Relaxed" => .Relaxed
+        "Acquire" => .Acquire
+        "Release" => .Release
+        "SeqCst" => .SeqCst
+        _ => {
+            d.r.unknown("Ordering_", w)
+            .SeqCst
+        }
+    }
+}
+
+// ---- Labels ----
+
+priv fn Dump.label_info(mut d: Dump) -> LabelInfo {
+    let w = d.r.word()
+    match w {
+        "Id" => {
+            let name = d.r.uint32()
+            let caf = d.r.bool_()
+            .Id { name, caf, part: d.id_part() }
+        }
+        "BlockInfo" => .BlockInfo(d.unique())
+        "Cmm" => {
+            let unit = d.r.uint32()
+            let extern_ = d.r.bool_()
+            let text = d.r.uint32()
+            .Cmm { unit, extern_, text, part: d.cmm_part() }
+        }
+        "Rts" => .Rts(d.rts_label())
+        "LocalBlock" => .LocalBlock(d.unique())
+        "Foreign" => {
+            let text = d.r.uint32()
+            let suffix = d.r.int32()
+            let source = d.label_source()
+            .Foreign { text, suffix, source, function: d.r.bool_() }
+        }
+        "AsmTemp" => .AsmTemp(d.unique())
+        "AsmTempDerived" => {
+            let base = d.label()
+            .AsmTempDerived { base, suffix: d.r.uint32() }
+        }
+        "StringLit" => .StringLit(d.unique())
+        "Module" => {
+            let module_ = d.r.uint32()
+            .Module { module_, part: d.module_part() }
+        }
+        "HpcTicks" => .HpcTicks(d.r.uint32())
+        "Srt" => .Srt(d.unique())
+        "LargeBitmap" => .LargeBitmap(d.unique())
+        _ => {
+            d.r.unknown("LabelInfo", w)
+            .PicBase
+        }
+    }
+}
+
+priv fn Dump.id_part(mut d: Dump) -> IdPart {
+    let w = d.r.word()
+    match w {
+        "Closure" => .Closure
+        "InfoTable" => .InfoTable
+        "Entry" => .Entry
+        "Slow" => .Slow
+        "LocalInfoTable" => .LocalInfoTable
+        "LocalEntry" => .LocalEntry
+        "ConEntry" => .ConEntry
+        "ConInfoTable" => .ConInfoTable
+        "ClosureTable" => .ClosureTable
+        "Bytes" => .Bytes
+        _ => {
+            d.r.unknown("IdPart", w)
+            .Closure
+        }
+    }
+}
+
+priv fn Dump.cmm_part(mut d: Dump) -> CmmPart {
+    let w = d.r.word()
+    match w {
+        "Info" => .Info
+        "Entry" => .Entry
+        "RetInfo" => .RetInfo
+        "Ret" => .Ret
+        "Data" => .Data
+        "Code" => .Code
+        "Closure" => .Closure
+        "PrimCall" => .PrimCall
+        _ => {
+            d.r.unknown("CmmPart", w)
+            .Code
+        }
+    }
+}
+
+priv fn Dump.rts_label(mut d: Dump) -> RtsLabel {
+    let w = d.r.word()
+    match w {
+        "SelectorInfo" => {
+            let updatable = d.r.bool_()
+            .SelectorInfo { updatable, offset: d.r.uint32() }
+        }
+        "SelectorEntry" => {
+            let updatable = d.r.bool_()
+            .SelectorEntry { updatable, offset: d.r.uint32() }
+        }
+        "ApInfo" => {
+            let updatable = d.r.bool_()
+            .ApInfo { updatable, arity: d.r.uint32() }
+        }
+        "ApEntry" => {
+            let updatable = d.r.bool_()
+            .ApEntry { updatable, arity: d.r.uint32() }
+        }
+        "UnpackCStringInfo" => .UnpackCStringInfo
+        "UnpackCStringUtf8Info" => .UnpackCStringUtf8Info
+        "PrimOp" => .PrimOp(d.r.uint32())
+        "ApFast" => .ApFast(d.r.uint32())
+        _ => {
+            d.r.unknown("RtsLabel", w)
+            .UnpackCStringInfo
+        }
+    }
+}
+
+priv fn Dump.label_source(mut d: Dump) -> LabelSource {
+    let w = d.r.word()
+    match w {
+        "InPackage" => .InPackage(d.r.uint32())
+        "External" => .External
+        "ThisPackage" => .ThisPackage
+        _ => {
+            d.r.unknown("LabelSource", w)
+            .External
+        }
+    }
+}
+
+priv fn Dump.module_part(mut d: Dump) -> ModulePart {
+    let w = d.r.word()
+    match w {
+        "Initializer" => .Initializer(d.r.uint32())
+        "InitializerArray" => .InitializerArray
+        "Finalizer" => .Finalizer(d.r.uint32())
+        "FinalizerArray" => .FinalizerArray
+        "IpeBuffer" => .IpeBuffer
+        _ => {
+            d.r.unknown("ModulePart", w)
+            .IpeBuffer
+        }
+    }
+}

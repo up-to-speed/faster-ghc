@@ -1,0 +1,354 @@
+/// `module BUILTIN INDEX HOMES [OPTIONS] DUMP.ps..`: renames and checks whole modules, and compares everything that the type checker hands to the desugarer
+/// with what GHC does.
+///
+/// BUILTIN, INDEX, HOMES are those of the tool of `src/exact/rn/tool`; the dumps are those of the stages `ps`, `iface` and `tc`. A binding is compared
+/// together with the evidence at the top of the module that it uses; bindings, rules, foreign declarations, types, instances and the lists of names are
+/// compared one by one, by name, and then their order.
+///
+/// `--show N`: at most N differences of each module. `--print`: writes ours to `<Module>.ours` and GHC's to `<Module>.ghc`. `--places`: compares places in
+/// the source too. `--source LIST`: starts from the source files. `--only TEXT`: only things with TEXT in their names. `--names`: lists what differs, by name only.
+/// `--warnings`: a line `PLACE FLAG` for each of our warnings that the options in LIST turn on.
+namespace fhc.exact.core.moduletool
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel, fhc.exact.core.SpliceHost.None } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.eprintln("usage: module BUILTIN INDEX HOMES [--show N] [--print] [--places] [--names] [--source LIST] [--only TEXT] DUMP.ps..")
+            return 2u8
+        }
+        let f = fhc.exact.core.rntool.Files.new(move std.sys.Fs.read(args[0])?)
+        f.read_index(std.text.from_utf8_lossy(std.sys.Fs.read(args[1])?))
+        f.read_homes(std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?))
+        let o = Options { only: "" }
+        let t = Totals {}
+        let i = 3u64
+        while i < args.len() {
+            let a = args[i].clone()
+            i += 1
+            if a == "--print" { o.printing = true }
+            if a == "--places" { o.places = true }
+            if a == "--names" { o.names = true }
+            if a == "--warnings" { o.warnings = true }
+            if a == "--source" && i < args.len() {
+                f.read_sources(std.text.from_utf8_lossy(std.sys.Fs.read(args[i])?))
+                i += 1
+            }
+            if a == "--only" && i < args.len() {
+                o.only = args[i].clone()
+                i += 1
+            }
+            if a == "--show" && i < args.len() {
+                o.show = std.num.parse_u64(args[i]) catch { _ => 4u64 }
+                i += 1
+            }
+            if !a.ends_with(".ps") { continue }
+            let path = a[0..a.len() - 3]
+            let out: Vec<u8> = []
+            check_module(f, path, o, mut t, mut out)?
+            if out.len() > 0 { std.sys.Stdio.write_out("== $path\n${std.text.from_utf8_lossy(out)}")? }
+        }
+        std.sys.Stdio.write_out("${t.same_things} things the same, ${t.different_things} different\n")?
+        std.sys.Stdio.write_out("${t.same} modules the same, ${t.different} different, ${t.lacking} not ported, ${t.refused} refused\n")?
+        if t.different + t.refused == 0 { 0u8 } else { 1u8 }
+    }
+}
+
+pub struct Options {
+    pub show: u64 = 4, pub printing: bool = false, pub places: bool = false, pub names: bool = false, pub warnings: bool = false, pub only: str
+}
+
+pub struct Totals {
+    pub same: u64 = 0, pub different: u64 = 0, pub lacking: u64 = 0, pub refused: u64 = 0, pub same_things: u64 = 0, pub different_things: u64 = 0
+}
+
+priv fn check_module(f: fhc.exact.core.rntool.Files, path: str, o: Options, mut t: Totals, mut out: Vec<u8>) needs { fhc.exact.core.SpliceHost, std.sys.Fs } fails { std.sys.IoError } {
+    let parsed = std.sys.Fs.read("$path.ps")?
+    // GHC refused the module if the others aren't there.
+    let checked = std.sys.Fs.read("$path.tc") catch { _ => return }
+    let iface = std.sys.Fs.read("$path.iface") catch { _ => return }
+    try { check_dumps(f, path, move parsed, move checked, move iface, o, mut t, mut out)? } catch {
+        fhc.exact.BadDump { at, why } => {
+            t.refused += 1
+            out.push_str("  $at: $why\n")
+        }
+        _ => ?
+    }
+}
+
+/// The renamer and the type checker, then the part of GHC's driver that says whether the module is safe, for its warnings and its error. GHC's dump has the
+/// `RULES` that it drops.
+pub fn type_checked(
+    mut tc: fhc.exact.core.Tc, tree: fhc.exact.core.HsModule
+) -> (fhc.exact.core.TcModule, Option<fhc.exact.core.Stop>) needs { fhc.exact.core.SpliceHost } fails { fhc.exact.core.Stop } {
+    let ours = tc.tc_rn_module(tree)?
+    let rules = ours.rules
+    let imports = std.mem.replace(mut tc.rn.imports, fhc.exact.core.ImportAvails {})
+    let safe = try tc.check_safe_haskell(mut ours, mut imports)
+    ours.rules = rules
+    (move ours, match move safe { .Ok(_) => .None, .Err(e) => .Some(move e) })
+}
+
+/// Counts a module that we give up on, and says why.
+priv fn give_up(s: fhc.exact.core.Store, e: fhc.exact.core.Stop, mut t: Totals, mut out: Vec<u8>) {
+    let p = s.spans[e.span.id.to_u64()]
+    if e.error { t.refused += 1 } else { t.lacking += 1 }
+    out.push_str("  ${if e.error { "refused" } else { "not ported" }}: ${p.line}:${p.col}: ${e.why}\n")
+}
+
+/// The warnings whose flags are on: place and flag, `-` for one without a flag, `category` for one that an author made up. Not those about the command line, which
+/// GHC gives once for all modules.
+pub fn shown_warnings(tc: fhc.exact.core.Tc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..tc.warnings.len() {
+        if !tc.is_told(i) || tc.warning_part(i) == 0 { continue }
+        let w = tc.warnings[i]
+        let flag = if w.flag == "" { "-" } else if fhc.exact.flags.warning(w.flag).is_none() { "category" } else { w.flag.clone() }
+        let p = tc.s.spans[w.span.id.to_u64()]
+        out.push(if p.file.id == 0 { shown_warning("0:0", "0:0", flag) } else { shown_warning("${p.line}:${p.col}", "${p.end_line}:${p.end_col}", flag) })
+    }
+    out
+}
+
+/// A warning as a line of text
+pub fn shown_warning(from: str, to: str, flag: str) -> str { "$from-$to $flag" }
+
+/// What is compared, by name, printed.
+priv struct Printed { name: str, text: Vec<u8> }
+
+priv fn check_dumps(
+    f: fhc.exact.core.rntool.Files, path: str, move parsed: Vec<u8>, move checked: Vec<u8>, move iface: Vec<u8>, o: Options, mut t: Totals, mut out: Vec<u8>
+) needs { fhc.exact.core.SpliceHost, std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let d = fhc.exact.core.NewIfaceDump.read(move iface)?
+    let s = f.store(d)?
+    let own = std.text.from_utf8_lossy(d.store.names.text_of(d.store.names.modules[d.new.module_.id.to_u64()].name))
+    let front = f.front(d, path, move parsed, move s, own)?
+    let fhc.exact.core.FrontModule { tc, tree, stopped } = move front
+    if stopped is .Some(e) { return give_up(tc.s, e, mut t, mut out) }
+    fhc.exact.core.rntool.fill_finder(mut tc, d, tree)
+    tc.gbl.make_mode = true
+    for name in boot_order(f, d, checked, own)? { tc.gbl.boot_dfuns.push(tc.s.intern(name)) }
+    let (ours, _) = type_checked(mut tc, tree) catch { e => return give_up(tc.s, e, mut t, mut out) }
+    if o.warnings { for w in shown_warnings(tc) { out.push_str("  warning: $w\n") } }
+    let _ = compare(move tc, ours, own, path, move checked, o, mut t, mut out)?
+}
+
+/// If the module's `hs-boot` file has several instances: the names of their functions in GHC's order, which is that of the source. The interface doesn't tell it.
+priv fn boot_order(
+    f: fhc.exact.core.rntool.Files, d: fhc.exact.core.NewIfaceDump, checked: Vec<u8>, own: str
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let s = f.initial()?
+    f.add_boot(mut s, d)?
+    let boot = s.hi.self_boot
+    if boot.id == 0 || s.iface_insts(boot).len() < 2 { return [] }
+    let theirs = fhc.exact.core.SyntaxDump.joined(checked.clone(), "tc", f.store(d)?, own)?
+    let all = [binding_name(theirs.store, theirs.store.hs.at(theirs.checked.binds, i)) for i in 0..theirs.checked.binds.len]
+    [x.clone() for x in all if x.starts_with("$$fx")]
+}
+
+/// Compares a checked module with GHC's dump of the stage `tc`, counts it, and says what differs. `own` is the module's name; `path` is where `--print` writes.
+/// Gives the store back.
+pub fn compare(
+    move tc: fhc.exact.core.Tc, ours: fhc.exact.core.TcModule, own: str, path: str, move checked: Vec<u8>, o: Options, mut t: Totals, mut out: Vec<u8>
+) -> fhc.exact.core.Store needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let fhc.exact.core.Tc { s: back, gbl, .. } = move tc
+    if back.refused != "" {
+        t.refused += 1
+        out.push_str("  store: ${std.mem.replace(mut back.refused, "")}\n")
+        return back
+    }
+    // What is made when somebody looks: unfoldings and promoted constructors.
+    for i in 0..back.datacons.len() { if back.datacons[i].rep_tycon.id != 0 && back.names.names[back.datacons[i].name.id.to_u64()].module_ == gbl.module_.id { let _ = back.tycon(back.datacons[i].promoted) } }
+    back.force_unfoldings()
+    back.look_at_all()
+    let theirs = fhc.exact.core.SyntaxDump.joined(move checked, "tc", move back, own)?
+    // GHC's workers know what kind of closure they are; ours are asked by their type.
+    for i in 0..theirs.store.id_infos.len() { theirs.store.id_infos[i].lf = 0 }
+    theirs.store.forget_quote_bodies()
+    let a = print_module(theirs.store, theirs.checked, o)
+    let b = print_module(theirs.store, ours, o)
+    if o.printing {
+        std.sys.Fs.write("$path.ghc", whole(a))?
+        std.sys.Fs.write("$path.ours", whole(b))?
+    }
+    let places: Map<str, u64> = Map.new()
+    for i in 0..a.len() { places.insert(a[i].name.clone(), i) }
+    let used: Vec<bool> = Vec.filled(a.len(), false)
+    let bad = 0u64
+    for x in b {
+        let at = places.get(x.name) ?? a.len()
+        if at < a.len() { used[at] = true }
+        if at < a.len() && a[at].text == x.text {
+            t.same_things += 1
+            continue
+        }
+        bad += 1
+        if bad > o.show { continue }
+        if at == a.len() { out.push_str("  only here: ${x.name}\n") } else {
+            out.push_str("  ${x.name}${if o.names { "" } else { ":" }}\n")
+            if !o.names { fhc.exact.core.show_line_differences(a[at].text, x.text, 2, 200, mut out) }
+        }
+    }
+    for i in 0..a.len() {
+        if used[i] { continue }
+        bad += 1
+        if bad <= o.show { out.push_str("  only GHC: ${a[i].name}\n") }
+    }
+    if bad == 0 && o.only == "" {
+        for i in 0..a.len() {
+            if a[i].name == b[i].name { continue }
+            bad += 1
+            out.push_str("  order: ${a[i].name} in GHC, ${b[i].name} here\n")
+            break
+        }
+    }
+    t.different_things += bad
+    if bad == 0 { t.same += 1 } else { t.different += 1 }
+    let fhc.exact.core.SyntaxDump { store, .. } = move theirs
+    store
+}
+
+priv fn whole(l: Vec<Printed>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in l {
+        out.push_str("==== ${x.name}\n")
+        out.push_bytes(x.text)
+    }
+    out
+}
+
+/// Things with names, in their order. The same name again gets a number.
+priv struct Listing { items: Vec<Printed> = [], seen: Map<str, u32> = Map.new() }
+
+priv fn Listing.add(mut l: Listing, o: Options, name: str, move p: fhc.exact.core.Printer) {
+    let before = l.seen.get(name) ?? 0
+    l.seen.insert(name.clone(), before + 1)
+    let full = if before > 0 { "$name ($before)" } else { name.clone() }
+    if o.only != "" {
+        let found = std.text.find(full, o.only) catch { _ => full.len() }
+        if found == full.len() { return }
+    }
+    l.items.push(Printed { name: full, text: fhc.exact.core.Printer.done(move p) })
+}
+
+priv fn printer(o: Options) -> fhc.exact.core.Printer {
+    let p = fhc.exact.core.Printer.new()
+    p.places = o.places
+    p.missing_as_empty = true
+    p.kinds = true
+    p
+}
+
+/// Prints everything in the module, each binding, rule and foreign declaration together with the top-level evidence that it uses.
+priv fn print_module(s: fhc.exact.core.Store, m: fhc.exact.core.TcModule, o: Options) -> Vec<Printed> {
+    let evs: Map<u64, fhc.exact.core.EvBind> = Map.new()
+    match s.hs.ev_binds(m.ev_binds) {
+        .Binds { binds } => for i in 0..binds.len {
+            let b = s.hs.at(binds, i)
+            evs.insert(s.var(s.hs.ev_bind(b).v).unique, b)
+        }
+        _ => {}
+    }
+    let l = Listing {}
+    for tc in m.tycons {
+        let p = printer(o)
+        p.thing(s, .TyCon { tc })
+        l.add(o, "type ${name_text(s, s.tycons[tc.id.to_u64()].name)}", move p)
+    }
+    for i in m.insts {
+        let p = printer(o)
+        p.instance(s, i)
+        l.add(o, "instance ${name_text(s, s.insts[i.id.to_u64()].dfun_name)}", move p)
+    }
+    for i in m.fam_insts {
+        let p = printer(o)
+        p.fam_instance(s, i)
+        l.add(o, "family instance ${name_text(s, s.axioms[s.fam_insts[i.id.to_u64()].ax.id.to_u64()].name)}", move p)
+    }
+    for i in 0..m.binds.len + m.rules.len + m.foreigns.len + m.imp_specs.len {
+        let p = printer(o)
+        p.note_names = true
+        let name = ""
+        let k = i
+        if k < m.binds.len {
+            name = binding_name(s, s.hs.at(m.binds, k))
+            p.hs_bind(s, s.hs.at(m.binds, k))
+        } else if k < m.binds.len + m.rules.len {
+            k -= m.binds.len
+            name = "rule ${text(s, s.hs.rule_decl(s.hs.at(m.rules, k)).name)}"
+            p.rule_decl(s, s.hs.at(m.rules, k))
+        } else if k < m.binds.len + m.rules.len + m.foreigns.len {
+            k -= m.binds.len + m.rules.len
+            name = "foreign ${foreign_name(s, s.hs.at(m.foreigns, k))}"
+            p.foreign_decl(s, s.hs.at(m.foreigns, k))
+        } else {
+            k -= m.binds.len + m.rules.len + m.foreigns.len
+            name = "specialisation"
+            p.spec_prag(s, s.hs.at(m.imp_specs, k))
+        }
+        let done: Map<u64, bool> = Map.new()
+        let k = 0u64
+        while k < p.names.len() {
+            let u = s.name_unique(p.names[k])
+            k += 1
+            if done.get(u) ?? false { continue }
+            done.insert(u, true)
+            if evs.get_cloned(u) is .Some(b) {
+                p.text("\nwhere ")
+                p.ev_bind(s, b)
+            }
+        }
+        l.add(o, name, move p)
+    }
+    let p = printer(o)
+    p.name_set(s, m.keep)
+    l.add(o, "names to keep", move p)
+    let p = printer(o)
+    p.name_set(s, m.exports)
+    l.add(o, "exports", move p)
+    let Listing { items, .. } = move l
+    items
+}
+
+priv fn text(s: fhc.exact.core.Store, x: fhc.exact.core.Str) -> str { std.text.from_utf8_lossy(s.names.text_of(x.id)) }
+
+priv fn name_text(s: fhc.exact.core.Store, x: fhc.exact.core.NameId) -> str { text(s, fhc.exact.core.Str { id: s.names.names[x.id.to_u64()].occ }) }
+
+priv fn var_text(s: fhc.exact.core.Store, v: fhc.exact.core.Var) -> str { name_text(s, s.var(v).name) }
+
+priv fn foreign_name(s: fhc.exact.core.Store, d: fhc.exact.core.ForeignDecl) -> str {
+    match s.hs.foreign_decl(d) {
+        .Import { name, .. } => "import ${var_text(s, name.id.var_())}"
+        .Export { name, .. } => "export ${var_text(s, name.id.var_())}"
+        .Missing => "?"
+    }
+}
+
+/// What a binding binds: the names of its variables.
+priv fn binding_name(s: fhc.exact.core.Store, b: fhc.exact.core.HsBind) -> str {
+    match s.hs.bind(b) {
+        .Fun { fun, .. } => var_text(s, fun.id.var_())
+        .Var { v, .. } => var_text(s, v.var_())
+        .Pat { lhs, .. } => {
+            let vars: Vec<fhc.exact.core.Var> = []
+            s.hs.collect_pat_vars(lhs, mut vars)
+            if vars.len() == 0 { "a pattern without variables" } else { joined([var_text(s, v) for v in vars]) }
+        }
+        .Abs { binds } => {
+            let d = s.hs.abs_binds(binds)
+            let l: Vec<str> = []
+            for i in 0..d.exports.len { l.push(var_text(s, s.hs.abs_export(s.hs.at(d.exports, i)).poly)) }
+            if l.len() == 0 { for i in 0..d.binds.len { l.push(binding_name(s, s.hs.at(d.binds, i))) } }
+            joined(l)
+        }
+        .PatSyn { .. } => "a pattern synonym"
+        .Missing => "nothing"
+    }
+}
+
+priv fn joined(l: Vec<str>) -> str {
+    let out = ""
+    for x in l { out = if out == "" { x.clone() } else { "$out, $x" } }
+    out
+}

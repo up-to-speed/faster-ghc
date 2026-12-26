@@ -1,0 +1,537 @@
+/// Ported from GHC.Parser (`ktype`, `ctype`, `btype`, `atype`, ..), GHC.Parser.PostProcess and GHC.Hs.Type.
+///
+/// Types, kinds and contexts have one syntax. A context is read as a type and split when `=>` follows.
+namespace fhc.exact.core
+
+/// Makes a type that starts at a position and ends with the last token used.
+@inline
+fn Parser.add_type(mut p: Parser, from: u64, node: HsTypeNode) -> HsType {
+    let span = p.from(from)
+    p.s.hs.add_type(span, node)
+}
+
+/// `ktype`
+fn Parser.ktype(mut p: Parser) -> HsType {
+    let from = p.here
+    let ty = p.ctype()
+    if !p.eat(.DColon) { return ty }
+    let kind = p.ctype()
+    p.add_type(from, .KindSig { ty, kind })
+}
+
+/// `sigtype`
+fn Parser.sigtype(mut p: Parser) -> HsSigType {
+    let ty = p.ctype()
+    p.to_sig_type(ty)
+}
+
+/// `sigktype`
+fn Parser.sigktype(mut p: Parser) -> HsSigType {
+    let ty = p.ktype()
+    // A type with a kind has no outer binders.
+    p.to_sig_type(ty)
+}
+
+/// `hsTypeToHsSigType`
+fn Parser.to_sig_type(mut p: Parser, ty: HsType) -> HsSigType {
+    let span = p.s.hs.type__span(ty)
+    let node: HsSigTypeData = match p.s.hs.type_(ty) {
+        .ForAll { tele: .Invis { bndrs }, body } => HsSigTypeData { outer: .Explicit { bndrs }, body }
+        _ => HsSigTypeData { outer: .Implicit { names: Seq {} }, body: ty }
+    }
+    p.s.hs.add_sig_type(span, node)
+}
+
+/// `mkHsWildCardBndrs`
+fn Parser.sig_wc_type(mut p: Parser) -> HsSigWcType {
+    let body = p.sigtype()
+    p.s.hs.add_sig_wc_type(Span {}, HsSigWcTypeData { wcs: Seq {}, body })
+}
+
+/// `mkHsPatSigType`
+fn Parser.pat_sig_type(mut p: Parser, body: HsType) -> HsPatSigType { p.s.hs.add_pat_sig_type(Span {}, HsPatSigTypeData { body }) }
+
+/// `ctype`
+fn Parser.ctype(mut p: Parser) -> HsType {
+    let from = p.here
+    if p.at_forall() {
+        let tele = p.forall_telescope()
+        let body = p.ctype()
+        return p.add_type(from, .ForAll { tele, body })
+    }
+    if p.kind is .ImplicitParam {
+        let name = p.str(p.word())
+        p.advance()
+        p.expect(.DColon)
+        let ty = p.ctype()
+        return p.add_type(from, .IParam { name, ty })
+    }
+    let left = p.btype()
+    p.ctype_after(from, left)
+}
+
+/// What comes after the `btype` of a `ctype`: `=> t`, `-> t`, or nothing.
+fn Parser.ctype_after(mut p: Parser, from: u64, left: HsType) -> HsType {
+    let arrow: HsArrow = .Many
+    match p.kind {
+        .RArrow => p.advance()
+        .DArrow => {
+            let place = p.s.hs.type__span(left)
+            let ctxt = p.check_context(left)
+            p.advance()
+            let body = p.ctype()
+            return p.add_type(from, .Qual { ctxt, place, body })
+        }
+        .PrefixPercent => {
+            // The token stands for this only with `LinearTypes`.
+            p.advance()
+            let mult = p.atype()
+            arrow = if p.is_type_one(mult) { .One } else { .Mult { mult } }
+            p.expect(.RArrow)
+        }
+        .VarSym if p.word() == fhc.lex.N_LOLLY && p.exts.has(.UnicodeSyntax) => {
+            let at = p.here
+            p.advance()
+            p.needs(.LinearTypes, at, "PsErrLinearFunction")
+            arrow = .One
+        }
+        _ => return left
+    }
+    let res = p.ctype()
+    p.add_type(from, .Fun { arrow, arg: left, res })
+}
+
+/// `mkMultTy`: whether a multiplicity is a `1` that is written so.
+priv fn Parser.is_type_one(p: Parser, ty: HsType) -> bool {
+    match p.s.hs.type_(ty) {
+        .Lit { lit } => match p.s.hs.ty_lit(lit) {
+            .Num { value, text } => p.s.names.text_of(text.id).len() == 1 && p.s.names.text_of(text.id)[0] == '1' && value.len == 1
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// `checkContext`: the constraints of a type that stands before `=>`.
+fn Parser.check_context(mut p: Parser, ty: HsType) -> Seq<HsType> {
+    let inner = ty
+    loop {
+        match p.s.hs.type_(inner) {
+            .Par { ty: next } => inner = next
+            .Tuple { sort: .HsBoxedOrConstraintTuple, tys } => return if tys.len == 0 { p.s.hs.list([]) } else { tys }
+            _ => break
+        }
+    }
+    p.one(ty)
+}
+
+// ---- Binders ----
+
+@inline
+fn Parser.at_forall(p: Parser) -> bool {
+    p.kind is .VarId && p.word() == fhc.lex.N_FORALL || p.kind is .VarSym && p.word() == fhc.lex.N_FORALL_SYMBOL && p.exts.has(.UnicodeSyntax)
+}
+
+/// `forall_telescope`
+priv fn Parser.forall_telescope(mut p: Parser) -> ForAllTele {
+    let from = p.here
+    p.advance()
+    p.check_forall(from)
+    let bndrs = p.tv_bndrs()
+    if !p.eat(.RArrow) {
+        p.forall_dot()
+        return .Invis { bndrs }
+    }
+    let shown = p.plain_binders(bndrs)
+    .Vis { bndrs: shown }
+}
+
+/// `hintExplicitForall`, for the `forall` that was just used
+@inline
+fn Parser.check_forall(mut p: Parser, from: u64) { if !p.in_rules { p.needs(.ExplicitForAll, from, "PsErrExplicitForall") } }
+
+/// `fromSpecTyVarBndrs`: binders where `{a}` can't stand
+fn Parser.plain_binders(mut p: Parser, bndrs: Seq<TyVarBndr>) -> Seq<TyVarBndr> {
+    let base = p.base()
+    for i in 0..bndrs.len {
+        let b = p.s.hs.at(bndrs, i)
+        let span = p.s.hs.ty_var_bndr_span(b)
+        let x = p.s.hs.ty_var_bndr(b)
+        if x.flag is .Inferred { p.refuse_at(span, "PsErrInferredTypeVarNotAllowed") }
+        let made = p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag: .None, v: x.v, kind: x.kind })
+        p.push(made)
+    }
+    p.seq(base)
+}
+
+/// The dot after a `forall`'s binders. With `OverloadedRecordDot`, one right before a name is something else.
+fn Parser.forall_dot(mut p: Parser) { if p.is_symbol(fhc.lex.N_DOT) { p.advance() } else { p.syntax_error() } }
+
+/// `tv_bndrs`
+fn Parser.tv_bndrs(mut p: Parser) -> Seq<TyVarBndr> {
+    let base = p.base()
+    while p.kind is .VarId | .LParen | .LBrace {
+        let b = p.tv_bndr()
+        p.push(b)
+    }
+    p.seq(base)
+}
+
+/// `tv_bndr`: `a`, `(a :: k)`, `{a}` or `{a :: k}`
+priv fn Parser.tv_bndr(mut p: Parser) -> TyVarBndr {
+    let from = p.here
+    let flag: BndrFlag = .Specified
+    let v = LId {}
+    let kind = HsType {}
+    if p.kind is .LBrace {
+        flag = .Inferred
+        p.open_brace()
+        v = p.tyvar()
+        if p.eat(.DColon) { kind = p.ctype() }
+        p.close_brace()
+    } else if p.eat(.LParen) {
+        v = p.tyvar()
+        p.expect(.DColon)
+        kind = p.ctype()
+        p.expect(.RParen)
+    } else {
+        v = p.tyvar()
+    }
+    let span = p.from(from)
+    p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag, v, kind })
+}
+
+// ---- Operators and applications ----
+
+/// `btype`: operators are right-nested, whatever their fixities, which the renamer looks up.
+fn Parser.btype(mut p: Parser) -> HsType {
+    let from = p.here
+    if p.kind is .PragmaUnpack | .PragmaNoUnpack {
+        let unpack = p.unpackedness()
+        let ty = p.btype()
+        return p.with_unpackedness(from, unpack, ty)
+    }
+    let left = p.ftype()
+    if !p.at_tyop() { return left }
+    p.btype_after(from, left)
+}
+
+/// The rest of a type whose first operand has been read and which goes on with an operator.
+fn Parser.btype_after(mut p: Parser, from: u64, left: HsType) -> HsType {
+    let (op, promoted) = p.tyop()
+    let right = p.btype()
+    p.add_type(from, .Op { promoted, left, op, right })
+}
+
+/// Whether the current token is an operator between types.
+fn Parser.at_tyop(p: Parser) -> bool {
+    match p.kind {
+        .VarSym => p.type_symbol(0)
+        .QVarSym | .ConSym | .QConSym | .Colon | .Backquote => true
+        .Tick => p.promoted_op()
+        _ => false
+    }
+}
+
+/// Whether an operator comes after the tick at the current token.
+priv fn Parser.promoted_op(p: Parser) -> bool { p.ahead(1) is .Backquote | .QVarSym | .QConSym | .ConSym | .Colon || p.var_symbol(1) }
+
+/// `tyop`
+fn Parser.tyop(mut p: Parser) -> (LId, Promotion) {
+    let from = p.here
+    if p.kind is .VarSym && p.word() == fhc.lex.N_PERCENT && (p.tok().flags & fhc.lex.PREFIX) != 0 { p.needs(.LinearTypes, from, "PsErrLinearFunction") }
+    let promoted = p.eat(.Tick)
+    let x = Rdr {}
+    if p.eat(.Backquote) {
+        if p.kind is .ConId | .QConId {
+            x = p.take_rdr(if promoted { .Data } else { .TcCls })
+        } else if promoted && p.kind is .VarId {
+            x = p.take_rdr(.Var)
+        } else {
+            x = p.tyvar().id.rdr_or_none()
+        }
+        p.expect(.Backquote)
+    } else if promoted {
+        x = p.take_rdr(if p.kind is .VarSym | .QVarSym { .Var } else { .Data })
+    } else {
+        x = p.take_rdr(.TcCls)
+    }
+    (p.lid(from, x), if promoted { .IsPromoted } else { .NotPromoted })
+}
+
+fn IdP.rdr_or_none(x: IdP) -> Rdr { if x.is_none() { Rdr {} } else { x.rdr() } }
+
+/// `ftype`
+fn Parser.ftype(mut p: Parser) -> HsType {
+    let from = p.here
+    if p.at_tyop() {
+        p.refuse("PsErrOpFewArgs")
+        return HsType {}
+    }
+    let head = p.atype()
+    p.ftype_after(from, head)
+}
+
+/// The arguments of a type whose head has been read.
+fn Parser.ftype_after(mut p: Parser, from: u64, head: HsType) -> HsType {
+    let fun = head
+    loop {
+        if p.kind is .PrefixAt {
+            p.advance()
+            let kind = p.atype()
+            fun = p.add_type(from, .AppKind { ty: fun, kind })
+        } else if p.at_atype() || p.kind is .PragmaUnpack | .PragmaNoUnpack {
+            let arg = p.tyarg()
+            let inner = p.parenthesized(arg)
+            fun = p.add_type(from, .App { fun, arg: inner })
+        } else {
+            return fun
+        }
+    }
+    fun
+}
+
+/// `parenthesizeHsType appPrec`, for what an argument can be.
+priv fn Parser.parenthesized(mut p: Parser, ty: HsType) -> HsType {
+    match p.s.hs.type_(ty) {
+        .Star { .. } | .Bang { .. } => {
+            let span = p.s.hs.type__span(ty)
+            p.s.hs.add_type(span, .Par { ty })
+        }
+        _ => ty
+    }
+}
+
+/// `tyarg`
+fn Parser.tyarg(mut p: Parser) -> HsType {
+    if !(p.kind is .PragmaUnpack | .PragmaNoUnpack) { return p.atype() }
+    let from = p.here
+    let unpack = p.unpackedness()
+    let ty = p.atype()
+    p.with_unpackedness(from, unpack, ty)
+}
+
+/// `unpackedness`
+fn Parser.unpackedness(mut p: Parser) -> SrcUnpack {
+    let unpack: SrcUnpack = if p.kind is .PragmaUnpack { .Unpack } else { .NoUnpack }
+    p.advance()
+    p.expect(.PragmaClose)
+    unpack
+}
+
+/// `addUnpackednessP`: the pragma goes into a strictness mark that has none.
+fn Parser.with_unpackedness(mut p: Parser, from: u64, unpack: SrcUnpack, ty: HsType) -> HsType {
+    match p.s.hs.type_(ty) {
+        .Bang { unpack: .None, strict, ty: inner } => p.add_type(from, .Bang { unpack, strict, ty: inner })
+        _ => p.add_type(from, .Bang { unpack, strict: .None, ty })
+    }
+}
+
+/// Whether an `atype` can start here.
+fn Parser.at_atype(p: Parser) -> bool {
+    match p.kind {
+        .ConId | .QConId | .QVarId | .LParen | .LBracket | .LBrace | .LUnboxed | .Underscore | .Integer | .Char | .String | .PrefixBang | .PrefixTilde | .PrefixDollar | .QuasiQuote => true
+        .VarId => p.at_tyvar(0)
+        .Tick => !p.promoted_op()
+        .VarSym => p.star(0)
+        _ => false
+    }
+}
+
+/// `atype`
+fn Parser.atype(mut p: Parser) -> HsType {
+    let from = p.here
+    if p.at_special_tycon() {
+        let v = p.gtycon(false)
+        return p.add_type(from, .Var { promoted: .NotPromoted, v })
+    }
+    match p.kind {
+        .ConId | .QConId => {
+            let v = p.take_lid(.TcCls)
+            p.add_type(from, .Var { promoted: .NotPromoted, v })
+        }
+        .VarId => {
+            let v = p.tyvar()
+            p.add_type(from, .Var { promoted: .NotPromoted, v })
+        }
+        .QVarId => {
+            let v = p.take_lid(.TyVar)
+            p.add_type(from, .Var { promoted: .NotPromoted, v })
+        }
+        .VarSym if p.star(0) => {
+            let unicode = p.word() == fhc.lex.N_STAR_SYMBOL
+            p.advance()
+            let ty = p.add_type(from, .Star { unicode })
+            if p.warn_star { p.warn("star-is-type", p.s.hs.type__span(ty), .StarIsType) }
+            ty
+        }
+        .PrefixTilde => {
+            p.advance()
+            let ty = p.atype()
+            p.add_type(from, .Bang { unpack: .None, strict: .Lazy, ty })
+        }
+        .PrefixBang => {
+            p.advance()
+            let ty = p.atype()
+            p.add_type(from, .Bang { unpack: .None, strict: .Strict, ty })
+        }
+        .LBrace => {
+            let fields = p.field_decls()
+            p.add_type(from, .Rec { fields })
+        }
+        .LParen => {
+            p.advance()
+            if p.eat(.RParen) {
+                let none = p.s.hs.list([])
+                return p.add_type(from, .Tuple { sort: .HsBoxedOrConstraintTuple, tys: none })
+            }
+            let first = p.ktype()
+            if p.kind is .Comma {
+                let tys = p.more_types(first, .Comma)
+                p.expect(.RParen)
+                return p.add_type(from, .Tuple { sort: .HsBoxedOrConstraintTuple, tys })
+            }
+            p.expect(.RParen)
+            p.add_type(from, .Par { ty: first })
+        }
+        .LUnboxed => {
+            p.advance()
+            if p.eat(.RUnboxed) {
+                let none = p.s.hs.list([])
+                return p.add_type(from, .Tuple { sort: .HsUnboxedTuple, tys: none })
+            }
+            let first = p.ktype()
+            if p.kind is .Bar {
+                let tys = p.more_types(first, .Bar)
+                p.expect(.RUnboxed)
+                return p.add_type(from, .Sum { tys })
+            }
+            let tys = p.more_types(first, .Comma)
+            p.expect(.RUnboxed)
+            p.add_type(from, .Tuple { sort: .HsUnboxedTuple, tys })
+        }
+        .LBracket => {
+            p.advance()
+            let first = p.ktype()
+            if p.kind is .Comma {
+                let tys = p.more_types(first, .Comma)
+                p.expect(.RBracket)
+                return p.add_type(from, .ExplicitList { kind: Ty {}, promoted: .NotPromoted, tys })
+            }
+            p.expect(.RBracket)
+            p.add_type(from, .List { ty: first })
+        }
+        .QuasiQuote => {
+            let splice = p.quasi_quote()
+            p.add_type(from, .Splice { result: HsType {}, point: NameId {}, kind: Ty {}, splice })
+        }
+        .PrefixDollar => {
+            let splice = p.untyped_splice()
+            p.add_type(from, .Splice { result: HsType {}, point: NameId {}, kind: Ty {}, splice })
+        }
+        .Tick => p.promoted_type(from)
+        .Integer => {
+            let (value, text) = p.integral()
+            p.advance()
+            let lit = p.s.hs.add_ty_lit(Span {}, .Num { value, text })
+            p.add_type(from, .Lit { lit })
+        }
+        .Char => {
+            let t = p.tok()
+            let c = fhc.parse.character(p.src, t.start.to_u64() + 1, t.end.to_u64() - 1)
+            let text = p.token_text()
+            p.advance()
+            let lit = p.s.hs.add_ty_lit(Span {}, .Char { c, text })
+            p.add_type(from, .Lit { lit })
+        }
+        .String => {
+            let (text, value) = p.string_token()
+            let lit = p.s.hs.add_ty_lit(Span {}, .Str { value, text })
+            p.add_type(from, .Lit { lit })
+        }
+        .Underscore => {
+            p.advance()
+            p.add_type(from, .Wild)
+        }
+        _ => {
+            p.syntax_error()
+            HsType {}
+        }
+    }
+}
+
+/// `first`, and all types after it that `separator` stands before
+priv fn Parser.more_types(mut p: Parser, first: HsType, separator: fhc.lex.Tok) -> Seq<HsType> {
+    let base = p.base()
+    p.push(first)
+    while p.eat(separator) {
+        let next = p.ktype()
+        p.push(next)
+    }
+    p.seq(base)
+}
+
+/// `'C`, `'x`, `'[a, b]`, `'(a, b)`, `'(:)`: the tick isn't part of a name's place.
+priv fn Parser.promoted_type(mut p: Parser, from: u64) -> HsType {
+    p.advance()
+    match p.kind {
+        .VarId => {
+            let v = p.take_lid(.Var)
+            return p.add_type(from, .Var { promoted: .IsPromoted, v })
+        }
+        .LBracket => {
+            p.advance()
+            let tys: Seq<HsType> = p.s.hs.list([])
+            if !(p.kind is .RBracket) {
+                let first = p.ktype()
+                tys = p.more_types(first, .Comma)
+            }
+            p.expect(.RBracket)
+            return p.add_type(from, .ExplicitList { kind: Ty {}, promoted: .IsPromoted, tys })
+        }
+        .LParen if p.ahead(2) is .RParen && p.var_symbol(1) && p.ahead(1) is .VarSym => {
+            let v = p.take_paren_symbol(.Var)
+            return p.add_type(from, .Var { promoted: .IsPromoted, v })
+        }
+        .LParen if !p.at_con() => {
+            p.advance()
+            let first = p.ktype()
+            if !(p.kind is .Comma) { p.syntax_error() }
+            let tys = p.more_types(first, .Comma)
+            p.expect(.RParen)
+            return p.add_type(from, .ExplicitTuple { kinds: Tys {}, tys })
+        }
+        _ => {}
+    }
+    let v = p.con(true)
+    p.add_type(from, .Var { promoted: .IsPromoted, v })
+}
+
+/// `'{' fielddecls '}'`
+fn Parser.field_decls(mut p: Parser) -> Seq<ConDeclField> {
+    let from = p.here
+    p.open_brace()
+    let base = p.base()
+    if !(p.kind is .RBrace) {
+        loop {
+            let at = p.here
+            let names = p.base()
+            loop {
+                let x = p.var(false)
+                p.push(FieldOcc { sel: IdP {}, label: x.id.rdr_or_none(), span: x.span })
+                if !p.eat(.Comma) { break }
+            }
+            let names = p.seq(names)
+            p.expect(.DColon)
+            let ty = p.ctype()
+            let span = p.from(at)
+            let field = p.s.hs.add_con_decl_field(span, ConDeclFieldData { names, ty })
+            p.push(field)
+            if !p.eat(.Comma) { break }
+        }
+    }
+    let fields = p.seq(base)
+    p.close_brace()
+    p.needs(.TraditionalRecordSyntax, from, "PsErrIllegalTraditionalRecordSyntax")
+    fields
+}

@@ -1,0 +1,1503 @@
+/// Looking at types and taking them apart: views through synonyms, applications, functions, foralls, kinds.
+///
+/// Where GHC returns `Maybe Type`, these return the type 0.
+///
+/// Ported from GHC.Core.Type.
+namespace fhc.exact.core
+
+// ---- Views ----
+
+/// `coreView`: a type synonym expanded one step, or 0.
+@inline
+pub fn Store.core_view(mut s: Store, t: Ty) -> Ty { if s.has_no_view(t) { Ty {} } else { s.find_view(t) } }
+
+/// Whether it is known that a type has no synonym at its top.
+@inline
+priv fn Store.has_no_view(s: Store, t: Ty) -> bool { s.ty_flags[t.id.to_u64()] & NO_VIEW != 0 }
+
+/// A type that was expanded, and what came out.
+@derive(Copy)
+pub struct TyView { of: Ty = Ty {}, view: Ty = Ty {} }
+
+/// The last views, each at the lowest bits of its type's id: the type checker looks at the same signature again and again.
+pub fn no_views() -> Vec<TyView> { std.Vec.filled(256, TyView {}) }
+
+priv fn Store.find_view(mut s: Store, t: Ty) -> Ty {
+    let at = (t.id & 255).to_u64()
+    if s.views[at].of == t { return s.views[at].view }
+    match s.ty(t) {
+        .ConApp { tc, args } => {
+            if s.is_type_synonym_tycon(tc) {
+                let view = s.expand_syn_ty_con_app(tc, args)
+                if s.keep_views { s.views[at] = TyView { of: t, view } }
+                return view
+            }
+            // The type constructor may have been read only now. One of this module may still turn out to be a synonym.
+            if !(s.tycons[tc.id.to_u64()].details is .Unloaded) { s.ty_flags[t.id.to_u64()] = s.ty_flags[t.id.to_u64()] | NO_VIEW }
+        }
+        _ => {}
+    }
+    Ty {}
+}
+
+/// `coreFullView`: a type without synonyms at its top.
+@inline
+pub fn Store.core_full_view(mut s: Store, t: Ty) -> Ty { if s.has_no_view(t) { t } else { s.find_full_view(t) } }
+
+priv fn Store.find_full_view(mut s: Store, t: Ty) -> Ty {
+    let at = t
+    while true {
+        let next = s.core_view(at)
+        if next.id == 0 { return at }
+        at = next
+    }
+    at
+}
+
+/// `rewriterView`: expands only the synonyms that hide a type family or forget an argument.
+pub fn Store.rewriter_view(mut s: Store, t: Ty) -> Ty {
+    if s.has_no_view(t) { return Ty {} }
+    match s.ty(t) {
+        .ConApp { tc, .. } => if s.is_type_synonym_tycon(tc) && (s.is_forgetful_syn_tycon(tc) || !s.is_fam_free_tycon(tc)) { s.core_view(t) } else { Ty {} }
+        _ => Ty {}
+    }
+}
+
+/// `expandSynTyConApp_maybe`
+pub fn Store.expand_syn_ty_con_app(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    let d = s.tycon(tc)
+    match d.details {
+        .Synonym { rhs, .. } => {
+            if args.len < d.arity { return Ty {} }
+            if args.len == 0 { return rhs }
+            if d.arity == 0 { return s.mk_app_tys(rhs, args) }
+            let u = Subst { in_scope: Scope.shallow(args) }
+            for i in 0..d.arity { u = s.extend_tv_subst(u, s.binder_at(d.binders, i).v, s.ty_at(args, i)) }
+            let r = s.subst_ty(u, rhs)
+            if args.len == d.arity { r } else { s.mk_app_tys(r, args.drop(d.arity)) }
+        }
+        _ => Ty {}
+    }
+}
+
+// ---- Runtime representations ----
+
+/// `Levity`
+@derive(Copy, Eq, Show)
+pub enum Levity { Lifted, Unlifted }
+
+/// `isTyConKeyApp_maybe`: the arguments if a type is an application of the type constructor with this key.
+pub fn Store.is_ty_con_key_app(mut s: Store, key: u64, t: Ty) -> Option<Tys> {
+    match s.ty(s.core_full_view(t)) {
+        .ConApp { tc, args } => if s.has_key(tc, key) { .Some(args) } else { .None }
+        _ => .None
+    }
+}
+
+/// `isNullaryTyConKeyApp`
+pub fn Store.is_nullary_key_app(mut s: Store, key: u64, t: Ty) -> bool { s.is_ty_con_key_app(key, t).is_some() }
+
+/// `sORTKind_maybe`: whether a kind is `TYPE rep` or `CONSTRAINT rep`, and `rep`.
+pub fn Store.sort_kind(mut s: Store, kind: Ty) -> Option<(Sort, Ty)> {
+    let at = kind
+    while true {
+        match s.ty(at) {
+            .ConApp { tc, args } => {
+                match s.tycon_unique(tc) {
+                    fhc.exact.builtin.LIFTED_TYPE_KIND_TYCON_KEY => return .Some((.TypeLike, s.wired.lifted_rep_ty))
+                    fhc.exact.builtin.CONSTRAINT_KIND_TYCON_KEY => return .Some((.ConstraintLike, s.wired.lifted_rep_ty))
+                    fhc.exact.builtin.TYPE_TYCON_KEY => return if args.len == 0 { .None } else { .Some((.TypeLike, s.ty_at(args, 0))) }
+                    fhc.exact.builtin.CONSTRAINT_TYCON_KEY => return if args.len == 0 { .None } else { .Some((.ConstraintLike, s.ty_at(args, 0))) }
+                    _ => {}
+                }
+                at = s.core_view(at)
+                if at.id == 0 { return .None }
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// `kindRep_maybe`: `rep` if a kind is `TYPE rep` or `CONSTRAINT rep`, else 0.
+pub fn Store.kind_rep(mut s: Store, kind: Ty) -> Ty { match s.sort_kind(kind) { .Some((_, rep)) => rep, .None => Ty {} } }
+
+/// `typeTypeOrConstraint`: whether a type classifies values or evidence.
+pub fn Store.type_sort(mut s: Store, t: Ty) -> Sort {
+    let v = s.core_full_view(t)
+    match s.ty(v) {
+        .Fun { af, .. } => af.result()
+        _ => match s.sort_kind(s.type_kind(v)) {
+            .Some((sort, _)) => sort
+            .None => {
+                s.panic("typeTypeOrConstraint")
+                .TypeLike
+            }
+        }
+    }
+}
+
+/// `isPredTy`
+pub fn Store.is_pred_ty(mut s: Store, t: Ty) -> bool { s.type_sort(t) is .ConstraintLike }
+
+/// `isTYPEorCONSTRAINT`
+pub fn Store.is_type_or_constraint(mut s: Store, kind: Ty) -> bool { s.sort_kind(kind).is_some() }
+
+/// `isLiftedTypeKind`
+pub fn Store.is_lifted_type_kind(mut s: Store, kind: Ty) -> bool {
+    let rep = s.kind_rep(kind)
+    rep.id != 0 && s.is_lifted_runtime_rep(rep)
+}
+
+/// `isUnliftedTypeKind`
+pub fn Store.is_unlifted_type_kind(mut s: Store, kind: Ty) -> bool {
+    let rep = s.kind_rep(kind)
+    rep.id != 0 && s.is_unlifted_runtime_rep(rep)
+}
+
+/// `pickyIsLiftedTypeKind`: without looking through synonyms.
+pub fn Store.picky_is_lifted_type_kind(mut s: Store, kind: Ty) -> bool {
+    match s.ty(kind) {
+        .ConApp { tc, args } => {
+            if args.len == 0 { return s.has_key(tc, fhc.exact.builtin.LIFTED_TYPE_KIND_TYCON_KEY) }
+            if args.len != 1 || !s.has_key(tc, fhc.exact.builtin.TYPE_TYCON_KEY) { return false }
+            match s.ty(s.ty_at(args, 0)) {
+                .ConApp { tc: rr, args: rr_args } => {
+                    if rr_args.len == 0 { return s.has_key(rr, fhc.exact.builtin.LIFTED_REP_TYCON_KEY) }
+                    if rr_args.len != 1 || !s.has_key(rr, fhc.exact.builtin.BOXED_REP_DATACON_KEY) { return false }
+                    match s.ty(s.ty_at(rr_args, 0)) {
+                        .ConApp { tc: lev, args: rest } => rest.len == 0 && s.has_key(lev, fhc.exact.builtin.LIFTED_DATACON_KEY)
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// `isConstraintLikeKind`
+pub fn Store.is_constraint_like_kind(mut s: Store, kind: Ty) -> bool { match s.sort_kind(kind) { .Some((.ConstraintLike, _)) => true, _ => false } }
+
+/// `isTypeLikeKind`
+pub fn Store.is_type_like_kind(mut s: Store, kind: Ty) -> bool { match s.sort_kind(kind) { .Some((.TypeLike, _)) => true, _ => false } }
+
+/// `isConstraintKind`
+pub fn Store.is_constraint_kind(mut s: Store, kind: Ty) -> bool {
+    match s.sort_kind(kind) { .Some((.ConstraintLike, rep)) => s.is_lifted_runtime_rep(rep), _ => false }
+}
+
+/// `tcIsLiftedTypeKind`
+pub fn Store.tc_is_lifted_type_kind(mut s: Store, kind: Ty) -> bool {
+    match s.sort_kind(kind) { .Some((.TypeLike, rep)) => s.is_lifted_runtime_rep(rep), _ => false }
+}
+
+/// `tcIsBoxedTypeKind`
+pub fn Store.tc_is_boxed_type_kind(mut s: Store, kind: Ty) -> bool {
+    match s.sort_kind(kind) { .Some((.TypeLike, rep)) => s.is_boxed_runtime_rep(rep), _ => false }
+}
+
+/// `returnsConstraintKind`
+pub fn Store.returns_constraint_kind(mut s: Store, kind: Ty) -> bool {
+    let at = s.core_full_view(kind)
+    match s.ty(at) {
+        .ForAll { body, .. } => s.returns_constraint_kind(body)
+        .Fun { res, .. } => s.returns_constraint_kind(res)
+        _ => s.is_constraint_like_kind(at)
+    }
+}
+
+pub fn Store.is_lifted_runtime_rep(mut s: Store, rep: Ty) -> bool { s.runtime_rep_levity(rep) == .Some(.Lifted) }
+
+pub fn Store.is_unlifted_runtime_rep(mut s: Store, rep: Ty) -> bool { s.runtime_rep_levity(rep) == .Some(.Unlifted) }
+
+pub fn Store.is_lifted_levity(mut s: Store, t: Ty) -> bool { s.is_nullary_key_app(fhc.exact.builtin.LIFTED_DATACON_KEY, t) }
+
+pub fn Store.is_unlifted_levity(mut s: Store, t: Ty) -> bool { s.is_nullary_key_app(fhc.exact.builtin.UNLIFTED_DATACON_KEY, t) }
+
+pub fn Store.is_levity_ty(mut s: Store, t: Ty) -> bool { s.is_nullary_key_app(fhc.exact.builtin.LEVITY_TYCON_KEY, t) }
+
+pub fn Store.is_runtime_rep_ty(mut s: Store, t: Ty) -> bool { s.is_nullary_key_app(fhc.exact.builtin.RUNTIME_REP_TYCON_KEY, t) }
+
+pub fn Store.is_multiplicity_ty(mut s: Store, t: Ty) -> bool { s.is_nullary_key_app(fhc.exact.builtin.MULTIPLICITY_TYCON_KEY, t) }
+
+pub fn Store.is_runtime_rep_var(mut s: Store, v: Var) -> bool { s.is_runtime_rep_ty(s.var_type(v)) }
+
+pub fn Store.is_levity_var(mut s: Store, v: Var) -> bool { s.is_levity_ty(s.var_type(v)) }
+
+pub fn Store.is_multiplicity_var(mut s: Store, v: Var) -> bool { s.is_multiplicity_ty(s.var_type(v)) }
+
+/// `splitRuntimeRep_maybe`: the constructor of `RuntimeRep` and its arguments.
+pub fn Store.split_runtime_rep(mut s: Store, rep: Ty) -> Option<(TyCon, Tys)> {
+    match s.ty(s.core_full_view(rep)) {
+        .ConApp { tc, args } => if s.is_promoted_data_con(tc) { .Some((tc, args)) } else { .None }
+        _ => .None
+    }
+}
+
+/// `isBoxedRuntimeRep_maybe`: the levity of a `BoxedRep`, or 0.
+pub fn Store.boxed_rep_levity(mut s: Store, rep: Ty) -> Ty {
+    match s.split_runtime_rep(rep) {
+        .Some((tc, args)) => if args.len == 1 && s.has_key(tc, fhc.exact.builtin.BOXED_REP_DATACON_KEY) { s.ty_at(args, 0) } else { Ty {} }
+        .None => Ty {}
+    }
+}
+
+pub fn Store.is_boxed_runtime_rep(mut s: Store, rep: Ty) -> bool { s.boxed_rep_levity(rep).id != 0 }
+
+/// `runtimeRepLevity_maybe`
+pub fn Store.runtime_rep_levity(mut s: Store, rep: Ty) -> Option<Levity> {
+    match s.split_runtime_rep(rep) {
+        .Some((tc, args)) => {
+            if !s.has_key(tc, fhc.exact.builtin.BOXED_REP_DATACON_KEY) { return .Some(.Unlifted) }
+            if args.len == 1 { s.levity_type(s.ty_at(args, 0)) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// `levityType_maybe`
+pub fn Store.levity_type(mut s: Store, t: Ty) -> Option<Levity> {
+    match s.ty(s.core_full_view(t)) {
+        .ConApp { tc, .. } => match s.tycon_unique(tc) {
+            fhc.exact.builtin.LIFTED_DATACON_KEY => .Some(.Lifted)
+            fhc.exact.builtin.UNLIFTED_DATACON_KEY => .Some(.Unlifted)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+/// `getRuntimeRep_maybe`: the representation of the values of a type, or 0.
+pub fn Store.runtime_rep_maybe(mut s: Store, t: Ty) -> Ty { s.kind_rep(s.type_kind(t)) }
+
+/// `getRuntimeRep`
+pub fn Store.runtime_rep(mut s: Store, t: Ty) -> Ty {
+    let rep = s.runtime_rep_maybe(t)
+    if rep.id == 0 { s.panic("getRuntimeRep") }
+    rep
+}
+
+/// `getLevity_maybe`
+pub fn Store.levity_maybe(mut s: Store, t: Ty) -> Ty {
+    let rep = s.runtime_rep_maybe(t)
+    if rep.id == 0 { return rep }
+    match s.is_ty_con_key_app(fhc.exact.builtin.BOXED_REP_DATACON_KEY, rep) {
+        .Some(args) => if args.len == 1 { s.ty_at(args, 0) } else { Ty {} }
+        .None => Ty {}
+    }
+}
+
+/// `typeLevity_maybe`
+pub fn Store.type_levity(mut s: Store, t: Ty) -> Option<Levity> {
+    let at = t.id.to_u64()
+    if at < s.levities.len() { match s.levities[at] { 1 => return .Some(.Lifted), 2 => return .Some(.Unlifted), _ => {} } }
+    let l = s.runtime_rep_levity(s.runtime_rep(t))
+    if l is .Some(known) {
+        if at >= s.levities.len() { s.levities.resize_u8(s.types.len() * 5 / 4, 0) }
+        s.levities[at] = if known is .Lifted { 1 } else { 2 }
+    }
+    l
+}
+
+/// `isUnliftedType`
+pub fn Store.is_unlifted_type(mut s: Store, t: Ty) -> bool {
+    match s.type_levity(t) {
+        .Some(l) => l is .Unlifted
+        .None => {
+            s.panic("isUnliftedType")
+            false
+        }
+    }
+}
+
+pub fn Store.might_be_lifted_type(mut s: Store, t: Ty) -> bool { s.type_levity(t) != .Some(.Unlifted) }
+
+pub fn Store.might_be_unlifted_type(mut s: Store, t: Ty) -> bool { s.type_levity(t) != .Some(.Lifted) }
+
+pub fn Store.definitely_lifted_type(mut s: Store, t: Ty) -> bool { !s.might_be_unlifted_type(t) }
+
+pub fn Store.definitely_unlifted_type(mut s: Store, t: Ty) -> bool { !s.might_be_lifted_type(t) }
+
+/// `isBoxedType`
+pub fn Store.is_boxed_type(mut s: Store, t: Ty) -> bool { s.is_boxed_runtime_rep(s.runtime_rep(t)) }
+
+/// `dropRuntimeRepArgs`
+pub fn Store.drop_runtime_rep_args(mut s: Store, l: Tys) -> Tys {
+    let n = 0u32
+    while n < l.len && s.is_runtime_rep_ty(s.type_kind(s.ty_at(l, n))) { n += 1 }
+    l.drop(n)
+}
+
+pub fn Store.is_unboxed_tuple_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(s.runtime_rep(t))
+    tc.id != 0 && s.has_key(tc, fhc.exact.builtin.TUPLE_REP_DATACON_KEY)
+}
+
+pub fn Store.is_unboxed_sum_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(s.runtime_rep(t))
+    tc.id != 0 && s.has_key(tc, fhc.exact.builtin.SUM_REP_DATACON_KEY)
+}
+
+// ---- Variables ----
+
+/// `getTyVar_maybe`: 0 if a type isn't a variable.
+pub fn Store.get_ty_var(mut s: Store, t: Ty) -> Var { match s.ty(s.core_full_view(t)) { .Var { v } => v, _ => Var {} } }
+
+/// `repGetTyVar_maybe`
+pub fn Store.rep_get_ty_var(mut s: Store, t: Ty) -> Var { match s.ty(t) { .Var { v } => v, _ => Var {} } }
+
+pub fn Store.is_ty_var_ty(mut s: Store, t: Ty) -> bool { s.get_ty_var(t).id != 0 }
+
+/// `getCastedTyVar_maybe`
+pub fn Store.get_casted_ty_var(mut s: Store, t: Ty) -> Option<(Var, Co)> {
+    match s.ty(s.core_full_view(t)) {
+        .Cast { ty, co } => match s.ty(ty) { .Var { v } => .Some((v, co)), _ => .None }
+        .Var { v } => .Some((v, s.mk_refl_co(.Nominal, s.var_type(v))))
+        _ => .None
+    }
+}
+
+// ---- Applications ----
+
+/// `mkAppTy`
+pub fn Store.mk_app_ty(mut s: Store, fun: Ty, arg: Ty) -> Ty {
+    match s.ty(fun) {
+        .Cast { ty, co } => {
+            let args = s.add_tys([arg])
+            let (arg_cos, res_co) = s.decompose_pi_cos(co, args)
+            if arg_cos.len == 1 {
+                let cast = s.mk_cast_ty(arg, s.co_at(arg_cos, 0))
+                return s.mk_cast_ty(s.mk_app_ty(ty, cast), res_co)
+            }
+            s.add_ty(.App { fun, arg })
+        }
+        .ConApp { tc, args } => s.mk_ty_con_app(tc, s.snoc_ty(args, arg))
+        _ => s.add_ty(.App { fun, arg })
+    }
+}
+
+/// `mkAppTys`
+pub fn Store.mk_app_tys(mut s: Store, fun: Ty, args: Tys) -> Ty {
+    if args.len == 0 { return fun }
+    match s.ty(fun) {
+        .Cast { ty, co } => {
+            let (arg_cos, res_co) = s.decompose_pi_cos(co, args)
+            let base = s.stack.len()
+            for i in 0..arg_cos.len { s.stack.push(s.mk_cast_ty(s.ty_at(args, i), s.co_at(arg_cos, i)).id) }
+            let casted = s.pop_tys(base)
+            let t = s.mk_cast_ty(s.mk_app_tys(ty, casted), res_co)
+            for i in arg_cos.len..args.len { t = s.add_ty(.App { fun: t, arg: s.ty_at(args, i) }) }
+            t
+        }
+        .ConApp { tc, args: first } => s.mk_ty_con_app(tc, s.append_tys(first, args))
+        _ => {
+            let t = fun
+            for i in 0..args.len { t = s.add_ty(.App { fun: t, arg: s.ty_at(args, i) }) }
+            t
+        }
+    }
+}
+
+/// `splitAppTy_maybe`
+pub fn Store.split_app_ty(mut s: Store, t: Ty) -> Option<(Ty, Ty)> { s.split_app_ty_no_view(s.core_full_view(t)) }
+
+/// `splitAppTyNoView_maybe`
+pub fn Store.split_app_ty_no_view(mut s: Store, t: Ty) -> Option<(Ty, Ty)> {
+    match s.ty(t) {
+        .App { fun, arg } => .Some((fun, arg))
+        .Fun { af, mult, arg, res } => match s.fun_ty_con_app_ty(af, mult, arg, res) {
+            .Some((tc, tys)) => .Some((s.add_ty(.ConApp { tc, args: tys.take(tys.len - 1) }), res))
+            .None => .None
+        }
+        .ConApp { tc, args } => {
+            if args.len == 0 { return .None }
+            if s.ty_con_must_be_saturated(tc) && args.len <= s.tycon_arity(tc) { return .None }
+            .Some((s.raw_ty_con_app(tc, args.take(args.len - 1)), s.ty_at(args, args.len - 1)))
+        }
+        _ => .None
+    }
+}
+
+/// `TyConApp tc args`, without the special cases of `mk_ty_con_app`.
+priv fn Store.raw_ty_con_app(mut s: Store, tc: TyCon, args: Tys) -> Ty { if args.len == 0 { s.mk_ty_con_ty(tc) } else { s.add_ty(.ConApp { tc, args }) } }
+
+/// `tcSplitAppTyNoView_maybe`: doesn't take `C => t` apart.
+pub fn Store.tc_split_app_ty_no_view(mut s: Store, t: Ty) -> Option<(Ty, Ty)> {
+    match s.ty(t) { .Fun { af, .. } => if !af.is_visible() { return .None }, _ => {} }
+    s.split_app_ty_no_view(t)
+}
+
+/// `splitAppTys`: the head of nested applications, and all arguments.
+pub fn Store.split_app_tys(mut s: Store, t: Ty) -> (Ty, Tys) { s.split_app_tys_from(t, true) }
+
+/// `splitAppTysNoView`
+pub fn Store.split_app_tys_no_view(mut s: Store, t: Ty) -> (Ty, Tys) { s.split_app_tys_from(t, false) }
+
+priv fn Store.split_app_tys_from(mut s: Store, t: Ty, view: bool) -> (Ty, Tys) {
+    let orig = t
+    let at = t
+    // The last argument first.
+    let args: Vec<Ty> = []
+    while true {
+        if view {
+            let next = s.core_view(at)
+            if next.id != 0 {
+                at = next
+                continue
+            }
+        }
+        match s.ty(at) {
+            .App { fun, arg } => {
+                args.push(arg)
+                at = fun
+                orig = fun
+            }
+            .ConApp { tc, args: tc_args } => {
+                let n = if s.ty_con_must_be_saturated(tc) { s.tycon_arity(tc) } else { 0 }
+                return (s.raw_ty_con_app(tc, tc_args.take(n)), s.append_tys(tc_args.drop(n), s.reversed(args)))
+            }
+            .Fun { af, mult, arg, res } => match s.fun_ty_con_app_ty(af, mult, arg, res) {
+                .Some((tc, tys)) => return (s.mk_ty_con_ty(tc), tys)
+                .None => break
+            }
+            _ => break
+        }
+    }
+    (orig, s.reversed(args))
+}
+
+priv fn Store.reversed(mut s: Store, l: [Ty]) -> Tys {
+    if l.len() == 0 { return Tys {} }
+    let from = s.ty_items.len().to_u32()
+    for i in 0..l.len() { s.ty_items.push(l[l.len() - 1 - i]) }
+    Tys { from, len: l.len().to_u32() }
+}
+
+// ---- Literals ----
+
+/// `isNumLitTy`
+pub fn Store.is_num_lit_ty(mut s: Store, t: Ty) -> Option<Big> { match s.ty(s.core_full_view(t)) { .Num { value } => .Some(value), _ => .None } }
+
+/// `isStrLitTy`
+pub fn Store.is_str_lit_ty(mut s: Store, t: Ty) -> Option<Str> { match s.ty(s.core_full_view(t)) { .Str { s: x } => .Some(x), _ => .None } }
+
+/// `isCharLitTy`
+pub fn Store.is_char_lit_ty(mut s: Store, t: Ty) -> Option<u32> { match s.ty(s.core_full_view(t)) { .Char { c } => .Some(c), _ => .None } }
+
+/// `userTypeError_maybe`: the message of `TypeError msg`, or 0.
+pub fn Store.user_type_error(mut s: Store, t: Ty) -> Ty {
+    match s.split_ty_con_app(t) {
+        .Some((tc, args)) => if args.len >= 2 && s.has_key(tc, fhc.exact.builtin.ERROR_MESSAGE_TYPE_ERROR_FAM_KEY) { s.ty_at(args, 1) } else { Ty {} }
+        .None => Ty {}
+    }
+}
+
+// ---- Functions ----
+
+/// `funTyConAppTy_maybe`: a function type as an application of its arrow, if both sides have a known representation.
+pub fn Store.fun_ty_con_app_ty(mut s: Store, af: FunFlag, mult: Ty, arg: Ty, res: Ty) -> Option<(TyCon, Tys)> {
+    let arg_rep = s.runtime_rep_maybe(arg)
+    if arg_rep.id == 0 { return .None }
+    let res_rep = s.runtime_rep_maybe(res)
+    if res_rep.id == 0 { return .None }
+    let tys = if af is .TT { s.add_tys([mult, arg_rep, res_rep, arg, res]) } else { s.add_tys([arg_rep, res_rep, arg, res]) }
+    .Some((s.fun_ty_flag_tycon(af), tys))
+}
+
+/// What a type constructor and arguments mean if they are a function type (`ty_con_app_fun_maybe`): the flag and how
+/// many arguments come before the two sides.
+pub fn Store.arrow_of(s: Store, tc: TyCon) -> Option<FunFlag> {
+    match s.tycon_unique(tc) {
+        fhc.exact.builtin.FUN_TYCON_KEY => .Some(.TT)
+        fhc.exact.builtin.TC_ARROW_TYCON_KEY => .Some(.TC)
+        fhc.exact.builtin.CT_ARROW_TYCON_KEY => .Some(.CT)
+        fhc.exact.builtin.CC_ARROW_TYCON_KEY => .Some(.CC)
+        _ => .None
+    }
+}
+
+/// `tyConAppFunTy_maybe`: the function type that an application of an arrow is, or 0.
+pub fn Store.ty_con_app_fun_ty(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    match s.arrow_of(tc) {
+        .Some(af) => {
+            if af is .TT {
+                if args.len < 5 { return Ty {} }
+                return s.add_ty(.Fun { af, mult: s.ty_at(args, 0), arg: s.ty_at(args, 3), res: s.ty_at(args, 4) })
+            }
+            if args.len < 4 { return Ty {} }
+            s.add_ty(.Fun { af, mult: s.wired.many_ty, arg: s.ty_at(args, 2), res: s.ty_at(args, 3) })
+        }
+        .None => Ty {}
+    }
+}
+
+/// `mkFunctionType`
+pub fn Store.mk_function_type(mut s: Store, mult: Ty, arg: Ty, res: Ty) -> Ty { s.mk_fun_ty(s.choose_fun_ty_flag(arg, res), mult, arg, res) }
+
+/// `mkScaledFunctionTys` for the arguments of a data constructor, of which the first `evidence` are evidence. GHC asks what each argument is only when somebody
+/// needs the type. That may be a type of the module being compiled, which isn't there yet, so this doesn't look at them.
+pub fn Store.mk_field_function_tys(mut s: Store, evidence: u32, mults: Tys, args: Tys, res: Ty) -> Ty {
+    let t = res
+    for i in 0..args.len {
+        let k = args.len - 1 - i
+        t = s.mk_fun_ty(FunFlag.of(if k < evidence { .ConstraintLike } else { .TypeLike }, .TypeLike), s.ty_at(mults, k), s.ty_at(args, k), t)
+    }
+    t
+}
+
+/// `chooseFunTyFlag`
+pub fn Store.choose_fun_ty_flag(mut s: Store, arg: Ty, res: Ty) -> FunFlag { FunFlag.of(s.type_sort(arg), s.type_sort(res)) }
+
+/// The parts of a function type.
+@derive(Copy)
+pub struct Arrow { pub af: FunFlag, pub mult: Ty, pub arg: Ty, pub res: Ty }
+
+/// `splitFunTy_maybe`
+pub fn Store.split_fun_ty(mut s: Store, t: Ty) -> Option<Arrow> {
+    match s.ty(s.core_full_view(t)) { .Fun { af, mult, arg, res } => .Some(Arrow { af, mult, arg, res }), _ => .None }
+}
+
+/// `splitFunTys`: multiplicities, arguments and the result.
+pub fn Store.split_fun_tys(mut s: Store, t: Ty) -> (Tys, Tys, Ty) {
+    let mults: Vec<Ty> = []
+    let args: Vec<Ty> = []
+    let at = t
+    let orig = t
+    while true {
+        match s.ty(at) {
+            .Fun { mult, arg, res, .. } => {
+                mults.push(mult)
+                args.push(arg)
+                at = res
+                orig = res
+            }
+            _ => {
+                at = s.core_view(at)
+                if at.id == 0 { break }
+            }
+        }
+    }
+    (s.add_tys(mults), s.add_tys(args), orig)
+}
+
+/// `funResultTy`
+pub fn Store.fun_result_ty(mut s: Store, t: Ty) -> Ty {
+    match s.split_fun_ty(t) {
+        .Some(f) => f.res
+        .None => {
+            s.panic("funResultTy")
+            t
+        }
+    }
+}
+
+/// `funArgTy`
+pub fn Store.fun_arg_ty(mut s: Store, t: Ty) -> Ty {
+    match s.split_fun_ty(t) {
+        .Some(f) => f.arg
+        .None => {
+            s.panic("funArgTy")
+            t
+        }
+    }
+}
+
+// ---- Instantiating ----
+
+/// `piResultTy_maybe`: the type of applying something of type `t` to `arg`, or 0.
+pub fn Store.pi_result_ty_maybe(mut s: Store, t: Ty, arg: Ty) -> Ty {
+    match s.ty(s.core_full_view(t)) {
+        .Fun { res, .. } => res
+        .ForAll { v, body, .. } => {
+            let u = Subst { in_scope: Scope.deep(body, s.add_tys([arg])) }
+            s.subst_ty(s.extend_tcv_subst(u, v, arg), body)
+        }
+        _ => Ty {}
+    }
+}
+
+/// `piResultTy`
+pub fn Store.pi_result_ty(mut s: Store, t: Ty, arg: Ty) -> Ty {
+    let r = s.pi_result_ty_maybe(t, arg)
+    if r.id == 0 { s.panic("piResultTy") }
+    r
+}
+
+/// `piResultTys`: the type of applying something of type `t` to several arguments.
+pub fn Store.pi_result_tys(mut s: Store, t: Ty, args: Tys) -> Ty {
+    let init = Subst { in_scope: Scope.deep(t, args) }
+    let u = init
+    let at = t
+    let i = 0u32
+    while i < args.len {
+        match s.ty(at) {
+            .Fun { res, .. } => {
+                at = res
+                i += 1
+            }
+            .ForAll { v, body, .. } => {
+                u = s.extend_tcv_subst(u, v, s.ty_at(args, i))
+                at = body
+                i += 1
+            }
+            _ => {
+                let view = s.core_view(at)
+                if view.id != 0 { at = view } else if !u.is_empty() {
+                    at = s.subst_ty(u, at)
+                    u = init
+                } else {
+                    s.panic("piResultTys")
+                    return at
+                }
+            }
+        }
+    }
+    s.subst_ty(u, at)
+}
+
+/// `applyTysX`: instantiate a body's variables with the first arguments and apply it to the rest.
+pub fn Store.apply_tys_x(mut s: Store, tvs: Vars, body: Ty, args: Tys) -> Ty {
+    if args.len < tvs.len { s.panic("applyTysX") }
+    s.mk_app_tys(s.subst_ty_with(tvs, args.take(tvs.len), body), args.drop(tvs.len))
+}
+
+/// `newTyConInstRhs`: what a newtype at these arguments stands for.
+pub fn Store.new_ty_con_inst_rhs(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    match s.new_rhs(tc) {
+        .Some(.New { etad_tvs, etad_rhs, .. }) => s.apply_tys_x(etad_tvs, etad_rhs, args)
+        _ => {
+            s.panic("newTyConInstRhs")
+            Ty {}
+        }
+    }
+}
+
+// ---- Type constructor applications ----
+
+/// `tyConAppTyConPicky_maybe`
+pub fn Store.ty_con_app_ty_con_picky(mut s: Store, t: Ty) -> TyCon {
+    match s.ty(t) { .ConApp { tc, .. } => tc, .Fun { af, .. } => s.fun_ty_flag_tycon(af), _ => TyCon {} }
+}
+
+/// `tyConAppTyCon_maybe`: 0 if a type isn't an application of a type constructor.
+pub fn Store.ty_con_app_ty_con(mut s: Store, t: Ty) -> TyCon { s.ty_con_app_ty_con_picky(s.core_full_view(t)) }
+
+/// `splitTyConApp_maybe`
+pub fn Store.split_ty_con_app(mut s: Store, t: Ty) -> Option<(TyCon, Tys)> { s.split_ty_con_app_no_view(s.core_full_view(t)) }
+
+/// `splitTyConAppNoView_maybe`
+pub fn Store.split_ty_con_app_no_view(mut s: Store, t: Ty) -> Option<(TyCon, Tys)> {
+    match s.ty(t) {
+        .Fun { af, mult, arg, res } => s.fun_ty_con_app_ty(af, mult, arg, res)
+        .ConApp { tc, args } => .Some((tc, args))
+        _ => .None
+    }
+}
+
+/// `tcSplitTyConApp_maybe`: doesn't take `C => t` apart.
+pub fn Store.tc_split_ty_con_app(mut s: Store, t: Ty) -> Option<(TyCon, Tys)> {
+    let v = s.core_full_view(t)
+    match s.ty(v) { .Fun { af, .. } => if !af.is_visible() { return .None }, _ => {} }
+    s.split_ty_con_app_no_view(v)
+}
+
+/// `tyConAppArgs`
+pub fn Store.ty_con_app_args(mut s: Store, t: Ty) -> Tys {
+    match s.split_ty_con_app(t) {
+        .Some((_, args)) => args
+        .None => {
+            s.panic("tyConAppArgs")
+            Tys {}
+        }
+    }
+}
+
+/// `mkTyConTy`: the type `T`.
+pub fn Store.mk_ty_con_ty(mut s: Store, tc: TyCon) -> Ty {
+    let t = s.tycons[tc.id.to_u64()].nullary
+    if t.id != 0 { return t }
+    let new = s.add_ty(.ConApp { tc, args: Tys {} })
+    s.tycons[tc.id.to_u64()].nullary = new
+    new
+}
+
+/// `mkTyConApp`: makes function types and the short forms of kinds and representations where there are any.
+pub fn Store.mk_ty_con_app(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    if args.len == 0 { return s.mk_ty_con_ty(tc) }
+    let short = match s.tycon_unique(tc) {
+        fhc.exact.builtin.FUN_TYCON_KEY | fhc.exact.builtin.TC_ARROW_TYCON_KEY | fhc.exact.builtin.CT_ARROW_TYCON_KEY | fhc.exact.builtin.CC_ARROW_TYCON_KEY => s.ty_con_app_fun_ty(tc, args)
+        fhc.exact.builtin.TYPE_TYCON_KEY | fhc.exact.builtin.CONSTRAINT_TYCON_KEY | fhc.exact.builtin.BOXED_REP_DATACON_KEY | fhc.exact.builtin.TUPLE_REP_DATACON_KEY => s.short_kind(tc, args)
+        _ => Ty {}
+    }
+    if short.id != 0 { return short }
+    let flags = s.con_app_flags(tc, args)
+    s.add_ty_with(.ConApp { tc, args }, flags)
+}
+
+/// Whether `mk_ty_con_app` makes something else than an application of the type constructor. There are arguments.
+pub fn Store.has_short_form(mut s: Store, tc: TyCon, args: Tys) -> bool {
+    match s.tycon_unique(tc) {
+        fhc.exact.builtin.FUN_TYCON_KEY => args.len >= 5
+        fhc.exact.builtin.TC_ARROW_TYCON_KEY | fhc.exact.builtin.CT_ARROW_TYCON_KEY | fhc.exact.builtin.CC_ARROW_TYCON_KEY => args.len >= 4
+        fhc.exact.builtin.TYPE_TYCON_KEY | fhc.exact.builtin.CONSTRAINT_TYCON_KEY | fhc.exact.builtin.BOXED_REP_DATACON_KEY | fhc.exact.builtin.TUPLE_REP_DATACON_KEY => s.short_kind(tc, args).id != 0
+        _ => false
+    }
+}
+
+/// The synonym for a kind or a representation at these arguments, or 0.
+priv fn Store.short_kind(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    match s.tycon_unique(tc) {
+        fhc.exact.builtin.TYPE_TYCON_KEY => match s.head_key(s.ty_at(args, 0)) {
+            fhc.exact.builtin.LIFTED_REP_TYCON_KEY => s.wired.lifted_type_kind
+            fhc.exact.builtin.UNLIFTED_REP_TYCON_KEY => s.wired.unlifted_type_kind
+            fhc.exact.builtin.ZERO_BIT_REP_TYCON_KEY => s.wired.zero_bit_type_kind
+            _ => Ty {}
+        }
+        fhc.exact.builtin.CONSTRAINT_TYCON_KEY => match s.head_key(s.ty_at(args, 0)) {
+            fhc.exact.builtin.LIFTED_REP_TYCON_KEY => s.wired.constraint_kind
+            _ => Ty {}
+        }
+        fhc.exact.builtin.BOXED_REP_DATACON_KEY => match s.head_key(s.ty_at(args, 0)) {
+            fhc.exact.builtin.LIFTED_DATACON_KEY => s.wired.lifted_rep_ty
+            fhc.exact.builtin.UNLIFTED_DATACON_KEY => s.wired.unlifted_rep_ty
+            _ => Ty {}
+        }
+        fhc.exact.builtin.TUPLE_REP_DATACON_KEY => match s.head_key(s.ty_at(args, 0)) {
+            fhc.exact.builtin.NIL_DATACON_KEY => s.wired.zero_bit_rep_ty
+            _ => Ty {}
+        }
+        _ => Ty {}
+    }
+}
+
+/// The unique of the type constructor at the head of a type, without looking through synonyms; 0 if there is none.
+priv fn Store.head_key(mut s: Store, t: Ty) -> u64 { match s.ty(t) { .ConApp { tc, .. } => s.tycon_unique(tc), _ => 0 } }
+
+/// `mkTYPEapp`
+pub fn Store.mk_type_app(mut s: Store, rep: Ty) -> Ty { s.mk_ty_con_app(s.wired.type_, s.add_tys([rep])) }
+
+/// `mkCONSTRAINTapp`
+pub fn Store.mk_constraint_app(mut s: Store, rep: Ty) -> Ty { s.mk_ty_con_app(s.wired.constraint_, s.add_tys([rep])) }
+
+/// `typeOrConstraintKind`
+pub fn Store.sort_app(mut s: Store, sort: Sort, rep: Ty) -> Ty { if sort is .TypeLike { s.mk_type_app(rep) } else { s.mk_constraint_app(rep) } }
+
+/// `mkFamilyTyConApp`: the type a data family instance's representation type stands for.
+pub fn Store.mk_family_ty_con_app(mut s: Store, tc: TyCon, args: Tys) -> Ty {
+    match s.tycon_details(tc) {
+        .Alg { flavour: .DataFamInst { family, args: fam_args, .. }, .. } => {
+            s.mk_ty_con_app(family, s.subst_tys(s.zip_tv_subst(s.tycon_ty_vars(tc), args), fam_args))
+        }
+        _ => s.mk_ty_con_app(tc, args)
+    }
+}
+
+// ---- Casts and coercions ----
+
+/// `splitCastTy_maybe`
+pub fn Store.split_cast_ty(mut s: Store, t: Ty) -> Option<(Ty, Co)> { match s.ty(s.core_full_view(t)) { .Cast { ty, co } => .Some((ty, co)), _ => .None } }
+
+/// `mkCastTy`
+pub fn Store.mk_cast_ty(mut s: Store, t: Ty, co: Co) -> Ty { if s.is_reflexive_co(co) { t } else { s.mk_cast_ty_no_refl(t, co) } }
+
+/// `mk_cast_ty`: for a coercion that isn't reflexive.
+priv fn Store.mk_cast_ty_no_refl(mut s: Store, t: Ty, co: Co) -> Ty {
+    match s.ty(s.core_full_view(t)) {
+        .Cast { ty, co: first } => s.mk_cast_ty(ty, s.mk_trans_co(first, co))
+        .ForAll { v, flag, body } => {
+            if !s.is_ty_var(v) { return s.add_ty(.Cast { ty: t, co }) }
+            let fvs = s.ty_co_vars_of_co(co)
+            if !s.in_set(fvs, v) {
+                let inner = s.mk_cast_ty_no_refl(body, co)
+                return s.add_ty(.ForAll { v, flag, body: inner })
+            }
+            let (u, w) = s.subst_var_bndr(Subst { in_scope: Scope.of(fvs) }, v)
+            let inner = s.mk_cast_ty_no_refl(s.subst_ty(u, body), co)
+            s.add_ty(.ForAll { v: w, flag, body: inner })
+        }
+        _ => s.add_ty(.Cast { ty: t, co })
+    }
+}
+
+/// `mkCoercionTy`
+pub fn Store.mk_coercion_ty(mut s: Store, co: Co) -> Ty { s.add_ty(.Coercion { co }) }
+
+/// `isCoercionTy_maybe`: 0 if a type isn't a coercion.
+pub fn Store.is_coercion_ty(mut s: Store, t: Ty) -> Co { match s.ty(t) { .Coercion { co } => co, _ => Co {} } }
+
+/// `stripCoercionTy`
+pub fn Store.strip_coercion_ty(mut s: Store, t: Ty) -> Co {
+    let co = s.is_coercion_ty(t)
+    if co.id == 0 { s.panic("stripCoercionTy") }
+    co
+}
+
+// ---- Foralls ----
+
+/// `mkTyCoInvForAllTy`: a forall over a variable the source doesn't show. Over a coercion variable that isn't used
+/// it is a function type.
+pub fn Store.mk_ty_co_inv_for_all_ty(mut s: Store, v: Var, t: Ty) -> Ty {
+    if s.is_co_var(v) && !s.in_set(s.ty_co_vars_of_type(t), v) { return s.mk_vis_fun_ty_many(s.var_type(v), t) }
+    s.mk_for_all_ty(v, .Inferred, t)
+}
+
+/// `mkTyCoInvForAllTys`
+pub fn Store.mk_ty_co_inv_for_all_tys(mut s: Store, l: Vars, t: Ty) -> Ty {
+    let r = t
+    for i in 0..l.len { r = s.mk_ty_co_inv_for_all_ty(s.var_at(l, l.len - 1 - i), r) }
+    r
+}
+
+/// `mkInfForAllTys`, `mkSpecForAllTys`, `mkVisForAllTys`
+pub fn Store.mk_flagged_for_all_tys(mut s: Store, l: Vars, flag: ForAllFlag, t: Ty) -> Ty {
+    let r = t
+    for i in 0..l.len { r = s.mk_for_all_ty(s.var_at(l, l.len - 1 - i), flag, r) }
+    r
+}
+
+/// Which foralls a split goes through.
+@derive(Copy, Eq)
+pub enum Through { All, TypeVars, Visible, Invisible }
+
+/// `splitForAllForAllTyBinders`, `splitForAllTyVars`, `splitForAllReqTyBinders`, `splitForAllInvisTyBinders`.
+pub fn Store.split_for_alls(mut s: Store, t: Ty, through: Through) -> (Binders, Ty) {
+    let found: Vec<Binder> = []
+    let at = t
+    let orig = t
+    while true {
+        match s.ty(at) {
+            .ForAll { v, flag, body } => {
+                let goes = match through { .All => true, .TypeVars => s.is_ty_var(v), .Visible => flag is .Required, .Invisible => !(flag is .Required) }
+                if !goes { break }
+                found.push(Binder { v, vis: flag.vis() })
+                at = body
+                orig = body
+            }
+            _ => {
+                at = s.core_view(at)
+                if at.id == 0 { break }
+            }
+        }
+    }
+    (s.add_binders(found), orig)
+}
+
+/// `splitForAllTyCoVars`
+pub fn Store.split_for_all_ty_co_vars(mut s: Store, t: Ty) -> (Vars, Ty) {
+    let (bs, body) = s.split_for_alls(t, .All)
+    (s.binder_vars(bs), body)
+}
+
+/// `splitForAllTyVars`
+pub fn Store.split_for_all_ty_vars(mut s: Store, t: Ty) -> (Vars, Ty) {
+    let (bs, body) = s.split_for_alls(t, .TypeVars)
+    (s.binder_vars(bs), body)
+}
+
+/// `splitForAllTyCoVar_maybe`
+pub fn Store.split_for_all_ty_co_var(mut s: Store, t: Ty) -> Option<(Var, Ty)> {
+    match s.ty(s.core_full_view(t)) { .ForAll { v, body, .. } => .Some((v, body)), _ => .None }
+}
+
+/// `splitForAllTyVar_maybe`
+pub fn Store.split_for_all_ty_var(mut s: Store, t: Ty) -> Option<(Var, Ty)> {
+    match s.ty(s.core_full_view(t)) { .ForAll { v, body, .. } => if s.is_ty_var(v) { .Some((v, body)) } else { .None }, _ => .None }
+}
+
+/// `splitForAllCoVar_maybe`
+pub fn Store.split_for_all_co_var(mut s: Store, t: Ty) -> Option<(Var, Ty)> {
+    match s.ty(s.core_full_view(t)) { .ForAll { v, body, .. } => if s.is_co_var(v) { .Some((v, body)) } else { .None }, _ => .None }
+}
+
+/// `dropForAlls`
+pub fn Store.drop_for_alls(mut s: Store, t: Ty) -> Ty {
+    let at = t
+    while true {
+        match s.ty(at) {
+            .ForAll { body, .. } => at = body
+            _ => {
+                let next = s.core_view(at)
+                if next.id == 0 { return at }
+                at = next
+            }
+        }
+    }
+    at
+}
+
+pub fn Store.is_for_all_ty(mut s: Store, t: Ty) -> bool { s.ty(s.core_full_view(t)) is .ForAll { .. } }
+
+/// `isForAllTy_ty`
+pub fn Store.is_for_all_ty_ty(mut s: Store, t: Ty) -> bool { s.split_for_all_ty_var(t).is_some() }
+
+/// `isForAllTy_co`
+pub fn Store.is_for_all_ty_co(mut s: Store, t: Ty) -> bool { s.split_for_all_co_var(t).is_some() }
+
+pub fn Store.is_pi_ty(mut s: Store, t: Ty) -> bool { s.ty(s.core_full_view(t)) is .ForAll { .. } | .Fun { .. } }
+
+pub fn Store.is_fun_ty(mut s: Store, t: Ty) -> bool { s.ty(s.core_full_view(t)) is .Fun { .. } }
+
+/// `splitPiTy_maybe`
+pub fn Store.split_pi_ty(mut s: Store, t: Ty) -> Option<(PiBinder, Ty)> { s.pi_step(s.core_full_view(t)) }
+
+/// The binder at the very top of a type.
+priv fn Store.pi_step(mut s: Store, t: Ty) -> Option<(PiBinder, Ty)> {
+    match s.ty(t) {
+        .ForAll { v, flag, body } => .Some((.Named { v, flag }, body))
+        .Fun { af, mult, arg, res } => .Some((.Anon { ty: Scaled { mult, ty: arg }, af }, res))
+        _ => .None
+    }
+}
+
+/// `splitPiTys`
+pub fn Store.split_pi_tys(mut s: Store, t: Ty) -> (Vec<PiBinder>, Ty) {
+    let bs: Vec<PiBinder> = []
+    let at = t
+    let orig = t
+    while true {
+        match s.pi_step(at) {
+            .Some((b, res)) => {
+                bs.push(b)
+                at = res
+                orig = res
+            }
+            .None => {
+                at = s.core_view(at)
+                if at.id == 0 { break }
+            }
+        }
+    }
+    (bs, orig)
+}
+
+/// `isInvisiblePiTyBinder`
+pub fn PiBinder.is_invisible(b: PiBinder) -> bool { match b { .Named { flag, .. } => flag.is_invisible(), .Anon { af, .. } => !af.is_visible() } }
+
+/// `splitInvisPiTysN`: at most `n` binders that the source doesn't show; `splitInvisPiTys` with a large `n`.
+pub fn Store.split_invis_pi_tys(mut s: Store, n: u32, t: Ty) -> (Vec<PiBinder>, Ty) {
+    let bs: Vec<PiBinder> = []
+    let at = t
+    let orig = t
+    while bs.len() < n.to_u64() {
+        match s.pi_step(at) {
+            .Some((b, res)) => {
+                if !b.is_invisible() { break }
+                bs.push(b)
+                at = res
+                orig = res
+            }
+            .None => {
+                at = s.core_view(at)
+                if at.id == 0 { break }
+            }
+        }
+    }
+    (bs, orig)
+}
+
+/// `invisibleTyBndrCount`
+pub fn Store.invisible_ty_bndr_count(mut s: Store, t: Ty) -> u64 {
+    let (bs, _) = s.split_invis_pi_tys(std.u32.MAX, t)
+    bs.len()
+}
+
+/// `getRuntimeArgTys`: the arguments a function of this type takes at run time, through newtypes.
+pub fn Store.runtime_arg_tys(mut s: Store, t: Ty) -> Vec<Arrow> {
+    let out: Vec<Arrow> = []
+    let at = t
+    while true {
+        match s.ty(at) {
+            .ForAll { body, .. } => at = body
+            .Fun { af, mult, arg, res } => {
+                out.push(Arrow { af, mult, arg, res })
+                at = res
+            }
+            _ => {
+                let view = s.core_view(at)
+                if view.id != 0 { at = view } else {
+                    match s.top_normalise_new_type(at) { .Some((_, next)) => at = next, .None => return out }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Visible and invisible arguments ----
+
+/// `tyConForAllTyFlags`: how the source would show each argument of a type constructor.
+pub fn Store.ty_con_for_all_ty_flags(mut s: Store, tc: TyCon, args: Tys) -> Vec<ForAllFlag> { s.fun_kind_arg_flags(s.tycon_kind(tc), args) }
+
+/// `appTyForAllTyFlags`
+pub fn Store.app_ty_for_all_ty_flags(mut s: Store, t: Ty, args: Tys) -> Vec<ForAllFlag> { s.fun_kind_arg_flags(s.type_kind(t), args) }
+
+priv fn Store.fun_kind_arg_flags(mut s: Store, kind: Ty, args: Tys) -> Vec<ForAllFlag> {
+    let out: Vec<ForAllFlag> = []
+    let u = Subst {}
+    let at = kind
+    let i = 0u32
+    while i < args.len {
+        let view = s.core_view(at)
+        if view.id != 0 {
+            at = view
+            continue
+        }
+        match s.ty(at) {
+            .ForAll { v, flag, body } => {
+                out.push(flag)
+                u = s.extend_tv_subst(u, v, s.ty_at(args, i))
+                at = body
+                i += 1
+            }
+            .Fun { af, res, .. } => {
+                out.push(if af.is_visible() { .Required } else { .Inferred })
+                at = res
+                i += 1
+            }
+            .Var { v } => {
+                let k = s.lookup_ty_var(u, v)
+                if k.id == 0 { break }
+                at = k
+            }
+            _ => break
+        }
+    }
+    while out.len() < args.len.to_u64() { out.push(.Required) }
+    out
+}
+
+/// `partitionInvisibleTypes`: the arguments the source doesn't show, and those it does.
+pub fn Store.partition_invisible_types(mut s: Store, tc: TyCon, args: Tys) -> (Tys, Tys) {
+    let flags = s.ty_con_for_all_ty_flags(tc, args)
+    let hidden: Vec<Ty> = []
+    let shown: Vec<Ty> = []
+    for i in 0..args.len { if flags[i.to_u64()].is_invisible() { hidden.push(s.ty_at(args, i)) } else { shown.push(s.ty_at(args, i)) } }
+    if hidden.len() == 0 { return (Tys {}, args) }
+    (s.add_tys(hidden), s.add_tys(shown))
+}
+
+/// `filterOutInvisibleTypes`
+pub fn Store.filter_out_invisible_types(mut s: Store, tc: TyCon, args: Tys) -> Tys {
+    let (_, shown) = s.partition_invisible_types(tc, args)
+    shown
+}
+
+/// `filterOutInferredTypes`
+pub fn Store.filter_out_inferred_types(mut s: Store, tc: TyCon, args: Tys) -> Tys {
+    let flags = s.ty_con_for_all_ty_flags(tc, args)
+    let shown: Vec<Ty> = []
+    for i in 0..args.len { if !(flags[i.to_u64()] is .Inferred) { shown.push(s.ty_at(args, i)) } }
+    if shown.len() == args.len.to_u64() { args } else { s.add_tys(shown) }
+}
+
+// ---- What a type is like ----
+
+/// `isTauTy`: no foralls, contexts or coercions anywhere.
+pub fn Store.is_tau_ty(mut s: Store, t: Ty) -> bool {
+    let v = s.core_full_view(t)
+    match s.ty(v) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => true
+        .ConApp { tc, args } => {
+            for i in 0..args.len { if !s.is_tau_ty(s.ty_at(args, i)) { return false } }
+            s.is_tau_tycon(tc)
+        }
+        .App { fun, arg } => s.is_tau_ty(fun) && s.is_tau_ty(arg)
+        .Fun { af, mult, arg, res } => af.is_visible() && s.is_tau_ty(mult) && s.is_tau_ty(arg) && s.is_tau_ty(res)
+        .ForAll { .. } | .Coercion { .. } => false
+        .Cast { ty, .. } => s.is_tau_ty(ty)
+    }
+}
+
+/// `isFamFreeTy`
+pub fn Store.is_fam_free_ty(mut s: Store, t: Ty) -> bool {
+    let v = s.core_full_view(t)
+    match s.ty(v) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } => true
+        .ConApp { tc, args } => {
+            for i in 0..args.len { if !s.is_fam_free_ty(s.ty_at(args, i)) { return false } }
+            s.is_fam_free_tycon(tc)
+        }
+        .App { fun, arg } => s.is_fam_free_ty(fun) && s.is_fam_free_ty(arg)
+        .Fun { mult, arg, res, .. } => s.is_fam_free_ty(mult) && s.is_fam_free_ty(arg) && s.is_fam_free_ty(res)
+        .ForAll { body, .. } => s.is_fam_free_ty(body)
+        .Cast { ty, .. } => s.is_fam_free_ty(ty)
+        .Coercion { .. } => false
+    }
+}
+
+/// `isAlgType`
+pub fn Store.is_alg_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.is_alg_tycon(tc)
+}
+
+/// `isDataFamilyAppType`
+pub fn Store.is_data_family_app_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.is_data_family_tycon(tc)
+}
+
+/// `isTerminatingType`: values of this type are always evaluated and finish: dictionaries that aren't newtypes.
+pub fn Store.is_terminating_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.is_class_tycon(tc) && !s.is_new_tycon(tc)
+}
+
+/// `isCoVarType`: `a ~# b` or `a ~R# b`. No type synonym means such a type: the source can't say `~#`. So this doesn't read what a synonym means, which GHC does
+/// when something first looks at the variable (`Tc.force_var`).
+pub fn Store.is_co_var_type(mut s: Store, t: Ty) -> bool {
+    let tc = match s.ty(t) { .ConApp { tc: x, .. } => x, _ => return false }
+    tc.id != 0 && (s.has_key(tc, fhc.exact.builtin.EQ_PRIM_TYCON_KEY) || s.has_key(tc, fhc.exact.builtin.EQ_REPR_PRIM_TYCON_KEY))
+}
+
+/// `isPrimitiveType`
+pub fn Store.is_primitive_type(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.is_prim_tycon(tc)
+}
+
+/// `isValidJoinPointType`
+pub fn Store.is_valid_join_point_type(mut s: Store, arity: u32, t: Ty) -> bool {
+    let bound = fhc.exact.Map64 {}
+    let at = t
+    for _ in 0..arity {
+        match s.split_pi_ty(at) {
+            .Some((b, res)) => {
+                match b { .Named { v, .. } => bound = s.add_to_set(bound, v), .Anon { .. } => {} }
+                at = res
+            }
+            .None => return false
+        }
+    }
+    bound.root == 0 || s.maps.disjoint(bound, s.ty_co_vars_of_type(at))
+}
+
+/// `typeHasFixedRuntimeRep`
+pub fn Store.type_has_fixed_runtime_rep(mut s: Store, t: Ty) -> bool {
+    match s.ty(t) {
+        .ConApp { tc, .. } => if s.tc_has_fixed_runtime_rep(tc) { return true }
+        .Fun { .. } | .Num { .. } | .Str { .. } | .Char { .. } => return true
+        .ForAll { body, .. } => return s.type_has_fixed_runtime_rep(body)
+        _ => {}
+    }
+    s.is_concrete_type(s.type_kind(t))
+}
+
+/// `argsHaveFixedRuntimeRep`
+pub fn Store.args_have_fixed_runtime_rep(mut s: Store, t: Ty) -> bool {
+    let (bs, _) = s.split_pi_tys(t)
+    for b in bs { match b { .Anon { ty, .. } => if !s.type_has_fixed_runtime_rep(ty.ty) { return false }, .Named { .. } => {} } }
+    true
+}
+
+/// `isConcreteType`
+pub fn Store.is_concrete_type(mut s: Store, t: Ty) -> bool {
+    match s.ty(t) {
+        .Var { v } => s.is_concrete_ty_var(v)
+        .App { fun, arg } => s.is_concrete_type(fun) && s.is_concrete_type(arg)
+        .ConApp { tc, args } => {
+            if s.is_forgetful_syn_tycon(tc) {
+                let r = s.expand_syn_ty_con_app(tc, args)
+                if r.id != 0 { return s.is_concrete_type(r) }
+            }
+            if !s.is_concrete_tycon(tc) { return false }
+            for i in 0..args.len { if !s.is_concrete_type(s.ty_at(args, i)) { return false } }
+            true
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.is_concrete_type(mult) && s.is_concrete_type(s.type_kind(arg)) && s.is_concrete_type(arg) && s.is_concrete_type(s.type_kind(res)) && s.is_concrete_type(res)
+        }
+        .Num { .. } | .Str { .. } | .Char { .. } => true
+        .Missing | .Later { .. } | .ForAll { .. } | .Cast { .. } | .Coercion { .. } => false
+    }
+}
+
+/// `isConcreteTyVar`
+pub fn Store.is_concrete_ty_var(s: Store, v: Var) -> bool {
+    match s.var(v).sort { .Meta { meta } => s.metas[meta.to_u64()].info is .Concrete { .. }, _ => false }
+}
+
+// ---- Kinds ----
+
+/// `typeKind`
+pub fn Store.type_kind(mut s: Store, t: Ty) -> Ty {
+    match s.ty(t) {
+        .Missing | .Later { .. } => {
+            s.panic("typeKind of nothing")
+            s.wired.lifted_type_kind
+        }
+        .ConApp { tc, args } => {
+            let d = s.tycons[tc.id.to_u64()]
+            if d.closed_res_kind && args.len == d.arity && d.res_kind.id != 0 { return d.res_kind }
+            s.pi_result_tys(s.tycon_kind(tc), args)
+        }
+        .Num { .. } => s.wired.natural_ty
+        .Str { .. } => s.wired.symbol_kind
+        .Char { .. } => s.wired.char_ty
+        .Fun { af, .. } => if af.result() is .TypeLike { s.wired.lifted_type_kind } else { s.wired.constraint_kind }
+        .Var { v } => s.var_type(v)
+        .Cast { co, .. } => s.coercion_r_kind(co)
+        .Coercion { co } => s.coercion_type(co)
+        .App { .. } => {
+            let (fun, args) = s.spine(t)
+            s.pi_result_tys(s.type_kind(fun), args)
+        }
+        .ForAll { .. } => {
+            let (vs, body) = s.split_for_all_ty_co_vars(t)
+            let kind = s.type_kind(body)
+            for i in 0..vs.len { if !s.is_ty_var(s.var_at(vs, i)) { return if s.is_constraint_like_kind(kind) { s.wired.constraint_kind } else { s.wired.lifted_type_kind } } }
+            let k = s.occ_check_expand(vs, kind)
+            if k.id == 0 { s.panic("typeKind") }
+            k
+        }
+    }
+}
+
+/// The head of nested `AppTy`s and their arguments, nothing else taken apart.
+priv fn Store.spine(mut s: Store, t: Ty) -> (Ty, Tys) {
+    let args: Vec<Ty> = []
+    let at = t
+    while true { match s.ty(at) {
+        .App { fun, arg } => {
+            args.push(arg)
+            at = fun
+        }
+        _ => break
+    } }
+    (at, s.reversed(args))
+}
+
+/// `isManyTy`
+pub fn Store.is_many_ty(mut s: Store, t: Ty) -> bool {
+    if t == s.wired.many_ty { return true }
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.has_key(tc, fhc.exact.builtin.MANY_DATACON_KEY)
+}
+
+/// `isOneTy`
+pub fn Store.is_one_ty(mut s: Store, t: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(t)
+    tc.id != 0 && s.has_key(tc, fhc.exact.builtin.ONE_DATACON_KEY)
+}
+
+/// `isLinearType`
+pub fn Store.is_linear_type(mut s: Store, t: Ty) -> bool {
+    match s.ty(t) {
+        .Fun { mult, res, .. } => !s.is_many_ty(mult) || s.is_linear_type(res)
+        .ForAll { body, .. } => s.is_linear_type(body)
+        _ => false
+    }
+}
+
+// ---- Avoiding variables ----
+
+/// `occCheckExpand`: a type without the given variables, expanding synonyms where that helps, or 0.
+pub fn Store.occ_check_expand(mut s: Store, avoid: Vars, t: Ty) -> Ty {
+    if avoid.len == 0 || s.is_closed(t) { return t }
+    s.occ_ty(s.var_set(avoid), fhc.exact.Map64 {}, t)
+}
+
+/// `bad_var_occ`
+priv fn Store.occ_bad(mut s: Store, avoid: fhc.exact.Map64, v: Var) -> bool {
+    s.in_set(avoid, v) || !s.maps.disjoint(s.ty_co_vars_of_type(s.var_type(v)), avoid)
+}
+
+priv fn Store.occ_ty(mut s: Store, avoid: fhc.exact.Map64, env: fhc.exact.Map64, t: Ty) -> Ty {
+    if s.is_closed(t) { return t }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => t
+        .Var { v } => {
+            let new = s.maps.get(env, s.unique(v))
+            if new != 0 { return s.mk_ty_var_ty(Var { id: new }) }
+            if s.occ_bad(avoid, v) { Ty {} } else { t }
+        }
+        .App { fun, arg } => {
+            let f = s.occ_ty(avoid, env, fun)
+            let a = if f.id == 0 { f } else { s.occ_ty(avoid, env, arg) }
+            if a.id == 0 { return a }
+            if f == fun && a == arg { t } else { s.add_ty(.App { fun: f, arg: a }) }
+        }
+        .Fun { af, mult, arg, res } => {
+            let m = s.occ_ty(avoid, env, mult)
+            let a = if m.id == 0 { m } else { s.occ_ty(avoid, env, arg) }
+            let r = if a.id == 0 { a } else { s.occ_ty(avoid, env, res) }
+            if r.id == 0 { return r }
+            if m == mult && a == arg && r == res { t } else { s.add_ty(.Fun { af, mult: m, arg: a, res: r }) }
+        }
+        .ForAll { v, flag, body } => {
+            let k = s.occ_ty(avoid, env, s.var_type(v))
+            if k.id == 0 { return k }
+            let w = s.set_var_type(v, k)
+            let key = s.unique(v)
+            let b = s.occ_ty(s.drop_from_set(avoid, v), s.maps.insert(env, key, w.id), body)
+            if b.id == 0 { return b }
+            if w == v && b == body { t } else { s.add_ty(.ForAll { v: w, flag, body: b }) }
+        }
+        .ConApp { tc, args } => {
+            let base = s.stack.len()
+            let changed = false
+            let good = true
+            for i in 0..args.len {
+                let a = s.ty_at(args, i)
+                let new = s.occ_ty(avoid, env, a)
+                if new.id == 0 {
+                    good = false
+                    break
+                }
+                if new != a { changed = true }
+                s.stack.push(new.id)
+            }
+            if good && changed {
+                let new = s.pop_tys(base)
+                return s.add_ty(.ConApp { tc, args: new })
+            }
+            s.stack.truncate(base)
+            if good { return t }
+            let view = s.core_view(t)
+            if view.id == 0 { view } else { s.occ_ty(avoid, env, view) }
+        }
+        .Cast { ty, co } => {
+            let a = s.occ_ty(avoid, env, ty)
+            if a.id == 0 { return a }
+            let c = s.occ_co(avoid, env, co)
+            if c.id == 0 { return Ty {} }
+            if a == ty && c == co { t } else { s.add_ty(.Cast { ty: a, co: c }) }
+        }
+        .Coercion { co } => {
+            let c = s.occ_co(avoid, env, co)
+            if c.id == 0 { return Ty {} }
+            if c == co { t } else { s.add_ty(.Coercion { co: c }) }
+        }
+    }
+}
+
+priv fn Store.occ_cos(mut s: Store, avoid: fhc.exact.Map64, env: fhc.exact.Map64, l: Cos) -> Option<Cos> {
+    let base = s.stack.len()
+    let changed = false
+    for i in 0..l.len {
+        let c = s.co_at(l, i)
+        let new = s.occ_co(avoid, env, c)
+        if new.id == 0 {
+            s.stack.truncate(base)
+            return .None
+        }
+        if new != c { changed = true }
+        s.stack.push(new.id)
+    }
+    if !changed {
+        s.stack.truncate(base)
+        return .Some(l)
+    }
+    .Some(s.pop_cos(base))
+}
+
+/// The same for a coercion that is there (not `MRefl`).
+priv fn Store.occ_co(mut s: Store, avoid: fhc.exact.Map64, env: fhc.exact.Map64, c: Co) -> Co {
+    if s.is_closed_co(c) { return c }
+    let none = Co {}
+    match s.co(c) {
+        .Missing => c
+        .Refl { ty } => {
+            let t = s.occ_ty(avoid, env, ty)
+            if t.id == 0 { none } else if t == ty { c } else { s.add_co(.Refl { ty: t }) }
+        }
+        .GRefl { role, ty, co } => {
+            let k = if co.id == 0 { co } else { s.occ_co(avoid, env, co) }
+            if co.id != 0 && k.id == 0 { return none }
+            let t = s.occ_ty(avoid, env, ty)
+            if t.id == 0 { none } else if t == ty && k == co { c } else { s.add_co(.GRefl { role, ty: t, co: k }) }
+        }
+        .TyConApp { role, tc, args } => match s.occ_cos(avoid, env, args) {
+            .Some(l) => if l.from == args.from { c } else { s.add_co(.TyConApp { role, tc, args: l }) }
+            .None => none
+        }
+        .AxiomInst { ax, branch, args } => match s.occ_cos(avoid, env, args) {
+            .Some(l) => if l.from == args.from { c } else { s.add_co(.AxiomInst { ax, branch, args: l }) }
+            .None => none
+        }
+        .AxiomRule { rule, args } => match s.occ_cos(avoid, env, args) {
+            .Some(l) => if l.from == args.from { c } else { s.add_co(.AxiomRule { rule, args: l }) }
+            .None => none
+        }
+        .App { fun, arg } => {
+            let f = s.occ_co(avoid, env, fun)
+            let a = if f.id == 0 { f } else { s.occ_co(avoid, env, arg) }
+            if a.id == 0 { none } else if f == fun && a == arg { c } else { s.add_co(.App { fun: f, arg: a }) }
+        }
+        .ForAll { v, kind_co, body } => {
+            let k = s.occ_co(avoid, env, kind_co)
+            if k.id == 0 { return none }
+            let w = s.set_var_type(v, s.coercion_l_kind(k))
+            let key = s.unique(v)
+            let b = s.occ_co(s.drop_from_set(avoid, v), s.maps.insert(env, key, w.id), body)
+            if b.id == 0 { none } else if w == v && k == kind_co && b == body { c } else { s.add_co(.ForAll { v: w, kind_co: k, body: b }) }
+        }
+        .Fun { role, afl, afr, mult, arg, res } => {
+            let a = s.occ_co(avoid, env, arg)
+            let r = if a.id == 0 { a } else { s.occ_co(avoid, env, res) }
+            let m = if r.id == 0 { r } else { s.occ_co(avoid, env, mult) }
+            if m.id == 0 { none } else if m == mult && a == arg && r == res { c } else { s.add_co(.Fun { role, afl, afr, mult: m, arg: a, res: r }) }
+        }
+        .Var { v } => {
+            let new = s.maps.get(env, s.unique(v))
+            if new != 0 { return s.add_co(.Var { v: Var { id: new } }) }
+            if s.occ_bad(avoid, v) { none } else { c }
+        }
+        .Hole { hole } => if s.occ_bad(avoid, s.holes[hole.to_u64()].var) { none } else { c }
+        .Univ { prov, role, lhs, rhs } => {
+            let p: UnivProv = match prov {
+                .Phantom { co } => .Phantom { co: s.occ_co(avoid, env, co) }
+                .ProofIrrel { co } => .ProofIrrel { co: s.occ_co(avoid, env, co) }
+                .Plugin { .. } | .CorePrep { .. } => prov
+            }
+            match p { .Phantom { co } | .ProofIrrel { co } => if co.id == 0 { return none }, .Plugin { .. } | .CorePrep { .. } => {} }
+            let l = s.occ_ty(avoid, env, lhs)
+            let r = if l.id == 0 { l } else { s.occ_ty(avoid, env, rhs) }
+            if r.id == 0 { none } else { s.add_co(.Univ { prov: p, role, lhs: l, rhs: r }) }
+        }
+        .Sym { co } => {
+            let new = s.occ_co(avoid, env, co)
+            if new.id == 0 || new == co { if new.id == 0 { none } else { c } } else { s.add_co(.Sym { co: new }) }
+        }
+        .Trans { first, second } => {
+            let a = s.occ_co(avoid, env, first)
+            let b = if a.id == 0 { a } else { s.occ_co(avoid, env, second) }
+            if b.id == 0 { none } else if a == first && b == second { c } else { s.add_co(.Trans { first: a, second: b }) }
+        }
+        .Sel { sel, co } => {
+            let new = s.occ_co(avoid, env, co)
+            if new.id == 0 { none } else if new == co { c } else { s.add_co(.Sel { sel, co: new }) }
+        }
+        .LR { left, co } => {
+            let new = s.occ_co(avoid, env, co)
+            if new.id == 0 { none } else if new == co { c } else { s.add_co(.LR { left, co: new }) }
+        }
+        .Inst { co, arg } => {
+            let a = s.occ_co(avoid, env, co)
+            let b = if a.id == 0 { a } else { s.occ_co(avoid, env, arg) }
+            if b.id == 0 { none } else if a == co && b == arg { c } else { s.add_co(.Inst { co: a, arg: b }) }
+        }
+        .Kind { co } => {
+            let new = s.occ_co(avoid, env, co)
+            if new.id == 0 { none } else if new == co { c } else { s.add_co(.Kind { co: new }) }
+        }
+        .Sub { co } => {
+            let new = s.occ_co(avoid, env, co)
+            if new.id == 0 { none } else if new == co { c } else { s.add_co(.Sub { co: new }) }
+        }
+    }
+}
+
+/// `anyTypeOfKind`
+pub fn Store.any_type_of_kind(mut s: Store, kind: Ty) -> Ty {
+    let any = s.known_tycon(fhc.exact.builtin.ANY_TYCON_KEY)
+    s.mk_ty_con_app(any, s.add_tys([kind][..]))
+}
+
+/// `liftedDataConTy`
+pub fn Store.lifted_datacon_ty(mut s: Store) -> Ty {
+    let con = s.known_datacon(fhc.exact.builtin.LIFTED_DATACON_KEY)
+    s.mk_ty_con_ty(s.promote_data_con(con))
+}

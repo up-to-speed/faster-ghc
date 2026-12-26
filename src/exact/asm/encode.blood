@@ -1,0 +1,465 @@
+/// Machine code for single instructions.
+///
+/// Every function here returns the 32-bit word in a `u64`. An operand the instruction can't take
+/// sets a bit above those 32 (`BAD`), which stays above them through the shifts that put a field in
+/// its place, so one test of the finished word finds any mistake.
+namespace fhc.exact.asm
+
+pub const BAD: u64 = 1 << 40
+
+/// The bit that makes an instruction work on 64-bit registers.
+priv const X: u64 = 1 << 31
+/// The bit that makes a floating point instruction work on doubles.
+priv const DOUBLE: u64 = 1 << 22
+
+const ADD: u64 = 0x0B00_0000
+const ADDS: u64 = 0x2B00_0000
+const SUB: u64 = 0x4B00_0000
+const SUBS: u64 = 0x6B00_0000
+const AND: u64 = 0x0A00_0000
+const ORR: u64 = 0x2A00_0000
+const EOR: u64 = 0x4A00_0000
+const ANDS: u64 = 0x6A00_0000
+/// The bits of these that also choose the operation in the forms with a constant.
+priv const CHOICE: u64 = 0x6000_0000
+/// Makes a logical instruction invert its last operand: `bic`, `orn`, `eon`, `bics`.
+const INVERT: u64 = 1 << 21
+
+/// Whether the operand is printed as a 64-bit general register (`x3`, `sp`, `xzr`).
+fn is_x(op: Operand) -> bool {
+    match op {
+        .Reg { width, .. } => width == .W64
+        .RegExt { width, .. } => width == .W64
+        .RegShift { width, .. } => width == .W64
+        _ => false
+    }
+}
+
+/// A general register where 31 means zero.
+@inline
+fn zero_reg(reg: u32) -> u64 {
+    if reg < SP { reg.to_u64() } else if reg == ZERO { 31 } else { BAD }
+}
+
+/// A general register where 31 means the stack pointer.
+@inline
+priv fn sp_reg(reg: u32) -> u64 { if reg <= SP { reg.to_u64() } else { BAD } }
+
+/// A general register of the wanted size, where 31 means zero.
+@inline
+fn general(op: Operand, x: bool) -> u64 {
+    if op is .Reg { width, reg } { if (width == .W64) == x { zero_reg(reg) } else { BAD } } else { BAD }
+}
+
+/// A general register of the wanted size, where 31 means the stack pointer.
+@inline
+priv fn general_sp(op: Operand, x: bool) -> u64 {
+    if op is .Reg { width, reg } { if (width == .W64) == x { sp_reg(reg) } else { BAD } } else { BAD }
+}
+
+/// A floating point register of this width.
+@inline
+priv fn float(op: Operand, want: Width) -> u64 {
+    if op is .Reg { width, reg } {
+        if width == want && reg >= FIRST_FLOAT && reg < ZERO { (reg - FIRST_FLOAT).to_u64() } else { BAD }
+    } else { BAD }
+}
+
+priv fn width_of(op: Operand) -> Width { if op is .Reg { width, .. } { width } else { .W64 } }
+
+priv fn is_sp(op: Operand) -> bool { if op is .Reg { reg, .. } { reg == SP } else { false } }
+
+/// An integer operand from 0 to `most`.
+@inline
+fn number(op: Operand, most: i64) -> u64 {
+    if op is .Imm { value } { if value >= 0 && value <= most { value.to_u64() } else { BAD } } else { BAD }
+}
+
+// Constants in instructions
+
+/// The 13 bits (`N`, `immr`, `imms`) for a constant in a logical instruction: a run of ones, rotated
+/// within an element of 2 to 64 bits that is repeated to fill the register. `BAD` if it isn't one.
+@overflow(wrap)
+pub fn bit_mask(value: i64, x: bool) -> u64 {
+    let v = value.to_u64()
+    if !x {
+        // The upper half must be all zeros or all ones, so that `~` of a constant can be written.
+        let upper = v >> 32
+        if upper != 0 && upper != 0xFFFF_FFFF { return BAD }
+        v = v & 0xFFFF_FFFF | v << 32
+    }
+    if v == 0 || v == ~0u64 { return BAD }
+    let size: u64 = 64
+    while size > 2 {
+        let half = size / 2
+        let low = (1u64 << half) - 1
+        if v & low != v >> half & low { break }
+        size = half
+    }
+    let mask = if size == 64 { ~0u64 } else { (1u64 << size) - 1 }
+    let element = v & mask
+    // Rotate the element right until its ones start at bit 0.
+    let turn: u64 = 0
+    if element & 1 == 0 { turn = std.u64.trailing_zeros(element) } else {
+        let zeros = ~element & mask
+        turn = 64 - std.u64.leading_zeros(zeros)
+    }
+    let turned = if turn == 0 { element } else { (element >> turn | element << (size - turn)) & mask }
+    if turned & (turned + 1) != 0 { return BAD }
+    let ones = std.u64.popcount(element)
+    let right = (size - turn) & (size - 1)
+    let n: u64 = if size == 64 { 1 } else { 0 }
+    let imms = (~(size * 2 - 1) & 0x3F) | (ones - 1)
+    n << 12 | right << 6 | imms
+}
+
+/// The 8 bits for a floating point constant in `fmov`: 16 to 31 sixteenths, times 2 to the power of
+/// -3 to 4.
+pub fn float_bits(bits: u64) -> u64 {
+    let sign = bits >> 63
+    let exponent = (bits >> 52 & 0x7FF).to_i64() - 1023
+    let fraction = bits & 0xF_FFFF_FFFF_FFFF
+    if exponent < -3 || exponent > 4 || fraction & 0xFFFF_FFFF_FFFF != 0 { return BAD }
+    let e = ((exponent + 3).to_u64() & 7) ^ 4
+    sign << 7 | e << 4 | fraction >> 48
+}
+
+/// `mov` of a constant: `movz` if one 16-bit part is enough, else `movn`, else `orr`.
+@overflow(wrap)
+pub fn mov_constant(d: Operand, value: i64) -> u64 {
+    let x = is_x(d)
+    let size: u64 = if x { X } else { 0 }
+    let v = if x { value.to_u64() } else { value.to_u64() & 0xFFFF_FFFF }
+    let parts: u64 = if x { 4 } else { 2 }
+    let inverted = if x { ~v } else { ~v & 0xFFFF_FFFF }
+    for i in 0..parts {
+        if v & ~(0xFFFFu64 << (i * 16)) == 0 {
+            return 0x5280_0000 | size | i << 21 | (v >> (i * 16)) << 5 | general(d, x)
+        }
+    }
+    for i in 0..parts {
+        if inverted & ~(0xFFFFu64 << (i * 16)) == 0 {
+            return 0x1280_0000 | size | i << 21 | (inverted >> (i * 16)) << 5 | general(d, x)
+        }
+    }
+    0x3200_0000 | size | bit_mask(value, x) << 10 | 31 << 5 | general_sp(d, x)
+}
+
+// Arithmetic
+
+/// `add`, `sub` and the forms that set the flags. `op` is one of `ADD`, `ADDS`, `SUB`, `SUBS`. A
+/// comparison has the zero register as `d`.
+pub fn add_sub(op: u64, d: Operand, n: Operand, m: Operand) -> u64 {
+    let x = is_x(n)
+    let size: u64 = if x { X } else { 0 }
+    let sets_flags = op & 0x2000_0000 != 0
+    match m {
+        .Imm { value } => {
+            let d_field = if sets_flags { general(d, x) } else { general_sp(d, x) }
+            let rest = size | general_sp(n, x) << 5 | d_field
+            // A negative constant turns `add` into `sub` and back.
+            let to = (if value < 0 { op ^ 0x4000_0000 } else { op }) & CHOICE | 0x1100_0000
+            let positive = if value < 0 { 0 - value } else { value }
+            if positive < 4096 { return to | positive.to_u64() << 10 | rest }
+            if positive < 1 << 24 && positive & 0xFFF == 0 {
+                return to | 1 << 22 | (positive >> 12).to_u64() << 10 | rest
+            }
+            BAD
+        }
+        .ImmShift { value, shift, by } => {
+            let d_field = if sets_flags { general(d, x) } else { general_sp(d, x) }
+            if shift != .Lsl || value < 0 || value > 4095 || by != 0 && by != 12 { return BAD }
+            let high: u64 = if by == 12 { 1 << 22 } else { 0 }
+            op & CHOICE | 0x1100_0000 | high | value.to_u64() << 10 | size | general_sp(n, x) << 5 | d_field
+        }
+        .Reg { reg, .. } => {
+            if is_sp(d) || is_sp(n) {
+                // Only the form that extends the last register can name the stack pointer.
+                let ext: u64 = if x { 3 } else { 2 }
+                let d_field = if sets_flags { general(d, x) } else { general_sp(d, x) }
+                return op | 0x0020_0000 | size | general(m, x) << 16 | ext << 13 | general_sp(n, x) << 5 | d_field
+            }
+            op | size | general(m, x) << 16 | general(n, x) << 5 | general(d, x)
+        }
+        .RegShift { shift, by, reg, .. } => {
+            let field = if is_x(m) == x { zero_reg(reg) } else { BAD }
+            if shift == .Ror || by >= 64 || !x && by >= 32 { return BAD }
+            if is_sp(d) || is_sp(n) {
+                if shift != .Lsl || by > 4 { return BAD }
+                let ext: u64 = if x { 3 } else { 2 }
+                let d_field = if sets_flags { general(d, x) } else { general_sp(d, x) }
+                return op | 0x0020_0000 | size | field << 16 | ext << 13 | by.to_u64() << 10 | general_sp(n, x) << 5 | d_field
+            }
+            op | size | shift.code().to_u64() << 22 | field << 16 | by.to_u64() << 10 | general(n, x) << 5 | general(d, x)
+        }
+        .RegExt { width, ext, by, reg } => {
+            let whole = ext is .Uxtx | .Sxtx
+            // Only the 64-bit forms name an `x` register here, and only to take all of it.
+            if (width == .W64) != whole || whole && !x || by > 4 { return BAD }
+            let d_field = if sets_flags { general(d, x) } else { general_sp(d, x) }
+            op | 0x0020_0000 | size | zero_reg(reg) << 16 | ext.code().to_u64() << 13 | by.to_u64() << 10 | general_sp(n, x) << 5 | d_field
+        }
+        _ => BAD
+    }
+}
+
+/// `and`, `orr`, `eor`, `ands` and, with `INVERT`, `bic`, `orn`, `eon`, `bics`.
+pub fn logical(op: u64, d: Operand, n: Operand, m: Operand) -> u64 {
+    let x = is_x(d)
+    let size: u64 = if x { X } else { 0 }
+    match m {
+        .Imm { value } => {
+            let inverted = op & INVERT != 0
+            let base = op & ~INVERT
+            let d_field = if base == ANDS { general(d, x) } else { general_sp(d, x) }
+            base & CHOICE | 0x1200_0000 | size | bit_mask(if inverted { ~value } else { value }, x) << 10 | general(n, x) << 5 | d_field
+        }
+        .Reg { .. } => op | size | general(m, x) << 16 | general(n, x) << 5 | general(d, x)
+        .RegShift { shift, by, reg, .. } => {
+            if is_x(m) != x || by >= 64 || !x && by >= 32 { return BAD }
+            op | size | shift.code().to_u64() << 22 | zero_reg(reg) << 16 | by.to_u64() << 10 | general(n, x) << 5 | general(d, x)
+        }
+        _ => BAD
+    }
+}
+
+/// Instructions on three general registers of one size.
+pub fn three(op: u64, d: Operand, n: Operand, m: Operand) -> u64 {
+    let x = is_x(d)
+    op | (if x { X } else { 0 }) | general(m, x) << 16 | general(n, x) << 5 | general(d, x)
+}
+
+/// `ubfm`, or `sbfm` when signed: `right` and `last` are its two numbers.
+pub fn bit_field(signed: bool, d: Operand, n: Operand, right: u64, last: u64) -> u64 {
+    let x = is_x(d)
+    let op: u64 = if signed { 0x1300_0000 } else { 0x5300_0000 }
+    let most: u64 = if x { 63 } else { 31 }
+    if right > most || last > most { return BAD }
+    op | (if x { X | 1 << 22 } else { 0 }) | right << 16 | last << 10 | general(n, x) << 5 | general(d, x)
+}
+
+/// `lsl`, `lsr`, `asr` and `ror`, by a register or a constant.
+pub fn shift(kind: ShiftMode, d: Operand, n: Operand, m: Operand) -> u64 {
+    let x = is_x(d)
+    let most: i64 = if x { 63 } else { 31 }
+    let size = most.to_u64() + 1
+    if m is .Imm { value } {
+        if value < 0 || value > most { return BAD }
+        let by = value.to_u64()
+        return match kind {
+            .Lsl => bit_field(false, d, n, (size - by) & (size - 1), size - 1 - by)
+            .Lsr => bit_field(false, d, n, by, size - 1)
+            .Asr => bit_field(true, d, n, by, size - 1)
+            .Ror => 0x1380_0000 | (if x { X | 1 << 22 } else { 0 }) | general(n, x) << 16 | by << 10 | general(n, x) << 5 | general(d, x)
+        }
+    }
+    three(0x1AC0_2000 | kind.code().to_u64() << 10, d, n, m)
+}
+
+/// `sxtb`, `sxth`, `uxtb`, `uxth`. The assembler accepts either size for the source, and makes the
+/// unsigned ones 32 bits wide.
+pub fn extend(signed: bool, last: u64, d: Operand, n: Operand) -> u64 {
+    let .Reg { width, reg } = d else { return BAD }
+    let .Reg { reg: from, .. } = n else { return BAD }
+    let to: Width = if signed && width == .W64 { .W64 } else { .W32 }
+    bit_field(signed, .Reg { width: to, reg }, .Reg { width: to, reg: from }, 0, last)
+}
+
+/// `csinc d, zr, zr` on the opposite condition, which is `cset`.
+pub fn set_on(d: Operand, c: Cond) -> u64 {
+    if c == .Always { return BAD }
+    let x = is_x(d)
+    0x1A9F_07E0 | (if x { X } else { 0 }) | (c.code() ^ 1).to_u64() << 12 | general(d, x)
+}
+
+// Floating point
+
+/// The two bits for a floating point width.
+priv fn float_type(w: Width) -> u64 {
+    match w {
+        .W32 => 0
+        .W64 => 1 << 22
+        .W16 => 3 << 22
+        .W8 => BAD
+    }
+}
+
+pub fn float_three(op: u64, d: Operand, n: Operand, m: Operand) -> u64 {
+    let w = width_of(d)
+    op | float_type(w) | float(m, w) << 16 | float(n, w) << 5 | float(d, w)
+}
+
+pub fn float_two(op: u64, d: Operand, n: Operand) -> u64 {
+    let w = width_of(d)
+    op | float_type(w) | float(n, w) << 5 | float(d, w)
+}
+
+pub fn float_compare(n: Operand, m: Operand) -> u64 {
+    let w = width_of(n)
+    0x1E20_2000 | float_type(w) | float(m, w) << 16 | float(n, w) << 5
+}
+
+pub fn float_multiply_add(sign: FmaSign, d: Operand, n: Operand, m: Operand, a: Operand) -> u64 {
+    let w = width_of(d)
+    let op: u64 = match sign {
+        .FmAdd => 0
+        .FmSub => 1 << 15
+        .FnmAdd => 1 << 21
+        .FnmSub => 1 << 21 | 1 << 15
+    }
+    0x1F00_0000 | op | float_type(w) | float(m, w) << 16 | float(a, w) << 10 | float(n, w) << 5 | float(d, w)
+}
+
+/// `fmov` in all its forms: between floating point registers, to and from general registers, and of
+/// a constant.
+pub fn float_move(d: Operand, n: Operand) -> u64 {
+    if n is .Float { bits } {
+        let w = width_of(d)
+        return 0x1E20_1000 | float_type(w) | float_bits(bits) << 13 | float(d, w)
+    }
+    if d.is_float() && n.is_float() { return float_two(0x1E20_4000, d, n) }
+    if d.is_float() {
+        let w = width_of(d)
+        let x = w == .W64
+        return 0x1E27_0000 | (if x { X } else { 0 }) | float_type(w) | general(n, x) << 5 | float(d, w)
+    }
+    let w = width_of(n)
+    let x = w == .W64
+    0x1E26_0000 | (if x { X } else { 0 }) | float_type(w) | float(n, w) << 5 | general(d, x)
+}
+
+/// `fcvt` from one floating point width to another.
+pub fn float_convert(d: Operand, n: Operand) -> u64 {
+    let from = width_of(n)
+    let to = width_of(d)
+    let code: u64 = match to {
+        .W32 => 0
+        .W64 => 1
+        .W16 => 3
+        .W8 => BAD
+    }
+    if from == to { return BAD }
+    0x1E22_4000 | float_type(from) | code << 15 | float(n, from) << 5 | float(d, to)
+}
+
+/// `scvtf`
+pub fn int_to_float(d: Operand, n: Operand) -> u64 {
+    let w = width_of(d)
+    let x = is_x(n)
+    0x1E22_0000 | (if x { X } else { 0 }) | float_type(w) | general(n, x) << 5 | float(d, w)
+}
+
+/// `fcvtzs`
+pub fn float_to_int(d: Operand, n: Operand) -> u64 {
+    let w = width_of(n)
+    let x = is_x(d)
+    0x1E38_0000 | (if x { X } else { 0 }) | float_type(w) | float(n, w) << 5 | general(d, x)
+}
+
+// Memory
+
+/// `ldr` or `str` of any register, with `b` and `h` for the narrow general ones.
+pub fn load_store(load: bool, t: Operand, address: Operand) -> u64 {
+    let .Reg { width, reg } = t else { return BAD }
+    let scale: u64 = match width {
+        .W8 => 0
+        .W16 => 1
+        .W32 => 2
+        .W64 => 3
+    }
+    let is_float = reg >= FIRST_FLOAT && reg < ZERO
+    let t_field = if is_float { (reg - FIRST_FLOAT).to_u64() } else { zero_reg(reg) }
+    let op = scale << 30 | 0x3800_0000 | (if is_float { 1 << 26 } else { 0 }) | (if load { 1 << 22 } else { 0 }) | t_field
+    match address {
+        .Addr { base } => op | 1 << 24 | sp_reg(base) << 5
+        .AddrImm { base, by } => {
+            let bits = scale.to_i32()
+            if by >= 0 && by & ((1i32 << bits) - 1) == 0 && by >> bits < 4096 {
+                return op | 1 << 24 | (by >> bits).to_u64() << 10 | sp_reg(base) << 5
+            }
+            if by < -256 || by > 255 { return BAD }
+            op | (by & 0x1FF).to_u64() << 12 | sp_reg(base) << 5
+        }
+        .AddrReg { base, index } => op | 0x0020_6800 | zero_reg(index) << 16 | sp_reg(base) << 5
+        _ => BAD
+    }
+}
+
+/// `ldp` or `stp` with an offset.
+pub fn load_store_pair(load: bool, t: Operand, u: Operand, address: Operand) -> u64 {
+    let .Reg { width, reg } = t else { return BAD }
+    let is_float = reg >= FIRST_FLOAT && reg < ZERO
+    let fields = if is_float { float(u, width) << 10 | float(t, width) } else {
+        general(u, width == .W64) << 10 | general(t, width == .W64)
+    }
+    let wide = width == .W64
+    let op: u64 = if is_float { if wide { 0x6D00_0000 } else { 0x2D00_0000 } } else if wide { 0xA900_0000 } else { 0x2900_0000 }
+    if is_float && (width is .W8 | .W16) { return BAD }
+    let scale: i32 = if wide { 3 } else { 2 }
+    let base: u32 = 0
+    let by: i32 = 0
+    match address {
+        .Addr { base: b } => { base = b }
+        .AddrImm { base: b, by: n } => {
+            base = b
+            by = n
+        }
+        _ => return BAD
+    }
+    if by & ((1i32 << scale) - 1) != 0 || by >> scale < -64 || by >> scale > 63 { return BAD }
+    op | (if load { 1 << 22 } else { 0 }) | (by >> scale & 0x7F).to_u64() << 15 | sp_reg(base) << 5 | fields
+}
+
+/// `ldar` or `stlr`, as GHC prints them: without a suffix for narrow registers, which makes those
+/// move 32 bits.
+pub fn load_store_ordered(load: bool, t: Operand, address: Operand) -> u64 {
+    let x = is_x(t)
+    let base = match address {
+        .Addr { base } => sp_reg(base)
+        .AddrImm { base, by } => if by == 0 { sp_reg(base) } else { BAD }
+        _ => BAD
+    }
+    0x889F_FC00 | (if x { 1 << 30 } else { 0 }) | (if load { 1 << 22 } else { 0 }) | base << 5 | general(t, x)
+}
+
+/// The zero register of the operand's size.
+fn zero_like(op: Operand) -> Operand { .Reg { width: if is_x(op) { .W64 } else { .W32 }, reg: ZERO } }
+
+/// `sbfx` or `ubfx`: `width` bits from bit `from`.
+fn extract(signed: bool, d: Operand, n: Operand, from: Operand, width: Operand) -> u64 {
+    let first = number(from, 63)
+    let count = number(width, 64)
+    if first >= BAD || count >= BAD || count == 0 { return BAD }
+    bit_field(signed, d, n, first, first + count - 1)
+}
+
+/// `mov` between registers or of a constant, and `fmov`.
+fn move_(d: Operand, n: Operand) -> u64 {
+    if d.is_float() || n.is_float() { return float_move(d, n) }
+    let x = is_x(d)
+    match n {
+        .Imm { value } => mov_constant(d, value)
+        .Reg { .. } => {
+            if is_sp(d) || is_sp(n) { return add_sub(ADD, d, n, .ImmShift { value: 0, shift: .Lsl, by: 0 }) }
+            0x2A00_03E0 | (if x { X } else { 0 }) | general(n, x) << 16 | general(d, x)
+        }
+        .ImmShift { value, shift, by } => wide_move(0x5280_0000, d, value, shift, by)
+        _ => BAD
+    }
+}
+
+/// `movk`
+fn move_keep(d: Operand, n: Operand) -> u64 {
+    match n {
+        .Imm { value } => if value < 0 || value > 0xFFFF { BAD } else { wide_move(0x7280_0000, d, value.to_i32(), .Lsl, 0) }
+        .ImmShift { value, shift, by } => wide_move(0x7280_0000, d, value, shift, by)
+        _ => BAD
+    }
+}
+
+/// `movz` or `movk` of 16 bits, moved left by 0, 16, 32 or 48.
+priv fn wide_move(op: u64, d: Operand, value: i32, shift: ShiftMode, by: u8) -> u64 {
+    let x = is_x(d)
+    if value < 0 || value > 0xFFFF || shift != .Lsl || by % 16 != 0 || by >= 64 || !x && by >= 32 { return BAD }
+    op | (if x { X } else { 0 }) | (by / 16).to_u64() << 21 | value.to_u64() << 5 | general(d, x)
+}

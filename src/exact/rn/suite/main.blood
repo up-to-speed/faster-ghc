@@ -1,0 +1,396 @@
+/// `suite BUILTIN INDEX PACKAGES LIST DUMPS [OPTIONS]`: does with many single modules, those of GHC's test suite, what GHC does before it desugars them,
+/// and says of each whether the two agree: both accept it and check it to the same tree, or both find an error at the same place.
+///
+/// BUILTIN and INDEX are those of the tool of `src/exact/rn/tool`. A line of PACKAGES is `unit UNIT PACKAGE yes|no UNIT..`, with `yes` if it is exposed and
+/// the units it depends on, or `module NAME UNIT` for a module that others may import. LIST and DUMPS are those of `stages --suite` (tools/oracle/stages/Suite.hs).
+///
+/// Prints a line for each module, with its name, one of these words, and details, separated by tabs:
+///
+/// - `same`: accepted, with GHC's tree; or refused at a place where GHC reports an error
+/// - `accepted`, `refused`: GHC does the opposite
+/// - `elsewhere`: both refuse it, but not at the same place
+/// - `different`: accepted, but the trees differ
+/// - `warnings`: accepted with GHC's tree, but the parser, the renamer and the type checker warn about other things than GHC's
+/// - `lacks`: something isn't ported, and GHC must compile the module
+/// - `skipped`: GHC didn't get to the end, or refused a module that this one imports
+///
+/// A module whose flags have `-hidir DIR` may import others of the same test: GHC put their interface files there.
+///
+/// `--show N`: at most N differences of each tree. `--print`: writes both trees next to GHC's dumps. `--from NAME`: begins after this module. `--flag FLAG`:
+/// an option for all modules. `--texts`: compares nothing, but desugars the modules too and prints their warnings as fhc does, with the word `told`, or
+/// `lacks` or `refused`. Each stands between the lines `<<<` and `>>>`, or is `no text: LINE:COL FLAG`; all these lines begin with two spaces.
+namespace fhc.exact.core.suitetool
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel, fhc.exact.core.SpliceHost.None } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        if args.len() < 5 {
+            std.sys.Stdio.eprintln("usage: suite BUILTIN INDEX PACKAGES LIST DUMPS [--show N] [--print] [--from NAME] [--flag FLAG]..")
+            return 2u8
+        }
+        let f = fhc.exact.core.rntool.Files.new(move std.sys.Fs.read(args[0])?)
+        f.read_index(std.text.from_utf8_lossy(std.sys.Fs.read(args[1])?))
+        let o = fhc.exact.core.moduletool.Options { show: 2, only: "" }
+        let from = ""
+        let texts = false
+        let shared: Vec<str> = []
+        let i = 5u64
+        while i < args.len() {
+            let a = args[i].clone()
+            i += 1
+            if a == "--print" { o.printing = true }
+            if a == "--texts" { texts = true }
+            if a == "--from" && i < args.len() { from = args[i].clone() }
+            if a == "--flag" && i < args.len() { shared.push(args[i].clone()) }
+            if a == "--show" && i < args.len() { o.show = std.num.parse_u64(args[i]) catch { _ => 2u64 } }
+        }
+        let none = fhc.exact.core.Store.new()
+        let nothing = none.start_of_all()
+        let packages = Packages.read(std.text.from_utf8_lossy(std.sys.Fs.read(args[2])?))
+        let suite = Suite { files: move f, packages: move packages, s: move none, start: move nothing, there: Map.new(), added: Map.new(), o, texts }
+        suite.fresh()?
+        let on = from == ""
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read(args[3])?).split("\n") {
+            let w = [x.clone() for x in line.split("\t")]
+            if w.len() < 2 { continue }
+            if on {
+                let out: Vec<u8> = []
+                for x in shared { w.push(x.clone()) }
+                let verdict = suite.check(w, "${args[4]}/${w[0]}", mut out)?
+                std.sys.Stdio.write_out("${w[0]}\t$verdict\n${std.text.from_utf8_lossy(out)}")?
+            }
+            if w[0] == from { on = true }
+        }
+        0u8
+    }
+}
+
+// ---- Packages ----
+
+priv struct Unit { id: str, package: str, exposed: bool, depends: Vec<str>, modules: Vec<str> }
+
+/// What GHC's package database says.
+priv struct Packages { units: Vec<Unit>, places: Map<str, u64> }
+
+priv fn Packages.read(text: str) -> Packages {
+    let p = Packages { units: [], places: Map.new() }
+    for line in text.split("\n") {
+        let w = [x.clone() for x in line.split(" ")]
+        if w.len() >= 4 && w[0] == "unit" {
+            p.places.insert(w[1].clone(), p.units.len())
+            p.units.push(Unit { id: w[1].clone(), package: w[2].clone(), exposed: w[3] == "yes", depends: [x.clone() for x in w[4..]], modules: [] })
+        }
+        if w.len() == 3 && w[0] == "module" && p.places.get_cloned(w[2]) is .Some(at) { p.units[at].modules.push(w[1].clone()) }
+    }
+    p
+}
+
+/// Whether the flags let modules import a unit's modules.
+priv fn Unit.shown(u: Unit, flags: [str]) -> bool {
+    let on = u.exposed
+    for i in 0..flags.len() {
+        let next = if i + 1 < flags.len() { flags[i + 1].clone() } else { "" }
+        match flags[i] {
+            "-hide-all-packages" => on = false
+            "-package" | "-package-id" => if next == u.package || next == u.id || next.starts_with("${u.package}-") { on = true }
+            "-hide-package" | "-ignore-package" => if next == u.package { on = false }
+            _ => {}
+        }
+    }
+    on
+}
+
+/// Where an imported module may be: units. With `package`, only in that one.
+priv fn Packages.find(p: Packages, name: str, package: str, flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in p.units { if (package == "" || u.package == package) && u.modules.contains(name) && u.shown(flags) { out.push(u.id.clone()) } }
+    out
+}
+
+// ---- One test ----
+
+priv struct Suite {
+    files: fhc.exact.core.rntool.Files
+    packages: Packages
+    /// One store for all modules, and what it starts from
+    s: fhc.exact.core.Store
+    start: fhc.exact.core.StoreStart
+    there: Map<u32, str>
+    added: Map<str, bool>
+    o: fhc.exact.core.moduletool.Options
+    /// Whether to print the warnings instead of comparing
+    texts: bool
+}
+
+/// What GHC says about a module.
+priv struct Answer {
+    verdict: str
+    /// Places of errors, with the code of each; those of warnings that `-Werror` makes errors aren't there.
+    errors: Vec<Problem>
+    /// Warnings: the place and the name of the flag, or `-` without one. Not those that `-Werror` makes errors, which are the next.
+    warnings: Vec<str>
+    fatal: Vec<str>
+    /// All errors without a flag in the same form. If GHC's type checker was content, they are warnings that have no flag, and `-Werror` made them errors.
+    plain: Vec<str>
+}
+
+priv struct Problem { line: u32, col: u32, code: str }
+
+/// Codes of what isn't said by the parser, the renamer or the type checker: the driver's warnings, the desugarer's warnings, the desugarer's errors
+priv const OTHERS: [str; 34] = [
+    "32850", "38189", "68286", "42258", "88907", "77799", "95379", "83552"
+    "10190", "4214", "97441", "38520", "53633", "94210", "61505", "62161", "93315", "38524", "58181", "69441", "828", "40548", "19551", "21030", "8838", "81995", "95396", "87502"
+    "48099", "59840", "17879", "65904", "20036", "20185"
+]
+
+priv fn has(l: [str], x: str) -> bool {
+    for y in l { if x == y { return true } }
+    false
+}
+
+priv fn Answer.read(text: str) -> Answer {
+    let a = Answer { verdict: "", errors: [], warnings: [], fatal: [], plain: [] }
+    for line in text.split("\n") {
+        let w = [x.clone() for x in line.split("\t")]
+        if a.verdict == "" { a.verdict = w[0].clone() }
+        if w.len() < 7 { continue }
+        let plain = w[0] == "error" && w[6] == "-"
+        if plain { a.errors.push(Problem { line: number(w[1]), col: number(w[2]), code: w[5].clone() }) }
+        if has(OTHERS, w[5]) { continue }
+        let shown = fhc.exact.core.moduletool.shown_warning("${w[1]}:${w[2]}", "${w[3]}:${w[4]}", w[6])
+        if plain { a.plain.push(shown) } else if w[0] == "error" { a.fatal.push(shown) } else { a.warnings.push(shown) }
+    }
+    a
+}
+
+/// Prints the warnings of one side that the other lacks, at most `show`. Returns how many there are.
+priv fn only_in(a: [str], b: [str], what: str, show: u64, mut out: Vec<u8>) -> u64 {
+    let n = 0u64
+    for i in 0..a.len() {
+        if has(b, a[i]) || has(a[0..i], a[i]) { continue }
+        n += 1
+        if n <= show { out.push_str("  $what ${a[i]}\n") }
+    }
+    n
+}
+
+priv fn number(text: str) -> u32 { (std.num.parse_u64(text) catch { _ => 0u64 }).to_u32() }
+
+priv fn Answer.places(a: Answer) -> str {
+    let out = ""
+    for i in 0..a.errors.len() { if i < 4 { out = "$out ${a.errors[i].line}:${a.errors[i].col} [${a.errors[i].code}]" } }
+    out
+}
+
+/// `line`: the name, the source, GHC's flags.
+priv fn Suite.check(mut h: Suite, line: Vec<str>, dump: str, mut out: Vec<u8>) -> str needs { fhc.exact.core.SpliceHost, std.sys.Fs } fails { std.sys.IoError } {
+    let answer = Answer.read(std.text.from_utf8_lossy(std.sys.Fs.read("$dump/messages") catch { _ => return "skipped\tno answer of GHC" }))
+    if answer.verdict == "failed" { return "skipped\tGHC failed" }
+    // `GenericMissing`, `NotAModule`, `CouldntFindInFiles`
+    for e in answer.errors { if e.code is "87110" | "35235" | "94559" { return "skipped\tan import that isn't there" } }
+    h.start.renew(mut h.s)
+    // The units that nearly every module needs are there already.
+    for i in 0..h.packages.units.len() { if h.packages.units[i].shown(line[2..]) { h.add_unit(i)? } }
+    h.s.keep()
+    // An option that a file may not ask for: then it matters whether we have doubts about the options.
+    let bad_option = answer.errors.len() > 0
+    for e in answer.errors { if !(e.code is "4924" | "83552") { bad_option = false } }
+    let boot = line[1].ends_with("-boot")
+    let source = fhc.exact.core.ModuleSource { path: line[1].clone(), boot, options: [x.clone() for x in line[2..]], check_only: !bad_option }
+    let text = std.sys.Fs.read(line[1])?
+    let started = fhc.exact.core.start_module(mut h.s, source, move text) catch {
+        e => return judge(answer, false, e)
+    }
+    let fhc.exact.core.StartedModule { front, .. } = move started
+    let fhc.exact.core.FrontModule { tc, tree, .. } = move front
+    let own = std.text.from_utf8_lossy(tc.s.names.text_of(tc.s.names.modules[tc.gbl.module_.id.to_u64()].name))
+    let homes: Map<str, bool> = Map.new()
+    for i in 2..line.len() - 1 { if line[i] == "-hidir" { homes = h.add_homes(mut tc, tree, own, boot, line[i + 1])? } }
+    h.packages.find_imports(mut tc, tree, homes, line[2..])
+    if h.texts { return h.tell(move tc, tree, mut out) }
+    // GHC's dump is there if the type checker was content. What refused the module later isn't our matter.
+    let checked = std.sys.Fs.read("$dump/$own${if boot { ".hi-boot" } else { "" }}.tc") catch { _ => [] }
+    let result = try fhc.exact.core.moduletool.type_checked(mut tc, tree)
+    match move result {
+        .Err(e) => {
+            let p = tc.s.spans[e.span.id.to_u64()]
+            h.keep(move tc, judge(answer, checked.len() > 0, fhc.exact.core.NotCompiled { stage: "type checker", why: e.why.clone(), line: p.line, col: p.col, error: e.error }))
+        }
+        .Ok((ours, not_safe)) => {
+            let safe_code = ""
+            for e in answer.errors { if e.code is "44360" | "70172" | "75165" | "8674" { safe_code = e.code.clone() } }
+            if safe_code is "75165" | "8674" { return h.keep(move tc, "skipped\tpackage trust") }
+            if safe_code != "" || not_safe is .Some(_) {
+                let verdict = if safe_code == "" { "refused" } else if not_safe is .None { "accepted" } else { "same" }
+                let why = if not_safe is .Some(e) { e.why.clone() } else { "" }
+                return h.keep(move tc, "$verdict\t$why GHC:${answer.places()}")
+            }
+            let warned = fhc.exact.core.moduletool.shown_warnings(tc)
+            if checked.len() == 0 {
+                let refused = tc.s.refused.clone()
+                let _ = h.keep(move tc, "")
+                if refused != "" { return "lacks\ta panic: $refused" }
+                for e in answer.errors { if !has(OTHERS, e.code) { return "accepted\tGHC:${answer.places()}" } }
+                if answer.errors.len() > 0 { return "skipped\tthe desugarer refuses it" }
+                if answer.fatal.len() == 0 { return "skipped\tno tree of GHC" }
+                let missing = only_in(answer.fatal[..], warned[..], "GHC refuses:", h.o.show, mut out)
+                return if missing == 0 { "same" } else { "warnings\t$missing missing that refuse the module" }
+            }
+            let t = fhc.exact.core.moduletool.Totals {}
+            h.s = try { fhc.exact.core.moduletool.compare(move tc, ours, own, "$dump/$own", move checked, h.o, mut t, mut out)? } catch {
+                fhc.exact.BadDump { at, why } => {
+                    h.fresh()?
+                    return "different\tthe dump: $at: $why"
+                }
+                _ => ?
+            }
+            if t.refused > 0 { return "lacks\ta panic" }
+            if t.same != 1 { return "different" }
+            // If the desugarer refuses the module, GHC gives only the errors.
+            for e in answer.errors { if has(OTHERS, e.code) { return "same" } }
+            let theirs = answer.warnings.clone()
+            for l in [answer.fatal[..], answer.plain[..]] { for x in l { theirs.push(x.clone()) } }
+            let missing = only_in(theirs[..], warned[..], "GHC warns:", h.o.show, mut out)
+            let more = only_in(warned[..], theirs[..], "we warn:", h.o.show, mut out)
+            if missing + more == 0 { "same" } else { "warnings\t$missing missing, $more too many" }
+        }
+    }
+}
+
+/// Compiles a module up to the desugarer, which is the last to warn, and prints its warnings.
+priv fn Suite.tell(
+    mut h: Suite, move tc: fhc.exact.core.Tc, tree: fhc.exact.core.HsModule, mut out: Vec<u8>
+) -> str needs { fhc.exact.core.SpliceHost, std.sys.Fs } {
+    let verdict = match try told(mut tc, tree) {
+        .Err(e) => {
+            let p = tc.s.spans[e.span.id.to_u64()]
+            "${if e.error { "refused" } else { "lacks" }}\t${p.line}:${p.col} ${e.why}"
+        }
+        .Ok(all) => {
+            let bytes: Vec<u8> = []
+            fhc.exact.core.compiletool.tell(all, mut bytes)
+            let text = std.text.from_utf8_lossy(bytes)
+            let lines = [l.clone() for l in text.split("\n")]
+            // The text ends with the end of a line.
+            for l in lines[..lines.len() - 1] { out.push_str("  $l\n") }
+            "told"
+        }
+    }
+    if tc.s.refused != "" { verdict = "lacks\ta panic: ${tc.s.refused}" }
+    h.keep(move tc, verdict)
+}
+
+priv fn told(mut tc: fhc.exact.core.Tc, tree: fhc.exact.core.HsModule) -> Vec<fhc.exact.core.Told> needs { fhc.exact.core.SpliceHost } fails { fhc.exact.core.Stop } {
+    let checked = tc.tc_rn_module(tree)?
+    let imports = std.mem.replace(mut tc.rn.imports, fhc.exact.core.ImportAvails {})
+    let _ = tc.check_safe_haskell(mut checked, mut imports)?
+    if !tc.gbl.is_boot && tc.s.refused == "" { let _ = tc.de_sugar(checked)? }
+    if tc.s.refused == "" { tc.tell_warnings(tc.tell) } else { [] }
+}
+
+/// Takes the store back for the next module.
+priv fn Suite.keep(mut h: Suite, move tc: fhc.exact.core.Tc, verdict: str) -> str {
+    let fhc.exact.core.Tc { s, .. } = move tc
+    h.s = move s
+    verdict.clone()
+}
+
+/// Begins with a new store, which has the interface files of all exposed units.
+priv fn Suite.fresh(mut h: Suite) needs { std.sys.Fs } fails { std.sys.IoError } {
+    h.s = h.files.initial() catch { _ => fhc.exact.core.Store.new() }
+    h.there = Map.new()
+    h.added = Map.new()
+    for i in 0..h.packages.units.len() { if h.packages.units[i].shown([]) { h.add_unit(i)? } }
+    h.start = h.s.start_of_all()
+}
+
+/// What to say of a module that we don't accept. `content`: whether GHC's type checker is.
+priv fn judge(a: Answer, content: bool, e: fhc.exact.core.NotCompiled) -> str {
+    let mine = "${e.line}:${e.col} ${e.stage}: ${e.why}"
+    if !e.error { return "lacks\t$mine" }
+    if content || a.errors.len() == 0 { return "refused\t$mine" }
+    for x in a.errors { if x.line == e.line && x.col == e.col { return "same\t$mine [${x.code}]" } }
+    "elsewhere\t$mine; GHC:${a.places()}"
+}
+
+/// Adds the interface files of a test's other modules, in `dir`: of those that the module imports, directly or not, and of its own `hs-boot` file. Gives the
+/// names of the modules, and whether there was only the file of an `hs-boot` file.
+priv fn Suite.add_homes(
+    mut h: Suite, mut tc: fhc.exact.core.Tc, tree: fhc.exact.core.HsModule, own: str, boot: bool, dir: str
+) -> Map<str, bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let homes: Map<str, bool> = Map.new()
+    // Names get their numbers when an interface file is opened, so a second store reads what these files import.
+    let scout = h.files.initial() catch { _ => return homes }
+    let unit = std.text.from_utf8_lossy(tc.s.names.text_of(tc.s.envs.unit))
+    let todo: Vec<(str, bool)> = []
+    let imports = tc.s.hs.module(tree).imports
+    for i in 0..imports.len {
+        let x = tc.s.hs.import_decl(tc.s.hs.at(imports, i))
+        todo.push((std.text.from_utf8_lossy(tc.s.names.text_of(x.name.s.id)), x.source is .IsBoot))
+    }
+    let next = 0u64
+    while next < todo.len() {
+        let (name, only_boot) = todo[next].clone()
+        next += 1
+        if name == own { continue }
+        if homes.get_cloned(name) is .Some(old) && (only_boot || !old) { continue }
+        let bytes = std.sys.Fs.read("$dir/${name.replace(".", "/")}.hi${if only_boot { "-boot" } else { "" }}") catch { _ => continue }
+        homes.insert(name.clone(), only_boot)
+        let _ = tc.s.add_iface_file(fhc.exact.core.ModId { id: tc.s.names.module_id(tc.s.envs.unit, tc.s.intern(name).id) }, bytes)
+        let m = fhc.exact.core.ModId { id: scout.names.module_id(scout.intern(unit).id, scout.intern(name).id) }
+        let _ = scout.add_iface_file(m, bytes)
+        let deps = scout.iface_deps(m)
+        let boots = [std.text.from_utf8_lossy(scout.names.text_of(y.name.id)) for y in deps.boot_mods]
+        for y in deps.direct_mods {
+            let below = std.text.from_utf8_lossy(scout.names.text_of(y.name.id))
+            todo.push((below.clone(), boots.contains(below)))
+        }
+        for b in boots { todo.push((b.clone(), true)) }
+    }
+    if !boot {
+        let bytes = std.sys.Fs.read("$dir/${own.replace(".", "/")}.hi-boot") catch { _ => return homes }
+        let _ = tc.s.add_self_boot(tc.gbl.module_, bytes)
+    }
+    homes
+}
+
+/// Tells the renamer where the module's imports are. `homes` are the test's own modules.
+priv fn Packages.find_imports(p: Packages, mut tc: fhc.exact.core.Tc, tree: fhc.exact.core.HsModule, homes: Map<str, bool>, flags: [str]) {
+    let wanted: Vec<(str, str)> = [("Prelude", "")]
+    let imports = tc.s.hs.module(tree).imports
+    for i in 0..imports.len {
+        let x = tc.s.hs.import_decl(tc.s.hs.at(imports, i))
+        let package = if x.package is .Raw { name, .. } { std.text.from_utf8_lossy(tc.s.names.text_of(name.id)) } else { "" }
+        wanted.push((std.text.from_utf8_lossy(tc.s.names.text_of(x.name.s.id)), package))
+    }
+    for (name, package) in wanted {
+        if homes.contains(name) && package == "" {
+            let text = tc.s.intern(name)
+            tc.rn.finder.add(fhc.exact.core.Str {}, text, fhc.exact.core.FoundImport { module_: fhc.exact.core.ModId { id: tc.s.names.module_id(tc.s.envs.unit, text.id) } })
+            continue
+        }
+        let units = p.find(name, package, flags)
+        if units.len() != 1 { continue }
+        let unit = tc.s.intern(units[0])
+        let text = tc.s.intern(name)
+        let found = fhc.exact.core.FoundImport { module_: fhc.exact.core.ModId { id: tc.s.names.module_id(unit.id, text.id) } }
+        if package != "" { found.package = .Other { unit } }
+        tc.rn.finder.add(if package == "" { fhc.exact.core.Str {} } else { tc.s.intern(package) }, text, found)
+    }
+}
+
+/// Adds the interface files of a unit and of all below it, if they aren't there.
+priv fn Suite.add_unit(mut h: Suite, unit: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo: Vec<u64> = [unit]
+    let next = 0u64
+    while next < todo.len() {
+        let at = todo[next]
+        next += 1
+        let id = h.packages.units[at].id.clone()
+        if h.added.contains(id) { continue }
+        h.added.insert(id.clone(), true)
+        h.files.add_unit(mut h.s, mut h.there, id)?
+        for d in h.packages.units[at].depends { if h.packages.places.get_cloned(d) is .Some(below) { todo.push(below) } }
+    }
+}

@@ -1,0 +1,454 @@
+/// The last zonking: after it, nothing in a module's syntax tree is known to the type checker only.
+///
+/// GHC goes through the whole tree and builds it again with every type replaced. Here each type, coercion and variable is changed where it is, so
+/// everything that mentions it is right at once, and the tree stays. That is one pass over what the type checker made, from a mark set when it
+/// started. A node that nothing mentions anymore is changed too, which does no harm.
+///
+/// One of GHC's errors can't be told from such leftovers: a representation that is still open (`ZonkerCannotDefaultConcrete`). Then GHC must compile the module.
+///
+/// Ported from GHC.Tc.Zonk.Type.
+namespace fhc.exact.core
+
+/// How much there was of everything when the type checker, or the check of a splice, started.
+@derive(Copy)
+pub struct ZonkMark {
+    vars: u64, types: u64, cos: u64, exprs: u64, binds: u64, ev_binds: u64, abs_binds: u64, splices: u64, datacons: u64, insts: u64, fam_insts: u64, branches: u64, ev_terms: u64
+}
+
+pub fn Store.zonk_mark(s: Store) -> ZonkMark {
+    ZonkMark {
+        vars: s.vars.len(), types: s.types.len(), cos: s.cos.len(), exprs: s.exprs.len(), binds: s.hs.ev_bind_nodes.len()
+        ev_binds: s.hs.ev_binds_nodes.len(), abs_binds: s.hs.abs_binds_nodes.len(), splices: s.hs.delayed_splice_nodes.len()
+        datacons: s.datacons.len(), insts: s.insts.len(), fam_insts: s.fam_insts.len(), branches: s.branches.len(), ev_terms: s.hs.ev_term_nodes.len()
+    }
+}
+
+/// `zonkTopDecls`, `zonkTopLExpr` and the like, for all that was made since the mark. Typed splices must have run (`run_typed_splices`).
+pub fn Tc.zonk_top(mut tc: Tc, from: ZonkMark) fails { Stop } {
+    let n = tc.s.hs.delayed_splice_nodes.len()
+    if n > from.splices && n > tc.th.typed_done { fail tc.lacks("typed splices") }
+    tc.zonk_since(from)
+}
+
+/// `zonk_top` for code in which typed splices still wait. What it has finished can be zonked again: nothing happens then.
+fn Tc.zonk_since(mut tc: Tc, from: ZonkMark) {
+    tc.look_at_unread(from.binds, from.ev_terms)
+    tc.skolemise_rules()
+    tc.s.finish_types(from)
+    tc.s.finish_evidence(from)
+}
+
+/// What GHC's final zonk is the first to look at, in evidence from these two numbers on. It has two, one before and one after it checks the main function; ours is only
+/// the second.
+fn Tc.look_at_unread(mut tc: Tc, from_bind: u64, from_term: u64) {
+    tc.name_ev_vars()
+    let evs = tc.s.hs.elems(tc.gbl.ev_binds)
+    for i in 0..if tc.s.unread_stacks > 0 { evs.len } else { 0 } {
+        let b = tc.s.hs.at(evs, i)
+        if b.id.to_u64() >= from_bind { let _ = tc.s.zonked_ev_term(tc.s.hs.ev_bind(b).term) }
+    }
+    for i in 0..tc.unread_reps.len() { tc.s.look_at_ids(tc.unread_reps[i]) }
+    tc.unread_reps.truncate(0)
+    for i in 0..tc.unread.len() {
+        match tc.unread[i] {
+            // `zonkIdBndr`
+            .Var { v } => tc.force_var(v)
+            .Type { ty } => { let _ = tc.s.ty(ty) }
+            // `zonkCoFn`
+            .Numbers { n } => for _ in 0..n { let _ = tc.s.uniques.next(TC_TAG) }
+            .InstCast { at, co, ax, tys } => {
+                let inst = tc.s.mk_ax_inst_co(.Representational, ax, 0, tys, Cos {})
+                tc.s.hs.wrapper_nodes[at.id.to_u64()] = .Cast { co: tc.s.mk_trans_co(co, inst) }
+            }
+        }
+    }
+    tc.unread.truncate(0)
+    if tc.s.unread_stacks > 0 { for i in from_term..tc.s.hs.ev_term_nodes.len() { let _ = tc.s.zonked_ev_term(EvTerm { id: i.to_u32() }) } }
+}
+
+/// Reads the functions that an expression made of applications mentions, and puts them in the place of their names.
+priv fn Store.look_at_ids(mut s: Store, from: HsExpr) {
+    let e = from
+    while true {
+        match s.hs.expr(e) {
+            .Var { v } => return if v.id.kind() is .Name { s.hs.expr_nodes[e.id.to_u64()] = .Var { v: LId.of(s.global_id(v.id.name()).idp(), v.span) } }
+            .App { fun, arg } => {
+                s.look_at_ids(fun)
+                e = arg
+            }
+            .Par { e: x } => { e = x }
+            _ => return
+        }
+    }
+}
+
+/// `SkolemiseFlexi`: a type that the left side of a rule leaves open becomes a variable; elsewhere it gets a default.
+priv fn Tc.skolemise_rules(mut tc: Tc) {
+    let k = 0u64
+    while k + 1 < tc.rule_vars.len() {
+        for i in tc.rule_vars[k]..tc.rule_vars[k + 1] {
+            let x = tc.s.vars[i]
+            if x.sort is .Meta { meta } && tc.s.metas[meta.to_u64()].value.id == 0 {
+                let tv = tc.s.mk_ty_var(x.name, x.ty)
+                tc.s.metas[meta.to_u64()].value = tc.s.mk_ty_var_ty(tv)
+            }
+        }
+        k += 2
+    }
+    tc.rule_vars.truncate(0)
+}
+
+// ---- Types ----
+
+/// The node is as the last zonking leaves it.
+const DONE: u8 = 32
+
+priv fn Store.finish_types(mut s: Store, from: ZonkMark) {
+    s.known.clear()
+    // `Type` is a synonym of `TYPE LiftedRep`, of which zonking makes `Type`. A synonym keeps its right side, or it would stand for itself.
+    let old: Vec<Ty> = []
+    for i in 1..s.tycons.len() {
+        if s.tycons[i].details is .Synonym { rhs, facts } && !s.is_stable(rhs) && !s.is_later(rhs) {
+            let own = s.add_ty(s.ty(rhs))
+            s.ty_flags[own.id.to_u64()] = s.ty_flags[own.id.to_u64()] | DONE
+            s.tycons[i].details = .Synonym { rhs: own, facts }
+            old.push(rhs)
+        }
+    }
+    s.views = no_views()
+    s.keep_views = false
+    s.keep_finished_types(from)
+    // Where the type checker expanded such a synonym, the tree has the old right side itself.
+    for t in old { s.finish_ty(t) }
+    // `zonkTyBndrX`: skolems become ordinary type variables.
+    for i in from.vars..s.vars.len() { if s.vars[i].sort is .Skolem { .. } { s.vars[i].sort = .TyVar } }
+    for i in from.types..s.types.len() { s.finish_ty(Ty { id: i.to_u32() }) }
+    for i in from.cos..s.cos.len() { s.finish_co(Co { id: i.to_u32() }) }
+    s.keep_views = true
+}
+
+/// Constructors and instances don't go through GHC's last zonking. Matching and unifying types may have left a `TYPE LiftedRep` in them, and it
+/// stays.
+priv fn Store.keep_finished_types(mut s: Store, from: ZonkMark) {
+    for i in from.datacons..s.datacons.len() {
+        let d = s.datacons[i]
+        d.eq_tys = s.kept_tys(d.eq_tys)
+        d.other_theta = s.kept_tys(d.other_theta)
+        d.orig_args = s.kept_tys(d.orig_args)
+        d.rep_type = s.kept_ty(d.rep_type)
+        s.keep_var_type(d.work_id)
+        if d.rep is .Wrapped { wrap_id, args, mults, stricts, bangs } {
+            s.keep_var_type(wrap_id)
+            d.rep = .Wrapped { wrap_id, args: s.kept_tys(args), mults, stricts, bangs }
+        }
+        s.datacons[i] = d
+    }
+    for i in from.insts..s.insts.len() {
+        let tys = s.kept_tys(s.insts[i].tys)
+        s.insts[i].tys = tys
+    }
+    for i in from.fam_insts..s.fam_insts.len() {
+        let d = s.fam_insts[i]
+        d.tys = s.kept_tys(d.tys)
+        d.rhs = s.kept_ty(d.rhs)
+        s.fam_insts[i] = d
+        for k in 0..d.tvs.len { s.keep_var_type(s.var_at(d.tvs, k)) }
+    }
+    for i in from.branches..s.branches.len() {
+        let b = s.branches[i]
+        b.lhs = s.kept_tys(b.lhs)
+        b.rhs = s.kept_ty(b.rhs)
+        s.branches[i] = b
+        for k in 0..b.tvs.len { s.keep_var_type(s.var_at(b.tvs, k)) }
+    }
+}
+
+priv fn Store.keep_var_type(mut s: Store, v: Var) { if v.id != 0 { s.vars[v.id.to_u64()].ty = s.kept_ty(s.vars[v.id.to_u64()].ty) } }
+
+/// The type, or a copy that the last zonking leaves alone if it would make something shorter of it.
+priv fn Store.kept_ty(mut s: Store, t: Ty) -> Ty {
+    if s.is_stable(t) { return t }
+    s.settle(t)
+    if s.ty_flags[t.id.to_u64()] & SETTLED == 0 { return t }
+    let node: TyNode = match s.types[t.id.to_u64()] {
+        .ConApp { tc, args } => .ConApp { tc, args: s.kept_tys(args) }
+        .App { fun, arg } => .App { fun: s.kept_ty(fun), arg: s.kept_ty(arg) }
+        .Fun { af, mult, arg, res } => .Fun { af, mult: s.kept_ty(mult), arg: s.kept_ty(arg), res: s.kept_ty(res) }
+        .ForAll { v, flag, body } => .ForAll { v, flag, body: s.kept_ty(body) }
+        x => x
+    }
+    let own = s.add_ty(node)
+    s.ty_flags[own.id.to_u64()] = s.ty_flags[own.id.to_u64()] | DONE
+    own
+}
+
+/// Works a type's flags out again: a part of it may have been read since it was made.
+priv fn Store.settle(mut s: Store, t: Ty) {
+    let at = t.id.to_u64()
+    if s.ty_flags[at] & SETTLED != 0 { return }
+    match s.types[at] {
+        .ConApp { args, .. } => for i in 0..args.len { s.settle(s.ty_at(args, i)) }
+        .App { fun, arg } => {
+            s.settle(fun)
+            s.settle(arg)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.settle(mult)
+            s.settle(arg)
+            s.settle(res)
+        }
+        .ForAll { body, .. } => s.settle(body)
+        _ => return
+    }
+    s.ty_flags[at] = s.ty_flags[at] | s.ty_node_flags(s.types[at])
+}
+
+priv fn Store.kept_tys(mut s: Store, l: Tys) -> Tys {
+    let base = s.stack.len()
+    let changed = false
+    for i in 0..l.len {
+        let new = s.kept_ty(s.ty_at(l, i))
+        if new != s.ty_at(l, i) { changed = true }
+        s.stack.push(new.id)
+    }
+    if !changed {
+        s.stack.truncate(base)
+        return l
+    }
+    s.pop_tys(base)
+}
+
+/// Whether the last zonking has been here, or finds nothing to do.
+@inline
+priv fn Store.is_finished(s: Store, t: Ty) -> bool {
+    let flags = s.ty_flags[t.id.to_u64()]
+    flags & DONE != 0 || flags & (PLAIN | STABLE) == PLAIN | STABLE
+}
+
+@inline
+priv fn Store.finish_ty(mut s: Store, t: Ty) { if !s.is_finished(t) { s.finish_new_ty(t) } }
+
+priv fn Store.finish_new_ty(mut s: Store, t: Ty) {
+    let at = t.id.to_u64()
+    let node = s.types[at]
+    // First the parts, and what a variable or a type constructor stands for.
+    match node {
+        // What nothing has looked at yet has only what an interface file says.
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => {}
+        .Var { v } => {
+            let value = s.finish_ty_var(v, t)
+            if value != t { s.types[at] = s.ty(value) }
+            s.ty_flags[at] = s.ty_node_flags(s.types[at]) | DONE
+            return
+        }
+        .App { fun, arg } => {
+            s.finish_ty(fun)
+            s.finish_ty(arg)
+        }
+        .ConApp { tc, args } => {
+            for i in args.from.to_u64()..args.from.to_u64() + args.len.to_u64() { s.finish_ty(s.ty_items[i]) }
+            let c = s.real_tycon(tc)
+            if c != tc {
+                s.types[at] = s.ty(s.mk_ty_con_app(c, args))
+                s.ty_flags[at] = s.ty_node_flags(s.types[at]) | DONE
+                return
+            }
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.finish_ty(mult)
+            s.finish_ty(arg)
+            s.finish_ty(res)
+        }
+        .ForAll { v, body, .. } => {
+            s.finish_ty(s.var_type(v))
+            s.finish_ty(body)
+        }
+        .Cast { ty, co } => {
+            s.finish_ty(ty)
+            s.finish_co(co)
+        }
+        .Coercion { co } => s.finish_co(co)
+    }
+    // Then the function that makes such a node.
+    let flags = s.ty_node_flags(node)
+    let new = if flags & STABLE != 0 { t } else { match node {
+        .App { fun, arg } => s.mk_app_ty(fun, arg)
+        .ConApp { tc, args } => s.mk_ty_con_app(tc, args)
+        .Cast { ty, co } => s.mk_cast_ty(ty, co)
+        _ => t
+    } }
+    if new != t {
+        s.types[at] = s.ty(new)
+        flags = s.ty_node_flags(s.types[at])
+    }
+    s.ty_flags[at] = flags | DONE
+}
+
+/// `zonkTyVarOcc`. `t` is the variable as a type.
+priv fn Store.finish_ty_var(mut s: Store, v: Var, t: Ty) -> Ty {
+    if s.var(v).sort is .Meta { meta } {
+        let m = meta.to_u64()
+        if s.metas[m].value.id == 0 {
+            s.finish_ty(s.var_type(v))
+            let kind = s.var_type(v)
+            let value = s.default_flexi(kind)
+            s.metas[m].value = value
+            // An error, unless nothing in the tree mentions the variable. That can't be told here, so GHC decides.
+            if s.metas[m].info is .Concrete { .. } && !(s.is_runtime_rep_ty(kind) || s.is_levity_ty(kind) || s.is_multiplicity_ty(kind)) { s.panic("ZonkerCannotDefaultConcrete") }
+        }
+        let value = s.metas[m].value
+        s.finish_ty(value)
+        return value
+    }
+    s.finish_ty(s.var_type(v))
+    t
+}
+
+/// `zonkTcTyConToTyCon`
+priv fn Store.real_tycon(mut s: Store, tc: TyCon) -> TyCon {
+    let d = s.tycons[tc.id.to_u64()]
+    if d.details is .Tc { .. } && s.thing_of(d.name) is .Some(.TyCon { tc: real }) { return real }
+    tc
+}
+
+priv fn Store.finish_cos(mut s: Store, l: Cos) { for i in 0..l.len { s.finish_co(s.co_at(l, i)) } }
+
+@inline
+priv fn Store.finish_co(mut s: Store, c: Co) {
+    let flags = s.co_flags[c.id.to_u64()]
+    if flags & DONE == 0 && flags & (PLAIN | STABLE) != PLAIN | STABLE { s.finish_new_co(c) }
+}
+
+priv fn Store.finish_new_co(mut s: Store, c: Co) {
+    let at = c.id.to_u64()
+    let node = s.cos[at]
+    match node {
+        .Missing | .Hole { .. } => {}
+        .Var { v } => s.finish_ty(s.var_type(v))
+        .Refl { ty } => s.finish_ty(ty)
+        .GRefl { ty, co, .. } => {
+            s.finish_ty(ty)
+            s.finish_co(co)
+        }
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => s.finish_cos(args)
+        .App { fun, arg } => {
+            s.finish_co(fun)
+            s.finish_co(arg)
+        }
+        .ForAll { v, kind_co, body } => {
+            s.finish_co(kind_co)
+            s.finish_ty(s.var_type(v))
+            s.finish_co(body)
+        }
+        .Fun { mult, arg, res, .. } => {
+            s.finish_co(mult)
+            s.finish_co(arg)
+            s.finish_co(res)
+        }
+        .Univ { prov, lhs, rhs, .. } => {
+            if prov is .Phantom { co } { s.finish_co(co) }
+            if prov is .ProofIrrel { co } { s.finish_co(co) }
+            s.finish_ty(lhs)
+            s.finish_ty(rhs)
+        }
+        .Trans { first, second } => {
+            s.finish_co(first)
+            s.finish_co(second)
+        }
+        .Inst { co, arg } => {
+            s.finish_co(co)
+            s.finish_co(arg)
+        }
+        .Sym { co } | .Sel { co, .. } | .LR { co, .. } | .Kind { co } | .Sub { co } => s.finish_co(co)
+    }
+    let flags = s.co_node_flags(node)
+    let new = s.remade_co(node, c, flags & STABLE != 0)
+    if new != c {
+        s.cos[at] = s.co(new)
+        flags = s.co_node_flags(s.cos[at])
+    }
+    s.co_flags[at] = flags | DONE
+}
+
+/// The coercion `c` made again by the functions that simplify, from parts that are finished. `stable`: they would give the node as it is.
+priv fn Store.remade_co(mut s: Store, node: CoNode, c: Co, stable: bool) -> Co {
+    match node {
+        .Missing | .Var { .. } | .Refl { .. } | .AxiomInst { .. } | .AxiomRule { .. } => return c
+        .Hole { hole } => {
+            // `zonkCoHole`
+            let value = s.hole_value(hole)
+            if value.id == 0 { return s.mk_co_var_co(s.holes[hole.to_u64()].var) }
+            s.finish_co(value)
+            return value
+        }
+        .TyConApp { role, tc, args } => {
+            let new = s.real_tycon(tc)
+            if new != tc { return s.mk_ty_con_app_co(role, new, args) }
+        }
+        _ => {}
+    }
+    if stable { return c }
+    match node {
+        .GRefl { role, ty, co } => s.mk_grefl_co(role, ty, co)
+        .TyConApp { role, tc, args } => s.mk_ty_con_app_co(role, tc, args)
+        .App { fun, arg } => s.mk_app_co(fun, arg)
+        .ForAll { v, kind_co, body } => s.mk_for_all_co(v, kind_co, body)
+        .Fun { role, afl, afr, mult, arg, res } => s.mk_fun_co2(role, afl, afr, mult, arg, res)
+        .Univ { prov, role, lhs, rhs } => s.mk_univ_co(prov, role, lhs, rhs)
+        .Sym { co } => s.mk_sym_co(co)
+        .Trans { first, second } => s.mk_trans_co(first, second)
+        .Sel { sel, co } => s.mk_sel_co(sel, co)
+        .LR { left, co } => s.mk_lr_co(left, co)
+        .Inst { co, arg } => s.mk_inst_co(co, arg)
+        .Kind { co } => s.mk_kind_co(co)
+        .Sub { co } => s.mk_sub_co(co)
+        _ => c
+    }
+}
+
+// ---- Evidence ----
+
+priv fn Store.finish_evidence(mut s: Store, from: ZonkMark) {
+    // `zonkCoreExpr`
+    for i in from.exprs..s.exprs.len() {
+        if s.exprs[i] is .Var { v } && s.is_co_var(v) {
+            let co = s.mk_co_var_co(v)
+            s.exprs[i] = .Coercion { co }
+        }
+    }
+    for i in from.binds..s.hs.ev_bind_nodes.len() { s.finish_ev_bind(i) }
+    for i in from.ev_binds..s.hs.ev_binds_nodes.len() {
+        if s.hs.ev_binds_nodes[i] is .Var { v } {
+            let binds = s.binds_of_var(v)
+            s.hs.ev_binds_nodes[i] = .Binds { binds }
+        }
+    }
+    // `zonkTcEvBinds_s`: all in one.
+    for i in from.abs_binds..s.hs.abs_binds_nodes.len() {
+        let l = s.hs.abs_binds_nodes[i].ev_binds
+        let base = s.hs.base()
+        for k in 0..l.len { if s.hs.ev_binds(s.hs.at(l, k)) is .Binds { binds } { s.hs.push_all(binds) } }
+        let all: Seq<EvBind> = s.hs.seq(base)
+        let one = s.hs.add_ev_binds(Span {}, .Binds { binds: all })
+        s.hs.abs_binds_nodes[i].ev_binds = s.hs.list([one][..])
+    }
+}
+
+/// `zonkEvBind`: a proof that a type equals itself needs no thought.
+priv fn Store.finish_ev_bind(mut s: Store, i: u64) {
+    let d = s.hs.ev_bind_nodes[i]
+    if s.eq_pred_tys_maybe(s.var_type(d.v)) is .Some((role, lhs, rhs)) && s.eq_type(lhs, rhs) {
+        let refl = s.mk_refl_co(role, lhs)
+        d.term = s.ev_coercion(refl)
+        s.hs.ev_bind_nodes[i] = d
+    }
+}
+
+/// `zonkEvBindsVar`
+priv fn Store.binds_of_var(mut s: Store, v: EvBindsVar) -> Seq<EvBind> {
+    let d = s.hs.ev_binds_var(v)
+    if d.only_cos { return Seq {} }
+    let base = s.hs.base()
+    for (_, id) in s.maps.dentries(d.binds) { s.hs.push(EvBind { id }) }
+    s.hs.seq(base)
+}

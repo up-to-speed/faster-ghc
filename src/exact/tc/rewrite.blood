@@ -1,0 +1,333 @@
+/// Rewriting types with the solver's inert equations, and reducing the type families in them.
+///
+/// Ported from GHC.Tc.Solver.Rewrite, without plugins.
+namespace fhc.exact.core
+
+/// `RewriteEnv`: which equations may be used, and the holes of the wanted ones that were. `depth` is `ctl_depth` of the location. `fixed`: nothing met so
+/// far depends on equations or can change later.
+struct RewriteEnv { loc: Loc, flavour: CtFlavour, rel: EqRel, depth: u32, rewriters: fhc.exact.Map64, fixed: bool = true }
+
+/// `rewrite`: the second result are the holes of the wanted equations that were used.
+pub fn Tc.rewrite(mut tc: Tc, ev: Ev, ty: Ty) -> (Redn, fhc.exact.Map64) fails { Stop } {
+    let r = tc.rewrite_env(ev, tc.ev_eq_rel(ev))
+    let redn = tc.rewrite_one(mut r, ty)?
+    (redn, r.rewriters)
+}
+
+/// `rewriteForErrors`: as if for a nominal equality.
+pub fn Tc.rewrite_for_errors(mut tc: Tc, ev: Ev, ty: Ty) -> (Redn, fhc.exact.Map64) fails { Stop } {
+    let r = tc.rewrite_env(ev, .NomEq)
+    let redn = tc.rewrite_one(mut r, ty)?
+    (if tc.ev_eq_rel(ev) is .NomEq { redn } else { tc.s.mk_sub_redn(redn) }, r.rewriters)
+}
+
+/// `rewriteArgsNom`: arguments of a type constructor.
+pub fn Tc.rewrite_args_nom(mut tc: Tc, ev: Ev, con: TyCon, tys: Tys) -> (Redns, fhc.exact.Map64) fails { Stop } {
+    let r = tc.rewrite_env(ev, tc.ev_eq_rel(ev))
+    let (redns, _) = tc.rewrite_args_tc(mut r, con, .None, tys)?
+    (redns, r.rewriters)
+}
+
+/// `rewriteType`
+pub fn Tc.rewrite_type(mut tc: Tc, loc: Loc, ty: Ty) -> Ty fails { Stop } {
+    let r = RewriteEnv { loc, flavour: .Given, rel: .NomEq, depth: tc.loc(loc).depth, rewriters: fhc.exact.Map64 {} }
+    tc.rewrite_one(mut r, ty)?.ty
+}
+
+priv fn Tc.rewrite_env(mut tc: Tc, ev: Ev, rel: EqRel) -> RewriteEnv {
+    let loc = tc.ev(ev).loc
+    RewriteEnv { loc, flavour: tc.ev_flavour(ev), rel, depth: tc.loc(loc).depth, rewriters: fhc.exact.Map64 {} }
+}
+
+priv fn RewriteEnv.role(r: RewriteEnv) -> Role { if r.rel is .NomEq { .Nominal } else { .Representational } }
+
+// ---- Arguments ----
+
+/// `rewrite_args_tc`: no roles means that all are nominal.
+priv fn Tc.rewrite_args_tc(mut tc: Tc, mut r: RewriteEnv, con: TyCon, roles: Option<Roles>, tys: Tys) -> (Redns, Co) fails { Stop } {
+    if roles.is_none() && !tc.s.has_named_binders(con) { return (tc.rewrite_args_fast(mut r, tys)?, Co {}) }
+    let binders: Vec<PiBinder> = []
+    let l = tc.s.tycon(con).binders
+    for i in 0..l.len {
+        let b = tc.s.binder_at(l, i)
+        if b.vis is .Anon {
+            binders.push(.Anon { ty: Scaled { mult: tc.s.wired.many_ty, ty: tc.s.var_type(b.v) }, af: .TT })
+        } else {
+            let flag: ForAllFlag = match b.vis { .Inferred => .Inferred, .Specified => .Specified, .Required | .Anon => .Required }
+            binders.push(.Named { v: b.v, flag })
+        }
+    }
+    let (more, inner) = tc.s.split_pi_tys(tc.s.tycon(con).res_kind)
+    for b in more { binders.push(b) }
+    tc.rewrite_args_slow(mut r, binders[..], inner, Scope {}, roles ?? .Nominal, tys)?
+}
+
+/// Whether the kind of a type constructor has a `forall` on its face.
+priv fn Store.has_named_binders(mut s: Store, con: TyCon) -> bool {
+    let l = s.tycon(con).binders
+    for i in 0..l.len { if !(s.binder_at(l, i).vis is .Anon) { return true } }
+    s.has_named_pi(s.tycon(con).res_kind)
+}
+
+priv fn Store.has_named_pi(mut s: Store, kind: Ty) -> bool {
+    let at = kind
+    while true {
+        match s.ty(at) {
+            .ForAll { .. } => return true
+            .Fun { res, .. } => at = res
+            _ => {
+                let view = s.core_view(at)
+                if view.id == 0 { return false }
+                at = view
+            }
+        }
+    }
+    false
+}
+
+/// `rewrite_args_fast`
+priv fn Tc.rewrite_args_fast(mut tc: Tc, mut r: RewriteEnv, tys: Tys) -> Redns fails { Stop } {
+    let out: Vec<Redn> = []
+    for i in 0..tys.len { out.push(tc.rewrite_one(mut r, tc.s.ty_at(tys, i))?) }
+    tc.s.unzip_redns(out)
+}
+
+/// `rewrite_args_slow`
+priv fn Tc.rewrite_args_slow(mut tc: Tc, mut r: RewriteEnv, binders: [PiBinder], inner: Ty, scope: Scope, roles: Roles, tys: Tys) -> (Redns, Co) fails { Stop } {
+    let rel = r.rel
+    let out: Vec<Redn> = []
+    for i in 0..tys.len {
+        let ty = tc.s.ty_at(tys, i)
+        match tc.s.roles_at(roles, i) {
+            .Nominal => {
+                r.rel = .NomEq
+                out.push(tc.rewrite_one(mut r, ty)?)
+            }
+            .Representational => {
+                r.rel = .ReprEq
+                out.push(tc.rewrite_one(mut r, ty)?)
+            }
+            .Phantom => {
+                if !tc.s.is_settled(ty) || !tc.s.is_closed(ty) { r.fixed = false }
+                out.push(tc.s.mk_refl_redn(.Phantom, tc.s.zonk_tc_type(ty)))
+            }
+        }
+    }
+    r.rel = rel
+    tc.s.simplify_args_worker(binders, inner, scope, roles, out)
+}
+
+/// `rewrite_vector`: arguments of something with the kind `ki`.
+priv fn Tc.rewrite_vector(mut tc: Tc, mut r: RewriteEnv, ki: Ty, roles: Roles, tys: Tys) -> (Redns, Co) fails { Stop } {
+    let nominal = r.rel is .NomEq
+    if nominal && !tc.s.has_named_pi(ki) { return (tc.rewrite_args_fast(mut r, tys)?, Co {}) }
+    let (binders, inner) = tc.s.split_pi_tys(ki)
+    tc.rewrite_args_slow(mut r, binders[..], inner, Scope.deep(ki, Tys {}), if nominal { .Nominal } else { roles }, tys)?
+}
+
+// ---- Types ----
+
+/// `rewrite_one`
+priv fn Tc.rewrite_one(mut tc: Tc, mut r: RewriteEnv, ty: Ty) -> Redn fails { Stop } {
+    if tc.s.known.rewritten(ty, r.rel) is .Some(redn) { return redn }
+    let around = r.fixed
+    let rel = r.rel
+    r.fixed = true
+    let redn = tc.rewrite_new(mut r, ty)?
+    if r.fixed { tc.s.known.note_rewritten(ty, rel, redn) }
+    r.fixed = r.fixed && around
+    redn
+}
+
+priv fn Tc.rewrite_new(mut tc: Tc, mut r: RewriteEnv, ty: Ty) -> Redn fails { Stop } {
+    let view = tc.s.rewriter_view(ty)
+    if view.id != 0 { return tc.rewrite_one(mut r, view)? }
+    match tc.s.ty(ty) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => tc.s.mk_refl_redn(r.role(), ty)
+        .Var { v } => tc.rewrite_ty_var(mut r, v)?
+        .App { .. } => tc.rewrite_app_tys(mut r, ty)?
+        .ConApp { tc: con, args } => {
+            if tc.s.is_type_family_tycon(con) { return tc.rewrite_fam_app(mut r, con, args)? }
+            tc.rewrite_ty_con_app(mut r, con, args)?
+        }
+        .Fun { af, mult, arg, res } => {
+            let arg_redn = tc.rewrite_one(mut r, arg)?
+            let res_redn = tc.rewrite_one(mut r, res)?
+            let arg_rep = tc.s.runtime_rep(arg_redn.ty)
+            let res_rep = tc.s.runtime_rep(res_redn.ty)
+            let rel = r.rel
+            r.rel = .NomEq
+            let mult_redn = tc.rewrite_one(mut r, mult)?
+            let arg_rep_redn = tc.rewrite_one(mut r, arg_rep)?
+            let res_rep_redn = tc.rewrite_one(mut r, res_rep)?
+            r.rel = rel
+            let role = r.role()
+            let type_con = tc.s.wired.type_
+            let arg_ki_co = tc.s.mk_ty_con_app_co(.Nominal, type_con, tc.s.add_cos([arg_rep_redn.co]))
+            let casted_arg = tc.s.mk_coherence_right_redn(role, arg_redn, arg_ki_co)
+            let res_ki_co = tc.s.mk_ty_con_app_co(.Nominal, type_con, tc.s.add_cos([res_rep_redn.co]))
+            let casted_res = tc.s.mk_coherence_right_redn(role, res_redn, res_ki_co)
+            tc.s.mk_fun_redn(role, af, mult_redn, casted_arg, casted_res)
+        }
+        .ForAll { .. } => {
+            let (binders, rho) = tc.s.split_for_alls(ty, .All)
+            let redn = tc.rewrite_one(mut r, rho)?
+            tc.s.mk_homo_for_all_redn(binders, redn)
+        }
+        .Cast { ty: inner, co } => {
+            r.fixed = false
+            let redn = tc.rewrite_one(mut r, inner)?
+            let cast = tc.s.zonk_co(co)
+            tc.s.mk_cast_redn1(r.role(), inner, cast, redn)
+        }
+        .Coercion { co } => {
+            r.fixed = false
+            let zonked = tc.s.zonk_co(co)
+            tc.s.mk_refl_co_redn(r.role(), zonked)
+        }
+    }
+}
+
+/// `rewrite_reduction`
+priv fn Tc.rewrite_reduction(mut tc: Tc, mut r: RewriteEnv, redn: Redn) -> Redn fails { Stop } {
+    r.depth += 1
+    let more = tc.rewrite_one(mut r, redn.ty)?
+    r.depth -= 1
+    tc.s.mk_trans_redn(redn.co, more)
+}
+
+/// `rewrite_app_tys`
+priv fn Tc.rewrite_app_tys(mut tc: Tc, mut r: RewriteEnv, ty: Ty) -> Redn fails { Stop } {
+    let args: Vec<Ty> = []
+    let at = ty
+    while tc.s.ty(at) is .App { fun, arg } {
+        args.push(arg)
+        at = fun
+    }
+    args.reverse()
+    let redn = tc.rewrite_one(mut r, at)?
+    tc.rewrite_app_ty_args(mut r, redn, tc.s.add_tys(args))?
+}
+
+/// `rewrite_app_ty_args`
+priv fn Tc.rewrite_app_ty_args(mut tc: Tc, mut r: RewriteEnv, f: Redn, args: Tys) -> Redn fails { Stop } {
+    if args.len == 0 { return f }
+    let kind = tc.s.type_kind(f.ty)
+    let het = Redn { co: Co {}, ty: Ty {} }
+    let kind_co = Co {}
+    match tc.s.tc_split_ty_con_app(f.ty) {
+        .Some((con, xis)) => {
+            let (redns, ki) = tc.rewrite_vector(mut r, kind, .After { tc: con, skip: xis.len }, args)?
+            kind_co = ki
+            let ty = tc.s.mk_ty_con_app(con, tc.s.append_tys(xis, redns.tys))
+            let co = if r.rel is .NomEq {
+                tc.s.mk_app_cos(f.co, redns.cos)
+            } else {
+                let base = tc.s.stack.len()
+                for i in 0..args.len { tc.s.stack.push(tc.s.mk_nom_refl_co(tc.s.ty_at(args, i)).id) }
+                let first = tc.s.mk_app_cos(f.co, tc.s.pop_cos(base))
+                for i in 0..xis.len { tc.s.stack.push(tc.s.mk_refl_co(tc.s.ty_con_role(.Representational, con, i), tc.s.ty_at(xis, i)).id) }
+                for i in 0..redns.cos.len { tc.s.stack.push(tc.s.co_at(redns.cos, i).id) }
+                let second = tc.s.mk_ty_con_app_co(.Representational, con, tc.s.pop_cos(base))
+                tc.s.mk_trans_co(first, second)
+            }
+            het = Redn { co, ty }
+        }
+        .None => {
+            let (redns, ki) = tc.rewrite_vector(mut r, kind, .Nominal, args)?
+            kind_co = ki
+            het = tc.s.mk_app_redns(f, redns)
+        }
+    }
+    tc.s.homogenise(r.role(), het, kind_co)
+}
+
+/// `homogeniseHetRedn`: `kind_co` goes from the kind of the type before to that of the type after.
+priv fn Store.homogenise(mut s: Store, role: Role, redn: Redn, kind_co: Co) -> Redn { s.mk_coherence_right_mredn(role, redn, s.mk_sym_mco(kind_co)) }
+
+/// `rewrite_ty_con_app`
+priv fn Tc.rewrite_ty_con_app(mut tc: Tc, mut r: RewriteEnv, con: TyCon, tys: Tys) -> Redn fails { Stop } {
+    if tc.s.tycons[con.id.to_u64()].details is .Unloaded | .Tc { .. } { r.fixed = false }
+    let role = r.role()
+    let roles: Option<Roles> = if role is .Nominal { .None } else { .Some(.Of { role, tc: con }) }
+    let (redns, kind_co) = tc.rewrite_args_tc(mut r, con, roles, tys)?
+    tc.s.homogenise(role, tc.s.mk_ty_con_app_redn(role, con, redns), kind_co)
+}
+
+// ---- Type families ----
+
+/// `rewrite_fam_app`
+priv fn Tc.rewrite_fam_app(mut tc: Tc, mut r: RewriteEnv, con: TyCon, tys: Tys) -> Redn fails { Stop } {
+    r.fixed = false
+    let arity = tc.s.tycon(con).arity
+    let redn = tc.rewrite_exact_fam_app(mut r, con, tys.take(arity))?
+    tc.rewrite_app_ty_args(mut r, redn, tys.drop(arity))?
+}
+
+/// `rewrite_exact_fam_app`
+priv fn Tc.rewrite_exact_fam_app(mut tc: Tc, mut r: RewriteEnv, con: TyCon, tys: Tys) -> Redn fails { Stop } {
+    tc.check_depth(r.loc, r.depth)?
+    // Step 1: as it is
+    if tc.try_to_reduce(r, con, tys) is .Some(redn) { return tc.finish_fam_app(mut r, con, tys, false, redn)? }
+    // Step 2: its arguments
+    let role = r.role()
+    let rel = r.rel
+    r.rel = .NomEq
+    let (redns, kind_co) = tc.rewrite_args_tc(mut r, con, .None, tys)?
+    r.rel = rel
+    let args_co = tc.s.mk_ty_con_app_co(role, con, redns.cos)
+    // Step 3: an inert equation
+    if tc.lookup_fam_app_inert(FlavourRole { flavour: r.flavour, rel }, con, redns.tys) is .Some((redn, inert)) {
+        let from: Role = if inert.rel is .NomEq { .Nominal } else { .Representational }
+        let down = tc.s.downgrade_redn(role, from, redn)
+        let whole = tc.s.homogenise(role, tc.s.mk_trans_redn(args_co, down), kind_co)
+        return tc.finish_fam_app(mut r, con, tys, inert.flavour is .Given, whole)?
+    }
+    // Step 4: with its new arguments
+    if tc.try_to_reduce(r, con, redns.tys) is .Some(redn) {
+        let whole = tc.s.homogenise(role, tc.s.mk_trans_redn(args_co, redn), kind_co)
+        return tc.finish_fam_app(mut r, con, tys, true, whole)?
+    }
+    let same = tc.s.mk_refl_redn(role, tc.s.mk_ty_con_app(con, redns.tys))
+    tc.s.homogenise(role, tc.s.mk_trans_redn(args_co, same), kind_co)
+}
+
+/// `finish`
+priv fn Tc.finish_fam_app(mut tc: Tc, mut r: RewriteEnv, con: TyCon, tys: Tys, use_cache: bool, redn: Redn) -> Redn fails { Stop } {
+    let last = tc.rewrite_reduction(mut r, redn)?
+    if use_cache && r.rel is .NomEq { tc.extend_fam_app_cache(con, tys, last) }
+    last
+}
+
+/// `try_to_reduce`
+priv fn Tc.try_to_reduce(mut tc: Tc, r: RewriteEnv, con: TyCon, tys: Tys) -> Option<Redn> {
+    let found = tc.lookup_fam_app_cache(con, tys)
+    if found.is_none() { found = tc.match_fam(con, tys) }
+    match found {
+        .Some(redn) => .Some(if r.rel is .NomEq { redn } else { tc.s.mk_sub_redn(redn) })
+        .None => .None
+    }
+}
+
+// ---- Type variables ----
+
+/// `rewriteTyVar`
+priv fn Tc.rewrite_ty_var(mut tc: Tc, mut r: RewriteEnv, tv: Var) -> Redn fails { Stop } {
+    r.fixed = false
+    // `rewrite_tyvar1`
+    let value = tc.s.filled_meta(tv)
+    if value.id != 0 { return tc.rewrite_reduction(mut r, tc.s.mk_refl_redn(r.role(), value))? }
+    // `rewrite_tyvar2`
+    let target = FlavourRole { flavour: r.flavour, rel: r.rel }
+    for c in tc.ct_items(tc.find_eq(.TyVar { tv })) {
+        let eq = tc.eq_ct(c)
+        let mine = FlavourRole { flavour: tc.ev_flavour(eq.ev), rel: eq.rel }
+        if !mine.can_rewrite(target) { continue }
+        if tc.ev(eq.ev).dest is .Hole { hole } { r.rewriters = tc.add_rewriter(r.rewriters, hole) }
+        let co = tc.ev_co(eq.ev)
+        if eq.rel is .NomEq && r.rel is .ReprEq { co = tc.s.mk_sub_co(co) }
+        return tc.rewrite_reduction(mut r, Redn { co, ty: eq.rhs })?
+    }
+    let new = tc.s.zonk_ty_co_var_kind(tv)
+    tc.s.mk_refl_redn(r.role(), tc.s.mk_ty_var_ty(new))
+}

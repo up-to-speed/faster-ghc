@@ -1,0 +1,738 @@
+/// Checking matches, guarded right-hand sides and statements.
+///
+/// GHC's checker of a statement takes the rest of the list, and what comes after it, as a function. Here `begin_stmts` checks a list, and
+/// `end_stmts` does what is left to do for its statements once the inside is done, the last one first (`pat.blood` does the same for patterns):
+///
+/// ```
+/// let mark = tc.stmt_mark()
+/// let (stmts, inner) = tc.begin_stmts(ctxt, .Do, stmts, res)?
+/// ..                                       // the variables of the statements are in scope; `inner` is the type to expect here
+/// tc.end_stmts(mark)?
+/// ```
+///
+/// Ported from GHC.Tc.Gen.Match.
+namespace fhc.exact.core
+
+// ---- Matches ----
+
+/// `mc_body`: what the right-hand sides are.
+@derive(Copy)
+pub enum MatchBody {
+    /// `tcBody`
+    Expr
+    /// `mc_body` of `tcCmdMatches`: commands of the arrow `arr` that take the arguments `stack`.
+    Cmd { arr: Ty, stack: Ty }
+}
+
+fn Tc.tc_match_body(mut tc: Tc, body: MatchBody, e: HsExpr, res: ExpType) -> HsExpr fails { Stop } {
+    match body {
+        .Expr => tc.tc_mono_expr(e, res)?
+        .Cmd { arr, stack } => tc.tc_cmd(arr, e, stack, tc.exp_type_to_type(res))?
+    }
+}
+
+/// `tcMatchesFun`: the equations of a function.
+pub fn Tc.tc_matches_fun(mut tc: Tc, fun: LId, matches: MatchGroup, res: ExpType) -> (Wrapper, MatchGroup) fails { Stop } {
+    tc.s.trace_tc("tcMatchesFun")
+    let alts = tc.s.hs.match_group(matches).alts
+    let strict: SrcStrict = .None
+    if alts.len == 1 && tc.s.hs.match_ctxt(tc.s.hs.match_(tc.s.hs.at(alts, 0)).ctxt) is .FunRhs { strict: x, .. } { strict = x }
+    tc.check_arg_counts(matches)?
+    let m = tc.begin_match_expected_fun_tys(.GenSig, tc.s.hs.match_group_arity(matches), res)
+    let usage = tc.begin_usage()
+    let new = tc.tc_matches(tc.match_ctxt_of(.FunRhs { fun, fixity: .Prefix, strict }), .Expr, m.args[..], m.res, matches)?
+    tc.end_scaling_usage(usage, tc.s.wired.many_ty)
+    (tc.end_match_expected_fun_tys(m), new)
+}
+
+/// `tcMatchesCase`
+pub fn Tc.tc_matches_case(mut tc: Tc, ctxt: MatchCtxt, body: MatchBody, scrut: Scaled, matches: MatchGroup, res: ExpType) -> MatchGroup fails { Stop } {
+    tc.tc_matches(ctxt, body, [ScaledExp { mult: scrut.mult, ty: scrut.ty.check() }], res, matches)?
+}
+
+/// `tcMatchLambda`
+pub fn Tc.tc_match_lambda(mut tc: Tc, ctxt: MatchCtxt, matches: MatchGroup, res: ExpType) -> (Wrapper, MatchGroup) fails { Stop } {
+    tc.check_arg_counts(matches)?
+    let n = if tc.s.hs.match_group(matches).alts.len == 0 { 1 } else { tc.s.hs.match_group_arity(matches) }
+    let m = tc.begin_match_expected_fun_tys(.GenSig, n, res)
+    let new = tc.tc_matches(ctxt, .Expr, m.args[..], m.res, matches)?
+    (tc.end_match_expected_fun_tys(m), new)
+}
+
+/// `tcMatches`
+pub fn Tc.tc_matches(mut tc: Tc, ctxt: MatchCtxt, body: MatchBody, tys: [ScaledExp], res: ExpType, matches: MatchGroup) -> MatchGroup fails { Stop } {
+    let d = tc.s.hs.match_group(matches)
+    let alts: Vec<Match> = []
+    let usages: Vec<UsageEnv> = []
+    for i in 0..d.alts.len {
+        let usage = tc.begin_usage()
+        alts.push(tc.tc_match(ctxt, body, tys, res, tc.s.hs.at(d.alts, i))?)
+        usages.push(tc.end_usage(usage))
+    }
+    let arg_tys: Vec<Scaled> = []
+    if d.alts.len == 0 {
+        tc.emit_binding_usage(UsageEnv.bottom_ue())
+        for t in tys { arg_tys.push(Scaled { mult: t.mult, ty: tc.exp_type_to_type(t.ty) }) }
+        let _ = tc.exp_type_to_type(res)
+    } else {
+        tc.emit_binding_usage(tc.s.sup_ues(usages[..]))
+        for t in tys { arg_tys.push(Scaled { mult: t.mult, ty: tc.read_exp_type(t.ty) }) }
+    }
+    let res_ty = tc.read_exp_type(res)
+    let new = MatchGroupData { alts: tc.s.hs.list(alts[..]), origin: d.origin, arg_tys: tc.s.hs.list(arg_tys[..]), res_ty }
+    tc.s.hs.add_match_group(tc.s.hs.match_group_span(matches), new)
+}
+
+/// `tcMatch`
+priv fn Tc.tc_match(mut tc: Tc, ctxt: MatchCtxt, body: MatchBody, tys: [ScaledExp], res: ExpType, x: Match) -> Match fails { Stop } {
+    let span = tc.s.hs.match__span(x)
+    let outer = tc.enter(span)
+    // The expression around a lambda has said it already.
+    if !(tc.s.hs.match_ctxt(ctxt) is .Lambda) { tc.push_ctxt(.Match { m: x }) }
+    let d = tc.s.hs.match_(x)
+    let mark = tc.pat_mark()
+    let pats = tc.begin_pats(ctxt, d.pats, tys)?
+    let rhs = tc.tc_grhss(ctxt, body, d.rhs, res)?
+    tc.end_pats(mark)
+    tc.leave(outer)
+    tc.s.hs.add_match(span, MatchData { ctxt, pats, rhs })
+}
+
+/// `tcGRHSsPat`: the right-hand side of a pattern binding.
+pub fn Tc.tc_grhss_pat(mut tc: Tc, rhs: Grhss, res: ExpType) -> Grhss fails { Stop } {
+    let usage = tc.begin_usage()
+    let new = tc.tc_grhss(tc.match_ctxt_of(.PatBindRhs), .Expr, rhs, res)?
+    tc.end_scaling_usage(usage, tc.s.wired.many_ty)
+    new
+}
+
+/// `tcGRHSs`
+priv fn Tc.tc_grhss(mut tc: Tc, ctxt: MatchCtxt, body: MatchBody, rhs: Grhss, res: ExpType) -> Grhss fails { Stop } {
+    let x = tc.begin_local_binds(rhs.binds)?
+    let alts: Vec<Grhs> = []
+    let usages: Vec<UsageEnv> = []
+    for i in 0..rhs.alts.len {
+        let usage = tc.begin_usage()
+        alts.push(tc.tc_grhs(ctxt, body, res, tc.s.hs.at(rhs.alts, i))?)
+        usages.push(tc.end_usage(usage))
+    }
+    let binds = tc.end_local_binds(x)
+    tc.emit_binding_usage(tc.s.sup_ues(usages[..]))
+    Grhss { alts: tc.s.hs.list(alts[..]), binds }
+}
+
+/// `tcGRHS`
+pub fn Tc.tc_grhs(mut tc: Tc, ctxt: MatchCtxt, body: MatchBody, res: ExpType, alt: Grhs) -> Grhs fails { Stop } {
+    let span = tc.s.hs.grhs_span(alt)
+    let outer = tc.enter(span)
+    let d = tc.s.hs.grhs(alt)
+    let mark = tc.stmt_mark()
+    let (guards, inner) = tc.begin_stmts(tc.s.hs.add_stmt_ctxt(Span {}, .PatGuard { ctxt }), .Guard, d.guards, res)?
+    let e = tc.tc_match_body(body, d.body, inner)?
+    tc.end_stmts(mark)?
+    tc.leave(outer)
+    tc.s.hs.add_grhs(span, GrhsData { guards, body: e })
+}
+
+/// `checkArgCounts`
+fn Tc.check_arg_counts(mut tc: Tc, matches: MatchGroup) fails { Stop } {
+    let alts = tc.s.hs.match_group(matches).alts
+    for i in 0..alts.len {
+        if tc.s.hs.match_(tc.s.hs.at(alts, i)).pats.len != tc.s.hs.match_(tc.s.hs.at(alts, 0)).pats.len { fail tc.err("TcRnMatchesHaveDiffNumArgs") }
+    }
+}
+
+// ---- Statements ----
+
+/// How the statements of a list are checked.
+@derive(Copy, Eq)
+pub enum StmtCheck {
+    /// `tcGuardStmt`
+    Guard
+    /// `tcLcStmt listTyCon`
+    ListComp
+    /// `tcMcStmt`
+    MonadComp
+    /// `tcDoStmt`
+    Do
+    /// `tcArrDoStmt`, for the arrow `arr`
+    Cmd { arr: Ty }
+}
+
+/// Where a list of statements begins, and the environment around it.
+@derive(Copy)
+pub struct StmtMark { at: u64, outer: Lcl }
+
+/// What is left to do for the statement `to` once its inside is done: `lcl` is the environment it was checked in, `inner` that of the inside.
+@derive(Copy)
+struct StmtEnd { lcl: Lcl, inner: Lcl, to: Stmt, what: StmtEndWhat }
+
+/// If a statement has an operator, that is the last of `Tc.syn_ops`; `usage` and `mult` are for the operator's argument that has the inside.
+@derive(Copy)
+enum StmtEndWhat {
+    /// `let`
+    Let { x: OpenBinds }
+    /// A pattern without an operator.
+    Pat { pats: PatMark }
+    /// A pattern with `>>=`; `old` is the pattern before checking.
+    Bind { pats: PatMark, usage: u32, mult: Ty, how: StmtCheck, old: HsPat, rhs_ty: Ty }
+    /// `>>`; `test_ty` is the type of the argument of a comprehension's `guard`.
+    Body { usage: u32, mult: Ty, rhs_ty: Ty, res_ty: Ty, test_ty: Ty }
+    /// Other statements whose operator has nothing but the inside left.
+    Op
+    /// `join`
+    Join { usage: u32, mult: Ty }
+}
+
+/// `tcDoStmts`
+pub fn Tc.tc_do_stmts(mut tc: Tc, flavour: DoFlavour, stmts: Seq<Stmt>, res: ExpType) -> HsExpr fails { Stop } {
+    let ctxt = tc.s.hs.add_stmt_ctxt(Span {}, .Do { flavour })
+    if flavour is .ListComp {
+        let (co, elt) = tc.match_expected_list_ty(tc.exp_type_to_type(res))
+        let new = tc.tc_stmts(ctxt, .ListComp, stmts, elt.check())?
+        return tc.s.mk_hs_wrap_co(co, tc.bare_expr(.Do { ty: tc.s.mk_list_ty(elt), flavour, stmts: new }))
+    }
+    if flavour is .Ghci { tc.s.panic("tcDoStmts") }
+    let new = tc.tc_stmts(ctxt, if flavour is .MonadComp { .MonadComp } else { .Do }, stmts, res)?
+    let ty = tc.read_exp_type(res)
+    tc.bare_expr(.Do { ty, flavour, stmts: new })
+}
+
+/// `tcStmts`
+pub fn Tc.tc_stmts(mut tc: Tc, ctxt: StmtCtxt, how: StmtCheck, stmts: Seq<Stmt>, res: ExpType) -> Seq<Stmt> fails { Stop } {
+    let mark = tc.stmt_mark()
+    let (new, _) = tc.begin_stmts(ctxt, how, stmts, res)?
+    tc.end_stmts(mark)?
+    new
+}
+
+pub fn Tc.stmt_mark(tc: Tc) -> StmtMark { StmtMark { at: tc.stmt_ends.len(), outer: tc.lcl } }
+
+/// `tcStmtsAndThen`: the statements, and the type to expect of what is inside of them.
+pub fn Tc.begin_stmts(mut tc: Tc, ctxt: StmtCtxt, how: StmtCheck, stmts: Seq<Stmt>, res: ExpType) -> (Seq<Stmt>, ExpType) fails { Stop } {
+    if stmts.len == 0 { return (stmts, res) }
+    let new: Vec<Stmt> = []
+    let ty = res
+    for i in 0..stmts.len {
+        let old = tc.s.hs.at(stmts, i)
+        let to = tc.s.hs.add_stmt(tc.s.hs.stmt_span(old), .Missing)
+        new.push(to)
+        let node = tc.s.hs.stmt(old)
+        if node is .Let { binds } {
+            let lcl = tc.lcl
+            let x = tc.begin_local_binds(binds)?
+            tc.stmt_ends.push(StmtEnd { lcl, inner: tc.lcl, to, what: .Let { x } })
+            continue
+        }
+        let around = tc.lcl.ctxt
+        if !(node is .Applicative { .. }) {
+            tc.at(tc.s.hs.stmt_span(old))
+            tc.push_ctxt(.Stmt { ctxt, stmt: old })
+        }
+        ty = match how {
+            .Guard => tc.begin_guard_stmt(ctxt, node, to, ty)?
+            .ListComp => tc.begin_lc_stmt(ctxt, node, to, ty)?
+            .MonadComp => tc.begin_mc_stmt(ctxt, node, to, ty)?
+            .Do => tc.begin_do_stmt(ctxt, node, to, ty)?
+            .Cmd { arr } => tc.begin_arr_do_stmt(arr, ctxt, node, to, ty)?
+        }
+        tc.lcl.ctxt = around
+    }
+    (tc.s.hs.list(new[..]), ty)
+}
+
+fn Tc.put_stmt(mut tc: Tc, to: Stmt, node: StmtNode) { tc.s.hs.stmt_nodes[to.id.to_u64()] = node }
+
+/// Remembers what is left to do for a statement; the environment now is that of its inside.
+priv fn Tc.end_stmt_later(mut tc: Tc, lcl: Lcl, to: Stmt, what: StmtEndWhat) { tc.stmt_ends.push(StmtEnd { lcl, inner: tc.lcl, to, what }) }
+
+/// Does what the statements since the mark have left, the last one first, and goes back to the environment around them.
+pub fn Tc.end_stmts(mut tc: Tc, mark: StmtMark) fails { Stop } {
+    while tc.stmt_ends.len() > mark.at {
+        let at = tc.stmt_ends.len() - 1
+        let x = tc.stmt_ends[at]
+        tc.stmt_ends.truncate(at)
+        tc.lcl = x.inner
+        match x.what {
+            .Let { x: binds } => tc.put_stmt(x.to, .Let { binds: tc.end_local_binds(binds) })
+            .Pat { pats } => tc.end_pats(pats)
+            .Bind { pats, usage, mult, how, old, rhs_ty } => {
+                tc.end_pats(pats)
+                tc.end_scaling_usage(usage, mult)
+                let op = tc.end_last_syntax_op()
+                tc.lcl = x.lcl
+                tc.has_fixed_runtime_rep_syntactic(.BindStmt, rhs_ty)
+                if tc.s.hs.stmt(x.to) is .Bind { pat, body, fail_, res_ty, res_mult, .. } {
+                    let orig = tc.add_origin(if how == .Do { CtOriginNode.DoPat { pat: old } } else { .MCompPat { pat: old } })
+                    let fail_op = tc.tc_monad_fail_op(orig, pat, fail_, res_ty)?
+                    tc.put_stmt(x.to, .Bind { pat, body, bind: op, fail_: fail_op, res_ty, res_mult })
+                }
+            }
+            .Body { usage, mult, rhs_ty, res_ty, test_ty } => {
+                tc.end_scaling_usage(usage, mult)
+                let op = tc.end_last_syntax_op()
+                tc.lcl = x.lcl
+                if test_ty.id != 0 { tc.has_fixed_runtime_rep_syntactic(.BodyStmtGuard, test_ty) }
+                tc.has_fixed_runtime_rep_syntactic(.BodyStmt { arg: 1 }, rhs_ty)
+                tc.has_fixed_runtime_rep_syntactic(.BodyStmt { arg: 2 }, res_ty)
+                if tc.s.hs.stmt(x.to) is .Body { ty, body, guard, .. } { tc.put_stmt(x.to, .Body { ty, body, then_: op, guard }) }
+            }
+            .Op => {
+                let op = tc.end_last_syntax_op()
+                match tc.s.hs.stmt(x.to) {
+                    .Par { ty, blocks, mzip, .. } => tc.put_stmt(x.to, .Par { ty, blocks, mzip, bind: op })
+                    .Rec { stmt } => {
+                        let d = tc.s.hs.rec_stmt(stmt)
+                        d.bind = op
+                        tc.s.hs.rec_stmt_nodes[stmt.id.to_u64()] = d
+                    }
+                    _ => tc.s.panic("tcStmtsAndThen")
+                }
+            }
+            .Join { usage, mult } => {
+                tc.end_scaling_usage(usage, mult)
+                let op = tc.end_last_syntax_op()
+                if tc.s.hs.stmt(x.to) is .Applicative { ty, args, .. } { tc.put_stmt(x.to, .Applicative { ty, args, join: op }) }
+            }
+        }
+        tc.lcl = x.lcl
+    }
+    tc.lcl = mark.outer
+}
+
+priv fn Tc.end_last_syntax_op(mut tc: Tc) -> SyntaxExpr {
+    let op = tc.syn_ops.pop() ?? SynOp { tys: [], mults: [], op: HsExpr {}, wrap: Wrapper {}, args: [], res_wrap: Wrapper {} }
+    tc.end_syntax_op(op)
+}
+
+/// `tcSyntaxOp` for an operator that has nothing inside.
+priv fn Tc.tc_syntax_op(mut tc: Tc, orig: CtOrigin, op: SyntaxExpr, args: [SynShape], res: ExpType) -> SyntaxExpr fails { Stop } {
+    let x = tc.begin_syntax_op(orig, op, args, .Type { ty: res })?
+    tc.end_syntax_op(x)
+}
+
+/// `p <- e` without an operator: what is left of it once `e` is checked. `mkTcBindStmt` puts a unit type where no operator needs one.
+fn Tc.begin_plain_bind(mut tc: Tc, ctxt: StmtCtxt, orig: CtOrigin, pat: HsPat, ty: Ty, body: HsExpr, to: Stmt) fails { Stop } {
+    let lcl = tc.lcl
+    let pats = tc.pat_mark()
+    let new = tc.begin_check_pat_o(tc.match_ctxt_of(.Stmt { stmt: ctxt }), orig, pat, Scaled { mult: tc.s.wired.many_ty, ty })?
+    tc.put_stmt(to, .Bind { pat: new, body, bind: SyntaxExpr {}, fail_: SyntaxExpr {}, res_ty: tc.s.unit_ty(), res_mult: tc.s.wired.many_ty })
+    tc.end_stmt_later(lcl, to, .Pat { pats })
+}
+
+/// `tcGuardStmt`
+priv fn Tc.begin_guard_stmt(mut tc: Tc, ctxt: StmtCtxt, node: StmtNode, to: Stmt, res: ExpType) -> ExpType fails { Stop } {
+    let usage = tc.begin_usage()
+    match node {
+        .Body { body, .. } => {
+            let new = tc.tc_mono_expr(body, tc.s.bool_ty().check())?
+            tc.end_scaling_usage(usage, tc.s.wired.many_ty)
+            tc.put_stmt(to, .Body { ty: tc.s.bool_ty(), body: new, then_: SyntaxExpr {}, guard: SyntaxExpr {} })
+        }
+        .Bind { pat, body, .. } => {
+            let (new, ty) = tc.tc_infer_rho_nc(body)?
+            tc.end_scaling_usage(usage, tc.s.wired.many_ty)
+            tc.has_fixed_runtime_rep_syntactic(.BindStmtGuard, ty)
+            tc.begin_plain_bind(ctxt, tc.expr_origin(body), pat, ty, new, to)?
+        }
+        _ => tc.s.panic("tcGuardStmt: unexpected Stmt")
+    }
+    res
+}
+
+/// `tcLcStmt listTyCon`
+priv fn Tc.begin_lc_stmt(mut tc: Tc, ctxt: StmtCtxt, node: StmtNode, to: Stmt, res: ExpType) -> ExpType fails { Stop } {
+    match node {
+        .Last { body, no_return, .. } => tc.put_stmt(to, .Last { body: tc.tc_mono_expr_nc(body, res)?, no_return, ret: SyntaxExpr {} })
+        .Bind { pat, body, .. } => {
+            let ty = tc.new_flexi_ty_var_ty(tc.s.wired.lifted_type_kind)
+            let new = tc.tc_mono_expr(body, tc.s.mk_list_ty(ty).check())?
+            tc.begin_plain_bind(ctxt, tc.add_origin(.Pat), pat, ty, new, to)?
+        }
+        .Body { body, .. } => {
+            let new = tc.tc_mono_expr(body, tc.s.bool_ty().check())?
+            tc.put_stmt(to, .Body { ty: tc.s.bool_ty(), body: new, then_: SyntaxExpr {}, guard: SyntaxExpr {} })
+        }
+        .Par { blocks, .. } => {
+            let rdr = tc.lcl.rdr
+            let new: Vec<ParStmtBlock> = []
+            let all: Vec<NameId> = []
+            for i in 0..blocks.len {
+                let b = tc.s.hs.par_stmt_block(tc.s.hs.at(blocks, i))
+                let (stmts, _) = tc.begin_stmts(ctxt, .ListComp, b.stmts, res)?
+                let names = tc.binder_names(b.binders)
+                let binders = tc.binder_ids(tc.tc_lookup_local_ids(names[..]))
+                new.push(tc.s.hs.add_par_stmt_block(Span {}, ParStmtBlockData { stmts, binders, ret: SyntaxExpr {} }))
+                tc.lcl.rdr = rdr
+                for n in names { all.push(n) }
+            }
+            tc.bind_local_names(all[..])
+            tc.put_stmt(to, .Par { ty: tc.s.unit_ty(), blocks: tc.s.hs.list(new[..]), mzip: tc.no_expr(), bind: SyntaxExpr {} })
+        }
+        .Trans { stmt } => {
+            let d = tc.s.hs.trans_stmt(stmt)
+            let mark = tc.stmt_mark()
+            let (stmts, _) = tc.begin_stmts(tc.s.hs.add_stmt_ctxt(Span {}, .Trans { ctxt }), .ListComp, d.stmts, res)?
+            let (by, by_ty) = if d.by.id == 0 { (HsExpr {}, Ty {}) } else { tc.tc_infer_rho(d.by)? }
+            let ids = tc.tc_lookup_local_ids(tc.trans_stmt_names(d.binders)[..])
+            tc.end_stmts(mark)?
+            let tup_ty = tc.s.mk_big_core_var_tup_ty(ids)
+            let alpha = tc.s.mk_template_ty_var(0, tc.s.wired.lifted_type_kind)
+            let a = tc.s.mk_ty_var_ty(alpha)
+            let arg_ty = tc.s.mk_list_ty(a)
+            let using_ty = tc.s.mk_vis_fun_ty_many(arg_ty, tc.s.mk_list_ty(if d.form == .ThenForm { a } else { arg_ty }))
+            if by.id != 0 { using_ty = tc.s.mk_vis_fun_ty_many(tc.s.mk_vis_fun_ty_many(a, by_ty), using_ty) }
+            let using = tc.tc_using(d.using, tc.s.mk_for_all_ty(alpha, .Inferred, using_ty), tup_ty)?
+            let list = tc.s.mk_ty_con_ty(tc.s.known_tycon(fhc.exact.builtin.LIST_TYCON_KEY))
+            let binders = tc.new_trans_binders(d.binders, ids, if d.form == .ThenForm { Ty {} } else { list })
+            let new = TransStmtData { ty: tc.s.unit_ty(), form: d.form, stmts, binders, using, by, ret: SyntaxExpr {}, bind: SyntaxExpr {}, fmap: tc.no_expr() }
+            tc.put_stmt(to, .Trans { stmt: tc.s.hs.add_trans_stmt(Span {}, new) })
+        }
+        _ => tc.s.panic("tcLcStmt: unexpected Stmt")
+    }
+    res
+}
+
+/// The names of statements' variables.
+fn Tc.binder_names(tc: Tc, l: Seq<IdP>) -> Vec<NameId> {
+    let all: Vec<NameId> = []
+    for i in 0..l.len { all.push(tc.s.hs.at(l, i).name()) }
+    all
+}
+
+priv fn Tc.binder_ids(mut tc: Tc, l: Vars) -> Seq<IdP> {
+    let all: Vec<IdP> = []
+    for i in 0..l.len { all.push(tc.s.var_at(l, i).idp()) }
+    tc.s.hs.list(all[..])
+}
+
+priv fn Tc.trans_stmt_names(tc: Tc, l: Seq<IdPair>) -> Vec<NameId> {
+    let all: Vec<NameId> = []
+    for i in 0..l.len { all.push(tc.s.hs.at(l, i).a.name()) }
+    all
+}
+
+/// `bindersMap'`: the variables of a `then` statement before and after it; `n` is what `group` puts around their types, or 0. The new ones come into
+/// scope.
+priv fn Tc.new_trans_binders(mut tc: Tc, old: Seq<IdPair>, ids: Vars, n: Ty) -> Seq<IdPair> {
+    let all: Vec<IdPair> = []
+    let base = tc.s.stack.len()
+    for i in 0..old.len {
+        let v = tc.s.var_at(ids, i)
+        let ty = tc.s.var(v).ty
+        if n.id != 0 { ty = tc.s.mk_app_ty(n, ty) }
+        let new = tc.mk_local_id(tc.s.hs.at(old, i).b.name(), tc.s.wired.many_ty, ty)
+        tc.s.stack.push(new.id)
+        all.push(IdPair { a: v.idp(), b: new.idp() })
+    }
+    tc.tc_extend_id_env(tc.s.pop_vars(base))
+    tc.s.hs.list(all[..])
+}
+
+/// `final_using`
+priv fn Tc.tc_using(mut tc: Tc, e: HsExpr, ty: Ty, tup_ty: Ty) -> HsExpr fails { Stop } {
+    let new = tc.tc_poly_expr(e, ty.check())?
+    tc.expr_at(tc.s.hs.expr_span(e), tc.s.mk_hs_wrap(tc.s.mk_wp_ty_apps(tc.s.add_tys([tup_ty])), new))
+}
+
+/// `tcMcStmt`
+priv fn Tc.begin_mc_stmt(mut tc: Tc, ctxt: StmtCtxt, node: StmtNode, to: Stmt, res: ExpType) -> ExpType fails { Stop } {
+    let orig = tc.add_origin(.MComp)
+    let lcl = tc.lcl
+    let lifted = tc.s.wired.lifted_type_kind
+    match node {
+        .Last { body, no_return, ret } => {
+            let op = tc.begin_syntax_op(orig, ret, [.Rho], .Type { ty: res })?
+            let usage = tc.begin_usage()
+            let new = tc.tc_mono_expr_nc(body, op.tys[0].check())?
+            tc.end_scaling_usage(usage, op.mults[0])
+            tc.put_stmt(to, .Last { body: new, no_return, ret: tc.end_syntax_op(op) })
+            res
+        }
+        .Bind { .. } => tc.begin_monad_bind(ctxt, .MonadComp, orig, node, to, res)?
+        .Body { body, then_, guard, .. } => {
+            let op = tc.begin_syntax_op(orig, then_, [.Rho, .Rho], .Type { ty: res })?
+            let rhs_ty = op.tys[0]
+            let res_ty = op.tys[1]
+            let rhs_usage = tc.begin_usage()
+            let cond = tc.begin_syntax_op(orig, guard, [.Any], .Type { ty: rhs_ty.check() })?
+            let test_ty = cond.tys[0]
+            let test_usage = tc.begin_usage()
+            let new = tc.tc_mono_expr(body, test_ty.check())?
+            tc.end_scaling_usage(test_usage, cond.mults[0])
+            let guard_op = tc.end_syntax_op(cond)
+            tc.end_scaling_usage(rhs_usage, op.mults[0])
+            tc.put_stmt(to, .Body { ty: rhs_ty, body: new, then_: SyntaxExpr {}, guard: guard_op })
+            let mult = op.mults[1]
+            tc.syn_ops.push(op)
+            let usage = tc.begin_usage()
+            tc.end_stmt_later(lcl, to, .Body { usage, mult, rhs_ty, res_ty, test_ty })
+            res_ty.check()
+        }
+        .Trans { stmt } => {
+            let d = tc.s.hs.trans_stmt(stmt)
+            let to_type = tc.s.mk_vis_fun_ty_many(lifted, lifted)
+            let m1 = tc.new_flexi_ty_var_ty(to_type)
+            let m2 = tc.new_flexi_ty_var_ty(to_type)
+            let tup_ty = tc.new_flexi_ty_var_ty(lifted)
+            let by_ty = tc.new_flexi_ty_var_ty(lifted)
+            let n = if d.form == .ThenForm { Ty {} } else { tc.new_flexi_ty_var_ty(to_type) }
+            let alpha = tc.s.mk_template_ty_var(0, lifted)
+            let a = tc.s.mk_ty_var_ty(alpha)
+            let (n_a, n_tup) = if n.id == 0 { (a, tup_ty) } else { (tc.s.mk_app_ty(n, a), tc.s.mk_app_ty(n, tup_ty)) }
+            let using_ty = tc.s.mk_vis_fun_ty_many(tc.s.mk_app_ty(m1, a), tc.s.mk_app_ty(m2, n_a))
+            if d.by.id != 0 { using_ty = tc.s.mk_vis_fun_ty_many(tc.s.mk_vis_fun_ty_many(a, by_ty), using_ty) }
+            let using_res_ty = tc.s.mk_app_ty(m2, n_tup)
+            let mark = tc.stmt_mark()
+            let trans = tc.s.hs.add_stmt_ctxt(Span {}, .Trans { ctxt })
+            let (stmts, inner) = tc.begin_stmts(trans, .MonadComp, d.stmts, tc.s.mk_app_ty(m1, tup_ty).check())?
+            let by = if d.by.id == 0 { HsExpr {} } else { tc.tc_mono_expr(d.by, by_ty.check())? }
+            let ids = tc.tc_lookup_local_ids(tc.trans_stmt_names(d.binders)[..])
+            let ret = tc.tc_syntax_op(orig, d.ret, [.Type { ty: tc.s.mk_big_core_var_tup_ty(ids).check() }], inner)?
+            tc.end_stmts(mark)?
+            let res_ty = tc.new_flexi_ty_var_ty(lifted)
+            let rest_ty = tc.s.mk_vis_fun_ty_many(n_tup, res_ty)
+            let bind = tc.tc_syntax_op(orig, d.bind, [.Type { ty: using_res_ty.check() }, .Type { ty: rest_ty.check() }], res)?
+            let fmap = if n.id == 0 { tc.no_expr() } else { HsExpr {} }
+            if n.id != 0 {
+                let beta = tc.s.mk_template_ty_var(1, lifted)
+                let b = tc.s.mk_ty_var_ty(beta)
+                let ty = tc.s.mk_vis_fun_ty_many(tc.s.mk_vis_fun_ty_many(a, b), tc.s.mk_vis_fun_ty_many(n_a, tc.s.mk_app_ty(n, b)))
+                fmap = tc.tc_poly_expr(d.fmap, tc.s.mk_for_all_ty(alpha, .Inferred, tc.s.mk_for_all_ty(beta, .Inferred, ty)).check())?
+            }
+            let using = tc.tc_using(d.using, tc.s.mk_for_all_ty(alpha, .Inferred, using_ty), tup_ty)?
+            let binders = tc.new_trans_binders(d.binders, ids, n)
+            let new = tc.s.hs.add_trans_stmt(Span {}, TransStmtData { ty: n_tup, form: d.form, stmts, binders, using, by, ret, bind, fmap })
+            tc.put_stmt(to, .Trans { stmt: new })
+            res_ty.check()
+        }
+        .Par { blocks, mzip, bind, .. } => {
+            let m = tc.new_flexi_ty_var_ty(tc.s.mk_vis_fun_ty_many(lifted, lifted))
+            let alpha = tc.s.mk_template_ty_var(0, lifted)
+            let beta = tc.s.mk_template_ty_var(1, lifted)
+            let a = tc.s.mk_ty_var_ty(alpha)
+            let b = tc.s.mk_ty_var_ty(beta)
+            let pair = tc.s.mk_app_ty(m, tc.s.mk_boxed_tuple_ty(tc.s.add_tys([a, b])))
+            let mzip_ty = tc.s.mk_vis_fun_ty_many(tc.s.mk_app_ty(m, a), tc.s.mk_vis_fun_ty_many(tc.s.mk_app_ty(m, b), pair))
+            let poly_ty = tc.s.mk_for_all_ty(alpha, .Inferred, tc.s.mk_for_all_ty(beta, .Inferred, mzip_ty))
+            let new_mzip = tc.tc_poly_expr(mzip, poly_ty.check())?
+            let tup_tys: Vec<Ty> = []
+            for i in 0..blocks.len {
+                let tys = tc.new_flexi_ty_var_tys(tc.s.hs.par_stmt_block(tc.s.hs.at(blocks, i)).binders.len, lifted)
+                tup_tys.push(tc.s.mk_big_core_tup_ty(tys))
+            }
+            let all_ty = tup_tys[tup_tys.len() - 1]
+            for i in 1..tup_tys.len() { all_ty = tc.s.mk_boxed_tuple_ty(tc.s.add_tys([tup_tys[tup_tys.len() - 1 - i], all_ty])) }
+            let op = tc.begin_syntax_op(orig, bind, [.Type { ty: tc.s.mk_app_ty(m, all_ty).check() }, .FunFrom { ty: all_ty }], .Type { ty: res })?
+            let res_ty = op.tys[0]
+            tc.syn_ops.push(op)
+            tc.end_stmt_later(lcl, to, .Op)
+            let new: Vec<ParStmtBlock> = []
+            for i in 0..blocks.len {
+                let x = tc.s.hs.par_stmt_block(tc.s.hs.at(blocks, i))
+                let (stmts, inner) = tc.begin_stmts(ctxt, .MonadComp, x.stmts, tc.s.mk_app_ty(m, tup_tys[i.to_u64()]).check())?
+                let ids = tc.tc_lookup_local_ids(tc.binder_names(x.binders)[..])
+                let ret = tc.tc_syntax_op(orig, x.ret, [.Type { ty: tc.s.mk_big_core_var_tup_ty(ids).check() }], inner)?
+                new.push(tc.s.hs.add_par_stmt_block(Span {}, ParStmtBlockData { stmts, binders: tc.binder_ids(ids), ret }))
+            }
+            tc.put_stmt(to, .Par { ty: res_ty, blocks: tc.s.hs.list(new[..]), mzip: new_mzip, bind: SyntaxExpr {} })
+            res_ty.check()
+        }
+        _ => {
+            tc.s.panic("tcMcStmt: unexpected Stmt")
+            res
+        }
+    }
+}
+
+/// `tcDoStmt`
+priv fn Tc.begin_do_stmt(mut tc: Tc, ctxt: StmtCtxt, node: StmtNode, to: Stmt, res: ExpType) -> ExpType fails { Stop } {
+    let orig = tc.add_origin(.Do)
+    let lcl = tc.lcl
+    match node {
+        .Last { body, no_return, .. } => {
+            tc.put_stmt(to, .Last { body: tc.tc_mono_expr_nc(body, res)?, no_return, ret: SyntaxExpr {} })
+            res
+        }
+        .Bind { .. } => tc.begin_monad_bind(ctxt, .Do, orig, node, to, res)?
+        .Body { body, then_, .. } => {
+            let op = tc.begin_syntax_op(orig, then_, [.Rho, .Rho], .Type { ty: res })?
+            let rhs_ty = op.tys[0]
+            let res_ty = op.tys[1]
+            let rhs_usage = tc.begin_usage()
+            let new = tc.tc_mono_expr_nc(body, rhs_ty.check())?
+            tc.end_scaling_usage(rhs_usage, op.mults[0])
+            tc.put_stmt(to, .Body { ty: rhs_ty, body: new, then_: SyntaxExpr {}, guard: SyntaxExpr {} })
+            let mult = op.mults[1]
+            tc.syn_ops.push(op)
+            let usage = tc.begin_usage()
+            tc.end_stmt_later(lcl, to, .Body { usage, mult, rhs_ty, res_ty, test_ty: Ty {} })
+            res_ty.check()
+        }
+        .Applicative { args, join, .. } => {
+            let ty = res
+            if join.id != 0 {
+                let op = tc.begin_syntax_op(orig, join, [.Rho], .Type { ty: res })?
+                ty = op.tys[0].check()
+                let mult = op.mults[0]
+                tc.syn_ops.push(op)
+                let usage = tc.begin_usage()
+                tc.end_stmt_later(lcl, to, .Join { usage, mult })
+            }
+            let (new, body_ty) = tc.tc_applicative_stmts(ctxt, orig, args, ty)?
+            tc.put_stmt(to, .Applicative { ty: body_ty, args: new, join: SyntaxExpr {} })
+            body_ty.check()
+        }
+        .Rec { stmt } => {
+            let d = tc.s.hs.rec_stmt(stmt)
+            let names = tc.binder_names(d.rec_ids)
+            let later = tc.binder_names(d.later_ids)
+            for n in later { if !names.contains(n) { names.push(n) } }
+            let tys = tc.new_flexi_ty_var_tys(names.len().to_u32(), tc.s.wired.lifted_type_kind)
+            let base = tc.s.stack.len()
+            for i in 0..tys.len { tc.s.stack.push(tc.mk_local_id(names[i.to_u64()], tc.s.wired.many_ty, tc.s.ty_at(tys, i)).id) }
+            let ids = tc.s.pop_vars(base)
+            let tup_ty = tc.s.mk_big_core_tup_ty(tys)
+            tc.tc_extend_id_env(ids)
+            let stmts_exp = tc.new_infer_exp_type()
+            let mark = tc.stmt_mark()
+            let (stmts, inner) = tc.begin_stmts(ctxt, .Do, d.stmts, stmts_exp)?
+            let rets: Vec<HsExpr> = []
+            for i in 0..tys.len { rets.push(tc.tc_check_id(names[i.to_u64()], tc.s.ty_at(tys, i).check())?) }
+            let ret = tc.tc_syntax_op(orig, d.ret, [.Type { ty: tup_ty.check() }], inner)?
+            tc.end_stmts(mark)?
+            let stmts_ty = tc.read_exp_type(stmts_exp)
+            let mfix_exp = tc.new_infer_exp_type()
+            let mfix = tc.tc_syntax_op(orig, d.mfix, [.Type { ty: tc.s.mk_vis_fun_ty_many(tup_ty, stmts_ty).check() }], mfix_exp)?
+            let mfix_ty = tc.read_exp_type(mfix_exp)
+            let op = tc.begin_syntax_op(orig, d.bind, [.Type { ty: mfix_ty.check() }, .FunFrom { ty: tup_ty }], .Type { ty: res })?
+            let res_ty = op.tys[0]
+            tc.syn_ops.push(op)
+            let later_ids = tc.binder_ids(tc.tc_lookup_local_ids(later[..]))
+            let rec_ids = tc.binder_ids(ids.take(d.rec_ids.len))
+            let new = RecStmtData {
+                stmts, later_ids, rec_ids, bind: SyntaxExpr {}, ret, mfix, bind_ty: res_ty, later_rets: Seq {}, rec_rets: tc.s.hs.list(rets[..]), ret_ty: stmts_ty
+            }
+            tc.put_stmt(to, .Rec { stmt: tc.s.hs.add_rec_stmt(Span {}, new) })
+            tc.end_stmt_later(lcl, to, .Op)
+            res_ty.check()
+        }
+        _ => {
+            tc.s.panic("tcDoStmt: unexpected Stmt")
+            res
+        }
+    }
+}
+
+/// `p <- e` in a `do` block or a monad comprehension.
+priv fn Tc.begin_monad_bind(mut tc: Tc, ctxt: StmtCtxt, how: StmtCheck, orig: CtOrigin, node: StmtNode, to: Stmt, res: ExpType) -> ExpType fails { Stop } {
+    let lcl = tc.lcl
+    let (pat, body, bind, fail_) = match node { .Bind { pat, body, bind, fail_, .. } => (pat, body, bind, fail_), _ => return res }
+    let op = tc.begin_syntax_op(orig, bind, [.Rho, .FunAny], .Type { ty: res })?
+    let rhs_ty = op.tys[0]
+    let pat_ty = op.tys[1]
+    let res_ty = op.tys[2]
+    let rhs_mult = op.mults[0]
+    let fun_mult = op.mults[1]
+    let pat_mult = op.mults[2]
+    tc.syn_ops.push(op)
+    let rhs_usage = tc.begin_usage()
+    let new_body = tc.tc_mono_expr_nc(body, rhs_ty.check())?
+    tc.end_scaling_usage(rhs_usage, rhs_mult)
+    let usage = tc.begin_usage()
+    let pats = tc.pat_mark()
+    let new = tc.begin_check_pat(tc.match_ctxt_of(.Stmt { stmt: ctxt }), pat, Scaled { mult: pat_mult, ty: pat_ty })?
+    // `end_stmts` checks `fail_`.
+    tc.put_stmt(to, .Bind { pat: new, body: new_body, bind: SyntaxExpr {}, fail_, res_ty, res_mult: pat_mult })
+    tc.end_stmt_later(lcl, to, .Bind { pats, usage, mult: fun_mult, how, old: pat, rhs_ty })
+    res_ty.check()
+}
+
+/// `tcMonadFailOp`, for the pattern after checking.
+priv fn Tc.tc_monad_fail_op(mut tc: Tc, orig: CtOrigin, pat: HsPat, op: SyntaxExpr, res_ty: Ty) -> SyntaxExpr fails { Stop } {
+    if op.id == 0 || tc.is_irrefutable_tc_pat(tc.xopt(.Strict), pat) { return SyntaxExpr {} }
+    tc.tc_syntax_op(orig, op, [.Type { ty: tc.s.string_ty().check() }], res_ty.check())?
+}
+
+/// `isIrrefutableHsPat` for a typechecked pattern.
+pub fn Tc.is_irrefutable_tc_pat(mut tc: Tc, is_strict: bool, pat: HsPat) -> bool {
+    match tc.s.hs.pat(pat) {
+        .Wild { .. } | .Var { .. } => true
+        .Lazy { pat } => !is_strict || tc.is_irrefutable_tc_pat(false, pat)
+        .Bang { pat } | .Par { pat } | .As { pat, .. } | .View { pat, .. } | .Sig { pat, .. } | .Co { pat, .. } => tc.is_irrefutable_tc_pat(is_strict, pat)
+        .Expanded { expanded, .. } => tc.is_irrefutable_tc_pat(is_strict, expanded)
+        .Tuple { pats, .. } => tc.are_irrefutable(is_strict, pats)
+        .Con { con, args, .. } => {
+            let c = match con.id.con_like() { .Data { con: c } => c, .PatSyn { .. } => return false }
+            if tc.s.tycon_single_data_con(tc.s.datacon_header(c).rep_tycon).id == 0 { return false }
+            match args {
+                .Prefix { pats, .. } => tc.are_irrefutable(is_strict, pats)
+                .Infix { left, right } => tc.is_irrefutable_tc_pat(is_strict, left) && tc.is_irrefutable_tc_pat(is_strict, right)
+                .Rec { fields } => {
+                    let l = tc.s.hs.record_pats(fields).fields
+                    for i in 0..l.len { if !tc.is_irrefutable_tc_pat(is_strict, tc.s.hs.record_pat(tc.s.hs.at(l, i)).pat) { return false } }
+                    true
+                }
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn Tc.are_irrefutable(mut tc: Tc, is_strict: bool, pats: Seq<HsPat>) -> bool {
+    for i in 0..pats.len { if !tc.is_irrefutable_tc_pat(is_strict, tc.s.hs.at(pats, i)) { return false } }
+    true
+}
+
+/// `tcApplicativeStmts`: the arguments, and the type of what is inside.
+priv fn Tc.tc_applicative_stmts(mut tc: Tc, ctxt: StmtCtxt, orig: CtOrigin, args: Seq<ApplicativeArg>, res: ExpType) -> (Seq<ApplicativeArg>, Ty) fails { Stop } {
+    let lifted = tc.s.wired.lifted_type_kind
+    let body_ty = tc.new_flexi_ty_var_ty(lifted)
+    let results: Vec<ExpType> = []
+    for i in 1..args.len { results.push(tc.new_infer_exp_type()) }
+    results.push(res)
+    let exp_tys = tc.new_flexi_ty_var_tys(args.len, lifted)
+    let pat_tys = tc.new_flexi_ty_var_tys(args.len, lifted)
+    // `goOps`
+    let left = tc.s.mk_vis_fun_tys_many(pat_tys, body_ty)
+    let ops: Vec<SyntaxExpr> = []
+    for i in 0..args.len {
+        let to = results[i.to_u64()]
+        let op = tc.s.hs.applicative_arg(tc.s.hs.at(args, i)).op
+        ops.push(tc.tc_syntax_op(orig, op, [.Type { ty: left.check() }, .Type { ty: tc.s.ty_at(exp_tys, i).check() }], to)?)
+        left = tc.read_exp_type(to)
+    }
+    let new: Vec<ApplicativeArg> = []
+    let vars: Vec<Var> = []
+    for i in 0..args.len {
+        let d = tc.s.hs.applicative_arg(tc.s.hs.at(args, i))
+        let pat_ty = Scaled { mult: tc.s.wired.many_ty, ty: tc.s.ty_at(pat_tys, i) }
+        let exp_ty = tc.s.ty_at(exp_tys, i).check()
+        let old = d.pat
+        if d.e.id != 0 {
+            let outer = tc.enter(tc.combine_spans(tc.s.hs.pat_span(d.pat), tc.s.hs.expr_span(d.e)))
+            tc.push_ctxt(.BindStmt { ctxt, pat: old, e: d.e })
+            d.e = tc.tc_mono_expr_nc(d.e, exp_ty)?
+            let mark = tc.pat_mark()
+            d.pat = tc.begin_check_pat(tc.match_ctxt_of(.Stmt { stmt: ctxt }), d.pat, pat_ty)?
+            tc.end_pats(mark)
+            d.fail_ = tc.tc_monad_fail_op(tc.add_origin(.DoPat { pat: old }), d.pat, d.fail_, body_ty)?
+            tc.leave(outer)
+        } else {
+            let inner_ctxt = tc.s.hs.add_stmt_ctxt(Span {}, .Do { flavour: d.flavour })
+            let mark = tc.stmt_mark()
+            let (stmts, inner) = tc.begin_stmts(inner_ctxt, .Do, d.stmts, exp_ty)?
+            d.stmts = stmts
+            d.last = tc.tc_expr(d.last, inner)?
+            let pats = tc.pat_mark()
+            d.pat = tc.begin_check_pat(tc.match_ctxt_of(.Stmt { stmt: inner_ctxt }), d.pat, pat_ty)?
+            tc.end_pats(pats)
+            tc.end_stmts(mark)?
+        }
+        d.op = ops[i.to_u64()]
+        tc.s.hs.collect_pat_vars(d.pat, mut vars)
+        new.push(tc.s.hs.add_applicative_arg(Span {}, d))
+    }
+    tc.tc_extend_id_env(tc.s.add_vars(vars[..]))
+    (tc.s.hs.list(new[..]), body_ty)
+}

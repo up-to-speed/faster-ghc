@@ -1,0 +1,419 @@
+/// Expressions, and the bindings in them.
+///
+/// Ported from GHC.HsToCore.Expr; `do` blocks are in do.blood.
+namespace fhc.exact.core
+
+// ---- Local bindings ----
+
+/// `dsLocalBinds`
+pub fn Tc.ds_local_binds(mut tc: Tc, binds: HsLocalBinds, body: Expr) -> Expr fails { Stop } {
+    match tc.s.hs.local_binds(binds) {
+        .Val { binds: l } => {
+            let groups = match tc.s.hs.val_binds(l) { .Groups { groups, .. } => groups, _ => fail tc.err("dsValBinds ValBindsIn") }
+            let outer = tc.enter(tc.span_hs_local_binds(binds))
+            // `dsValBinds`
+            let e = body
+            for i in 0..groups.len { e = tc.ds_val_bind(tc.s.hs.at(groups, groups.len - 1 - i), e)? }
+            tc.leave(outer)
+            e
+        }
+        .Ip { ev_binds, binds } => {
+            // `dsIPBinds`
+            let outer = tc.ds.unspecables
+            let l = tc.ds_tc_ev_binds(ev_binds)?
+            let e = tc.s.mk_core_lets(l, body)
+            for i in 0..binds.len {
+                let b = tc.s.hs.ip_bind(tc.s.hs.at(binds, binds.len - 1 - i))
+                let rhs = tc.ds_expr(b.e)?
+                e = tc.s.mk_let(tc.s.non_rec(b.v, rhs), e)
+            }
+            tc.ds.unspecables = outer
+            e
+        }
+        .Missing => body
+    }
+}
+
+/// `ds_val_bind`
+priv fn Tc.ds_val_bind(mut tc: Tc, group: BindGroup, body: Expr) -> Expr fails { Stop } {
+    let d = tc.s.hs.bind_group(group)
+    if tc.s.is_unlifted_hs_binds(d.binds) {
+        if d.recursive is .Recursive || d.binds.len != 1 { fail tc.err("DsRecBindsNotAllowedForUnliftedTys") }
+        let bind = tc.s.hs.at(d.binds, 0)
+        let outer = tc.enter(tc.s.hs.bind_span(bind))
+        if tc.s.hs.bind(bind) is .Abs { binds } {
+            let a = tc.s.hs.abs_binds(binds)
+            if a.tvs.len + a.ev_vars.len > 0 { fail tc.err("DsCannotMixPolyAndUnliftedBindings") }
+        }
+        if tc.s.hs.looks_lazy_pat_bind(bind) { tc.warn_of("unbanged-strict-patterns", tc.lcl.span, .UnbangedStrictPatterns { bind }) }
+        let e = tc.ds_unlifted_bind(bind, body)?
+        tc.leave(outer)
+        return e
+    }
+    let (force, pairs) = tc.ds_l_hs_binds(d.binds)?
+    if pairs.len() == 0 { return body }
+    let e = body
+    // `seqVar`
+    for i in 0..force.len() {
+        let v = force[force.len() - 1 - i]
+        e = tc.s.mk_default_case(tc.s.mk_var(v), v, e)
+    }
+    // It is a `Rec` even if nothing is recursive: the bindings may be in any order.
+    tc.s.mk_let(tc.s.rec(pairs), e)
+}
+
+/// `dsUnliftedBind`: a binding of something unlifted, which is a case.
+priv fn Tc.ds_unlifted_bind(mut tc: Tc, bind: HsBind, body: Expr) -> Expr fails { Stop } {
+    match tc.s.hs.bind(bind) {
+        .Abs { binds } => {
+            let a = tc.s.hs.abs_binds(binds)
+            if a.tvs.len + a.ev_vars.len > 0 { fail tc.err("dsLet: unlifted") }
+            let e = body
+            for i in 0..a.exports.len {
+                let x = tc.s.hs.abs_export(tc.s.hs.at(a.exports, a.exports.len - 1 - i))
+                e = tc.s.bind_non_rec(x.poly, tc.s.mk_var(x.mono), e)
+            }
+            for i in 0..a.binds.len { e = tc.ds_unlifted_bind(tc.s.hs.at(a.binds, i), e)? }
+            let outer = tc.ds.unspecables
+            let l = tc.ds_tc_ev_binds_s(a.ev_binds)?
+            tc.ds.unspecables = outer
+            tc.s.mk_core_lets(l, e)
+        }
+        .Fun { fun, matches, wrap, scc, .. } => {
+            let v = fun.id.var_()
+            let (args, rhs) = tc.match_wrapper(tc.fun_rhs_ctxt(fun), [], matches)?
+            if args.len != 0 { fail tc.err("dsUnliftedBind") }
+            let outer = tc.ds.unspecables
+            let w = tc.ds_hs_wrapper(wrap)?
+            tc.ds.unspecables = outer
+            tc.s.bind_non_rec(v, tc.ds_wrap(w, tc.s.mk_opt_tick_box(scc, rhs)), body)
+        }
+        .Pat { lhs, rhs, ty, .. } => {
+            let e = tc.ds_guarded(rhs, ty)?
+            let result = tc.cant_fail_match_result(body)
+            let eqn = Eqn { pats: tc.cons_pat(lhs, PatList {}), generated: false, rhs: result }
+            let v = tc.select_match_var(tc.s.wired.many_ty, lhs)
+            let ctxt = tc.s.hs.add_match_ctxt(Span {}, .PatBindRhs)
+            let matched = tc.match_equations(ctxt, tc.s.add_vars([v]), [eqn], tc.s.expr_type(body))?
+            tc.s.bind_non_rec(v, e, matched)
+        }
+        _ => fail tc.err("dsLet: unlifted")
+    }
+}
+
+/// `mkPrefixFunRhs`
+pub fn Tc.fun_rhs_ctxt(mut tc: Tc, fun: LId) -> MatchCtxt { tc.s.hs.add_match_ctxt(Span {}, .FunRhs { fun, fixity: .Prefix, strict: .None }) }
+
+// ---- Expressions ----
+
+/// `dsLExpr`: an expression, at its place if it has one. For `dsExpr` too: what has no place in GHC's tree has none here.
+pub fn Tc.ds_expr(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
+    let span = tc.s.hs.expr_span(e)
+    if span.id == 0 { return tc.ds_expr_here(e)? }
+    let outer = tc.enter(span)
+    let r = tc.ds_expr_here(e)?
+    tc.leave(outer)
+    r
+}
+
+/// `dsExpr . unLoc`: an expression without looking at its place.
+pub fn Tc.ds_expr_here(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
+    match tc.s.hs.expr(e) {
+        .Var { v } => tc.s.var_to_core_expr(tc.s.looked_up_id(v.id))
+        .RecSel { field } => tc.s.var_to_core_expr(field.sel.var_())
+        .UnboundVar { hole, .. } => {
+            let term = tc.s.hs.hole_expr(hole).term
+            if term.id == 0 { fail tc.err("unfilled unbound-variable evidence") }
+            tc.ds_ev_term(term)?
+        }
+        .Par { e } | .WithSig { e, .. } => tc.ds_expr(e)?
+        .Expanded { expanded, .. } => tc.ds_expr(expanded)?
+        .Wrap { .. } | .AppType { .. } => tc.ds_hs_wrapped(e)?
+        .ConLike { con, tvs, tys } => tc.ds_con_like(con.con_like(), tvs, tys)?
+        .Lit { lit } => {
+            tc.warn_about_overflowed_lit(lit)
+            tc.ds_lit(lit)?
+        }
+        .OverLit { lit } => {
+            tc.warn_about_overflowed_over_lit(lit, false)
+            tc.ds_over_lit(lit)?
+        }
+        .App { fun, arg } => {
+            let f = tc.ds_expr(fun)?
+            let x = tc.ds_expr(arg)?
+            tc.mk_core_app_ds(f, x)
+        }
+        .NegApp { e: inner, neg } => {
+            let x = tc.ds_negated(inner)?
+            tc.ds_syntax_expr(neg, [x])?
+        }
+        .Lam { matches } => {
+            let (vars, body) = tc.match_wrapper(tc.s.hs.add_match_ctxt(Span {}, .Lambda), [], matches)?
+            tc.s.mk_lams(vars, body)
+        }
+        .LamCase { variant, matches } => {
+            let (vars, body) = tc.match_wrapper(tc.s.hs.add_match_ctxt(Span {}, .LamCase { variant }), [], matches)?
+            tc.s.mk_lams(vars, body)
+        }
+        .Tuple { args, boxed } => tc.ds_tuple(args, boxed)?
+        .Sum { tys, alt, e, .. } => {
+            let x = tc.ds_expr(e)?
+            tc.s.mk_core_unboxed_sum(alt, tys, x)
+        }
+        .Case { ctxt, scrut, matches } => {
+            let x = tc.ds_expr(scrut)?
+            let (vars, body) = tc.match_wrapper(ctxt, [scrut], matches)?
+            tc.s.bind_non_rec(tc.s.var_at(vars, 0), x, body)
+        }
+        .Let { binds, body } => {
+            let x = tc.ds_expr(body)?
+            tc.ds_local_binds(binds, x)?
+        }
+        .Do { ty, flavour, stmts } => match flavour {
+            .ListComp => tc.ds_list_comp(stmts, ty)?
+            .MonadComp => tc.ds_mc_stmts(stmts)?
+            _ => tc.ds_do(flavour, stmts)?
+        }
+        .If { cond, then_, else_ } => {
+            let c = tc.ds_expr(cond)?
+            let t = tc.ds_expr(then_)?
+            let f = tc.ds_expr(else_)?
+            tc.s.mk_if_then_else(c, t, f)
+        }
+        .MultiIf { ty, alts } => {
+            if alts.len == 0 { return tc.mk_error_app_ds(fhc.exact.builtin.NON_EXHAUSTIVE_GUARDS_ERROR_ID_KEY, ty, b"multi-way if") }
+            let ctxt = tc.s.hs.add_match_ctxt(Span {}, .If)
+            let rhs = Grhss { alts, binds: HsLocalBinds {} }
+            let known = tc.pmc_grhss(ctxt, rhs)?
+            let r = tc.ds_grhss(ctxt, rhs, ty, known)?
+            let error = tc.mk_error_app_ds(fhc.exact.builtin.NON_EXHAUSTIVE_GUARDS_ERROR_ID_KEY, ty, b"multi-way if")
+            tc.extract_match_result(r, error)?
+        }
+        .List { ty, items } => tc.ds_explicit_list(ty, items)?
+        .ArithSeq { from_expr, list_op, info } => {
+            let x = tc.ds_arith_seq(from_expr, info)?
+            if list_op.id == 0 { x } else { tc.ds_syntax_expr(list_op, [x])? }
+        }
+        .Static { ty, e, .. } => tc.ds_static(ty, e)?
+        .RecordCon { con_expr, con, fields } => tc.ds_record_con(con_expr, con.id.con_like(), fields)?
+        // Cost centres are for profiling only.
+        .Scc { e, .. } => tc.ds_expr(e)?
+        .Proc { pat, cmd } => tc.ds_proc_expr(pat, cmd)?
+        .TypedBracket { bracket, .. } | .UntypedBracket { bracket, .. } => tc.ds_bracket(bracket)?
+        _ => fail tc.err("dsExpr")
+    }
+}
+
+/// The expression that `NegApp` negates. A literal is looked at as a negative one before GHC warns about it.
+priv fn Tc.ds_negated(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
+    if tc.s.hs.expr(e) is .OverLit { lit } { if tc.s.hs.over_lit(lit).value is .Integral { .. } {
+        let outer = tc.enter(tc.s.hs.expr_span(e))
+        tc.warn_about_overflowed_over_lit(lit, true)
+        let x = tc.ds_over_lit(lit)?
+        tc.leave(outer)
+        return x
+    } }
+    tc.ds_expr(e)?
+}
+
+/// `ExplicitTuple`: a function of what is missing.
+priv fn Tc.ds_tuple(mut tc: Tc, args: Seq<TupArg>, boxed: Boxity) -> Expr fails { Stop } {
+    // From the last to the first.
+    let missing: Vec<Var> = []
+    let parts: Vec<Expr> = []
+    for i in 0..args.len {
+        match tc.s.hs.tup_arg(tc.s.hs.at(args, args.len - 1 - i)) {
+            .Missing { ty } => {
+                let v = tc.new_sys_local_ds(ty.mult, ty.ty)
+                missing.push(v)
+                parts.push(tc.s.mk_var(v))
+            }
+            .Present { e } => {
+                let x = tc.ds_expr(e)?
+                parts.push(x)
+            }
+        }
+    }
+    parts.reverse()
+    missing.reverse()
+    tc.s.mk_lams_of(missing, if boxed is .Boxed { tc.s.mk_core_boxed_tuple(parts) } else { tc.s.mk_core_unboxed_tuple(parts) })
+}
+
+/// `RecordCon`
+priv fn Tc.ds_record_con(mut tc: Tc, con_expr: HsExpr, con: ConLike, fields: RecordExprs) -> Expr fails { Stop } {
+    let fun = tc.ds_expr(con_expr)?
+    let (_, arg_tys, _) = tc.s.split_fun_tys(tc.s.expr_type(fun))
+    let labels = tc.s.con_like_field_labels(con)
+    let given = tc.s.hs.record_exprs(fields).fields
+    let args: Vec<Expr> = []
+    for i in 0..(if labels.len == 0 { arg_tys.len } else { labels.len }) {
+        let ty = tc.s.ty_at(arg_tys, i)
+        if labels.len == 0 {
+            args.push(tc.mk_error_app_ds(fhc.exact.builtin.REC_CON_ERROR_ID_KEY, ty, []))
+            continue
+        }
+        let field = tc.s.field_at(labels, i)
+        // `findField`
+        let e = HsExpr {}
+        for k in 0..given.len {
+            let f = tc.s.hs.record_expr(tc.s.hs.at(given, k))
+            if tc.s.var_name(f.field.sel.var_()) == field.selector { e = f.e }
+        }
+        let arg = if e.id != 0 { tc.ds_expr(e)? } else {
+            let label = tc.s.names.text_of(field.label.id).to_vec()
+            tc.mk_error_app_ds(fhc.exact.builtin.REC_CON_ERROR_ID_KEY, ty, label)
+        }
+        args.push(arg)
+    }
+    tc.s.mk_apps(fun, args)
+}
+
+/// `HsStatic`
+priv fn Tc.ds_static(mut tc: Tc, whole_ty: Ty, e: HsExpr) -> Expr fails { Stop } {
+    let x = tc.ds_expr(e)?
+    let (_, tys) = tc.s.tc_split_ty_con_app(whole_ty) ?? (TyCon {}, Tys {})
+    if tys.len != 1 { fail tc.err("dsExpr HsStatic") }
+    let make_static = tc.s.mk_var(tc.s.known_id_later(fhc.exact.builtin.MAKE_STATIC_KEY))
+    let place = tc.s.spans[tc.s.hs.expr_span(e).id.to_u64()]
+    let (line, col) = if place.file.id != 0 { (place.line, place.col) } else { (0u32, 0u32) }
+    let int_ty = tc.s.int_ty()
+    let l = tc.s.mk_int_expr(line)
+    let c = tc.s.mk_int_expr(col)
+    let int = tc.s.add_expr(.Type { ty: int_ty })
+    let loc = tc.s.mk_core_con_apps(tc.s.tuple_data_con(.Boxed, 2), [int, int, l, c])
+    tc.s.mk_apps(make_static, [tc.s.add_expr(.Type { ty: tc.s.ty_at(tys, 0) }), loc, x])
+}
+
+/// `dsSyntaxExpr`: a function that syntax stands for, with its arguments.
+pub fn Tc.ds_syntax_expr(mut tc: Tc, op: SyntaxExpr, args: [Expr]) -> Expr fails { Stop } {
+    if op.id == 0 { fail tc.err("dsSyntaxExpr") }
+    let d = tc.s.hs.syntax_expr(op)
+    if d.arg_wraps.len.to_u64() != args.len() { fail tc.err("dsSyntaxExpr") }
+    let fun = tc.ds_expr(d.e)?
+    let outer = tc.ds.unspecables
+    let wraps: Vec<DsWrap> = []
+    for i in 0..d.arg_wraps.len {
+        let w = tc.ds_hs_wrapper(tc.s.hs.at(d.arg_wraps, i))?
+        wraps.push(w)
+    }
+    let res = tc.ds_hs_wrapper(d.res_wrap)?
+    tc.ds.unspecables = outer
+    let wrapped: Vec<Expr> = []
+    for i in 0..args.len() { wrapped.push(tc.ds_wrap(wraps[i], args[i])) }
+    tc.ds_wrap(res, tc.s.mk_apps(fun, wrapped))
+}
+
+/// `dsHsWrapped`: an expression with all wrappers and type applications around it.
+priv fn Tc.ds_hs_wrapped(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
+    let wrap = Wrapper {}
+    let inner = e
+    while true {
+        match tc.s.hs.expr(inner) {
+            .Par { e } => inner = e
+            .Wrap { wrap: w, e } => {
+                wrap = tc.s.wp_compose(wrap, w)
+                inner = e
+            }
+            .AppType { ty, fun, .. } => {
+                let w = tc.s.hs.add_wrapper(Span {}, .TyApp { ty })
+                wrap = tc.s.wp_compose(wrap, w)
+                inner = fun
+            }
+            _ => break
+        }
+    }
+    let outer = tc.ds.unspecables
+    let w = tc.ds_hs_wrapper(wrap)?
+    let is_var = tc.s.hs.expr(inner) is .Var { .. }
+    let known = tc.ds.ldi
+    if !is_var { tc.add_ty_cs(.Source, tc.hs_wrap_dict_binders(wrap))? }
+    let x = tc.ds_expr_here(inner)?
+    tc.ds.ldi = known
+    tc.ds.unspecables = outer
+    let r = tc.ds_wrap(w, x)
+    if is_var { tc.warn_about_identities(x, r) }
+    r
+}
+
+/// `dsConLike`, `dsHsConLike`: a constructor or a pattern synonym as a function.
+priv fn Tc.ds_con_like(mut tc: Tc, con: ConLike, tvs: Vars, tys: Seq<Scaled>) -> Expr fails { Stop } {
+    let e = match con {
+        .Data { con } => tc.s.var_to_core_expr(tc.s.data_con_wrap_id(con))
+        .PatSyn { ps } => {
+            let d = tc.s.patsyn(ps)
+            if d.builder.id == 0 { fail tc.err("dsConLike") }
+            let builder = tc.s.mk_var(tc.ds_lookup_id(d.builder)?)
+            if d.builder_void { tc.s.mk_app(builder, tc.s.unboxed_unit_expr()) } else { builder }
+        }
+    }
+    let (mults, arg_tys) = tc.s.scaled_tys(tys)
+    let ids = tc.new_sys_locals_ds(mults, arg_tys)
+    let applied = tc.s.mk_var_apps(tc.s.mk_ty_apps(e, tc.s.mk_ty_var_tys(tvs)), ids)
+    tc.s.mk_lams(tvs, tc.s.mk_lams(ids, applied))
+}
+
+// ---- Lists ----
+
+/// `maxBuildLength`: a longer list isn't made with `build`.
+const MAX_BUILD_LENGTH: u32 = 32
+
+/// `dsExplicitList`
+priv fn Tc.ds_explicit_list(mut tc: Tc, ty: Ty, items: Seq<HsExpr>) -> Expr fails { Stop } {
+    let l: Vec<Expr> = []
+    for i in 0..items.len {
+        let e = tc.ds_expr(tc.s.hs.at(items, i))?
+        l.push(e)
+    }
+    if items.len > MAX_BUILD_LENGTH || items.len == 0 || !tc.ds.flags.rules { return tc.s.mk_list_expr(ty, l) }
+    let b = tc.begin_build(ty)
+    let cons = tc.s.mk_var(b.cons)
+    let e = tc.s.mk_var(b.nil)
+    for i in 0..l.len() { e = tc.s.mk_apps(cons, [l[l.len() - 1 - i], e]) }
+    tc.end_build(b, e)
+}
+
+/// The variables in the argument of `build`.
+@derive(Copy)
+pub struct Build { pub elt_ty: Ty, pub tv: Var, pub cons: Var, pub nil: Var }
+
+/// `mkBuildExpr elt_ty inside` in two halves: `inside` uses `cons` and `nil`, and `end_build` makes the call.
+pub fn Tc.begin_build(mut tc: Tc, elt_ty: Ty) -> Build {
+    let name = tc.s.mk_internal_name(tc.ds_unique(), OccName { space: .TyVar, text: Str { id: tc.s.names.str(b"a") } }, Span {})
+    let tv = tc.s.mk_ty_var(name, tc.s.wired.lifted_type_kind)
+    let n_ty = tc.s.mk_ty_var_ty(tv)
+    let c_ty = tc.s.mk_vis_fun_tys_many(tc.s.add_tys([elt_ty, n_ty]), n_ty)
+    let many = tc.s.wired.many_ty
+    let cons = tc.s.mk_sys_local("c", tc.ds_unique(), many, c_ty)
+    let nil = tc.s.mk_sys_local("n", tc.ds_unique(), many, n_ty)
+    Build { elt_ty, tv, cons, nil }
+}
+
+pub fn Tc.end_build(mut tc: Tc, b: Build, inside: Expr) -> Expr {
+    let build = tc.s.mk_var(tc.s.known_id_later(fhc.exact.builtin.BUILD_ID_KEY))
+    let fun = tc.s.mk_lams_of([b.tv, b.cons, b.nil], inside)
+    tc.s.mk_apps(build, [tc.s.add_expr(.Type { ty: b.elt_ty }), fun])
+}
+
+/// `dsArithSeq`
+priv fn Tc.ds_arith_seq(mut tc: Tc, fun: HsExpr, info: ArithSeqInfo) -> Expr fails { Stop } {
+    let args: Vec<HsExpr> = match tc.s.hs.arith_seq_info(info) {
+        .From { from } => [from]
+        .FromThen { from, then_ } => [from, then_]
+        .FromTo { from, to } => {
+            tc.warn_about_empty_enumerations(from, HsExpr {}, to)
+            [from, to]
+        }
+        .FromThenTo { from, then_, to } => {
+            tc.warn_about_empty_enumerations(from, then_, to)
+            [from, then_, to]
+        }
+        .Missing => fail tc.err("dsArithSeq")
+    }
+    let f = tc.ds_expr(fun)?
+    let l: Vec<Expr> = []
+    for a in args {
+        let e = tc.ds_expr(a)?
+        l.push(e)
+    }
+    tc.s.mk_apps(f, l)
+}

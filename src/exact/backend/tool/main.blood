@@ -1,0 +1,135 @@
+/// Works on the dumps of `tools/oracle/stages --stage tidy,stg`:
+///
+///     backend FILE.tidy..   Makes the object file of each and compares it with GHC's, which is `../o/A/B.o` for `dump/A.B.tidy` (the layout
+///                           of `export.py`). Of FILE.stg only the options are read.
+///     backend --keep ..     The same, and leaves ours next to GHC's, as `B.o.ours`, if they differ.
+///     backend --time ..     The same, and says how long each took without reading the dump.
+///
+/// Nothing else comes from GHC. So the numbers in the names of local labels are only right if GHC doesn't read an interface while it generates code:
+/// `FILE.tidy` doesn't say what GHC has read before. Objects that differ in nothing else are counted apart.
+namespace fhc.exact.backend.tool
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        let total = Total { keep: args.contains("--keep"), time: args.contains("--time") }
+        for path in args {
+            if !path.ends_with(".tidy") { continue }
+            try { check(path, mut total)? } catch {
+                fhc.exact.BadDump { at, why } => {
+                    std.sys.Stdio.eprintln("$path:$at: $why")
+                    total.refused += 1
+                }
+                _ => ?
+            }
+        }
+        let all = total.right + total.numbers + total.wrong
+        std.sys.Stdio.write_out("${total.right} of $all objects are GHC's, ${total.numbers} but for numbers in local labels, ${total.merged} more have C parts\n")?
+        if total.optimized != 0 { std.sys.Stdio.write_out("${total.optimized} modules left out: compiled with -O\n")? }
+        if total.refused != 0 { std.sys.Stdio.write_out("${total.refused} modules have something that isn't ported\n")? }
+        if total.numbers + total.wrong + total.refused == 0 { 0 } else { 1 }
+    }
+}
+
+struct Total { keep: bool = false, time: bool = false, right: u64 = 0, numbers: u64 = 0, wrong: u64 = 0, merged: u64 = 0, refused: u64 = 0, optimized: u64 = 0 }
+
+fn check(path: str, mut total: Total) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, fhc.exact.BadDump } {
+    let stg = std.sys.Fs.read(path.replace(".tidy", ".stg"))?
+    let options = fhc.exact.stg.Dump.open(move stg, "stg")?.options
+    if !options.omit_if_pragmas {
+        total.optimized += 1
+        return
+    }
+    let bytes = std.sys.Fs.read(path)?
+    let d = fhc.exact.core.Dump.read(move bytes, "tidy")?
+    // GHC took numbers in the middle of CorePrep, for the first big literal: the tool of `tostg` puts them in.
+    let between = d.gap.1 != 0
+    if between { fhc.exact.tostg.tool.prepare(mut d) }
+    let fhc.exact.core.Dump { store, guts, .. } = move d
+    let start = std.perf.now_ns()
+    let ours = try {
+        if between { fhc.exact.backend.compile_prepared(mut store, guts.module_.id, guts.binds, guts.tycons, guts.foreign.initializers, options)? } else {
+            fhc.exact.backend.compile(mut store, guts.module_.id, guts.binds, guts.tycons, guts.foreign.initializers, options)?
+        }
+    } catch {
+        fhc.exact.backend.Refused { why } => {
+            std.sys.Stdio.write_out("$path: $why\n")?
+            total.refused += 1
+            return
+        }
+    }
+    if total.time { std.sys.Stdio.write_out("$path: ${(std.perf.now_ns() - start) / 1000} us for ${ours.len()} bytes\n")? }
+    let place = fhc.exact.ncg.tool.object_path(path.replace(".tidy", ".rawcmm"))
+    let theirs = std.sys.Fs.read(place)?
+    if ours == theirs {
+        total.right += 1
+        return
+    }
+    if total.keep { std.sys.Fs.write_atomic("$place.ours", ours)? }
+    if std.bytes.rfind(theirs, b"__compact_unwind") is .Some(_at) {
+        total.merged += 1
+    } else if only_numbers_differ(ours, theirs) {
+        total.numbers += 1
+        std.sys.Stdio.write_out("$path: other numbers in local labels\n")?
+    } else {
+        total.wrong += 1
+        std.sys.Stdio.write_out("$path: the object isn't GHC's\n")?
+    }
+}
+
+/// Whether two object files are the same but for the numbers in the names of local symbols, such as `_Lc1WQ_info` and `_i221_str`.
+fn only_numbers_differ(a: [u8], b: [u8]) -> bool {
+    let command = symtab(a)
+    if command == 0 || symtab(b) != command { return false }
+    let table = word(a, command + 8)
+    let count = word(a, command + 12)
+    // The size of the names, at the command's end, may differ.
+    if a[0..command + 20] != b[0..command + 20] || a[command + 24..table] != b[command + 24..table] { return false }
+    let names = word(a, command + 16)
+    for i in 0..count {
+        let at = table + 16 * i
+        let (x, y) = (names + word(a, at), names + word(b, at))
+        // The lowest bit of the type says that a symbol is exported.
+        if a[at + 4..at + 16] != b[at + 4..at + 16] || !same_name(a, x, b, y, a[at + 4] & 1 == 0) { return false }
+    }
+    true
+}
+
+/// Where the load command `LC_SYMTAB` is, or 0
+fn symtab(object: [u8]) -> u64 {
+    let at: u64 = 32
+    for _ in 0..word(object, 16) {
+        if word(object, at) == 2 { return at }
+        at += word(object, at + 4)
+    }
+    0
+}
+
+/// Compares two names that end with a zero byte. If `free`, one run of digits and letters may differ.
+fn same_name(a: [u8], from_a: u64, b: [u8], from_b: u64, free: bool) -> bool {
+    let i = from_a
+    while a[i] == b[from_b + i - from_a] && a[i] != 0 { i += 1 }
+    if !free { return a[i] == b[from_b + i - from_a] }
+    while i > from_a && is_digit62(a[i - 1]) { i -= 1 }
+    let j = from_b + i - from_a
+    while is_digit62(a[i]) { i += 1 }
+    while is_digit62(b[j]) { j += 1 }
+    while a[i] == b[j] && a[i] != 0 {
+        i += 1
+        j += 1
+    }
+    a[i] == b[j]
+}
+
+/// Whether a byte is a digit of the numbers in names: 0-9, a-z, A-Z.
+fn is_digit62(byte: u8) -> bool {
+    let c = byte | 0x20
+    byte >= 0x30 && byte <= 0x39 || c >= 0x61 && c <= 0x7a
+}
+
+fn word(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..4 { n = n * 256 + bytes[at + 3 - i].to_u64() }
+    n
+}

@@ -1,0 +1,1280 @@
+/// The simplifier proper.
+///
+/// Ported from GHC.Core.Opt.Simplify.Iteration. `simplExprF`, `simplLam`, `rebuild` and `rebuildCall` are steps of one loop, `Simplifier.run`,
+/// and what GHC does with an expression after simplifying it is on `Simplifier.frames`, so that the nesting of a program costs no stack.
+/// Only things that hardly nest call `run` themselves: recursive groups, continuations that several alternatives share, unfoldings.
+namespace fhc.exact.core
+
+/// What to do next.
+@derive(Copy)
+priv enum SimplStep {
+    /// `simplExprF env e k`
+    Eval { env: SimplEnv, e: Expr, k: u32 }
+    /// `simplLam env e k`
+    Lam { env: SimplEnv, e: Expr, k: u32 }
+    /// `rebuild env e k`
+    Rebuild { env: SimplEnv, e: Expr, k: u32 }
+    /// `rebuildCall env info k`
+    Call { env: SimplEnv, info: ArgInfo, k: u32 }
+    /// `e` is done; the next frame gets it.
+    Done { in_scope: fhc.exact.Map64, e: Expr }
+}
+
+/// `simplLazyBind` after it has simplified the right side. The environments are places in `Simplifier.envs`.
+@derive(Copy)
+struct LazyBind { top: bool, rec: bool, old: Var, old_env: u32, new: Var, env: u32, tvs: Vars, k: u32 }
+
+/// What to do with an expression once it is done. `acc` are the floats so far of what the expression is a part of.
+@derive(Copy)
+enum SimplFrame {
+    /// An argument of a call.
+    Arg { acc: SimplFloats, env: SimplEnv, info: ArgInfo, hole: LazyTy, k: u32 }
+    /// The argument that `rebuild` gives to `fun`.
+    RebuildArg { acc: SimplFloats, env: SimplEnv, fun: Expr, k: u32 }
+    /// The body of a lambda.
+    Lambda { acc: SimplFloats, env: SimplEnv, vars: Vars, k: u32 }
+    /// The right side of a `let`, whose body comes next.
+    LazyBind { acc: SimplFloats, bind: LazyBind, from: FromWhat, body: Expr, k: u32 }
+    /// The right side of a join point, whose body comes next (`simplJoinBind`).
+    JoinBind { acc: SimplFloats, old: Var, old_env: u32, new: Var, env: u32, vars: Vars, body: Expr, k: u32 }
+    /// What comes after an argument that must be evaluated (`completeBindX`).
+    CaseBinding { acc: SimplFloats, in_scope: fhc.exact.Map64, rhs: Expr, binder: Var, k: u32 }
+    /// Bindings that a known scrutinee was wrapped in, to put around it: a part of `Simplifier.around`.
+    Around { acc: SimplFloats, in_scope: fhc.exact.Map64, from: u64 }
+    /// An alternative: the one before `next`.
+    Alt { acc: SimplFloats, of: SimplAlts, next: u32, con: AltCon, vars: Vars }
+    /// `simplTick`: a tick that everything may float through.
+    Tick { tick: Tick }
+}
+
+/// `simplAlts` after it has prepared the alternatives.
+@derive(Copy)
+struct SimplAlts {
+    env: SimplEnv
+    /// `env0`: the one outside, without the case's binder.
+    outer: SimplEnv
+    scrut: Expr
+    /// `case_bndr'`
+    binder: Var
+    alts: fhc.exact.List
+    refined: LatePat
+    /// `imposs_deflt_cons`, in `Store.alt_cons`.
+    impossible: fhc.exact.List
+    k: u32
+    /// Where its alternatives start in `Simplifier.done_alts`.
+    done: u64
+    /// Without case of case: what comes after the `case`. Otherwise 0.
+    after: u32
+}
+
+/// The step for `simplExprF` or, after `FromBeta`, `simplLam` (`simplNonRecBody`).
+priv fn FromWhat.body(from: FromWhat, env: SimplEnv, e: Expr, k: u32) -> SimplStep { if from is .Let { .Eval { env, e, k } } else { .Lam { env, e, k } } }
+
+// ---- Bindings ----
+
+/// `simplTopBinds`
+fn Simplifier.top_binds(mut z: Simplifier, mut s: Store, from: SimplEnv, binds: [Bind]) -> (SimplFloats, SimplEnv) {
+    let env = from
+    for b in binds { env = z.rec_binders(mut s, env, s.bind_vars(b), .None) }
+    let floats = env.no_floats()
+    for b in binds {
+        let c = BindContext.Let { top: true, rec: b.rec }
+        let (f, next) = if b.rec { z.rec_bind(mut s, env, c, s.pairs_of(b)) } else {
+            let p = s.pairs[b.pairs.from.to_u64()]
+            let known = z.lookup_rec_bndr(mut s, env, p.v)
+            let (inner, v) = z.add_bndr_rules(mut s, env, p.v, known, c)
+            z.rec_or_top_pair(mut s, inner, c, p.v, v, p.rhs)
+        }
+        floats = z.add_floats(floats, f)
+        env = next
+    }
+    (floats, env)
+}
+
+/// `simplRecBind`
+priv fn Simplifier.rec_bind(mut z: Simplifier, mut s: Store, from: SimplEnv, c: BindContext, pairs: [Pair]) -> (SimplFloats, SimplEnv) {
+    let env = from
+    let new: Vec<Var> = []
+    for p in pairs {
+        let known = z.lookup_rec_bndr(mut s, env, p.v)
+        let (next, v) = z.add_bndr_rules(mut s, env, p.v, known, c)
+        env = next
+        new.push(v)
+    }
+    // `enterRecGroupRHSs`
+    let rec_ids = env.rec_ids
+    for v in new { env.rec_ids = s.add_to_set(env.rec_ids, v) }
+    let floats = env.no_floats()
+    for i in 0..pairs.len() {
+        let (f, next) = z.rec_or_top_pair(mut s, env, c, pairs[i].v, new[i], pairs[i].rhs)
+        floats = z.add_floats(floats, f)
+        env = next
+    }
+    env.rec_ids = rec_ids
+    (z.mk_rec_floats(mut s, floats), env)
+}
+
+/// `simplRecOrTopPair`
+priv fn Simplifier.rec_or_top_pair(mut z: Simplifier, mut s: Store, env: SimplEnv, c: BindContext, old: Var, new: Var, rhs: Expr) -> (SimplFloats, SimplEnv) {
+    if z.pre_inline(mut s, env, c.is_top(), old, rhs, env) is .Some(inner) {
+        z.ticks += 1
+        return (env.no_floats(), inner)
+    }
+    match c {
+        .Join { k, .. } => {
+            let e = z.join_rhs(mut s, env, old, rhs, k)
+            z.complete_bind(mut s, c, old, env, new, e, env)
+        }
+        .Let { top, rec } => {
+            let (b, step) = z.begin_lazy_bind(mut s, top, rec, old, env, new, env, rhs, env)
+            let (f, e) = z.run(mut s, step)
+            z.finish_lazy_bind(mut s, b, f, e)
+        }
+    }
+}
+
+/// The first part of `simplLazyBind`: how to simplify the right side.
+priv fn Simplifier.begin_lazy_bind(mut z: Simplifier, mut s: Store, top: bool, rec: bool, old: Var, old_env: SimplEnv, new: Var, env: SimplEnv, rhs: Expr, rhs_env: SimplEnv) -> (LazyBind, SimplStep) {
+    let tvs: Vec<Var> = []
+    let body = rhs
+    while s.expr(body) is .Lam { v, body: inner } {
+        // Only lambdas over types alone are taken off.
+        if !s.is_ty_var(v) {
+            tvs.truncate(0)
+            body = rhs
+            break
+        }
+        tvs.push(v)
+        body = inner
+    }
+    // `surely_not_lam`
+    let inside = body
+    while s.expr(inside) is .Tick { tick, e } {
+        if tickish_floatable(tick) { break }
+        inside = e
+    }
+    if s.expr(inside) is .Lam { .. } {
+        tvs.truncate(0)
+        body = rhs
+    }
+    let (body_env, new_tvs) = z.binders(mut s, rhs_env.within(env.in_scope), tvs)
+    let ty = z.type_of(body_env, body)
+    let k = z.rhs_stop(mut s, ty, rec, s.id_info(old).demand)
+    let old_at = z.save(old_env)
+    let b = LazyBind { top, rec, old, old_env: old_at, new, env: z.save(env), tvs: s.add_vars(new_tvs), k }
+    (b, .Eval { env: body_env, e: body, k })
+}
+
+/// The type of an expression in an environment, when it is asked for.
+priv fn Simplifier.type_of(mut z: Simplifier, env: SimplEnv, e: Expr) -> LazyTy {
+    let at = z.save(env)
+    z.lazy_ty(.ExprType { env: at, e })
+}
+
+/// The rest of `simplLazyBind`.
+priv fn Simplifier.finish_lazy_bind(mut z: Simplifier, mut s: Store, b: LazyBind, body_floats: SimplFloats, body: Expr) -> (SimplFloats, SimplEnv) {
+    let env = z.envs[b.env.to_u64()]
+    let (floats, e) = z.prepare_binding(mut s, env, b.top, b.rec, false, b.new, body_floats, body)
+    if b.tvs.len > 0 && !floats.is_empty() {
+        let (poly, new) = z.abstract_floats(mut s, b.top, b.tvs, floats, e)
+        floats = env.no_floats()
+        for x in poly { floats = z.extend_floats(mut s, floats, x) }
+        e = new
+    }
+    let env1 = env.within(floats.in_scope)
+    let rhs = z.rebuild_lam(mut s, env1, b.tvs, e, b.k)
+    let (f, env2) = z.complete_bind(mut s, .Let { top: b.top, rec: b.rec }, b.old, z.envs[b.old_env.to_u64()], b.new, rhs, env1)
+    (z.add_floats(floats, f), env2)
+}
+
+/// `completeBind`
+priv fn Simplifier.complete_bind(mut z: Simplifier, mut s: Store, c: BindContext, old: Var, old_env: SimplEnv, new: Var, new_rhs: Expr, env: SimplEnv) -> (SimplFloats, SimplEnv) {
+    if s.is_co_var(old) {
+        if s.expr(new_rhs) is .Coercion { co } { return (env.no_floats(), s.extend_cv_env(env, old, co)) }
+        let bind = s.non_rec(new, new_rhs)
+        return z.mk_float_bind(mut s, env, bind)
+    }
+    let (at, rhs) = z.try_eta_expand_rhs(mut s, env, c.is_rec(), new, new_rhs)
+    let unfolding = z.simpl_let_unfolding(mut s, old_env.within(env.in_scope), c, old, rhs, s.var_type(new), at)
+    let v = s.add_let_bndr_info(new, at, unfolding)
+    let occ = s.id_occ(old)
+    if s.post_inline(env, c, v, occ, rhs) {
+        z.ticks += 1
+        // `maybeUnfoldingTemplate`: the right side with new occurrence information, unless the unfolding is stable. Trivial ones have none.
+        let e = if s.is_stable_at(unfolding) || !s.expr_is_trivial(rhs) { s.unfolding_template(s.unfolding(unfolding)) } else { rhs }
+        return (env.no_floats(), z.extend_ids(mut s, env, old, .DoneEx { e: if e.id == 0 { rhs } else { e }, join: s.join_arity(new) }))
+    }
+    z.try_cast_worker_wrapper(mut s, env, c, old, occ, v, rhs)
+}
+
+/// `tryCastWorkerWrapper`: `x = e |> co` becomes `y = e; x = y |> co`.
+priv fn Simplifier.try_cast_worker_wrapper(mut z: Simplifier, mut s: Store, env: SimplEnv, c: BindContext, old: Var, occ: Occ, v: Var, rhs: Expr) -> (SimplFloats, SimplEnv) {
+    let bind = s.non_rec(v, rhs)
+    let (top, rec) = match c { .Let { top, rec } => (top, rec), _ => return z.mk_float_bind(mut s, env, bind) }
+    let (e, co) = match s.expr(rhs) { .Cast { e, co } => (e, co), _ => return z.mk_float_bind(mut s, env, bind) }
+    if s.id_details(v) is .DFun { .. } || s.expr_is_trivial(e) || s.id_inline_pragma(old).spec is .Opaque { return z.mk_float_bind(mut s, env, bind) }
+    let info = s.id_info(v)
+    // `hasInlineUnfolding`
+    if s.is_stable_at(info.unfolding) && is_inline_unfolding(s.id_unfolding(v)) { return z.mk_float_bind(mut s, env, bind) }
+    let ty = s.coercion_l_kind(co)
+    if !s.is_concrete_type(s.type_kind(ty)) { return z.mk_float_bind(mut s, env, bind) }
+    let text = s.occ_text(v)
+    let unique = s.uniques.next('s')
+    let work = s.mk_local_id(s.mk_system_name(unique, .Var, text), s.wired.many_ty, ty)
+    let work_info = s.id_info(work)
+    work_info.dmd_sig = info.dmd_sig
+    work_info.cpr = info.cpr
+    work_info.demand = info.demand
+    work_info.inline = info.inline
+    work_info.arity = std.num.min(info.arity, s.type_arity(ty))
+    work = s.set_id_info(work, work_info)
+    let strict = s.is_strict_id(v)
+    let (floats, work_rhs) = z.prepare_binding(mut s, env, top, rec, strict, work, env.no_floats(), e)
+    // `mk_worker_unfolding`
+    let unfolding = if s.is_stable_at(info.unfolding) { s.uncast_unfolding(info.unfolding, co) } else { 0 }
+    if unfolding == 0 { unfolding = s.let_unfolding(top, work, work_rhs) }
+    let worker = s.set_id_unfolding(work, unfolding)
+    let work_bind = s.non_rec(worker, work_rhs)
+    let one = z.unit_let_float(mut s, work_bind)
+    let all = z.add_let_floats(mut s, floats, one)
+    let trivial = s.add_expr(.Cast { e: s.mk_var(worker), co })
+    if s.post_inline(env, c, v, occ, trivial) {
+        z.ticks += 1
+        return (all, z.extend_ids(mut s, env.within(all.in_scope), old, .DoneEx { e: trivial, join: .None }))
+    }
+    let wrapper = s.set_id_inline(v, s.cast_wrapper_pragma(info.inline))
+    wrapper = s.set_id_unfolding(wrapper, s.let_unfolding(top, v, trivial))
+    let wrap_bind = s.non_rec(wrapper, trivial)
+    let done = z.extend_floats(mut s, all, wrap_bind)
+    (done, env.within(done.in_scope))
+}
+
+/// A stable unfolding with a cast to the worker's type around the template, or 0 for one that isn't a `CoreUnfolding`.
+priv fn Store.uncast_unfolding(mut s: Store, at: u32, co: Co) -> u32 {
+    match s.unfolding(at) {
+        .Core { template, source, top, cache, guidance, .. } => s.add_unfolding(.Core { template: s.mk_cast(template, s.mk_sym_co(co)), source, top, cache, guidance, raw: false })
+        _ => 0
+    }
+}
+
+/// `mkCastWrapperInlinePrag`
+priv fn Store.cast_wrapper_pragma(mut s: Store, at: u32) -> u32 {
+    let p = s.inlines[at.to_u64()]
+    s.add_inline(InlinePragma { text: s.intern("{-# INLINE"), sat: -1, act: if p.act is .Never { .FinalActive } else { p.act }, ..p })
+}
+
+/// `simplAuxBind`: binds a variable to an expression that is done already.
+priv fn Simplifier.aux_bind(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, rhs: Expr) -> (SimplFloats, SimplEnv) {
+    if s.is_dead_binder(v) { return (env.no_floats(), env) }
+    if s.expr_is_trivial(rhs) {
+        if s.expr(rhs) is .Coercion { co } { return (env.no_floats(), s.extend_cv_env(env, v, co)) }
+        return (env.no_floats(), z.extend_ids(mut s, env, v, .DoneEx { e: rhs, join: .None }))
+    }
+    let (named, e) = z.prepare_rhs(mut s, env, false, s.occ_text(v), rhs)
+    if named.binds != 0 { z.ticks += 1 }
+    let floats = z.add_let_floats(mut s, env.no_floats(), named)
+    let (env1, new) = z.binder(mut s, env.within(floats.in_scope), v)
+    let (f, env2) = z.complete_bind(mut s, .Let { top: false, rec: false }, v, env, new, e, env1)
+    (z.add_floats(floats, f), env2)
+}
+
+/// `simplJoinRhs`
+fn Simplifier.join_rhs(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, rhs: Expr, k: u32) -> Expr {
+    let (inner, vars, body) = z.begin_join_rhs(mut s, env, v, rhs, k)
+    let e = z.expr_c(mut s, inner, body, k)
+    s.mk_lams(vars, e)
+}
+
+/// The first part of `simplJoinRhs`: the environment, the parameters and the body.
+priv fn Simplifier.begin_join_rhs(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, rhs: Expr, k: u32) -> (SimplEnv, Vars, Expr) {
+    let (vars, body) = s.collect_n_binders(match s.join_arity(v) { .Some(n) => n, .None => 0 }, rhs)
+    let mult = z.cont_hole_scaling(mut s, k)
+    let scaled: Vec<Var> = []
+    for x in vars { scaled.push(s.scale_var_by(mult, x)) }
+    let (inner, new) = z.lam_binders(mut s, env, scaled)
+    (inner, s.add_vars(new), body)
+}
+
+/// `simplLamBndrs`
+priv fn Simplifier.lam_binders(mut z: Simplifier, mut s: Store, env: SimplEnv, vars: [Var]) -> (SimplEnv, Vec<Var>) {
+    let plain: Vec<Var> = []
+    for v in vars { plain.push(if s.is_id(v) { s.zap_id_unfolding(v) } else { v }) }
+    z.binders(mut s, env, plain)
+}
+
+/// `addBndrRules`
+priv fn Simplifier.add_bndr_rules(mut z: Simplifier, mut s: Store, env: SimplEnv, old: Var, new: Var, c: BindContext) -> (SimplEnv, Var) {
+    let l = s.id_info(old).rules
+    if l.len == 0 { return (env, new) }
+    let rules: Vec<u32> = []
+    for i in 0..l.len { rules.push(s.words[(l.from + i).to_u64()]) }
+    let done = z.rules(mut s, env, new, rules, c)
+    let v = s.set_id_rules(new, s.add_words(done))
+    (s.modify_in_scope(env, v), v)
+}
+
+/// `simplRules`; `v` is the function they are for, or 0 for one of another module (`simplImpRules`).
+fn Simplifier.rules(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, rules: [u32], c: BindContext) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for at in rules {
+        match s.rules[at.to_u64()] {
+            .Rule { name, act, fun, rough, binders, args, rhs, auto, origin, orphan, local } => {
+                let (inner, vars) = z.binders(mut s, env, s.vars_of(binders).to_vec())
+                let lhs_env = SimplEnv { mode: env.mode.for_rules(), ..inner }
+                let rhs_env = SimplEnv { mode: env.mode.for_stable_unfolding(act), ..inner }
+                let new_args: Vec<u32> = []
+                for i in 0..args.len { new_args.push(z.expr(mut s, lhs_env, Expr { id: s.words[(args.from + i).to_u64()] }).id) }
+                let k = match c {
+                    .Join { k, .. } => k
+                    _ => {
+                        let ty = z.type_of(inner, rhs)
+                        z.boring_stop(ty)
+                    }
+                }
+                let new_rhs = z.expr_c(mut s, rhs_env, rhs, k)
+                let new_fun = if v.id == 0 { fun } else { s.var_name(v) }
+                out.push(s.add_rule(.Rule { name, act, fun: new_fun, rough, binders: s.add_vars(vars), args: s.add_words(new_args), rhs: s.occur_analyse_expr(new_rhs), auto, origin, orphan, local }))
+            }
+            _ => out.push(at)
+        }
+    }
+    out
+}
+
+// ---- Expressions ----
+
+/// `simplExpr`
+fn Simplifier.expr(mut z: Simplifier, mut s: Store, env: SimplEnv, e: Expr) -> Expr {
+    if s.expr(e) is .Type { ty } { return s.mk_ty_arg(s.simpl_type(env, ty)) }
+    let ty = z.type_of(env, e)
+    let k = z.boring_stop(ty)
+    z.expr_c(mut s, env, e, k)
+}
+
+/// `simplExprC`
+fn Simplifier.expr_c(mut z: Simplifier, mut s: Store, env: SimplEnv, e: Expr, k: u32) -> Expr {
+    let (f, done) = z.run(mut s, .Eval { env, e, k })
+    z.wrap_floats(mut s, f, done)
+}
+
+/// Runs until the expression of the first step is done, or until the pass gives up.
+priv fn Simplifier.run(mut z: Simplifier, mut s: Store, from: SimplStep) -> (SimplFloats, Expr) {
+    let base = z.frames.len()
+    let acc = SimplFloats {}
+    let step = from
+    while z.steps > 0 {
+        z.steps -= 1
+        step = match step {
+            .Eval { env, e, k } => z.eval(mut s, mut acc, env, e, k)
+            .Lam { env, e, k } => z.apply_lam(mut s, mut acc, env, e, k)
+            .Rebuild { env, e, k } => z.rebuild(mut s, mut acc, env, e, k)
+            .Call { env, info, k } => z.rebuild_call(mut s, mut acc, env, info, k)
+            .Done { in_scope, e } => {
+                if z.frames.len() == base { return (SimplFloats { in_scope, ..acc }, e) }
+                let f = z.frames.pop() catch { _ => return (acc, e) }
+                z.resume(mut s, mut acc, f, in_scope, e)
+            }
+        }
+    }
+    z.give_up(mut s, "too many simplifier steps")
+    z.frames.truncate(base)
+    // Any expression will do.
+    let e = match from { .Eval { e, .. } => e, .Lam { e, .. } => e, .Rebuild { e, .. } => e, .Done { e, .. } => e, .Call { info, .. } => s.mk_var(info.fun) }
+    (SimplFloats {}, e)
+}
+
+/// `simplExprF1`
+priv fn Simplifier.eval(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, e: Expr, k: u32) -> SimplStep {
+    match s.expr(e) {
+        .Var { v } => z.eval_id(mut s, env, v, e, k)
+        .Lit { .. } => .Rebuild { env, e, k }
+        .Coercion { co } => .Rebuild { env, e: s.add_expr(.Coercion { co: s.simpl_coercion(env, co) }), k }
+        .Tick { tick, e: x } => z.eval_tick(mut s, env, tick, x, k)
+        .Cast { e: x, co } => {
+            // `simplCast`
+            let by = s.simpl_coercion(env, co)
+            .Eval { env, e: x, k: if s.is_refl_co(by) { k } else { z.add_coerce(mut s, env, by, k) } }
+        }
+        .App { fun, arg } => {
+            let hole = z.type_of(env, fun)
+            let next = if s.expr(arg) is .Type { ty } { z.cont(.Ty { arg: s.simpl_type(env, ty), hole, next: k }) } else {
+                let at = z.save(env)
+                z.cont(.Val { dup: .No, hole, arg, env: at, next: k })
+            }
+            .Eval { env, e: fun, k: next }
+        }
+        .Lam { .. } => .Lam { env, e: s.zap_lambda_bndrs(e, z.count_args(k, false)), k }
+        .Case { scrut, binder, alts, .. } => {
+            let at = z.save(env)
+            .Eval { env, e: scrut, k: z.cont(.Select { dup: .No, binder, alts, env: at, next: k }) }
+        }
+        .Let { bind, body } => {
+            if bind.rec {
+                let pairs = s.pairs_of(bind)
+                return match s.join_point_bindings(pairs) {
+                    .Some(joins) => z.eval_joins(mut s, mut acc, env, true, joins, body, k)
+                    .None => {
+                        // `simplRecE`
+                        let env1 = z.rec_binders(mut s, env, s.bind_vars(bind), .None)
+                        let (f, env2) = z.rec_bind(mut s, env1, .Let { top: false, rec: true }, pairs)
+                        acc = z.add_floats(acc, f)
+                        .Eval { env: env2, e: body, k }
+                    }
+                }
+            }
+            let p = s.pairs[bind.pairs.from.to_u64()]
+            if s.expr(p.rhs) is .Type { ty } { return .Eval { env: s.extend_tv_env(env, p.v, s.simpl_type(env, ty)), e: body, k } }
+            if z.pre_inline(mut s, env, false, p.v, p.rhs, env) is .Some(inner) {
+                z.ticks += 1
+                return .Eval { env: inner, e: body, k }
+            }
+            match s.join_point_binding(p.v, p.rhs) {
+                .Some(join) => z.eval_joins(mut s, mut acc, env, false, [join], body, k)
+                .None => z.eval_let(mut s, mut acc, env, .Let, p.v, p.rhs, env, body, k)
+            }
+        }
+        _ => {
+            s.panic("simplExprF: type")
+            .Done { in_scope: env.in_scope, e }
+        }
+    }
+}
+
+/// `simplTick`
+priv fn Simplifier.eval_tick(mut z: Simplifier, mut s: Store, env: SimplEnv, tick: Tick, e: Expr, k: u32) -> SimplStep {
+    if tickish_soft_scope(tick) {
+        z.frames.push(.Tick { tick })
+        return .Eval { env, e, k }
+    }
+    // `push_tick_inside`
+    if z.conts[k.to_u64()] is .Select { .. } && (!tickish_counts(tick) || tickish_can_split(tick)) {
+        let ticks: Vec<Tick> = [tick]
+        let inside = e
+        while s.expr(inside) is .Tick { tick: t, e: x } {
+            if tickish_counts(t) && !tickish_no_scope(t) && !tickish_can_split(t) { break }
+            ticks.push(t)
+            inside = x
+        }
+        if s.expr(inside) is .Case { scrut, binder, ty, alts } {
+            let scoped: Vec<Tick> = []
+            for t in ticks { if !tickish_no_scope(t) { scoped.push(mk_no_count(t)) } }
+            let new_scrut = s.mk_ticks(ticks, scrut)
+            let new: Vec<Alt> = []
+            for i in 0..alts.len {
+                let a = s.alts[(alts.from + i).to_u64()]
+                new.push(Alt { rhs: s.mk_ticks(scoped, a.rhs), ..a })
+            }
+            return .Eval { env, e: s.add_expr(.Case { scrut: new_scrut, binder, ty, alts: s.add_alts(new) }), k }
+        }
+    }
+    // `no_floating_past_tick`: only types and casts go in (`splitCont`). Breakpoints are for GHCi.
+    let head: Vec<SimplCont> = []
+    let rest = k
+    while true { match z.conts[rest.to_u64()] {
+        .Ty { arg, hole, next } => {
+            head.push(.Ty { arg, hole, next })
+            rest = next
+        }
+        .Cast { co, next } => {
+            head.push(.Cast { co, next })
+            rest = next
+        }
+        _ => break
+    } }
+    let inc = z.boring_stop(z.cont_hole_ty(mut s, rest))
+    head.reverse()
+    for c in head {
+        inc = match c {
+            .Ty { arg, hole, .. } => z.cont(.Ty { arg, hole, next: inc })
+            .Cast { co, .. } => z.cont(.Cast { co, next: inc })
+            _ => inc
+        }
+    }
+    let done = z.expr_c(mut s, env, e, inc)
+    .Rebuild { env, e: s.mk_tick(tick, done), k: rest }
+}
+
+/// `simplIdF`
+priv fn Simplifier.eval_id(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, e: Expr, k: u32) -> SimplStep {
+    if s.data_con_of_work_id(v).id != 0 { return .Rebuild { env, e, k } }
+    match z.subst_id(mut s, env, v) {
+        .ContEx { tvs, cvs, ids, e: x } => .Eval { env: SimplEnv { tvs, cvs, ids, ..env }, e: x, k }
+        .DoneId { v: w } => {
+            let next = z.trim_join_cont(mut s, s.join_arity(w), k)
+            .Call { env, info: z.mk_arg_info(mut s, env, w, next), k: next }
+        }
+        .DoneEx { e: x, join } => .Eval { env: env.zap(), e: x, k: z.trim_join_cont(mut s, join, k) }
+    }
+}
+
+/// `trimJoinCont`: a jump keeps its arguments and forgets what comes after them.
+priv fn Simplifier.trim_join_cont(mut z: Simplifier, mut s: Store, arity: Option<u32>, k: u32) -> u32 {
+    let n = match arity { .Some(n) => n, .None => return k }
+    let args: Vec<SimplCont> = []
+    let rest = k
+    for _ in 0..n {
+        let c = z.conts[rest.to_u64()]
+        if !(c is .Val { .. } | .Ty { .. }) {
+            s.panic("completeCall")
+            return k
+        }
+        args.push(c)
+        rest = c.next()
+    }
+    if z.cont_is_stop(rest) { return k }
+    let out = z.boring_stop(z.cont_result_ty(rest))
+    args.reverse()
+    for a in args {
+        out = match a {
+            .Val { dup, hole, arg, env, .. } => z.cont(.Val { dup, hole, arg, env, next: out })
+            .Ty { arg, hole, .. } => z.cont(.Ty { arg, hole, next: out })
+            _ => out
+        }
+    }
+    out
+}
+
+/// `addCoerce`
+priv fn Simplifier.add_coerce(mut z: Simplifier, mut s: Store, env: SimplEnv, from: Co, k: u32) -> u32 {
+    let co = from
+    let at = k
+    while z.conts[at.to_u64()] is .Cast { co: outer, next } {
+        co = s.mk_trans_co(co, outer)
+        at = next
+        if s.is_reflexive_co(co) { return at }
+    }
+    match z.conts[at.to_u64()] {
+        .Ty { arg, next, .. } => if s.push_co_ty_arg(co, arg) is .Some((ty, rest)) {
+            let tail = if rest.id == 0 { next } else { z.add_coerce(mut s, env, rest, next) }
+            let hole = z.ready_ty(s.coercion_l_kind(co))
+            return z.cont(.Ty { arg: ty, hole, next: tail })
+        }
+        .Val { dup, hole, arg, env: arg_env, next } => if s.push_co_val_arg(co) is .Some((co1, co2)) {
+            // `fixed_rep`
+            if co1.id == 0 || s.type_has_fixed_runtime_rep(s.coercion_r_kind(co1)) {
+                let tail = if co2.id == 0 { next } else { z.add_coerce(mut s, env, co2, next) }
+                let new_hole = z.ready_ty(s.coercion_l_kind(co))
+                if co1.id == 0 { return z.cont(.Val { dup, hole: new_hole, arg, env: arg_env, next: tail }) }
+                let (dup1, env1, arg1) = z.simpl_arg(mut s, env, dup, hole, arg_env, arg)
+                return z.cont(.Val { dup: dup1, hole: new_hole, arg: s.mk_cast(arg1, co1), env: env1, next: tail })
+            }
+        }
+        _ => {}
+    }
+    if s.is_reflexive_co(co) { at } else { z.cont(.Cast { co, next: at }) }
+}
+
+/// `simplArg`
+priv fn Simplifier.simpl_arg(mut z: Simplifier, mut s: Store, env: SimplEnv, dup: DupFlag, hole: LazyTy, arg_env: u32, arg: Expr) -> (DupFlag, u32, Expr) {
+    if !(dup is .No) { return (dup, arg_env, arg) }
+    let inner = z.envs[arg_env.to_u64()].within(env.in_scope)
+    let ty = z.lazy_ty(.ArgOf { of: hole })
+    let k = z.boring_stop(ty)
+    let e = z.expr_c(mut s, inner, arg, k)
+    (.Simplified, z.save(inner.zap()), e)
+}
+
+/// `simplLam` and `simpl_lam`
+priv fn Simplifier.apply_lam(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, e: Expr, k: u32) -> SimplStep {
+    let (v, body) = match s.expr(e) { .Lam { v, body } => (v, body), _ => return .Eval { env, e, k } }
+    match z.conts[k.to_u64()] {
+        .Ty { arg, next, .. } => {
+            z.ticks += 1
+            .Lam { env: s.extend_tv_env(env, v, arg), e: body, k: next }
+        }
+        .Val { arg, env: arg_env, next, dup, hole } => {
+            z.ticks += 1
+            let arg_ty = z.lazy_ty(.ArgOf { of: hole })
+            if !(dup is .No) { return z.complete_bind_x(mut s, mut acc, env, .Beta { arg_ty }, v, arg, body, next) }
+            let from_env = z.envs[arg_env.to_u64()]
+            if z.pre_inline(mut s, env, false, v, arg, from_env) is .Some(inner) { if !s.needs_case_binding(z.beta_ty(mut s, v, arg_ty), arg) {
+                z.ticks += 1
+                return .Lam { env: inner, e: body, k: next }
+            } }
+            z.eval_let(mut s, mut acc, env, .Beta { arg_ty }, v, arg, from_env, body, next)
+        }
+        _ => {
+            let (vars, inner) = s.collect_binders(e)
+            let (env1, new) = z.lam_binders(mut s, env, vars)
+            z.frames.push(.Lambda { acc, env: env1, vars: s.add_vars(new), k })
+            acc = SimplFloats {}
+            let ty = z.type_of(env1, inner)
+            .Eval { env: env1, e: inner, k: z.boring_stop(ty) }
+        }
+    }
+}
+
+/// The type of a lambda's argument, for a question about its levity: the binder's own type says enough if it has a known one, because a substitution can't change that.
+priv fn Simplifier.beta_ty(mut z: Simplifier, mut s: Store, v: Var, arg_ty: LazyTy) -> Ty {
+    let ty = s.var_type(v)
+    if s.type_levity(ty) is .Some(_) { ty } else { z.force_ty(mut s, arg_ty) }
+}
+
+/// `simplNonRecE`
+priv fn Simplifier.eval_let(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from: FromWhat, v: Var, rhs: Expr, rhs_env: SimplEnv, body: Expr, k: u32) -> SimplStep {
+    let strict = env.mode.case_case && s.is_str_used_dmd(s.id_info(v).demand)
+    if from is .Beta { arg_ty } { if s.is_unlifted_type(z.beta_ty(mut s, v, arg_ty)) { strict = true } }
+    if strict {
+        let at = z.save(env)
+        return .Eval { env: rhs_env.within(env.in_scope), e: rhs, k: z.cont(.StrictBind { dup: .No, from, binder: v, body, env: at, next: k }) }
+    }
+    let (env1, v1) = z.binder(mut s, env, v)
+    let (env2, v2) = z.add_bndr_rules(mut s, env1, v, v1, .Let { top: false, rec: false })
+    let (bind, step) = z.begin_lazy_bind(mut s, false, false, v, env, v2, env2, rhs, rhs_env)
+    z.frames.push(.LazyBind { acc, bind, from, body, k })
+    acc = SimplFloats {}
+    step
+}
+
+/// `simplNonRecJoinPoint`, `simplRecJoinPoint`
+priv fn Simplifier.eval_joins(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, from: SimplEnv, rec: bool, joins: [Pair], body: Expr, from_k: u32) -> SimplStep {
+    let env = from
+    let k = from_k
+    // `wrapJoinCont`
+    if !z.cont_is_stop(k) {
+        if !env.mode.case_case {
+            let ty = z.cont_hole_ty(mut s, k)
+            let inner_k = z.boring_stop(ty)
+            let inner = SimplFloats {}
+            let first = z.eval_joins(mut s, mut inner, env, rec, joins, body, inner_k)
+            let (f, e) = z.run_with(mut s, inner, first)
+            let all = z.wrap_joins(mut s, f.joins, e)
+            let lets = SimplFloats { joins: 0, ..f }
+            acc = z.add_floats(acc, lets)
+            return .Rebuild { env: env.within(f.in_scope), e: all, k }
+        }
+        let (f, dup) = z.dupable_cont(mut s, env, ArgDmds {}, k)
+        acc = z.add_floats(acc, f)
+        env = env.within(f.in_scope)
+        k = dup
+    }
+    let mult = z.cont_hole_scaling(mut s, k)
+    let res = z.force_ty(mut s, z.cont_result_ty(k))
+    if rec {
+        let vars: Vec<Var> = []
+        for p in joins { vars.push(p.v) }
+        let env1 = z.rec_binders(mut s, env, vars, .Some((mult, res)))
+        let (f, env2) = z.rec_bind(mut s, env1, .Join { rec: true, k }, joins)
+        acc = z.add_floats(acc, f)
+        return .Eval { env: env2, e: body, k }
+    }
+    let p = joins[0]
+    let (env1, v1) = z.id_binder(mut s, env, p.v, .Some((mult, res)))
+    let (env2, v2) = z.add_bndr_rules(mut s, env1, p.v, v1, .Join { rec: false, k })
+    let (inner, vars, e) = z.begin_join_rhs(mut s, env.within(env2.in_scope), p.v, p.rhs, k)
+    let old_env = z.save(env)
+    let new_env = z.save(env2)
+    z.frames.push(.JoinBind { acc, old: p.v, old_env, new: v2, env: new_env, vars, body, k })
+    acc = SimplFloats {}
+    .Eval { env: inner, e, k }
+}
+
+/// `run` with floats to start from.
+priv fn Simplifier.run_with(mut z: Simplifier, mut s: Store, acc: SimplFloats, step: SimplStep) -> (SimplFloats, Expr) {
+    let (f, e) = z.run(mut s, step)
+    (z.add_floats(acc, f), e)
+}
+
+/// `rebuild`
+priv fn Simplifier.rebuild(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, e: Expr, k: u32) -> SimplStep {
+    match z.conts[k.to_u64()] {
+        .Stop { .. } => .Done { in_scope: env.in_scope, e }
+        .Cast { co, next } => .Rebuild { env, e: s.mk_cast(e, co), k: next }
+        .Select { binder, alts, env: at, next, .. } => z.rebuild_case(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), e, binder, alts, next)
+        .StrictArg { fun, fun_ty, next, .. } => .Call { env, info: z.add_val_arg(mut s, z.calls[fun.to_u64()], e, fun_ty), k: next }
+        .StrictBind { binder, body, env: at, next, from, .. } => z.complete_bind_x(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), from, binder, e, body, next)
+        .Ty { arg, next, .. } => .Rebuild { env, e: s.mk_app(e, s.mk_ty_arg(arg)), k: next }
+        .Val { arg, env: at, dup, next, hole } => {
+            if !(dup is .No) { return .Rebuild { env, e: s.mk_app(e, arg), k: next } }
+            z.frames.push(.RebuildArg { acc, env, fun: e, k: next })
+            acc = SimplFloats {}
+            let ty = z.lazy_ty(.ArgOf { of: hole })
+            .Eval { env: z.envs[at.to_u64()].within(env.in_scope), e: arg, k: z.boring_stop(ty) }
+        }
+    }
+}
+
+/// `completeBindX`: binds a variable to an expression that is done, and goes on with the body.
+priv fn Simplifier.complete_bind_x(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from: FromWhat, v: Var, rhs: Expr, body: Expr, k: u32) -> SimplStep {
+    if from is .Beta { arg_ty } { if s.needs_case_binding(z.beta_ty(mut s, v, arg_ty), rhs) {
+        let (env1, v1) = z.binder(mut s, env, v)
+        z.frames.push(.CaseBinding { acc, in_scope: env.in_scope, rhs, binder: v1, k })
+        acc = SimplFloats {}
+        return from.body(env1, body, k)
+    } }
+    let c = BindContext.Let { top: false, rec: false }
+    let (env1, v1) = z.binder(mut s, env, v)
+    let (env2, v2) = z.add_bndr_rules(mut s, env1, v, v1, c)
+    let strict = s.is_strict_id(v2)
+    let (floats, e) = z.prepare_binding(mut s, env, false, false, strict, v2, env.no_floats(), rhs)
+    let (f, env4) = z.complete_bind(mut s, c, v, env, v2, e, env2.within(floats.in_scope))
+    acc = z.add_floats(z.add_floats(acc, floats), f)
+    from.body(env4, body, k)
+}
+
+/// Goes on with an expression that is done.
+priv fn Simplifier.resume(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, f: SimplFrame, in_scope: fhc.exact.Map64, e: Expr) -> SimplStep {
+    if f is .Tick { tick } { return .Done { in_scope, e: s.mk_tick(tick, e) } }
+    // What `simplExprC` gives, where that is what GHC calls.
+    let whole = if f is .LazyBind { .. } { e } else { z.wrap_floats(mut s, acc, e) }
+    match f {
+        .Arg { acc: before, env, info, hole, k } => {
+            acc = before
+            .Call { env, info: z.add_val_arg(mut s, info, whole, hole), k }
+        }
+        .RebuildArg { acc: before, env, fun, k } => {
+            acc = before
+            .Rebuild { env, e: s.mk_app(fun, whole), k }
+        }
+        .Lambda { acc: before, env, vars, k } => {
+            acc = before
+            .Rebuild { env, e: z.rebuild_lam(mut s, env, vars, whole, k), k }
+        }
+        .LazyBind { acc: before, bind, from, body, k } => {
+            let (new, env) = z.finish_lazy_bind(mut s, bind, SimplFloats { in_scope, ..acc }, e)
+            acc = z.add_floats(before, new)
+            from.body(env, body, k)
+        }
+        .JoinBind { acc: before, old, old_env, new, env, vars, body, k } => {
+            let rhs = s.mk_lams(vars, whole)
+            let (more, inner) = z.complete_bind(mut s, .Join { rec: false, k }, old, z.envs[old_env.to_u64()], new, rhs, z.envs[env.to_u64()])
+            acc = z.add_floats(before, more)
+            .Eval { env: inner, e: body, k }
+        }
+        .CaseBinding { acc: before, in_scope: outer, rhs, binder, k } => {
+            acc = before
+            let ty = z.force_ty(mut s, z.cont_result_ty(k))
+            let alts = s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: whole }])
+            .Done { in_scope: outer, e: s.add_expr(.Case { scrut: rhs, binder, ty, alts }) }
+        }
+        .Around { acc: before, in_scope: outer, from } => {
+            acc = before
+            .Done { in_scope: outer, e: z.wrap_around(mut s, from, whole) }
+        }
+        .Alt { acc: before, of, next, con, vars } => {
+            acc = before
+            z.done_alts.push(Alt { con, vars, rhs: whole })
+            z.next_alt(mut s, mut acc, of, next)
+        }
+        .Tick { .. } => .Done { in_scope, e }
+    }
+}
+
+// ---- Calls ----
+
+/// `rebuildCall`
+priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from: ArgInfo, from_k: u32) -> SimplStep {
+    let info = from
+    let k = from_k
+    while true {
+        if info.dmds.is_empty() && !z.cont_is_trivial(k) {
+            // A function that never returns has all its arguments: nothing that follows matters.
+            let ty = z.force_ty(mut s, z.cont_result_ty(k))
+            return .Done { in_scope: env.in_scope, e: s.cast_bottom_expr(z.call_expr(mut s, info), ty) }
+        }
+        if !info.dmds.is_empty() {
+            // To find out whether the list of demands is empty GHC looks at what the function's type has after the arguments so far.
+            let d = info.dmds
+            let _ = s.next_arg_ty(mut d)
+            info.dmds = d
+        }
+        match info.rewrite {
+            .Inlining => {
+                let full = if info.args == 0 { k } else { z.push_simplified_args(env, info.args, k) }
+                let e = z.try_inlining(mut s, env, info.fun, full)
+                if e.id != 0 {
+                    z.checked_tick(mut s)
+                    return .Eval { env: env.zap(), e, k: full }
+                }
+                info.rewrite = .Nothing
+            }
+            .Rules { wanted } => if wanted == 0 || !(z.conts[k.to_u64()] is .Ty { .. } | .Val { .. }) {
+                if z.try_rules(mut s, env, info, k) is .Some((e, rest)) { return .Eval { env: env.zap(), e, k: rest } }
+                info.rewrite = .Inlining
+                continue
+            }
+            .Nothing => {}
+        }
+        match z.conts[k.to_u64()] {
+            .Cast { co, next } => {
+                info = z.add_cast(info, co)
+                k = next
+            }
+            .Ty { arg, hole, next } => {
+                info = z.add_ty_arg(info, arg, hole)
+                k = next
+            }
+            .Val { dup, hole, arg, env: at, next } => {
+                if s.unique(info.fun) == fhc.exact.builtin.RUN_RW_KEY { if z.run_rw_result(info) is .Some(res) {
+                    let after = 0u32
+                    let e = z.run_rw(mut s, env, info.fun, res, hole, arg, at, next, mut after)
+                    return .Rebuild { env, e, k: after }
+                } }
+                if !(dup is .No) {
+                    info = z.add_val_arg(mut s, info, arg, hole)
+                    k = next
+                    continue
+                }
+                let inner = z.envs[at.to_u64()].within(env.in_scope)
+                if env.mode.case_case && s.is_strict_arg(mut info) {
+                    let fun = z.save_call(info)
+                    return .Eval { env: inner, e: arg, k: z.cont(.StrictArg { dup: .Simplified, fun, fun_ty: hole, next }) }
+                }
+                z.frames.push(.Arg { acc, env, info, hole, k: next })
+                acc = SimplFloats {}
+                let ty = z.lazy_ty(.ArgOf { of: hole })
+                return .Eval { env: inner, e: arg, k: z.lazy_arg_stop(mut s, ty, info) }
+            }
+            _ => return .Rebuild { env, e: z.call_expr(mut s, info), k }
+        }
+    }
+    .Done { in_scope: env.in_scope, e: Expr {} }
+}
+
+/// For `runRW#` with its two type arguments: the type of the result.
+priv fn Simplifier.run_rw_result(z: Simplifier, info: ArgInfo) -> Option<Ty> {
+    if info.args == 0 { return .None }
+    let last = z.specs[info.args.to_u64()]
+    if last.before == 0 { return .None }
+    let first = z.specs[last.before.to_u64()]
+    if first.before != 0 || !(first.spec is .Ty { .. }) { return .None }
+    match last.spec { .Ty { arg, .. } => .Some(arg), _ => .None }
+}
+
+/// `rebuildCall` for `runRW#`: moves what follows into the argument. Gives the call, and `after` is what follows it.
+priv fn Simplifier.run_rw(mut z: Simplifier, mut s: Store, env: SimplEnv, fun: Var, hole_ty: Ty, fun_ty: LazyTy, arg: Expr, arg_at: u32, k: u32, mut after: u32) -> Expr {
+    let arg_env = z.envs[arg_at.to_u64()].within(env.in_scope)
+    let res = hole_ty
+    let inner = 0u32
+    if env.mode.case_case {
+        let ty = z.cont_result_ty(k)
+        res = z.force_ty(mut s, ty)
+        after = z.boring_stop(ty)
+        inner = k
+    } else {
+        after = k
+        let ty = z.ready_ty(hole_ty)
+        inner = z.boring_stop(ty)
+    }
+    let new = match s.expr(arg) {
+        .Lam { v, body } => {
+            let (env1, w) = z.binder(mut s, arg_env, v)
+            let e = z.expr_c(mut s, env1, body, inner)
+            s.add_expr(.Lam { v: w, body: e })
+        }
+        _ => {
+            let world = s.real_world_state_ty()
+            let w = s.simpl_new_id("s", s.wired.many_ty, world)
+            let mult = match s.split_fun_ty(z.force_ty(mut s, fun_ty)) { .Some(f) => f.mult, .None => s.wired.many_ty }
+            let env1 = s.add_new_in_scope_ids(arg_env, [w])
+            let hole = z.ready_ty(s.mk_vis_fun_ty(mult, world, res))
+            let at = z.save(env1)
+            let next = z.cont(.Val { dup: .Simplified, hole, arg: s.mk_var(w), env: at, next: inner })
+            let e = z.expr_c(mut s, env1, arg, next)
+            s.add_expr(.Lam { v: w, body: e })
+        }
+    }
+    s.mk_apps(s.mk_var(fun), [s.mk_ty_arg(s.runtime_rep(res)), s.mk_ty_arg(res), new])
+}
+
+// ---- Case ----
+
+/// `rebuildCase`
+priv fn Simplifier.rebuild_case(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, scrut: Expr, binder: Var, alts: fhc.exact.List, k: u32) -> SimplStep {
+    if s.expr(scrut) is .Lit { lit } { if !lit.is_lifted() {
+        z.ticks += 1
+        return match s.find_alt(.Lit { lit }, s.alts_of(alts)) {
+            .Some(a) => {
+                let (f, inner) = z.aux_bind(mut s, env, binder, scrut)
+                acc = z.add_floats(acc, f)
+                .Eval { env: inner, e: a.rhs, k }
+            }
+            .None => z.missing_alt(mut s, env, k)
+        }
+    } }
+    if s.expr_is_con_app(env.for_matching(), scrut) is .Some(app) {
+        z.ticks += 1
+        let scope = s.force(app.in_scope)
+        return z.known_con(mut s, mut acc, env.within(scope), scrut, app, binder, alts, k)
+    }
+    if alts.len == 1 {
+        let a = s.alts[alts.from.to_u64()]
+        let all_dead = s.all_dead(a.vars)
+        let plain_seq = all_dead && s.is_dead_binder(binder)
+        if plain_seq && s.expr_ok_for_side_effects(scrut) { return .Eval { env, e: a.rhs, k } }
+        if all_dead && s.case_to_let(scrut, binder) {
+            z.ticks += 1
+            let (f, inner) = z.aux_bind(mut s, env, binder, scrut)
+            acc = z.add_floats(acc, f)
+            return .Eval { env: inner, e: a.rhs, k }
+        }
+        if plain_seq { if z.try_seq_rules(mut s, env, scrut, a.rhs, k) is .Some((e, rest)) { return .Eval { env: env.zap(), e, k: rest } } }
+        if !plain_seq { if s.case_rules2(scrut, binder, a) is .Some((new_scrut, new_binder, alt)) {
+            let new_alts = s.add_alts([alt])
+            return z.really_rebuild_case(mut s, mut acc, env, new_scrut, new_binder, new_alts, k)
+        } }
+    }
+    z.really_rebuild_case(mut s, mut acc, env, scrut, binder, alts, k)
+}
+
+/// `rebuildCase` when the scrutinee is a constructor application, and `knownCon`.
+priv fn Simplifier.known_con(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, scrut: Expr, app: ConApp, binder: Var, alts: fhc.exact.List, k: u32) -> SimplStep {
+    let a = match s.find_alt(.Data { con: app.con }, s.alts_of(alts)) { .Some(a) => a, .None => return z.missing_alt(mut s, env, k) }
+    if app.floats.len() > 0 {
+        let mult = s.mk_mult_mul(z.cont_hole_scaling(mut s, k), s.id_mult(binder))
+        z.frames.push(.Around { acc, in_scope: env.in_scope, from: z.around.len() })
+        acc = SimplFloats {}
+        for f in app.floats {
+            // `scale_float`
+            z.around.push(match f {
+                .Case { scrut: x, binder: v, con, vars } => {
+                    let scaled: Vec<Var> = []
+                    for w in s.vars_of(vars).to_vec() { scaled.push(s.scale_var_by(mult, w)) }
+                    .Case { scrut: x, binder: s.scale_var_by(mult, v), con, vars: s.add_vars(scaled) }
+                }
+                other => other
+            })
+        }
+    }
+    if a.con is .Default {
+        // `simple_rhs`
+        let rhs = if s.expr_is_trivial(scrut) { scrut } else { s.mk_apps(s.mk_ty_apps(s.mk_var(s.data_con_work_id(app.con)), app.tys), app.args) }
+        let (f, inner) = z.aux_bind(mut s, env, binder, rhs)
+        acc = z.add_floats(acc, f)
+        return .Eval { env: inner, e: a.rhs, k }
+    }
+    // `bind_args`
+    let dead = s.is_dead_binder(binder)
+    let inner = env
+    let n = a.vars.len.to_u64()
+    if n != app.args.len() { s.panic("bind_args") }
+    for i in 0..std.num.min(n, app.args.len()) {
+        let v = s.var_at(a.vars, i.to_u32())
+        match s.expr(app.args[i]) {
+            .Type { ty } => inner = s.extend_tv_env(inner, v, ty)
+            .Coercion { co } => inner = s.extend_cv_env(inner, v, co)
+            _ => {
+                let w = if dead { v } else { s.set_id_occ(v, NO_OCC) }
+                let (f, next) = z.aux_bind(mut s, inner, w, app.args[i])
+                acc = z.add_floats(acc, f)
+                inner = next
+            }
+        }
+    }
+    // `bind_case_bndr`
+    if !dead {
+        if s.expr_is_trivial(scrut) { inner = z.extend_ids(mut s, inner, binder, .DoneEx { e: scrut, join: .None }) } else {
+            let args: Vec<Expr> = []
+            for i in 0..a.vars.len { args.push(z.simpl_var(mut s, inner, s.var_at(a.vars, i))) }
+            let e = s.mk_apps(s.mk_ty_apps(s.mk_var(s.data_con_work_id(app.con)), app.tys), args)
+            let (f, next) = z.aux_bind(mut s, inner, binder, e)
+            acc = z.add_floats(acc, f)
+            inner = next
+        }
+    }
+    .Eval { env: inner, e: a.rhs, k }
+}
+
+/// `GHC.Core.Make.wrapFloats`, with those in `Simplifier.around` from `from` on, which it takes away.
+priv fn Simplifier.wrap_around(mut z: Simplifier, mut s: Store, from: u64, body: Expr) -> Expr {
+    let e = body
+    while z.around.len() > from {
+        let f = z.around.pop() catch { _ => break }
+        e = s.wrap_float(f, e)
+    }
+    e
+}
+
+/// `simplVar`
+priv fn Simplifier.simpl_var(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var) -> Expr {
+    if s.is_ty_var(v) { return s.mk_ty_arg(s.subst_ty(env.subst(), s.mk_ty_var_ty(v))) }
+    if s.is_co_var(v) { return s.add_expr(.Coercion { co: s.subst_co(env.subst(), s.mk_co_var_co(v)) }) }
+    match z.subst_id(mut s, env, v) {
+        .ContEx { tvs, cvs, ids, e } => z.expr(mut s, SimplEnv { tvs, cvs, ids, ..env }, e)
+        .DoneId { v: w } => s.mk_var(w)
+        .DoneEx { e, .. } => e
+    }
+}
+
+/// `missingAlt`
+priv fn Simplifier.missing_alt(mut z: Simplifier, mut s: Store, env: SimplEnv, k: u32) -> SimplStep {
+    let ty = z.force_ty(mut s, z.cont_result_ty(k))
+    .Done { in_scope: env.in_scope, e: s.mk_impossible_expr(ty, "Simplify.Iteration.missingAlt") }
+}
+
+/// `doCaseToLet`
+priv fn Store.case_to_let(mut s: Store, scrut: Expr, binder: Var) -> bool {
+    if s.is_ty_var(binder) || s.is_co_var(binder) { return s.is_ty_co_arg(scrut) }
+    if s.is_unlifted_type(s.expr_type(scrut)) { return s.expr_ok_for_speculation(scrut) }
+    s.expr_is_hnf(scrut) || s.is_str_used_dmd(s.id_info(binder).demand)
+}
+
+/// `reallyRebuildCase`, and the first part of `simplAlts`
+priv fn Simplifier.really_rebuild_case(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, scrut: Expr, binder: Var, alts: fhc.exact.List, k: u32) -> SimplStep {
+    if !env.mode.case_case {
+        let ty = z.cont_hole_ty(mut s, k)
+        let inner = z.boring_stop(ty)
+        return z.simpl_alts(mut s, mut acc, env, scrut, binder, s.alts_of(alts), inner, k)
+    }
+    let (f, env1, k1) = z.dupable_case_cont(mut s, env, alts, k)
+    acc = z.add_floats(acc, f)
+    let mult = z.cont_hole_scaling(mut s, k)
+    let v = s.scale_id_by(mult, binder)
+    let scaled = s.scale_alts_by(mult, s.alts_of(alts))
+    z.simpl_alts(mut s, mut acc, env1, scrut, v, scaled, k1, 0)
+}
+
+/// The first part of `simplAlts`.
+priv fn Simplifier.simpl_alts(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from_scrut: Expr, binder: Var, alts: [Alt], k: u32, after: u32) -> SimplStep {
+    let scrut = from_scrut
+    let (env1, v) = z.binder(mut s, env, binder)
+    v = s.set_evaluated(v)
+    let inner = s.modify_in_scope(env1, v)
+    // `improveSeq`
+    if alts.len() == 1 && alts[0].con is .Default {
+        let (co, ty) = s.top_normalise_type(s.var_type(v))
+        if co.id != 0 {
+            let old = v
+            v = s.simpl_new_id("nt", s.wired.many_ty, ty)
+            let e = s.add_expr(.Cast { e: s.mk_var(v), co: s.mk_sym_co(co) })
+            inner = z.extend_ids(mut s, inner, binder, .DoneEx { e, join: .None })
+            scrut = s.add_expr(.Cast { e: scrut, co })
+        }
+    }
+    let (impossible, todo, refined) = z.prepare_alts(mut s, scrut, binder, alts)
+    let of = SimplAlts { env: inner, outer: env, scrut, binder: v, alts: s.add_alts(todo), refined, impossible: s.add_alt_cons(impossible), k, done: z.done_alts.len(), after }
+    z.next_alt(mut s, mut acc, of, 0)
+}
+
+/// `simplAlt` for the next alternative, or the end of `simplAlts`.
+priv fn Simplifier.next_alt(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, of: SimplAlts, i: u32) -> SimplStep {
+    if i < of.alts.len {
+        let a = s.settle_refined(s.alts[(of.alts.from + i).to_u64()], of.refined)
+        let (env, vars) = z.begin_alt(mut s, of.env, of.scrut, of.impossible, of.binder, a)
+        z.frames.push(.Alt { acc, of, next: i + 1, con: a.con, vars })
+        acc = SimplFloats {}
+        return .Eval { env, e: a.rhs, k: of.k }
+    }
+    let alts = z.done_alts[of.done..].to_vec()
+    z.done_alts.truncate(of.done)
+    let ty = z.force_ty(mut s, z.cont_result_ty(of.k))
+    let e = z.mk_case(mut s, of.scrut, of.binder, ty, alts)
+    if of.after == 0 { .Done { in_scope: of.outer.in_scope, e } } else { .Rebuild { env: of.outer, e, k: of.after } }
+}
+
+/// The first part of `simplAlt`: the environment for the right side, and the variables. `scrut` is 0 when it isn't known.
+priv fn Simplifier.begin_alt(mut z: Simplifier, mut s: Store, env: SimplEnv, scrut: Expr, impossible: fhc.exact.List, binder: Var, a: Alt) -> (SimplEnv, Vars) {
+    match a.con {
+        .Default => {
+            let unfolding = if impossible.len == 0 { EVALD } else { s.add_unfolding(.OtherCon { cons: impossible }) }
+            (s.modify_in_scope(env, s.set_id_unfolding(binder, unfolding)), Vars {})
+        }
+        .Lit { lit } => (s.add_alt_unfoldings(env, scrut, binder, s.add_expr(.Lit { lit })), Vars {})
+        .Data { con } => {
+            let vs = s.add_evals(scrut, con, a.vars)
+            let (inner, new) = z.binders(mut s, env, vs)
+            let vars = s.add_vars(new)
+            let app = s.con_app_of(con, s.ty_con_app_args(s.var_type(binder)), vars)
+            (s.add_alt_unfoldings(inner, scrut, binder, app), vars)
+        }
+    }
+}
+
+/// `addAltUnfoldings`
+priv fn Store.add_alt_unfoldings(mut s: Store, env: SimplEnv, scrut: Expr, binder: Var, app: Expr) -> SimplEnv {
+    let simple = s.add_unfolding(.Later { of: .Rhs { top: false, bottoming: false, e: app } })
+    let out = s.modify_in_scope(env, s.set_id_unfolding(binder, simple))
+    if scrut.id == 0 { return out }
+    match s.scrut_binder_swap(scrut) {
+        .Some((v, co)) => {
+            let at = if co.id == 0 { simple } else { s.add_unfolding(.Later { of: .Rhs { top: false, bottoming: false, e: s.mk_cast_mco(app, co) } }) }
+            s.modify_in_scope(out, s.set_id_unfolding(v, at))
+        }
+        .None => out
+    }
+}
+
+/// `addEvals`: strict fields are evaluated, and occurrences are forgotten.
+priv fn Store.add_evals(mut s: Store, scrut: Expr, con: DataCon, vars: Vars) -> Vec<Var> {
+    let vs = s.vars_of(vars).to_vec()
+    // The value that `seq#` gives back is evaluated.
+    if scrut.id != 0 && vs.len() == 2 && s.is_unboxed_tuple_tycon(s.datacon_header(con).rep_tycon) {
+        let (fun, args) = s.collect_args(scrut)
+        if args.len() == 4 { if s.expr(fun) is .Var { v } { if s.id_details(v) is .PrimOp { op, .. } && fhc.exact.builtin.PRIM_OPS[op.to_u64()].op == .SeqOp {
+            return [vs[0], s.set_id_unfolding(s.set_id_occ(vs[1], NO_OCC), EVALD)]
+        } } }
+    }
+    let strict = s.data_con_rep_strictness(con)
+    let out: Vec<Var> = []
+    let i = 0u64
+    for v in vs {
+        if s.is_ty_var(v) {
+            out.push(v)
+            continue
+        }
+        let w = s.set_id_occ(v, NO_OCC)
+        out.push(if strict[i] { s.set_id_unfolding(w, EVALD) } else { w })
+        i += 1
+    }
+    out
+}
+
+// ---- Continuations that are used more than once ----
+
+/// `mkDupableCaseCont`
+priv fn Simplifier.dupable_case_cont(mut z: Simplifier, mut s: Store, env: SimplEnv, alts: fhc.exact.List, k: u32) -> (SimplFloats, SimplEnv, u32) {
+    if !s.alts_would_dup(alts) { return (env.no_floats(), env, k) }
+    let (f, dup) = z.dupable_cont(mut s, env, ArgDmds {}, k)
+    (f, SimplEnv { in_scope: f.in_scope, depth: env.depth + 1, ..env }, dup)
+}
+
+/// `altsWouldDup`: whether more than one alternative can return.
+priv fn Store.alts_would_dup(mut s: Store, alts: fhc.exact.List) -> bool {
+    let n = 0u32
+    for i in 0..alts.len {
+        // The last alternative matters only if one before it returns.
+        if i + 1 == alts.len && n == 0 { return false }
+        if !s.expr_is_dead_end(s.alts[(alts.from + i).to_u64()].rhs) { n += 1 }
+        if n == 2 { return true }
+    }
+    false
+}
+
+/// `mkDupableContWithDmds`
+priv fn Simplifier.dupable_cont(mut z: Simplifier, mut s: Store, env: SimplEnv, dmds: ArgDmds, k: u32) -> (SimplFloats, u32) {
+    if z.cont_is_dupable(k) { return (env.no_floats(), k) }
+    match z.conts[k.to_u64()] {
+        .Stop { .. } => (env.no_floats(), k)
+        .Cast { co, next } => {
+            let (f, dup) = z.dupable_cont(mut s, env, dmds, next)
+            (f, z.cont(.Cast { co, next: dup }))
+        }
+        .Ty { arg, hole, next } => {
+            let (f, dup) = z.dupable_cont(mut s, env, dmds, next)
+            (f, z.cont(.Ty { arg, hole, next: dup }))
+        }
+        .Val { arg, dup, env: at, hole, next } => {
+            let rest = dmds
+            let demand = if rest.is_empty() { 0 } else { s.take_demand(mut rest) }
+            let (f, dup_next) = z.dupable_cont(mut s, env, rest, next)
+            let (_, new_env, e) = z.simpl_arg(mut s, env.within(f.in_scope), dup, hole, at, arg)
+            let text = s.intern("karg")
+            let (named, trivial) = z.make_trivial(mut s, env, false, demand, text, e)
+            let all = z.add_let_floats(mut s, f, named)
+            let done_env = z.save(z.envs[new_env.to_u64()].within(all.in_scope))
+            (all, z.cont(.Val { dup: .Ok, hole, arg: trivial, env: done_env, next: dup_next }))
+        }
+        .StrictBind { binder, body, from, env: at, next, .. } => {
+            let (inner, v) = z.binder(mut s, z.envs[at.to_u64()].within(env.in_scope), binder)
+            let (f, e) = z.run(mut s, from.body(inner, body, next))
+            let join_body = z.wrap_floats(mut s, f, e)
+            z.dupable_strict_bind(mut s, env, v, join_body, z.cont_result_ty(next))
+        }
+        .StrictArg { fun, fun_ty, next, .. } => {
+            let info = z.calls[fun.to_u64()]
+            if s.data_con_of_id(info.fun).id == 0 && z.thumbs_up_plan_a(next) {
+                let rest = info.dmds
+                let _ = s.take_demand(mut rest)
+                let (f, dup) = z.dupable_cont(mut s, env, rest, next)
+                // The last argument is the first to be named.
+                let args = z.call_args(info.args)
+                args.reverse()
+                let text = s.intern("arg")
+                let new: Vec<ArgSpec> = []
+                for a in args {
+                    new.push(match a {
+                        .Val { demand, arg, hole } => {
+                            let (named, e) = z.make_trivial(mut s, env, false, demand, text, arg)
+                            f = z.add_let_floats(mut s, f, named)
+                            .Val { demand, arg: e, hole }
+                        }
+                        other => other
+                    })
+                }
+                new.reverse()
+                info.args = 0
+                for a in new { info = z.with_spec(info, a) }
+                let at = z.save_call(info)
+                return (f, z.cont(.StrictArg { dup: .Ok, fun: at, fun_ty, next: dup }))
+            }
+            let (mult, ty) = match s.split_fun_ty(z.force_ty(mut s, fun_ty)) { .Some(t) => (t.mult, t.arg), .None => (s.wired.many_ty, Ty {}) }
+            let v = s.simpl_new_id("arg", mult, ty)
+            let inner = s.add_new_in_scope_ids(env, [v])
+            let x = s.mk_var(v)
+            let call = z.add_val_arg(mut s, info, x, fun_ty)
+            let (f, e) = z.run(mut s, .Call { env: inner, info: call, k: next })
+            let body = z.wrap_floats(mut s, f, e)
+            z.dupable_strict_bind(mut s, inner, v, body, z.cont_result_ty(next))
+        }
+        .Select { binder, alts, env: at, next, .. } => {
+            z.ticks += 1
+            let from_env = z.envs[at.to_u64()]
+            let (f, alt_env, alt_k) = z.dupable_case_cont(mut s, from_env.within(env.in_scope), alts, next)
+            let mult = z.cont_hole_scaling(mut s, next)
+            let scaled = s.scale_id_by(mult, binder)
+            let (inner, v) = z.binder(mut s, alt_env, scaled)
+            let done: Vec<Alt> = []
+            for a in s.scale_alts_by(mult, s.alts_of(alts)) {
+                let (env1, vars) = z.begin_alt(mut s, inner, Expr {}, fhc.exact.List {}, v, a)
+                done.push(Alt { con: a.con, vars, rhs: z.expr_c(mut s, env1, a.rhs, alt_k) })
+            }
+            let joins = 0u32
+            let new: Vec<Alt> = []
+            for a in done { new.push(z.dupable_alt(mut s, v, mut joins, a)) }
+            let all = z.add_join_floats(mut s, f, joins)
+            let done_env = z.save(from_env.zap().within(all.in_scope))
+            let stop = z.boring_stop(z.cont_result_ty(next))
+            (all, z.cont(.Select { dup: .Ok, binder: v, alts: s.add_alts(new), env: done_env, next: stop }))
+        }
+    }
+}
+
+/// `thumbsUpPlanA`
+priv fn Simplifier.thumbs_up_plan_a(z: Simplifier, from: u32) -> bool {
+    !(z.conts[z.skip_args(from, true).to_u64()] is .StrictArg { .. })
+}
+
+/// `mkDupableStrictBind`
+priv fn Simplifier.dupable_strict_bind(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Var, rhs: Expr, res: LazyTy) -> (SimplFloats, u32) {
+    let stop = z.boring_stop(res)
+    if s.expr_is_trivial(rhs) {
+        let at = z.save(env.zap())
+        return (env.no_floats(), z.cont(.StrictBind { dup: .Ok, from: .Let, binder: v, body: rhs, env: at, next: stop }))
+    }
+    let join = s.new_join_id(s.add_vars([v]), z.force_ty(mut s, res))
+    let bind = s.non_rec(join, s.add_expr(.Lam { v: s.set_id_one_shot(v, true), body: rhs }))
+    let f = z.add_join_floats(mut s, env.no_floats(), z.one_bind(bind))
+    let fun = z.save_call(ArgInfo { fun: join })
+    let fun_ty = z.ready_ty(s.var_type(join))
+    (f, z.cont(.StrictArg { dup: .Ok, fun, fun_ty, next: stop }))
+}
+
+/// `mkDupableAlt`: makes a join point of the right side unless it is trivial, and adds it to `joins`.
+priv fn Simplifier.dupable_alt(mut z: Simplifier, mut s: Store, binder: Var, mut joins: u32, a: Alt) -> Alt {
+    if s.expr_is_trivial(a.rhs) { return a }
+    // `abstract_binders`: the variables that occur, and whether they are strict fields.
+    let marked: Vec<(Var, bool)> = []
+    let strict: Vec<bool> = match a.con { .Data { con } => s.data_con_rep_strictness(con), _ => [] }
+    let i = 0u64
+    for v in s.vars_of(a.vars).to_vec() {
+        if s.is_ty_var(v) {
+            marked.push((v, false))
+            continue
+        }
+        if !s.is_dead_binder(v) { marked.push((v, strict[i])) }
+        i += 1
+    }
+    if !s.is_dead_binder(binder) { marked.push((binder, true)) }
+    let vars: Vec<Var> = []
+    let params: Vec<Var> = []
+    for (v, _) in marked {
+        vars.push(v)
+        params.push(if s.is_id(v) { s.zap_id_unfolding(s.set_id_one_shot(v, true)) } else { v })
+    }
+    let ty = s.expr_type(a.rhs)
+    let rhs = s.mk_lams_of(params, s.mk_strict_field_seqs(marked, a.rhs))
+    let list = s.add_vars(vars)
+    let join = s.new_join_id(list, ty)
+    joins = z.append(joins, z.one_bind(s.non_rec(join, rhs)))
+    Alt { rhs: s.mk_var_apps(s.mk_var(join), list), ..a }
+}

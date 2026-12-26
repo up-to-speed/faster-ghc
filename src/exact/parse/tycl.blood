@@ -1,0 +1,1263 @@
+/// Ported from GHC.Parser (`cl_decl`, `ty_decl`, `inst_decl`, `constr`, `deriving`, ..) and GHC.Parser.PostProcess (`mkTyData`, `mkClassDecl`,
+/// `mkFamDecl`, `checkTyClHdr`, `checkTyVars`, `mkGadtDecl`, `DisambTD DataConBuilder`, ..).
+///
+/// Types, classes, families and instances. Their heads and constructors are read as types and then taken apart. A place that GHC puts together
+/// from a declaration's parts leaves out parts that have none, such as `data T :: k`'s kind; `Parser.end` is then set back to where it ends.
+namespace fhc.exact.core
+
+/// Whether a declaration that only stands at top level starts here.
+fn Parser.at_top_decl(p: Parser) -> bool {
+    p.kind is .Data | .Newtype | .Type | .Class | .Instance | .Deriving | .Default | .Foreign | .PragmaDeprecated | .PragmaWarning | .PragmaRules | .PragmaAnn
+}
+
+/// `topdecl`, but for what `decl` reads
+fn Parser.top_decl(mut p: Parser, from: u64) {
+    match p.kind {
+        .Data | .Newtype => p.data_decl(from, false)
+        .Type => p.type_decl(from)
+        .Class => p.class_decl(from)
+        .Instance => p.instance_decl(from)
+        .Deriving => p.standalone_deriving(from)
+        .Default => {
+            p.advance()
+            p.expect(.LParen)
+            let base = p.base()
+            if !(p.kind is .RParen) {
+                loop {
+                    let ty = p.ktype()
+                    p.push(ty)
+                    if !p.eat(.Comma) { break }
+                }
+            }
+            let tys = p.seq(base)
+            p.expect(.RParen)
+            let d = p.s.hs.add_default_decl(Span {}, DefaultDeclData { tys })
+            let span = p.from(from)
+            p.emit_decl(span, .Default { d })
+        }
+        .Foreign => p.foreign_decl(from)
+        .PragmaRules => p.rules(from)
+        .PragmaAnn => p.annotation(from)
+        _ => p.warnings(from)
+    }
+}
+
+/// Makes a declaration that ends where `end` says. What encloses it doesn't see more of it either.
+priv fn Parser.span_until(mut p: Parser, from: u64, end: u64) -> Span {
+    p.end = end
+    p.span(from, end)
+}
+
+// ---- Heads ----
+
+/// What `checkTyClHdr` finds in a declaration's head. The arguments are left on the stack of lists.
+@derive(Copy)
+struct Head { name: LId = LId {}, fixity: LexFixity = .Prefix }
+
+/// `checkTyClHdr`. `applied` says that arguments follow.
+priv fn Parser.head_parts(mut p: Parser, ty: HsType, is_class: bool, applied: bool) -> Head {
+    match p.s.hs.type_(ty) {
+        .Var { v, .. } if p.rdr_space(v.id.rdr()) is .TcCls => return Head { name: v }
+        .Op { left, op, right, .. } if p.rdr_space(op.id.rdr()) is .TcCls => {
+            p.push_type_arg(.Val { ty: left })
+            p.push_type_arg(.Val { ty: right })
+            return Head { name: op, fixity: .Infix }
+        }
+        .Par { ty: inner } => {
+            if p.s.hs.type_(inner) is .Star { unicode } {
+                let x = p.rdr(if unicode { fhc.lex.N_STAR_SYMBOL } else { fhc.lex.N_STAR }, .TcCls)
+                p.warn("star-binder", p.s.hs.type__span(inner), .StarBinder)
+                return Head { name: LId { id: x.idp(), span: p.s.hs.type__span(ty) } }
+            }
+            return p.head_parts(inner, is_class, applied)
+        }
+        .App { fun, arg } => {
+            let head = p.head_parts(fun, is_class, true)
+            p.push_type_arg(.Val { ty: arg })
+            return head
+        }
+        .AppKind { ty: fun, kind } => {
+            let head = p.head_parts(fun, is_class, true)
+            p.push_type_arg(.Kind { kind })
+            return head
+        }
+        .Tuple { sort: .HsBoxedOrConstraintTuple, tys } if !applied => {
+            for i in 0..tys.len { p.push_type_arg(.Val { ty: p.s.hs.at(tys, i) }) }
+            let x = p.tuple_tycon_rdr(if is_class { .Constraint } else { .Boxed }, tys.len)
+            return Head { name: LId { id: x.idp(), span: p.s.hs.type__span(ty) } }
+        }
+        _ => {}
+    }
+    let span = p.s.hs.type__span(ty)
+    p.refuse_at(span, "PsErrMalformedTyOrClDecl")
+    Head {}
+}
+
+priv fn Parser.push_type_arg(mut p: Parser, node: HsTypeArgNode) {
+    let x = p.s.hs.add_type_arg(Span {}, node)
+    p.push(x)
+}
+
+/// `checkTyClHdr` and `checkTyVars`: a head whose arguments are type variables
+priv fn Parser.binding_head(mut p: Parser, ty: HsType, is_class: bool) -> (Head, HsQTyVars) {
+    let base = p.base()
+    let head = p.head_parts(ty, is_class, false)
+    let args: Seq<HsTypeArg> = p.seq(base)
+    for i in 0..args.len {
+        let b = match p.s.hs.type_arg(p.s.hs.at(args, i)) {
+            .Val { ty } => p.head_binder(ty, .Required)
+            .Kind { kind } => p.head_binder(kind, .Invisible)
+            _ => TyVarBndr {}
+        }
+        p.push(b)
+    }
+    (head, HsQTyVars { implicit: Seq {}, explicit: p.seq(base) })
+}
+
+/// One argument as a binder: `a` or `(a :: k)`, in parentheses or after `@`, which its place includes
+priv fn Parser.head_binder(mut p: Parser, ty: HsType, flag: BndrFlag) -> TyVarBndr {
+    let span = p.s.hs.type__span(ty)
+    if flag is .Invisible {
+        let at = p.s.spans[span.id.to_u64()]
+        at.col -= 1
+        p.s.spans.push(at)
+        span = Span { id: (p.s.spans.len() - 1).to_u32() }
+    }
+    let inner = ty
+    loop {
+        match p.s.hs.type_(inner) {
+            .Par { ty: next } => inner = next
+            .Var { v, .. } if p.rdr_space(v.id.rdr()) is .TyVar => return p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag, v })
+            .KindSig { ty: var, kind } => {
+                if p.s.hs.type_(var) is .Var { v, .. } {
+                    if p.rdr_space(v.id.rdr()) is .TyVar { return p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag, v, kind }) }
+                }
+                break
+            }
+            _ => break
+        }
+    }
+    p.refuse_at(p.s.hs.type__span(inner), "PsErrUnexpectedTypeInDecl")
+    TyVarBndr {}
+}
+
+/// `tycl_hdr`: a context, if there is one, and the head
+priv fn Parser.context_and_head(mut p: Parser) -> (Seq<HsType>, HsType) {
+    let ty = p.btype()
+    if !(p.kind is .DArrow) { return (Seq {}, ty) }
+    let ctxt = p.check_context(ty)
+    p.advance()
+    (ctxt, p.btype())
+}
+
+// ---- Data types ----
+
+/// `data` and `newtype` at top level. After `type data`, `type_data` is true and the current token is the `data`.
+priv fn Parser.data_decl(mut p: Parser, from: u64, type_data: bool) {
+    let newtype = p.kind is .Newtype
+    p.advance()
+    if !type_data && !newtype && p.is_word(fhc.lex.N_FAMILY) {
+        p.advance()
+        let family = p.data_family(from, .TopLevel, true)
+        let span = p.from(from)
+        let d = p.s.hs.add_family_decl(Span {}, family)
+        let d = p.s.hs.add_ty_cl_decl(Span {}, .Fam { d })
+        return p.emit_decl(span, .TyCl { d })
+    }
+    if !type_data && p.eat(.Instance) {
+        let inst = p.data_instance(newtype)
+        let span = p.from(from)
+        let d = p.s.hs.add_data_fam_inst(Span {}, inst)
+        let d = p.s.hs.add_inst_decl(Span {}, .DataFam { d })
+        return p.emit_decl(span, .Inst { d })
+    }
+    let ctype = p.capi_ctype()
+    let (ctxt, ty) = p.context_and_head()
+    let end = p.end
+    let (head, tvs) = p.binding_head(ty, false)
+    let (defn, end) = p.data_defn(ctype, ctxt, newtype, type_data, end)
+    let d = p.s.hs.add_data_decl(Span {}, DataDeclData { name: head.name, tvs, fixity: head.fixity, defn })
+    let d = p.s.hs.add_ty_cl_decl(Span {}, .Data { d })
+    let span = p.span_until(from, end)
+    p.emit_decl(span, .TyCl { d })
+}
+
+/// `capi_ctype`
+priv fn Parser.capi_ctype(mut p: Parser) -> CType {
+    if !(p.kind is .PragmaCType) { return CType {} }
+    let text = p.token_text()
+    p.advance()
+    let (name_text, name) = p.string_token()
+    let header = Str {}
+    let header_text = Str {}
+    if p.kind is .String {
+        header = name
+        header_text = name_text
+        let (second_text, second) = p.string_token()
+        name = second
+        name_text = second_text
+    }
+    p.expect(.PragmaClose)
+    CType { header, name, text, header_text, name_text }
+}
+
+/// What follows the head of a data type: its kind, constructors and derivings. `end` is where the head ends; the end of the whole is `.1`.
+priv fn Parser.data_defn(mut p: Parser, ctype: CType, ctxt: Seq<HsType>, newtype: bool, type_data: bool, end: u64) -> (HsDataDefn, u64) {
+    let last = end
+    let kind = HsType {}
+    let cons: Seq<ConDecl> = Seq {}
+    if p.eat(.Equal) {
+        let base = p.base()
+        loop {
+            let c = p.constr(type_data)
+            p.push(c)
+            if !p.eat(.Bar) { break }
+        }
+        cons = p.seq(base)
+        last = p.end
+    } else {
+        if p.eat(.DColon) { kind = p.ctype() }
+        if p.eat(.Where) {
+            last = p.end
+            cons = p.gadt_constrs(type_data, mut last)
+        } else { cons = p.s.hs.list([]) }
+    }
+    let base = p.base()
+    while p.kind is .Deriving {
+        let d = p.deriving()
+        p.push(d)
+        last = p.end
+    }
+    let derivs = p.seq(base)
+    if ctxt.given() && !p.exts.has(.DatatypeContexts) { p.refuse("PsErrIllegalDataTypeContext") }
+    let all: DataDefnCons = .Data { type_data, cons }
+    if newtype {
+        if cons.len == 1 { all = .New { con: p.s.hs.at(cons, 0) } } else { p.refuse("PsErrMultipleConForNewtype") }
+    }
+    (p.s.hs.add_data_defn(Span {}, HsDataDefnData { ctxt, ctype, kind, cons: all, derivs }), last)
+}
+
+/// `constr`
+priv fn Parser.constr(mut p: Parser, type_data: bool) -> ConDecl {
+    let from = p.here
+    let forall_ = p.at_forall()
+    let ex_tvs: Seq<TyVarBndr> = Seq {}
+    if forall_ {
+        p.advance()
+        ex_tvs = p.tv_bndrs()
+        p.forall_dot()
+    } else { ex_tvs = p.s.hs.list([]) }
+    let ty = p.btype()
+    let ctxt: Seq<HsType> = Seq {}
+    if p.kind is .DArrow {
+        ctxt = p.check_context(ty)
+        p.advance()
+        ty = p.btype()
+    }
+    let (name, args) = p.con_parts(ty)
+    if type_data { name = p.type_level_con(name) }
+    let d = p.s.hs.add_h98_con_decl(Span {}, H98ConDeclData { name, forall_, ex_tvs, ctxt, args })
+    let span = p.from(from)
+    p.s.hs.add_con_decl(span, .H98 { d })
+}
+
+/// Takes a constructor that was read as a type apart (`DisambTD DataConBuilder`).
+priv fn Parser.con_parts(mut p: Parser, ty: HsType) -> (LId, ConDeclArgs) {
+    match p.s.hs.type_(ty) {
+        .Op { promoted, left, op, right } => return p.infix_con(promoted, left, op, right)
+        .Bang { unpack, strict: .None, ty: inner } if !(unpack is .None) => {
+            // `{-# UNPACK #-} a :+ b`: the pragma is about the left operand.
+            if p.s.hs.type_(inner) is .Op { promoted, left, op, right } {
+                let span = p.join_spans(p.s.hs.type__span(ty), p.s.hs.type__span(left))
+                let node: HsTypeNode = match p.s.hs.type_(left) {
+                    .Bang { unpack: .None, strict, ty: arg } => .Bang { unpack, strict, ty: arg }
+                    _ => .Bang { unpack, strict: .None, ty: left }
+                }
+                let marked = p.s.hs.add_type(span, node)
+                return p.infix_con(promoted, marked, op, right)
+            }
+            let span = p.s.hs.type__span(ty)
+            p.refuse_at(span, "PsErrUnpackDataCon")
+            return (LId {}, .Prefix { args: Seq {} })
+        }
+        _ => {}
+    }
+    let base = p.base()
+    let name = p.prefix_con(ty, true)
+    let tys: Seq<HsType> = p.seq(base)
+    if tys.len == 1 {
+        if p.s.hs.type_(p.s.hs.at(tys, 0)) is .Rec { fields } { return (name, .Rec { fields }) }
+    }
+    for i in 0..tys.len { p.push_scaled(.One, p.s.hs.at(tys, i)) }
+    (name, .Prefix { args: p.seq(base) })
+}
+
+/// The place from the start of `a` to the end of `b`
+priv fn Parser.join_spans(mut p: Parser, a: Span, b: Span) -> Span {
+    let at = p.s.spans[a.id.to_u64()]
+    let to = p.s.spans[b.id.to_u64()]
+    at.end_line = to.end_line
+    at.end_col = to.end_col
+    p.s.spans.push(at)
+    Span { id: (p.s.spans.len() - 1).to_u32() }
+}
+
+fn Parser.push_scaled(mut p: Parser, arrow: HsArrow, ty: HsType) {
+    let x = p.s.hs.add_scaled(Span {}, HsScaledData { arrow, ty })
+    p.push(x)
+}
+
+priv fn Parser.infix_con(mut p: Parser, promoted: Promotion, left: HsType, op: LId, right: HsType) -> (LId, ConDeclArgs) {
+    let inner = right
+    loop {
+        match p.s.hs.type_(inner) {
+            .Bang { ty, .. } => inner = ty
+            .Op { .. } => {
+                p.refuse_at(op.span, "PsErrInvalidInfixDataCon")
+                break
+            }
+            _ => break
+        }
+    }
+    let name = p.ty_con_to_data_con(op, promoted)
+    let left = p.s.hs.add_scaled(Span {}, HsScaledData { arrow: .One, ty: left })
+    let right = p.s.hs.add_scaled(Span {}, HsScaledData { arrow: .One, ty: right })
+    (name, .Infix { left, right })
+}
+
+/// The name of a prefix constructor; its fields are left on the stack of lists.
+priv fn Parser.prefix_con(mut p: Parser, ty: HsType, whole: bool) -> LId {
+    match p.s.hs.type_(ty) {
+        .App { fun, arg } => {
+            let name = p.prefix_con(fun, false)
+            // `mkHsAppTy` put the argument into parentheses of the same place.
+            let field = arg
+            if p.s.hs.type_(arg) is .Par { ty: inner } {
+                if p.s.hs.type__span(arg) == p.s.hs.type__span(inner) { field = inner }
+            }
+            p.push(field)
+            return name
+        }
+        .Var { promoted, v } => return p.ty_con_to_data_con(v, promoted)
+        .Tuple { sort: .HsBoxedOrConstraintTuple, tys } => {
+            for i in 0..tys.len { p.push(p.s.hs.at(tys, i)) }
+            let x = p.tuple_datacon_rdr(.Boxed, tys.len)
+            return LId { id: x.idp(), span: p.s.hs.type__span(ty) }
+        }
+        _ => {}
+    }
+    let span = p.s.hs.type__span(ty)
+    p.refuse_at(span, "PsErrInvalidDataCon")
+    LId {}
+}
+
+/// `tyConToDataCon` and `checkNotPromotedDataCon`
+priv fn Parser.ty_con_to_data_con(mut p: Parser, v: LId, promoted: Promotion) -> LId {
+    if promoted is .IsPromoted { p.refuse_at(v.span, "PsErrIllegalPromotionQuoteDataCon") }
+    let x = v.id.rdr()
+    let text: Str = match p.s.hs.rdr(x) {
+        .Unqual { occ } | .Qual { occ, .. } | .Orig { occ, .. } => occ.text
+        .Exact { name } => Str { id: p.s.names.names[name.id.to_u64()].occ }
+    }
+    // `okConOcc`
+    let bytes = p.s.names.text_of(text.id)
+    let c = if bytes.len() > 0 { bytes[0] } else { 0 }
+    if c != ':' && fhc.lex.letter_at(bytes, 0) != 2 { p.refuse_at(v.span, "PsErrNotADataCon") }
+    LId { id: p.with_space(x, .Data).idp(), span: v.span }
+}
+
+/// `promoteRdrName`, for the constructors of a `type data`
+priv fn Parser.type_level_con(mut p: Parser, v: LId) -> LId {
+    match p.s.hs.rdr(v.id.rdr()) {
+        .Unqual { .. } | .Qual { .. } => LId { id: p.with_space(v.id.rdr(), .TcCls).idp(), span: v.span }
+        _ => v
+    }
+}
+
+/// `gadt_constrlist`, after the `where`. `last` becomes the last constructor's end; semicolons and braces don't count.
+priv fn Parser.gadt_constrs(mut p: Parser, type_data: bool, mut last: u64) -> Seq<ConDecl> {
+    let at = p.token_span()
+    let block = p.open_block(false)
+    let base = p.base()
+    let first = true
+    while p.block_next(block, first) {
+        first = false
+        if !p.at_con() {
+            p.block_stop(block)
+            break
+        }
+        let from = p.here
+        let names = p.base()
+        loop {
+            let c = p.con(false)
+            p.push(if type_data { p.type_level_con(c) } else { c })
+            if !p.eat(.Comma) { break }
+        }
+        let names: Seq<LId> = p.seq(names)
+        p.expect(.DColon)
+        let ty = p.sigtype()
+        let d = p.gadt_con(names, ty)
+        let span = p.from(from)
+        let c = p.s.hs.add_con_decl(span, .Gadt { d })
+        p.push(c)
+        last = p.end
+    }
+    let cons: Seq<ConDecl> = p.seq(base)
+    if cons.len == 0 && !p.exts.has(.GADTSyntax) { p.refuse_at(at, "PsErrIllegalWhereInDataDecl") }
+    cons
+}
+
+/// `mkGadtDecl`
+priv fn Parser.gadt_con(mut p: Parser, names: Seq<LId>, ty: HsSigType) -> GadtConDecl {
+    let sig = p.s.hs.sig_type(ty)
+    // `splitLHsGadtTy`
+    let ctxt: Seq<HsType> = Seq {}
+    let body = sig.body
+    if p.s.hs.type_(body) is .Qual { ctxt: given, body: rest, .. } {
+        ctxt = given
+        body = rest
+    }
+    if p.s.hs.type_(body) is .Fun { arrow, arg, res } {
+        if p.s.hs.type_(arg) is .Rec { fields } {
+            if !(arrow is .Many) { p.refuse_at(p.s.hs.type__span(body), "PsErrIllegalGadtRecordMultiplicity") }
+            return p.s.hs.add_gadt_con_decl(Span {}, GadtConDeclData { names, outer: sig.outer, ctxt, args: .Rec { fields }, res })
+        }
+    }
+    // `splitHsFunType`
+    let base = p.base()
+    loop {
+        match p.s.hs.type_(body) {
+            .Par { ty: inner } => body = inner
+            .Fun { arrow, arg, res } => {
+                p.push_scaled(arrow, arg)
+                body = res
+            }
+            _ => break
+        }
+    }
+    let args = p.seq(base)
+    p.s.hs.add_gadt_con_decl(Span {}, GadtConDeclData { names, outer: sig.outer, ctxt, args: .Prefix { args }, res: body })
+}
+
+// ---- Deriving ----
+
+/// `deriving`
+priv fn Parser.deriving(mut p: Parser) -> DerivClause {
+    let from = p.here
+    p.advance()
+    let strategy = p.plain_strategy()
+    let tys: DerivClauseTys = .Multi { tys: Seq {} }
+    if p.kind is .ConId | .QConId {
+        let v = p.take_lid(.TcCls)
+        let ty = p.s.hs.add_type(v.span, .Var { promoted: .NotPromoted, v })
+        tys = .Single { ty: p.to_sig_type(ty) }
+    } else {
+        p.expect(.LParen)
+        let base = p.base()
+        if !(p.kind is .RParen) {
+            loop {
+                let ty = p.sigktype()
+                p.push(ty)
+                if !p.eat(.Comma) { break }
+            }
+        }
+        tys = .Multi { tys: p.seq(base) }
+        p.expect(.RParen)
+    }
+    if strategy.id == 0 && p.is_word(fhc.lex.N_VIA) { strategy = p.via_strategy() }
+    let span = p.from(from)
+    p.s.hs.add_deriv_clause(span, DerivClauseData { strategy, tys })
+}
+
+/// `deriv_strategy_no_via`, if one is here
+priv fn Parser.plain_strategy(mut p: Parser) -> DerivStrategy {
+    let node: DerivStrategyNode = if p.is_word(fhc.lex.N_STOCK) { .Stock } else if p.is_word(fhc.lex.N_ANYCLASS) { .Anyclass } else if p.kind is .Newtype { .Newtype } else { return DerivStrategy {} }
+    let span = p.token_span()
+    p.advance()
+    p.s.hs.add_deriv_strategy(span, node)
+}
+
+/// `deriv_strategy_via`
+priv fn Parser.via_strategy(mut p: Parser) -> DerivStrategy {
+    let from = p.here
+    p.advance()
+    let sig = p.sigktype()
+    let span = p.from(from)
+    p.s.hs.add_deriv_strategy(span, .Via { sig })
+}
+
+/// `stand_alone_deriving`
+priv fn Parser.standalone_deriving(mut p: Parser, from: u64) {
+    p.advance()
+    let strategy = if p.is_word(fhc.lex.N_VIA) { p.via_strategy() } else { p.plain_strategy() }
+    p.expect(.Instance)
+    let overlap = p.overlap_pragma()
+    let ty = p.sig_wc_type()
+    let d = p.s.hs.add_deriv_decl(Span {}, DerivDeclData { ty, strategy, overlap })
+    let span = p.from(from)
+    p.emit_decl(span, .Deriv { d })
+}
+
+/// `overlap_pragma`
+priv fn Parser.overlap_pragma(mut p: Parser) -> OverlapMode {
+    let kind = p.kind
+    if !(kind is .PragmaOverlappable | .PragmaOverlapping | .PragmaOverlaps | .PragmaIncoherent) { return .Unset }
+    let text = p.token_text()
+    p.advance()
+    p.expect(.PragmaClose)
+    match kind {
+        .PragmaOverlappable => .Overlappable { text }
+        .PragmaOverlapping => .Overlapping { text }
+        .PragmaOverlaps => .Overlaps { text }
+        _ => .Incoherent { text }
+    }
+}
+
+// ---- Type synonyms, families, kind signatures and roles ----
+
+/// Everything at top level that starts with `type`
+priv fn Parser.type_decl(mut p: Parser, from: u64) {
+    if p.ahead(1) is .Data {
+        p.advance()
+        return p.data_decl(from, true)
+    }
+    p.advance()
+    if p.eat(.Instance) {
+        let d = p.ty_fam_inst(Span {})
+        let span = p.from(from)
+        let d = p.s.hs.add_inst_decl(Span {}, .TyFam { d })
+        return p.emit_decl(span, .Inst { d })
+    }
+    if p.is_word(fhc.lex.N_FAMILY) {
+        p.advance()
+        let family = p.type_family()
+        let span = p.from(from)
+        let d = p.s.hs.add_family_decl(Span {}, family)
+        let d = p.s.hs.add_ty_cl_decl(Span {}, .Fam { d })
+        return p.emit_decl(span, .TyCl { d })
+    }
+    if p.is_word(fhc.lex.N_ROLE) { return p.role_annot(from) }
+    let after: u64 = if p.kind is .ConId | .QConId { 1 } else if p.kind is .LParen && p.ahead(2) is .RParen { 3 } else { 0 }
+    if after > 0 && p.ahead(after) is .DColon | .Comma {
+        let name = p.tycon(true)
+        if p.kind is .Comma { p.refuse("PsErrMultipleNamesInStandaloneKindSignature") }
+        if !p.dead && !(p.s.hs.rdr(name.id.rdr()) is .Unqual { .. }) { p.refuse_at(name.span, "PsErrUnexpectedQualifiedConstructor") }
+        p.expect(.DColon)
+        let ty = p.sigktype()
+        let d = p.s.hs.add_kind_sig(Span {}, KindSigData { name, ty })
+        let span = p.from(from)
+        return p.emit_decl(span, .KindSig { d })
+    }
+    let lhs = p.btype()
+    let (head, tvs) = p.binding_head(lhs, false)
+    p.expect(.Equal)
+    let rhs = p.ktype()
+    let d = p.s.hs.add_syn_decl(Span {}, SynDeclData { fvs: NameSet {}, name: head.name, tvs, fixity: head.fixity, rhs })
+    let d = p.s.hs.add_ty_cl_decl(Span {}, .Syn { d })
+    let span = p.from(from)
+    p.emit_decl(span, .TyCl { d })
+}
+
+/// `role_annot`, at the `role`
+priv fn Parser.role_annot(mut p: Parser, from: u64) {
+    p.advance()
+    let name = p.tycon(true)
+    let base = p.base()
+    while p.kind is .VarId | .Underscore {
+        let code = 3u32
+        if p.kind is .VarId {
+            let t = p.tok()
+            match std.text.from_utf8_lossy(p.src[t.start.to_u64()..t.end.to_u64()]) {
+                "nominal" => code = 0
+                "representational" => code = 1
+                "phantom" => code = 2
+                _ => p.refuse("PsErrIllegalRoleName")
+            }
+        }
+        p.push(MaybeRole { code })
+        p.advance()
+    }
+    let roles = p.seq(base)
+    let d = p.s.hs.add_role_annot(Span {}, RoleAnnotData { name, roles })
+    let span = p.from(from)
+    p.emit_decl(span, .Role { d })
+}
+
+/// The rest of a type family at top level (`ty_decl`)
+priv fn Parser.type_family(mut p: Parser) -> FamilyDeclData {
+    let lhs = p.btype()
+    let (head, tvs) = p.binding_head(lhs, false)
+    let result = p.family_result(false)
+    let injectivity = Injectivity {}
+    if p.eat(.Bar) { injectivity = p.injectivity_cond() }
+    let info: FamilyInfo = .OpenType
+    if p.eat(.Where) { info = .ClosedType { equations: p.family_equations() } }
+    FamilyDeclData { info, top_level: .TopLevel, name: head.name, tvs, fixity: head.fixity, result, injectivity }
+}
+
+/// `opt_tyfam_kind_sig`: `:: k`, `= r`, or nothing. In a class the `::` isn't part of the result's place.
+priv fn Parser.family_result(mut p: Parser, in_class: bool) -> FamilyResult {
+    let from = p.here
+    if p.eat(.DColon) {
+        if in_class { from = p.here }
+        let kind = p.ctype()
+        let span = p.from(from)
+        return p.s.hs.add_family_result(span, .Kind { kind })
+    }
+    if !p.eat(.Equal) { return p.s.hs.add_family_result(Span {}, .None) }
+    let bndr = p.result_binder()
+    let span = p.from(from)
+    p.s.hs.add_family_result(span, .TyVar { bndr })
+}
+
+/// The binder of a family's result: `r` or `(r :: k)`
+priv fn Parser.result_binder(mut p: Parser) -> TyVarBndr {
+    let from = p.here
+    let v = LId {}
+    let kind = HsType {}
+    if p.eat(.LParen) {
+        v = p.tyvar()
+        p.expect(.DColon)
+        kind = p.ctype()
+        p.expect(.RParen)
+    } else { v = p.tyvar() }
+    let span = p.from(from)
+    p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag: .None, v, kind })
+}
+
+/// `injectivity_cond`
+priv fn Parser.injectivity_cond(mut p: Parser) -> Injectivity {
+    let from = p.here
+    let result = p.tyvar()
+    p.expect(.RArrow)
+    let base = p.base()
+    loop {
+        let v = p.tyvar()
+        p.push(v)
+        if !(p.kind is .VarId) { break }
+    }
+    let args = p.seq(base)
+    let span = p.from(from)
+    p.s.hs.add_injectivity(span, InjectivityData { result, args })
+}
+
+/// `ty_fam_inst_eqn_list`: absent for `where ..`
+priv fn Parser.family_equations(mut p: Parser) -> Seq<TyFamEqn> {
+    let block = p.open_block(false)
+    let base = p.base()
+    let first = true
+    let abstract_ = false
+    while p.block_next(block, first) {
+        if p.kind is .DotDot && first {
+            p.advance()
+            abstract_ = true
+            first = false
+            continue
+        }
+        first = false
+        if !(p.at_atype() || p.at_forall()) || abstract_ {
+            p.block_stop(block)
+            break
+        }
+        let from = p.here
+        let eqn = p.ty_fam_eqn(from, true)
+        p.push(eqn)
+    }
+    let all: Seq<TyFamEqn> = p.seq(base)
+    if abstract_ { return Seq {} }
+    all
+}
+
+/// `ty_fam_inst_eqn`. Only the equations of a closed family have places.
+priv fn Parser.ty_fam_eqn(mut p: Parser, from: u64, placed: bool) -> TyFamEqn {
+    let outer = p.outer_binders()
+    let lhs = p.btype()
+    p.ty_fam_eqn_after(from, placed, outer, lhs)
+}
+
+/// The rest of an equation once its left side has been read
+priv fn Parser.ty_fam_eqn_after(mut p: Parser, from: u64, placed: bool, outer: OuterBndrs, lhs: HsType) -> TyFamEqn {
+    let base = p.base()
+    let head = p.head_parts(lhs, false, false)
+    let pats = p.seq(base)
+    p.expect(.Equal)
+    let rhs = p.ktype()
+    let span = if placed { p.from(from) } else { Span {} }
+    p.s.hs.add_ty_fam_eqn(span, TyFamEqnData { tycon: head.name, outer, pats, fixity: head.fixity, rhs })
+}
+
+/// `forall tv_bndrs .`, if it is here
+priv fn Parser.outer_binders(mut p: Parser) -> OuterBndrs {
+    if !p.at_forall() { return .Implicit { names: Seq {} } }
+    let from = p.here
+    p.advance()
+    p.check_forall(from)
+    let given = p.tv_bndrs()
+    p.forall_dot()
+    let bndrs = p.plain_binders(given)
+    .Explicit { bndrs }
+}
+
+/// `mkTyFamInst`, after `type instance`
+priv fn Parser.ty_fam_inst(mut p: Parser, span: Span) -> TyFamInst {
+    let from = p.here
+    let eqn = p.ty_fam_eqn(from, false)
+    p.s.hs.add_ty_fam_inst(span, TyFamInstData { eqn })
+}
+
+/// The rest of a data family. Without a kind, GHC ends one at top level at the word `family`, before its head.
+priv fn Parser.data_family(mut p: Parser, from: u64, top_level: TopLevel, at_top: bool) -> FamilyDeclData {
+    let word = p.end
+    let lhs = p.btype()
+    let (head, tvs) = p.binding_head(lhs, false)
+    let kinded = p.kind is .DColon
+    let result = p.family_result(false)
+    if at_top && !kinded { p.end = word }
+    FamilyDeclData { info: .Data, top_level, name: head.name, tvs, fixity: head.fixity, result, injectivity: Injectivity {} }
+}
+
+/// `mkDataFamInst`, from the pragma or head on. `Parser.end` is then where GHC ends the instance.
+priv fn Parser.data_instance(mut p: Parser, newtype: bool) -> DataFamInstData {
+    let ctype = p.capi_ctype()
+    let outer = p.outer_binders()
+    let (ctxt, ty) = p.context_and_head()
+    let end = p.end
+    let base = p.base()
+    let head = p.head_parts(ty, false, false)
+    let pats = p.seq(base)
+    let (defn, end) = p.data_defn(ctype, ctxt, newtype, false, end)
+    p.end = end
+    DataFamInstData { tycon: head.name, outer, pats, fixity: head.fixity, defn }
+}
+
+// ---- Classes and instances ----
+
+/// `cl_decl`
+priv fn Parser.class_decl(mut p: Parser, from: u64) {
+    p.advance()
+    let (ctxt, ty) = p.context_and_head()
+    let (head, tvs) = p.binding_head(ty, true)
+    let fundeps = p.fundeps()
+    let first = p.items.len()
+    if p.eat(.Where) { p.decl_block(.Class) }
+    let sigs = p.sigs_since(first)
+    let methods = p.binds_since(first)
+    let base = p.base()
+    for i in first..p.items.len() {
+        if p.items[i] is .Family { x } { p.push(x) }
+    }
+    let ats = p.seq(base)
+    for i in first..p.items.len() {
+        if p.items[i] is .TyFam { x } { p.push(x) }
+    }
+    let at_defaults = p.seq(base)
+    p.items.truncate(first)
+    let d = p.s.hs.add_class_decl(Span {}, ClassDeclData { fvs: NameSet {}, ctxt, name: head.name, tvs, fixity: head.fixity, fundeps, sigs, methods, ats, at_defaults })
+    let d = p.s.hs.add_ty_cl_decl(Span {}, .Class { d })
+    let span = p.from(from)
+    p.emit_decl(span, .TyCl { d })
+}
+
+/// `fds`
+priv fn Parser.fundeps(mut p: Parser) -> Seq<HsFunDep> {
+    let base = p.base()
+    if p.eat(.Bar) {
+        loop {
+            let at = p.here
+            let left = p.tyvars()
+            p.expect(.RArrow)
+            let right = p.tyvars()
+            let span = p.from(at)
+            let d = p.s.hs.add_fun_dep(span, HsFunDepData { from: left, to: right })
+            p.push(d)
+            if !p.eat(.Comma) { break }
+        }
+    }
+    p.seq(base)
+}
+
+/// `varids0`
+priv fn Parser.tyvars(mut p: Parser) -> Seq<LId> {
+    let base = p.base()
+    while p.kind is .VarId {
+        let v = p.tyvar()
+        p.push(v)
+    }
+    p.seq(base)
+}
+
+/// `at_decl_cls`: a family of a class, or a default for one
+fn Parser.class_family(mut p: Parser, from: u64) {
+    if p.eat(.Data) {
+        if p.is_word(fhc.lex.N_FAMILY) { p.advance() }
+        let family = p.data_family(from, .NotTopLevel, false)
+        return p.emit_family(from, family)
+    }
+    p.advance()
+    let word = p.is_word(fhc.lex.N_FAMILY)
+    if word { p.advance() }
+    if !word && (p.kind is .Instance || p.at_forall()) {
+        let _ = p.eat(.Instance)
+        return p.emit_ty_fam(from)
+    }
+    let start = p.here
+    let lhs = p.btype()
+    // `type F a = r | r -> a` names its result, `type F a = t` is a default.
+    let names_result = p.kind is .Equal && (p.ahead(1) is .VarId && p.ahead(2) is .Bar || p.ahead(1) is .LParen && p.bar_after_brackets())
+    if p.kind is .Equal && !word && !names_result {
+        let eqn = p.ty_fam_eqn_after(start, false, .Implicit { names: Seq {} }, lhs)
+        let span = p.from(from)
+        let x = p.s.hs.add_ty_fam_inst(span, TyFamInstData { eqn })
+        p.items.push(.TyFam { x })
+        return
+    }
+    let (head, tvs) = p.binding_head(lhs, false)
+    let result = p.family_result(true)
+    let injectivity = Injectivity {}
+    if names_result {
+        p.expect(.Bar)
+        injectivity = p.injectivity_cond()
+    }
+    p.emit_family(from, FamilyDeclData { info: .OpenType, top_level: .NotTopLevel, name: head.name, tvs, fixity: head.fixity, result, injectivity })
+}
+
+/// Whether a bar follows the brackets that open right after the current token.
+priv fn Parser.bar_after_brackets(p: Parser) -> bool {
+    let close = p.word_ahead(1).to_u64()
+    close != 0 && close + 1 < p.toks.len() && p.toks[close + 1].kind is .Bar
+}
+
+priv fn Parser.emit_family(mut p: Parser, from: u64, family: FamilyDeclData) {
+    let span = p.from(from)
+    let x = p.s.hs.add_family_decl(span, family)
+    p.items.push(.Family { x })
+}
+
+priv fn Parser.emit_ty_fam(mut p: Parser, from: u64) {
+    let start = p.here
+    let eqn = p.ty_fam_eqn(start, false)
+    let span = p.from(from)
+    let x = p.s.hs.add_ty_fam_inst(span, TyFamInstData { eqn })
+    p.items.push(.TyFam { x })
+}
+
+/// `at_decl_inst`
+fn Parser.instance_family(mut p: Parser, from: u64) {
+    if p.eat(.Type) {
+        let _ = p.eat(.Instance)
+        return p.emit_ty_fam(from)
+    }
+    let newtype = p.kind is .Newtype
+    p.advance()
+    let _ = p.eat(.Instance)
+    let inst = p.data_instance(newtype)
+    let span = p.from(from)
+    let x = p.s.hs.add_data_fam_inst(span, inst)
+    p.items.push(.DataFam { x })
+}
+
+/// `inst_decl` of a class
+priv fn Parser.instance_decl(mut p: Parser, from: u64) {
+    p.advance()
+    let overlap = p.overlap_pragma()
+    let ty = p.sigtype()
+    let first = p.items.len()
+    if p.eat(.Where) { p.decl_block(.Instance) }
+    let binds = p.binds_since(first)
+    let sigs = p.sigs_since(first)
+    let base = p.base()
+    for i in first..p.items.len() {
+        if p.items[i] is .TyFam { x } { p.push(x) }
+    }
+    let ty_fams = p.seq(base)
+    for i in first..p.items.len() {
+        if p.items[i] is .DataFam { x } { p.push(x) }
+    }
+    let data_fams = p.seq(base)
+    p.items.truncate(first)
+    let d = p.s.hs.add_cls_inst_decl(Span {}, ClsInstDeclData { ty, binds, sigs, ty_fams, data_fams, overlap })
+    let d = p.s.hs.add_inst_decl(Span {}, .Class { d })
+    let span = p.from(from)
+    p.emit_decl(span, .Inst { d })
+}
+
+/// `cvtopbody`: the declarations of a quote, `[d| .. |]`
+fn Parser.cvtop_body(mut p: Parser) -> Seq<HsDecl> {
+    let base = p.base()
+    p.decl_block(.Top)
+    p.seq(base)
+}
+
+// ---- Rules, annotations, warnings ----
+
+/// `'{-# RULES' rules '#-}'`
+priv fn Parser.rules(mut p: Parser, from: u64) {
+    let text = p.token_text()
+    p.advance()
+    p.in_rules = true
+    let base = p.base()
+    let separated = true
+    loop {
+        while p.kind is .Semi | .VSemi {
+            p.semicolon()
+            separated = true
+        }
+        if !(p.kind is .String) || !separated { break }
+        separated = false
+        let r = p.rule()
+        p.push(r)
+    }
+    let rules = p.seq(base)
+    p.in_rules = false
+    p.expect(.PragmaClose)
+    let d = p.s.hs.add_rule_decls(Span {}, RuleDeclsData { text, rules })
+    let span = p.from(from)
+    p.emit_decl(span, .Rule { d })
+}
+
+/// `rule`
+priv fn Parser.rule(mut p: Parser) -> RuleDecl {
+    let from = p.here
+    let (text, name) = p.string_token()
+    let act: Activation = if p.kind is .LBracket && p.activation_ahead() { p.explicit_activation(true) } else { .Always }
+    let tvs: Seq<TyVarBndr> = Seq {}
+    let vars: Seq<RuleBndr> = Seq {}
+    if p.at_forall() {
+        p.advance()
+        if p.second_forall() {
+            let base = p.base()
+            while p.kind is .VarId | .LParen {
+                let b = p.rule_ty_var()
+                p.push(b)
+            }
+            tvs = p.seq(base)
+            p.forall_dot()
+            p.advance()
+        }
+        let base = p.base()
+        while p.kind is .VarId | .LParen {
+            let b = p.rule_var()
+            p.push(b)
+        }
+        vars = p.seq(base)
+        p.forall_dot()
+    } else { vars = p.s.hs.list([]) }
+    let lhs = p.infix_exp()
+    p.expect(.Equal)
+    let rhs = p.exp()
+    let span = p.from(from)
+    p.s.hs.add_rule_decl(span, RuleDeclData { text, name, act, tvs, vars, lhs, rhs })
+}
+
+/// Whether the bracket here opens a rule's phase, not a list that the rule is about.
+priv fn Parser.activation_ahead(p: Parser) -> bool {
+    p.ahead(1) is .Integer && p.ahead(2) is .RBracket || p.ahead(1) is .PrefixTilde || p.ahead(1) is .VarSym && p.word_ahead(1) == fhc.lex.N_TILDE
+}
+
+/// Whether another `forall` follows the binders that start here.
+priv fn Parser.second_forall(p: Parser) -> bool {
+    let i = p.at
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind is .LParen && t.name != 0 { i = t.name.to_u64() + 1; continue }
+        if !(t.kind is .VarId) { break }
+        i += 1
+    }
+    if i + 1 >= p.toks.len() || !(p.toks[i].kind is .VarSym) || p.toks[i].name != fhc.lex.N_DOT { return false }
+    let next = p.toks[i + 1]
+    next.kind is .VarId && next.name == fhc.lex.N_FORALL || next.kind is .VarSym && next.name == fhc.lex.N_FORALL_SYMBOL && p.exts.has(.UnicodeSyntax)
+}
+
+/// `rule_var` as a variable: `x` or `(x :: t)`
+priv fn Parser.rule_var(mut p: Parser) -> RuleBndr {
+    let from = p.here
+    let v = LId {}
+    let sig = HsPatSigType {}
+    if p.eat(.LParen) {
+        v = p.varid()
+        p.expect(.DColon)
+        let ty = p.ctype()
+        sig = p.pat_sig_type(ty)
+        p.expect(.RParen)
+    } else { v = p.varid() }
+    let span = p.from(from)
+    p.s.hs.add_rule_bndr(span, RuleBndrData { v, sig })
+}
+
+priv fn Parser.varid(mut p: Parser) -> LId {
+    if p.kind is .VarId { return p.take_lid(.Var) }
+    p.syntax_error()
+    LId {}
+}
+
+/// `rule_var` as a type variable (`mkRuleTyVarBndrs`)
+priv fn Parser.rule_ty_var(mut p: Parser) -> TyVarBndr {
+    let from = p.here
+    let v = LId {}
+    let kind = HsType {}
+    if p.eat(.LParen) {
+        v = p.tyvar()
+        p.expect(.DColon)
+        kind = p.ctype()
+        p.expect(.RParen)
+    } else { v = p.tyvar() }
+    let span = p.from(from)
+    p.s.hs.add_ty_var_bndr(span, TyVarBndrData { flag: .None, v, kind })
+}
+
+/// `annotation`
+priv fn Parser.annotation(mut p: Parser, from: u64) {
+    let text = p.token_text()
+    p.advance()
+    let target: AnnTarget = .Module
+    if p.eat(.Type) {
+        let name = p.tycon(false)
+        target = .Type { name }
+    } else if !p.eat(.Module) {
+        let name = p.name_var()
+        target = .Value { name }
+    }
+    let e = p.aexp()
+    p.expect(.PragmaClose)
+    let d = p.s.hs.add_ann_decl(Span {}, AnnDeclData { text, target, e })
+    let span = p.from(from)
+    p.emit_decl(span, .Ann { d })
+}
+
+/// `'{-# WARNING' warnings '#-}'` and `'{-# DEPRECATED' deprecations '#-}'`
+priv fn Parser.warnings(mut p: Parser, from: u64) {
+    let deprecated = p.kind is .PragmaDeprecated
+    let text = p.token_text()
+    p.advance()
+    let base = p.base()
+    let separated = true
+    loop {
+        while p.kind is .Semi | .VSemi {
+            p.semicolon()
+            separated = true
+        }
+        if p.kind is .PragmaClose | .Eof || !separated { break }
+        separated = false
+        let at = p.here
+        let category = if deprecated { WarningCategory {} } else { p.warning_category() }
+        let names = p.base()
+        loop {
+            let v = p.name_var()
+            p.push(v)
+            if !p.eat(.Comma) { break }
+        }
+        let names: Seq<LId> = p.seq(names)
+        let strings = p.strings()
+        let node: WarningTextNode = if deprecated { .Deprecated { text: Str {}, strings } } else { .Warning { category, text: Str {}, strings } }
+        let warning = p.s.hs.add_warning_text(Span {}, node)
+        let span = p.from(at)
+        let w = p.s.hs.add_warn_decl(span, WarnDeclData { names, warning })
+        p.push(w)
+    }
+    let warns = p.seq(base)
+    p.expect(.PragmaClose)
+    let d = p.s.hs.add_warn_decls(Span {}, WarnDeclsData { text, warns })
+    let span = p.from(from)
+    p.emit_decl(span, .Warning { d })
+}
+
+/// `warning_category`
+fn Parser.warning_category(mut p: Parser) -> WarningCategory {
+    if !(p.kind is .In) { return WarningCategory {} }
+    let from = p.here
+    p.advance()
+    let (text, name) = p.string_token()
+    let span = p.from(from)
+    p.s.hs.add_warning_category(span, WarningCategoryData { text, name })
+}
+
+/// `strings`: one string, or a list of them in brackets
+fn Parser.strings(mut p: Parser) -> Seq<HsText> {
+    if !(p.kind is .LBracket) {
+        let one = p.hs_text()
+        return p.one(one)
+    }
+    p.advance()
+    let base = p.base()
+    if p.kind is .String {
+        let x = p.hs_text()
+        p.push(x)
+    }
+    while p.eat(.Comma) {
+        let x = p.hs_text()
+        p.push(x)
+    }
+    p.expect(.RBracket)
+    p.seq(base)
+}
+
+// ---- Foreign declarations ----
+
+/// `fdecl`
+priv fn Parser.foreign_decl(mut p: Parser, from: u64) {
+    p.advance()
+    let import_ = p.kind is .Import
+    if !import_ && !p.is_word(fhc.lex.N_EXPORT) { return p.syntax_error() }
+    p.advance()
+    let conv: CallConv = .CCallConv
+    if !(p.kind is .VarId) { return p.syntax_error() }
+    let w = p.word()
+    if w == fhc.lex.N_CCALL { conv = .CCallConv } else if w == fhc.lex.N_CAPI { conv = .CApiConv } else if w == fhc.lex.N_PRIM { conv = .PrimCallConv } else if w == fhc.lex.N_STDCALL { conv = .StdCallConv } else if w == fhc.lex.N_JAVASCRIPT { conv = .JavaScriptCallConv } else { return p.syntax_error() }
+    p.advance()
+    let safety: Safety = .PlaySafe
+    // Before `::` these words are the function's name.
+    if import_ && p.kind is .VarId && !(p.ahead(1) is .DColon) {
+        let w = p.word()
+        if w == fhc.lex.N_UNSAFE { safety = .PlayRisky } else if w == fhc.lex.N_INTERRUPTIBLE { safety = .PlayInterruptible }
+        if w == fhc.lex.N_UNSAFE || w == fhc.lex.N_INTERRUPTIBLE || w == fhc.lex.N_SAFE { p.advance() }
+    }
+    let at = p.here
+    let text = Str {}
+    let entity = Str {}
+    if p.kind is .String {
+        let (written, value) = p.string_token()
+        text = written
+        entity = value
+    }
+    let entity_end = p.end
+    let name = p.var(false)
+    p.expect(.DColon)
+    let ty = p.sigtype()
+    if p.dead { return }
+    // `mkExtName`
+    let own: Str = match p.s.hs.rdr(name.id.rdr()) {
+        .Unqual { occ } | .Qual { occ, .. } | .Orig { occ, .. } => occ.text
+        _ => Str {}
+    }
+    let named = p.s.names.text_of(entity.id).len() > 0
+    let label = if named { entity } else { own }
+    if !import_ {
+        let d = p.s.hs.add_foreign_decl(Span {}, .Export { co: Co {}, name, ty, source: text, text, label, conv })
+        let span = p.from(from)
+        return p.emit_decl(span, .Foreign { d })
+    }
+    let header = Str {}
+    let spec: ImportSpec = .Static { text, label, is_function: true }
+    if !(conv is .PrimCallConv | .JavaScriptCallConv) {
+        let place = if named { p.span(at, entity_end) } else { p.from(from) }
+        let bytes = std.slice.to_vec(p.s.names.text_of(entity.id))
+        match read_entity(bytes, conv is .CApiConv) {
+            .Dynamic => spec = .Dynamic
+            .Wrapper => {
+                if conv is .CApiConv { p.refuse_at(place, "PsErrInvalidCApiImport") }
+                spec = .Wrapper
+            }
+            .Name { header: h, name: n, label: is_label, value } => {
+                if h.1 > h.0 { header = p.s.str(bytes[h.0..h.1]) }
+                let called = if n.1 > n.0 { p.s.str(bytes[n.0..n.1]) } else { own }
+                spec = if is_label { .Label { label: called } } else { .Static { text: Str {}, label: called, is_function: !value } }
+            }
+            .Unclear => p.lacks("a foreign entity with characters outside ASCII")
+            .Malformed => p.refuse_at(place, "PsErrMalformedEntityString")
+        }
+    }
+    let spec = p.s.hs.add_foreign_import(Span {}, ForeignImportData { text, conv, safety, header, spec })
+    let d = p.s.hs.add_foreign_decl(Span {}, .Import { co: Co {}, name, ty, spec })
+    let span = p.from(from)
+    p.emit_decl(span, .Foreign { d })
+}
+
+/// What an entity string says. `header` and `name` are ranges of its bytes, empty when they're left out.
+@derive(Copy)
+enum Entity {
+    Dynamic
+    Wrapper
+    Name { header: (u64, u64), name: (u64, u64), label: bool, value: bool }
+    Malformed
+    Unclear
+}
+
+/// `parseCImport`. GHC's `ReadP` finds every way to read the string and takes the first. Those that end with fewer looks ahead since the last
+/// character come first, then the ones written first: `"static"` alone is a function called `static`.
+fn read_entity(text: [u8], capi: bool) -> Entity {
+    for b in text {
+        if b >= 0x80 { return .Unclear }
+    }
+    let start = skip_spaces(text, 0)
+    if only_word(text, start, "dynamic") { return .Dynamic }
+    if only_word(text, start, "wrapper") { return .Wrapper }
+    let best: Entity = .Malformed
+    let least = 100u32
+    for static_ in 0..2u32 {
+        // The word is taken in the first round.
+        let looks = 0u32
+        let at = start
+        if static_ == 0 {
+            let end = end_of_word(text, start, "static")
+            if end == start { continue }
+            at = skip_spaces(text, end)
+            looks = if at == end { 2 } else { 0 }
+        }
+        for headed in 0..2u32 {
+            let header = (0u64, 0u64)
+            let looks = looks
+            let at = at
+            if headed == 1 {
+                let end = at
+                while end < text.len() && !is_blank(text[end]) { end += 1 }
+                if end == at { continue }
+                header = (at, end)
+                at = skip_spaces(text, end)
+                looks = if at == end { 1 } else { 0 }
+            }
+            // `&`, then `value` for `capi`, then neither
+            for form in 0..3u32 {
+                let looks = looks
+                let at = at
+                if form == 0 {
+                    if at >= text.len() || text[at] != '&' { continue }
+                    let end = at + 1
+                    at = skip_spaces(text, end)
+                    looks = if at == end { 1 } else { 0 }
+                } else if form == 1 {
+                    if !capi { continue }
+                    let end = end_of_word(text, at, "value")
+                    if end == at { continue }
+                    at = skip_spaces(text, end)
+                    looks = if at == end { 2 } else { 0 }
+                }
+                let end = at
+                if end < text.len() && !(text[end] >= '0' && text[end] <= '9') {
+                    while end < text.len() && is_c_char(text[end]) { end += 1 }
+                }
+                let last = skip_spaces(text, end)
+                if last < text.len() { continue }
+                let looks = if last > end { 0 } else if end > at { 1 } else { looks + 1 }
+                if looks < least {
+                    least = looks
+                    best = .Name { header, name: (at, end), label: form == 0, value: form == 1 }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 }
+
+priv fn is_c_char(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+priv fn skip_spaces(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_blank(text[i]) { i += 1 }
+    i
+}
+
+/// The end of `word` if it stands at `at` as a whole word, and otherwise `at`.
+priv fn end_of_word(text: [u8], at: u64, word: str) -> u64 {
+    let w = std.bytes.of_str(word)
+    let end = at + w.len()
+    if end > text.len() || text[at..end] != w || end < text.len() && is_c_char(text[end]) { return at }
+    end
+}
+
+/// Whether nothing but `word` follows, spaces aside.
+priv fn only_word(text: [u8], at: u64, word: str) -> bool {
+    let end = end_of_word(text, at, word)
+    end > at && skip_spaces(text, end) == text.len()
+}

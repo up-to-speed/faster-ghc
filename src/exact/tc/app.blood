@@ -1,0 +1,429 @@
+/// Checking applications: `f a b`, with everything GHC knows about `f`.
+///
+/// Quick Look (for `ImpredicativeTypes`, and always for `$` and sections) goes through the arguments once before they are checked, to find out what
+/// polymorphic types the function's variables stand for.
+///
+/// Ported from GHC.Tc.Gen.App.
+namespace fhc.exact.core
+
+/// `ValArgQL`: an argument that Quick Look went into: an application whose head is checked and instantiated.
+pub struct QuickLook { fun: HsExpr, ctxt: AppCtxt, args: Vec<AppArg>, res: Ty }
+
+/// What `tcInstFun` gives: `delta` are the variables it instantiated, by unique; `res` is the type of the whole application.
+struct InstFun { delta: fhc.exact.Map64, args: Vec<AppArg>, res: Ty }
+
+/// `tcInferSigma`
+pub fn Tc.tc_infer_sigma(mut tc: Tc, inst: bool, e: HsExpr) -> Ty fails { Stop } {
+    let outer = tc.enter(tc.s.hs.expr_span(e))
+    tc.push_expr_ctxt(e)
+    let parts = tc.split_hs_apps(e)
+    let quick = tc.want_quick_look(parts.fun)
+    let (_, sigma) = tc.tc_infer_app_head(parts.fun, parts.ctxt)?
+    let x = tc.tc_inst_fun(quick, inst, parts.fun, parts.ctxt, sigma, parts.args[..])?
+    let _ = tc.tc_val_args(quick, x.args[..])?
+    tc.leave(outer)
+    x.res
+}
+
+/// `tcApp`
+pub fn Tc.tc_app(mut tc: Tc, e: HsExpr, res: ExpType) -> HsExpr fails { Stop } {
+    tc.s.trace_tc("tcApp")
+    let parts = tc.split_hs_apps(e)
+    let (fun, sigma) = tc.tc_infer_app_head(parts.fun, parts.ctxt)?
+    let quick = tc.want_quick_look(parts.fun)
+    let x = tc.tc_inst_fun(quick, true, parts.fun, parts.ctxt, sigma, parts.args[..])?
+    let app_res = x.res
+    if quick {
+        // `quickLookResultType`
+        match res {
+            .Check { ty } => if !x.delta.is_empty() { tc.ql_unify(x.delta, app_res, ty) }
+            .Infer { .. } => { app_res = tc.s.zonk_tc_type(app_res) }
+        }
+    }
+    if !parts.ctxt.expansion { tc.add_fun_res_ctxt() }
+    let wrap = Wrapper {}
+    if tc.xopt(.DeepSubsumption) {
+        if quick { app_res = tc.s.zonk_tc_type(app_res) }
+        wrap = tc.tc_sub_type_ds(e, app_res, res)
+    } else { wrap = tc.s.mk_wp_cast_n(tc.unify_expected_type(e, app_res, res)) }
+    let args = tc.tc_val_args(quick, x.args[..])?
+    let whole = if tc.is_tag_to_enum(fun) { tc.tc_tag_to_enum(fun, parts.ctxt, args[..], app_res)? } else { tc.rebuild_hs_apps(fun, parts.ctxt, args[..], app_res) }
+    tc.s.mk_hs_wrap(wrap, whole)
+}
+
+/// `wantQuickLook`
+priv fn Tc.want_quick_look(tc: Tc, fun: HsExpr) -> bool {
+    if tc.s.hs.expr(fun) is .Var { v } {
+        let key = tc.unique_of(v.id.name())
+        if key == fhc.exact.builtin.DOLLAR_ID_KEY || key == fhc.exact.builtin.LEFT_SECTION_KEY || key == fhc.exact.builtin.RIGHT_SECTION_KEY { return true }
+    }
+    tc.xopt(.ImpredicativeTypes)
+}
+
+/// `tcValArgs`
+priv fn Tc.tc_val_args(mut tc: Tc, quick: bool, args: [AppArg]) -> Vec<AppArg> fails { Stop } {
+    let new: Vec<AppArg> = []
+    for i in 0..args.len() {
+        match args[i] {
+            .Val { ctxt, e, ty, quick: q } => {
+                let arg_ty = if quick { tc.s.zonk_tc_type(ty.ty) } else { ty.ty }
+                let usage = tc.begin_usage()
+                let arg = tc.tc_e_val_arg(ctxt, e, q, arg_ty)?
+                tc.end_scaling_usage(usage, ty.mult)
+                new.push(.Val { ctxt, e: arg, ty: Scaled { mult: ty.mult, ty: arg_ty }, quick: 0 })
+            }
+            _ => new.push(args[i])
+        }
+    }
+    new
+}
+
+/// `addArgCtxt`, for what follows: `let outer = tc.enter_arg(ctxt, e); ..; tc.leave(outer)`.
+priv fn Tc.enter_arg(mut tc: Tc, ctxt: AppCtxt, e: HsExpr) -> SavedSpan {
+    let written = !ctxt.expansion && !tc.lcl.in_gen_code
+    let outer = tc.enter(tc.s.hs.expr_span(e))
+    if written { tc.push_ctxt(.Arg { fun: ctxt.e, arg: e, number: ctxt.number }) } else { tc.push_expr_ctxt(e) }
+    outer
+}
+
+/// `tcEValArg`
+priv fn Tc.tc_e_val_arg(mut tc: Tc, around: AppCtxt, e: HsExpr, quick: u32, ty: Ty) -> HsExpr fails { Stop } {
+    let span = tc.s.hs.expr_span(e)
+    let outer = tc.enter_arg(around, e)
+    if quick == 0 {
+        let new = tc.tc_poly_expr_nc(e, ty.check())?
+        tc.leave(outer)
+        return new
+    }
+    let q = std.mem.take(mut tc.quick_looks[quick.to_u64()].args)
+    let (fun, ctxt, res) = (tc.quick_looks[quick.to_u64()].fun, tc.quick_looks[quick.to_u64()].ctxt, tc.quick_looks[quick.to_u64()].res)
+    let args = tc.tc_val_args(true, q[..])?
+    let co = tc.unify_type(.None, res, ty)
+    let new = tc.s.mk_hs_wrap_co(co, tc.rebuild_hs_apps(fun, ctxt, args[..], res))
+    tc.leave(outer)
+    tc.s.hs.expr_spans[new.id.to_u64()] = span
+    new
+}
+
+// ---- Instantiating the function ----
+
+/// Which variables of a `forall` to instantiate before an argument (`inst_fun`).
+@derive(Copy, Eq)
+enum InstUpTo {
+    /// Before a type argument: only inferred ones.
+    Inferred
+    Invisible
+    None
+}
+
+/// `tcInstFun`: goes through the function's type and the arguments together. `last`: also instantiate the result.
+priv fn Tc.tc_inst_fun(mut tc: Tc, quick: bool, last: bool, rn_fun: HsExpr, ctxt: AppCtxt, sigma: Ty, args: [AppArg]) -> InstFun fails { Stop } {
+    let orig = tc.expr_origin(ctxt.e)
+    let x = InstFun { delta: fhc.exact.Map64 {}, args: [], res: sigma }
+    let out_of_scope = tc.s.hs.expr(rn_fun) is .UnboundVar { .. }
+    let i = 0u64
+    // `again`: after a step that changed the type (`go`), as opposed to `go1`.
+    let again = true
+    loop {
+        // A variable of `delta`, or 0.
+        let kappa = tc.s.get_ty_var(x.res)
+        if kappa.id != 0 && !tc.s.maps.has(x.delta, tc.s.unique(kappa)) { kappa = Var {} }
+        if again && kappa.id != 0 {
+            let filled = tc.s.filled_meta(kappa)
+            if filled.id != 0 {
+                x.res = filled
+                continue
+            }
+        }
+        again = true
+        let up_to: InstUpTo = if i == args.len() { if last { .Invisible } else { .None } } else if args[i].is_val() { .Invisible } else { .Inferred }
+        if up_to != .None {
+            let (tvs, body) = tc.s.tc_split_some_for_all_ty_vars(up_to == .Inferred, x.res)
+            let (theta, rest) = tc.s.tc_split_phi_ty(body)
+            if tvs.len > 0 || theta.len > 0 {
+                let outer = tc.enter_head(ctxt)
+                let (new, wrap, rho) = tc.instantiate_sigma(orig, tvs, theta, rest)
+                tc.leave(outer)
+                for k in 0..new.len { x.delta = tc.s.maps.insert(x.delta, tc.s.unique(tc.s.var_at(new, k)), tc.s.var_at(new, k).id) }
+                if !wrap.is_id() { x.args.push(.Wrap { wrap }) }
+                x.res = rho
+                continue
+            }
+        }
+        if i == args.len() { break }
+        match args[i] {
+            .Wrap { .. } | .Par { .. } | .Expand { .. } | .Prag { .. } => {
+                x.args.push(args[i])
+                again = false
+            }
+            .Type { ctxt: c, hs_ty, .. } => {
+                if !out_of_scope {
+                    let (ty, res) = tc.tc_vta(x.res, hs_ty)?
+                    x.args.push(.Type { ctxt: c, hs_ty, ty })
+                    x.res = res
+                }
+            }
+            .Val { ctxt: c, e, .. } => {
+                if kappa.id != 0 {
+                    let n = count_leading_val_args(args[i..])
+                    let new: Vec<Var> = []
+                    let mults: Vec<Ty> = []
+                    for _ in 0..n { new.push(tc.new_open_flexi_ty_var()) }
+                    for _ in 0..n { mults.push(tc.new_flexi_ty_var_ty(tc.s.wired.multiplicity_ty)) }
+                    let res = tc.new_open_flexi_ty_var()
+                    let kind_co = tc.unify_kind(.None, tc.s.wired.lifted_type_kind, tc.s.var_type(kappa))
+                    let args_ty = tc.s.mk_ty_var_tys(tc.s.add_vars(new[..]))
+                    let fun = tc.s.mk_scaled_fun_tys(tc.s.add_tys(mults[..]), args_ty, tc.s.mk_ty_var_ty(res))
+                    new.push(res)
+                    for v in new { x.delta = tc.s.maps.insert(x.delta, tc.s.unique(v), v.id) }
+                    let wrap = tc.s.mk_wp_cast_n(tc.s.mk_grefl_left_co(.Nominal, fun, kind_co))
+                    if !wrap.is_id() { x.args.push(.Wrap { wrap }) }
+                    tc.s.write_meta_ty_var(kappa, tc.s.mk_cast_ty(fun, kind_co))
+                    x.res = fun
+                    continue
+                }
+                let (wrap, arg, res) = tc.match_actual_fun_ty_sigma(.HsExpr { e: rn_fun }, x.res)
+                let q = 0u32
+                if quick {
+                    let outer = tc.enter_arg(c, e)
+                    q = tc.quick_look_arg(mut x.delta, e, arg.ty)?
+                    tc.leave(outer)
+                }
+                if !wrap.is_id() { x.args.push(.Wrap { wrap }) }
+                x.args.push(.Val { ctxt: c, e, ty: arg, quick: q })
+                x.res = res
+            }
+        }
+        i += 1
+    }
+    x
+}
+
+/// `tcSplitSomeForAllTyVars`, for inferred variables only or for all invisible ones.
+fn Store.tc_split_some_for_all_ty_vars(mut s: Store, inferred: bool, t: Ty) -> (Vars, Ty) {
+    let base = s.stack.len()
+    let orig = t
+    let now = t
+    loop {
+        match s.ty(now) {
+            .ForAll { v, flag, body } => {
+                if !(if inferred { flag is .Inferred } else { flag.is_invisible() }) { break }
+                s.stack.push(v.id)
+                orig = body
+                now = body
+            }
+            _ => {
+                let seen = s.core_view(now)
+                if seen.id == 0 { break }
+                now = seen
+            }
+        }
+    }
+    (s.pop_vars(base), orig)
+}
+
+/// `countLeadingValArgs`
+priv fn count_leading_val_args(args: [AppArg]) -> u32 {
+    let n = 0u32
+    for a in args {
+        match a {
+            .Val { .. } => n += 1
+            .Type { .. } => break
+            _ => {}
+        }
+    }
+    n
+}
+
+/// `tcVTA`: a visible type argument, and the type after it.
+priv fn Tc.tc_vta(mut tc: Tc, fun: Ty, hs_ty: HsWcType) -> (Ty, Ty) fails { Stop } {
+    match tc.s.ty(tc.s.core_full_view(fun)) {
+        .ForAll { v, flag: .Specified, body } => {
+            let arg = tc.tc_hs_type_app(hs_ty, tc.s.var_type(v))?
+            let inner = tc.s.zonk_tc_type(body)
+            let u = tc.s.zip_tv_subst(tc.s.add_vars([v]), tc.s.add_tys([arg]))
+            u.in_scope = Scope.deep(fun, tc.s.add_tys([arg]))
+            (arg, tc.s.subst_ty(u, inner))
+        }
+        _ => fail tc.err("TcRnInvalidTypeApplication")
+    }
+}
+
+// ---- Quick Look ----
+
+/// `quickLookArg`: an index into `Tc.quick_looks`, or 0 if it didn't go into the argument.
+priv fn Tc.quick_look_arg(mut tc: Tc, mut delta: fhc.exact.Map64, e: HsExpr, arg_ty: Ty) -> u32 fails { Stop } {
+    if delta.is_empty() { return 0 }
+    // `isGuardedTy`
+    let guarded = match tc.s.tc_split_ty_con_app(arg_ty) { .Some((con, _)) => tc.s.is_generative_tycon(con, .Nominal), .None => tc.s.tc_split_app_ty(arg_ty).is_some() }
+    let now = arg_ty
+    loop {
+        if !tc.s.is_rho_ty(now) { return 0 }
+        let kappa = tc.s.get_ty_var(now)
+        if kappa.id == 0 || !tc.s.maps.has(delta, tc.s.unique(kappa)) { break }
+        let filled = tc.s.filled_meta(kappa)
+        if filled.id == 0 { break }
+        now = filled
+    }
+    // `quickLookArg1`
+    let parts = tc.split_hs_apps(e)
+    let (fun, sigma) = match tc.tc_infer_app_head_maybe(parts.fun)? { .Some(x) => x, .None => return 0 }
+    if !guarded && !tc.find_no_quant_vars(sigma, parts.args[..]) { return 0 }
+    let quick = tc.want_quick_look(parts.fun)
+    let x = tc.tc_inst_fun(quick, true, parts.fun, parts.ctxt, sigma, parts.args[..])?
+    delta = tc.s.maps.plus(delta, x.delta)
+    tc.ql_unify(delta, now, x.res)
+    let res = x.res
+    tc.quick_looks.push(QuickLook { fun, ctxt: parts.ctxt, args: std.mem.take(mut x.args), res })
+    (tc.quick_looks.len() - 1).to_u32()
+}
+
+/// `findNoQuantVars`: whether the application's type has none of the variables that instantiating the function makes.
+priv fn Tc.find_no_quant_vars(mut tc: Tc, sigma: Ty, args: [AppArg]) -> bool {
+    let bound = fhc.exact.Map64 {}
+    let now = sigma
+    let i = 0u64
+    loop {
+        if i == args.len() || args[i].is_val() {
+            let (tvs, theta, rho) = tc.s.tc_split_sigma_ty(now)
+            if tvs.len > 0 || theta.len > 0 {
+                for k in 0..tvs.len { bound = tc.s.maps.insert(bound, tc.s.unique(tc.s.var_at(tvs, k)), 1) }
+                now = rho
+                continue
+            }
+        }
+        if i == args.len() { return tc.s.maps.disjoint(tc.s.ty_co_vars_of_type(now), bound) }
+        match args[i] {
+            .Val { .. } => match tc.s.tc_split_fun_ty(now) { .Some((_, res)) => { now = res }, .None => return false }
+            .Type { .. } => {
+                let (tvs, body) = tc.s.tc_split_some_for_all_ty_vars(true, now)
+                let (theta, rest) = tc.s.tc_split_phi_ty(body)
+                if tvs.len > 0 || theta.len > 0 {
+                    for k in 0..tvs.len { bound = tc.s.maps.insert(bound, tc.s.unique(tc.s.var_at(tvs, k)), 1) }
+                    now = rest
+                    continue
+                }
+                match tc.s.ty(tc.s.core_full_view(now)) { .ForAll { body: res, .. } => { now = res }, _ => return false }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    false
+}
+
+/// `qlUnify`: fills variables of `delta` where the two types say what they are, also with polymorphic types. It never fails.
+priv fn Tc.ql_unify(mut tc: Tc, delta: fhc.exact.Map64, a: Ty, b: Ty) { tc.ql_go(delta, fhc.exact.Map64 {}, fhc.exact.Map64 {}, a, b) }
+
+/// `bvs1` and `bvs2` are the variables bound around `a` and around `b`.
+priv fn Tc.ql_go(mut tc: Tc, delta: fhc.exact.Map64, bvs1: fhc.exact.Map64, bvs2: fhc.exact.Map64, a: Ty, b: Ty) {
+    let (x, y) = (tc.s.ty(a), tc.s.ty(b))
+    if x is .Var { v } && tc.s.maps.has(delta, tc.s.unique(v)) {
+        tc.ql_kappa(delta, bvs1, bvs2, v, b)
+        return
+    }
+    if y is .Var { v } && tc.s.maps.has(delta, tc.s.unique(v)) {
+        tc.ql_kappa(delta, bvs2, bvs1, v, a)
+        return
+    }
+    if x is .Cast { ty, .. } {
+        tc.ql_go(delta, bvs1, bvs2, ty, b)
+        return
+    }
+    if y is .Cast { ty, .. } {
+        tc.ql_go(delta, bvs1, bvs2, a, ty)
+        return
+    }
+    if x is .ConApp { tc: c1, args: l1 } && y is .ConApp { tc: c2, args: l2 } && l1.len == 0 && l2.len == 0 && tc.s.same_tycon(c1, c2) { return }
+    let seen = tc.s.core_view(a)
+    if seen.id != 0 {
+        tc.ql_go(delta, bvs1, bvs2, seen, b)
+        return
+    }
+    let seen2 = tc.s.core_view(b)
+    if seen2.id != 0 {
+        tc.ql_go(delta, bvs1, bvs2, a, seen2)
+        return
+    }
+    if x is .ConApp { tc: c1, args: l1 } && y is .ConApp { tc: c2, args: l2 } && tc.same_ql_con(c1, l1, c2, l2) {
+        for i in 0..l1.len { tc.ql_go(delta, bvs1, bvs2, tc.s.ty_at(l1, i), tc.s.ty_at(l2, i)) }
+        return
+    }
+    if x is .Fun { af: af1, mult: m1, arg: arg1, res: res1 } && y is .Fun { af: af2, mult: m2, arg: arg2, res: res2 } && af1 == af2 {
+        if af1.is_visible() {
+            tc.ql_go(delta, bvs1, bvs2, arg1, arg2)
+            if af1 is .TT { tc.ql_go(delta, bvs1, bvs2, m1, m2) }
+        }
+        tc.ql_go(delta, bvs1, bvs2, res1, res2)
+        return
+    }
+    if x is .App { fun, arg } {
+        if tc.s.tc_split_app_ty_no_view(b) is .Some((fun2, arg2)) {
+            tc.ql_go(delta, bvs1, bvs2, fun, fun2)
+            tc.ql_go(delta, bvs1, bvs2, arg, arg2)
+            return
+        }
+    }
+    if y is .App { fun, arg } {
+        if tc.s.tc_split_app_ty_no_view(a) is .Some((fun1, arg1)) {
+            tc.ql_go(delta, bvs1, bvs2, fun1, fun)
+            tc.ql_go(delta, bvs1, bvs2, arg1, arg)
+            return
+        }
+    }
+    if x is .ForAll { v: v1, body: body1, .. } {
+        if y is .ForAll { v: v2, body: body2, .. } {
+            tc.ql_go(delta, tc.s.maps.insert(bvs1, tc.s.unique(v1), 1), tc.s.maps.insert(bvs2, tc.s.unique(v2), 1), body1, body2)
+        }
+    }
+}
+
+priv fn Tc.same_ql_con(mut tc: Tc, c1: TyCon, l1: Tys, c2: TyCon, l2: Tys) -> bool {
+    tc.s.same_tycon(c1, c2) && l1.len == l2.len && !tc.s.is_type_family_tycon(c1)
+}
+
+/// `go_kappa`: `bvs2` are the variables bound around `ty`.
+priv fn Tc.ql_kappa(mut tc: Tc, delta: fhc.exact.Map64, bvs1: fhc.exact.Map64, bvs2: fhc.exact.Map64, kappa: Var, ty: Ty) {
+    let filled = tc.s.filled_meta(kappa)
+    if filled.id != 0 {
+        tc.ql_go(delta, bvs1, bvs2, filled, ty)
+        return
+    }
+    let now = tc.s.zonk_tc_type(ty)
+    if !tc.s.maps.disjoint(tc.s.shallow_ty_co_vars_of_types(tc.s.add_tys([now])), bvs2) { return }
+    let ok = tc.s.occ_check_expand(tc.s.add_vars([kappa]), now)
+    if ok.id == 0 { return }
+    let co = tc.unify_kind(.Type { ty: ok }, tc.s.type_kind(ok), tc.s.var_type(kappa))
+    tc.s.write_meta_ty_var(kappa, tc.s.mk_cast_ty(ok, co))
+}
+
+// ---- tagToEnum# ----
+
+/// `isTagToEnum`
+priv fn Tc.is_tag_to_enum(tc: Tc, fun: HsExpr) -> bool {
+    if tc.s.hs.expr(fun) is .Var { v } {
+        if tc.s.id_details(v.id.var_()) is .PrimOp { op, .. } { return fhc.exact.builtin.PRIM_OPS[op.to_u64()].op == .TagToEnumOp }
+    }
+    false
+}
+
+/// `tcTagToEnum`: the result type must be known here, and be an enumeration.
+priv fn Tc.tc_tag_to_enum(mut tc: Tc, fun: HsExpr, ctxt: AppCtxt, args: [AppArg], res: Ty) -> HsExpr fails { Stop } {
+    let at = 0u64
+    while at < args.len() && !args[at].is_val() { at += 1 }
+    if at + 1 != args.len() { fail tc.err("TcRnTagToEnumMissingValArg") }
+    let ty = tc.s.zonk_tc_type(res)
+    let (con, con_args) = match tc.s.tc_split_ty_con_app(ty) { .Some(x) => x, .None => fail tc.err("TcRnTagToEnumUnspecifiedResTy") }
+    let found = tc.s.lookup_data_fam_inst(con, con_args)
+    let rep = match found { .Some((rep, _, _)) => rep, .None => con }
+    if tc.s.is_type_data_tycon(rep) { fail tc.err("TcRnTagToEnumResTyTypeData") }
+    if !tc.s.is_enumeration_tycon(rep) { fail tc.err("TcRnTagToEnumResTyNotAnEnum") }
+    match found {
+        .None => tc.rebuild_hs_apps(fun, ctxt, args, ty)
+        .Some((_, rep_args, co)) => {
+            let inst = tc.s.mk_wp_ty_apps(tc.s.add_tys([tc.s.mk_ty_con_app(rep, rep_args)]))
+            let inner = tc.rebuild_hs_apps(tc.s.mk_hs_wrap(inst, fun), ctxt, [args[at]], ty)
+            tc.s.mk_hs_wrap(tc.s.mk_wp_cast_r(tc.s.mk_sym_co(co)), inner)
+        }
+    }
+}

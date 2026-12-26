@@ -1,0 +1,783 @@
+/// What expressions are like: trivial, cheap, values, safe to evaluate early; and working on lists of alternatives.
+///
+/// Ported from GHC.Core.Utils. Ticks only come with options that we don't have: whether they count, float or can be split isn't asked.
+namespace fhc.exact.core
+
+// ---- Parts of expressions ----
+
+/// `isValArg`, `isRuntimeArg`
+pub fn Store.is_val_arg(s: Store, e: Expr) -> bool { !(s.expr(e) is .Type { .. }) }
+
+/// `isTypeArg`
+pub fn Store.is_type_arg(s: Store, e: Expr) -> bool { s.expr(e) is .Type { .. } }
+
+/// `isTyCoArg`
+pub fn Store.is_ty_co_arg(s: Store, e: Expr) -> bool { s.expr(e) is .Type { .. } | .Coercion { .. } }
+
+/// `valArgCount`
+pub fn Store.val_arg_count(s: Store, args: [Expr]) -> u32 {
+    let n = 0u32
+    for a in args { if s.is_val_arg(a) { n += 1 } }
+    n
+}
+
+/// `stripTicksTopE`, for ticks of all kinds.
+pub fn Store.strip_ticks(s: Store, from: Expr) -> Expr {
+    let e = from
+    while true { match s.expr(e) { .Tick { e: inner, .. } => e = inner, _ => break } }
+    e
+}
+
+/// `collectNBinders`: the first `n` variables of nested lambdas, and what is inside.
+pub fn Store.collect_n_binders(mut s: Store, n: u32, from: Expr) -> (Vec<Var>, Expr) {
+    let vs: Vec<Var> = []
+    let e = from
+    for _ in 0..n { match s.expr(e) {
+        .Lam { v, body } => {
+            vs.push(v)
+            e = body
+        }
+        _ => {
+            s.panic("collectNBinders")
+            break
+        }
+    } }
+    (move vs, e)
+}
+
+/// `collectTyBinders`: the type variables of the lambdas at the top, and what is inside.
+pub fn Store.collect_ty_binders(s: Store, from: Expr) -> (Vec<Var>, Expr) {
+    let vs: Vec<Var> = []
+    let e = from
+    while true { match s.expr(e) {
+        .Lam { v, body } => {
+            if !s.is_ty_var(v) { break }
+            vs.push(v)
+            e = body
+        }
+        _ => break
+    } }
+    (move vs, e)
+}
+
+/// `collectValBinders`: the Ids of the lambdas at the top, and what is inside.
+pub fn Store.collect_val_binders(s: Store, from: Expr) -> (Vec<Var>, Expr) {
+    let vs: Vec<Var> = []
+    let e = from
+    while true { match s.expr(e) {
+        .Lam { v, body } => {
+            if !s.is_id(v) { break }
+            vs.push(v)
+            e = body
+        }
+        _ => break
+    } }
+    (move vs, e)
+}
+
+/// `bindersOf`
+pub fn Store.bind_vars(s: Store, b: Bind) -> Vec<Var> {
+    let vs: Vec<Var> = []
+    for i in 0..b.pairs.len { vs.push(s.pairs[(b.pairs.from + i).to_u64()].v) }
+    move vs
+}
+
+/// The pairs of a binding.
+pub fn Store.pairs_of(s: Store, b: Bind) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for i in 0..b.pairs.len { out.push(s.pairs[(b.pairs.from + i).to_u64()]) }
+    move out
+}
+
+/// `NonRec`
+pub fn Store.non_rec(mut s: Store, v: Var, rhs: Expr) -> Bind { Bind { rec: false, pairs: s.add_pairs([Pair { v, rhs }]) } }
+
+/// `Rec`
+pub fn Store.rec(mut s: Store, pairs: [Pair]) -> Bind { Bind { rec: true, pairs: s.add_pairs(pairs) } }
+
+/// The alternatives of a case.
+pub fn Store.alts_of(s: Store, l: fhc.exact.List) -> Vec<Alt> {
+    let out: Vec<Alt> = []
+    for i in 0..l.len { out.push(s.alts[(l.from + i).to_u64()]) }
+    move out
+}
+
+/// `mkLet`
+pub fn Store.mk_let(mut s: Store, bind: Bind, body: Expr) -> Expr { if bind.rec && bind.pairs.len == 0 { body } else { s.add_expr(.Let { bind, body }) } }
+
+/// `mkLets`
+pub fn Store.mk_lets(mut s: Store, binds: [Bind], body: Expr) -> Expr {
+    let e = body
+    for i in 0..binds.len() { e = s.mk_let(binds[binds.len() - 1 - i], e) }
+    e
+}
+
+/// `Lam` for each variable, the first outermost.
+pub fn Store.mk_lams_of(mut s: Store, vars: [Var], body: Expr) -> Expr {
+    let e = body
+    for i in 0..vars.len() { e = s.add_expr(.Lam { v: vars[vars.len() - 1 - i], body: e }) }
+    e
+}
+
+// ---- Making ----
+
+/// `mkCastMCo`: 0 is `MRefl`.
+pub fn Store.mk_cast_mco(mut s: Store, e: Expr, co: Co) -> Expr { if co.id == 0 { e } else { s.add_expr(.Cast { e, co }) } }
+
+/// `mkPiMCo`
+pub fn Store.mk_pi_mco(mut s: Store, v: Var, co: Co) -> Co { if co.id == 0 { co } else { s.mk_pi_co(.Representational, v, co) } }
+
+/// `needsCaseBinding`
+pub fn Store.needs_case_binding(mut s: Store, ty: Ty, rhs: Expr) -> bool { s.might_be_unlifted_type(ty) && !s.expr_ok_for_speculation(rhs) }
+
+/// `bindNonRec`
+pub fn Store.bind_non_rec(mut s: Store, v: Var, rhs: Expr, body: Expr) -> Expr {
+    let by_case = if s.is_ty_var(v) { false } else if s.is_co_var(v) { !(s.expr(rhs) is .Coercion { .. }) } else {
+        !s.is_join_id(v) && s.needs_case_binding(s.var_type(v), rhs)
+    }
+    if by_case { return s.mk_default_case(rhs, v, body) }
+    let bind = s.non_rec(v, rhs)
+    s.add_expr(.Let { bind, body })
+}
+
+/// `mkAltExpr`
+pub fn Store.mk_alt_expr(mut s: Store, con: AltCon, vars: Vars, inst_tys: Tys) -> Expr {
+    match con {
+        .Data { con: c } => {
+            let e = s.mk_var(s.data_con_work_id(c))
+            for i in 0..inst_tys.len { e = s.mk_app(e, s.add_expr(.Type { ty: s.ty_at(inst_tys, i) })) }
+            s.mk_var_apps(e, vars)
+        }
+        .Lit { lit } => s.add_expr(.Lit { lit })
+        .Default => {
+            s.panic("mkAltExpr")
+            Expr {}
+        }
+    }
+}
+
+// ---- Alternatives ----
+
+/// `findAlt`: the alternative for a constructor or literal, or the default.
+pub fn Store.find_alt(mut s: Store, con: AltCon, alts: [Alt]) -> Option<Alt> {
+    let deflt: Option<Alt> = .None
+    for i in 0..alts.len() {
+        let a = alts[i]
+        if a.con is .Default {
+            deflt = .Some(a)
+            continue
+        }
+        let c = s.cmp_alt_con(con, a.con)
+        if c < 0 { break }
+        if c == 0 { return .Some(a) }
+    }
+    deflt
+}
+
+/// `mergeAlts`: of two for the same constructor the first list's stays.
+pub fn Store.merge_alts(mut s: Store, a: [Alt], b: [Alt]) -> Vec<Alt> {
+    let out: Vec<Alt> = []
+    let (i, j) = (0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        let c = s.cmp_alt_con(a[i].con, b[j].con)
+        if c <= 0 {
+            out.push(a[i])
+            i += 1
+            if c == 0 { j += 1 }
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    while j < b.len() {
+        out.push(b[j])
+        j += 1
+    }
+    move out
+}
+
+/// Whether a list of constructors and literals has this one.
+pub fn Store.has_alt_con(mut s: Store, l: [AltCon], con: AltCon) -> bool {
+    for x in l { if s.same_alt_con(x, con) { return true } }
+    false
+}
+
+/// `filterAlts`: what the default can't be, and the alternatives that aren't impossible.
+pub fn Store.filter_alts(mut s: Store, inst_tys: Tys, impossible: [AltCon], alts: [Alt]) -> (Vec<AltCon>, Vec<Alt>) {
+    let cons: Vec<AltCon> = []
+    for c in impossible { cons.push(c) }
+    let out: Vec<Alt> = []
+    for a in alts {
+        if a.con is .Default {
+            out.push(a)
+            continue
+        }
+        let known = s.has_alt_con(impossible, a.con)
+        if !known { cons.push(a.con) }
+        let cannot = known || (match a.con { .Data { con } => s.data_con_cannot_match(inst_tys, con), _ => false })
+        if !cannot { out.push(a) }
+    }
+    (move cons, move out)
+}
+
+/// `dataConRepInstPat`, whose result nobody looked at yet: the variables of a pattern with `con`, for a type with the arguments `tys`.
+@derive(Copy)
+pub struct LatePat { pub con: DataCon, mult: Ty, tys: Tys, uniques: fhc.exact.Supply }
+
+/// None
+pub fn LatePat.none() -> LatePat { LatePat { con: DataCon {}, mult: Ty {}, tys: Tys {}, uniques: fhc.exact.Supply.none() } }
+
+/// Its variables, existential ones first, or only the first of them. GHC makes each when something looks at it: it gets its number, then the types of the
+/// constructor's arguments are read, then GHC looks through the synonyms at the head of its type (`mkLocalIdOrCoVar`). The end of the list takes a number, too.
+pub fn Store.late_pat_vars(mut s: Store, p: LatePat, only_first: bool) -> Vars {
+    let supply = p.uniques
+    let text = s.intern("ipv")
+    let d = s.datacon_header(p.con)
+    let u = s.zip_tv_subst(d.univ_tvs, p.tys)
+    let out: Vec<Var> = []
+    for i in 0..d.ex_tcvs.len {
+        let tv = s.var_at(d.ex_tcvs, i)
+        let unique = s.uniques.take(mut supply)
+        let kind = s.subst_ty(u, s.var_type(tv))
+        let new = if s.is_ty_var(tv) { s.mk_ty_var(s.mk_system_name(unique, .TyVar, text), kind) } else { s.mk_co_var(s.mk_system_name(unique, .Var, text), kind) }
+        u = s.extend_tcv_subst_with_clone(u, tv, new)
+        out.push(new)
+        if only_first { return s.add_vars(out) }
+    }
+    let unique = s.uniques.take(mut supply)
+    let (mults, tys) = s.data_con_rep_scaled_tys(p.con)
+    for i in 0..tys.len {
+        let ty = s.subst_ty(u, s.ty_at(tys, i))
+        s.look_through_synonym(ty)
+        let name = s.mk_internal_name(unique, OccName { space: .Var, text }, Span {})
+        let v = s.mk_local_id_or_co_var(name, s.mk_mult_mul(p.mult, s.ty_at(mults, i)), ty)
+        out.push(if s.data_con_arg_is_strict(p.con, i) { s.set_evaluated(v) } else { v })
+        if only_first { break }
+        unique = s.uniques.take(mut supply)
+    }
+    s.add_vars(out)
+}
+
+/// `refineDefaultAlt`: when only one constructor is left for the default alternative, says so. The new alternative comes without its variables, and the pattern
+/// for them comes separately. They take their numbers from `uniques`.
+pub fn Store.refine_default_alt(mut s: Store, uniques: fhc.exact.Supply, mult: Ty, tc: TyCon, tys: Tys, impossible: [AltCon], alts: [Alt]) -> (Option<LatePat>, Vec<Alt>) {
+    let all: Vec<Alt> = alts.to_vec()
+    if all.is_empty() || !(all[0].con is .Default) || !s.is_alg_tycon(tc) || s.is_new_tycon(tc) || s.is_type_data_tycon(tc) { return (.None, move all) }
+    let cons = match s.tycon_data_cons_maybe(tc) { .Some(l) => l, .None => return (.None, move all) }
+    let left = DataCon {}
+    let n = 0u32
+    for i in 0..cons.len {
+        let con = DataCon { id: s.words[(cons.from + i).to_u64()] }
+        if s.has_alt_con(impossible, .Data { con }) || s.data_con_cannot_match(tys, con) { continue }
+        n += 1
+        left = con
+        if n == 2 { return (.None, move all) }
+    }
+    let rest: Vec<Alt> = all[1..].to_vec()
+    if n == 0 { return (.None, move rest) }
+    (.Some(LatePat { con: left, mult, tys, uniques }), s.merge_alts(rest, [Alt { con: .Data { con: left }, vars: Vars {}, rhs: all[0].rhs }]))
+}
+
+/// `combineIdenticalAlts`: alternatives like the first one join it as the default.
+pub fn Store.combine_identical_alts(mut s: Store, impossible: [AltCon], alts: [Alt]) -> (bool, Vec<AltCon>, Vec<Alt>) {
+    let cons: Vec<AltCon> = []
+    for c in impossible { cons.push(c) }
+    let out: Vec<Alt> = []
+    let gone: Vec<AltCon> = []
+    if !alts.is_empty() && s.all_dead(alts[0].vars) {
+        let first = alts[0].rhs
+        if !(alts[0].con is .Default) { gone.push(alts[0].con) }
+        out.push(Alt { con: .Default, vars: Vars {}, rhs: first })
+        let n = 0u32
+        let ticks: Vec<Tick> = []
+        for i in 1..alts.len() {
+            let a = alts[i]
+            if s.all_dead(a.vars) && s.cheap_eq_ticked(a.rhs, first) {
+                n += 1
+                gone.push(a.con)
+                s.floatable_ticks(a.rhs, mut ticks)
+            } else {
+                out.push(a)
+            }
+        }
+        if n > 0 {
+            // `minusList`
+            let kept: Vec<AltCon> = []
+            for c in cons { if !s.has_alt_con(gone, c) { kept.push(c) } }
+            if !ticks.is_empty() { out[0].rhs = s.mk_ticks(ticks, first) }
+            return (true, move kept, move out)
+        }
+    }
+    let same: Vec<Alt> = []
+    for a in alts { same.push(a) }
+    (false, move cons, move same)
+}
+
+pub fn Store.all_dead(s: Store, vars: Vars) -> bool {
+    for i in 0..vars.len { if !s.is_dead_binder(s.var_at(vars, i)) { return false } }
+    true
+}
+
+/// `scaleAltsBy`
+pub fn Store.scale_alts_by(mut s: Store, mult: Ty, alts: [Alt]) -> Vec<Alt> {
+    let out: Vec<Alt> = []
+    for a in alts {
+        let base = s.stack.len()
+        for i in 0..a.vars.len {
+            let v = s.var_at(a.vars, i)
+            s.stack.push(if s.is_id(v) { s.scale_id_by(mult, v) } else { v }.id)
+        }
+        out.push(Alt { con: a.con, vars: s.pop_vars(base), rhs: a.rhs })
+    }
+    move out
+}
+
+// ---- Trivial ----
+
+/// The end of `trivial_expr_fold`: a variable, a trivial literal, a type or a coercion; or 0 when the expression isn't trivial.
+pub fn Store.trivial_end(s: Store, from: Expr) -> Expr {
+    let e = from
+    while true { match s.expr(e) {
+        .Var { .. } | .Type { .. } | .Coercion { .. } => return e
+        .Lit { lit } => return if lit.is_trivial() { e } else { Expr {} }
+        .App { fun, arg } => {
+            if s.is_val_arg(arg) { return Expr {} }
+            e = fun
+        }
+        .Lam { v, body } => {
+            if s.is_id(v) { return Expr {} }
+            e = body
+        }
+        .Tick { tick, e: inner } => {
+            if tickish_is_code(tick) { return Expr {} }
+            e = inner
+        }
+        .Cast { e: inner, .. } => e = inner
+        .Case { scrut, alts, .. } => {
+            if alts.len != 0 { return Expr {} }
+            e = scrut
+        }
+        .Let { .. } | .Missing => return Expr {}
+    } }
+    Expr {}
+}
+
+/// `exprIsTrivial`
+pub fn Store.expr_is_trivial(s: Store, e: Expr) -> bool { s.trivial_end(e).id != 0 }
+
+/// `getIdFromTrivialExpr_maybe`: 0 if there is none.
+pub fn Store.id_from_trivial_expr(s: Store, e: Expr) -> Var { match s.expr(s.trivial_end(e)) { .Var { v } => v, _ => Var {} } }
+
+/// `exprIsDupable`
+pub fn Store.expr_is_dupable(s: Store, e: Expr) -> bool { s.dupable_left(8, e) >= 0 }
+
+/// How many more leaves may come after those of an expression, or -1.
+priv fn Store.dupable_left(s: Store, limit: i32, from: Expr) -> i32 {
+    let e = from
+    let n = limit
+    while true { match s.expr(e) {
+        .Type { .. } | .Coercion { .. } => return n
+        .Var { .. } => return n - 1
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        .App { fun, arg } => {
+            n = s.dupable_left(n, arg)
+            if n < 0 { return -1 }
+            e = fun
+        }
+        .Lit { lit } => return if s.lit_is_dupable(lit) { n - 1 } else { -1 }
+        _ => return -1
+    } }
+    n
+}
+
+// ---- Cheap ----
+
+/// Which applications of functions are fine.
+@derive(Copy)
+priv enum CheapApp { WorkFree, Cheap, Expandable }
+
+/// `exprIsWorkFree`
+pub fn Store.expr_is_work_free(mut s: Store, e: Expr) -> bool { s.is_cheap_x(.WorkFree, 0, e) }
+
+/// `exprIsCheap`
+pub fn Store.expr_is_cheap(mut s: Store, e: Expr) -> bool { s.is_cheap_x(.Cheap, 0, e) }
+
+/// `exprIsExpandable`
+pub fn Store.expr_is_expandable(mut s: Store, e: Expr) -> bool { s.is_cheap_x(.Expandable, 0, e) }
+
+/// `exprIsCheapX`, `exprIsExpandable`, for an expression with `args` value arguments.
+priv fn Store.is_cheap_x(mut s: Store, how: CheapApp, args: u32, from: Expr) -> bool {
+    let e = from
+    let n = args
+    while true { match s.expr(e) {
+        .Var { v } => return match how {
+            .WorkFree => s.is_work_free_app(v, n)
+            .Cheap => s.is_cheap_app(v, n)
+            .Expandable => s.is_expandable_app(v, n)
+        }
+        .Lit { .. } | .Type { .. } | .Coercion { .. } => return true
+        .Cast { e: inner, .. } => e = inner
+        .Tick { tick, e: inner } => {
+            if tickish_counts(tick) { return false }
+            e = inner
+        }
+        .Lam { v, body } => {
+            if s.is_id(v) {
+                if n == 0 { return true }
+                n -= 1
+            }
+            e = body
+        }
+        .App { fun, arg } => {
+            if s.is_val_arg(arg) {
+                if !s.is_cheap_x(how, n + 1, fun) { return false }
+                n = 0
+                e = arg
+            } else {
+                e = fun
+            }
+        }
+        .Case { scrut, alts, .. } => {
+            if how is .Expandable || !s.is_cheap_x(how, 0, scrut) { return false }
+            if alts.len == 0 { return true }
+            for i in 0..alts.len - 1 { if !s.is_cheap_x(how, n, s.alts[(alts.from + i).to_u64()].rhs) { return false } }
+            e = s.alts[(alts.from + alts.len - 1).to_u64()].rhs
+        }
+        .Let { bind, body } => {
+            if how is .Expandable { return false }
+            for i in 0..bind.pairs.len { if !s.is_cheap_x(how, 0, s.pairs[(bind.pairs.from + i).to_u64()].rhs) { return false } }
+            e = body
+        }
+        .Missing => return false
+    } }
+    false
+}
+
+/// `isWorkFreeApp`
+pub fn Store.is_work_free_app(s: Store, f: Var, args: u32) -> bool { args == 0 || args < s.id_info(f).arity || s.id_details(f) is .DataConWork { .. } }
+
+/// `isCheapApp`
+pub fn Store.is_cheap_app(s: Store, f: Var, args: u32) -> bool {
+    if s.is_work_free_app(f, args) || s.is_dead_end_id(f) { return true }
+    match s.id_details(f) {
+        .RecSel { .. } | .ClassOp { .. } => args == 1
+        .PrimOp { op, .. } => prim_op_is_cheap(op)
+        _ => false
+    }
+}
+
+/// `isExpandableApp`
+pub fn Store.is_expandable_app(mut s: Store, f: Var, args: u32) -> bool {
+    if s.is_work_free_app(f, args) { return true }
+    match s.id_details(f) {
+        .RecSel { .. } | .ClassOp { .. } => return args == 1
+        .PrimOp { .. } => return false
+        _ => {}
+    }
+    if s.is_dead_end_id(f) { return false }
+    if s.is_con_like_id(f) { return true }
+    // Whether all arguments are dictionaries.
+    let t = s.var_type(f)
+    let n = args
+    while n > 0 { match s.split_pi_ty(t) {
+        .Some((.Named { .. }, rest)) => t = rest
+        .Some((.Anon { af, .. }, rest)) => {
+            if af.is_visible() { return false }
+            n -= 1
+            t = rest
+        }
+        .None => return false
+    } }
+    true
+}
+
+// ---- Primitive operations ----
+
+fn prim_op_flags(op: u32) -> u8 { fhc.exact.builtin.PRIM_OPS[op.to_u64()].flags }
+
+/// `primOpOkForSideEffects`
+pub fn prim_op_ok_for_side_effects(op: u32) -> bool { prim_op_flags(op) & fhc.exact.builtin.SIDE_EFFECTS == 0 }
+
+/// `primOpOkForSpeculation`
+pub fn prim_op_ok_for_speculation(op: u32) -> bool {
+    prim_op_flags(op) & (fhc.exact.builtin.SIDE_EFFECTS | fhc.exact.builtin.OUT_OF_LINE | fhc.exact.builtin.CAN_FAIL) == 0
+}
+
+/// `primOpIsCheap`
+pub fn prim_op_is_cheap(op: u32) -> bool { prim_op_ok_for_speculation(op) }
+
+/// `primOpIsDiv`
+pub fn prim_op_is_div(op: u32) -> bool {
+    fhc.exact.builtin.PRIM_OPS[op.to_u64()].op is .IntQuotOp | .IntRemOp | .IntQuotRemOp | .Int8QuotOp | .Int8RemOp | .Int8QuotRemOp | .Int16QuotOp | .Int16RemOp | .Int16QuotRemOp
+        | .Int32QuotOp | .Int32RemOp | .Int32QuotRemOp | .Int64QuotOp | .Int64RemOp | .WordQuotOp | .WordRemOp | .WordQuotRemOp | .WordQuotRem2Op
+        | .Word8QuotOp | .Word8RemOp | .Word8QuotRemOp | .Word16QuotOp | .Word16RemOp | .Word16QuotRemOp | .Word32QuotOp | .Word32RemOp | .Word32QuotRemOp
+        | .Word64QuotOp | .Word64RemOp | .FloatDivOp | .DoubleDivOp
+}
+
+// ---- Safe to evaluate early ----
+
+/// `exprOkForSpeculation`
+pub fn Store.expr_ok_for_speculation(mut s: Store, e: Expr) -> bool { s.expr_ok(false, fhc.exact.Map64 {}, e) }
+
+/// `exprOkForSideEffects`
+pub fn Store.expr_ok_for_side_effects(mut s: Store, e: Expr) -> bool { s.expr_ok(true, fhc.exact.Map64 {}, e) }
+
+/// `exprOkForSpecEval`: applications of the functions in `not_ok` aren't fine.
+pub fn Store.expr_ok_for_spec_eval(mut s: Store, not_ok: fhc.exact.Map64, e: Expr) -> bool { s.expr_ok(false, not_ok, e) }
+
+/// `expr_ok`. `may_fail`: primitive operations that can fail are fine if they have no side effects.
+priv fn Store.expr_ok(mut s: Store, may_fail: bool, not_ok: fhc.exact.Map64, from: Expr) -> bool {
+    let e = from
+    while true { match s.expr(e) {
+        .Lit { .. } | .Type { .. } | .Coercion { .. } => return true
+        .Var { v } => return s.app_ok(may_fail, not_ok, v, [])
+        .Cast { e: inner, .. } => e = inner
+        .Tick { tick, e: inner } => {
+            if tickish_counts(tick) { return false }
+            e = inner
+        }
+        .Lam { v, body } => {
+            if !s.is_ty_var(v) { return true }
+            e = body
+        }
+        .Let { .. } | .Missing => return false
+        .Case { scrut, binder, alts, .. } => {
+            if !s.expr_ok(may_fail, not_ok, scrut) || !s.is_unlifted_type(s.var_type(binder)) { return false }
+            for i in 0..alts.len { if !s.expr_ok(may_fail, not_ok, s.alts[(alts.from + i).to_u64()].rhs) { return false } }
+            return s.alts_are_exhaustive(alts)
+        }
+        .App { .. } => {
+            let (fun, args) = s.collect_args(e)
+            while true { match s.expr(fun) {
+                .Tick { tick, e: inner } => {
+                    if tickish_counts(tick) { return false }
+                    fun = inner
+                }
+                _ => break
+            } }
+            return match s.expr(fun) { .Var { v } => s.app_ok(may_fail, not_ok, v, args), .Lit { .. } => true, _ => false }
+        }
+    } }
+    false
+}
+
+/// `app_ok`
+priv fn Store.app_ok(mut s: Store, may_fail: bool, not_ok: fhc.exact.Map64, f: Var, args: [Expr]) -> bool {
+    if not_ok.root != 0 && s.in_set(not_ok, f) { return false }
+    s.look_at_id(f)
+    match s.id_details(f) {
+        .DFun { newtype_ } => return !newtype_
+        .DataConWork { .. } => return true
+        .ClassOp { .. } => if s.is_terminating_op(f) { return true }
+        .PrimOp { op, .. } => {
+            if prim_op_is_div(op) && !args.is_empty() { match s.expr(args[args.len() - 1]) {
+                .Lit { lit } => {
+                    if lit.is_zero() { return false }
+                    for i in 0..args.len() - 1 { if !s.expr_ok(may_fail, not_ok, args[i]) { return false } }
+                    return true
+                }
+                _ => {}
+            } }
+            if fhc.exact.builtin.PRIM_OPS[op.to_u64()].op is .SeqOp | .DataToTagOp | .KeepAliveOp { return false }
+            if !(if may_fail { prim_op_ok_for_side_effects(op) } else { prim_op_ok_for_speculation(op) }) { return false }
+            return s.args_ok(may_fail, not_ok, s.var_type(f), args)
+        }
+        _ => {}
+    }
+    let ty = s.var_type(f)
+    if s.is_terminating_type(ty) || s.definitely_unlifted_type(ty) { return true }
+    if s.id_info(f).arity > s.val_arg_count(args) { return s.args_ok(may_fail, not_ok, ty, args) }
+    s.unique(f) == fhc.exact.builtin.UNSAFE_EQUALITY_PROOF_ID_KEY
+}
+
+/// Whether all arguments whose types the function's type shows are fine: lifted ones always are.
+priv fn Store.args_ok(mut s: Store, may_fail: bool, not_ok: fhc.exact.Map64, ty: Ty, args: [Expr]) -> bool {
+    // Only the arrows and foralls that show without instantiating count (`splitPiTys`).
+    let t = ty
+    for a in args { match s.split_pi_ty(t) {
+        .Some((.Named { .. }, rest)) => t = rest
+        .Some((.Anon { ty: arg_ty, .. }, rest)) => {
+            if !s.definitely_lifted_type(arg_ty.ty) && !s.expr_ok(may_fail, not_ok, a) { return false }
+            t = rest
+        }
+        .None => return true
+    } }
+    true
+}
+
+/// `altsAreExhaustive`
+pub fn Store.alts_are_exhaustive(mut s: Store, alts: fhc.exact.List) -> bool {
+    if alts.len == 0 { return false }
+    match s.alts[alts.from.to_u64()].con {
+        .Default => true
+        .Lit { .. } => false
+        .Data { con } => alts.len == s.tycon_family_size(s.datacon_header(con).rep_tycon)
+    }
+}
+
+// ---- Values ----
+
+/// `exprIsHNF`
+pub fn Store.expr_is_hnf(mut s: Store, e: Expr) -> bool { s.is_hnf_like(false, e) }
+
+/// `exprIsConLike`
+pub fn Store.expr_is_con_like(mut s: Store, e: Expr) -> bool { s.is_hnf_like(true, e) }
+
+/// `exprIsHNFlike`
+priv fn Store.is_hnf_like(mut s: Store, conlike: bool, from: Expr) -> bool {
+    let e = from
+    while true { match s.expr(e) {
+        .Var { v } => {
+            if s.id_app_is_value(conlike, v, 0) { return true }
+            let u = s.id_unfolding(v)
+            return (if conlike { is_con_like_unfolding(u) } else { is_evald_unfolding(u) }) || s.definitely_unlifted_type(s.var_type(v))
+        }
+        .Lit { lit } => return !lit.is_rubbish()
+        .Type { .. } | .Coercion { .. } => return true
+        .Lam { v, body } => {
+            if s.is_id(v) { return true }
+            e = body
+        }
+        .Cast { e: inner, .. } => e = inner
+        .Tick { tick, e: inner } => {
+            if tickish_counts(tick) { return false }
+            e = inner
+        }
+        .App { fun, arg } => {
+            if s.is_val_arg(arg) { return s.app_is_value(conlike, fun) }
+            e = fun
+        }
+        .Let { body, .. } => e = body
+        .Case { .. } | .Missing => return false
+    } }
+    false
+}
+
+/// `app_is_value`, for a function whose last argument GHC doesn't look at.
+priv fn Store.app_is_value(mut s: Store, conlike: bool, fun: Expr) -> bool {
+    let n = 1u32
+    let e = fun
+    // The function decides most cases, so it comes first.
+    while true { match s.expr(e) {
+        .Var { v } => {
+            if !s.id_app_is_value(conlike, v, n) { return false }
+            break
+        }
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        .App { fun: f, arg } => {
+            if s.is_val_arg(arg) { n += 1 }
+            e = f
+        }
+        _ => return false
+    } }
+    e = fun
+    while true { match s.expr(e) {
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        .App { fun: f, arg } => {
+            if s.is_val_arg(arg) && s.needs_case_binding(s.expr_type(arg), arg) { return false }
+            e = f
+        }
+        _ => return true
+    } }
+    true
+}
+
+/// `id_app_is_value`
+priv fn Store.id_app_is_value(s: Store, conlike: bool, f: Var, args: u32) -> bool {
+    (if conlike { s.is_con_like_id(f) } else { s.id_details(f) is .DataConWork { .. } }) || s.id_info(f).arity > args
+}
+
+/// `mkCoreUnfolding`'s questions about an expression (`mkCoreUnfolding`, `mkUnfolding`).
+pub fn Store.unfolding_cache(mut s: Store, e: Expr) -> UnfoldingCache {
+    UnfoldingCache { is_value: s.expr_is_hnf(e), is_conlike: s.expr_is_con_like(e), is_work_free: s.expr_is_work_free(e), is_expandable: s.expr_is_expandable(e) }
+}
+
+/// `exprIsTickedString_maybe`: the string, or nothing.
+pub fn Store.expr_is_ticked_string(s: Store, from: Expr) -> Option<Str> {
+    let e = from
+    while true { match s.expr(e) {
+        .Lit { lit: .String { s: x } } => return .Some(x)
+        .Tick { tick, e: inner } => {
+            if tickish_place(tick) is .CostCentre { return .None }
+            e = inner
+        }
+        _ => break
+    } }
+    .None
+}
+
+/// `exprIsTopLevelBindable`
+pub fn Store.expr_is_top_level_bindable(mut s: Store, e: Expr, ty: Ty) -> bool { !s.might_be_unlifted_type(ty) || !(s.expr_is_ticked_string(e) is .None) }
+
+// ---- Equality ----
+
+/// `cheapEqExpr`: quick, and false for everything big.
+pub fn Store.cheap_eq_expr(mut s: Store, a: Expr, b: Expr) -> bool { s.cheap_eq(false, a, b) }
+
+/// `cheapEqExpr' tickishFloatable`
+pub fn Store.cheap_eq_ticked(mut s: Store, a: Expr, b: Expr) -> bool { s.cheap_eq(true, a, b) }
+
+/// `cheapEqExpr'`. `ignore`: floatable ticks don't count.
+priv fn Store.cheap_eq(mut s: Store, ignore: bool, a: Expr, b: Expr) -> bool {
+    let (x, y) = (a, b)
+    while true {
+        if x == y && s.is_leaf(x) { return true }
+        match (s.expr(x), s.expr(y)) {
+            (.Tick { tick, e: inner }, _) if ignore && tickish_floatable(tick) => x = inner
+            (_, .Tick { tick, e: inner }) if ignore && tickish_floatable(tick) => y = inner
+            (.Tick { tick: t, e: p }, .Tick { tick: u, e: q }) => {
+                if !s.same_tick(t, u) { return false }
+                x = p
+                y = q
+            }
+            (.Var { v }, .Var { v: w }) => return s.same_var(v, w)
+            (.Lit { lit: l }, .Lit { lit: m }) => return s.same_literal(l, m)
+            (.Type { ty: t }, .Type { ty: u }) => return s.eq_type(t, u)
+            (.Coercion { co: c }, .Coercion { co: d }) => return s.eq_coercion(c, d)
+            (.App { fun: f, arg: p }, .App { fun: g, arg: q }) => {
+                if !s.cheap_eq(ignore, f, g) { return false }
+                x = p
+                y = q
+            }
+            (.Cast { e: p, co: c }, .Cast { e: q, co: d }) => {
+                if !s.eq_coercion(c, d) { return false }
+                x = p
+                y = q
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn Store.is_leaf(s: Store, e: Expr) -> bool { s.expr(e) is .Var { .. } | .Lit { .. } | .Type { .. } | .Coercion { .. } }
+
+// ---- Types ----
+
+/// `isEmptyTy`
+pub fn Store.is_empty_ty(mut s: Store, t: Ty) -> bool {
+    match s.split_ty_con_app(t) {
+        .Some((tc, tys)) => match s.tycon_data_cons_maybe(tc) {
+            .Some(cons) => {
+                for i in 0..cons.len { if !s.data_con_cannot_match(tys, DataCon { id: s.words[(cons.from + i).to_u64()] }) { return false } }
+                true
+            }
+            .None => false
+        }
+        .None => false
+    }
+}
+
+/// `isUnsafeEqualityProof`
+pub fn Store.is_unsafe_equality_proof(s: Store, e: Expr) -> bool {
+    let at = e
+    for _ in 0..3 { match s.expr(at) { .App { fun, arg } => if s.is_type_arg(arg) { at = fun } else { return false }, _ => return false } }
+    match s.expr(at) { .Var { v } => s.unique(v) == fhc.exact.builtin.UNSAFE_EQUALITY_PROOF_ID_KEY, _ => false }
+}
+
+/// `isJoinBind`
+pub fn Store.is_join_bind(s: Store, b: Bind) -> bool { b.pairs.len != 0 && s.is_join_id(s.pairs[b.pairs.from.to_u64()].v) }

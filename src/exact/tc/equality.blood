@@ -1,0 +1,743 @@
+/// Equalities in the solver: how they become canonical, and what they do with the equalities that are known already.
+///
+/// A flag `swapped` is GHC's `SwapFlag`. Whether an origin is visible isn't kept (`uo_visible`).
+///
+/// Ported from GHC.Tc.Solver.Equality.
+namespace fhc.exact.core
+
+/// `StopOrContinue`, and so also `SolverStage`.
+@derive(Copy)
+pub enum Progress {
+    /// `Stop`: solved, or kept as an inert constraint.
+    Done
+    /// `StartAgain`: solve `c` next. It isn't on the work list.
+    Again { c: Ct }
+    /// `ContinueWith`. `c` is 0 where GHC has `()`.
+    Go { c: Ct }
+}
+
+/// `solveEquality`
+pub fn Tc.solve_equality(mut tc: Tc, ev: Ev, rel: EqRel, ty1: Ty, ty2: Ty) -> Progress fails { Stop } {
+    let (a, b) = tc.s.zonk_eq_types(ty1, ty2)
+    if b.id == 0 { return tc.can_eq_reflexive(ev, rel, a) }
+    let c = match tc.can_eq_nc(false, ev, rel, a, a, b, b)? { .Go { c } => c, x => return x }
+    if tc.ct(c) is .Irred { c: irred } {
+        // `tryQCsIrredEqCt`
+        if tc.s.classify_pred_type(tc.ev(irred.ev).pred) is .Eq { rel: r, lhs, rhs } {
+            match tc.lookup_eq_in_qcis(irred.ev, r, lhs, rhs)? { .Go { .. } => {}, x => return x }
+        }
+        return tc.solve_irred(c)?
+    }
+    let eq = tc.eq_ct(c)
+    if tc.try_inert_eqs(eq) { return .Done }
+    if tc.try_fun_deps(eq)? { return .Again { c: tc.mk_non_canonical(eq.ev) } }
+    // `tryQCsEqCt`
+    let lhs = tc.eq_lhs_type(eq.lhs)
+    match tc.lookup_eq_in_qcis(eq.ev, eq.rel, lhs, eq.rhs)? { .Go { .. } => {}, x => return x }
+    // `updInertEqs`
+    let fr = FlavourRole { flavour: tc.ev_flavour(eq.ev), rel: eq.rel }
+    tc.kick_out_rewritable(.AfterAdding { lhs: eq.lhs }, fr)
+    tc.add_eq_to_cans(c)
+    .Done
+}
+
+// ---- Types that are the same already ----
+
+/// `zonkEqTypes`: follows the variables that are filled as far as both types look alike. The second type is 0 if they are the same.
+priv fn Store.zonk_eq_types(mut s: Store, a: Ty, b: Ty) -> (Ty, Ty) {
+    let x = s.ty(a)
+    let y = s.ty(b)
+    if x is .Var { v: tv1 } && y is .Var { v: tv2 } {
+        if s.same_var(tv1, tv2) { return (a, Ty {}) }
+        let to1 = s.filled_meta(tv1)
+        let to2 = s.filled_meta(tv2)
+        if to1.id == 0 && to2.id == 0 { return (a, b) }
+        return s.zonk_eq_types(if to1.id != 0 { to1 } else { a }, if to2.id != 0 { to2 } else { b })
+    }
+    if x is .Var { v } {
+        let to = s.filled_meta(v)
+        return if to.id == 0 { (a, b) } else { s.zonk_eq_types(to, b) }
+    }
+    if y is .Var { v } {
+        let to = s.filled_meta(v)
+        return if to.id == 0 { (a, b) } else { s.zonk_eq_types(a, to) }
+    }
+    if x is .Fun { af: af1, mult: m1, arg: a1, res: r1 } {
+        if y is .Fun { af: af2, mult: m2, arg: a2, res: r2 } && af1 == af2 && s.eq_type(m1, m2) {
+            let (arg1, arg2) = s.zonk_eq_types(a1, a2)
+            let (res1, res2) = s.zonk_eq_types(r1, r2)
+            let left = s.add_ty(.Fun { af: af1, mult: m1, arg: arg1, res: res1 })
+            if arg2.id == 0 && res2.id == 0 { return (left, Ty {}) }
+            return (left, s.add_ty(.Fun { af: af1, mult: m1, arg: or_first(arg1, arg2), res: or_first(res1, res2) }))
+        }
+        return (a, b)
+    }
+    if y is .Fun { .. } { return (a, b) }
+    if x is .ConApp { tc: tc1, args: l1 } && y is .ConApp { tc: tc2, args: l2 } {
+        if tc1 != tc2 || l1.len != l2.len { return (a, b) }
+        let left: Vec<Ty> = []
+        let right: Vec<Ty> = []
+        let same = true
+        for i in 0..l1.len {
+            let (p, q) = s.zonk_eq_types(s.ty_at(l1, i), s.ty_at(l2, i))
+            left.push(p)
+            right.push(or_first(p, q))
+            if q.id != 0 { same = false }
+        }
+        let first = s.mk_ty_con_app(tc1, s.add_tys(left))
+        return (first, if same { Ty {} } else { s.mk_ty_con_app(tc1, s.add_tys(right)) })
+    }
+    if s.tc_split_app_ty_no_view(a) is .Some((f1, a1)) && s.tc_split_app_ty_no_view(b) is .Some((f2, a2)) {
+        let (fun1, fun2) = s.zonk_eq_types(f1, f2)
+        let (arg1, arg2) = s.zonk_eq_types(a1, a2)
+        let left = s.mk_app_ty(fun1, arg1)
+        if fun2.id == 0 && arg2.id == 0 { return (left, Ty {}) }
+        return (left, s.mk_app_ty(or_first(fun1, fun2), or_first(arg1, arg2)))
+    }
+    if s.same_ty_lit(x, y) { return (a, Ty {}) }
+    (a, b)
+}
+
+priv fn or_first(a: Ty, b: Ty) -> Ty { if b.id == 0 { a } else { b } }
+
+/// Whether both are the same literal.
+priv fn Store.same_ty_lit(s: Store, a: TyNode, b: TyNode) -> bool {
+    match (a, b) {
+        (.Num { value: x }, .Num { value: y }) => s.cmp_big(x, y) == 0
+        (.Str { s: x }, .Str { s: y }) => x == y
+        (.Char { c: x }, .Char { c: y }) => x == y
+        _ => false
+    }
+}
+
+// ---- Canonical equalities ----
+
+/// `can_eq_nc`: the constraint that is left is `Eq` or `Irred`. `ps1` and `ps2` are the types as they were before synonyms were expanded.
+priv fn Tc.can_eq_nc(mut tc: Tc, rewritten: bool, ev: Ev, rel: EqRel, ty1: Ty, ps1: Ty, ty2: Ty, ps2: Ty) -> Progress fails { Stop } {
+    let n1 = tc.s.ty(ty1)
+    let n2 = tc.s.ty(ty2)
+    if n1 is .ConApp { tc: c1, args: l1 } && n2 is .ConApp { tc: c2, args: l2 } && l1.len == 0 && l2.len == 0 && c1 == c2 {
+        return tc.can_eq_reflexive(ev, rel, ty1)
+    }
+    let view1 = tc.s.core_view(ty1)
+    if view1.id != 0 { return tc.can_eq_nc(rewritten, ev, rel, view1, ps1, ty2, ps2)? }
+    let view2 = tc.s.core_view(ty2)
+    if view2.id != 0 { return tc.can_eq_nc(rewritten, ev, rel, ty1, ps1, view2, ps2)? }
+    if rel is .ReprEq {
+        if rewritten && tc.s.tc_eq_type(ty1, ty2) { return tc.can_eq_reflexive(ev, rel, ty1) }
+        // Newtypes first
+        if tc.top_normalise_new_type_tf(ty1) is .Some((redn, gres)) { return tc.can_eq_newtype_nc(ev, false, ty1, redn, gres, ty2, ps2)? }
+        if tc.top_normalise_new_type_tf(ty2) is .Some((redn, gres)) { return tc.can_eq_newtype_nc(ev, true, ty2, redn, gres, ty1, ps1)? }
+    }
+    // Casts
+    if n1 is .Cast { ty, co } && tc.can_eq_lhs(ty2).is_none() { return tc.can_eq_cast(rewritten, ev, rel, false, ty, co, ty2, ps2)? }
+    if n2 is .Cast { ty, co } && tc.can_eq_lhs(ty1).is_none() { return tc.can_eq_cast(rewritten, ev, rel, true, ty, co, ty1, ps1)? }
+    if tc.s.same_ty_lit(n1, n2) { return tc.can_eq_reflexive(ev, rel, ty1) }
+    if n1 is .Fun { af: af1, mult: m1, arg: a1, res: r1 } && n2 is .Fun { af: af2, mult: m2, arg: a2, res: r2 } && af1 == af2 {
+        return tc.can_decomposable_fun_ty(ev, rel, af1, [m1, a1, r1][..], [m2, a2, r2][..])
+    }
+    if tc.s.tc_split_ty_con_app(ty1) is .Some((c1, l1)) && tc.s.tc_split_ty_con_app(ty2) is .Some((c2, l2)) {
+        if !tc.s.is_type_family_tycon(c1) && !tc.s.is_type_family_tycon(c2) {
+            let role = rel.role()
+            let generative = tc.s.is_generative_tycon(c1, role) && tc.s.is_generative_tycon(c2, role)
+            if rewritten || generative { return tc.can_ty_con_app(ev, rel, generative, c1, l1, c2, l2)? }
+        }
+    }
+    if n1 is .ForAll { .. } && n2 is .ForAll { .. } { return tc.can_eq_nc_for_all(ev, rel, ty1, ty2)? }
+    if rewritten && rel is .NomEq {
+        if tc.s.tc_split_app_ty_no_view(ty1) is .Some((t1, s1)) && tc.s.tc_split_app_ty_no_view(ty2) is .Some((t2, s2)) {
+            return tc.can_eq_app(ev, t1, s1, t2, s2)?
+        }
+    }
+    if !rewritten {
+        // Once more with the inert equalities applied
+        let (redn1, rewriters1) = tc.rewrite(ev, ps1)?
+        let (redn2, rewriters2) = tc.rewrite(ev, ps2)?
+        let new = tc.rewrite_eq_evidence(tc.s.maps.plus(rewriters1, rewriters2), ev, false, redn1, redn2)
+        return tc.can_eq_nc(true, new, rel, redn1.ty, redn1.ty, redn2.ty, redn2.ty)?
+    }
+    if tc.can_eq_lhs(ty1) is .Some(lhs) { return tc.can_eq_can_lhs(ev, rel, false, lhs, ps1, ty2, ps2)? }
+    if tc.can_eq_lhs(ty2) is .Some(lhs) { return tc.can_eq_can_lhs(ev, rel, true, lhs, ps2, ty1, ps1)? }
+    tc.finish_can_with_irred(if rel is .NomEq { .ShapeMismatch } else { .ReprEq }, ev)
+}
+
+/// `can_eq_nc_forall`
+priv fn Tc.can_eq_nc_for_all(mut tc: Tc, ev: Ev, rel: EqRel, s1: Ty, s2: Ty) -> Progress fails { Stop } {
+    let e = tc.ev(ev)
+    // A given equality of two such types can't be used.
+    if e.dest is .Given { .. } { return .Done }
+    let free = tc.s.ty_co_vars_of_types(tc.s.add_tys([s1, s2]))
+    let (bndrs1, phi1) = tc.s.split_for_alls(s1, .All)
+    let (bndrs2, phi2) = tc.s.split_for_alls(s2, .All)
+    let alike = bndrs1.len == bndrs2.len
+    if alike { for i in 0..bndrs1.len { if (tc.s.binder_at(bndrs1, i).vis is .Required) != (tc.s.binder_at(bndrs2, i).vis is .Required) { alike = false } } }
+    if !alike { return tc.can_eq_hard_failure(ev, s1, s2)? }
+    let info = tc.mk_skolem_info(.UnifyForAll { ty: phi1 })
+    let base = tc.s.stack.len()
+    for i in 0..bndrs1.len { tc.s.stack.push(tc.s.binder_at(bndrs1, i).v.id) }
+    let (subst1, skols) = tc.tc_inst_skol_ty_vars_x(info, Subst { in_scope: Scope.of(free) }, tc.s.pop_vars(base))
+    let new_phi1 = tc.s.subst_ty(subst1, phi1)
+    // `pushLevelNoWorkList`
+    tc.lcl.level += 1
+    let level = tc.lcl.level
+    let wanted: Vec<Ct> = []
+    let subst = Subst { in_scope: subst1.in_scope }
+    let kind_cos: Vec<Co> = []
+    for i in 0..skols.len {
+        let skol = tc.s.var_at(skols, i)
+        let tv2 = tc.s.binder_at(bndrs2, i).v
+        let kind2 = tc.s.subst_ty(subst, tc.s.var_type(tv2))
+        let kind_co = tc.unify_later(e, .Nominal, tc.s.var_type(skol), kind2, mut wanted)
+        kind_cos.push(kind_co)
+        let to = tc.s.mk_cast_ty(tc.s.mk_ty_var_ty(skol), kind_co)
+        subst = tc.s.extend_tv_subst_and_in_scope(subst, tv2, to)
+    }
+    let new_phi2 = tc.s.subst_ty(subst, phi2)
+    let co = tc.unify_later(e, rel.role(), new_phi1, new_phi2, mut wanted)
+    tc.lcl.level -= 1
+    for i in 0..skols.len {
+        let k = skols.len - 1 - i
+        co = tc.s.mk_for_all_co(tc.s.var_at(skols, k), kind_cos[k.to_u64()], co)
+    }
+    let all = tc.bag_of_cts(wanted[..])
+    tc.emit_tv_implication_tcs(level, info, skols, all)
+    tc.set_wanted_eq(e.dest, co)
+    .Done
+}
+
+/// `unify` in `can_eq_nc_forall`
+priv fn Tc.unify_later(mut tc: Tc, e: EvData, role: Role, a: Ty, b: Ty, mut wanted: Vec<Ct>) -> Co {
+    if tc.s.tc_eq_type(a, b) { return tc.s.mk_refl_co(role, a) }
+    let (ev, co) = tc.new_wanted_eq(e.loc, e.rewriters, role, a, b)
+    wanted.push(tc.mk_non_canonical(ev))
+    co
+}
+
+/// `can_eq_newtype_nc`: `redn1` is what `ty1` is below its newtypes.
+priv fn Tc.can_eq_newtype_nc(mut tc: Tc, ev: Ev, swapped: bool, ty1: Ty, redn1: Redn, gres: Vec<Gre>, ty2: Ty, ps2: Ty) -> Progress fails { Stop } {
+    let loc = tc.ev(ev).loc
+    let deeper = tc.set_ev_loc(ev, tc.bump_loc_depth(loc))
+    tc.check_reduction_depth(loc)?
+    // `recordUsedGREs`
+    for g in gres {
+        tc.add_used_gre(.None, g, .All)
+        tc.keep_alive(tc.gre(g).name)
+    }
+    let same = tc.s.mk_refl_redn(.Representational, ps2)
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, deeper, swapped, redn1, same)
+    tc.can_eq_nc(false, new, .ReprEq, redn1.ty, redn1.ty, ty2, ps2)?
+}
+
+/// `can_eq_app`: `s1 t1` and `s2 t2`
+priv fn Tc.can_eq_app(mut tc: Tc, ev: Ev, s1: Ty, t1: Ty, s2: Ty, t2: Ty) -> Progress fails { Stop } {
+    let e = tc.ev(ev)
+    let evar = match e.dest {
+        .Given { v } => v
+        _ => {
+            let run = tc.begin_unifier(ev, .Nominal)
+            let co_t = tc.u_type(run.env, t1, t2)
+            let co_s = tc.u_type(run.env, s1, s2)
+            let co = tc.s.mk_app_co(co_s, co_t)
+            let _ = tc.end_unifier(run)
+            tc.set_wanted_eq(e.dest, co)
+            return .Done
+        }
+    }
+    let k1 = tc.s.is_for_all_ty(tc.s.type_kind(s1))
+    let k2 = tc.s.is_for_all_ty(tc.s.type_kind(s2))
+    if k1 != k2 {
+        let left = tc.s.mk_app_ty(s1, t1)
+        let right = tc.s.mk_app_ty(s2, t2)
+        return tc.can_eq_hard_failure(ev, left, right)?
+    }
+    let co = tc.s.mk_co_var_co(evar)
+    let co_s = tc.s.mk_lr_co(true, co)
+    let co_t = tc.s.mk_lr_co(false, co)
+    let ev_s = tc.new_given_ev_var(e.loc, tc.eq_pred_like(ev, s1, s2), tc.s.ev_coercion(co_s))
+    let ev_t = tc.new_given_ev_var(e.loc, tc.eq_pred_like(ev, t1, t2), tc.s.ev_coercion(co_t))
+    tc.emit_work_nc([ev_t][..])
+    .Again { c: tc.mk_non_canonical(ev_s) }
+}
+
+/// `canEqCast`: `ty1 |> co1`
+priv fn Tc.can_eq_cast(mut tc: Tc, rewritten: bool, ev: Ev, rel: EqRel, swapped: bool, ty1: Ty, co1: Co, ty2: Ty, ps2: Ty) -> Progress fails { Stop } {
+    let role = rel.role()
+    let left = tc.s.mk_grefl_left_redn(role, ty1, co1)
+    let right = tc.s.mk_refl_redn(role, ps2)
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, swapped, left, right)
+    tc.can_eq_nc(rewritten, new, rel, ty1, ty1, ty2, ps2)?
+}
+
+// ---- Type constructors ----
+
+/// `canTyConApp`
+priv fn Tc.can_ty_con_app(mut tc: Tc, ev: Ev, rel: EqRel, generative: bool, tc1: TyCon, tys1: Tys, tc2: TyCon, tys2: Tys) -> Progress fails { Stop } {
+    // GHC has its own `Ordering` besides the one that GHC.Types declares.
+    if tc.s.same_tycon(tc1, tc2) && tys1.len == tys2.len {
+        if tc.s.is_injective_tycon(tc1, rel.role()) || tc.is_wanted(ev) && tc.no_given_newtype_repr_eqs(tc1) {
+            return tc.can_decomposable_ty_con_app(ev, rel, tc1, tys1, tys2)
+        }
+        return tc.can_eq_soft_failure(ev, rel, tc.s.mk_ty_con_app(tc1, tys1), tc.s.mk_ty_con_app(tc2, tys2))?
+    }
+    // `tyConSkolem` only holds for the holes of signatures.
+    let ty1 = tc.s.mk_ty_con_app(tc1, tys1)
+    let ty2 = tc.s.mk_ty_con_app(tc2, tys2)
+    if generative { tc.can_eq_hard_failure(ev, ty1, ty2)? } else { tc.can_eq_soft_failure(ev, rel, ty1, ty2)? }
+}
+
+/// `canDecomposableTyConAppOK`
+priv fn Tc.can_decomposable_ty_con_app(mut tc: Tc, ev: Ev, rel: EqRel, con: TyCon, tys1: Tys, tys2: Tys) -> Progress {
+    let role = rel.role()
+    let e = tc.ev(ev)
+    match e.dest {
+        .Given { v } => {
+            let co = tc.s.mk_co_var_co(v)
+            let items: Vec<NewGiven> = []
+            for i in 0..tys1.len {
+                let r = tc.s.ty_con_role(role, con, i)
+                let a = tc.s.ty_at(tys1, i)
+                let b = tc.s.ty_at(tys2, i)
+                if r is .Phantom || tc.s.is_coercion_ty(a).id != 0 || tc.s.is_coercion_ty(b).id != 0 { continue }
+                items.push(NewGiven { role: r, a, b, co: tc.s.mk_sel_co(.TyCon { n: i, role: r }, co) })
+            }
+            tc.emit_new_givens(e.loc, items[..])
+        }
+        _ => {
+            let run = tc.begin_unifier(ev, role)
+            let cos: Vec<Co> = []
+            for i in 0..tys1.len {
+                let env = UEnv { role: tc.s.ty_con_role(role, con, i), ..run.env }
+                cos.push(tc.u_type(env, tc.s.ty_at(tys1, i), tc.s.ty_at(tys2, i)))
+            }
+            let co = tc.s.mk_ty_con_app_co(role, con, tc.s.add_cos(cos))
+            let _ = tc.end_unifier(run)
+            tc.set_wanted_eq(e.dest, co)
+        }
+    }
+    .Done
+}
+
+/// `canDecomposableFunTy`; the types are multiplicity, argument, result.
+priv fn Tc.can_decomposable_fun_ty(mut tc: Tc, ev: Ev, rel: EqRel, af: FunFlag, f1: [Ty], f2: [Ty]) -> Progress {
+    let role = rel.role()
+    let e = tc.ev(ev)
+    match e.dest {
+        .Given { v } => {
+            let co = tc.s.mk_co_var_co(v)
+            let mult = tc.s.mk_sel_co(.FunMult, co)
+            let arg = tc.s.mk_sel_co(.FunArg, co)
+            let res = tc.s.mk_sel_co(.FunRes, co)
+            let items: Vec<NewGiven> = []
+            items.push(NewGiven { role: role.of_mult(), a: f1[0], b: f2[0], co: mult })
+            items.push(NewGiven { role, a: f1[1], b: f2[1], co: arg })
+            items.push(NewGiven { role, a: f1[2], b: f2[2], co: res })
+            tc.emit_new_givens(e.loc, items[..])
+        }
+        _ => {
+            let run = tc.begin_unifier(ev, .Nominal)
+            let mult = tc.u_type(UEnv { role: role.of_mult(), ..run.env }, f1[0], f2[0])
+            let arg = tc.u_type(UEnv { role, ..run.env }, f1[1], f2[1])
+            let res = tc.u_type(UEnv { role, ..run.env }, f1[2], f2[2])
+            // `mkNakedFunCo`
+            let co = tc.s.add_co(.Fun { role, afl: af, afr: af, mult, arg, res })
+            let _ = tc.end_unifier(run)
+            tc.set_wanted_eq(e.dest, co)
+        }
+    }
+    .Done
+}
+
+/// `funRole role SelMult`
+priv fn Role.of_mult(r: Role) -> Role { if r is .Phantom { .Phantom } else { .Nominal } }
+
+/// `canEqSoftFailure`
+priv fn Tc.can_eq_soft_failure(mut tc: Tc, ev: Ev, rel: EqRel, ty1: Ty, ty2: Ty) -> Progress fails { Stop } {
+    if rel is .NomEq { return tc.can_eq_hard_failure(ev, ty1, ty2)? }
+    let (redn1, rewriters1) = tc.rewrite(ev, ty1)?
+    let (redn2, rewriters2) = tc.rewrite(ev, ty2)?
+    let new = tc.rewrite_eq_evidence(tc.s.maps.plus(rewriters1, rewriters2), ev, false, redn1, redn2)
+    tc.finish_can_with_irred(.ReprEq, new)
+}
+
+/// `canEqHardFailure`
+priv fn Tc.can_eq_hard_failure(mut tc: Tc, ev: Ev, ty1: Ty, ty2: Ty) -> Progress fails { Stop } {
+    let (redn1, rewriters1) = tc.rewrite_for_errors(ev, ty1)?
+    let (redn2, rewriters2) = tc.rewrite_for_errors(ev, ty2)?
+    let new = tc.rewrite_eq_evidence(tc.s.maps.plus(rewriters1, rewriters2), ev, false, redn1, redn2)
+    tc.finish_can_with_irred(.ShapeMismatch, new)
+}
+
+// ---- A variable or a type family on one side ----
+
+/// `canEqCanLHS`
+priv fn Tc.can_eq_can_lhs(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs1: CanEqLhs, ps_xi1: Ty, xi2: Ty, ps_xi2: Ty) -> Progress fails { Stop } {
+    let k1 = tc.eq_lhs_kind(lhs1)
+    let k2 = tc.s.type_kind(xi2)
+    if tc.s.tc_eq_type(k1, k2) { return tc.can_eq_can_lhs_homo(ev, rel, swapped, lhs1, ps_xi1, xi2, ps_xi2)? }
+    // `canEqCanLHSHetero`
+    let e = tc.ev(ev)
+    let xi1 = tc.eq_lhs_type(lhs1)
+    let kind_loc = tc.mk_kind_eq_loc(xi1, xi2, e.loc)
+    let (ka, kb) = if swapped { (k2, k1) } else { (k1, k2) }
+    let kind_co = Co {}
+    let rewriters = fhc.exact.Map64 {}
+    match e.dest {
+        .Given { v } => {
+            let co = tc.s.mk_kind_co(tc.s.mk_co_var_co(v))
+            let kind_ev = tc.new_given_ev_var(kind_loc, tc.s.mk_prim_eq_pred(ka, kb), tc.s.ev_coercion(co))
+            tc.emit_work_nc([kind_ev][..])
+            kind_co = tc.ev_co(kind_ev)
+        }
+        _ => {
+            let run = tc.begin_unifier(ev, .Nominal)
+            kind_co = tc.u_type(UEnv { loc: kind_loc, ..run.env }, ka, kb)
+            let (left, unified) = tc.end_unifier(run)
+            if unified.len != 0 { return .Again { c: tc.mk_non_canonical(ev) } }
+            rewriters = tc.rewriters_from(tc.s.hs.elems(left))
+        }
+    }
+    let role = rel.role()
+    let back = if swapped { kind_co } else { tc.s.mk_sym_co(kind_co) }
+    let left = tc.s.mk_refl_redn(role, ps_xi1)
+    let right = tc.s.mk_grefl_right_redn(role, xi2, back)
+    let new = tc.rewrite_eq_evidence(rewriters, ev, swapped, left, right)
+    let new_xi2 = tc.s.mk_cast_ty(ps_xi2, back)
+    tc.can_eq_can_lhs_homo(new, rel, false, lhs1, ps_xi1, new_xi2, new_xi2)?
+}
+
+/// `canEqCanLHSHomo`: both sides have the same kind.
+priv fn Tc.can_eq_can_lhs_homo(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs1: CanEqLhs, ps_xi1: Ty, xi2: Ty, ps_xi2: Ty) -> Progress fails { Stop } {
+    let inner = xi2
+    let mco = Co {}
+    if tc.s.ty(xi2) is .Cast { ty, co } {
+        inner = ty
+        mco = co
+    }
+    if tc.can_eq_lhs(inner) is .Some(lhs2) {
+        let back = tc.s.mk_cast_ty_mco(ps_xi2, tc.s.mk_sym_mco(mco))
+        return tc.can_eq_can_lhs2(ev, rel, swapped, lhs1, ps_xi1, lhs2, back, mco)?
+    }
+    tc.can_eq_can_lhs_finish(ev, rel, swapped, lhs1, ps_xi2)?
+}
+
+/// `canEqCanLHS2`: `lhs1 ~ (lhs2 |> mco)`
+priv fn Tc.can_eq_can_lhs2(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs1: CanEqLhs, ps_xi1: Ty, lhs2: CanEqLhs, ps_xi2: Ty, mco: Co) -> Progress fails { Stop } {
+    let ty1 = tc.eq_lhs_type(lhs1)
+    if tc.same_eq_lhs(lhs1, lhs2) { return tc.can_eq_reflexive(ev, rel, ty1) }
+    let is_given = tc.is_given(ev)
+    let swap = match (lhs1, lhs2) {
+        (.TyVar { tv: tv1 }, .TyVar { tv: tv2 }) => tc.s.swap_over_ty_vars(is_given, tv1, tv2)
+        // `put_tyvar_on_lhs`
+        (.TyVar { .. }, .TyFam { .. }) => is_given || rel is .ReprEq
+        (.TyFam { .. }, .TyVar { .. }) => !is_given && rel is .NomEq
+        (.TyFam { tc: fun1, args: args1 }, .TyFam { tc: fun2, args: args2 }) => {
+            if tc.try_fam_fam_injectivity(ev, rel, fun1, args1, fun2, args2, mco) { return .Again { c: tc.mk_non_canonical(ev) } }
+            let meta1 = tc.has_touchable_var(args1)
+            let meta2 = tc.has_touchable_var(args2)
+            meta2 && !meta1 || meta1 == meta2 && tc.s.types_size(args2) > tc.s.types_size(args1)
+        }
+    }
+    if !swap { return tc.can_eq_can_lhs_finish(ev, rel, swapped, lhs1, tc.s.mk_cast_ty_mco(ps_xi2, mco))? }
+    // `finish_with_swapping`
+    let role = rel.role()
+    let sym = tc.s.mk_sym_mco(mco)
+    let redn1 = tc.s.mk_grefl_right_mredn(role, ty1, sym)
+    let ty2 = tc.eq_lhs_type(lhs2)
+    let redn2 = tc.s.mk_grefl_left_mredn(role, ty2, mco)
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, swapped, redn1, redn2)
+    tc.can_eq_can_lhs_finish(new, rel, true, lhs2, tc.s.mk_cast_ty_mco(ps_xi1, sym))?
+}
+
+/// Whether one of the free variables of these types can be unified here.
+priv fn Tc.has_touchable_var(mut tc: Tc, tys: Tys) -> bool {
+    let level = tc.lcl.level
+    let free = tc.s.set_items(tc.s.ty_co_vars_of_types(tys))
+    for i in 0..free.len { if tc.s.is_touchable_meta_ty_var(level, tc.s.var_at(free, i)) { return true } }
+    false
+}
+
+/// `canEqCanLHSFinish`
+priv fn Tc.can_eq_can_lhs_finish(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs: CanEqLhs, rhs: Ty) -> Progress fails { Stop } {
+    // `canEqCanLHSFinish_try_unification`
+    if tc.is_wanted(ev) && rel is .NomEq && lhs is .TyVar { tv } {
+        let tv_ty = tc.s.mk_ty_var_ty(tv)
+        if !tc.s.touchability_and_shape_test(tc.tcs.inerts.cans.given_eq_level, tv, rhs) {
+            if tc.can_ty_fam_eq_lhs(rhs) is .Some(new_lhs) { return tc.swap_and_finish(ev, rel, swapped, tv_ty, new_lhs) }
+            return tc.can_eq_can_lhs_finish_no_unification(ev, rel, swapped, lhs, rhs)
+        }
+        let check = tc.check_touchable_ty_var_eq(ev, tv, rhs)
+        if check.problem.bits != 0 {
+            if tc.can_ty_fam_eq_lhs(rhs) is .Some(new_lhs) { return tc.swap_and_finish(ev, rel, swapped, tv_ty, new_lhs) }
+            if check.problem.has_only(CTE_SKOLEM_ESCAPE | CTE_CONCRETE) { return tc.can_eq_can_lhs_finish_no_unification(ev, rel, swapped, lhs, rhs) }
+            return tc.try_irred_instead(check.problem, ev, rel, swapped, lhs, rhs)
+        }
+        let new = ev
+        if !tc.s.is_refl_co(check.redn.co) {
+            let same = tc.s.mk_refl_redn(.Nominal, tv_ty)
+            new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, swapped, same, check.redn)
+        }
+        tc.unify_ty_var(tv, check.redn.ty)
+        let proof = tc.s.ev_coercion(tc.s.mk_nom_refl_co(check.redn.ty))
+        tc.set_ev_bind_if_wanted(new, true, proof)
+        tc.kick_out_after_unification(tc.s.add_vars([tv]))
+        return .Done
+    }
+    tc.can_eq_can_lhs_finish_no_unification(ev, rel, swapped, lhs, rhs)
+}
+
+/// `canEqCanLHSFinish_no_unification`
+priv fn Tc.can_eq_can_lhs_finish_no_unification(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs: CanEqLhs, rhs: Ty) -> Progress {
+    let check = tc.check_type_eq(ev, rel, lhs, rhs)
+    if check.problem.bits != 0 { return tc.try_irred_instead(check.problem, ev, rel, swapped, lhs, rhs) }
+    let same = tc.s.mk_refl_redn(rel.role(), tc.eq_lhs_type(lhs))
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, swapped, same, check.redn)
+    .Go { c: tc.add_ct(.Eq { c: EqCt { ev: new, lhs, rhs: check.redn.ty, rel } }) }
+}
+
+/// `swapAndFinish`: `lhs_ty ~ new_lhs`, with the type family on the left.
+priv fn Tc.swap_and_finish(mut tc: Tc, ev: Ev, rel: EqRel, swapped: bool, lhs_ty: Ty, new_lhs: CanEqLhs) -> Progress {
+    let role = rel.role()
+    let left = tc.s.mk_refl_redn(role, tc.eq_lhs_type(new_lhs))
+    let right = tc.s.mk_refl_redn(role, lhs_ty)
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, !swapped, left, right)
+    .Go { c: tc.add_ct(.Eq { c: EqCt { ev: new, lhs: new_lhs, rhs: lhs_ty, rel } }) }
+}
+
+/// `tryIrredInstead`
+priv fn Tc.try_irred_instead(mut tc: Tc, why: CheckResult, ev: Ev, rel: EqRel, swapped: bool, lhs: CanEqLhs, rhs: Ty) -> Progress {
+    let role = rel.role()
+    let left = tc.s.mk_refl_redn(role, tc.eq_lhs_type(lhs))
+    let right = tc.s.mk_refl_redn(role, rhs)
+    let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, swapped, left, right)
+    tc.finish_can_with_irred(.NonCanonical { why }, new)
+}
+
+/// `finishCanWithIrred`
+priv fn Tc.finish_can_with_irred(mut tc: Tc, reason: IrredReason, ev: Ev) -> Progress { .Go { c: tc.add_ct(.Irred { c: IrredCt { ev, reason } }) } }
+
+/// `canEqReflexive`
+priv fn Tc.can_eq_reflexive(mut tc: Tc, ev: Ev, rel: EqRel, ty: Ty) -> Progress {
+    let proof = tc.s.ev_coercion(tc.s.mk_refl_co(rel.role(), ty))
+    tc.set_ev_bind_if_wanted(ev, true, proof)
+    .Done
+}
+
+/// `mkTcEqPredLikeEv`
+priv fn Tc.eq_pred_like(mut tc: Tc, ev: Ev, a: Ty, b: Ty) -> Ty {
+    let role: Role = if tc.s.pred_type_eq_rel(tc.ev(ev).pred) is .NomEq { .Nominal } else { .Representational }
+    tc.s.mk_prim_eq_pred_role(role, a, b)
+}
+
+/// `rewriteEqEvidence`: evidence for the equality of the two reduced types. If `swapped`, the old equality is between the right and the left type.
+priv fn Tc.rewrite_eq_evidence(mut tc: Tc, more: fhc.exact.Map64, old: Ev, swapped: bool, left: Redn, right: Redn) -> Ev {
+    let e = tc.ev(old)
+    if !swapped && tc.s.is_refl_co(left.co) && tc.s.is_refl_co(right.co) { return tc.set_ev_pred(old, tc.eq_pred_like(old, left.ty, right.ty)) }
+    if e.dest is .Given { v } {
+        let mine = tc.s.mk_co_var_co(v)
+        if swapped { mine = tc.s.mk_sym_co(mine) }
+        let first = tc.s.mk_trans_co(tc.s.mk_sym_co(left.co), mine)
+        let term = tc.s.ev_coercion(tc.s.mk_trans_co(first, right.co))
+        return tc.new_given_ev_var(e.loc, tc.eq_pred_like(old, left.ty, right.ty), term)
+    }
+    let (new, hole) = tc.new_wanted_eq(e.loc, tc.s.maps.plus(e.rewriters, more), tc.ev_role(old), left.ty, right.ty)
+    let co = tc.s.mk_trans_co(tc.s.mk_trans_co(left.co, hole), tc.s.mk_sym_co(right.co))
+    if swapped { co = tc.s.mk_sym_co(co) }
+    tc.set_wanted_eq(e.dest, co)
+    new
+}
+
+// ---- With what is known ----
+
+/// `tryInertEqs`: whether an inert equality proves this one.
+priv fn Tc.try_inert_eqs(mut tc: Tc, eq: EqCt) -> bool {
+    let (inert, swapped) = match tc.inerts_can_discharge(eq) { .Some(x) => x, .None => return false }
+    let co = tc.s.downgrade_role(eq.rel.role(), tc.ev_role(inert), tc.ev_co(inert))
+    if swapped { co = tc.s.mk_sym_co(co) }
+    let proof = tc.s.ev_coercion(co)
+    tc.set_ev_bind_if_wanted(eq.ev, true, proof)
+    true
+}
+
+/// `inertsCanDischarge`: the evidence, and whether it is the other way round.
+priv fn Tc.inerts_can_discharge(mut tc: Tc, eq: EqCt) -> Option<(Ev, bool)> {
+    for c in tc.ct_items(tc.find_eq(eq.lhs)) {
+        let old = tc.eq_ct(c)
+        if tc.s.tc_eq_type(old.rhs, eq.rhs) && tc.inert_beats_wanted(old, eq) { return .Some((old.ev, false)) }
+    }
+    if tc.can_eq_lhs(eq.rhs) is .Some(rhs_lhs) {
+        let lhs_ty = tc.eq_lhs_type(eq.lhs)
+        for c in tc.ct_items(tc.find_eq(rhs_lhs)) {
+            let old = tc.eq_ct(c)
+            if tc.s.tc_eq_type(old.rhs, lhs_ty) && tc.inert_beats_wanted(old, eq) { return .Some((old.ev, true)) }
+        }
+    }
+    .None
+}
+
+/// `inert_beats_wanted`
+priv fn Tc.inert_beats_wanted(tc: Tc, old: EqCt, new: EqCt) -> bool {
+    let mine = FlavourRole { flavour: tc.ev_flavour(old.ev), rel: old.rel }
+    let target = FlavourRole { flavour: tc.ev_flavour(new.ev), rel: new.rel }
+    if !mine.can_rewrite(target) { return false }
+    let more_visible = tc.is_visible_origin(tc.loc(tc.ev(new.ev).loc).origin) && !tc.is_visible_origin(tc.loc(tc.ev(old.ev).loc).origin)
+    !(more_visible && target.can_rewrite(mine))
+}
+
+/// `lookup_eq_in_qcis`: an equality that a quantified constraint proves. `Go` if there is none.
+priv fn Tc.lookup_eq_in_qcis(mut tc: Tc, ev: Ev, rel: EqRel, lhs: Ty, rhs: Ty) -> Progress fails { Stop } {
+    if !tc.is_wanted(ev) || tc.tcs.inerts.cans.insts.id == 0 || tc.s.hs.ev_binds_vars[tc.tcs.ev_binds.id.to_u64()].only_cos { return .Go { c: Ct {} } }
+    let loc = tc.ev(ev).loc
+    let role = rel.role()
+    let (class1, tys1) = match tc.s.box_eq_pred(rel, lhs, rhs) { .Some(x) => x, .None => return .Go { c: Ct {} } }
+    let found = tc.match_local_inst(tc.s.mk_class_pred(class1, tys1), loc)
+    if found is .One { theta, how, canonical, what } {
+        return tc.choose_instance(ev, theta, tc.s.superclass_ev(how, class1, tys1), canonical, what)?
+    }
+    // `try_swapping`
+    let (class2, tys2) = match tc.s.box_eq_pred(rel, rhs, lhs) { .Some(x) => x, .None => return .Go { c: Ct {} } }
+    let found2 = tc.match_local_inst(tc.s.mk_class_pred(class2, tys2), loc)
+    if found2 is .One { theta, how, canonical, what } {
+        let left = tc.s.mk_refl_redn(role, rhs)
+        let right = tc.s.mk_refl_redn(role, lhs)
+        let new = tc.rewrite_eq_evidence(fhc.exact.Map64 {}, ev, true, left, right)
+        return tc.choose_instance(new, theta, tc.s.superclass_ev(how, class2, tys2), canonical, what)?
+    }
+    .Go { c: Ct {} }
+}
+
+// ---- What an equality says about its parts ----
+
+/// `tryFamFamInjectivity`: whether a variable was unified.
+priv fn Tc.try_fam_fam_injectivity(mut tc: Tc, ev: Ev, rel: EqRel, fun1: TyCon, args1: Tys, fun2: TyCon, args2: Tys, mco: Co) -> bool {
+    if rel is .ReprEq || fun1 != fun2 || tc.is_given(ev) { return false }
+    let injective = tc.s.tycon_injectivity(fun1)
+    let eqs: Vec<(Ty, Ty)> = []
+    if injective.len != 0 {
+        for i in 0..std.num.min(args1.len, args2.len) { if tc.s.words[(injective.from + i).to_u64()] != 0 { eqs.push((tc.s.ty_at(args1, i), tc.s.ty_at(args2, i))) } }
+    } else {
+        let fam = match tc.s.built_in_family(fun1) { .Some(x) => x, .None => return false }
+        let kind = tc.s.tycon_kind(fun1)
+        let ki1 = tc.s.pi_result_tys(kind, args1)
+        let ki2 = if mco.id == 0 { ki1 } else { tc.s.pi_result_tys(kind, args2) }
+        let rhs1 = tc.s.any_type_of_kind(ki1)
+        let rhs2 = tc.s.any_type_of_kind(ki2)
+        eqs = tc.s.interact_inert(fam, args1, rhs1, args2, rhs2)
+    }
+    let run = tc.begin_unifier(ev, .Nominal)
+    for (a, b) in eqs { let _ = tc.u_type(run.env, a, b) }
+    tc.end_fun_dep_unifier(ev, run)
+}
+
+/// `tryFunDeps`: whether a variable was unified.
+priv fn Tc.try_fun_deps(mut tc: Tc, eq: EqCt) -> bool fails { Stop } {
+    if eq.lhs is .TyFam { tc: con, args } {
+        let from_inerts = tc.improve_local_fun_eqs(con, args, eq)
+        let from_top = tc.improve_top_fun_eqs(con, args, eq)
+        return from_inerts || from_top
+    }
+    false
+}
+
+/// `improveTopFunEqs`
+priv fn Tc.improve_top_fun_eqs(mut tc: Tc, con: TyCon, args: Tys, eq: EqCt) -> bool {
+    if tc.is_given(eq.ev) { return false }
+    let eqns = tc.top_improvements(con, args, eq.rhs)
+    let run = tc.begin_unifier(eq.ev, .Nominal)
+    let env = UEnv { loc: tc.bump_loc_depth(run.env.loc), ..run.env }
+    for i in 0..eqns.len() {
+        let (a, b) = eqns[eqns.len() - 1 - i]
+        let _ = tc.u_type(env, a, b)
+    }
+    tc.end_fun_dep_unifier(eq.ev, run)
+}
+
+/// `improve_top_fun_eqs`
+priv fn Tc.top_improvements(mut tc: Tc, con: TyCon, args: Tys, rhs: Ty) -> Vec<(Ty, Ty)> {
+    if tc.s.built_in_family(con) is .Some(fam) { return tc.s.interact_top(fam, args, rhs) }
+    let injective = tc.s.tycon_injectivity(con)
+    let eqns: Vec<(Ty, Ty)> = []
+    if injective.len == 0 { return eqns }
+    let in_scope = tc.s.ty_co_vars_of_type(rhs)
+    if tc.s.is_open_type_family_tycon(con) {
+        for i in tc.s.family_instances(con) {
+            let d = tc.s.fam_inst(i)
+            let found = tc.s.unify_right_sides(in_scope, d.tvs, d.rhs, rhs)
+            if found is .Some(subst) {
+                tc.push_injectivity_eqns(injective, d.tys, subst, d.tvs, .None, args, mut eqns)
+                // The first is enough: the instances agree with each other.
+                break
+            }
+        }
+        return eqns
+    }
+    if tc.s.fam_flavour(con) is .Some(.ClosedSyn { ax }) && ax.id != 0 {
+        let branches = tc.s.axiom_branches(ax)
+        for i in 0..branches.len {
+            let b = tc.s.branch(ax, i)
+            if tc.s.unify_right_sides(in_scope, b.tvs, b.rhs, rhs) is .Some(subst) { tc.push_injectivity_eqns(injective, b.lhs, subst, b.tvs, .Some(b), args, mut eqns) }
+        }
+    }
+    eqns
+}
+
+/// `buildImprovementData` for one equation
+priv fn Store.unify_right_sides(mut s: Store, in_scope: fhc.exact.Map64, tvs: Vars, ax_rhs: Ty, rhs: Ty) -> Option<Subst> {
+    let scope = Scope.of(s.maps.plus(in_scope, s.var_set(tvs)))
+    s.tc_unify_ty_with_tfs(false, scope, ax_rhs, rhs)
+}
+
+/// `injImproveEqns`
+priv fn Tc.push_injectivity_eqns(mut tc: Tc, injective: fhc.exact.List, ax_args: Tys, u: Subst, tvs: Vars, branch: Option<Branch>, args: Tys, mut eqns: Vec<(Ty, Ty)>) {
+    let open: Vec<Var> = []
+    for i in 0..tvs.len {
+        let tv = tc.s.var_at(tvs, i)
+        if tc.s.lookup_ty_var(u, tv).id == 0 && tc.s.is_ty_var(tv) { open.push(tv) }
+    }
+    let subst = tc.inst_flexi_x(u, tc.s.add_vars(open))
+    if branch is .Some(b) && !tc.s.apartness_check(tc.s.subst_tys(subst, ax_args), b) { return }
+    for i in 0..std.num.min(ax_args.len, args.len) {
+        if tc.s.words[(injective.from + i).to_u64()] != 0 { eqns.push((tc.s.subst_ty(subst, tc.s.ty_at(ax_args, i)), tc.s.ty_at(args, i))) }
+    }
+}
+
+/// `improveLocalFunEqs`
+priv fn Tc.improve_local_fun_eqs(mut tc: Tc, con: TyCon, args: Tys, work: EqCt) -> bool {
+    let fam = tc.s.built_in_family(con)
+    let injective = tc.s.tycon_injectivity(con)
+    if fam.is_none() && injective.len == 0 { return false }
+    let key = tc.s.tycon_unique(con)
+    let work_given = tc.is_given(work.ev)
+    let eqns: Vec<FunDepEqn> = []
+    for id in tc.s.app_values_of(tc.tcs.inerts.cans.fun_eqs, key) {
+        for c in tc.ct_items(CtList { id }) {
+            let inert = tc.eq_ct(c)
+            if !(inert.rel is .NomEq) || work_given && tc.is_given(inert.ev) { continue }
+            let inert_args = match inert.lhs { .TyFam { args: l, .. } => l, .TyVar { .. } => continue }
+            let pairs: Vec<(Ty, Ty)> = []
+            match fam {
+                .Some(f) => pairs = tc.s.interact_inert(f, args, work.rhs, inert_args, inert.rhs)
+                .None => if tc.s.tc_eq_type(work.rhs, inert.rhs) {
+                    for i in 0..std.num.min(args.len, inert_args.len) {
+                        if tc.s.words[(injective.from + i).to_u64()] != 0 { pairs.push((tc.s.ty_at(args, i), tc.s.ty_at(inert_args, i))) }
+                    }
+                }
+            }
+            // `mk_fd_eqns`
+            if pairs.len() == 0 { continue }
+            let work_loc = tc.ev(work.ev).loc
+            let inert_loc = tc.ev(inert.ev).loc
+            let origin = tc.add_origin(.InjTF1 {
+                pred1: tc.ev(work.ev).pred, origin1: tc.loc(work_loc).origin, span1: tc.loc_span(work_loc),
+                pred2: tc.ev(inert.ev).pred, origin2: tc.loc(inert_loc).origin, span2: tc.loc_span(inert_loc)
+            })
+            let start = tc.loc(if work_given { inert_loc } else { work_loc })
+            let depth = std.num.max(tc.loc(inert_loc).depth, tc.loc(work_loc).depth)
+            let loc = tc.add_loc(LocData { origin, env: start.env, level: start.level, depth })
+            let lefts = tc.s.add_tys([a for (a, _) in pairs][..])
+            let rights = tc.s.add_tys([b for (_, b) in pairs][..])
+            eqns.push(FunDepEqn { qtvs: Vars {}, lefts, rights, loc, rewriters: tc.ev(inert.ev).rewriters })
+        }
+    }
+    if eqns.len() == 0 { return false }
+    tc.emit_fun_dep_wanteds(work.ev, eqns[..])
+}

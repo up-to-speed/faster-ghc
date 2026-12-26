@@ -1,0 +1,768 @@
+/// What every stage of the exact compiler shares: strings, modules, names, GHC's unique numbers and
+/// integers wide enough for its constant folding.
+///
+/// Ported from GHC.Types.{Name, Unique, Unique.Supply}, GHC.Data.FastString.
+namespace fhc.exact
+
+/// `len` ids starting at `from` in some `Vec`.
+@derive(Copy, Eq)
+pub struct List { pub from: u32 = 0, pub len: u32 = 0 }
+
+// ---- Names ----
+
+/// Which names a name can clash with (GHC's `NameSpace`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Space {
+    Var
+    /// A record field (`FldName`): its text is `$fld:Con:field`, so that fields of different constructors differ.
+    Field
+    Data
+    TyVar
+    TcCls
+}
+
+/// Where a name comes from (GHC's `NameSort`).
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    /// Defined in `Name.module_` and visible outside.
+    External
+    /// Known to the compiler: like `External`, and its declaration is built in.
+    WiredIn
+    /// The user's local name.
+    Internal
+    /// A local name the compiler made up.
+    System
+}
+
+@derive(Copy)
+pub struct Name {
+    /// Tag character in the top 8 bits, number below, as in GHC.
+    pub unique: u64
+    /// Index into `Names.modules`; 0 for local names.
+    pub module_: u32
+    /// The occurrence name: index into `Names.strings`.
+    pub occ: u32
+    pub space: Space
+    pub sort: Sort
+    /// Where it is bound (`nameSrcSpan`): index into `fhc.exact.core.Store.spans`, 0 when nobody said.
+    pub span: u32 = 0
+}
+
+/// A module of a unit, both as string ids.
+@derive(Copy, Eq, Hash)
+pub struct ModuleName { pub unit: u32, pub name: u32 }
+
+/// The strings, modules and names of one compilation. Index 0 of each is a dummy that means "none".
+///
+/// A string id stands for GHC's `FastString`: equal strings have equal ids. An external name has
+/// one id per module, space and occurrence; a local name has one id per unique.
+///
+/// One `Names` can serve many modules, one after the other (`keep`, `forget`). Between them the names of interface files sleep: they stay here, but have no
+/// unique, and `external` doesn't find them. For each module they wake in the order in which it meets them, as if they were new.
+pub struct Names {
+    pub text: Vec<u8>
+    pub strings: Vec<List>
+    pub modules: Vec<ModuleName>
+    priv by_module: Map<ModuleName, u32>
+    pub names: Vec<Name>
+    // Opening an interface file looks up thousands of strings and names, so these two are hash tables without copies of their keys: a slot has half
+    // of the key's hash above and an id below, and is 0 where it is free. The hash also says where to look first. Their lengths are powers of two.
+    /// The strings.
+    priv by_text: Vec<u64>
+    /// The external names by module, space and text (`OrigNameCache`).
+    priv by_origin: Vec<u64>
+    /// How many slots of `by_origin` are taken.
+    priv origins: u64
+    /// The names that GHC knows without reading any file, by their uniques (`knownKeysMap`).
+    priv known: Map<u64, u32>
+    /// Names that `hide` took out of `by_origin`.
+    priv hidden: Vec<u32>
+
+    // What `forget` needs.
+    priv kept: Kept
+    /// The names of the first `keep`, which never sleep.
+    priv fixed: Vec<Name>
+    /// The slots of `by_text` taken since `keep`, those of `by_origin` with what they held before, and the kept names that woke.
+    priv new_texts: Vec<u32>
+    priv new_origins: Vec<(u32, u64)>
+    priv awake: Vec<u32>
+}
+
+/// How much there was at the last `keep`: the lengths of the fields with these names.
+@derive(Copy)
+priv struct Kept { text: u64 = 0, strings: u64 = 0, modules: u64 = 0, names: u64 = 0, by_text: u64 = 0, by_origin: u64 = 0, origins: u64 = 0, known: u64 = 0 }
+
+pub fn Names.new() -> Names {
+    let n = Names {
+        text: [], strings: [], modules: [], by_module: Map.new(), names: [], by_text: Vec.filled(1024, 0u64), by_origin: Vec.filled(1024, 0u64), origins: 0
+        known: Map.new(), hidden: [], kept: Kept {}, fixed: [], new_texts: [], new_origins: [], awake: []
+    }
+    n.strings.push(List {})
+    n.modules.push(ModuleName { unit: 0, name: 0 })
+    n.names.push(Name { unique: 0, module_: 0, occ: 0, space: .Var, sort: .System })
+    n
+}
+
+/// Makes a table twice as long.
+@cold
+priv fn grow_slots(mut slots: Vec<u64>) {
+    let mask = slots.len() * 2 - 1
+    let new: Vec<u64> = Vec.filled(slots.len() * 2, 0u64)
+    for x in slots {
+        if x == 0 { continue }
+        let at = (x >> 32) & mask
+        while new[at] != 0 { at = (at + 1) & mask }
+        new[at] = x
+    }
+    slots = move new
+}
+
+/// The id of a string, adding it if it is new.
+pub fn Names.str(mut n: Names, bytes: [u8]) -> u32 {
+    let hash = fhc.lex.hash_name(bytes).to_u64()
+    let mask = n.by_text.len() - 1
+    let at = hash & mask
+    while n.by_text[at] != 0 {
+        let x = n.by_text[at]
+        let id = (x & 0xffff_ffff).to_u32()
+        if x >> 32 == hash && std.bytes.eq(n.text_of(id), bytes) { return id }
+        at = (at + 1) & mask
+    }
+    let id = n.strings.len().to_u32()
+    n.strings.push(List { from: n.text.len().to_u32(), len: bytes.len().to_u32() })
+    n.text.push_bytes(bytes)
+    n.by_text[at] = hash << 32 | id.to_u64()
+    n.new_texts.push(at.to_u32())
+    if n.strings.len() * 2 > n.by_text.len() { grow_slots(mut n.by_text) }
+    id
+}
+
+/// The bytes of a string.
+pub fn Names.text_of(n: Names, id: u32) -> [u8] {
+    let s = n.strings[id.to_u64()]
+    n.text[s.from.to_u64()..s.from.to_u64() + s.len.to_u64()]
+}
+
+pub fn Names.module_id(mut n: Names, unit: u32, name: u32) -> u32 {
+    let key = ModuleName { unit, name }
+    if n.by_module.get_cloned(key) is .Some(id) { return id }
+    let id = n.modules.len().to_u32()
+    n.modules.push(key)
+    n.by_module.insert(key, id)
+    id
+}
+
+/// Add a name that isn't there yet, or wake one that sleeps.
+pub fn Names.add(mut n: Names, name: Name) -> u32 {
+    if !name.is_external() {
+        n.names.push(name)
+        return (n.names.len() - 1).to_u32()
+    }
+    let hash = origin_hash(name.module_, name.space, name.occ)
+    let at = n.origin_slot(hash, name.module_, name.space, name.occ)
+    let old = (n.by_origin[at] & 0xffff_ffff).to_u32()
+    if old != 0 && n.names[old.to_u64()].unique == 0 {
+        n.names[old.to_u64()] = name
+        n.awake.push(old)
+        return old
+    }
+    n.names.push(name)
+    n.set_origin(at, hash)
+    (n.names.len() - 1).to_u32()
+}
+
+/// The external name with this module, space and text, whether or not it sleeps. If there is none, it adds one that sleeps.
+pub fn Names.at_origin(mut n: Names, module_: u32, space: Space, occ: u32) -> u32 {
+    let hash = origin_hash(module_, space, occ)
+    let at = n.origin_slot(hash, module_, space, occ)
+    let old = (n.by_origin[at] & 0xffff_ffff).to_u32()
+    if old != 0 { return old }
+    n.names.push(Name { unique: 0, module_, occ, space, sort: .External })
+    n.set_origin(at, hash)
+    (n.names.len() - 1).to_u32()
+}
+
+/// Gives a unique to each of these names that sleeps, in this order (`takeUniqFromNameCache`).
+pub fn Names.wake(mut n: Names, ids: [u32], mut u: Uniques) {
+    for id in ids {
+        if n.names[id.to_u64()].unique != 0 { continue }
+        n.names[id.to_u64()].unique = u.next('r')
+        n.awake.push(id)
+    }
+}
+
+/// Gives this unique to a name that sleeps.
+pub fn Names.wake_as(mut n: Names, id: u32, unique: u64) {
+    if n.names[id.to_u64()].unique != 0 { return }
+    n.names[id.to_u64()].unique = unique
+    n.awake.push(id)
+}
+
+/// Lets the last name have a slot of `by_origin`.
+priv fn Names.set_origin(mut n: Names, at: u64, hash: u64) {
+    let before = n.by_origin[at]
+    if before == 0 { n.origins += 1 }
+    n.new_origins.push((at.to_u32(), before))
+    n.by_origin[at] = hash << 32 | (n.names.len() - 1)
+    if n.origins * 2 > n.by_origin.len() { grow_slots(mut n.by_origin) }
+}
+
+// ---- From one module to the next ----
+
+/// Keeps everything that is there now. The names of the first call stay awake for ever: it belongs after those that GHC knows without reading any file.
+pub fn Names.keep(mut n: Names) {
+    if n.fixed.is_empty() { n.fixed = n.names.clone() }
+    n.new_texts.clear()
+    n.new_origins.clear()
+    n.kept = Kept {
+        text: n.text.len(), strings: n.strings.len(), modules: n.modules.len(), names: n.names.len(), by_text: n.by_text.len(), by_origin: n.by_origin.len(), origins: n.origins
+        known: n.known.len()
+    }
+}
+
+/// Takes out what came since `keep`. The names that woke sleep again.
+pub fn Names.forget(mut n: Names) {
+    let k = n.kept
+    for id in n.awake {
+        if id.to_u64() >= k.names { continue }
+        let name = n.names[id.to_u64()]
+        n.names[id.to_u64()] = Name { unique: 0, module_: name.module_, occ: name.occ, space: name.space, sort: .External }
+    }
+    n.awake.clear()
+    for i in 0..n.fixed.len() { n.names[i] = n.fixed[i] }
+    // An entry never moves unless its table grows, so emptying the new slots gives the table of before.
+    if n.by_text.len() == k.by_text { for at in n.new_texts { n.by_text[at.to_u64()] = 0 } } else { n.refill_texts() }
+    if n.by_origin.len() == k.by_origin {
+        while n.new_origins.len() > 0 {
+            let (at, before) = n.new_origins.pop() ?? (0, 0)
+            n.by_origin[at.to_u64()] = before
+        }
+        n.origins = k.origins
+    } else { n.refill_origins() }
+    n.new_texts.clear()
+    n.new_origins.clear()
+    n.text.truncate(k.text)
+    n.strings.truncate(k.strings)
+    n.names.truncate(k.names)
+    while n.modules.len() > k.modules {
+        let last = n.modules[n.modules.len() - 1]
+        let _ = n.by_module.remove(last)
+        n.modules.truncate(n.modules.len() - 1)
+    }
+    while n.known.len() > k.known {
+        let last = n.known.keys_view()[n.known.len() - 1]
+        let _ = n.known.remove(last)
+    }
+}
+
+/// Fills the table of strings again, which has grown, with those that stay.
+@cold
+priv fn Names.refill_texts(mut n: Names) {
+    let all = std.mem.replace(mut n.by_text, Vec.filled(n.by_text.len(), 0u64))
+    let mask = all.len() - 1
+    for x in all {
+        if x == 0 || (x & 0xffff_ffff) >= n.kept.strings { continue }
+        let at = (x >> 32) & mask
+        while n.by_text[at] != 0 { at = (at + 1) & mask }
+        n.by_text[at] = x
+    }
+    n.kept.by_text = n.by_text.len()
+}
+
+/// The same for the table of names.
+@cold
+priv fn Names.refill_origins(mut n: Names) {
+    n.by_origin = Vec.filled(n.by_origin.len(), 0u64)
+    n.origins = 0
+    for id in 1..n.kept.names {
+        let name = n.names[id]
+        if !name.is_external() || id < n.fixed.len() && n.hidden.contains(id.to_u32()) { continue }
+        let hash = origin_hash(name.module_, name.space, name.occ)
+        let at = n.origin_slot(hash, name.module_, name.space, name.occ)
+        if n.by_origin[at] == 0 { n.origins += 1 }
+        n.by_origin[at] = hash << 32 | id
+    }
+    n.kept.by_origin = n.by_origin.len()
+    n.kept.origins = n.origins
+}
+
+@inline
+@overflow(wrap)
+priv fn origin_hash(module_: u32, space: Space, occ: u32) -> u64 {
+    let s = match space { .Var => 0u64, .Field => 1, .Data => 2, .TyVar => 3, .TcCls => 4 }
+    let key = (module_.to_u64() << 32 | occ.to_u64()) << 3 | s
+    (key * 0x9E37_79B9_7F4A_7C15) >> 32
+}
+
+/// The slot of the external name with this module, space and text, or the free one where it belongs.
+@inline
+priv fn Names.origin_slot(n: Names, hash: u64, module_: u32, space: Space, occ: u32) -> u64 {
+    let mask = n.by_origin.len() - 1
+    let at = hash & mask
+    while n.by_origin[at] != 0 {
+        let x = n.by_origin[at]
+        if x >> 32 == hash {
+            let name = n.names[x & 0xffff_ffff]
+            if name.occ == occ && name.module_ == module_ && name.space == space { return at }
+        }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+/// Lets another name have this one's module, space and text.
+pub fn Names.hide(mut n: Names, id: u32) {
+    let name = n.names[id.to_u64()]
+    let at = n.origin_slot(origin_hash(name.module_, name.space, name.occ), name.module_, name.space, name.occ)
+    // The dummy name instead of this one: the slot stays taken, because others may come after it.
+    if n.by_origin[at] != 0 {
+        n.by_origin[at] = 0xffff_ffff_0000_0000
+        n.hidden.push(id)
+    }
+}
+
+/// Notes that a name's unique is always the same.
+pub fn Names.know(mut n: Names, id: u32) { n.known.insert(n.names[id.to_u64()].unique, id) }
+
+/// The name GHC always gives this unique, or 0 (`lookupKnownKeyName`). `Store.known_name` also makes those of tuples and sums.
+pub fn Names.known_name(n: Names, unique: u64) -> u32 { n.known.get_cloned(unique) ?? 0 }
+
+/// All of those.
+pub fn Names.known_ids(n: Names) -> Vec<u32> { n.known.values_view().to_vec() }
+
+/// The external name with this module, space and text, or 0 (`lookupOrigNameCache`).
+pub fn Names.external(n: Names, module_: u32, space: Space, occ: u32) -> u32 {
+    let id = n.by_origin[n.origin_slot(origin_hash(module_, space, occ), module_, space, occ)] & 0xffff_ffff
+    if n.names[id].unique == 0 { 0 } else { id.to_u32() }
+}
+
+pub fn Name.is_external(name: Name) -> bool { name.sort is .External | .WiredIn }
+
+// ---- Uniques ----
+
+/// A unique's number, without its tag.
+pub fn unique_key(unique: u64) -> u64 { unique & 0xff_ffff_ffff_ffff }
+
+/// The character a unique was made with.
+pub fn unique_tag(unique: u64) -> u8 { (unique >> 56).to_u8() }
+
+pub fn make_unique(tag: u8, key: u64) -> u64 { (tag.to_u64() << 56) | key }
+
+/// Append a unique the way GHC prints it: its tag, then its number in base 62 (`c1WQ`).
+pub fn push_unique(mut out: Vec<u8>, unique: u64) {
+    out.push(unique_tag(unique))
+    push_base62(mut out, unique_key(unique))
+}
+
+pub fn push_base62(mut out: Vec<u8>, key: u64) {
+    let digits: [u8; 11] = [0u8; 11]
+    let n = 0u64
+    let rest = key
+    while true {
+        let d = (rest % 62).to_u8()
+        digits[n] = if d < 10 { d + '0' } else if d < 36 { d - 10 + 'a' } else { d - 36 + 'A' }
+        n += 1
+        rest = rest / 62
+        if rest == 0 { break }
+    }
+    while n > 0 {
+        n -= 1
+        out.push(digits[n])
+    }
+}
+
+/// The tag of a unique that has no number yet: the rest of it is a node of `Uniques`.
+const LATER: u8 = 0xff
+/// The tag of `elsewhere`.
+const ELSEWHERE: u8 = 0xfe
+/// The tag of `Uniques.ask`.
+const ASK: u8 = 0xfd
+
+/// GHC's `UniqSupply`: an infinite tree of numbers in which a node takes the next number from one
+/// global counter when something first looks at it. The numbers depend on the order in which GHC
+/// looks at the nodes, so ports must split, take and force supplies exactly where GHC does.
+///
+/// GHC's stages are lazy. What one takes from a supply may be looked at only by the next. `take_later` gives such a
+/// unique, which stands for its node. `look` belongs where GHC first looks at it, and `known` turns it into the real one.
+pub struct Uniques {
+    /// The last number given out (`ghc_unique_counter64`).
+    pub counter: u64 = 0
+    /// The compiler crashes when it gives out this number: a development build then shows what took it.
+    pub stop_at: u64 = 0
+    priv nodes: Vec<Node>
+    /// Nodes that wait for their numbers.
+    priv path: Vec<u32>
+    pub pieces: Pieces
+}
+
+/// Pieces of interface files that the back end is the first to look at. They are read before the code generator runs, but GHC reads them, and gives numbers to
+/// the names and type variables in them, where the code generator needs them.
+pub struct Pieces {
+    /// Ranges of `items`, and whether each piece has its numbers.
+    priv pieces: Vec<Piece>
+    pub items: Vec<PieceItem>
+    /// Names in the items, and those that have got their numbers.
+    priv names: Vec<u32>
+    priv awake: Map<u32, bool>
+    /// What `ask` was asked for: ranges of `asked`.
+    priv asks: Vec<List>
+    priv asked: Vec<u32>
+    /// What has got its numbers, in that order.
+    pub taken: Vec<TakenRead>
+}
+
+@derive(Copy)
+priv struct Piece { items: List, taken: bool }
+
+/// What reading a piece does, one after the other.
+@derive(Copy)
+pub enum PieceItem {
+    Read { read: Read }
+    /// Reads this piece too, unless something else has by then: the interface file or the declaration of a type constructor.
+    Piece { piece: u32 }
+    /// A number for each of these names (a range of `Pieces.names`), unless it has got one by then: several interface files may mention a name.
+    Names { names: List }
+}
+
+/// So many numbers. For tests also what was read: a range of the store's events, and the counter before them.
+@derive(Copy)
+pub struct Read { pub numbers: u64, pub events: u64, pub n_events: u64, pub before: u64 }
+
+/// `counter`: the last number before those of this.
+@derive(Copy)
+pub struct TakenRead { pub read: Read, pub counter: u64 }
+
+pub fn Pieces.new() -> Pieces { Pieces { pieces: [], items: [], names: [], awake: Map.new(), asks: [], asked: [], taken: [] } }
+
+@derive(Copy)
+priv struct Node {
+    /// 0 until something looks at the node.
+    unique: u64
+    /// The node this one hangs from, which gets its number first; 0 at the top of a tree.
+    above: u32
+    /// The nodes that hang from this one, 0 for those nobody has asked for.
+    left: u32
+    right: u32
+    tag: u8
+}
+
+/// A node of the tree. It may not have been looked at yet.
+@derive(Copy)
+pub struct Supply { priv node: u32 = 0 }
+
+/// A placeholder until there is a real supply.
+pub fn Supply.none() -> Supply { Supply {} }
+
+pub fn Uniques.new() -> Uniques {
+    let u = Uniques { nodes: [], path: [], pieces: Pieces.new() }
+    u.nodes.push(Node { unique: 0, above: 0, left: 0, right: 0, tag: 0 })
+    u
+}
+
+/// Takes over the counter and the pieces of another one, which isn't used any more.
+pub fn Uniques.go_on_from(mut u: Uniques, mut other: Uniques) {
+    u.counter = other.counter
+    u.stop_at = other.stop_at
+    u.pieces = std.mem.replace(mut other.pieces, Pieces.new())
+}
+
+/// `mkSplitUniqSupply`: a new tree, nothing in it looked at.
+pub fn Uniques.supply(mut u: Uniques, tag: u8) -> Supply { u.node(0, tag) }
+
+priv fn Uniques.node(mut u: Uniques, above: u32, tag: u8) -> Supply {
+    u.nodes.push(Node { unique: 0, above, left: 0, right: 0, tag })
+    Supply { node: (u.nodes.len() - 1).to_u32() }
+}
+
+/// `genSym` with a tag: the next number, outside any supply (`newUnique` in `IO`).
+pub fn Uniques.next(mut u: Uniques, tag: u8) -> u64 {
+    u.counter += 1
+    assert u.counter != u.stop_at
+    make_unique(tag, u.counter)
+}
+
+/// Look at a node: it gets its number if it has none, after the nodes above it.
+priv fn Uniques.force(mut u: Uniques, s: Supply) -> u64 {
+    let n = s.node
+    while n != 0 && u.nodes[n.to_u64()].unique == 0 {
+        u.path.push(n)
+        n = u.nodes[n.to_u64()].above
+    }
+    while u.path.len() > 0 {
+        let i = u.path[u.path.len() - 1].to_u64()
+        u.path.truncate(u.path.len() - 1)
+        let unique = u.next(u.nodes[i].tag)
+        u.nodes[i].unique = unique
+    }
+    u.nodes[s.node.to_u64()].unique
+}
+
+priv fn Uniques.left(mut u: Uniques, s: Supply) -> Supply {
+    let n = u.nodes[s.node.to_u64()]
+    if n.left != 0 { return Supply { node: n.left } }
+    let new = u.node(s.node, n.tag)
+    u.nodes[s.node.to_u64()].left = new.node
+    new
+}
+
+priv fn Uniques.right(mut u: Uniques, s: Supply) -> Supply {
+    let n = u.nodes[s.node.to_u64()]
+    if n.right != 0 { return Supply { node: n.right } }
+    let new = u.node(s.node, n.tag)
+    u.nodes[s.node.to_u64()].right = new.node
+    new
+}
+
+/// `takeUniqFromSupply`, looking at the result: the node's own number and the rest of the supply (its left branch).
+pub fn Uniques.take(mut u: Uniques, mut s: Supply) -> u64 {
+    let unique = u.force(s)
+    s = u.left(s)
+    unique
+}
+
+/// `takeUniqFromSupply` without looking at the result.
+pub fn Uniques.take_later(mut u: Uniques, mut s: Supply) -> u64 {
+    let unique = u.known(make_unique(LATER, s.node.to_u64()))
+    s = u.left(s)
+    unique
+}
+
+/// `uniqFromSupply`
+pub fn Uniques.first(mut u: Uniques, s: Supply) -> u64 { u.force(s) }
+
+/// `splitUniqSupply`: two supplies that share nothing. Looks at the node, whose own number is lost.
+pub fn Uniques.split(mut u: Uniques, s: Supply) -> (Supply, Supply) {
+    let _ = u.force(s)
+    u.split_later(s)
+}
+
+/// `splitUniqSupply` without looking at the node.
+pub fn Uniques.split_later(mut u: Uniques, s: Supply) -> (Supply, Supply) { (u.left(s), u.right(s)) }
+
+/// Look at a unique: the real one, which gets its number now if it had none.
+pub fn Uniques.look(mut u: Uniques, unique: u64) -> u64 {
+    if unique_tag(unique) < ASK { return unique }
+    if unique_tag(unique) == ELSEWHERE {
+        u.counter = std.num.max(u.counter, unique_key(unique))
+        return unique
+    }
+    if unique_tag(unique) == ASK {
+        let l = u.pieces.asks[unique_key(unique)]
+        for i in l.from..l.from + l.len { u.look_at_piece(u.pieces.asked[i.to_u64()]) }
+        return unique
+    }
+    u.force(Supply { node: unique_key(unique).to_u32() })
+}
+
+/// A piece that takes its numbers when something first looks at it.
+pub fn Uniques.new_piece(mut u: Uniques, items: [PieceItem]) -> u32 {
+    let from = u.pieces.items.len().to_u32()
+    for x in items { u.pieces.items.push(x) }
+    u.pieces.pieces.push(Piece { items: List { from, len: items.len().to_u32() }, taken: false })
+    (u.pieces.pieces.len() - 1).to_u32()
+}
+
+/// An item for `new_piece`: these names get their numbers.
+pub fn Uniques.wake_in_piece(mut u: Uniques, names: [u32]) -> PieceItem {
+    let from = u.pieces.names.len().to_u32()
+    for n in names { u.pieces.names.push(n) }
+    .Names { names: List { from, len: names.len().to_u32() } }
+}
+
+/// Not a unique. Looking at it means looking at these pieces, one after the other.
+pub fn Uniques.ask(mut u: Uniques, pieces: [u32]) -> u64 {
+    let from = u.pieces.asked.len().to_u32()
+    for p in pieces { u.pieces.asked.push(p) }
+    u.pieces.asks.push(List { from, len: pieces.len().to_u32() })
+    make_unique(ASK, u.pieces.asks.len() - 1)
+}
+
+priv fn Uniques.look_at_piece(mut u: Uniques, piece: u32) {
+    if u.pieces.pieces[piece.to_u64()].taken { return }
+    let todo: Vec<PieceItem> = [.Piece { piece }]
+    while true {
+        let item = todo.pop() catch { _ => break }
+        match item {
+            .Read { read } => {
+                if read.n_events > 0 { u.pieces.taken.push(TakenRead { read, counter: u.counter }) }
+                u.counter += read.numbers
+            }
+            .Piece { piece: inner } => {
+                let p = u.pieces.pieces[inner.to_u64()]
+                if p.taken { continue }
+                u.pieces.pieces[inner.to_u64()].taken = true
+                for i in 0..p.items.len { todo.push(u.pieces.items[(p.items.from + p.items.len - 1 - i).to_u64()]) }
+            }
+            .Names { names } => for i in names.from..names.from + names.len {
+                let name = u.pieces.names[i.to_u64()]
+                if u.pieces.awake.contains(name) { continue }
+                u.pieces.awake.insert(name, true)
+                u.counter += 1
+            }
+        }
+    }
+}
+
+/// Whether looking at this may take numbers: a unique from `take_later`, or something from `ask`.
+pub fn is_waiting(unique: u64) -> bool { unique_tag(unique) >= ASK }
+
+/// For tests: not a unique. Looking at it lets the numbers up to `number` go to other supplies than those the test knows.
+pub fn elsewhere(number: u64) -> u64 { make_unique(ELSEWHERE, number) }
+
+pub fn is_elsewhere(unique: u64) -> bool { unique_tag(unique) == ELSEWHERE }
+
+/// The real unique if it has a number, otherwise the same as before.
+pub fn Uniques.known(u: Uniques, unique: u64) -> u64 {
+    if unique_tag(unique) != LATER { return unique }
+    let real = u.nodes[unique_key(unique)].unique
+    if real == 0 { unique } else { real }
+}
+
+/// For tests: the uniques that get numbers when GHC looks at this one, in that order.
+pub fn Uniques.waiting(u: Uniques, unique: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if unique_tag(unique) != LATER { return out }
+    let n = unique_key(unique)
+    while n != 0 && u.nodes[n].unique == 0 {
+        out.push(make_unique(LATER, n))
+        n = u.nodes[n].above.to_u64()
+    }
+    out.reverse()
+    out
+}
+
+/// For tests: the number that GHC gave to a unique from `take_later`.
+pub fn Uniques.give(mut u: Uniques, unique: u64, real: u64) { u.nodes[unique_key(unique)].unique = real }
+
+/// A placeholder outside any supply, for `Store.late_unique`.
+pub fn later(key: u64) -> u64 { make_unique(LATER, key) }
+
+/// Whether this is a unique from `take_later`, with or without a number.
+pub fn is_later(unique: u64) -> bool { unique_tag(unique) == LATER }
+
+/// Forget all supplies, keeping the counter. For use between top-level bindings and passes.
+pub fn Uniques.reset(mut u: Uniques) { u.nodes.truncate(1) }
+
+/// What to give to `release` to forget the supplies made from now on.
+pub fn Uniques.mark(u: Uniques) -> u64 { u.nodes.len() }
+
+/// Forget the supplies made since `mark`, keeping the counter.
+pub fn Uniques.release(mut u: Uniques, mark: u64) { u.nodes.truncate(mark) }
+
+// ---- Integers ----
+
+/// A signed 128-bit integer, for places where GHC uses `Integer` on machine-sized numbers. Results
+/// that need more bits wrap.
+@derive(Copy, Eq, Show)
+pub struct Int { pub lo: u64 = 0, pub hi: u64 = 0 }
+
+pub fn Int.of_i64(x: i64) -> Int { Int { lo: x.to_u64(), hi: if x < 0 { std.u64.MAX } else { 0 } } }
+
+pub fn Int.of_u64(x: u64) -> Int { Int { lo: x, hi: 0 } }
+
+pub fn Int.is_negative(x: Int) -> bool { x.hi >> 63 == 1 }
+
+pub fn Int.is_zero(x: Int) -> bool { x.lo == 0 && x.hi == 0 }
+
+/// Whether the value fits an `i64`.
+pub fn Int.fits_i64(x: Int) -> bool { x.hi == (if x.lo >> 63 == 1 { std.u64.MAX } else { 0 }) }
+
+/// The low 64 bits as a signed number.
+pub fn Int.to_i64(x: Int) -> i64 { x.lo.to_i64() }
+
+@overflow(wrap)
+pub fn Int.add(a: Int, b: Int) -> Int {
+    let lo = a.lo + b.lo
+    Int { lo, hi: a.hi + b.hi + (if lo < a.lo { 1 } else { 0 }) }
+}
+
+@overflow(wrap)
+pub fn Int.neg(a: Int) -> Int { Int { lo: ~a.lo, hi: ~a.hi }.add(Int { lo: 1, hi: 0 }) }
+
+@overflow(wrap)
+pub fn Int.sub(a: Int, b: Int) -> Int { a.add(b.neg()) }
+
+/// -1, 0 or 1.
+pub fn Int.cmp3(a: Int, b: Int) -> i32 {
+    if a.hi != b.hi { return if a.hi.to_i64() < b.hi.to_i64() { -1 } else { 1 } }
+    if a.lo == b.lo { 0 } else if a.lo < b.lo { -1 } else { 1 }
+}
+
+pub fn Int.lt(a: Int, b: Int) -> bool { a.cmp3(b) < 0 }
+
+pub fn Int.le(a: Int, b: Int) -> bool { a.cmp3(b) <= 0 }
+
+@overflow(wrap)
+pub fn Int.mul(a: Int, b: Int) -> Int {
+    let mask: u64 = 0xffff_ffff
+    let (a0, a1) = (a.lo & mask, a.lo >> 32)
+    let (b0, b1) = (b.lo & mask, b.lo >> 32)
+    let low = a0 * b0
+    let mid = a1 * b0 + (low >> 32)
+    let mid2 = a0 * b1 + (mid & mask)
+    let hi = a1 * b1 + (mid >> 32) + (mid2 >> 32) + a.lo * b.hi + a.hi * b.lo
+    Int { lo: (mid2 << 32) | (low & mask), hi }
+}
+
+/// Shift left by less than 128 bits.
+pub fn Int.shl(a: Int, by: u32) -> Int {
+    if by == 0 { return a }
+    if by >= 64 { return Int { lo: 0, hi: a.lo << (by - 64).to_u64() } }
+    Int { lo: a.lo << by.to_u64(), hi: (a.hi << by.to_u64()) | (a.lo >> (64 - by).to_u64()) }
+}
+
+/// Shift right by less than 128 bits, keeping the sign.
+pub fn Int.shr(a: Int, by: u32) -> Int {
+    if by == 0 { return a }
+    let top = a.hi.to_i64()
+    if by >= 64 { return Int { lo: (top >> (by - 64).to_i64()).to_u64(), hi: (top >> 63).to_u64() } }
+    Int { lo: (a.lo >> by.to_u64()) | (a.hi << (64 - by).to_u64()), hi: (top >> by.to_i64()).to_u64() }
+}
+
+/// The value's low `bits` (1 to 64) read as an unsigned number: GHC's `narrowU`.
+pub fn Int.narrow_u(a: Int, bits: u32) -> Int {
+    if bits >= 64 { return Int { lo: a.lo, hi: 0 } }
+    Int { lo: a.lo & ((1u64 << bits.to_u64()) - 1), hi: 0 }
+}
+
+/// The value's low `bits` (1 to 64) read as a signed number: GHC's `narrowS`.
+pub fn Int.narrow_s(a: Int, bits: u32) -> Int {
+    if bits >= 64 { return Int.of_i64(a.lo.to_i64()) }
+    let up = 64 - bits
+    Int.of_i64((a.lo << up.to_u64()).to_i64() >> up.to_i64())
+}
+
+/// Append the number in decimal.
+pub fn Int.push_to(a: Int, mut out: Vec<u8>) {
+    let v = a
+    if v.is_negative() {
+        out.push('-')
+        v = v.neg()
+    }
+    let digits: [u8; 40] = [0u8; 40]
+    let n = 0u64
+    while true {
+        let (q, r) = v.div_small(10)
+        digits[n] = r.to_u8() + '0'
+        n += 1
+        v = q
+        if v.is_zero() { break }
+    }
+    while n > 0 {
+        n -= 1
+        out.push(digits[n])
+    }
+}
+
+/// An unsigned 128-bit number divided by one below 2^32.
+priv fn Int.div_small(a: Int, by: u64) -> (Int, u64) {
+    let mask: u64 = 0xffff_ffff
+    let r = 0u64
+    let parts: [u64; 4] = [a.hi >> 32, a.hi & mask, a.lo >> 32, a.lo & mask]
+    for i in 0..4 {
+        let x = (r << 32) | parts[i]
+        parts[i] = x / by
+        r = x % by
+    }
+    (Int { hi: (parts[0] << 32) | parts[1], lo: (parts[2] << 32) | parts[3] }, r)
+}

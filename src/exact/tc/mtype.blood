@@ -1,0 +1,910 @@
+/// Making and filling unification variables, evidence variables and holes, and quantifying over what is left of them.
+///
+/// GHC writes `do_something_with fresh_hole continuation`; here the caller makes the hole, runs its code and then reads it:
+/// `let r = tc.new_infer_exp_type(); ..; let ty = tc.read_exp_type(r)` is `tcInfer`.
+///
+/// Ported from GHC.Tc.Utils.TcMType. What only words messages isn't ported.
+namespace fhc.exact.core
+
+/// Texts of the names the type checker makes up, so that they needn't be looked up each time.
+@derive(Copy)
+pub struct Texts {
+    pub t: Str = Str {}
+    pub a: Str = Str {}
+    pub r: Str = Str {}
+    pub b: Str = Str {}
+    pub c: Str = Str {}
+    pub k: Str = Str {}
+    pub p: Str = Str {}
+    pub cbv: Str = Str {}
+    pub cx: Str = Str {}
+    pub co: Str = Str {}
+    pub irred: Str = Str {}
+    pub df: Str = Str {}
+    pub w: Str = Str {}
+    /// `_`
+    pub wild: Str = Str {}
+}
+
+pub fn Store.texts(mut s: Store) -> Texts {
+    Texts {
+        t: s.intern("t"), a: s.intern("a"), r: s.intern("r"), b: s.intern("b"), c: s.intern("c"), k: s.intern("k"), p: s.intern("p")
+        cbv: s.intern("cbv"), cx: s.intern("cx"), co: s.intern("co"), irred: s.intern("irred"), df: s.intern("df")
+        w: s.intern("w"), wild: s.intern("_")
+    }
+}
+
+// ---- Evidence variables ----
+
+/// `predTypeOccName`
+priv fn Tc.pred_text(mut tc: Tc, pred: Ty) -> Str {
+    match tc.s.classify_pred_type(pred) {
+        .Class { class_, .. } => tc.dict_text(class_)
+        .Eq { .. } => tc.texts.co
+        .Irred { .. } => tc.texts.irred
+        .ForAll { .. } => tc.texts.df
+    }
+}
+
+/// `mkDictOcc`
+priv fn Tc.dict_text(mut tc: Tc, c: Class) -> Str {
+    let at = c.id.to_u64()
+    while tc.dict_texts.len() <= at { tc.dict_texts.push(Str {}) }
+    if tc.dict_texts[at].id == 0 {
+        let text: Vec<u8> = []
+        text.push_str("$$d")
+        text.push_bytes(tc.name_text(tc.s.class(c).name))
+        tc.dict_texts[at] = Str { id: tc.s.names.str(text) }
+    }
+    tc.dict_texts[at]
+}
+
+/// `newEvVar`
+pub fn Tc.new_ev_var(mut tc: Tc, pred: Ty) -> Var {
+    let unique = tc.new_unique()
+    tc.ev_var_numbered(unique, pred)
+}
+
+/// `newEvVar` with the number it takes. GHC takes it before anything looks at the predicate, which may be a part of a declaration that isn't read yet, or a synonym like
+/// `HasCallStack`, which it reads when the solver takes up the constraint.
+fn Tc.ev_var_numbered(mut tc: Tc, unique: u64, pred: Ty) -> Var {
+    let is_unread = tc.s.is_unread_synonym(pred)
+    let text = if is_unread { Str {} } else { tc.pred_text(pred) }
+    let name = NameId { id: tc.s.names.add(fhc.exact.Name { unique, module_: 0, occ: text.id, space: .Var, sort: .System, span: 0 }) }
+    if !is_unread { return tc.s.mk_local_id_or_co_var(name, tc.s.wired.many_ty, pred) }
+    let v = tc.s.mk_local_id(name, tc.s.wired.many_ty, pred)
+    tc.unnamed.push(v)
+    v
+}
+
+/// Gives the evidence variables their names that had to wait.
+fn Tc.name_ev_vars(mut tc: Tc) {
+    for i in 0..tc.unnamed.len() {
+        let v = tc.unnamed[i]
+        let text = tc.pred_text(tc.s.var_type(v))
+        tc.s.names.names[tc.s.var_name(v).id.to_u64()].occ = text.id
+    }
+    tc.unnamed.truncate(0)
+}
+
+/// `newEvVars`
+pub fn Tc.new_ev_vars(mut tc: Tc, theta: Tys) -> Vars {
+    let base = tc.s.stack.len()
+    for i in 0..theta.len { tc.s.stack.push(tc.new_ev_var(tc.s.ty_at(theta, i)).id) }
+    tc.s.pop_vars(base)
+}
+
+/// `newDict`
+pub fn Tc.new_dict(mut tc: Tc, c: Class, tys: Tys) -> Var {
+    let name = tc.new_sys_name(OccName { space: .Var, text: tc.dict_text(c) })
+    tc.mk_local_id(name, tc.s.wired.many_ty, tc.s.mk_class_pred(c, tys))
+}
+
+// ---- Wanted constraints ----
+
+/// `newWantedWithLoc`
+pub fn Tc.new_wanted_with_loc(mut tc: Tc, loc: Loc, pred: Ty) -> Ev {
+    let dest: EvDest = if tc.s.classify_pred_type(pred) is .Eq { .. } { .Hole { hole: tc.new_coercion_hole(loc, pred) } } else { .Var { v: tc.new_ev_var(pred) } }
+    tc.add_ev(EvData { pred, dest, loc })
+}
+
+/// `newWanted`
+pub fn Tc.new_wanted(mut tc: Tc, origin: CtOrigin, level: TypeOrKind, pred: Ty) -> Ev {
+    let loc = tc.ct_loc_m(origin, level)
+    tc.new_wanted_with_loc(loc, pred)
+}
+
+/// `newWanteds`
+pub fn Tc.new_wanteds(mut tc: Tc, origin: CtOrigin, theta: Tys) -> Vec<Ev> {
+    let all: Vec<Ev> = []
+    for i in 0..theta.len { all.push(tc.new_wanted(origin, .Unknown, tc.s.ty_at(theta, i))) }
+    all
+}
+
+/// `cloneWanted`
+pub fn Tc.clone_wanted(mut tc: Tc, c: Ct) -> Ct {
+    let e = tc.ct_ev(c)
+    let d = tc.ev(e)
+    if d.dest is .Hole { hole: _ } {
+        if !tc.s.is_eq_prim_pred(d.pred) { tc.s.panic("cloneWantedCtEv") }
+        d.dest = .Hole { hole: tc.new_coercion_hole(d.loc, d.pred) }
+        return tc.mk_non_canonical(tc.add_ev(d))
+    }
+    tc.mk_non_canonical(e)
+}
+
+/// `cloneWC`
+pub fn Tc.clone_wc(mut tc: Tc, w: Wanted) -> Wanted {
+    let simple: Bag<Ct> = Bag {}
+    let old = tc.s.hs.elems(w.simple)
+    for i in 0..old.len {
+        let c = tc.clone_wanted(tc.s.hs.at(old, i))
+        simple = tc.s.hs.snoc(simple, c)
+    }
+    let implics: Bag<Implic> = Bag {}
+    let olds = tc.s.hs.elems(w.implics)
+    for i in 0..olds.len {
+        let d = tc.implic(tc.s.hs.at(olds, i))
+        d.binds = tc.clone_ev_binds_var(d.binds)
+        d.wanted = tc.clone_wc(d.wanted)
+        implics = tc.s.hs.snoc(implics, tc.add_implic(d))
+    }
+    Wanted { simple, implics, errors: w.errors }
+}
+
+/// `emitWanted`
+pub fn Tc.emit_wanted(mut tc: Tc, origin: CtOrigin, pred: Ty) -> EvTerm {
+    let ev = tc.new_wanted(origin, .Unknown, pred)
+    tc.emit_simple(tc.mk_non_canonical(ev))
+    tc.ev_term(ev)
+}
+
+/// `emitWantedEq`
+pub fn Tc.emit_wanted_eq(mut tc: Tc, origin: CtOrigin, level: TypeOrKind, role: Role, a: Ty, b: Ty) -> Co {
+    let pred = tc.s.mk_prim_eq_pred_role(role, a, b)
+    let hole = tc.new_coercion_hole_o(origin, pred)
+    let loc = tc.ct_loc_m(origin, level)
+    let ev = tc.add_ev(EvData { pred, dest: .Hole { hole }, loc })
+    tc.emit_simple(tc.mk_non_canonical(ev))
+    tc.s.add_co(.Hole { hole })
+}
+
+/// `emitWantedEqs`: an equality for each pair of `a` and `b`.
+pub fn Tc.emit_wanted_eqs(mut tc: Tc, origin: CtOrigin, a: Tys, b: Tys) {
+    for i in 0..a.len { let _ = tc.emit_wanted_eq(origin, .TypeLevel, .Nominal, tc.s.ty_at(a, i), tc.s.ty_at(b, i)) }
+}
+
+/// `emitWantedEvVar`
+pub fn Tc.emit_wanted_ev_var(mut tc: Tc, origin: CtOrigin, pred: Ty) -> Var {
+    let v = tc.new_ev_var(pred)
+    let loc = tc.ct_loc_m(origin, .Unknown)
+    let ev = tc.add_ev(EvData { pred, dest: .Var { v }, loc })
+    tc.emit_simple(tc.mk_non_canonical(ev))
+    v
+}
+
+/// `emitWantedEvVars`
+pub fn Tc.emit_wanted_ev_vars(mut tc: Tc, origin: CtOrigin, theta: Tys) -> Vars {
+    let base = tc.s.stack.len()
+    for i in 0..theta.len { tc.s.stack.push(tc.emit_wanted_ev_var(origin, tc.s.ty_at(theta, i)).id) }
+    tc.s.pop_vars(base)
+}
+
+/// `emitNewExprHole`
+pub fn Tc.emit_new_expr_hole(mut tc: Tc, occ: Rdr, ty: Ty) -> HoleExpr {
+    let unique = tc.new_unique()
+    let ref = tc.s.hs.add_hole_expr(Span {}, HoleExprData { term: EvTerm {}, ty, unique })
+    let loc = tc.ct_loc_m(tc.add_origin(.ExprHole { rdr: occ }), .TypeLevel)
+    tc.emit_hole(TypedHole { sort: .Expr { ref }, occ, ty, loc })
+    ref
+}
+
+/// `newImplication`: what the caller doesn't set has GHC's defaults.
+pub fn Tc.new_implication(tc: Tc) -> ImplicData {
+    ImplicData {
+        level: 0, info: SkolInfo {}, env: tc.loc_env()
+        warn_inaccessible: tc.gbl.warnings.has(fhc.exact.flags.WARN_INACCESSIBLE_CODE) && !tc.lcl.in_gen_code
+    }
+}
+
+// ---- Coercion holes ----
+
+/// `newVanillaCoercionHole`
+pub fn Tc.new_vanilla_coercion_hole(mut tc: Tc, pred: Ty) -> u32 { tc.make_coercion_hole(false, pred) }
+
+/// `newCoercionHole`
+pub fn Tc.new_coercion_hole(mut tc: Tc, loc: Loc, pred: Ty) -> u32 { tc.new_coercion_hole_o(tc.loc(loc).origin, pred) }
+
+/// `newCoercionHoleO`
+pub fn Tc.new_coercion_hole_o(mut tc: Tc, origin: CtOrigin, pred: Ty) -> u32 { tc.make_coercion_hole(tc.origin(origin) is .KindEq { .. }, pred) }
+
+priv fn Tc.make_coercion_hole(mut tc: Tc, hetero_kind: bool, pred: Ty) -> u32 {
+    let v = tc.new_ev_var(pred)
+    tc.s.add_hole(Hole { var: v, value: Co {}, hetero_kind })
+}
+
+/// `fillCoercionHole`
+pub fn Tc.fill_coercion_hole(mut tc: Tc, hole: u32, co: Co) { tc.s.set_hole_value(hole, co) }
+
+// ---- Expected types that are still to be inferred ----
+
+/// `newInferExpType`
+pub fn Tc.new_infer_exp_type(mut tc: Tc) -> ExpType { tc.make_infer_exp_type(Frr {}) }
+
+/// `newInferExpTypeFRR`: for a type that must have a fixed runtime representation.
+pub fn Tc.new_infer_exp_type_frr(mut tc: Tc, ctxt: FrrCtxt) -> ExpType {
+    if tc.is_typed_bracket() { return tc.new_infer_exp_type() }
+    let frr = tc.add_frr(Ty {}, ctxt)
+    tc.make_infer_exp_type(frr)
+}
+
+priv fn Tc.make_infer_exp_type(mut tc: Tc, frr: Frr) -> ExpType {
+    let unique = tc.new_unique()
+    tc.infer_holes.push(InferHole { unique, level: tc.lcl.level, frr, ty: Ty {} })
+    .Infer { hole: (tc.infer_holes.len() - 1).to_u32() }
+}
+
+/// Whether we are in a typed quotation: `Brack _ (TcPending {})`.
+pub fn Tc.is_typed_bracket(tc: Tc) -> bool {
+    match tc.stages[tc.lcl.stage.id.to_u64()] {
+        .Brack { outer: _, pending: .Tc { splices: _, lie: _, wrap: _ } } => true
+        _ => false
+    }
+}
+
+/// `readExpType`: once it is known.
+pub fn Tc.read_exp_type(mut tc: Tc, x: ExpType) -> Ty {
+    let t = tc.read_exp_type_maybe(x)
+    if t.id == 0 { tc.s.panic("Unknown expected type") }
+    t
+}
+
+/// `expTypeToType`: makes up a type if none is known yet.
+pub fn Tc.exp_type_to_type(mut tc: Tc, x: ExpType) -> Ty { match x { .Check { ty } => ty, .Infer { hole } => tc.infer_result_to_type(hole) } }
+
+/// `inferResultToType`
+pub fn Tc.infer_result_to_type(mut tc: Tc, hole: u32) -> Ty {
+    let h = tc.infer_holes[hole.to_u64()]
+    if h.ty.id != 0 {
+        tc.ensure_mono_type(h.ty)
+        return h.ty
+    }
+    let tau = Ty {}
+    if h.frr.id == 0 {
+        let rep = tc.new_meta_ty_var_ty_at_level(h.level, tc.s.wired.runtime_rep_ty)
+        tau = tc.new_meta_ty_var_ty_at_level(h.level, tc.s.mk_type_app(rep))
+    } else {
+        let frr = tc.add_frr(Ty {}, tc.frr(h.frr).ctxt)
+        let rep = tc.new_concrete_ty_var_ty_at_level(frr, h.level, tc.s.wired.runtime_rep_ty)
+        tau = tc.new_meta_ty_var_ty_at_level(h.level, tc.s.mk_type_app(rep))
+        tc.frrs[frr.id.to_u64()].ty = tau
+    }
+    tc.infer_holes[hole.to_u64()].ty = tau
+    tau
+}
+
+/// `ensureMonoType`
+pub fn Tc.ensure_mono_type(mut tc: Tc, t: Ty) {
+    if tc.s.is_tau_ty(t) { return }
+    let mono = tc.new_open_flexi_ty_var_ty()
+    let _ = tc.unify_invisible_type(t, mono)
+}
+
+/// `promoteTcType`: a type at an outer level that is equal to this one, and the coercion to it.
+pub fn Tc.promote_tc_type(mut tc: Tc, level: u32, t: Ty) -> (Co, Ty) {
+    if tc.lcl.level == level { return (tc.s.mk_nom_refl_co(t), t) }
+    let rep = tc.new_meta_ty_var_ty_at_level(level, tc.s.wired.runtime_rep_ty)
+    let outer = tc.new_meta_ty_var_ty_at_level(level, tc.s.mk_type_app(rep))
+    (tc.unify_invisible_type(t, outer), outer)
+}
+
+// ---- Making type variables ----
+
+/// `mkTcTyVar`
+pub fn Tc.mk_tc_ty_var(mut tc: Tc, name: NameId, kind: Ty, sort: VarSort) -> Var {
+    let unique = tc.unique_of(name)
+    tc.s.add_var(VarData { name, unique, ty: kind, sort })
+}
+
+/// `newMetaDetails`, `newTauTvDetailsAtLevel`, `newConcreteTvDetailsAtLevel`
+pub fn Tc.new_details(mut tc: Tc, info: MetaInfo, level: u32) -> VarSort {
+    tc.s.metas.push(Meta { value: Ty {}, info, level })
+    .Meta { meta: (tc.s.metas.len() - 1).to_u32() }
+}
+
+/// `newMetaTyVarName`
+priv fn Tc.new_meta_ty_var_name(mut tc: Tc, text: Str) -> NameId { tc.new_sys_name(OccName { space: .TyVar, text }) }
+
+/// `cloneMetaTyVarName`
+priv fn Tc.clone_meta_ty_var_name(mut tc: Tc, n: NameId) -> NameId { tc.new_sys_name(tc.occ_of(n)) }
+
+/// `setNameUnique`, with a new number.
+pub fn Tc.with_new_unique(mut tc: Tc, n: NameId) -> NameId {
+    let d = tc.s.names.names[n.id.to_u64()]
+    d.unique = tc.new_unique()
+    NameId { id: tc.s.names.add(d) }
+}
+
+/// `newMetaKindVar`
+pub fn Tc.new_meta_kind_var(mut tc: Tc) -> Ty { tc.s.mk_ty_var_ty(tc.new_named_anon_meta_ty_var(tc.texts.k, .Tau, tc.s.wired.lifted_type_kind)) }
+
+/// `newMetaKindVars`
+pub fn Tc.new_meta_kind_vars(mut tc: Tc, n: u32) -> Tys {
+    let base = tc.s.stack.len()
+    for _ in 0..n { tc.s.stack.push(tc.new_meta_kind_var().id) }
+    tc.s.pop_tys(base)
+}
+
+/// `newAnonMetaTyVar`
+pub fn Tc.new_anon_meta_ty_var(mut tc: Tc, info: MetaInfo, kind: Ty) -> Var {
+    let text = match info {
+        .Tau => tc.texts.t
+        .TyVarTv => tc.texts.a
+        .RuntimeUnk => tc.texts.r
+        .CycleBreaker => tc.texts.b
+        .Concrete { origin: _ } => tc.texts.c
+    }
+    tc.new_named_anon_meta_ty_var(text, info, kind)
+}
+
+/// `newNamedAnonMetaTyVar`
+pub fn Tc.new_named_anon_meta_ty_var(mut tc: Tc, text: Str, info: MetaInfo, kind: Ty) -> Var {
+    let name = tc.new_meta_ty_var_name(text)
+    tc.s.trace_tc("newAnonMetaTyVar")
+    tc.mk_tc_ty_var(name, kind, tc.new_details(info, tc.lcl.level))
+}
+
+/// `newSkolemTyVar`
+pub fn Tc.new_skolem_ty_var(mut tc: Tc, info: SkolInfo, name: NameId, kind: Ty) -> Var {
+    tc.mk_tc_ty_var(name, kind, .Skolem { info: info.id, level: tc.lcl.level, overlappable: false })
+}
+
+/// `newTyVarTyVar`
+pub fn Tc.new_ty_var_ty_var(mut tc: Tc, name: NameId, kind: Ty) -> Var { tc.mk_tc_ty_var(name, kind, tc.new_details(.TyVarTv, tc.lcl.level)) }
+
+/// `cloneTyVarTyVar`
+pub fn Tc.clone_ty_var_ty_var(mut tc: Tc, name: NameId, kind: Ty) -> Var { tc.new_ty_var_ty_var(tc.with_new_unique(name), kind) }
+
+/// `newPatSigTyVar`
+pub fn Tc.new_pat_sig_ty_var(mut tc: Tc, name: NameId, kind: Ty) -> Var {
+    let new = tc.with_new_unique(name)
+    tc.mk_tc_ty_var(new, kind, tc.new_details(.Tau, tc.lcl.level))
+}
+
+/// `newConcreteTyVar`
+pub fn Tc.new_concrete_ty_var(mut tc: Tc, frr: Frr, text: Str, kind: Ty) -> Var { tc.new_named_anon_meta_ty_var(text, .Concrete { origin: frr.id }, kind) }
+
+/// `cloneAnonMetaTyVar`
+pub fn Tc.clone_anon_meta_ty_var(mut tc: Tc, info: MetaInfo, tv: Var, kind: Ty) -> Var {
+    let name = tc.clone_meta_ty_var_name(tc.s.var_name(tv))
+    tc.s.trace_tc("cloneAnonMetaTyVar")
+    tc.mk_tc_ty_var(name, kind, tc.new_details(info, tc.lcl.level))
+}
+
+/// `newCycleBreakerTyVar`
+pub fn Tc.new_cycle_breaker_ty_var(mut tc: Tc, kind: Ty) -> Var { tc.new_named_anon_meta_ty_var(tc.texts.cbv, .CycleBreaker, kind) }
+
+/// `cloneMetaTyVar`
+pub fn Tc.clone_meta_ty_var(mut tc: Tc, tv: Var) -> Var {
+    match tc.s.meta_of(tv) {
+        .Some(m) => tc.clone_meta_ty_var_with_info(m.info, m.level, tv)
+        .None => {
+            tc.s.panic("cloneMetaTyVar")
+            tv
+        }
+    }
+}
+
+/// `cloneMetaTyVarWithInfo`
+pub fn Tc.clone_meta_ty_var_with_info(mut tc: Tc, info: MetaInfo, level: u32, tv: Var) -> Var {
+    let name = tc.clone_meta_ty_var_name(tc.s.var_name(tv))
+    tc.mk_tc_ty_var(name, tc.s.var_type(tv), tc.new_details(info, level))
+}
+
+/// `isFilledMetaTyVar_maybe`: what the variable was unified with, or 0.
+pub fn Store.filled_meta(s: Store, tv: Var) -> Ty { match s.var(tv).sort { .Meta { meta } => s.metas[meta.to_u64()].value, _ => Ty {} } }
+
+/// `newFlexiTyVar`
+pub fn Tc.new_flexi_ty_var(mut tc: Tc, kind: Ty) -> Var { tc.new_named_anon_meta_ty_var(tc.texts.t, .Tau, kind) }
+
+/// `newNamedFlexiTyVar`
+pub fn Tc.new_named_flexi_ty_var(mut tc: Tc, text: Str, kind: Ty) -> Var { tc.new_named_anon_meta_ty_var(text, .Tau, kind) }
+
+/// `newFlexiTyVarTy`
+pub fn Tc.new_flexi_ty_var_ty(mut tc: Tc, kind: Ty) -> Ty { tc.s.mk_ty_var_ty(tc.new_flexi_ty_var(kind)) }
+
+/// `newFlexiTyVarTys`
+pub fn Tc.new_flexi_ty_var_tys(mut tc: Tc, n: u32, kind: Ty) -> Tys {
+    let base = tc.s.stack.len()
+    for _ in 0..n { tc.s.stack.push(tc.new_flexi_ty_var_ty(kind).id) }
+    tc.s.pop_tys(base)
+}
+
+/// `newMultiplicityVar`
+pub fn Tc.new_multiplicity_var(mut tc: Tc) -> Ty { tc.new_flexi_ty_var_ty(tc.s.wired.multiplicity_ty) }
+
+/// `newOpenTypeKind`: `TYPE r` for a new `r`.
+pub fn Tc.new_open_type_kind(mut tc: Tc) -> Ty {
+    let rep = tc.new_flexi_ty_var_ty(tc.s.wired.runtime_rep_ty)
+    tc.s.mk_type_app(rep)
+}
+
+/// `newOpenFlexiTyVar`
+pub fn Tc.new_open_flexi_ty_var(mut tc: Tc) -> Var {
+    let kind = tc.new_open_type_kind()
+    tc.new_flexi_ty_var(kind)
+}
+
+/// `newOpenFlexiTyVarTy`
+pub fn Tc.new_open_flexi_ty_var_ty(mut tc: Tc) -> Ty { tc.s.mk_ty_var_ty(tc.new_open_flexi_ty_var()) }
+
+/// `newOpenBoxedTypeKind`: `TYPE (BoxedRep l)` for a new `l`.
+pub fn Tc.new_open_boxed_type_kind(mut tc: Tc) -> Ty {
+    let lev = tc.new_flexi_ty_var_ty(tc.s.wired.levity_ty)
+    let con = tc.s.promote_data_con(tc.s.known_datacon(fhc.exact.builtin.BOXED_REP_DATACON_KEY))
+    tc.s.mk_type_app(tc.s.mk_ty_con_app(con, tc.s.add_tys([lev][..])))
+}
+
+/// `newMetaTyVars`
+pub fn Tc.new_meta_ty_vars(mut tc: Tc, tvs: Vars) -> (Subst, Vars) { tc.new_meta_ty_vars_x(Subst {}, tvs) }
+
+/// `newMetaTyVarsX`
+pub fn Tc.new_meta_ty_vars_x(mut tc: Tc, u: Subst, tvs: Vars) -> (Subst, Vars) {
+    let now = u
+    let base = tc.s.stack.len()
+    for i in 0..tvs.len {
+        let (next, tv) = tc.new_meta_ty_var_x(now, tc.s.var_at(tvs, i))
+        now = next
+        tc.s.stack.push(tv.id)
+    }
+    (now, tc.s.pop_vars(base))
+}
+
+/// `newMetaTyVarX`
+pub fn Tc.new_meta_ty_var_x(mut tc: Tc, u: Subst, tv: Var) -> (Subst, Var) { tc.new_meta_tv_x(.Tau, u, tv) }
+
+/// `newMetaTyVarTyVarX`
+pub fn Tc.new_meta_ty_var_ty_var_x(mut tc: Tc, u: Subst, tv: Var) -> (Subst, Var) { tc.new_meta_tv_x(.TyVarTv, u, tv) }
+
+/// `newWildCardX`
+pub fn Tc.new_wild_card_x(mut tc: Tc, u: Subst, tv: Var) -> (Subst, Var) {
+    let kind = tc.s.subst_ty(u, tc.s.var_type(tv))
+    let new = tc.new_flexi_ty_var(kind)
+    (tc.s.extend_tv_subst_with_clone(u, tv, new), new)
+}
+
+priv fn Tc.new_meta_tv_x(mut tc: Tc, info: MetaInfo, u: Subst, tv: Var) -> (Subst, Var) {
+    let kind = tc.s.subst_ty(u, tc.s.var_type(tv))
+    let new = tc.clone_anon_meta_ty_var(info, tv, kind)
+    (tc.s.extend_tv_subst_with_clone(u, tv, new), new)
+}
+
+/// `newMetaTyVarTyAtLevel`
+pub fn Tc.new_meta_ty_var_ty_at_level(mut tc: Tc, level: u32, kind: Ty) -> Ty {
+    let name = tc.new_meta_ty_var_name(tc.texts.p)
+    tc.s.mk_ty_var_ty(tc.mk_tc_ty_var(name, kind, tc.new_details(.Tau, level)))
+}
+
+/// `newConcreteTyVarTyAtLevel`
+pub fn Tc.new_concrete_ty_var_ty_at_level(mut tc: Tc, frr: Frr, level: u32, kind: Ty) -> Ty {
+    let name = tc.new_meta_ty_var_name(tc.texts.c)
+    tc.s.mk_ty_var_ty(tc.mk_tc_ty_var(name, kind, tc.new_details(.Concrete { origin: frr.id }, level)))
+}
+
+// ---- Which variables to quantify over ----
+
+/// `CandidatesQTvs`: variables that kinds or later variables depend on, the others, and coercion variables. The first two keep the order in which
+/// they were found.
+@derive(Copy)
+pub struct Candidates { pub kvs: fhc.exact.DMap = fhc.exact.DMap {}, pub tvs: fhc.exact.DMap = fhc.exact.DMap {}, pub cvs: fhc.exact.Map64 = fhc.exact.Map64 {} }
+
+/// `partitionCandidates`: those in the set, and the rest.
+pub fn Store.partition_candidates(mut s: Store, d: Candidates, set: fhc.exact.Map64) -> (fhc.exact.Map64, Candidates) {
+    let taken: Vec<Var> = []
+    let all = s.append_vars(s.d_set_items(d.kvs), s.d_set_items(d.tvs))
+    for i in 0..all.len {
+        let v = s.var_at(all, i)
+        if s.in_set(set, v) { taken.push(v) }
+    }
+    if taken.is_empty() { return (fhc.exact.Map64 {}, d) }
+    let l = s.add_vars(taken[..])
+    (s.var_set(l), s.del_candidates(d, l))
+}
+
+/// `isEmptyCandidates`
+pub fn Candidates.is_empty(d: Candidates) -> bool { d.kvs.is_empty() && d.tvs.is_empty() }
+
+/// `<>`
+pub fn Store.join_candidates(mut s: Store, a: Candidates, b: Candidates) -> Candidates {
+    Candidates { kvs: s.maps.dplus(a.kvs, b.kvs), tvs: s.maps.dplus(a.tvs, b.tvs), cvs: s.maps.plus(a.cvs, b.cvs) }
+}
+
+/// `candidateVars`: those that others depend on, each before what depends on it, and the rest.
+pub fn Store.candidate_vars(mut s: Store, d: Candidates) -> (Vars, Vars) {
+    let kvs = s.scoped_sort(s.d_set_items(d.kvs))
+    (kvs, s.d_set_items(s.maps.dminus(d.tvs, d.kvs)))
+}
+
+/// `candidateKindVars`
+pub fn Store.candidate_kind_vars(mut s: Store, d: Candidates) -> fhc.exact.Map64 { s.var_set(s.d_set_items(d.kvs)) }
+
+/// `delCandidates`
+pub fn Store.del_candidates(mut s: Store, d: Candidates, vs: Vars) -> Candidates {
+    let left = d
+    for i in 0..vs.len {
+        let key = s.unique(s.var_at(vs, i))
+        left.kvs = s.maps.ddelete(left.kvs, key)
+        left.tvs = s.maps.ddelete(left.tvs, key)
+        left.cvs = s.maps.delete(left.cvs, key)
+    }
+    left
+}
+
+/// `candidateQTyVarsWithBinders`
+pub fn Tc.candidate_q_ty_vars_with_binders(mut tc: Tc, bound: Vars, t: Ty) -> Candidates fails { Stop } {
+    let d = Candidates {}
+    for i in 0..bound.len { d = tc.collect_cand_qtvs(true, fhc.exact.Map64 {}, d, tc.s.var_type(tc.s.var_at(bound, i)))? }
+    d = tc.collect_cand_qtvs(false, fhc.exact.Map64 {}, d, t)?
+    tc.s.del_candidates(d, bound)
+}
+
+/// `candidateQTyVarsOfType`
+pub fn Tc.candidate_q_ty_vars_of_type(mut tc: Tc, t: Ty) -> Candidates fails { Stop } { tc.collect_cand_qtvs(false, fhc.exact.Map64 {}, Candidates {}, t)? }
+
+/// `candidateQTyVarsOfTypes`
+pub fn Tc.candidate_q_ty_vars_of_types(mut tc: Tc, l: Tys) -> Candidates fails { Stop } {
+    let d = Candidates {}
+    for i in 0..l.len { d = tc.collect_cand_qtvs(false, fhc.exact.Map64 {}, d, tc.s.ty_at(l, i))? }
+    d
+}
+
+/// `candidateQTyVarsOfKind`
+pub fn Tc.candidate_q_ty_vars_of_kind(mut tc: Tc, t: Ty) -> Candidates fails { Stop } { tc.collect_cand_qtvs(true, fhc.exact.Map64 {}, Candidates {}, t)? }
+
+/// `candidateQTyVarsOfKinds`
+pub fn Tc.candidate_q_ty_vars_of_kinds(mut tc: Tc, l: Tys) -> Candidates fails { Stop } {
+    let d = Candidates {}
+    for i in 0..l.len { d = tc.collect_cand_qtvs(true, fhc.exact.Map64 {}, d, tc.s.ty_at(l, i))? }
+    d
+}
+
+/// `collect_cand_qtvs`: adds the candidates of `t` to `d`. `dep`: something depends on them. `bound`: variables that `t` binds.
+priv fn Tc.collect_cand_qtvs(mut tc: Tc, dep: bool, bound: fhc.exact.Map64, d: Candidates, t: Ty) -> Candidates fails { Stop } {
+    if tc.s.is_closed(t) { return d }
+    match tc.s.ty(t) {
+        .Missing | .Later { .. } | .Num { .. } | .Str { .. } | .Char { .. } => d
+        .App { fun, arg } => {
+            let one = tc.collect_cand_qtvs(dep, bound, d, fun)?
+            tc.collect_cand_qtvs(dep, bound, one, arg)?
+        }
+        .ConApp { tc: con, args } => {
+            let binders = tc.s.tycon(con).binders
+            let now = d
+            for i in 0..args.len {
+                let named = i < binders.len && !(tc.s.binder_at(binders, i).vis is .Anon)
+                now = tc.collect_cand_qtvs(dep || named, bound, now, tc.s.ty_at(args, i))?
+            }
+            now
+        }
+        .Fun { mult, arg, res, .. } => {
+            let one = tc.collect_cand_qtvs(dep, bound, d, mult)?
+            let two = tc.collect_cand_qtvs(dep, bound, one, arg)?
+            tc.collect_cand_qtvs(dep, bound, two, res)?
+        }
+        .Cast { ty, co } => {
+            let one = tc.collect_cand_qtvs(dep, bound, d, ty)?
+            tc.collect_cand_qtvs_co(bound, one, co)?
+        }
+        .Coercion { co } => tc.collect_cand_qtvs_co(bound, d, co)?
+        .Var { v } => {
+            if tc.s.in_set(bound, v) { return d }
+            let filled = tc.s.filled_meta(v)
+            if filled.id != 0 { return tc.collect_cand_qtvs(dep, bound, d, filled)? }
+            tc.collect_cand_tv(dep, bound, d, v)?
+        }
+        .ForAll { v, flag: _, body } => {
+            let one = tc.collect_cand_qtvs(true, bound, d, tc.s.var_type(v))?
+            tc.collect_cand_qtvs(dep, tc.s.add_to_set(bound, v), one, body)?
+        }
+    }
+}
+
+priv fn Tc.collect_cand_tv(mut tc: Tc, dep: bool, bound: fhc.exact.Map64, d: Candidates, v: Var) -> Candidates fails { Stop } {
+    let level = tc.s.tc_ty_var_level(v)
+    if level <= tc.lcl.level { return d }
+    if tc.s.var(v).sort is .Skolem { .. } && level > tc.lcl.level + 1 { return d }
+    if tc.s.in_d_set(d.kvs, v) || !dep && tc.s.in_d_set(d.tvs, v) { return d }
+    let kind = tc.s.zonk_tc_type(tc.s.var_type(v))
+    if tc.s.any_free_vars_among(kind, bound) { fail tc.err("TcRnSkolemEscape") }
+    let w = tc.s.set_var_type(v, kind)
+    let now = d
+    if dep { now.kvs = tc.s.add_to_d_set(d.kvs, w) } else { now.tvs = tc.s.add_to_d_set(d.tvs, w) }
+    tc.collect_cand_qtvs(true, bound, now, kind)?
+}
+
+priv fn Tc.collect_cand_qtvs_cos(mut tc: Tc, bound: fhc.exact.Map64, d: Candidates, l: Cos) -> Candidates fails { Stop } {
+    let now = d
+    for i in 0..l.len { now = tc.collect_cand_qtvs_co(bound, now, tc.s.co_at(l, i))? }
+    now
+}
+
+/// `collect_cand_qtvs_co`
+priv fn Tc.collect_cand_qtvs_co(mut tc: Tc, bound: fhc.exact.Map64, d: Candidates, c: Co) -> Candidates fails { Stop } {
+    if tc.s.is_closed_co(c) { return d }
+    match tc.s.co(c) {
+        .Missing => d
+        .Refl { ty } => tc.collect_cand_qtvs(true, bound, d, ty)?
+        .GRefl { role: _, ty, co } => {
+            let one = tc.collect_cand_qtvs(true, bound, d, ty)?
+            tc.collect_cand_qtvs_co(bound, one, co)?
+        }
+        .TyConApp { args, .. } | .AxiomInst { args, .. } | .AxiomRule { args, .. } => tc.collect_cand_qtvs_cos(bound, d, args)?
+        .App { fun: a, arg: b } | .Trans { first: a, second: b } | .Inst { co: a, arg: b } => {
+            let one = tc.collect_cand_qtvs_co(bound, d, a)?
+            tc.collect_cand_qtvs_co(bound, one, b)?
+        }
+        .Fun { mult, arg, res, .. } => {
+            let one = tc.collect_cand_qtvs_co(bound, d, mult)?
+            let two = tc.collect_cand_qtvs_co(bound, one, arg)?
+            tc.collect_cand_qtvs_co(bound, two, res)?
+        }
+        .Univ { prov, role: _, lhs, rhs } => {
+            let one = match prov {
+                .Phantom { co } | .ProofIrrel { co } => tc.collect_cand_qtvs_co(bound, d, co)?
+                _ => d
+            }
+            let two = tc.collect_cand_qtvs(true, bound, one, lhs)?
+            tc.collect_cand_qtvs(true, bound, two, rhs)?
+        }
+        .Sym { co } | .Kind { co } | .Sub { co } | .Sel { sel: _, co } | .LR { left: _, co } => tc.collect_cand_qtvs_co(bound, d, co)?
+        .Hole { hole } => {
+            let value = tc.s.hole_value(hole)
+            if value.id != 0 { return tc.collect_cand_qtvs_co(bound, d, value)? }
+            tc.collect_cand_cv(bound, d, tc.s.holes[hole.to_u64()].var)?
+        }
+        .Var { v } => tc.collect_cand_cv(bound, d, v)?
+        .ForAll { v, kind_co, body } => {
+            let one = tc.collect_cand_qtvs_co(bound, d, kind_co)?
+            tc.collect_cand_qtvs_co(tc.s.add_to_set(bound, v), one, body)?
+        }
+    }
+}
+
+priv fn Tc.collect_cand_cv(mut tc: Tc, bound: fhc.exact.Map64, d: Candidates, v: Var) -> Candidates fails { Stop } {
+    if tc.s.in_set(bound, v) || tc.s.in_set(d.cvs, v) { return d }
+    let now = d
+    now.cvs = tc.s.add_to_set(d.cvs, v)
+    tc.collect_cand_qtvs(true, bound, now, tc.s.var_type(v))?
+}
+
+// ---- Quantifying ----
+
+/// `DefaultingStrategy`: `KindVars` is `DefaultKindVars`, `NonStandard` and `TryNot` are `NonStandardDefaulting` with `DefaultNonStandardTyVars` and
+/// `TryNotToDefaultNonStandardTyVars`.
+@derive(Copy, Eq)
+pub enum Defaulting { KindVars, NonStandard, TryNot }
+
+/// `quantifyTyVars`: skolems for the candidates that defaulting left over.
+pub fn Tc.quantify_ty_vars(mut tc: Tc, info: SkolInfo, how: Defaulting, d: Candidates) -> Vars fails { Stop } {
+    if d.is_empty() { return Vars {} }
+    let left = tc.default_ty_vars(how, d)?
+    let base = tc.s.stack.len()
+    for i in 0..left.len { tc.s.stack.push(tc.skolemise_quantified_ty_var(info, tc.s.var_at(left, i)).id) }
+    tc.s.pop_vars(base)
+}
+
+/// `isQuantifiableTv`
+pub fn Store.is_quantifiable_tv(s: Store, outer: u32, tv: Var) -> bool { s.is_tc_ty_var(tv) && s.tc_ty_var_level(tv) > outer }
+
+/// `zonkAndSkolemise`
+pub fn Tc.zonk_and_skolemise(mut tc: Tc, info: SkolInfo, v: Var) -> Var {
+    if tc.s.is_ty_var_ty_var(v) {
+        let w = tc.s.zonk_tc_ty_var_to_tc_ty_var(v)
+        return tc.skolemise_quantified_ty_var(info, w)
+    }
+    tc.s.zonk_ty_co_var_kind(v)
+}
+
+/// `zonkAndSkolemise`, for a list.
+pub fn Tc.zonk_and_skolemise_all(mut tc: Tc, info: SkolInfo, l: Vars) -> Vars {
+    let base = tc.s.stack.len()
+    for i in 0..l.len { tc.s.stack.push(tc.zonk_and_skolemise(info, tc.s.var_at(l, i)).id) }
+    tc.s.pop_vars(base)
+}
+
+/// `skolemiseQuantifiedTyVar`
+pub fn Tc.skolemise_quantified_ty_var(mut tc: Tc, info: SkolInfo, tv: Var) -> Var {
+    match tc.s.var(tv).sort {
+        .Meta { .. } => tc.skolemise_unbound_meta_ty_var(info, tv)
+        .Skolem { level, .. } => {
+            let kind = tc.s.zonk_tc_type(tc.s.var_type(tv))
+            tc.mk_tc_ty_var(tc.s.var_name(tv), kind, .Skolem { info: info.id, level, overlappable: false })
+        }
+        _ => {
+            tc.s.panic("skolemiseQuantifiedTyVar")
+            tv
+        }
+    }
+}
+
+/// `skolemiseUnboundMetaTyVar`: the variable becomes a skolem of the next level.
+pub fn Tc.skolemise_unbound_meta_ty_var(mut tc: Tc, info: SkolInfo, tv: Var) -> Var {
+    let kind = tc.s.zonk_tc_type(tc.s.var_type(tv))
+    let name = tc.s.var_name(tv)
+    let d = tc.s.names.names[name.id.to_u64()]
+    if d.sort is .System {
+        d.sort = .Internal
+        d.span = tc.lcl.span.id
+        name = NameId { id: tc.s.names.add(d) }
+    }
+    let new = tc.mk_tc_ty_var(name, kind, .Skolem { info: info.id, level: tc.lcl.level + 1, overlappable: false })
+    tc.s.write_meta_ty_var(tv, tc.s.mk_ty_var_ty(new))
+    new
+}
+
+/// `defaultTyVar`: whether the variable got a value.
+pub fn Tc.default_ty_var(mut tc: Tc, how: Defaulting, tv: Var) -> bool fails { Stop } {
+    if !tc.s.is_meta_ty_var(tv) || tc.s.is_ty_var_ty_var(tv) { return false }
+    if how != .TryNot {
+        let to = Ty {}
+        if tc.s.is_runtime_rep_var(tv) { to = tc.s.wired.lifted_rep_ty }
+        else if tc.s.is_levity_var(tv) { to = tc.s.lifted_datacon_ty() }
+        else if tc.s.is_multiplicity_var(tv) { to = tc.s.wired.many_ty }
+        if to.id != 0 {
+            tc.s.write_meta_ty_var(tv, to)
+            return true
+        }
+    }
+    if tc.s.is_concrete_ty_var(tv) {
+        let _ = tc.promote_meta_ty_var_to(tc.lcl.level, tv)
+        return true
+    }
+    if how == .KindVars {
+        if !tc.s.is_lifted_type_kind(tc.s.var_type(tv)) { fail tc.err("TcRnCannotDefaultKindVar") }
+        tc.s.write_meta_ty_var(tv, tc.s.wired.lifted_type_kind)
+        return true
+    }
+    false
+}
+
+/// `defaultTyVars`: the candidates that didn't get a value.
+pub fn Tc.default_ty_vars(mut tc: Tc, how: Defaulting, d: Candidates) -> Vars fails { Stop } {
+    let kinds_how = if tc.xopt(.PolyKinds) { how } else { Defaulting.KindVars }
+    let (kvs, tvs) = tc.s.candidate_vars(d)
+    let left: Vec<Var> = []
+    for i in 0..kvs.len {
+        let v = tc.s.var_at(kvs, i)
+        if !tc.default_ty_var(kinds_how, v)? { left.push(v) }
+    }
+    for i in 0..tvs.len {
+        let v = tc.s.var_at(tvs, i)
+        if !tc.default_ty_var(how, v)? { left.push(v) }
+    }
+    tc.s.add_vars(left[..])
+}
+
+/// `doNotQuantifyTyVars`
+pub fn Tc.do_not_quantify_ty_vars(mut tc: Tc, d: Candidates) fails { Stop } {
+    if d.is_empty() { return }
+    let left = tc.default_ty_vars(.NonStandard, d)?
+    for i in 0..left.len { if tc.s.is_meta_ty_var(tc.s.var_at(left, i)) { fail tc.err("TcRnUninferrableTyVar") } }
+}
+
+// ---- Usage ----
+
+/// `tcCheckUsage name mult`: ends what `begin_usage` began: `name`, which was in scope there with this multiplicity, was used as `mult` allows.
+pub fn Tc.end_check_usage(mut tc: Tc, outer: u32, name: NameId, mult: Ty) -> Wrapper {
+    let used = tc.end_usage(outer)
+    let wrap = Wrapper {}
+    match tc.s.lookup_ue(used, name) {
+        .Bottom => {}
+        .Zero => { wrap = tc.tc_sub_mult(tc.add_origin(.UsageEnvironmentOf { name }), tc.s.wired.many_ty, mult) }
+        .Mult { m } => {
+            let fvs = tc.s.zonk_ty_co_vars_and_fv(tc.s.ty_co_vars_of_type(m))
+            let actual = if tc.promote_ty_var_set(fvs) { tc.s.zonk_tc_type(m) } else { m }
+            wrap = tc.tc_sub_mult(tc.add_origin(.UsageEnvironmentOf { name }), actual, mult)
+        }
+    }
+    tc.emit_binding_usage(tc.s.delete_ue(used, name))
+    wrap
+}
+
+// ---- Literals ----
+
+/// `tcShortCutLit`: the checked literal if its type is known to be one of a few, else 0.
+pub fn Tc.tc_short_cut_lit(mut tc: Tc, lit: HsOverLit, res: ExpType) -> HsOverLit {
+    let d = tc.s.hs.over_lit(lit)
+    if d.rebindable { return HsOverLit {} }
+    if res is .Check { ty } {
+        let e = tc.s.short_cut_lit(d.value, ty)
+        if e.id != 0 { return tc.s.hs.add_over_lit(tc.s.hs.over_lit_span(lit), HsOverLitData { value: d.value, witness: e, ty }) }
+    }
+    HsOverLit {}
+}
+
+/// `shortCutLit`
+pub fn Store.short_cut_lit(mut s: Store, value: OverLitVal, ty: Ty) -> HsExpr {
+    match value {
+        .Integral { value: v, negative, text } => {
+            if s.is_tc_app(fhc.exact.builtin.INT_TYCON_KEY, ty) && s.is_int_big(v) { return s.lit_expr(.Int { value: v, negative, text }) }
+            if s.is_tc_app(fhc.exact.builtin.WORD_TYCON_KEY, ty) && s.is_word_big(v) {
+                return s.boxed_lit(fhc.exact.builtin.WORD_DATACON_KEY, .WordPrim { value: v, text })
+            }
+            if s.is_tc_app(fhc.exact.builtin.INTEGER_TYCON_KEY, ty) { return s.lit_expr(.Integer { value: v, ty, text }) }
+            // `integralFractionalLit`
+            let one = s.big_of_u64(1)
+            let zero = s.big_of_u64(0)
+            let shown: Vec<u8> = []
+            s.push_big(mut shown, v)
+            let f = FractionData { num: v, den: one, exp: zero, base: .Base10, negative, text: Str { id: s.names.str(shown) } }
+            s.short_cut_fraction(s.hs.add_fraction(Span {}, f), ty)
+        }
+        .Fractional { value: f } => s.short_cut_fraction(f, ty)
+        .IsString { value: v, text } => if s.is_string_ty(ty) { s.lit_expr(.String { value: v, text }) } else { HsExpr {} }
+    }
+}
+
+priv fn Store.short_cut_fraction(mut s: Store, f: Fraction, ty: Ty) -> HsExpr {
+    let float = s.is_tc_app(fhc.exact.builtin.FLOAT_TYCON_KEY, ty)
+    if !float && !s.is_tc_app(fhc.exact.builtin.DOUBLE_TYCON_KEY, ty) { return HsExpr {} }
+    let exp = s.hs.fraction(f).exp
+    let most = s.big_of_u64(100)
+    if s.cmp_big(exp, most) > 0 || s.cmp_big(exp, most.negated()) < 0 { return HsExpr {} }
+    if float { return s.boxed_lit(fhc.exact.builtin.FLOAT_DATACON_KEY, .FloatPrim { value: f }) }
+    s.boxed_lit(fhc.exact.builtin.DOUBLE_DATACON_KEY, .DoublePrim { value: f })
+}
+
+/// `HsLit _ lit`
+pub fn Store.lit_expr(mut s: Store, lit: HsLitNode) -> HsExpr {
+    let l = s.hs.add_lit(Span {}, lit)
+    s.hs.add_expr(Span {}, .Lit { lit: l })
+}
+
+/// `mkLit`
+priv fn Store.boxed_lit(mut s: Store, con: u64, lit: HsLitNode) -> HsExpr {
+    let fun = s.nl_hs_data_con(s.known_datacon(con))
+    s.hs.add_expr(Span {}, .App { fun, arg: s.lit_expr(lit) })
+}
+
+/// `nlHsDataCon`
+pub fn Store.nl_hs_data_con(mut s: Store, con: DataCon) -> HsExpr {
+    let id = (ConLike.Data { con }).idp()
+    s.hs.add_expr(Span {}, .ConLike { con: id, tvs: Vars {}, tys: Seq {} })
+}
+
+/// `hsOverLitName`
+pub fn OverLitVal.fun_key(x: OverLitVal) -> u64 {
+    match x {
+        .Fractional { value: _ } => fhc.exact.builtin.FROM_RATIONAL_CLASS_OP_KEY
+        .IsString { .. } => fhc.exact.builtin.FROM_STRING_CLASS_OP_KEY
+        _ => fhc.exact.builtin.FROM_INTEGER_CLASS_OP_KEY
+    }
+}
+
+// ---- Promoting ----
+
+/// `promoteMetaTyVarTo`: whether the variable was deeper than `level`; then a variable of that level takes its place.
+pub fn Tc.promote_meta_ty_var_to(mut tc: Tc, level: u32, tv: Var) -> bool {
+    if tc.s.meta_of(tv) is .Some(m) && m.level > level {
+        let new = tc.clone_meta_ty_var_with_info(m.info, level, tv)
+        tc.s.write_meta_ty_var(tv, tc.s.mk_ty_var_ty(new))
+        return true
+    }
+    false
+}
+
+/// `promoteTyVarSet`
+pub fn Tc.promote_ty_var_set(mut tc: Tc, set: fhc.exact.Map64) -> bool {
+    let l = tc.s.set_items(set)
+    let any = false
+    for i in 0..l.len {
+        let v = tc.s.var_at(l, i)
+        if tc.s.is_promotable_meta_ty_var(v) && tc.promote_meta_ty_var_to(tc.lcl.level, v) { any = true }
+    }
+    any
+}
+
+/// `checkTypeHasFixedRuntimeRep`
+pub fn Tc.check_type_has_fixed_runtime_rep(mut tc: Tc, t: Ty) fails { Stop } {
+    if !tc.s.type_has_fixed_runtime_rep(t) { fail tc.err("TcRnTypeDoesNotHaveFixedRuntimeRep") }
+}

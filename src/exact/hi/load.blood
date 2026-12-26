@@ -1,0 +1,296 @@
+/// Finding declarations in interface files, and reading them when something first asks for them.
+///
+/// Ported from GHC.Iface.Load.
+namespace fhc.exact.core
+
+/// Where the declaration that brings a name is.
+@derive(Copy)
+pub struct HiPlace {
+    pub file: u32
+    /// The declaration's first byte, which says of what kind it is.
+    pub at: u32
+    /// For a data constructor: its own first byte, and its place among its type's constructors, from 1.
+    pub con: u32 = 0
+    pub tag: u32 = 0
+    /// The declaration's index in `Hi.decls`.
+    pub decl: u32 = 0
+}
+
+/// A declaration of an interface file.
+@derive(Copy)
+pub struct HiDecl {
+    /// Its first byte, and the name it declares.
+    pub at: u32
+    pub name: u32
+    pub hash: Fingerprint = Fingerprint {}
+    /// Not about this declaration: which one comes here in the file's order.
+    pub sorted: u32 = 0
+}
+
+// ---- What names stand for ----
+
+/// `tcIfaceGlobal`: what an external name stands for. Reads its declaration, but none of the parts that GHC reads later.
+pub fn Store.thing_of(mut s: Store, name: NameId) -> Option<Thing> {
+    let unique = s.name_unique(name)
+    let n = s.names.names[name.id.to_u64()]
+    let known = s.things.get_cloned(unique)
+    if known is .None && n.sort is .WiredIn && s.make_tuple(name) { return s.thing(unique) }
+    match known {
+        .Some(.TyCon { tc }) => {
+            // Those of the module being compiled get their details later.
+            if s.tycons[tc.id.to_u64()].details is .Unloaded && s.place_of(name).is_some() { s.load_details(tc) }
+            return known
+        }
+        .Some(.DataCon { con }) => {
+            s.import_with(s.datacon_header(con).rep_tycon)
+            // A constructor of `type data` is a type.
+            return .Some(if n.space is .TcCls { .TyCon { tc: s.promote_data_con(con) } } else { .DataCon { con } })
+        }
+        .Some(.Axiom { ax }) => {
+            let _ = s.axiom(ax)
+            return known
+        }
+        .Some(.Id { v }) => {
+            match s.id_details(v) { .DataConWork { con } | .DataConWrap { con } => s.import_with(s.datacon_header(con).rep_tycon), _ => {} }
+            return known
+        }
+        .Some(.PatSyn { .. }) => return known
+        .None => {}
+    }
+    let place = match s.place_of(name) { .Some(p) => p, .None => return .None }
+    if s.is_main_name(name, place) { s.hi_decl(place) } else { s.import_implicit(place) }
+    s.thing(unique)
+}
+
+/// `tcIfaceExtId`: the function with this name.
+pub fn Store.global_id(mut s: Store, name: NameId) -> Var {
+    match s.thing_of(name) {
+        .Some(.Id { v }) => v
+        _ => {
+            s.panic("no function ${s.shown_name(name)}")
+            Var {}
+        }
+    }
+}
+
+/// Whether a declaration declares this name, and doesn't only bring it (`ifName`).
+priv fn Store.is_main_name(s: Store, name: NameId, place: HiPlace) -> bool { s.hi.decls[place.decl.to_u64()].name == name.id }
+
+/// The main name of the declaration at a place.
+fn Store.declared_name(s: Store, place: HiPlace) -> NameId { NameId { id: s.hi.decls[place.decl.to_u64()].name } }
+
+/// Reads the declaration that brings a name, which isn't its main name (`mini_env` in `loadDecl`).
+fn Store.import_implicit(mut s: Store, place: HiPlace) {
+    let tc = s.tycon_named(s.declared_name(place))
+    let _ = s.tycon_details(tc)
+    s.import_with(tc)
+}
+
+/// At the first lookup of a name that comes with a type GHC makes a table of all that comes with it, and for that it finds out how each constructor stores its
+/// arguments (`dataConImplicitTyThings`).
+fn Store.import_with(mut s: Store, tc: TyCon) {
+    if s.tycons[tc.id.to_u64()].implicits { return }
+    s.tycons[tc.id.to_u64()].implicits = true
+    match s.alg_rhs(tc) {
+        .Some(.Data { cons, type_data, .. }) => if !type_data { for i in 0..cons.len { let _ = s.datacon_rep(DataCon { id: s.words[(cons.from + i).to_u64()] }) } }
+        .Some(.New { con, .. }) => { let _ = s.datacon_rep(con) }
+        _ => {}
+    }
+}
+
+/// Reads the declaration of a type constructor of which only the name is known.
+@cold
+fn Store.load_details(mut s: Store, tc: TyCon) {
+    let name = s.tycons[tc.id.to_u64()].name
+    let con = match s.things.get_cloned(s.name_unique(name)) { .Some(.DataCon { con }) => con, _ => DataCon {} }
+    if con.id != 0 {
+        // A constructor of this module, or one that is wired in, has no file.
+        if s.datacons[con.id.to_u64()].ready == CON_READY && s.datacons[con.id.to_u64()].at == 0 { return s.build_promoted(con, .None) }
+        let _ = s.datacon_header(con)
+    } else {
+        match s.place_of(name) {
+            // An associated type comes with its class.
+            .Some(p) => if s.is_main_name(name, p) { s.hi_decl(p) } else { s.import_implicit(p) }
+            .None => {}
+        }
+        // The declaration may show that this is a constructor of `type data`.
+        if s.tycons[tc.id.to_u64()].details is .Unloaded && s.things.get_cloned(s.name_unique(name)) is .Some(.DataCon { con: found }) {
+            let _ = s.datacon_header(found)
+            return s.build_promoted(found, .None)
+        }
+    }
+    if s.tycons[tc.id.to_u64()].details is .Unloaded { s.panic("no type ${s.shown_name(name)}") }
+}
+
+/// Finds the kind of a type constructor too: that of a promoted constructor isn't there right after its declaration was read.
+@cold
+fn Store.load_tycon(mut s: Store, tc: TyCon) {
+    match s.tycon_details(tc) { .PromotedData { con, info, .. } => if s.tycons[tc.id.to_u64()].res_kind.id == 0 { s.build_promoted(con, info) }, _ => {} }
+}
+
+@cold
+fn Store.load_axiom(mut s: Store, ax: Axiom) {
+    let name = s.axioms[ax.id.to_u64()].name
+    match s.place_of(name) {
+        .Some(p) => if s.is_main_name(name, p) { s.hi_decl(p) } else { s.import_implicit(p) }
+        .None => {}
+    }
+    if s.axioms[ax.id.to_u64()].tycon.id == 0 { s.panic("no axiom ${s.shown_name(name)}") }
+}
+
+// ---- Where they are ----
+
+/// The place of the declaration that brings a name. Opens the interface of the name's module if nothing needed it yet.
+fn Store.place_of(mut s: Store, name: NameId) -> Option<HiPlace> {
+    let n = s.names.names[name.id.to_u64()]
+    if n.module_ == 0 || !s.open_iface(ModId { id: n.module_ }) { return .None }
+    s.hi.place(name.id)
+}
+
+// ---- Instances ----
+
+/// Everything a module's interface declares, with what comes with the declarations, in the order of the unique numbers (`typeEnvElts`).
+pub fn Store.iface_things(mut s: Store, m: ModId) -> Vec<NameId> {
+    let out: Vec<NameId> = []
+    if !s.open_iface(m) { return move out }
+    let f = s.hi.files[(s.hi.by_module.get_cloned(m.id) ?? 0).to_u64()]
+    for i in 0..f.n_decls { out.push(NameId { id: s.hi.decls[(f.first_decl + i).to_u64()].name }) }
+    for i in 0..f.n_implicits { out.push(NameId { id: s.hi.names[(f.first_implicit + i).to_u64()] }) }
+    out.sort_by(|a, b| s.names.names[a.id.to_u64()].unique.cmp(s.names.names[b.id.to_u64()].unique))
+    out
+}
+
+/// The instances a module declares (`mi_insts`), with only what the file says about them.
+pub fn Store.iface_insts(mut s: Store, m: ModId) -> Vec<Inst> {
+    let out: Vec<Inst> = []
+    if !s.open_iface(m) { return move out }
+    let file = (s.hi.by_module.get_cloned(m.id) ?? 0).to_u64()
+    let f = s.hi.files[file]
+    if f.first_inst != 0 {
+        for i in 0..f.n_insts { out.push(Inst { id: f.first_inst + i }) }
+        return move out
+    }
+    let r = f.payload
+    r.at = f.insts
+    for _ in 0..s.hi.count(mut r) {
+        let class_name = s.hi_name(mut r)
+        let rough = s.hi_rough(mut r, class_name.id)
+        let dfun_name = s.hi_name(mut r)
+        let overlap: Overlap = match s.hi.byte(mut r) { 0 => .None, 1 => .Overlaps, 2 => .Incoherent, 3 => .Overlapping, 4 => .Overlappable, _ => .NonCanonical }
+        let overlap_text = if s.hi.byte(mut r) == 0 { Str {} } else { s.hi.fs(mut r) }
+        let safe = s.hi.bool(mut r)
+        let orphan = s.hi_orphan(mut r)
+        s.insts.push(InstData {
+            class_name, rough, dfun_name, tvs: Vars {}, class_: Class {}, tys: Tys {}, dfun: Var {}, overlap, overlap_text, safe, orphan
+        })
+        out.push(Inst { id: (s.insts.len() - 1).to_u32() })
+    }
+    if out.len() > 0 { s.hi.files[file].first_inst = out[0].id }
+    s.hi.files[file].n_insts = out.len().to_u32()
+    move out
+}
+
+/// `[Maybe IfaceTyCon]`: a name per argument, 0 where any type fits. Before them a class, if there is one.
+priv fn Store.hi_rough(mut s: Store, mut r: HiAt, class_name: u32) -> fhc.exact.List {
+    let out: Vec<u32> = []
+    if class_name != 0 { out.push(class_name) }
+    for _ in 0..s.hi.count(mut r) { out.push(if s.hi.byte(mut r) == 0 { 0 } else { s.hi_ty_con_name(mut r).id }) }
+    s.add_words(out)
+}
+
+/// `IsOrphan`
+priv fn Store.hi_orphan(mut s: Store, mut r: HiAt) -> OccName { if s.hi.byte(mut r) == 0 { OccName {} } else { s.hi_occ_name(mut r) } }
+
+/// `ClsInst`, with its dictionary function loaded (`mkImportedClsInst`).
+pub fn Store.inst(mut s: Store, i: Inst) -> InstData {
+    let at = i.id.to_u64()
+    if s.insts[at].dfun.id == 0 {
+        s.begin_fork(Fork { kind: .DFun, name: s.insts[at].dfun_name })
+        let dfun = s.global_id(s.insts[at].dfun_name)
+        let (tvs, _, class_, tys) = s.split_dfun_ty(s.var_type(dfun))
+        s.insts[at].dfun = dfun
+        s.insts[at].tvs = tvs
+        s.insts[at].class_ = class_
+        s.insts[at].tys = tys
+    }
+    s.insts[at]
+}
+
+/// `tcSplitDFunTy`: type variables, context, class and its arguments of a dictionary function's type.
+pub fn Store.split_dfun_ty(mut s: Store, ty: Ty) -> (Vars, Tys, Class, Tys) {
+    let tvs: Vec<Var> = []
+    let theta: Vec<Ty> = []
+    let t = ty
+    while true { match s.ty(t) {
+        .ForAll { v, body, .. } => {
+            tvs.push(v)
+            t = body
+        }
+        .Fun { arg, res, .. } => {
+            theta.push(arg)
+            t = res
+        }
+        _ => break
+    } }
+    let (class_, tys) = match s.split_ty_con_app(t) { .Some((tc, args)) => (s.tycon_class(tc), args), .None => (Class {}, Tys {}) }
+    (s.add_vars(tvs), s.add_tys(theta), class_, tys)
+}
+
+/// The type family instances a module declares (`mi_fam_insts`).
+pub fn Store.iface_fam_insts(mut s: Store, m: ModId) -> Vec<FamInst> {
+    let out: Vec<FamInst> = []
+    if !s.open_iface(m) { return move out }
+    let file = (s.hi.by_module.get_cloned(m.id) ?? 0).to_u64()
+    let f = s.hi.files[file]
+    if f.first_fam_inst != 0 {
+        for i in 0..f.n_fam_insts { out.push(FamInst { id: f.first_fam_inst + i }) }
+        return move out
+    }
+    let r = f.payload
+    r.at = f.fam_insts
+    for _ in 0..s.hi.count(mut r) {
+        let family = s.hi_name(mut r)
+        let rough = s.hi_rough(mut r, 0)
+        let ax_name = s.hi_name(mut r)
+        let orphan = s.hi_orphan(mut r)
+        s.fam_insts.push(FamInstData {
+            ax: s.axiom_named(ax_name), rep_tycon: TyCon {}, family, rough, tvs: Vars {}, cvs: Vars {}, tys: Tys {}, rhs: Ty {}, orphan
+        })
+        out.push(FamInst { id: (s.fam_insts.len() - 1).to_u32() })
+    }
+    if out.len() > 0 { s.hi.files[file].first_fam_inst = out[0].id }
+    s.hi.files[file].n_fam_insts = out.len().to_u32()
+    move out
+}
+
+/// `famInstTyCon`: the family. This reads the declaration of the axiom, but not its equation.
+pub fn Store.fam_inst_tycon(mut s: Store, i: FamInst) -> TyCon {
+    let at = i.id.to_u64()
+    if !s.fam_insts[at].seen {
+        s.fam_insts[at].seen = true
+        if s.fam_insts[at].rhs.id == 0 { s.begin_fork(Fork { kind: .Axiom, name: s.axioms[s.fam_insts[at].ax.id.to_u64()].name }) }
+    }
+    s.axiom(s.fam_insts[at].ax).tycon
+}
+
+/// `FamInst`, with its axiom loaded (`mkImportedFamInst`).
+pub fn Store.fam_inst(mut s: Store, i: FamInst) -> FamInstData {
+    let at = i.id.to_u64()
+    let _ = s.fam_inst_tycon(i)
+    let f = s.fam_insts[at]
+    if f.rhs.id != 0 { return f }
+    let b = s.branch(f.ax, 0)
+    f.tvs = b.tvs
+    f.cvs = b.cvs
+    f.tys = b.lhs
+    f.rhs = b.rhs
+    s.fam_insts[at] = f
+    f
+}
+
+/// `dataFamInstRepTyCon`: the representation type of an instance of a data family, or 0. This looks at the right side of its equation.
+pub fn Store.data_fam_inst_rep_ty_con(mut s: Store, i: FamInst) -> TyCon {
+    let f = s.fam_inst(i)
+    if f.rep_tycon.id != 0 { return f.rep_tycon }
+    match s.split_ty_con_app(f.rhs) { .Some((tc, _)) => if s.tycon_family_co(tc) == f.ax { tc } else { TyCon {} }, .None => TyCon {} }
+}

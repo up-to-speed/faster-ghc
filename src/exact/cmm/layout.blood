@@ -1,0 +1,953 @@
+/// Gives stack slots to the local registers that live across calls, and turns stack slots into offsets from `Sp`.
+///
+/// Ported from GHC.Cmm.{LayoutStack, Liveness, ProcPoint, LRegSet}. Left out: unwinding information (`-g`), and
+/// registers that need two stack slots, which only vectors do.
+namespace fhc.exact.cmm
+
+/// `StackMap`. Offsets are in bytes from the old end of the frame, where they grow as the stack does.
+@derive(Copy)
+struct StackMap {
+    /// False for a block no pass has reached yet.
+    known: bool
+    /// Where `Sp` is at the start of the block.
+    sp: i32
+    /// How many bytes of arguments lie on top. `sp - args` is where the block's young area starts.
+    args: i32
+    /// The part of the frame an update frame may take up.
+    ret_off: i32
+    /// The registers that are in stack slots: a range of `Layout.slots`.
+    regs: fhc.exact.List
+}
+
+/// A local register, by number, and its stack slot.
+@derive(Copy)
+struct Slot { reg: u32, at: i32 }
+
+/// No stack slot.
+const NOWHERE: i32 = std.i32.MIN
+
+/// Lays out the stack of one procedure at a time.
+///
+/// Local registers are numbered in the order the pass meets them. Sets of them are bit sets of `words` words.
+pub struct Layout {
+    priv numbers: fhc.exact.Numbers
+    priv locals: Vec<LocalReg>
+    /// For each register an expression that is just that register, or 0.
+    priv value: Vec<u32>
+    priv words: u64
+    /// For each block, the registers it mentions in the order in which GHC's liveness analysis looks at them, those it reads
+    /// before it sets them, and those it sets. Ranges of `mentions`.
+    priv met: Vec<fhc.exact.List>
+    priv used: Vec<fhc.exact.List>
+    priv set: Vec<fhc.exact.List>
+    priv mentions: Vec<u32>
+    /// For each register what is known about it in the block `stamp`, which counts the blocks: `4 * stamp`, `+ READ`, `+ SET`.
+    priv marks: Vec<u64>
+    priv stamp: u64
+    /// The registers that assignments set, from the last statement of a block to the first, and where the first of a block is.
+    priv assigned: Vec<u32>
+    priv first_assigned: Vec<u32>
+    /// The blocks whose registers have to be listed again.
+    priv stale: Vec<u32>
+    /// For each block, the set of registers that are live at its start.
+    priv live: Vec<u64>
+    priv next: Vec<u64>
+    /// `callProcPoints`: the entry and the blocks that calls return to.
+    priv proc_point: Vec<bool>
+    /// `cont_info`: how many bytes of results a continuation finds on the stack, or 0.
+    priv results: Vec<i32>
+    priv maps: Vec<StackMap>
+    priv slots: Vec<Slot>
+    /// The stack map at the place the pass is at: where each register is, and the set of those that are somewhere.
+    priv at: Vec<i32>
+    priv held: Vec<u64>
+    /// For each block, where `Sp` is during its statements, what it saves after them, and how far `Sp` moves after that.
+    priv base: Vec<i32>
+    priv saves: Vec<fhc.exact.List>
+    priv move_: Vec<i32>
+    /// The most stack the procedure uses.
+    priv high: i32
+    priv occupied: Vec<bool>
+    priv free: Vec<i32>
+    priv picked: Vec<u32>
+    priv targets: Vec<u32>
+    priv ahead: Vec<StackMap>
+    /// Where the edges to a block go instead, or 0.
+    priv detour: Vec<u32>
+    /// An expression for `high`, or 0.
+    priv high_expr: u32
+    /// Whether some registers have no numbers yet or GHC may have to read something for a literal, and whether the liveness analysis has looked at them all.
+    priv lazy: bool
+    priv lived: bool
+    /// For each block, whether GHC needs the liveness analysis to know which registers are in slots there.
+    priv filtered: Vec<bool>
+}
+
+pub fn Layout.new() -> Layout {
+    Layout {
+        numbers: fhc.exact.Numbers.new(), locals: [], value: [], words: 0, met: [], used: [], set: [], mentions: [], marks: []
+        stamp: 0, assigned: [], first_assigned: [], stale: [], live: [], next: [], proc_point: [], results: [], maps: [], slots: []
+        at: [], held: [], base: [], saves: [], move_: [], high: 0, occupied: [], free: [], picked: [], targets: [], ahead: []
+        detour: [], high_expr: 0, lazy: false, lived: false, filtered: []
+    }
+}
+
+const NO_MAP: StackMap = StackMap { known: false, sp: 0, args: 0, ret_off: 0, regs: fhc.exact.List { from: 0, len: 0 } }
+
+// What a block does with a register.
+const READ: u64 = 1
+const SET: u64 = 2
+
+const SP: Reg = Reg.Global { reg: .Sp, type_: Type { cat: .Bits, width: .W64, lanes: 0 } }
+
+/// Whether calls return to the block, or it is the entry (`callProcPoints`).
+pub fn Layout.is_proc_point(s: Layout, block: u32) -> bool { s.proc_point[block.to_u64()] }
+
+/// `callProcPoints`. Needs `Flow.refresh`.
+pub fn Layout.find_proc_points(mut s: Layout, f: Flow) {
+    fhc.exact.refill(mut s.proc_point, f.len(), false)
+    s.proc_point[f.entry.to_u64()] = true
+    for b in f.order {
+        let last = f.last[b.to_u64()]
+        if last is .Call { cont, .. } { s.proc_point[cont] = true }
+        if last is .ForeignCall { succ, .. } { s.proc_point[succ] = true }
+    }
+    s.proc_point[0] = false
+}
+
+/// `cmmLayoutStack`. `entry_args` is the size of the arguments on the stack.
+pub fn Layout.run(mut s: Layout, mut f: Flow, mut g: Group, labels: Labels, mut uniques: fhc.exact.Uniques, entry_args: i32) {
+    let supply = uniques.supply('u')
+    let n = f.len()
+    s.note_registers(f, g)
+    s.lazy = g.asks.len() > 0
+    for r in s.locals { if fhc.exact.is_later(uniques.known(r.unique)) { s.lazy = true } }
+    s.lived = false
+    fhc.exact.refill(mut s.filtered, n, false)
+    s.find_live(f, false)
+
+    // Pass 1: decide what is where.
+    fhc.exact.refill(mut s.maps, n, NO_MAP)
+    s.slots.clear()
+    fhc.exact.refill(mut s.base, n, 0)
+    fhc.exact.refill(mut s.saves, n, fhc.exact.List {})
+    fhc.exact.refill(mut s.move_, n, 0)
+    fhc.exact.refill(mut s.results, n, 0)
+    fhc.exact.refill(mut s.detour, n, 0)
+    fhc.exact.refill(mut s.at, s.locals.len(), NOWHERE)
+    fhc.exact.refill(mut s.held, s.words, 0)
+    let ret_off = s.find_results(f)
+    s.maps[f.entry.to_u64()] = StackMap { known: true, sp: entry_args, args: entry_args, ret_off, regs: fhc.exact.List {} }
+    s.high = entry_args
+    for i in 0..f.order.len() { s.lay_out(mut f, mut g, mut uniques, mut supply, i) }
+
+    // Pass 2: write it down.
+    s.high_expr = 0
+    s.stale.clear()
+    for b in 1..f.len() {
+        if b < n && f.place[b] == 0 {
+            f.gone[b] = true
+            continue
+        }
+        s.manifest(mut f, mut g, b.to_u32())
+    }
+    f.refresh(g)
+    s.cover(f)
+    for b in s.stale { s.note_block(f, g, b) }
+    if s.lazy && !s.lived { s.look_for_reloads(f, mut uniques) }
+    s.insert_reloads(mut f, mut g, uniques)
+    lower_foreign_calls(mut f, mut g, labels, mut uniques, mut supply)
+}
+
+// ---- Which registers blocks use ----
+
+fn local_of(reg: Reg) -> Option<LocalReg> { if reg is .Local { reg: r } { .Some(r) } else { .None } }
+
+/// The number of a register.
+priv fn Layout.local(mut s: Layout, r: LocalReg) -> u32 {
+    let n = s.numbers.add(r.unique)
+    if n.to_u64() == s.locals.len() {
+        s.locals.push(r)
+        s.value.push(0)
+        s.marks.push(0)
+    }
+    n
+}
+
+/// What the block did with a register so far, that is in the statements after this one.
+priv fn Layout.meet(mut s: Layout, n: u32) -> u64 {
+    let m = s.marks[n.to_u64()]
+    if m / 4 == s.stamp { return m }
+    s.mentions.push(n)
+    s.stamp * 4
+}
+
+priv fn Layout.note_read(mut s: Layout, r: LocalReg, e: u32) {
+    let n = s.local(r)
+    let i = n.to_u64()
+    if e != 0 { s.value[i] = e }
+    s.marks[i] = s.meet(n) | READ
+}
+
+priv fn Layout.note_set(mut s: Layout, r: LocalReg) -> u32 {
+    let n = s.local(r)
+    s.marks[n.to_u64()] = (s.meet(n) | SET) & ~READ
+    n
+}
+
+priv fn Layout.note_expr(mut s: Layout, g: Group, e: u32) {
+    match g.at(e) {
+        .Reg { reg } => if local_of(reg) is .Some(r) { s.note_read(r, e) }
+        .RegOff { reg, .. } => if local_of(reg) is .Some(r) { s.note_read(r, 0) }
+        .Load { addr, .. } => s.note_expr(g, addr)
+        .MachOp { args, .. } => s.note_exprs(g, args)
+        _ => {}
+    }
+}
+
+priv fn Layout.note_exprs(mut s: Layout, g: Group, l: fhc.exact.List) {
+    for i in l.from..l.from + l.len { s.note_expr(g, g.words[i.to_u64()]) }
+}
+
+/// The registers a foreign call sets and reads.
+priv fn Layout.note_call(mut s: Layout, g: Group, target: u32, results: fhc.exact.List, args: fhc.exact.List) {
+    for i in results.from..results.from + results.len { let _ = s.note_set(g.locals[i.to_u64()]) }
+    if g.targets[target.to_u64()] is .Foreign { fun, .. } { s.note_expr(g, fun) }
+    s.note_exprs(g, args)
+}
+
+/// Make room for blocks added since the last time.
+priv fn Layout.cover(mut s: Layout, f: Flow) {
+    while s.used.len() < f.len() {
+        s.met.push(fhc.exact.List {})
+        s.used.push(fhc.exact.List {})
+        s.set.push(fhc.exact.List {})
+        s.first_assigned.push(0)
+    }
+}
+
+/// Number the registers, and list what each block does with them.
+priv fn Layout.note_registers(mut s: Layout, f: Flow, g: Group) {
+    s.numbers.clear()
+    s.locals.clear()
+    s.value.clear()
+    s.marks.clear()
+    s.locals.push(LocalReg { unique: 0, type_: b_word() })
+    s.value.push(0)
+    s.marks.push(0)
+    s.mentions.clear()
+    s.assigned.clear()
+    s.met.clear()
+    s.used.clear()
+    s.set.clear()
+    s.first_assigned.clear()
+    s.cover(f)
+    for b in f.order { s.note_block(f, g, b) }
+    s.words = (s.locals.len() + 63) / 64
+}
+
+/// List what block `b` does with registers. Goes from its end to its start, as GHC does (`gen_kill`): in each statement the
+/// registers it sets come before those it reads.
+priv fn Layout.note_block(mut s: Layout, f: Flow, g: Group, b: u32) {
+    let i = b.to_u64()
+    s.stamp += 1
+    let from = s.mentions.len()
+    match f.last[i] {
+        .Branch { .. } => {}
+        .CondBranch { cond, .. } => s.note_expr(g, cond)
+        .Switch { on, .. } => s.note_expr(g, on)
+        .Call { target, .. } => s.note_expr(g, target)
+        .ForeignCall { target, results, args, .. } => s.note_call(g, target, results, args)
+    }
+    let m = f.middle[i]
+    let j = m.from + m.len
+    while j > m.from {
+        j -= 1
+        match g.nodes[j.to_u64()] {
+            .Assign { reg, value } => {
+                if local_of(reg) is .Some(r) {
+                    let n = s.note_set(r)
+                    s.assigned.push(n)
+                }
+                s.note_expr(g, value)
+            }
+            .Store { addr, value, .. } => {
+                s.note_expr(g, addr)
+                s.note_expr(g, value)
+            }
+            .UnsafeCall { target, results, args } => s.note_call(g, target, results, args)
+            _ => {}
+        }
+    }
+    s.first_assigned[i] = s.assigned.len().to_u32()
+    let to = s.mentions.len()
+    s.met[i] = fhc.exact.List { from: from.to_u32(), len: (to - from).to_u32() }
+    s.used[i] = s.those_marked(from, to, READ)
+    s.set[i] = s.those_marked(from, to, SET)
+}
+
+/// Lists those of the registers from `from` up to `to` in `mentions` that have a mark.
+priv fn Layout.those_marked(mut s: Layout, from: u64, to: u64, mark: u64) -> fhc.exact.List {
+    let start = s.mentions.len()
+    for i in from..to {
+        let r = s.mentions[i]
+        if s.marks[r.to_u64()] & mark != 0 { s.mentions.push(r) }
+    }
+    fhc.exact.List { from: start.to_u32(), len: (s.mentions.len() - start).to_u32() }
+}
+
+/// `cmmLocalLiveness`: fills `live`. With `laid_out`, as `insertReloadsAsNeeded` needs it: blocks save registers at their ends,
+/// and a proc point gets its registers from the stack, so for the blocks before it nothing is live there.
+priv fn Layout.find_live(mut s: Layout, f: Flow, laid_out: bool) {
+    let w = s.words
+    fhc.exact.refill(mut s.live, f.len() * w, 0)
+    let loops = false
+    while true {
+        let changed = false
+        let i = f.order.len()
+        while i > 0 {
+            i -= 1
+            let b = f.order[i].to_u64()
+            fhc.exact.refill(mut s.next, w, 0)
+            let succ = f.succ[b]
+            for j in succ.from..succ.from + succ.len {
+                let t = f.succs[j.to_u64()].to_u64()
+                if f.place[t].to_u64() <= i + 1 { loops = true }
+                if laid_out && s.proc_point[t] { continue }
+                for k in 0..w { s.next[k] = s.next[k] | s.live[t * w + k] }
+            }
+            if laid_out {
+                let saves = s.saves[b]
+                for j in saves.from..saves.from + saves.len {
+                    let r = s.slots[j.to_u64()].reg.to_u64()
+                    s.next[r / 64] = s.next[r / 64] | (1u64 << (r % 64))
+                }
+            }
+            let set = s.set[b]
+            for j in set.from..set.from + set.len {
+                let r = s.mentions[j.to_u64()].to_u64()
+                s.next[r / 64] = s.next[r / 64] & ~(1u64 << (r % 64))
+            }
+            let used = s.used[b]
+            for j in used.from..used.from + used.len {
+                let r = s.mentions[j.to_u64()].to_u64()
+                s.next[r / 64] = s.next[r / 64] | (1u64 << (r % 64))
+            }
+            for k in 0..w {
+                if s.live[b * w + k] != s.next[k] {
+                    s.live[b * w + k] = s.next[k]
+                    changed = true
+                }
+            }
+        }
+        if !loops || !changed { return }
+    }
+}
+
+// ---- When GHC looks at registers ----
+
+/// `procMiddle` on all of a block evaluates its statements from the last to the first.
+priv fn Layout.look_at_block(s: Layout, f: Flow, g: Group, mut uniques: fhc.exact.Uniques, b: u32) {
+    let m = f.middle[b.to_u64()]
+    let i = m.from + m.len
+    while i > m.from {
+        i -= 1
+        g.look_at_node(mut uniques, g.nodes[i.to_u64()])
+    }
+}
+
+/// The liveness analysis runs when something first needs a part of it, and looks at all registers of the procedure.
+priv fn Layout.look_for_live(mut s: Layout, f: Flow, mut uniques: fhc.exact.Uniques) {
+    if s.lived { return }
+    s.lived = true
+    let i = f.order.len()
+    while i > 0 {
+        i -= 1
+        s.look_at_met(mut uniques, f.order[i])
+    }
+}
+
+/// Look at all registers of a block.
+priv fn Layout.look_at_met(s: Layout, mut uniques: fhc.exact.Uniques, b: u32) {
+    let met = s.met[b.to_u64()]
+    for i in met.from..met.from + met.len { let _ = uniques.look(s.locals[s.mentions[i.to_u64()].to_u64()].unique) }
+}
+
+/// Before a frame for the block `cont` is set up at the end of the block `f.order[at]`. GHC does that only when the next block asks
+/// for its stack map, which is after it has evaluated its statements.
+priv fn Layout.look_ahead(mut s: Layout, f: Flow, g: Group, mut uniques: fhc.exact.Uniques, at: u64, cont: u64) {
+    if !s.lazy || s.lived || s.maps[cont].known { return }
+    if at + 1 < f.order.len() { s.look_at_block(f, g, mut uniques, f.order[at + 1]) }
+    s.look_for_live(f, mut uniques)
+}
+
+/// When nothing needed the liveness analysis, `insertReloadsAsNeeded` does its own. It doesn't go into proc points.
+priv fn Layout.look_for_reloads(s: Layout, f: Flow, mut uniques: fhc.exact.Uniques) {
+    let i = f.order.len()
+    while i > 0 {
+        i -= 1
+        let b = f.order[i]
+        if !s.proc_point[b.to_u64()] { s.look_at_met(mut uniques, b) }
+    }
+}
+
+/// Whether any register is in a slot.
+priv fn Layout.holds_any(s: Layout) -> bool {
+    for w in s.held { if w != 0 { return true } }
+    false
+}
+
+// ---- Pass 1 ----
+
+/// `collectContInfo`: fills `results` and returns the greatest size of update frames.
+priv fn Layout.find_results(mut s: Layout, f: Flow) -> i32 {
+    let most = 0
+    for b in f.order {
+        match f.last[b.to_u64()] {
+            .Call { cont, ret_args, ret_off, .. } => {
+                if cont != 0 {
+                    s.results[cont] = ret_args
+                    most = std.num.max(most, ret_off)
+                }
+            }
+            .ForeignCall { succ, ret_args, ret_off, .. } => {
+                s.results[succ] = ret_args
+                most = std.num.max(most, ret_off)
+            }
+            _ => {}
+        }
+    }
+    most
+}
+
+/// Start from a stack map.
+priv fn Layout.enter(mut s: Layout, map: StackMap) {
+    for i in map.regs.from..map.regs.from + map.regs.len {
+        let slot = s.slots[i.to_u64()]
+        s.put(slot.reg, slot.at)
+    }
+}
+
+/// Forget the stack map.
+priv fn Layout.leave(mut s: Layout) {
+    for k in 0..s.words {
+        let bits = s.held[k]
+        while bits != 0 {
+            s.at[k * 64 + bits.trailing_zeros()] = NOWHERE
+            bits = bits & (bits - 1)
+        }
+        s.held[k] = 0
+    }
+}
+
+priv fn Layout.put(mut s: Layout, r: u32, at: i32) {
+    let i = r.to_u64()
+    s.at[i] = at
+    s.held[i / 64] = s.held[i / 64] | (1u64 << (i % 64))
+}
+
+/// `getStackLoc`, `getAreaOff`: where an area starts.
+priv fn Layout.start_of(s: Layout, f: Flow, area: Area) -> i32 {
+    match area {
+        .Old => 0
+        .Young { block } => {
+            let map = s.maps[f.number(block).to_u64()]
+            map.sp - map.args
+        }
+    }
+}
+
+/// `procMiddle` for a statement that sets register `r`: when it is loaded from the stack, it is in that slot until it changes.
+priv fn Layout.follow(mut s: Layout, f: Flow, g: Group, r: u32, value: u32) {
+    if g.at(value) is .Load { addr, .. } {
+        if g.at(addr) is .StackSlot { area, offset } {
+            let at = s.start_of(f, area) + offset
+            s.put(r, at)
+            return
+        }
+    }
+    let i = r.to_u64()
+    s.at[i] = NOWHERE
+    s.held[i / 64] = s.held[i / 64] & ~(1u64 << (i % 64))
+}
+
+/// The part of `layout` for the block `f.order[at]`: finds what to save at its end, how far to move `Sp`, and the stack maps
+/// of its successors.
+priv fn Layout.lay_out(mut s: Layout, mut f: Flow, mut g: Group, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, at: u64) {
+    let b = f.order[at]
+    if s.lazy { s.look_at_block(f, g, mut uniques, b) }
+    let i = b.to_u64()
+    let map = s.maps[i]
+    s.base[i] = map.sp
+    s.enter(map)
+    let m = f.middle[i]
+    let k = s.first_assigned[i].to_u64()
+    for j in m.from..m.from + m.len {
+        if g.nodes[j.to_u64()] is .Assign { reg: .Local { .. }, value } {
+            k -= 1
+            s.follow(f, g, s.assigned[k], value)
+        }
+    }
+    let last = f.last[i]
+    match last {
+        .Call { cont, args, ret_args, ret_off, .. } => {
+            if cont == 0 { s.move_[i] = map.sp - args } else {
+                s.look_ahead(f, g, mut uniques, at, cont)
+                s.before_call(uniques, b, cont.to_u32(), args, ret_args, ret_off)
+            }
+        }
+        // The one word of arguments is the return address.
+        .ForeignCall { succ, ret_args, ret_off, .. } => {
+            s.look_ahead(f, g, mut uniques, at, succ)
+            s.before_call(uniques, b, succ.to_u32(), 8, ret_args, ret_off)
+        }
+        _ => s.before_branch(mut f, mut g, mut uniques, mut supply, at, map)
+    }
+    if !is_gc_jump(g, last) { s.high = std.num.max(s.high, map.sp - s.move_[i]) }
+    s.leave()
+}
+
+/// `isGcJump`
+fn is_gc_jump(g: Group, last: Last) -> bool {
+    if last is .Call { target, .. } {
+        if g.at(target) is .Reg { reg: .Global { reg, .. } } { return reg == .GCFun || reg == .GCEnter1 }
+    }
+    false
+}
+
+/// Set the stack map of a block, unless it has one.
+priv fn Layout.set_map(mut s: Layout, b: u32, map: StackMap) {
+    if s.maps[b.to_u64()].known { return }
+    s.maps[b.to_u64()] = map
+    s.high = std.num.max(s.high, map.sp)
+}
+
+/// `lastCall`
+priv fn Layout.before_call(mut s: Layout, uniques: fhc.exact.Uniques, b: u32, cont: u32, args: i32, ret_args: i32, ret_off: i32) {
+    let sp = s.base[b.to_u64()]
+    let (map, saves) = s.prepare(uniques, cont, ret_args, ret_off, sp)
+    s.saves[b.to_u64()] = saves
+    s.move_[b.to_u64()] = sp - (map.sp - map.args + args)
+    s.set_map(cont, map)
+}
+
+/// `handleBranches`. `map` is the block's own stack map.
+priv fn Layout.before_branch(mut s: Layout, mut f: Flow, mut g: Group, mut uniques: fhc.exact.Uniques, mut supply: fhc.exact.Supply, at: u64, map: StackMap) {
+    let b = f.order[at]
+    let sp = map.sp
+    let last = f.last[b.to_u64()]
+    s.targets.clear()
+    push_successors(g, last, mut s.targets)
+
+    // Note [diamond proc point]: make the frame before the branch if one of its ends is the continuation the block has
+    // already pushed.
+    let future = future_continuation(f, g, f.middle[b.to_u64()])
+    if future != 0 && s.is_only_proc_point(future) {
+        s.look_ahead(f, g, mut uniques, at, future.to_u64())
+        let (new, saves) = s.prepare(uniques, future, s.results[future.to_u64()], map.ret_off, sp)
+        s.saves[b.to_u64()] = saves
+        s.move_[b.to_u64()] = sp - (new.sp - new.args + 8)
+        for i in 0..s.targets.len() { s.set_map(s.targets[i], new) }
+        return
+    }
+
+    // A target that appears twice is laid out twice, from the same stack maps, and the last fixup block is the one used.
+    s.ahead.clear()
+    let detours = false
+    for i in 0..s.targets.len() {
+        let t = s.targets[i]
+        let known = s.maps[t.to_u64()].known
+        if !known && !s.proc_point[t.to_u64()] {
+            if s.lazy && !known { s.filtered[t.to_u64()] = s.filtered[b.to_u64()] || s.holds_any() }
+            let regs = s.live_slots(t)
+            s.ahead.push(StackMap { known: true, sp, args: map.args, ret_off: map.ret_off, regs })
+            continue
+        }
+        if s.lazy && (!known || s.filtered[t.to_u64()] || (s.filtered[b.to_u64()] && s.maps[t.to_u64()].regs.len != 0)) {
+            s.look_for_live(f, mut uniques)
+        }
+        let (new, saves) = s.prepare(uniques, t, s.results[t.to_u64()], map.ret_off, sp)
+        s.ahead.push(new)
+        if saves.len == 0 && sp == new.sp { continue }
+        // `makeFixupBlock`
+        let id = uniques.take(mut supply)
+        let fixup = f.add(id, fhc.exact.List {}, .Branch(t.to_u64()))
+        s.base.push(sp)
+        s.saves.push(saves)
+        s.move_.push(sp - new.sp)
+        s.maps.push(NO_MAP)
+        s.proc_point.push(false)
+        s.results.push(0)
+        s.detour.push(0)
+        s.filtered.push(false)
+        s.detour[t.to_u64()] = fixup
+        detours = true
+    }
+    for i in 0..s.targets.len() { s.set_map(s.targets[i], s.ahead[i]) }
+    if detours {
+        f.last[b.to_u64()] = s.with_detours(mut g, last)
+        for i in 0..s.targets.len() { s.detour[s.targets[i].to_u64()] = 0 }
+    }
+}
+
+/// `futureContinuation`: the block whose address the statements store in its own young area, or 0.
+fn future_continuation(f: Flow, g: Group, middle: fhc.exact.List) -> u32 {
+    for i in middle.from..middle.from + middle.len {
+        if g.nodes[i.to_u64()] is .Store { addr, value, .. } {
+            if g.at(addr) is .StackSlot { area: .Young { block }, .. } {
+                if g.at(value) is .Lit { lit: .Block { .. } } { return f.number(block) }
+            }
+        }
+    }
+    0
+}
+
+/// Whether `b` is among `targets` and no other proc point is.
+priv fn Layout.is_only_proc_point(s: Layout, b: u32) -> bool {
+    let found = false
+    for t in s.targets {
+        if t == b { found = true } else if s.proc_point[t.to_u64()] { return false }
+    }
+    found && s.proc_point[b.to_u64()]
+}
+
+/// The registers with a slot that are live in block `b`.
+priv fn Layout.live_slots(mut s: Layout, b: u32) -> fhc.exact.List {
+    let from = s.slots.len()
+    for k in 0..s.words {
+        let bits = s.held[k] & s.live[b.to_u64() * s.words + k]
+        while bits != 0 {
+            let r = k * 64 + bits.trailing_zeros()
+            s.slots.push(Slot { reg: r.to_u32(), at: s.at[r] })
+            bits = bits & (bits - 1)
+        }
+    }
+    fhc.exact.List { from: from.to_u32(), len: (s.slots.len() - from).to_u32() }
+}
+
+priv fn Layout.with_detours(s: Layout, mut g: Group, last: Last) -> Last {
+    match last {
+        .Branch { to } => .Branch(s.around(to))
+        .CondBranch { cond, yes, no, likely } => .CondBranch { cond, yes: s.around(yes), no: s.around(no), likely }
+        .Switch { on, targets } => {
+            let from = g.cases.len().to_u32()
+            for i in targets.cases.from..targets.cases.from + targets.cases.len {
+                let c = g.cases[i.to_u64()]
+                g.cases.push(SwitchCase { value: c.value, to: s.around(c.to) })
+            }
+            let default = s.around(targets.default)
+            let cases = fhc.exact.List { from, len: targets.cases.len }
+            .Switch { on, targets: SwitchTargets { signed: targets.signed, lo: targets.lo, hi: targets.hi, default, cases } }
+        }
+        _ => last
+    }
+}
+
+priv fn Layout.around(s: Layout, to: u64) -> u64 { if s.detour[to] == 0 { to } else { s.detour[to].to_u64() } }
+
+/// `prepareStack`: the stack map block `b` expects, and the registers to save before going there.
+priv fn Layout.prepare(mut s: Layout, uniques: fhc.exact.Uniques, b: u32, ret_args: i32, ret_off: i32, sp: i32) -> (StackMap, fhc.exact.List) {
+    let map = s.maps[b.to_u64()]
+    if !map.known { return s.set_up_frame(uniques, b, ret_args, ret_off, sp) }
+    // `fixupStack`
+    let from = s.slots.len()
+    for i in map.regs.from..map.regs.from + map.regs.len {
+        let slot = s.slots[i.to_u64()]
+        if s.at[slot.reg.to_u64()] != slot.at { s.slots.push(slot) }
+    }
+    s.sort_slots(uniques, from)
+    (map, fhc.exact.List { from: from.to_u32(), len: (s.slots.len() - from).to_u32() })
+}
+
+/// Sort the slots from index `from` on by the uniques of the registers, as GHC's maps and sets do.
+priv fn Layout.sort_slots(mut s: Layout, uniques: fhc.exact.Uniques, from: u64) {
+    for i in from..s.slots.len() {
+        let x = s.slots[i]
+        let j = i
+        while j > from && s.unique_of(uniques, s.slots[j - 1].reg) > s.unique_of(uniques, x.reg) {
+            s.slots[j] = s.slots[j - 1]
+            j -= 1
+        }
+        s.slots[j] = x
+    }
+}
+
+priv fn Layout.unique_of(s: Layout, uniques: fhc.exact.Uniques, r: u32) -> u64 { uniques.known(s.numbers.uniques[r.to_u64()]) }
+
+/// `setupStackFrame` with `allocate`: the live registers that aren't on the stack go to its free slots, the oldest first,
+/// and the rest on top.
+priv fn Layout.set_up_frame(mut s: Layout, uniques: fhc.exact.Uniques, b: u32, ret_args: i32, ret_off: i32, sp: i32) -> (StackMap, fhc.exact.List) {
+    let words = (std.num.max(sp, ret_off) / 8).to_u64()
+    fhc.exact.refill(mut s.occupied, words + 1, false)
+    for i in 1..=(ret_off / 8).to_u64() { s.occupied[i] = true }
+
+    let from = s.slots.len()
+    s.picked.clear()
+    for k in 0..s.words {
+        let bits = s.live[b.to_u64() * s.words + k]
+        while bits != 0 {
+            let r = k * 64 + bits.trailing_zeros()
+            let at = s.at[r]
+            if at == NOWHERE {
+                s.picked.push(r.to_u32())
+            } else {
+                s.occupied[(at / 8).to_u64()] = true
+                s.slots.push(Slot { reg: r.to_u32(), at })
+            }
+            bits = bits & (bits - 1)
+        }
+    }
+    for i in 1..s.picked.len() {
+        let x = s.picked[i]
+        let j = i
+        while j > 0 && s.unique_of(uniques, s.picked[j - 1]) > s.unique_of(uniques, x) {
+            s.picked[j] = s.picked[j - 1]
+            j -= 1
+        }
+        s.picked[j] = x
+    }
+
+    let saves = s.slots.len()
+    let count = s.picked.len()
+    s.free.clear()
+    for i in 1..=words {
+        if s.free.len() == count { break }
+        if !s.occupied[i] {
+            s.occupied[i] = true
+            s.free.push(i.to_i32() * 8)
+        }
+    }
+    // GHC pushes the rest from the last register to the first, and lists what it has filled in backwards.
+    let filled = s.free.len()
+    let top = words.to_i32() * 8
+    for i in filled..count { s.slots.push(Slot { reg: s.picked[i], at: top + (count - i).to_i32() * 8 }) }
+    let i = filled
+    while i > 0 {
+        i -= 1
+        s.slots.push(Slot { reg: s.picked[i], at: s.free[i] })
+    }
+    let new_sp = top + (count - filled).to_i32() * 8
+    if filled == count {
+        let j = words
+        while j > 0 && !s.occupied[j] {
+            j -= 1
+            new_sp -= 8
+        }
+    }
+    let regs = fhc.exact.List { from: from.to_u32(), len: (s.slots.len() - from).to_u32() }
+    let map = StackMap { known: true, sp: new_sp + ret_args, args: ret_args, ret_off, regs }
+    (map, fhc.exact.List { from: saves.to_u32(), len: (s.slots.len() - saves).to_u32() })
+}
+
+// ---- Pass 2 ----
+
+/// `manifestSp`: writes block `b` again with offsets from `Sp`, with what it saves and the change of `Sp`.
+priv fn Layout.manifest(mut s: Layout, mut f: Flow, mut g: Group, b: u32) {
+    let i = b.to_u64()
+    let map = s.maps[i]
+    let sp = s.base[i]
+    // `insert_reloads` fills this in.
+    let room = if s.proc_point[i] { map.regs.len } else { 0 }
+    for _i in 0..room { g.nodes.push(.Tick) }
+    let from = g.nodes.len()
+    s.enter(map)
+    let m = f.middle[i]
+    let k = if i < s.first_assigned.len() { s.first_assigned[i].to_u64() } else { 0 }
+    let stale = f.last[i] is .ForeignCall { .. }
+    for j in m.from..m.from + m.len {
+        let node = g.nodes[j.to_u64()]
+        match node {
+            .Assign { reg, value } => {
+                if reg is .Local { .. } {
+                    k -= 1
+                    s.follow(f, g, s.assigned[k], value)
+                }
+                let v = s.to_sp(f, mut g, value, sp)
+                g.nodes.push(.Assign { reg, value: v })
+            }
+            .Store { addr, value, align } => {
+                if s.is_there_already(f, g, addr, value) {
+                    stale = true
+                    continue
+                }
+                let a = s.to_sp(f, mut g, addr, sp)
+                let v = s.to_sp(f, mut g, value, sp)
+                g.nodes.push(.Store { addr: a, value: v, align })
+            }
+            .UnsafeCall { target, results, args } => {
+                let t = s.target_to_sp(f, mut g, target, sp)
+                let a = s.list_to_sp(f, mut g, args, sp)
+                g.nodes.push(.UnsafeCall { target: t, results, args: a })
+            }
+            _ => g.nodes.push(node)
+        }
+    }
+    s.leave()
+    let saves = s.saves[i]
+    for j in saves.from..saves.from + saves.len {
+        let slot = s.slots[j.to_u64()]
+        let addr = g.expr(cmm_reg_off(SP, (sp - slot.at).to_i64()))
+        let value = s.value_of(mut g, slot.reg)
+        g.nodes.push(.Store { addr, value, align: .Natural })
+    }
+    let by = s.move_[i]
+    if by != 0 {
+        let value = g.expr(cmm_reg_off(SP, by.to_i64()))
+        g.nodes.push(.Assign { reg: SP, value })
+    }
+    f.middle[i] = fhc.exact.List { from: from.to_u32(), len: (g.nodes.len() - from).to_u32() }
+    f.last[i] = s.last_to_sp(f, mut g, f.last[i], sp - by)
+    if stale { s.stale.push(b) }
+}
+
+/// Whether a store puts a register into the slot it is in anyway (`elimStackStores`).
+priv fn Layout.is_there_already(mut s: Layout, f: Flow, g: Group, addr: u32, value: u32) -> bool {
+    if g.at(addr) is .StackSlot { area, offset } {
+        if g.at(value) is .Reg { reg: .Local { reg } } {
+            let at = s.at[s.local(reg).to_u64()]
+            return at != NOWHERE && s.start_of(f, area) + offset == at
+        }
+    }
+    false
+}
+
+/// An expression that is just the register.
+priv fn Layout.value_of(mut s: Layout, mut g: Group, r: u32) -> u32 {
+    let i = r.to_u64()
+    if s.value[i] == 0 { s.value[i] = g.expr(.Reg(.Local(s.locals[i]))) }
+    s.value[i]
+}
+
+/// `areaToSp` for all of an expression, from the inside out. `sp` is the offset `Sp` has there.
+priv fn Layout.to_sp(mut s: Layout, f: Flow, mut g: Group, e: u32, sp: i32) -> u32 {
+    match g.at(e) {
+        .StackSlot { area, offset } => {
+            let by = sp - s.start_of(f, area) - offset
+            g.expr(cmm_reg_off(SP, by.to_i64()))
+        }
+        .Lit { lit: .HighStackMark } => {
+            if s.high_expr == 0 { s.high_expr = g.expr(int_lit(s.high.to_i64(), .W64)) }
+            s.high_expr
+        }
+        .Load { addr, type_, align } => {
+            let a = s.to_sp(f, mut g, addr, sp)
+            if a == addr { e } else { g.expr(.Load { addr: a, type_, align }) }
+        }
+        .MachOp { op, args } => {
+            let new = s.list_to_sp(f, mut g, args, sp)
+            if args.len == 2 && op is .ULt { .. } | .UGe { .. } {
+                if g.is_false_stack_check(new) { return g.expr(int_lit(if op is .ULt { .. } { 0 } else { 1 }, .W64)) }
+            }
+            if new.from == args.from { e } else { g.expr(.MachOp { op, args: new }) }
+        }
+        _ => e
+    }
+}
+
+/// `args` itself when nothing in it changes.
+priv fn Layout.list_to_sp(mut s: Layout, f: Flow, mut g: Group, args: fhc.exact.List, sp: i32) -> fhc.exact.List {
+    let new = args
+    for i in 0..args.len {
+        let old = g.words[(args.from + i).to_u64()]
+        let e = s.to_sp(f, mut g, old, sp)
+        if e == old { continue }
+        if new.from == args.from {
+            // Children write their own lists first, so this one is copied only now and stays in one piece.
+            new = fhc.exact.List { from: g.words.len().to_u32(), len: args.len }
+            for j in args.from..args.from + args.len {
+                let w = g.words[j.to_u64()]
+                g.words.push(w)
+            }
+        }
+        g.words[(new.from + i).to_u64()] = e
+    }
+    new
+}
+
+priv fn Layout.target_to_sp(mut s: Layout, f: Flow, mut g: Group, target: u32, sp: i32) -> u32 {
+    if g.targets[target.to_u64()] is .Foreign { fun, conv, args, results, returns } {
+        let new = s.to_sp(f, mut g, fun, sp)
+        if new != fun {
+            g.targets.push(.Foreign { fun: new, conv, args, results, returns })
+            return (g.targets.len() - 1).to_u32()
+        }
+    }
+    target
+}
+
+priv fn Layout.last_to_sp(mut s: Layout, f: Flow, mut g: Group, last: Last, sp: i32) -> Last {
+    match last {
+        .Branch { .. } => last
+        .CondBranch { cond, yes, no, likely } => {
+            let c = s.to_sp(f, mut g, cond, sp)
+            // `optStackCheck`
+            if g.at(c) is .Lit { lit: .Int { value, .. } } { return .Branch(if value.is_zero() { no } else { yes }) }
+            .CondBranch { cond: c, yes, no, likely }
+        }
+        .Switch { on, targets } => .Switch { on: s.to_sp(f, mut g, on, sp), targets }
+        .Call { target, cont, regs, args, ret_args, ret_off } => {
+            .Call { target: s.to_sp(f, mut g, target, sp), cont, regs, args, ret_args, ret_off }
+        }
+        .ForeignCall { target, results, args, succ, ret_args, ret_off, interruptible } => {
+            let t = s.target_to_sp(f, mut g, target, sp)
+            let a = s.list_to_sp(f, mut g, args, sp)
+            .ForeignCall { target: t, results, args: a, succ, ret_args, ret_off, interruptible }
+        }
+    }
+}
+
+/// `falseStackCheck`: `(Sp + x) - y < SpLim` can't hold when `x >= y`.
+fn Group.is_false_stack_check(g: Group, args: fhc.exact.List) -> bool {
+    let (left, right) = (g.items(args)[0], g.items(args)[1])
+    if g.at(right) is .Reg { reg: .Global { reg: .SpLim, .. } } {
+        if g.at(left) is .MachOp { op: .Sub { .. }, args: parts } {
+            if g.at(g.items(parts)[0]) is .RegOff { reg: .Global { reg: .Sp, .. }, offset } {
+                if g.at(g.items(parts)[1]) is .Lit { lit: .Int { value, .. } } {
+                    return value.le(fhc.exact.Int.of_i64(offset))
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `stackMapToLiveness`: for each word of the frame of a continuation, from the top of the stack down to the update
+/// frame, whether it isn't a pointer the garbage collector must follow.
+pub fn Layout.stack_liveness(s: Layout, mut g: Group, b: u32) -> fhc.exact.List {
+    let map = s.maps[b.to_u64()]
+    let (low, high) = (map.ret_off / 8 + 1, (map.sp - map.args) / 8)
+    let from = g.words.len()
+    for _i in low..=high { g.words.push(1) }
+    for i in map.regs.from..map.regs.from + map.regs.len {
+        let slot = s.slots[i.to_u64()]
+        if s.locals[slot.reg.to_u64()].type_.is_gc_ptr() { g.words[from + (high - slot.at / 8).to_u64()] = 0 }
+    }
+    fhc.exact.List { from: from.to_u32(), len: (g.words.len() - from).to_u32() }
+}
+
+/// `insertReloadsAsNeeded`: loads the registers a continuation needs from the stack.
+priv fn Layout.insert_reloads(mut s: Layout, mut f: Flow, mut g: Group, uniques: fhc.exact.Uniques) {
+    s.find_live(f, true)
+    for b in f.order {
+        let i = b.to_u64()
+        let map = s.maps[i]
+        if !s.proc_point[i] || map.regs.len == 0 { continue }
+        let from = s.slots.len()
+        for j in map.regs.from..map.regs.from + map.regs.len {
+            let slot = s.slots[j.to_u64()]
+            let r = slot.reg.to_u64()
+            if (s.live[i * s.words + r / 64] >> (r % 64)) & 1 == 1 { s.slots.push(slot) }
+        }
+        s.sort_slots(uniques, from)
+        let count = (s.slots.len() - from).to_u32()
+        let first = f.middle[i].from - count
+        for j in 0..count {
+            let slot = s.slots[from + j.to_u64()]
+            let r = s.locals[slot.reg.to_u64()]
+            let addr = g.expr(cmm_reg_off(SP, (map.sp - slot.at).to_i64()))
+            let value = g.expr(.Load { addr, type_: r.type_, align: .Natural })
+            g.nodes[(first + j).to_u64()] = .Assign { reg: .Local(r), value }
+        }
+        f.middle[i] = fhc.exact.List { from: first, len: f.middle[i].len + count }
+    }
+}

@@ -1,0 +1,1021 @@
+/// Static forms and constant expressions move to the top level: what GHC runs before the simplifier's phases for a module with `StaticPointers`.
+///
+/// Ported from GHC.Core.Opt.SetLevels and GHC.Core.Opt.FloatOut, with the only switches that `-O0` has: `floatOutLambdas = Just 0`,
+/// `floatOutConstants` and `floatToTopLevelOnly` on, `floatOutOverSatApps` off. So no `case` moves, and only expressions that fail take values as
+/// new arguments.
+///
+/// GHC first marks every binder with the level where it belongs, then moves the bindings. Here both happen in one pass: every `lvl_*` function gives
+/// the finished expression and the bindings that leave it.
+namespace fhc.exact.core
+
+// ---- Levels ----
+
+/// `Level`: how many value lambdas are around a place, and how many type lambdas, lets and alternatives since the last of them. `ceiling` is
+/// `JoinCeilLvl`: a binding for this level stays at the next expression around it that isn't in tail position.
+@derive(Copy)
+struct FloatLevel { major: u32 = 0, minor: u32 = 0, ceiling: bool = false }
+
+/// `isTopLvl`
+fn FloatLevel.is_top(l: FloatLevel) -> bool { l.major == 0 && l.minor == 0 }
+
+/// `incMajorLvl`
+fn FloatLevel.next_major(l: FloatLevel) -> FloatLevel { FloatLevel { major: l.major + 1 } }
+
+/// `incMinorLvl`
+fn FloatLevel.next_minor(l: FloatLevel) -> FloatLevel { FloatLevel { major: l.major, minor: l.minor + 1 } }
+
+/// `asJoinCeilLvl`
+fn FloatLevel.as_ceiling(l: FloatLevel) -> FloatLevel { FloatLevel { major: l.major, minor: l.minor, ceiling: true } }
+
+/// `ltLvl`
+fn FloatLevel.is_outside(l: FloatLevel, of: FloatLevel) -> bool { l.major < of.major || l.major == of.major && l.minor < of.minor }
+
+/// `maxLvl`: the second one if they are the same.
+fn FloatLevel.max(a: FloatLevel, b: FloatLevel) -> FloatLevel { if b.is_outside(a) { a } else { b } }
+
+// ---- Bindings on their way out ----
+
+/// `FloatBinds`: those for the top level, those for the next join ceiling, and those for the levels between, by level.
+struct FloatBinds { tops: Vec<Bind>, ceilings: Vec<Bind>, levels: Vec<FloatGroup> }
+
+struct FloatGroup { level: FloatLevel, binds: Vec<Bind> }
+
+/// An expression and the bindings that leave it. `is_var`: the expression with GHC's marks is a variable.
+struct Floated { floats: FloatBinds, e: Expr, is_var: bool }
+
+fn FloatBinds.none() -> FloatBinds { FloatBinds { tops: [], ceilings: [], levels: [] } }
+
+fn Floated.of(e: Expr) -> Floated { Floated { floats: FloatBinds.none(), e, is_var: false } }
+
+/// `unitLetFloat`, behind the others.
+fn FloatBinds.add(mut f: FloatBinds, to: FloatLevel, b: Bind) {
+    if to.is_top() { f.tops.push(b) } else if to.ceiling { f.ceilings.push(b) } else { f.add_group(to, [b].to_vec()) }
+}
+
+fn FloatBinds.add_group(mut f: FloatBinds, to: FloatLevel, move binds: Vec<Bind>) {
+    let at = 0u64
+    while at < f.levels.len() && f.levels[at].level.is_outside(to) { at += 1 }
+    if at < f.levels.len() && !to.is_outside(f.levels[at].level) { f.levels[at].binds.append_move(move binds) } else {
+        f.levels.insert(at, FloatGroup { level: to, binds: move binds }) catch { _ => {} }
+    }
+}
+
+/// `plusFloats`
+fn FloatBinds.plus(mut f: FloatBinds, move more: FloatBinds) {
+    let FloatBinds { tops, ceilings, levels } = move more
+    f.tops.append_move(move tops)
+    f.ceilings.append_move(move ceilings)
+    for g in move levels {
+        let FloatGroup { level, binds } = move g
+        f.add_group(level, move binds)
+    }
+}
+
+/// `partitionByLevel`: takes out the bindings that stay at this level.
+fn FloatBinds.staying(mut f: FloatBinds, at: FloatLevel) -> Vec<Bind> {
+    let out: Vec<Bind> = []
+    let keep = 0u64
+    while keep < f.levels.len() && f.levels[keep].level.is_outside(at) { keep += 1 }
+    let next = keep
+    if next < f.levels.len() && !at.is_outside(f.levels[next].level) {
+        out.append_cloned(f.levels[next].binds)
+        next += 1
+    }
+    if at.ceiling { out.append_move(std.mem.take(mut f.ceilings)) }
+    for i in next..f.levels.len() { out.append_cloned(f.levels[i].binds) }
+    f.levels.truncate(keep)
+    move out
+}
+
+/// `atJoinCeiling`
+fn Floated.at_ceiling(mut x: Floated, mut s: Store) {
+    if x.floats.ceilings.len() == 0 { return }
+    x.e = s.mk_lets(x.floats.ceilings, x.e)
+    x.floats.ceilings.clear()
+    x.is_var = false
+}
+
+/// `floatBody`
+fn Floated.at_level(mut x: Floated, mut s: Store, level: FloatLevel) {
+    let stay = x.floats.staying(level)
+    x.e = s.mk_lets(stay, x.e)
+    x.is_var = false
+}
+
+/// `floatExpr` of a tick.
+fn Floated.ticked(mut x: Floated, mut s: Store, t: Tick) {
+    x.at_ceiling(mut s)
+    if !tickish_soft_scope(t) {
+        // `wrapTick`; nothing waits at a ceiling here.
+        for i in 0..x.floats.tops.len() { x.floats.tops[i] = s.tick_bind(mk_no_count(t), x.floats.tops[i]) }
+        for i in 0..x.floats.levels.len() {
+            for k in 0..x.floats.levels[i].binds.len() { x.floats.levels[i].binds[k] = s.tick_bind(mk_no_count(t), x.floats.levels[i].binds[k]) }
+        }
+    }
+    x.e = s.add_expr(.Tick { tick: t, e: x.e })
+    x.is_var = false
+}
+
+priv fn Store.tick_bind(mut s: Store, t: Tick, b: Bind) -> Bind {
+    let pairs = s.pairs_of(b)
+    for i in 0..pairs.len() { pairs[i].rhs = if s.expr_is_hnf(pairs[i].rhs) { s.tick_hnf_args(t, pairs[i].rhs) } else { s.mk_tick(t, pairs[i].rhs) } }
+    Bind { rec: b.rec, pairs: s.add_pairs(pairs) }
+}
+
+// ---- Environments ----
+
+/// `LevelEnv`
+@derive(Copy)
+struct LevelEnv {
+    /// `le_ctxt_lvl`
+    here: FloatLevel = FloatLevel {}
+    /// `le_join_ceil`
+    ceiling: FloatLevel = FloatLevel {}
+    /// `le_lvl_env`: places in `FloatOut.levels`, from 1 on
+    levels: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `le_subst`
+    subst: Subst = Subst {}
+    /// `le_env`: places in `FloatOut.ids`, from 1 on
+    ids: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// The last variable in `levels` that may still wait for its number: a place in `FloatOut.waiting`, from 1 on
+    waiting: u32 = 0
+}
+
+/// What a variable has become: an expression, and the variables in it.
+@derive(Copy)
+struct NewId { vars: Vars, e: Expr }
+
+/// A new variable whose number GHC takes when something looks at it, or at the levels of an environment that has it. `place`: the order of the
+/// bindings in the program. `before`: the one that waited before in the same environment.
+@derive(Copy)
+struct WaitingVar { v: Var, place: u32, before: u32, done: bool = false }
+
+/// The pass.
+struct FloatOut {
+    uniques: fhc.exact.Supply
+    /// `freeVars` of the expressions that were asked for them, by their ids
+    free: Map<u32, fhc.exact.DMap>
+    levels: Vec<FloatLevel>
+    ids: Vec<NewId>
+    waiting: Vec<WaitingVar>
+    places: u32
+    /// Where the bindings from the next lambda stay, if not at that lambda: at one directly around it.
+    outer: Option<FloatLevel>
+}
+
+/// `placeJoinCeiling`
+fn LevelEnv.place_ceiling(env: LevelEnv) -> LevelEnv {
+    let out = env
+    out.here = env.here.next_minor().as_ceiling()
+    out.ceiling = out.here
+    out
+}
+
+/// `addLvls`
+fn FloatOut.add_levels(mut z: FloatOut, mut s: Store, env: LevelEnv, level: FloatLevel, vs: [Var]) -> LevelEnv {
+    let out = env
+    z.levels.push(level)
+    let at = z.levels.len().to_u32()
+    for v in vs {
+        let u = s.unique(v)
+        out.levels = s.maps.insert(out.levels, u, at)
+    }
+    out
+}
+
+/// `lvlBndrs`
+fn FloatOut.lvl_bndrs(mut z: FloatOut, mut s: Store, env: LevelEnv, level: FloatLevel, vs: Vars) -> LevelEnv {
+    let all = s.vars_of(vs).to_vec()
+    let out = z.add_levels(mut s, env, level, all)
+    out.here = level
+    out.ceiling = level
+    out
+}
+
+/// `lvlLamBndrs`: the level is `here` of the result.
+fn FloatOut.lvl_lam_bndrs(mut z: FloatOut, mut s: Store, env: LevelEnv, level: FloatLevel, vs: Vars) -> LevelEnv {
+    let major = false
+    for i in 0..vs.len { if !s.is_one_shot_bndr(s.var_at(vs, i)) { major = true } }
+    z.lvl_bndrs(mut s, env, if major { level.next_major() } else { level.next_minor() }, vs)
+}
+
+/// `add_id`
+fn FloatOut.add_id(mut z: FloatOut, mut s: Store, env: LevelEnv, v: Var, new: Var) -> LevelEnv {
+    let out = env
+    let u = s.unique(v)
+    if s.is_ty_var(v) {
+        out.ids = s.maps.delete(env.ids, u)
+        return out
+    }
+    z.ids.push(NewId { vars: s.add_vars([new]), e: s.mk_var(new) })
+    out.ids = s.maps.insert(env.ids, u, z.ids.len().to_u32())
+    out
+}
+
+/// `substBndrsSL`
+fn FloatOut.subst_bndrs_sl(mut z: FloatOut, mut s: Store, rec: bool, env: LevelEnv, vs: Vars) -> (LevelEnv, Vars) {
+    let out = env
+    let new = vs
+    if rec {
+        let (subst, l) = s.subst_rec_bndrs(env.subst, s.vars_of(vs).to_vec())
+        out.subst = subst
+        new = s.add_vars(l)
+    } else {
+        let (subst, l) = s.subst_bndrs(env.subst, vs)
+        out.subst = subst
+        new = l
+    }
+    for i in 0..vs.len {
+        let (v, w) = (s.var_at(vs, i), s.var_at(new, i))
+        out = z.add_id(mut s, out, v, w)
+    }
+    (out, new)
+}
+
+/// `substAndLvlBndrs`
+fn FloatOut.subst_and_lvl(mut z: FloatOut, mut s: Store, rec: bool, env: LevelEnv, level: FloatLevel, vs: Vars) -> (LevelEnv, Vars) {
+    let (inner, new) = z.subst_bndrs_sl(mut s, rec, env, vs)
+    (z.lvl_bndrs(mut s, inner, level, new), new)
+}
+
+/// `extendCaseBndrEnv`, where the expression is a variable.
+fn FloatOut.extend_case_env(mut z: FloatOut, mut s: Store, env: LevelEnv, v: Var, scrut: Expr) -> LevelEnv {
+    let .Var { v: to } = s.expr(scrut) else { return env }
+    let out = env
+    out.subst = s.extend_subst_with_var(env.subst, v, to)
+    z.add_id(mut s, out, v, to)
+}
+
+/// `lookupVar`
+fn FloatOut.lookup_var(z: FloatOut, mut s: Store, env: LevelEnv, v: Var) -> Expr {
+    let at = s.maps.get(env.ids, s.unique(v))
+    if at == 0 { s.mk_var(v) } else { z.ids[at.to_u64() - 1].e }
+}
+
+// ---- Numbers ----
+
+/// `getUniquesM`: GHC splits the supply at once, and takes the numbers when something looks at them. Until the end of the pass the variables keep
+/// placeholders.
+fn FloatOut.get_uniques(mut z: FloatOut, mut s: Store, n: u64) -> Vec<u64> {
+    let (mine, rest) = s.uniques.split(z.uniques)
+    z.uniques = rest
+    let supply = mine
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(s.uniques.take_later(mut supply)) }
+    move out
+}
+
+priv fn Store.look_at_number(mut s: Store, v: Var) {
+    let u = s.unique(v)
+    if fhc.exact.is_later(u) { let _ = s.uniques.look(u) }
+}
+
+/// Somebody looks at the levels of an environment: the variables in it get their numbers, the oldest first.
+fn FloatOut.look_at_levels(mut z: FloatOut, mut s: Store, env: LevelEnv) {
+    let todo: Vec<Var> = []
+    let at = env.waiting
+    while at != 0 {
+        let w = z.waiting[at.to_u64() - 1]
+        if w.done { break }
+        z.waiting[at.to_u64() - 1].done = true
+        todo.push(w.v)
+        at = w.before
+    }
+    while todo.try_pop() is .Some(v) { s.look_at_number(v) }
+}
+
+fn FloatOut.wait(mut z: FloatOut, env: LevelEnv, vs: [Var], place: u32) -> LevelEnv {
+    let out = env
+    for v in vs {
+        z.waiting.push(WaitingVar { v, place, before: out.waiting })
+        out.waiting = z.waiting.len().to_u32()
+    }
+    out
+}
+
+/// The end of the pass: `floatTopBind` looks at the rest of the variables, in the order of the program, and all placeholders become numbers.
+fn FloatOut.give_numbers(z: FloatOut, mut s: Store, from: u64) {
+    let left: Vec<(u32, u64)> = []
+    for i in 0..z.waiting.len() { if !z.waiting[i].done { left.push((z.waiting[i].place, i)) } }
+    left.sort()
+    for (_, i) in left { s.look_at_number(z.waiting[i].v) }
+    for i in from..s.vars.len() {
+        let u = s.vars[i].unique
+        if !fhc.exact.is_later(u) { continue }
+        let real = s.uniques.look(u)
+        s.give_number(Var { id: i.to_u32() }, real)
+    }
+}
+
+// ---- Free variables ----
+
+priv fn Store.dset(mut s: Store, l: Vars) -> fhc.exact.DMap {
+    let out = fhc.exact.DMap {}
+    for i in 0..l.len {
+        let v = s.var_at(l, i)
+        let u = s.unique(v)
+        out = s.maps.dinsert(out, u, v.id)
+    }
+    out
+}
+
+/// `fvVarList` of several sets of free variables that GHC collects one after the other. Each list here is in the order of its own `fvVarList`: what
+/// was found last comes first.
+priv fn Store.listed_together(mut s: Store, lists: [Vars]) -> Vars {
+    let seen = fhc.exact.Map64 {}
+    let found: Vec<Var> = []
+    for l in lists {
+        for i in 0..l.len {
+            let v = s.var_at(l, l.len - 1 - i)
+            if s.in_set(seen, v) { continue }
+            seen = s.add_to_set(seen, v)
+            found.push(v)
+        }
+    }
+    found.reverse()
+    s.add_vars(found)
+}
+
+/// `delBinderFV`
+priv fn Store.without_binder(mut s: Store, v: Var, set: fhc.exact.DMap) -> fhc.exact.DMap {
+    let u = s.unique(v)
+    let rest = s.maps.ddelete(set, u)
+    let l = s.var_type_ty_co_vars_list(v)
+    let more = s.dset(l)
+    s.maps.dplus(rest, more)
+}
+
+/// `freeVars`: the free variables of an expression, those of the types of its binders included, in the order of GHC's sets.
+fn FloatOut.free_vars(mut z: FloatOut, mut s: Store, e: Expr) -> fhc.exact.DMap {
+    let .Var { v } = s.expr(e) else {
+        if z.free.get_cloned(e.id) is .Some(known) { return known }
+        let out = z.free_vars_of(mut s, e)
+        z.free.insert(e.id, out)
+        return out
+    }
+    if !s.is_local_var(v) { return fhc.exact.DMap {} }
+    let u = s.unique(v)
+    let one = s.maps.dinsert(fhc.exact.DMap {}, u, v.id)
+    let tys = s.dset(s.ty_co_vars_of_type_list(s.var_type(v)))
+    let mults = s.dset(s.ty_co_vars_of_type_list(s.var(v).mult))
+    s.maps.dplus(s.maps.dplus(one, tys), mults)
+}
+
+priv fn FloatOut.free_vars_of(mut z: FloatOut, mut s: Store, e: Expr) -> fhc.exact.DMap {
+    match s.expr(e) {
+        .Var { .. } | .Lit { .. } | .Missing => fhc.exact.DMap {}
+        .Lam { v, body } => {
+            let inside = z.free_vars(mut s, body)
+            let tys = s.dset(s.ty_co_vars_of_type_list(s.var_type(v)))
+            let rest = s.without_binder(v, inside)
+            s.maps.dplus(tys, rest)
+        }
+        .App { fun, arg } => {
+            let a = z.free_vars(mut s, fun)
+            let b = z.free_vars(mut s, arg)
+            s.maps.dplus(a, b)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let under = fhc.exact.DMap {}
+            for i in 0..alts.len {
+                let a = s.alts[(alts.from + i).to_u64()]
+                let one = z.free_vars(mut s, a.rhs)
+                for k in 0..a.vars.len { one = s.without_binder(s.var_at(a.vars, a.vars.len - 1 - k), one) }
+                under = if i == 0 { one } else { s.maps.dplus(under, one) }
+            }
+            let of_scrut = z.free_vars(mut s, scrut)
+            let of_alts = s.without_binder(binder, under)
+            let of_ty = s.dset(s.ty_co_vars_of_type_list(ty))
+            s.maps.dplus(s.maps.dplus(of_alts, of_scrut), of_ty)
+        }
+        .Let { bind, body } => {
+            let inside = z.free_vars(mut s, body)
+            z.free_vars_bind(mut s, bind, inside)
+        }
+        .Cast { e: inner, co } => {
+            let a = z.free_vars(mut s, inner)
+            let b = s.dset(s.ty_co_vars_of_co_list(co))
+            s.maps.dplus(a, b)
+        }
+        .Tick { e: inner, .. } => z.free_vars(mut s, inner)
+        .Type { ty } => s.dset(s.ty_co_vars_of_type_list(ty))
+        .Coercion { co } => s.dset(s.ty_co_vars_of_co_list(co))
+    }
+}
+
+/// `freeVarsBind`
+priv fn FloatOut.free_vars_bind(mut z: FloatOut, mut s: Store, b: Bind, body: fhc.exact.DMap) -> fhc.exact.DMap {
+    let pairs = s.pairs_of(b)
+    if !b.rec {
+        let rhs = z.free_vars(mut s, pairs[0].rhs)
+        let rest = s.without_binder(pairs[0].v, body)
+        let about = s.dset(s.bndr_rule_and_unfolding_vars_list(pairs[0].v))
+        return s.maps.dplus(s.maps.dplus(rhs, rest), about)
+    }
+    let all = body
+    let lists: Vec<Vars> = []
+    for i in 0..pairs.len() {
+        let one = z.free_vars(mut s, pairs[pairs.len() - 1 - i].rhs)
+        all = s.maps.dplus(one, all)
+        lists.push(s.bndr_rule_and_unfolding_vars_list(pairs[i].v))
+    }
+    let about = s.dset(s.listed_together(lists))
+    all = s.maps.dplus(all, about)
+    for i in 0..pairs.len() { all = s.without_binder(pairs[pairs.len() - 1 - i].v, all) }
+    all
+}
+
+// ---- Where something goes ----
+
+/// `maxFvLevel`, over the Ids or only the join points among them.
+fn FloatOut.max_level(mut z: FloatOut, mut s: Store, env: LevelEnv, vars: fhc.exact.Map64, only_joins: bool) -> FloatLevel {
+    let out = FloatLevel {}
+    let all: Vec<u32> = []
+    s.maps.values(vars, mut all)
+    for id in all {
+        let v = Var { id }
+        let at = s.maps.get(env.ids, s.unique(v))
+        if at == 0 {
+            out = z.max_out(mut s, env, v, only_joins, out)
+            continue
+        }
+        let new = z.ids[at.to_u64() - 1].vars
+        for i in 0..new.len { s.look_at_number(s.var_at(new, i)) }
+        for i in 0..new.len {
+            let w = s.var_at(new, new.len - 1 - i)
+            out = z.max_out(mut s, env, w, only_joins, out)
+        }
+    }
+    out
+}
+
+priv fn FloatOut.max_out(mut z: FloatOut, mut s: Store, env: LevelEnv, v: Var, only_joins: bool, so_far: FloatLevel) -> FloatLevel {
+    if !s.is_id(v) || only_joins && !s.is_join_id(v) { return so_far }
+    z.look_at_levels(mut s, env)
+    let at = s.maps.get(env.levels, s.unique(v))
+    if at == 0 { so_far } else { z.levels[at.to_u64() - 1].max(so_far) }
+}
+
+/// `destLevel`: the outermost level for something with these free variables. If it always fails, those in its type `ty` are enough.
+fn FloatOut.dest_level(mut z: FloatOut, mut s: Store, env: LevelEnv, vars: fhc.exact.DMap, ty: Option<Ty>, is_join: bool) -> FloatLevel {
+    let most = z.max_level(mut s, env, vars.map, false)
+    if most.is_top() { return FloatLevel {} }
+    if is_join { return if most.is_outside(env.ceiling) { env.ceiling } else { most } }
+    let .Some(result) = ty else { return most }
+    let in_type = s.ty_co_vars_of_type(result)
+    z.max_level(mut s, env, in_type, false)
+}
+
+/// `abstractVars`: the variables that something with these free variables needs as arguments at another level.
+fn FloatOut.abstract_vars(mut z: FloatOut, mut s: Store, env: LevelEnv, dest: FloatLevel, vars: fhc.exact.DMap) -> Vars {
+    if vars.is_empty() { return Vars {} }
+    // `substDVarSet`: GHC goes from the last variable to the first.
+    let entries = s.maps.dentries(vars)
+    let lists: Vec<Vars> = []
+    while entries.try_pop() is .Some((u, id)) {
+        let v = Var { id }
+        let l = if s.is_ty_var(v) {
+            let to = s.lookup_ty_var(env.subst, v)
+            s.ty_co_vars_of_type_list(if to.id == 0 { s.mk_ty_var_ty(v) } else { to })
+        } else if s.is_co_var(v) {
+            let to = s.lookup_co_var(env.subst, v)
+            s.ty_co_vars_of_co_list(if to.id == 0 { s.mk_co_var_co(v) } else { to })
+        } else if s.maps.get(env.subst.ids, u) == 0 { s.add_vars([v]) } else { s.expr_free_vars_list(s.lookup_id_subst(env.subst, v)) }
+        for i in 0..l.len { s.look_at_number(s.var_at(l, l.len - 1 - i)) }
+        lists.push(l)
+    }
+    let closed = s.close_over_kinds_list(s.listed_together(lists))
+    z.look_at_levels(mut s, env)
+    let tcvs: Vec<Var> = []
+    let ids: Vec<Var> = []
+    for i in 0..closed.len {
+        let v = s.var_at(closed, i)
+        let at = s.maps.get(env.levels, s.unique(v))
+        if at == 0 || !dest.is_outside(z.levels[at.to_u64() - 1]) { continue }
+        if s.is_ty_co_var(v) { tcvs.push(v) } else { ids.push(v) }
+    }
+    if tcvs.len() + ids.len() == 0 { return Vars {} }
+    // `sortQuantVars`
+    let sorted = s.vars_of(s.scoped_sort(s.add_vars(tcvs))).to_vec()
+    for v in ids { sorted.push(v) }
+    for i in 0..sorted.len() { if s.is_id(sorted[i]) { sorted[i] = s.set_id_info(sorted[i], IdInfo {}) } }
+    s.add_vars(sorted)
+}
+
+priv fn Store.count_ids(s: Store, vs: Vars) -> u32 {
+    let n = 0u32
+    for i in 0..vs.len { if s.is_id(s.var_at(vs, i)) { n += 1 } }
+    n
+}
+
+/// `annotateBotStr`
+priv fn Store.annotate_bot_str(mut s: Store, v: Var, more: u32, bot: Option<(u32, u32, u32)>) -> Var {
+    let .Some((arity, dmds, cpr)) = bot else { return v }
+    let info = s.id_info(v)
+    info.arity = arity + more
+    info.dmd_sig = s.prepend_args_dmd_sig(more, dmds)
+    info.cpr = s.prepend_args_cpr_sig(more, cpr)
+    s.set_id_info(v, info)
+}
+
+/// `notWorthFloating`, for an expression that would take `more` values as new arguments.
+priv fn Store.not_worth_floating(s: Store, e: Expr, more: u32) -> bool {
+    let n = more
+    let at = e
+    while true { match s.expr(at) {
+        .Var { .. } => return true
+        .Lit { lit } => return lit.is_trivial()
+        .Tick { tick, e: inner } => {
+            if tickish_is_code(tick) { return false }
+            at = inner
+        }
+        .Cast { e: inner, .. } => at = inner
+        .App { fun, arg } => {
+            at = fun
+            if !s.is_val_arg(arg) { continue }
+            if n == 0 || !s.is_trivial_arg(arg) { return false }
+            n -= 1
+        }
+        _ => return false
+    } }
+    false
+}
+
+/// `is_triv`
+priv fn Store.is_trivial_arg(s: Store, e: Expr) -> bool {
+    let at = e
+    while true { match s.expr(at) {
+        .Lit { .. } | .Var { .. } => return true
+        .Cast { e: inner, .. } => at = inner
+        .App { fun, arg } => {
+            if s.is_val_arg(arg) { return false }
+            at = fun
+        }
+        .Tick { tick, e: inner } => {
+            if tickish_is_code(tick) { return false }
+            at = inner
+        }
+        _ => return false
+    } }
+    false
+}
+
+// ---- New variables ----
+
+/// `cloneLetVars`
+fn FloatOut.clone_let_vars(mut z: FloatOut, mut s: Store, rec: bool, env: LevelEnv, dest: FloatLevel, vs: [Var], place: u32) -> (LevelEnv, Vec<Var>) {
+    let uniques = z.get_uniques(mut s, vs.len())
+    let zapped: Vec<Var> = []
+    for v in vs {
+        let w = s.zap_id_demand(v)
+        zapped.push(if dest.is_top() { s.zap_join_id(w) } else { w })
+    }
+    let out = env
+    let new: Vec<Var> = []
+    if rec {
+        let (subst, l) = s.clone_rec_id_bndrs(env.subst, zapped, uniques)
+        out.subst = subst
+        new = move l
+    } else {
+        for i in 0..zapped.len() {
+            let (subst, w) = s.clone_bndr(out.subst, zapped[i], uniques[i])
+            out.subst = subst
+            new.push(w)
+        }
+    }
+    out = z.wait(z.add_levels(mut s, out, dest, new), new, place)
+    for i in 0..vs.len() { out = z.add_id(mut s, out, vs[i], new[i]) }
+    (out, move new)
+}
+
+/// `newPolyBndrs`
+fn FloatOut.new_poly_bndrs(mut z: FloatOut, mut s: Store, dest: FloatLevel, env: LevelEnv, abs_vars: Vars, vs: [Var], place: u32) -> (LevelEnv, Vec<Var>) {
+    let uniques = z.get_uniques(mut s, vs.len())
+    let more = s.vars_of(abs_vars).to_vec()
+    let new: Vec<Var> = []
+    for i in 0..vs.len() {
+        let d = s.var(vs[i])
+        let ty = s.mk_lam_types(abs_vars, s.subst_ty(env.subst, d.ty))
+        let occ = std.text.from_utf8_lossy(s.names.text_of(s.names.names[d.name.id.to_u64()].occ))
+        let w = s.mk_sys_local("poly_$occ", uniques[i], d.mult, ty)
+        if !dest.is_top() && s.join_arity(vs[i]) is .Some(arity) { w = s.as_join_id(w, arity + abs_vars.len) }
+        new.push(s.transfer_poly_id_info(vs[i], more, w))
+    }
+    let out = z.wait(z.add_levels(mut s, env, dest, new), new, place)
+    for i in 0..vs.len() {
+        let e = s.mk_var_apps(s.mk_var(new[i]), abs_vars)
+        out.subst = s.extend_id_subst(out.subst, vs[i], e)
+        let vars = s.append_vars(s.add_vars([new[i]]), abs_vars)
+        z.ids.push(NewId { vars, e })
+        let u = s.unique(vs[i])
+        out.ids = s.maps.insert(out.ids, u, z.ids.len().to_u32())
+    }
+    (out, move new)
+}
+
+/// `newLvlVar`
+fn FloatOut.new_lvl_var(mut z: FloatOut, mut s: Store, rhs: Expr, is_static: bool) -> Var {
+    let unique = s.uniques.take(mut z.uniques)
+    let ty = s.expr_type(rhs)
+    if is_static { s.mk_exported_local_id(.Vanilla, s.mk_system_name(unique, .Var, s.intern("static_ptr")), ty) } else { s.mk_sys_local("lvl", unique, s.wired.many_ty, ty) }
+}
+
+// ---- Right sides ----
+
+/// A right side after `lvlFloatRhs`: its lambdas, the level of what is directly under them, and the rest.
+struct FloatedRhs { vars: Vars, level: FloatLevel, body: Floated }
+
+/// `lvlFloatRhs`. `join` is how many lambdas belong to a join point.
+fn FloatOut.lvl_float_rhs(
+    mut z: FloatOut, mut s: Store, abs_vars: Vars, dest: FloatLevel, env: LevelEnv, rec: bool, fails_always: bool, join: Option<u32>, rhs: Expr
+) -> FloatedRhs {
+    z.outer = .None
+    let (vars, body) = match join { .Some(n) => s.collect_n_binders(n, rhs), .None => s.collect_binders(rhs) }
+    let has_value = false
+    for v in vars { if s.is_id(v) { has_value = true } }
+    let old = s.add_vars(vars)
+    let (inner, new) = z.subst_bndrs_sl(mut s, false, env, old)
+    let all = s.append_vars(abs_vars, new)
+    let level = FloatLevel {}
+    if join is .Some {
+        // `lvlJoinBndrs`
+        level = if rec { dest.next_major() } else { dest.next_minor() }
+        inner = z.lvl_bndrs(mut s, inner, level, all)
+        // A join point that moves to the top is a function there: `floatExpr` then takes all lambdas together.
+        if dest.is_top() && s.expr(body) is .Lam { .. } { z.outer = .Some(level) }
+    } else {
+        inner = z.lvl_lam_bndrs(mut s, inner, dest, all)
+        level = inner.here
+        inner = inner.place_ceiling()
+    }
+    let made = if !fails_always && has_value { z.lvl_mfe(mut s, inner, true, body) } else { z.lvl_expr(mut s, inner, body) }
+    z.outer = .None
+    FloatedRhs { vars: all, level, body: move made }
+}
+
+/// `floatRhs`, for a variable that is a join point with so many arguments or isn't one.
+fn FloatedRhs.float(move r: FloatedRhs, mut s: Store, join: Option<u32>) -> Floated {
+    let FloatedRhs { vars, level, body } = move r
+    if join is .Some {
+        if vars.len > 0 {
+            body.at_level(mut s, level)
+            body.e = s.mk_lams(vars, body.e)
+        }
+        return move body
+    }
+    if vars.len > 0 {
+        body.at_level(mut s, level.as_ceiling())
+        body.e = s.mk_lams(vars, body.e)
+    }
+    body.at_ceiling(mut s)
+    move body
+}
+
+// ---- Expressions ----
+
+/// `lvlExpr`, then `floatExpr`.
+fn FloatOut.lvl_expr(mut z: FloatOut, mut s: Store, env: LevelEnv, e: Expr) -> Floated {
+    let outer = std.mem.replace(mut z.outer, .None)
+    match s.expr(e) {
+        .Type { ty } => {
+            let new = s.subst_ty(env.subst, ty)
+            Floated.of(s.add_expr(.Type { ty: new }))
+        }
+        .Coercion { co } => {
+            let new = s.subst_co(env.subst, co)
+            Floated.of(s.add_expr(.Coercion { co: new }))
+        }
+        .Var { v } => {
+            let new = z.lookup_var(mut s, env, v)
+            Floated { floats: FloatBinds.none(), e: new, is_var: s.expr(new) is .Var { .. } }
+        }
+        .Lit { .. } | .Missing => Floated.of(e)
+        .Cast { e: inner, co } => {
+            let x = z.lvl_expr(mut s, env.place_ceiling(), inner)
+            let new = s.subst_co(env.subst, co)
+            x.at_ceiling(mut s)
+            x.e = s.add_expr(.Cast { e: x.e, co: new })
+            x.is_var = false
+            move x
+        }
+        .Tick { tick, e: inner } => {
+            let x = z.lvl_expr(mut s, env.place_ceiling(), inner)
+            x.ticked(mut s, tick)
+            move x
+        }
+        .App { .. } => z.lvl_app(mut s, env, e)
+        .Lam { .. } => {
+            let (vars, body) = s.collect_binders(e)
+            let old = s.add_vars(vars)
+            let (inner, new) = z.subst_bndrs_sl(mut s, false, env, old)
+            inner = z.lvl_lam_bndrs(mut s, inner, env.here, new)
+            let level = outer ?? inner.here
+            let x = z.lvl_mfe(mut s, inner.place_ceiling(), true, body)
+            x.at_level(mut s, level.as_ceiling())
+            x.e = s.mk_lams(new, x.e)
+            move x
+        }
+        .Let { bind, body } => {
+            let (b, inner) = z.lvl_bind(mut s, env, bind)
+            let x = z.lvl_expr(mut s, inner, body)
+            let FloatedLet { floats, binds, moves, level } = move b
+            let out = move floats
+            if moves { for one in binds { out.add(level, one) } } else { x.at_level(mut s, level) }
+            let Floated { floats: more, e: new, .. } = move x
+            out.plus(move more)
+            Floated { floats: move out, e: if moves { new } else { s.mk_lets(binds, new) }, is_var: false }
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let all = s.alts_of(alts)
+            z.lvl_case(mut s, env, scrut, binder, ty, all)
+        }
+    }
+}
+
+/// `lvlCase`: none moves, because of `floatTopLvlOnly`.
+priv fn FloatOut.lvl_case(mut z: FloatOut, mut s: Store, env: LevelEnv, scrut: Expr, binder: Var, ty: Ty, alts: [Alt]) -> Floated {
+    let of_scrut = z.lvl_mfe(mut s, env.place_ceiling(), true, scrut)
+    let level = env.here.next_minor()
+    let old = s.add_vars([binder])
+    let (under, new_binder) = z.subst_and_lvl(mut s, false, env, level, old)
+    if of_scrut.is_var { under = z.extend_case_env(mut s, under, binder, of_scrut.e) }
+    of_scrut.at_ceiling(mut s)
+    let out = FloatBinds.none()
+    let made: Vec<Alt> = []
+    for a in alts {
+        let (inner, vars) = z.subst_and_lvl(mut s, false, under, level, a.vars)
+        let x = z.lvl_mfe(mut s, inner, true, a.rhs)
+        x.at_level(mut s, level)
+        let Floated { floats, e: rhs, .. } = move x
+        made.push(Alt { con: a.con, vars, rhs })
+        out.plus(move floats)
+    }
+    let Floated { floats, e: new_scrut, .. } = move of_scrut
+    out.plus(move floats)
+    let new_ty = s.subst_ty(env.subst, ty)
+    Floated { floats: move out, e: s.add_expr(.Case { scrut: new_scrut, binder: s.var_at(new_binder, 0), ty: new_ty, alts: s.add_alts(made) }), is_var: false }
+}
+
+/// `lvlApp`. Calls with more arguments than the function takes don't move by themselves (`floatOverSat` is off).
+priv fn FloatOut.lvl_app(mut z: FloatOut, mut s: Store, env: LevelEnv, e: Expr) -> Floated {
+    let (fun, args) = s.collect_args(e)
+    let parts: Vec<Floated> = []
+    let of_fun = if s.expr(fun) is .Var { v } {
+        let runs = s.unique(v) == fhc.exact.builtin.RUN_RW_KEY
+        for a in args { parts.push(if runs { z.lvl_expr(mut s, env, a) } else { z.lvl_mfe(mut s, env, false, a) }) }
+        Floated.of(z.lookup_var(mut s, env, v))
+    } else {
+        for a in args { parts.push(z.lvl_mfe(mut s, env.place_ceiling(), false, a)) }
+        z.lvl_expr(mut s, env.place_ceiling(), fun)
+    }
+    of_fun.at_ceiling(mut s)
+    let Floated { floats: out, e: at, .. } = move of_fun
+    for x in move parts {
+        let one = move x
+        one.at_ceiling(mut s)
+        let Floated { floats, e: arg, .. } = move one
+        out.plus(move floats)
+        at = s.mk_app(at, arg)
+    }
+    Floated { floats: move out, e: at, is_var: false }
+}
+
+/// `lvlMFE`, then `floatExpr`: an expression that may move to the top as a whole. `strict`: it is evaluated right away where it is.
+fn FloatOut.lvl_mfe(mut z: FloatOut, mut s: Store, env: LevelEnv, strict: bool, e: Expr) -> Floated {
+    match s.expr(e) {
+        .Type { .. } => return z.lvl_expr(mut s, env, e)
+        .Tick { tick, e: inner } => {
+            let x = z.lvl_mfe(mut s, env, strict, inner)
+            x.ticked(mut s, tick)
+            return move x
+        }
+        .Cast { e: inner, co } => {
+            let x = z.lvl_mfe(mut s, env, strict, inner)
+            let new = s.subst_co(env.subst, co)
+            x.at_ceiling(mut s)
+            x.e = s.add_expr(.Cast { e: x.e, co: new })
+            x.is_var = false
+            return move x
+        }
+        .Case { .. } => if strict { return z.lvl_expr(mut s, env, e) }
+        _ => {}
+    }
+    let vars = z.free_vars(mut s, e)
+    let bot = s.expr_bot_strictness(e)
+    let result: Option<Ty> = if bot is .Some { .Some(s.expr_type(e)) } else { .None }
+    let dest = z.dest_level(mut s, env, vars, result, false)
+    // `hasFreeJoin`
+    if !dest.is_top() || !z.max_level(mut s, env, vars.map, true).is_top() { return z.lvl_expr(mut s, env, e) }
+    let ty = s.expr_type(e)
+    if !s.type_has_fixed_runtime_rep(ty) { return z.lvl_expr(mut s, env, e) }
+    let abs_vars = z.abstract_vars(mut s, env, dest, vars)
+    let more = s.count_ids(abs_vars)
+    let is_static = !(s.collect_make_static_args(e) is .None)
+    let escapes = dest.major < env.here.major
+    if s.not_worth_floating(e, more) || !(escapes && more == 0 || !strict || s.expr_is_hnf(e) || bot is .Some && escapes || is_static) { return z.lvl_expr(mut s, env, e) }
+    let inner = z.lvl_lam_bndrs(mut s, env, dest, abs_vars)
+    if more > 0 || s.expr_is_top_level_bindable(e, ty) {
+        let made = z.lvl_float_rhs(mut s, abs_vars, dest, inner, false, bot is .Some, .None, e)
+        let x = made.float(mut s, .None)
+        let new = z.new_lvl_var(mut s, x.e, is_static)
+        let v = s.annotate_bot_str(new, more, bot)
+        let b = s.non_rec(v, x.e)
+        x.floats.add(dest, b)
+        x.e = s.mk_var_apps(s.mk_var(v), abs_vars)
+        x.is_var = false
+        return move x
+    }
+    if !escapes || s.expr_ok_for_speculation(e) { return z.lvl_expr(mut s, env, e) }
+    let .Some(box) = s.boxing_info(ty) else { return z.lvl_expr(mut s, env, e) }
+    if box.con.id == 0 { return z.lvl_expr(mut s, env, e) }
+    // An unlifted value that takes work: the top level has it in a box.
+    let full = s.mk_template_local(1, s.wired.many_ty, box.ty)
+    let bare = s.mk_template_local(2, s.wired.many_ty, ty)
+    let x = z.lvl_expr(mut s, inner, e)
+    x.at_ceiling(mut s)
+    let boxed = s.mk_app(s.mk_ty_apps(s.mk_var(s.data_con_work_id(box.con)), box.args), s.mk_var(bare))
+    let default_ = s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: boxed }])
+    x.e = s.add_expr(.Case { scrut: x.e, binder: bare, ty: box.ty, alts: default_ })
+    if abs_vars.len > 0 {
+        x.at_level(mut s, inner.here.as_ceiling())
+        x.e = s.mk_lams(abs_vars, x.e)
+    }
+    let v = z.new_lvl_var(mut s, x.e, is_static)
+    let b = s.non_rec(v, x.e)
+    x.floats.add(dest, b)
+    let open = s.add_alts([Alt { con: .Data { con: box.con }, vars: s.add_vars([bare]), rhs: s.mk_var(bare) }])
+    x.e = s.add_expr(.Case { scrut: s.mk_var_apps(s.mk_var(v), abs_vars), binder: full, ty, alts: open })
+    x.is_var = false
+    move x
+}
+
+// ---- Bindings ----
+
+/// A local binding after `lvlBind` and `floatBind`. If it `moves`, `level` is where it goes, otherwise the level of its variables.
+struct FloatedLet { floats: FloatBinds, binds: Vec<Bind>, moves: bool, level: FloatLevel }
+
+/// `lvlBind`
+fn FloatOut.lvl_bind(mut z: FloatOut, mut s: Store, env: LevelEnv, b: Bind) -> (FloatedLet, LevelEnv) {
+    z.places += 1
+    let place = z.places
+    let pairs = s.pairs_of(b)
+    if b.rec { return z.lvl_rec(mut s, env, pairs, place) }
+    let Pair { v, rhs } = pairs[0]
+    let join = s.join_arity(v)
+    let ty = s.var_type(v)
+    let bot: Option<(u32, u32, u32)> = .None
+    let vars = fhc.exact.DMap {}
+    let dest = env.here
+    let moves = false
+    if s.is_id(v) && !s.is_co_var(v) {
+        bot = s.expr_bot_strictness(rhs)
+        let of_rhs = z.free_vars(mut s, rhs)
+        let about = s.dset(s.id_free_vars_list(v))
+        vars = s.maps.dplus(of_rhs, about)
+        let result: Option<Ty> = if bot is .Some { .Some(ty) } else { .None }
+        dest = z.dest_level(mut s, env, vars, result, join is .Some)
+        // `profitableFloat`
+        moves = if dest.is_top() { s.expr_is_top_level_bindable(rhs, ty) } else { dest.major < env.here.major }
+    }
+    if !moves {
+        let made = z.lvl_float_rhs(mut s, Vars {}, env.here, env, false, bot is .Some, join, rhs)
+        let level = env.here.next_minor()
+        let old = s.add_vars([v])
+        let (inner, new) = z.subst_and_lvl(mut s, false, env, level, old)
+        let w = s.var_at(new, 0)
+        let arity = s.join_arity(w)
+        let Floated { floats, e, .. } = made.float(mut s, arity)
+        return (FloatedLet { floats: move floats, binds: [s.non_rec(w, e)], moves: false, level }, inner)
+    }
+    let abs_vars = z.abstract_vars(mut s, env, dest, vars)
+    let made = z.lvl_float_rhs(mut s, abs_vars, dest, env, false, bot is .Some, join, rhs)
+    let (inner, new) = if abs_vars.len == 0 { z.clone_let_vars(mut s, false, env, dest, [v], place) } else { z.new_poly_bndrs(mut s, dest, env, abs_vars, [v], place) }
+    // GHC's pattern `(env', [bndr'])` looks at the list, and so at the number.
+    s.look_at_number(new[0])
+    let w = s.annotate_bot_str(new[0], s.count_ids(abs_vars), bot)
+    let arity = s.join_arity(w)
+    let Floated { floats, e, .. } = made.float(mut s, arity)
+    (FloatedLet { floats: move floats, binds: [s.non_rec(w, e)], moves: true, level: dest }, inner)
+}
+
+/// `lvlBind` and `floatBind` for a recursive group. It moves only to the top level, and then all its free Ids are there already: its new arguments are
+/// types.
+priv fn FloatOut.lvl_rec(mut z: FloatOut, mut s: Store, env: LevelEnv, pairs: [Pair], place: u32) -> (FloatedLet, LevelEnv) {
+    let vs = [ p.v for p in pairs ]
+    let vars = fhc.exact.DMap {}
+    let lists: Vec<Vars> = []
+    for i in 0..pairs.len() {
+        let one = z.free_vars(mut s, pairs[i].rhs)
+        vars = if i == 0 { one } else { s.maps.dplus(vars, one) }
+        lists.push(s.id_free_vars_list(vs[i]))
+    }
+    let about = s.dset(s.listed_together(lists))
+    vars = s.maps.dplus(vars, about)
+    for v in vs {
+        let u = s.unique(v)
+        vars = s.maps.ddelete(vars, u)
+    }
+    let is_join = s.is_join_id(vs[0])
+    let dest = z.dest_level(mut s, env, vars, .None, is_join)
+    let moves = dest.is_top()
+    if moves { for v in vs { if s.might_be_unlifted_type(s.var_type(v)) { moves = false } } }
+    if moves {
+        let abs_vars = z.abstract_vars(mut s, env, dest, vars)
+        let zap = dest.is_outside(env.ceiling)
+        let (inner, new) = if abs_vars.len == 0 { z.clone_let_vars(mut s, true, env, dest, vs, place) } else { z.new_poly_bndrs(mut s, dest, env, abs_vars, vs, place) }
+        let out: Vec<Pair> = []
+        for i in 0..pairs.len() {
+            let join: Option<u32> = if zap { .None } else { s.join_arity(vs[i]) }
+            let made = z.lvl_float_rhs(mut s, abs_vars, dest, inner, true, false, join, pairs[i].rhs)
+            let arity = s.join_arity(new[i])
+            let x = made.float(mut s, arity)
+            // `addTopFloatPairs`
+            for b in x.floats.tops { out.append_move(s.pairs_of(b)) }
+            out.push(Pair { v: new[i], rhs: x.e })
+        }
+        return (FloatedLet { floats: FloatBinds.none(), binds: [s.rec(out)], moves: true, level: dest }, inner)
+    }
+    let level = env.here.next_minor()
+    let old = s.add_vars(vs)
+    let (inner, new) = z.subst_and_lvl(mut s, true, env, level, old)
+    let floats = FloatBinds.none()
+    let binds: Vec<Bind> = []
+    let joins: Vec<Pair> = []
+    let others: Vec<Pair> = []
+    for i in 0..pairs.len() {
+        let join = s.join_arity(vs[i])
+        let made = z.lvl_float_rhs(mut s, Vars {}, inner.here, inner, true, false, join, pairs[i].rhs)
+        let w = s.var_at(new, i.to_u32())
+        let arity = s.join_arity(w)
+        let x = made.float(mut s, arity)
+        // `splitRecFloats`: unlifted ones stay outside of the group.
+        let own: Vec<Pair> = []
+        for b in x.floats.staying(level) {
+            let l = s.pairs_of(b)
+            if !b.rec && s.is_unlifted_type(s.var_type(l[0].v)) && !s.is_join_id(l[0].v) { binds.push(b) } else {
+                l.append_move(move own)
+                own = move l
+            }
+        }
+        let Floated { floats: rest, e, .. } = move x
+        floats.plus(move rest)
+        own.insert(0, Pair { v: w, rhs: e }) catch { _ => {} }
+        for p in own { if s.is_join_id(p.v) { joins.push(p) } else { others.push(p) } }
+    }
+    if others.len() > 0 { binds.push(s.rec(others)) }
+    if joins.len() > 0 { binds.push(s.rec(joins)) }
+    (FloatedLet { floats: move floats, binds: move binds, moves: false, level }, inner)
+}
+
+/// `floatOutwards`: `lvlTopBind` and `floatTopBind` for each top-level binding.
+pub fn Store.float_outwards(mut s: Store, mut g: ModGuts) {
+    let from = s.vars.len()
+    let scope = fhc.exact.Map64 {}
+    for b in g.binds { for v in s.bind_vars(b) { scope = s.add_to_set(scope, v) } }
+    let env = LevelEnv { subst: Subst { in_scope: Scope.of(scope) } }
+    let z = FloatOut { uniques: s.uniques.supply('s'), free: Map.new(), levels: [], ids: [], waiting: [], places: 0, outer: .None }
+    let out: Vec<Bind> = []
+    for b in g.binds {
+        let group: Vec<Pair> = []
+        for p in s.pairs_of(b) {
+            let fails_always = s.is_dead_end_id(p.v)
+            let made = z.lvl_float_rhs(mut s, Vars {}, FloatLevel {}, env, b.rec, fails_always, .None, p.rhs)
+            let x = made.float(mut s, .None)
+            if !b.rec {
+                out.append_cloned(x.floats.tops)
+                out.push(s.non_rec(p.v, x.e))
+                continue
+            }
+            for t in x.floats.tops { group.append_move(s.pairs_of(t)) }
+            group.push(Pair { v: p.v, rhs: x.e })
+        }
+        if b.rec { out.push(s.rec(group)) }
+    }
+    g.binds = move out
+    z.give_numbers(mut s, from)
+}
+
+// ---- Static forms ----
+
+/// `makeStatic` applied to its arguments: the type, the place in the source, and the expression.
+@derive(Copy)
+pub struct StaticForm { pub ty: Ty, pub place: Expr, pub e: Expr }
+
+/// `collectMakeStaticArgs`
+pub fn Store.collect_make_static_args(s: Store, e: Expr) -> Option<StaticForm> {
+    let args: Vec<Expr> = []
+    let at = e
+    while true { match s.expr(at) {
+        .App { fun, arg } => {
+            args.push(arg)
+            at = fun
+        }
+        .Tick { e: inner, .. } => at = inner
+        _ => break
+    } }
+    if args.len() != 3 { return .None }
+    match (s.expr(at), s.expr(args[2])) {
+        (.Var { v }, .Type { ty }) => if s.unique(v) == fhc.exact.builtin.MAKE_STATIC_KEY { .Some(StaticForm { ty, place: args[1], e: args[0] }) } else { .None }
+        _ => .None
+    }
+}

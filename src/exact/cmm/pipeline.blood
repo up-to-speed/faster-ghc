@@ -1,0 +1,127 @@
+/// Runs all passes: from the Cmm of a top-level binding to the raw Cmm the native code generator gets.
+///
+/// Ported from GHC.Cmm.Pipeline and `cmmToRawCmm` in GHC.Cmm.Info. At `-O0` common block elimination, sinking and the
+/// second round of control flow optimisation are off, and so is splitting at proc points with the native code generator.
+namespace fhc.exact.cmm
+
+/// The passes, with the state they keep for a whole module.
+///
+///     let passes = fhc.exact.cmm.Passes.new(module_, false)
+///     // for each group, in order:
+///     passes.run(mut names, mut labels, mut uniques, mut group)
+pub struct Passes {
+    pub srts: Srts
+    priv flow: Flow
+    priv switches: Switches
+    priv layout: Layout
+    priv data: Vec<Decl>
+    priv procs: Vec<Decl>
+    priv out: Vec<Decl>
+}
+
+/// `module_` is an index into `Names.modules`; `external` is `-fexternal-dynamic-refs`, which `-dynamic` turns on.
+pub fn Passes.new(module_: u32, external: bool) -> Passes {
+    Passes {
+        srts: Srts.new(module_, external), flow: Flow.new(), switches: Switches.new(), layout: Layout.new(), data: [], procs: []
+        out: []
+    }
+}
+
+/// `cmmPipeline` and `cmmToRawCmm` for one group: replaces its declarations.
+pub fn Passes.run(mut p: Passes, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group) {
+    p.out.clear()
+    p.pipeline(mut names, mut labels, mut uniques, mut g, 0, g.decls.len())
+    p.finish(mut labels, mut uniques, mut g)
+}
+
+/// The same for a `.cmm` file, whose declarations GHC takes one at a time, each with an empty `ModuleSRTInfo`.
+pub fn Passes.run_file(mut p: Passes, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group) {
+    p.out.clear()
+    for i in 0..g.decls.len() {
+        p.srts = Srts.new(p.srts.module_, p.srts.external)
+        p.pipeline(mut names, mut labels, mut uniques, mut g, i, i + 1)
+    }
+    p.finish(mut labels, mut uniques, mut g)
+}
+
+/// `cmmPipeline` for the declarations `from` up to `to`. Appends the result to `out`.
+priv fn Passes.pipeline(mut p: Passes, mut names: fhc.exact.Names, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group, from: u64, to: u64) {
+    p.data.clear()
+    p.procs.clear()
+    p.srts.start_group()
+    for i in from..to {
+        let d = g.decls[i]
+        match d {
+            .Data { statics, .. } => {
+                p.srts.add_data(mut labels, g, statics)
+                p.data.push(d)
+            }
+            .Proc { .. } => p.cps_top(mut labels, mut uniques, mut g, d)
+            .RawProc { .. } => p.data.push(d)
+        }
+    }
+    if to == g.decls.len() { for i in g.last_looks.from..g.last_looks.from + g.last_looks.len { let _ = uniques.look(g.looks[i.to_u64()]) } }
+    labels.settle(uniques)
+    let caffy = p.srts.build(mut names, mut labels, mut uniques, mut g, mut p.out)
+    for d in p.data {
+        let raw = raw_closure(mut g, d, caffy)
+        p.out.push(raw)
+    }
+    for d in p.procs {
+        if d is .Proc { infos, graph, .. } {
+            let closure = p.srts.closure_of(mut labels, mut g, infos, graph.entry, caffy)
+            p.out.push(d)
+            if closure is .Some(c) { p.out.push(c) }
+        }
+    }
+}
+
+/// `cpsTop` for a procedure.
+priv fn Passes.cps_top(mut p: Passes, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group, decl: Decl) {
+    if decl is .Proc { infos, arg_space, do_layout, label, live, graph } {
+        p.flow.load(mut g, mut uniques, graph, infos)
+        p.flow.cfg_opts(mut g, mut uniques)
+        p.switches.implement(mut p.flow, mut g, labels, mut uniques)
+        p.flow.look_at_entry(g, mut uniques)
+        p.flow.refresh(g)
+        p.layout.find_proc_points(p.flow)
+        if do_layout { p.layout.run(mut p.flow, mut g, labels, mut uniques, arg_space) }
+        p.flow.remove_unreachable(g)
+
+        let first_info = g.infos.len().to_u32()
+        let first_block = g.blocks.len().to_u32()
+        for b in 1..p.flow.len() {
+            if p.flow.gone[b] { continue }
+            let id = p.flow.id(b.to_u32())
+            let table = p.flow.table[b]
+            if table.label.id == 0 && b.to_u32() != p.flow.entry && p.layout.is_proc_point(b.to_u32()) {
+                // `attachContInfoTables`; the layout comes next.
+                table = InfoTable { label: labels.info_table_of(id), rep: 0 }
+            }
+            if table.label.id != 0 {
+                // `setInfoTableStackMap`
+                if do_layout && g.reps[table.rep.to_u64()] is .Stack { .. } {
+                    let live_words = p.layout.stack_liveness(mut g, b.to_u32())
+                    g.reps.push(.Stack { live: live_words })
+                    table.rep = (g.reps.len() - 1).to_u32()
+                }
+                g.infos.push(ProcInfo { block: id, table })
+            }
+            let last = p.flow.with_ids(mut g, p.flow.last[b])
+            g.blocks.push(Block { id, middle: p.flow.middle[b], last })
+        }
+        let new_infos = fhc.exact.List { from: first_info, len: g.infos.len().to_u32() - first_info }
+        let blocks = fhc.exact.List { from: first_block, len: g.blocks.len().to_u32() - first_block }
+        p.srts.add_proc(mut labels, p.flow, g, p.layout, label, new_infos)
+        let new_graph = Graph { entry: p.flow.id(p.flow.entry), blocks }
+        p.procs.push(.Proc { infos: new_infos, arg_space, do_layout, label, live, graph: new_graph })
+    }
+}
+
+/// `cmmToRawCmm` for the declarations in `out`, which become the group's.
+priv fn Passes.finish(mut p: Passes, mut labels: Labels, mut uniques: fhc.exact.Uniques, mut g: Group) {
+    let supply = uniques.supply('i')
+    g.decls.clear()
+    for d in p.out { mk_info_table(mut g, mut labels, mut uniques, mut supply, d) }
+    g.settle(mut uniques)
+}

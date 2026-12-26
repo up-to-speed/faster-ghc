@@ -1,0 +1,483 @@
+/// Primitive operations on arrays, memory and references.
+///
+/// Ported from the second half of GHC.StgToCmm.Prim, with the address arithmetic of GHC.Cmm.Utils. All kinds of arrays have their
+/// size in the second word.
+namespace fhc.exact.stgcmm
+
+// ---- Addresses ----
+
+/// `cmmIndexExpr`: the address of an element of an array whose elements are `width` wide.
+fn Gen.index_expr(mut c: Gen, width: fhc.exact.cmm.Width, base: u32, index: u32) -> u32 {
+    if c.g.at(index) is .Lit { lit: .Int { value, .. } } { return c.offset(base, times(value.to_i64(), width.bytes().to_i64())) }
+    let w = c.g.expr_width(c.labels, index)
+    let bytes = c.g.op2(.Shl { w }, index, c.word(width.log().to_i64()))
+    c.offset_expr(base, bytes)
+}
+
+/// GHC's `Int` wraps.
+@overflow(wrap)
+fn times(a: i64, b: i64) -> i64 { a * b }
+
+/// `cmmOffsetExpr`
+fn Gen.offset_expr(mut c: Gen, base: u32, by: u32) -> u32 {
+    if c.g.at(by) is .Lit { lit: .Int { value, .. } } { return c.offset(base, value.to_i64()) }
+    let w = c.g.expr_width(c.labels, base)
+    c.g.op2(.Add { w }, base, by)
+}
+
+/// `cmmOffsetExprW`
+fn Gen.offset_expr_words(mut c: Gen, base: u32, by: u32) -> u32 { c.index_expr(.W64, base, by) }
+
+/// `cmmIndexOffExpr`: `header` bytes after `base` the elements start.
+fn Gen.index_off_expr(mut c: Gen, header: i64, width: fhc.exact.cmm.Width, base: u32, index: u32) -> u32 {
+    c.index_expr(width, c.offset(base, header), index)
+}
+
+/// `ptrArraySize`, `smallPtrArraySize`, `byteArraySize`
+fn Gen.array_size(mut c: Gen, array: u32) -> u32 { c.load(c.offset(array, 8), fhc.exact.cmm.b_word()) }
+
+/// `assignTempE`
+fn Gen.assign_temp_e(mut c: Gen, e: u32) -> u32 { c.local(c.assign_temp(e)) }
+
+/// The address of something in a byte array, in a register.
+fn Gen.byte_array_ptr(mut c: Gen, array: u32, offset: u32) -> u32 { c.assign_temp_e(c.offset_expr(c.offset(array, ARR_WORDS_HEADER), offset)) }
+
+/// `alignmentFromTypes`
+fn alignment(ty: fhc.exact.cmm.Type, index: fhc.exact.cmm.Type) -> fhc.exact.cmm.Align {
+    if ty.whole_width().bits() <= index.whole_width().bits() { .Natural } else { .Unaligned }
+}
+
+/// `cmmExprAlignment`: what is known about the alignment of an offset, in bytes.
+fn Gen.alignment_of(c: Gen, offset: u32) -> u32 {
+    if c.g.at(offset) is .Lit { lit: .Int { value, .. } } {
+        return match value.lo & 7 {
+            0 => 8
+            4 => 4
+            2 => 2
+            _ => 1
+        }
+    }
+    1
+}
+
+// ---- Reading and writing ----
+
+/// `doIndexOffAddrOp`
+fn Gen.do_index_off_addr(mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, ty: fhc.exact.cmm.Type, res: fhc.exact.List, args: [u32]) {
+    c.indexed_read(.Natural, 0, cast, ty, res, args[0], ty, args[1])
+}
+
+/// `doIndexByteArrayOp`
+fn Gen.do_index_byte_array(mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, ty: fhc.exact.cmm.Type, res: fhc.exact.List, args: [u32]) {
+    c.check_byte_array_bounds(args[1], args[0], ty, ty)
+    c.indexed_read(.Natural, ARR_WORDS_HEADER, cast, ty, res, args[0], ty, args[1])
+}
+
+/// `doIndexByteArrayOpAs`
+fn Gen.do_index_byte_array_as(
+    mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, ty: fhc.exact.cmm.Type, index: fhc.exact.cmm.Type, res: fhc.exact.List, args: [u32]
+) {
+    c.check_byte_array_bounds(args[1], args[0], index, ty)
+    c.indexed_read(alignment(ty, index), ARR_WORDS_HEADER, cast, ty, res, args[0], index, args[1])
+}
+
+/// `mkBasicIndexedRead` without a barrier
+fn Gen.indexed_read(
+    mut c: Gen, align: fhc.exact.cmm.Align, header: i64, cast: Option<fhc.exact.cmm.MachOp>, ty: fhc.exact.cmm.Type, res: fhc.exact.List, base: u32
+    index_ty: fhc.exact.cmm.Type, index: u32
+) {
+    let addr = c.index_off_expr(header, index_ty.whole_width(), base, index)
+    let value = c.g.expr(.Load { addr, type_: ty, align })
+    if cast is .Some(op) { value = c.g.op1(op, value) }
+    c.set(res, value)
+}
+
+/// `doReadPtrArrayOp`, `doReadSmallPtrArrayOp`
+fn Gen.do_read_ptr_array(mut c: Gen, res: fhc.exact.List, small: bool, args: [u32]) {
+    c.check_ptr_array_bounds(args[1], args[0])
+    // `mkBasicIndexedRead` with a barrier
+    let addr = c.index_off_expr(if small { SMALL_ARR_PTRS_HEADER } else { ARR_PTRS_HEADER }, .W64, args[0], args[1])
+    let regs = c.local_list([c.temp(fhc.exact.cmm.gc_word())])
+    c.emit_prim_call(regs, .AtomicRead { w: .W64, order: .Acquire }, [addr])
+    c.set(res, c.nth(regs, 0))
+}
+
+/// `doWriteOffAddrOp`
+fn Gen.do_write_off_addr(mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, index_ty: fhc.exact.cmm.Type, args: [u32]) {
+    let value = c.maybe_cast(cast, args[2])
+    c.indexed_write(0, args[0], index_ty, args[1], value)
+}
+
+/// `doWriteByteArrayOp`
+fn Gen.do_write_byte_array(mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, index_ty: fhc.exact.cmm.Type, args: [u32]) {
+    let value = c.maybe_cast(cast, args[2])
+    c.check_byte_array_bounds(args[1], args[0], index_ty, c.g.expr_type(c.labels, value))
+    c.indexed_write(ARR_WORDS_HEADER, args[0], index_ty, args[1], value)
+}
+
+fn Gen.maybe_cast(mut c: Gen, cast: Option<fhc.exact.cmm.MachOp>, value: u32) -> u32 { if cast is .Some(op) { c.g.op1(op, value) } else { value } }
+
+/// `mkBasicIndexedWrite` without a barrier
+fn Gen.indexed_write(mut c: Gen, header: i64, base: u32, index_ty: fhc.exact.cmm.Type, index: u32, value: u32) {
+    let align = alignment(c.g.expr_type(c.labels, value), index_ty)
+    let addr = c.index_off_expr(header, index_ty.whole_width(), base, index)
+    c.emit_node(.Store { addr, value, align })
+}
+
+/// `mkBasicIndexedWrite` with a barrier, for pointers
+fn Gen.pointer_write(mut c: Gen, header: i64, base: u32, index: u32, value: u32) {
+    let addr = c.index_off_expr(header, .W64, base, index)
+    c.emit_prim_call(fhc.exact.List {}, .AtomicWrite { w: .W64, order: .Release }, [addr, value])
+}
+
+/// `doWritePtrArrayOp`
+fn Gen.do_write_ptr_array(mut c: Gen, args: [u32]) {
+    let (array, index, value) = (args[0], args[1], args[2])
+    c.check_ptr_array_bounds(index, array)
+    let before = c.start()
+    let old = c.load(c.index_off_expr(ARR_PTRS_HEADER, .W64, array, index), c.g.expr_type(c.labels, value))
+    c.emit_upd_rem_set_push(old)
+    let push = c.finish(before)
+    c.when_upd_rem_set_enabled(push)
+    c.pointer_write(ARR_PTRS_HEADER, array, index, value)
+    c.set_info(array, "stg_MUT_ARR_PTRS_DIRTY")
+    let cards = c.offset_expr_words(c.offset(array, ARR_PTRS_HEADER), c.array_size(array))
+    let card = c.offset_expr(cards, c.card(index))
+    c.mk_store(card, c.g.expr(fhc.exact.cmm.int_lit(1, .W8)))
+}
+
+/// `doWriteSmallPtrArrayOp`
+fn Gen.do_write_small_ptr_array(mut c: Gen, args: [u32]) {
+    let (array, index, value) = (args[0], args[1], args[2])
+    let ty = c.g.expr_type(c.labels, value)
+    c.check_ptr_array_bounds(index, array)
+    let old = c.local_list([c.temp(ty)])
+    c.indexed_read(.Natural, SMALL_ARR_PTRS_HEADER, .None, ty, old, array, ty, index)
+    let before = c.start()
+    c.emit_upd_rem_set_push(c.nth(old, 0))
+    let push = c.finish(before)
+    c.when_upd_rem_set_enabled(push)
+    c.pointer_write(SMALL_ARR_PTRS_HEADER, array, index, value)
+    c.set_info(array, "stg_SMALL_MUT_ARR_PTRS_DIRTY")
+}
+
+/// `emitUpdRemSetPush`
+fn Gen.emit_upd_rem_set_push(mut c: Gen, closure: u32) {
+    let label = c.cmm_label("updateRemembSetPushClosure_", .Code)
+    c.emit_rts_call(fhc.exact.List {}, [], label, [Hinted { value: c.global(.BaseReg), hint: .Addr }, Hinted { value: closure, hint: .Addr }])
+}
+
+/// `setInfo` with a label of the runtime system
+fn Gen.set_info(mut c: Gen, closure: u32, info: str) { c.mk_store(closure, c.label_expr(c.labels.rts(mut c.names, info, .Info))) }
+
+/// `cardCmm`: the number of the card that an element of an array of pointers belongs to.
+fn Gen.card(mut c: Gen, index: u32) -> u32 { c.g.op2(.UShr(.W64), index, c.word(7)) }
+
+/// `UnsafeFreezeArrayOp`, `UnsafeFreezeSmallArrayOp`
+fn Gen.do_freeze(mut c: Gen, res: fhc.exact.List, info: str, array: u32) {
+    c.set_info(array, info)
+    c.set_nth(res, 0, array)
+}
+
+/// `doAtomicByteArrayRMW`, `doAtomicReadByteArray`, `doAtomicWriteByteArray`, `doCasByteArray`
+fn Gen.do_atomic_byte_array(mut c: Gen, res: fhc.exact.List, op: fhc.exact.cmm.Callish, w: fhc.exact.cmm.Width, args: [u32]) {
+    c.check_byte_array_bounds(args[1], args[0], bits(w), bits(w))
+    let values: Vec<u32> = []
+    values.push(c.index_off_expr(ARR_WORDS_HEADER, w, args[0], args[1]))
+    for i in 2..args.len() { values.push(args[i]) }
+    c.emit_prim_call(res, op, values)
+}
+
+/// `mkBasicPrefetch`. The operations on a single address have no index.
+fn Gen.do_prefetch(mut c: Gen, level: u8, header: i64, args: [u32]) {
+    let index = if args.len() == 1 { c.word(0) } else { args[1] }
+    let addr = c.index_expr(.W8, c.offset(args[0], header), index)
+    c.emit_prim_call(fhc.exact.List {}, .PrefetchData(level), [addr])
+}
+
+// ---- References ----
+
+/// `WriteMutVarOp`
+fn Gen.do_write_mut_var(mut c: Gen, args: [u32]) {
+    let old = c.temp(c.g.expr_type(c.labels, args[1]))
+    let value = c.load(c.offset(args[0], 8), fhc.exact.cmm.gc_word())
+    c.emit_assign(.Local { reg: old }, value)
+    c.emit_prim_call(fhc.exact.List {}, .AtomicWrite { w: .W64, order: .Release }, [c.offset(args[0], 8), args[1]])
+    c.emit_dirty_mut_var(args[0], c.local(old))
+}
+
+/// `AtomicSwapMutVarOp`
+fn Gen.do_swap_mut_var(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    c.emit_prim_call(res, .Xchg(.W64), [c.offset(args[0], 8), args[1]])
+    c.emit_dirty_mut_var(args[0], c.nth(res, 0))
+}
+
+/// `emitDirtyMutVar`: tells the garbage collector about a reference that it takes for unchanged.
+fn Gen.emit_dirty_mut_var(mut c: Gen, var: u32, old: u32) {
+    let before = c.start()
+    let args = [Hinted { value: c.global(.BaseReg), hint: .Addr }, Hinted { value: var, hint: .Addr }, Hinted { value: old, hint: .Addr }]
+    c.emit_c_call(fhc.exact.List {}, "dirty_MUT_VAR", args, true)
+    let call = c.finish(before)
+    let clean = c.label_expr(c.labels.rts(mut c.names, "stg_MUT_VAR_CLEAN", .Info))
+    let info = c.load(var, fhc.exact.cmm.b_word())
+    c.emit_if_then(c.g.op2(.Eq(.W64), clean, info), call, .Unknown)
+}
+
+// ---- New arrays ----
+
+/// `doNewByteArrayOp`
+fn Gen.do_new_byte_array(mut c: Gen, res: fhc.exact.List, size: u32) {
+    let n = c.literal(size)
+    let rep = c.rep(.ArrayWords { words: ((n + 7) / 8).to_u32() })
+    let label = c.labels.rts(mut c.names, "stg_ARR_WORDS", .Info)
+    let base = c.alloc_heap_closure(rep, label, [Stored { value: c.word(n), offset: 8 }])
+    c.set_nth(res, 0, base)
+}
+
+/// The value of an argument that `is_inline_op` found to be a literal.
+fn Gen.literal(c: Gen, e: u32) -> i64 { if c.g.at(e) is .Lit { lit: .Int { value, .. } } { value.to_i64() } else { 0 } }
+
+/// Allocates an array of `n` pointers. The result is its address.
+fn Gen.new_ptr_array(mut c: Gen, small: bool, info: str, n: i64) -> u32 {
+    // `cardTableSizeW`
+    let cards = ((n + 127) / 128 + 7) / 8
+    let rep = c.rep(if small { .SmallArrayPtrs { ptrs: n.to_u32() } } else { .ArrayPtrs { ptrs: n.to_u32(), cards: cards.to_u32() } })
+    let label = c.labels.rts(mut c.names, info, .Info)
+    let fields: Vec<Stored> = []
+    fields.push(Stored { value: c.word(n), offset: 8 })
+    if !small { fields.push(Stored { value: c.word(n + cards), offset: 16 }) }
+    c.alloc_heap_closure(rep, label, fields)
+}
+
+/// `doNewArrayOp`
+fn Gen.do_new_array(mut c: Gen, res: fhc.exact.List, small: bool, size: u32, init: u32) {
+    let n = c.literal(size)
+    let base = c.new_ptr_array(small, if small { "stg_SMALL_MUT_ARR_PTRS_DIRTY" } else { "stg_MUT_ARR_PTRS_DIRTY" }, n)
+    let array = c.assigned(c.temp(fhc.exact.cmm.b_word()), base)
+    let header = if small { SMALL_ARR_PTRS_HEADER } else { ARR_PTRS_HEADER }
+    for i in 0..n { c.mk_store(c.offset(array, header + i * 8), init) }
+    c.set_nth(res, 0, array)
+}
+
+/// `emitCloneArray`, `emitCloneSmallArray`: a new array with some elements of another.
+fn Gen.emit_clone_array(mut c: Gen, res: fhc.exact.List, small: bool, info: str, args: [u32]) {
+    let n = c.literal(args[2])
+    let base = c.new_ptr_array(small, info, n)
+    let header = if small { SMALL_ARR_PTRS_HEADER } else { ARR_PTRS_HEADER }
+    let array = c.assigned(c.temp(fhc.exact.cmm.b_word()), base)
+    let to = c.assign_temp_e(c.offset(array, header))
+    let first = c.g.op2(.Add(.W64), c.word(header / 8), args[1])
+    let from = c.assign_temp_e(c.offset_expr_words(args[0], first))
+    c.emit_prim_call(fhc.exact.List {}, .Memcpy(8), [to, from, c.word(n * 8)])
+    c.set_nth(res, 0, array)
+}
+
+// ---- Copying ----
+
+/// `emitCopyArray` with the copying of `doCopyArrayOp` or, if both arrays may be the same, that of `doCopyMutableArrayOp`.
+fn Gen.do_copy_array(mut c: Gen, mutable: bool, args: [u32]) {
+    let n = c.literal(args[4])
+    if n == 0 { return }
+    let src = c.assign_temp_e(args[0])
+    let dst = c.assign_temp_e(args[2])
+    let dst_off = c.assign_temp_e(args[3])
+    if c.options.bounds_check {
+        c.check_range(args[1], c.word(n), c.array_size(src))
+        c.check_range(dst_off, c.word(n), c.array_size(dst))
+    }
+    c.emit_copy_upd_rem_set_push(ARR_PTRS_HEADER, dst, dst_off, n)
+    c.set_info(dst, "stg_MUT_ARR_PTRS_DIRTY")
+    let elements = c.assign_temp_e(c.offset(dst, ARR_PTRS_HEADER))
+    let to = c.assign_temp_e(c.offset_expr_words(elements, dst_off))
+    let from = c.assign_temp_e(c.offset_expr_words(c.offset(src, ARR_PTRS_HEADER), args[1]))
+    let bytes = c.word(times(n, 8))
+    if mutable { c.emit_move_or_copy(src, dst, to, from, bytes, 8) } else { c.emit_checked_memcpy(to, from, bytes, 8) }
+    let cards = c.assign_temp_e(c.offset_expr_words(elements, c.array_size(dst)))
+    // `emitSetCards`
+    let start = c.assign_temp_e(c.card(dst_off))
+    let last = c.g.op2(.Sub(.W64), c.g.op2(.Add(.W64), dst_off, c.word(n)), c.word(1))
+    let end = c.card(last)
+    let count = c.g.op2(.Add(.W64), c.g.op2(.Sub(.W64), end, start), c.word(1))
+    c.emit_prim_call(fhc.exact.List {}, .Memset(1), [c.g.op2(.Add(.W64), cards, start), c.word(1), count])
+}
+
+/// `emitCopySmallArray`, likewise
+fn Gen.do_copy_small_array(mut c: Gen, mutable: bool, args: [u32]) {
+    let n = c.literal(args[4])
+    if n == 0 { return }
+    let src = c.assign_temp_e(args[0])
+    let dst = c.assign_temp_e(args[2])
+    if c.options.bounds_check {
+        c.check_range(args[1], c.word(n), c.array_size(src))
+        c.check_range(args[3], c.word(n), c.array_size(dst))
+    }
+    c.emit_copy_upd_rem_set_push(SMALL_ARR_PTRS_HEADER, dst, args[3], n)
+    c.set_info(dst, "stg_SMALL_MUT_ARR_PTRS_DIRTY")
+    let to = c.assign_temp_e(c.offset_expr_words(c.offset(dst, SMALL_ARR_PTRS_HEADER), args[3]))
+    let from = c.assign_temp_e(c.offset_expr_words(c.offset(src, SMALL_ARR_PTRS_HEADER), args[1]))
+    let bytes = c.word(times(n, 8))
+    if mutable { c.emit_move_or_copy(src, dst, to, from, bytes, 8) } else { c.emit_checked_memcpy(to, from, bytes, 8) }
+}
+
+/// `emitCopyUpdRemSetPush`: tells the nonmoving collector which pointers get lost.
+fn Gen.emit_copy_upd_rem_set_push(mut c: Gen, header: i64, dst: u32, dst_off: u32, n: i64) {
+    let before = c.start()
+    let target = c.label_expr(c.cmm_label("stg_copyArray_barrier", .PrimCall))
+    let args = c.g.list([c.word(header), dst, dst_off, c.word(n)])
+    c.mk_call(target, .NativeNodeCall, .NativeReturn, fhc.exact.List {}, args, c.upd_frame)
+    let call = c.finish(before)
+    c.when_upd_rem_set_enabled(call)
+}
+
+/// Copies with `memmove` if both arrays are the same, else with `memcpy`.
+fn Gen.emit_move_or_copy(mut c: Gen, src: u32, dst: u32, to: u32, from: u32, bytes: u32, align: u32) {
+    // `forkAltPair`
+    let alternatives = c.new_supply()
+    let own = c.supply
+    let before = c.start()
+    let (first, rest) = c.uniques.split_later(alternatives)
+    c.supply = first
+    c.emit_prim_call(fhc.exact.List {}, .Memmove { align }, [to, from, bytes])
+    let moved = c.finish(Code {})
+    let (second, _) = c.uniques.split_later(rest)
+    c.supply = second
+    c.emit_prim_call(fhc.exact.List {}, .Memcpy { align }, [to, from, bytes])
+    let copied = c.finish(before)
+    c.supply = own
+    c.emit_if(c.g.op2(.Eq(.W64), src, dst), moved, copied, .Unknown)
+}
+
+/// `emitCheckedMemcpyCall`
+fn Gen.emit_checked_memcpy(mut c: Gen, to: u32, from: u32, bytes: u32, align: u32) {
+    if c.options.bounds_check {
+        let failed = c.never_returning("rtsMemcpyRangeOverlap")
+        let forward = c.g.op2(.ULt(.W64), c.g.op2(.Sub(.W64), to, from), bytes)
+        let backward = c.g.op2(.ULt(.W64), c.g.op2(.Sub(.W64), from, to), bytes)
+        let overlap = c.g.op2(.Ne(.W64), c.g.op2(.Or(.W64), forward, backward), c.word(0))
+        c.emit_if_then(overlap, failed, .No)
+    }
+    c.emit_prim_call(fhc.exact.List {}, .Memcpy { align }, [to, from, bytes])
+}
+
+/// `emitCopyByteArray`, likewise
+fn Gen.do_copy_byte_array(mut c: Gen, mutable: bool, args: [u32]) {
+    let (src, src_off, dst, dst_off, n) = (args[0], args[1], args[2], args[3], args[4])
+    if c.options.bounds_check {
+        let before = c.start()
+        c.check_range(src_off, n, c.array_size(src))
+        c.check_range(dst_off, n, c.array_size(dst))
+        c.if_non_zero(n, before)
+    }
+    let align = std.num.min(c.alignment_of(src_off), c.alignment_of(dst_off))
+    let to = c.byte_array_ptr(dst, dst_off)
+    let from = c.byte_array_ptr(src, src_off)
+    if mutable { c.emit_move_or_copy(src, dst, to, from, n, align) } else { c.emit_checked_memcpy(to, from, n, align) }
+}
+
+/// `doCopyByteArrayToAddrOp`
+fn Gen.do_copy_byte_array_to_addr(mut c: Gen, args: [u32]) {
+    if c.options.bounds_check {
+        let before = c.start()
+        c.check_range(args[1], args[3], c.array_size(args[0]))
+        c.if_non_zero(args[3], before)
+    }
+    let from = c.byte_array_ptr(args[0], args[1])
+    c.emit_checked_memcpy(args[2], from, args[3], 1)
+}
+
+/// `doCopyAddrToByteArrayOp`
+fn Gen.do_copy_addr_to_byte_array(mut c: Gen, args: [u32]) {
+    if c.options.bounds_check {
+        let before = c.start()
+        c.check_range(args[2], args[3], c.array_size(args[1]))
+        c.if_non_zero(args[3], before)
+    }
+    let to = c.byte_array_ptr(args[1], args[2])
+    c.emit_checked_memcpy(to, args[0], args[3], 1)
+}
+
+/// `doSetByteArrayOp`
+fn Gen.do_set_byte_array(mut c: Gen, args: [u32]) {
+    if c.options.bounds_check {
+        let before = c.start()
+        c.check_range(args[1], args[2], c.array_size(args[0]))
+        c.if_non_zero(args[2], before)
+    }
+    let align = c.alignment_of(args[1])
+    let to = c.byte_array_ptr(args[0], args[1])
+    c.emit_prim_call(fhc.exact.List {}, .Memset { align }, [to, args[3], args[2]])
+}
+
+/// `doCompareByteArraysOp`
+fn Gen.do_compare_byte_arrays(mut c: Gen, res: fhc.exact.List, args: [u32]) {
+    if c.options.bounds_check {
+        let before = c.start()
+        c.check_range(args[1], args[4], c.array_size(args[0]))
+        c.check_range(args[3], args[4], c.array_size(args[2]))
+        c.if_non_zero(args[4], before)
+    }
+    let a = c.byte_array_ptr(args[0], args[1])
+    let b = c.byte_array_ptr(args[2], args[3])
+    let equal = c.unique()
+    let other = c.unique()
+    c.set_nth(res, 0, c.word(0))
+    c.mk_cbranch(c.g.op2(.Eq(.W64), a, b), equal, other, .No)
+    c.emit_label(other)
+    // `emitMemcmpCall` looks at the type of the result.
+    c.look_now(c.g.locals[res.from.to_u64()].unique)
+    let small = c.local_list([c.temp(bits(.W32))])
+    c.emit_prim_call(small, .Memcmp(1), [a, b, args[4]])
+    c.set_nth(res, 0, c.g.op1(.SSConv { from: .W32, to: .W64 }, c.nth(small, 0)))
+    c.emit_label(equal)
+}
+
+// ---- Bounds checks, with `-fcheck-prim-bounds` ----
+
+/// `ifNonZero`: the code since `before` only runs if `n` isn't 0.
+fn Gen.if_non_zero(mut c: Gen, n: u32, before: Code) {
+    let code = c.finish(before)
+    c.emit_if_then(c.g.op2(.Ne(.W64), n, c.word(0)), code, .Yes)
+}
+
+/// A call that doesn't return.
+fn Gen.never_returning(mut c: Gen, fun: str) -> Code {
+    let before = c.start()
+    c.emit_c_call(fhc.exact.List {}, fun, [], false)
+    c.finish(before)
+}
+
+/// `emitBoundsCheck`
+fn Gen.check_bounds(mut c: Gen, index: u32, size: u32) {
+    let failed = c.never_returning("rtsOutOfBoundsAccess")
+    c.emit_if_then(c.g.op2(.UGe(.W64), index, size), failed, .No)
+}
+
+/// `emitRangeBoundsCheck`: that `len` elements from `index` on are inside.
+fn Gen.check_range(mut c: Gen, index: u32, len: u32, array_size: u32) {
+    let size = c.assign_temp_e(array_size)
+    let too_large = c.temp(fhc.exact.cmm.b_word())
+    let last_safe = c.temp(fhc.exact.cmm.b_word())
+    let regs = c.local_list([last_safe, too_large])
+    c.prim_op_into(regs, .WordSubCOp, [size, len])
+    let failed = c.never_returning("rtsOutOfBoundsAccess")
+    let bad_start = c.g.op2(.UGt(.W64), index, c.local(last_safe))
+    let either = c.g.op2(.Or(.W64), c.local(too_large), bad_start)
+    c.emit_if_then(c.g.op2(.Ne(.W64), either, c.word(0)), failed, .No)
+}
+
+/// `doPtrArrayBoundsCheck`, `doSmallPtrArrayBoundsCheck`
+fn Gen.check_ptr_array_bounds(mut c: Gen, index: u32, array: u32) {
+    if c.options.bounds_check { c.check_bounds(index, c.array_size(array)) }
+}
+
+/// `doByteArrayBoundsCheck`: `index_ty` says what `index` counts, `ty` what is read or written there.
+fn Gen.check_byte_array_bounds(mut c: Gen, index: u32, array: u32, index_ty: fhc.exact.cmm.Type, ty: fhc.exact.cmm.Type) {
+    if !c.options.bounds_check { return }
+    let size = c.array_size(array)
+    let w = index_ty.whole_width()
+    if ty.whole_width() == w {
+        c.check_bounds(index, c.g.op2(.UShr(.W64), size, c.word(w.log().to_i64())))
+    } else {
+        c.check_range(index, c.word(ty.whole_width().bytes().to_i64()), size)
+    }
+}

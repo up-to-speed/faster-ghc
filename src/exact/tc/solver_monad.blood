@@ -1,0 +1,611 @@
+/// The state of the constraint solver, and what all its parts do with it: nested runs, new evidence, new work, things that are kicked out.
+///
+/// GHC runs the solver in a monad of its own, `TcS`; here its state is `tc.tcs`. Functions that take an action in GHC are pairs here: `begin_tcs` and
+/// `end_tcs` for `runTcSWithEvBinds`, `begin_nest_implic` and `end_nest_implic` for `nestImplicTcS`, `begin_nest` and `end_nest` for `nestTcS`,
+/// `begin_unifier` and `end_unifier` for `wrapUnifierTcS`. Plugins aren't supported, and what the solver does isn't traced.
+///
+/// Ported from GHC.Tc.Solver.Monad.
+namespace fhc.exact.core
+
+/// `TcSEnv`
+@derive(Copy)
+pub struct TcS {
+    pub ev_binds: EvBindsVar = EvBindsVar {}
+    /// `tcs_unified`: how many variables were unified.
+    pub unified: u32 = 0
+    /// `tcs_unif_lvl`: the outermost level whose variables were unified.
+    pub unif_level: Option<u32> = .None
+    pub inerts: InertSet = InertSet {}
+    pub work: WorkList = WorkList {}
+}
+
+// ---- Runs ----
+
+/// `runTcSWithEvBinds`. The result is for `end_tcs`.
+pub fn Tc.begin_tcs(mut tc: Tc, ev_binds: EvBindsVar) -> TcS {
+    let outer = tc.tcs
+    tc.tcs = TcS { ev_binds }
+    outer
+}
+
+pub fn Tc.end_tcs(mut tc: Tc, outer: TcS) {
+    tc.look_at_solved(0)
+    tc.restore_ty_var_cycles()
+    tc.tcs = outer
+}
+
+/// What to put back after a nested run.
+@derive(Copy)
+pub struct Nested { tcs: TcS, level: u32 }
+
+/// `nestImplicTcS`
+pub fn Tc.begin_nest_implic(mut tc: Tc, ev_binds: EvBindsVar, level: u32) -> Nested {
+    let outer = Nested { tcs: tc.tcs, level: tc.lcl.level }
+    tc.tcs.ev_binds = ev_binds
+    tc.tcs.inerts.cycle_breakers = tc.push_breaker_frame(tc.tcs.inerts.cycle_breakers)
+    tc.tcs.inerts.cans.given_eqs = false
+    tc.tcs.work = WorkList {}
+    tc.lcl.level = level
+    outer
+}
+
+pub fn Tc.end_nest_implic(mut tc: Tc, outer: Nested) {
+    tc.restore_ty_var_cycles()
+    let inner = tc.tcs
+    tc.tcs = outer.tcs
+    tc.tcs.unified = inner.unified
+    tc.tcs.unif_level = inner.unif_level
+    tc.lcl.level = outer.level
+}
+
+/// `nestTcS`
+pub fn Tc.begin_nest(mut tc: Tc) -> TcS {
+    let outer = tc.tcs
+    tc.tcs.work = WorkList {}
+    outer
+}
+
+pub fn Tc.end_nest(mut tc: Tc, outer: TcS) {
+    let inner = tc.tcs
+    tc.tcs = outer
+    tc.tcs.unified = inner.unified
+    tc.tcs.unif_level = inner.unif_level
+    tc.tcs.inerts.solved_map = inner.inerts.solved_map
+    tc.tcs.inerts.solved_hides = inner.inerts.solved_hides
+    tc.tcs.inerts.cans.safe_hask = inner.inerts.cans.safe_hask
+}
+
+// ---- Kicking out ----
+
+/// `kickOutRewritable`
+pub fn Tc.kick_out_rewritable(mut tc: Tc, spec: KickOut, new: FlavourRole) {
+    let out = tc.kick_out_rewritable_lhs(spec, new)
+    if out.len() == 0 { return }
+    tc.emit_work(out[..])
+    if new.can_rewrite(FlavourRole { flavour: .Given, rel: .NomEq }) {
+        let given = fhc.exact.Map64 {}
+        for c in out { if tc.ev(tc.ct_ev(c)).dest is .Given { v } { given = tc.s.add_to_set(given, v) } }
+        if !given.is_empty() { tc.drop_from_fam_app_cache(given) }
+    }
+}
+
+/// `kickOutAfterUnification`
+pub fn Tc.kick_out_after_unification(mut tc: Tc, tvs: Vars) {
+    if tvs.len == 0 { return }
+    let set = tc.s.var_set(tvs)
+    tc.kick_out_rewritable(.AfterUnify { tvs: set }, FlavourRole { flavour: .Given, rel: .NomEq })
+    let least = tc.s.tc_ty_var_level(tc.s.var_at(tvs, 0))
+    for i in 1..tvs.len { least = std.num.min(least, tc.s.tc_ty_var_level(tc.s.var_at(tvs, i))) }
+    if tc.lcl.level > least { tc.set_unification_flag(least) }
+}
+
+/// `kickOutAfterFillingCoercionHole`: irreducible constraints that waited for this hole.
+pub fn Tc.kick_out_after_filling_hole(mut tc: Tc, hole: u32) {
+    let irreds = tc.bag_items(tc.tcs.inerts.cans.irreds)
+    if irreds.len() == 0 { return }
+    let key = tc.s.unique(tc.s.holes[hole.to_u64()].var)
+    let out: Vec<Ct> = []
+    let kept: Vec<Ct> = []
+    for c in irreds {
+        let irred = tc.irred_ct(c)
+        let ev = tc.ev(irred.ev)
+        let kick = !(ev.dest is .Given { v: _ }) && irred.reason is .NonCanonical { why } && why.has(CTE_COERCION_HOLE) && tc.s.maps.has(ev.rewriters, key)
+        if kick { out.push(c) } else { kept.push(c) }
+    }
+    if out.len() == 0 { return }
+    tc.add_cts_work(out[..])
+    tc.tcs.inerts.cans.irreds = tc.bag_of_cts(kept[..])
+}
+
+// ---- The inert set ----
+
+/// `addInertForAll`: a given quantified constraint.
+pub fn Tc.add_inert_for_all(mut tc: Tc, q: QcInst) {
+    let pred = tc.ev(q.ev).pred
+    let known = false
+    for c in tc.ct_items(tc.tcs.inerts.cans.insts) { if tc.s.tc_eq_type(tc.ct_pred(c), pred) { known = true } }
+    if !known { tc.tcs.inerts.cans.insts = tc.ct_cons(tc.add_ct(.Quant { q }), tc.tcs.inerts.cans.insts) }
+    if !tc.s.is_class_pred(q.pred) || tc.s.is_eq_pred(q.pred) {
+        tc.tcs.inerts.cans.given_eq_level = tc.lcl.level
+        tc.tcs.inerts.cans.given_eqs = true
+    }
+}
+
+/// `insertSafeOverlapFailureTcS`
+pub fn Tc.insert_safe_overlap_failure(mut tc: Tc, what: InstanceWhat, c: Ct) {
+    if what is .TopLevel { dfun: _, safe } && !safe {
+        let dicts = tc.inert_dicts()
+        tc.tcs.inerts.cans.safe_hask = tc.add_dict(dicts, c)
+    }
+}
+
+/// `updSolvedDicts`
+pub fn Tc.upd_solved_dicts(mut tc: Tc, what: InstanceWhat, c: Ct) {
+    if tc.is_wanted_ct(c) && what.returns_dict_con() {
+        let dicts = tc.solved_dicts()
+        tc.tcs.inerts.solved_map = tc.add_dict(dicts, c)
+    }
+}
+
+/// `getPendingGivenScs`: the givens of this level whose superclasses haven't been added; in the inert set they become exhausted.
+pub fn Tc.pending_given_scs(mut tc: Tc) -> Vec<Ct> {
+    let insts: Vec<Ct> = []
+    let pending: Vec<Ct> = []
+    for c in tc.ct_items(tc.tcs.inerts.cans.insts) {
+        if tc.ct(c) is .Quant { q } && q.fuel > 0 && tc.loc_level(tc.ct_loc(c)) == tc.lcl.level {
+            // GHC puts each one it finds in front of the others.
+            pending.push(c)
+            insts.push(tc.add_ct(.Quant { q: QcInst { ev: q.ev, tvs: q.tvs, pred: q.pred, fuel: 0 } }))
+        } else { insts.push(c) }
+    }
+    pending.reverse()
+    let dicts: Vec<Ct> = []
+    let map = tc.inert_dicts()
+    for c in tc.dict_items(map) { if tc.is_pending_sc_dict(c) && tc.loc_level(tc.ct_loc(c)) == tc.lcl.level { dicts.push(c) } }
+    let i = dicts.len()
+    while i > 0 {
+        i -= 1
+        tc.tcs.inerts.cans.dict_map = tc.add_dict(tc.tcs.inerts.cans.dict_map, tc.exhausted(dicts[i]))
+    }
+    for c in dicts { pending.push(c) }
+    if insts.len() > 0 {
+        let l = CtList {}
+        let j = insts.len()
+        while j > 0 {
+            j -= 1
+            l = tc.ct_cons(insts[j], l)
+        }
+        tc.tcs.inerts.cans.insts = l
+    }
+    pending
+}
+
+/// A dictionary constraint whose superclasses won't be added (`doNotExpand`).
+pub fn Tc.exhausted(mut tc: Tc, c: Ct) -> Ct {
+    let d = tc.dict_ct(c)
+    tc.add_ct(.Dict { d: DictCt { ev: d.ev, class_: d.class_, tys: d.tys, fuel: 0 } })
+}
+
+/// `getUnsolvedInerts`: the implications on the work list, and the wanted constraints among the inert ones.
+pub fn Tc.unsolved_inerts(mut tc: Tc) -> (Bag<Implic>, Bag<Ct>) {
+    let dicts = tc.inert_dicts()
+    let cans = tc.tcs.inerts.cans
+    let out: Vec<Ct> = []
+    for c in tc.ty_eq_items(cans.eqs) { if tc.is_wanted_ct(c) { out.push(c) } }
+    for c in tc.fun_eq_items(cans.fun_eqs) { if tc.is_wanted_ct(c) { out.push(c) } }
+    for c in tc.bag_items(cans.irreds) { if tc.is_wanted_ct(c) { out.push(c) } }
+    for c in tc.dict_items(dicts) { if tc.is_wanted_ct(c) { out.push(c) } }
+    (tc.tcs.work.implics, tc.bag_of_cts(out[..]))
+}
+
+/// `getHasGivenEqs`: whether there are given equalities, and those that can't hold.
+pub fn Tc.has_given_eqs(mut tc: Tc, level: u32) -> (GivenEqs, Vec<Ct>) {
+    let cans = tc.tcs.inerts.cans
+    let insols: Vec<Ct> = []
+    for c in tc.bag_items(cans.irreds) { if tc.irred_ct(c).reason.is_insoluble() && tc.is_given_ct(c) { insols.push(c) } }
+    (if cans.given_eq_level == level { .Maybe } else if cans.given_eqs { .Local } else { .No }, insols)
+}
+
+/// `lookupFamAppInert`: an inert equality that can rewrite this application, for an equality with this flavour and role.
+pub fn Tc.lookup_fam_app_inert(mut tc: Tc, target: FlavourRole, con: TyCon, tys: Tys) -> Option<(Redn, FlavourRole)> {
+    for c in tc.ct_items(tc.find_eq(.TyFam { tc: con, args: tys })) {
+        let eq = tc.eq_ct(c)
+        let mine = FlavourRole { flavour: tc.ev_flavour(eq.ev), rel: eq.rel }
+        if mine.can_rewrite(target) {
+            let co = tc.ev_co(eq.ev)
+            return .Some((Redn { co, ty: eq.rhs }, tc.ev_flavour_role(eq.ev)))
+        }
+    }
+    .None
+}
+
+/// `lookupInInerts`: evidence for a class constraint that is known, or 0.
+pub fn Tc.lookup_in_inerts(mut tc: Tc, loc: Loc, pred: Ty) -> Ev {
+    if tc.s.classify_pred_type(pred) is .Class { class_, tys } {
+        let found = tc.lookup_solved_dict(loc, class_, tys)
+        if found.id == 0 { found = tc.lookup_inert_dict(loc, class_, tys) }
+        if found.id != 0 {
+            let ev = tc.ct_ev(found)
+            if !tc.prohibited_superclass_solve(tc.ev(ev).loc, loc) { return ev }
+        }
+    }
+    Ev {}
+}
+
+/// An entry of `inert_famapp_cache`: what a type family application reduces to.
+@derive(Copy)
+pub struct CachedApp { con: TyCon, args: Tys, redn: Redn }
+
+/// `lookupFamAppCache`
+pub fn Tc.lookup_fam_app_cache(mut tc: Tc, con: TyCon, args: Tys) -> Option<Redn> {
+    if tc.tcs.inerts.fam_apps.is_empty() { return .None }
+    let at = tc.s.find_app(tc.tcs.inerts.fam_apps, tc.s.tycon_unique(con), args)
+    if at == 0 { .None } else { .Some(tc.cached_apps[at.to_u64()].redn) }
+}
+
+/// `extendFamAppCache`
+pub fn Tc.extend_fam_app_cache(mut tc: Tc, con: TyCon, args: Tys, redn: Redn) {
+    tc.cached_apps.push(CachedApp { con, args, redn })
+    tc.tcs.inerts.fam_apps = tc.s.insert_app(tc.tcs.inerts.fam_apps, tc.s.tycon_unique(con), args, (tc.cached_apps.len() - 1).to_u32())
+}
+
+/// `dropFromFamAppCache`: forgets reductions that use these variables.
+priv fn Tc.drop_from_fam_app_cache(mut tc: Tc, vars: fhc.exact.Map64) {
+    for at in tc.s.app_values(tc.tcs.inerts.fam_apps) {
+        let x = tc.cached_apps[at.to_u64()]
+        if tc.s.any_free_vars_among_co(x.redn.co, vars) { tc.tcs.inerts.fam_apps = tc.s.delete_app(tc.tcs.inerts.fam_apps, tc.s.tycon_unique(x.con), x.args) }
+    }
+}
+
+// ---- New work ----
+
+/// `emitWorkNC`
+pub fn Tc.emit_work_nc(mut tc: Tc, evs: [Ev]) {
+    let l: Vec<Ct> = []
+    for ev in evs { l.push(tc.mk_non_canonical(ev)) }
+    tc.emit_work(l[..])
+}
+
+/// `emitWork`
+pub fn Tc.emit_work(mut tc: Tc, l: [Ct]) {
+    let zonked: Vec<Ct> = []
+    for c in l { zonked.push(tc.zonk_ct_rewriter_set(c)) }
+    tc.add_cts_work(zonked[..])
+}
+
+/// `emitImplication` of the solver
+pub fn Tc.emit_implication_work(mut tc: Tc, i: Implic) { tc.tcs.work.implics = tc.s.hs.cons(i, tc.tcs.work.implics) }
+
+/// `emitImplicationTcS`
+pub fn Tc.emit_implication_tcs(mut tc: Tc, level: u32, info: SkolInfo, skols: Vars, given: Vars, wanted: Bag<Ct>) -> EvBinds {
+    let binds = tc.new_tc_ev_binds()
+    let i = ImplicData { level, skols, given, wanted: Wanted { simple: wanted }, binds, info, ..tc.new_implication() }
+    tc.emit_implication_work(tc.add_implic(i))
+    tc.s.hs.add_ev_binds(Span {}, .Var { v: binds })
+}
+
+/// `emitTvImplicationTcS`
+pub fn Tc.emit_tv_implication_tcs(mut tc: Tc, level: u32, info: SkolInfo, skols: Vars, wanted: Bag<Ct>) {
+    let binds = tc.new_no_tc_ev_binds()
+    let i = ImplicData { level, skols, wanted: Wanted { simple: wanted }, binds, info, ..tc.new_implication() }
+    tc.emit_implication_work(tc.add_implic(i))
+}
+
+// ---- Unification ----
+
+/// `unifyTyVar`
+pub fn Tc.unify_ty_var(mut tc: Tc, tv: Var, t: Ty) {
+    tc.s.write_meta_ty_var(tv, t)
+    tc.tcs.unified += 1
+}
+
+/// `resetUnificationFlag`: whether a variable of this level, or of one further out, was unified.
+pub fn Tc.reset_unification_flag(mut tc: Tc) -> bool {
+    if tc.tcs.unif_level is .Some(level) && tc.lcl.level <= level {
+        tc.tcs.unif_level = .None
+        return true
+    }
+    false
+}
+
+/// `setUnificationFlag`
+pub fn Tc.set_unification_flag(mut tc: Tc, level: u32) {
+    if tc.tcs.unif_level is .Some(old) && level >= old { return }
+    tc.tcs.unif_level = .Some(level)
+}
+
+/// A run of the unifier for the solver.
+@derive(Copy)
+pub struct UnifierRun { pub env: UEnv, cts: u64, unified: u64 }
+
+/// `wrapUnifierTcS`: unify with `env`, then call `end_unifier`.
+pub fn Tc.begin_unifier(mut tc: Tc, ev: Ev, role: Role) -> UnifierRun {
+    let e = tc.ev(ev)
+    let rewriters = tc.s.zonk_rewriter_set(e.rewriters)
+    UnifierRun { env: UEnv { loc: e.loc, role, rewriters, note: true }, cts: tc.deferred.len(), unified: tc.unified.len() }
+}
+
+/// The equalities that are left (they are on the work list too), and the variables that were unified.
+pub fn Tc.end_unifier(mut tc: Tc, run: UnifierRun) -> (Bag<Ct>, Vars) {
+    let cts = tc.take_deferred(run.cts)
+    let unified = tc.s.add_vars(tc.unified[run.unified..])
+    tc.unified.truncate(run.unified)
+    tc.tcs.unified += unified.len
+    if !cts.is_empty() { tc.add_eqs_work(run.env.rewriters, cts) }
+    tc.kick_out_after_unification(unified)
+    (cts, unified)
+}
+
+/// `FunDepEqn (CtLoc, RewriterSet)`: `lefts` and `rights` are the sides of the equations, which may mention `qtvs`.
+@derive(Copy)
+pub struct FunDepEqn { pub qtvs: Vars, pub lefts: Tys, pub rights: Tys, pub loc: Loc, pub rewriters: fhc.exact.Map64 }
+
+/// `emitFunDepWanteds`: whether a variable of the constraint was unified.
+pub fn Tc.emit_fun_dep_wanteds(mut tc: Tc, ev: Ev, eqns: [FunDepEqn]) -> bool {
+    if eqns.len() == 0 { return false }
+    let run = tc.begin_unifier(ev, .Nominal)
+    for eqn in eqns {
+        let env = run.env
+        env.rewriters = tc.s.maps.plus(env.rewriters, eqn.rewriters)
+        env.loc = eqn.loc
+        let u = tc.inst_flexi_x(Subst {}, eqn.qtvs)
+        let i = eqn.lefts.len
+        while i > 0 {
+            i -= 1
+            let left = tc.s.ty_at(eqn.lefts, i)
+            let _ = tc.u_type(env, if eqn.qtvs.len == 0 { left } else { tc.s.subst_ty(u, left) }, tc.s.ty_at(eqn.rights, i))
+        }
+    }
+    tc.end_fun_dep_unifier(ev, run)
+}
+
+/// The end of `unifyFunDeps`: whether a variable of the constraint was unified.
+pub fn Tc.end_fun_dep_unifier(mut tc: Tc, ev: Ev, run: UnifierRun) -> bool {
+    let free = tc.s.ty_co_vars_of_type(tc.ev(ev).pred)
+    let (_, unified) = tc.end_unifier(run)
+    for i in 0..unified.len { if tc.s.in_set(free, tc.s.var_at(unified, i)) { return true } }
+    false
+}
+
+/// `instFlexiX`: new unification variables, which keep the names' sorts.
+pub fn Tc.inst_flexi_x(mut tc: Tc, u: Subst, tvs: Vars) -> Subst {
+    let now = u
+    for i in 0..tvs.len {
+        let tv = tc.s.var_at(tvs, i)
+        let name = tc.s.names.names[tc.s.var_name(tv).id.to_u64()]
+        name.unique = tc.new_unique()
+        let sort = tc.new_details(.Tau, tc.lcl.level)
+        let new = tc.mk_tc_ty_var(NameId { id: tc.s.names.add(name) }, tc.s.subst_ty(now, tc.s.var_type(tv)), sort)
+        now = tc.s.extend_tv_subst_with_clone(now, tv, new)
+    }
+    now
+}
+
+// ---- Evidence ----
+
+/// `setEvBind`
+priv fn Tc.set_ev_bind(mut tc: Tc, v: Var, term: EvTerm, info: EvBindInfo) { tc.add_tc_ev_bind(tc.tcs.ev_binds, v, term, info) }
+
+/// `useVars`
+priv fn Tc.use_co_vars(mut tc: Tc, vars: fhc.exact.Map64) {
+    if vars.is_empty() { return }
+    let at = tc.tcs.ev_binds.id.to_u64()
+    tc.s.hs.ev_binds_vars[at].tcvs = tc.s.maps.plus(tc.s.hs.ev_binds_vars[at].tcvs, vars)
+}
+
+/// `setWantedEq`
+pub fn Tc.set_wanted_eq(mut tc: Tc, dest: EvDest, co: Co) {
+    if dest is .Hole { hole } {
+        tc.use_co_vars(tc.s.co_vars_of_co(co))
+        tc.fill_hole_and_kick(hole, co)
+    } else { tc.s.panic("setWantedEq: EvVarDest") }
+}
+
+/// `fillCoercionHole` of the solver
+priv fn Tc.fill_hole_and_kick(mut tc: Tc, hole: u32, co: Co) {
+    tc.fill_coercion_hole(hole, co)
+    tc.kick_out_after_filling_hole(hole)
+}
+
+/// `setWantedEvTerm`
+pub fn Tc.set_wanted_ev_term(mut tc: Tc, dest: EvDest, canonical: bool, term: EvTerm) {
+    match dest {
+        .Hole { hole } => {
+            let co = tc.s.ev_term_coercion_maybe(term)
+            if co.id != 0 {
+                tc.use_co_vars(tc.s.co_vars_of_co(co))
+                tc.fill_hole_and_kick(hole, co)
+                return
+            }
+            let v = tc.s.holes[hole.to_u64()].var
+            tc.set_ev_bind(v, term, .Wanted { canonical: true })
+            tc.fill_hole_and_kick(hole, tc.s.mk_co_var_co(v))
+        }
+        .Var { v } => tc.set_ev_bind(v, term, .Wanted { canonical })
+        .Given { v: _ } => tc.s.panic("setWantedEvTerm")
+    }
+}
+
+/// `setEvBindIfWanted`
+pub fn Tc.set_ev_bind_if_wanted(mut tc: Tc, ev: Ev, canonical: bool, term: EvTerm) {
+    let dest = tc.ev(ev).dest
+    if !(dest is .Given { v: _ }) { tc.set_wanted_ev_term(dest, canonical, term) }
+}
+
+/// `newGivenEvVar`
+pub fn Tc.new_given_ev_var(mut tc: Tc, loc: Loc, pred: Ty, term: EvTerm) -> Ev {
+    let unique = tc.new_unique()
+    tc.given_ev_var_numbered(unique, loc, pred, term)
+}
+
+/// `newGivenEvVar` with the number it takes.
+fn Tc.given_ev_var_numbered(mut tc: Tc, unique: u64, loc: Loc, pred: Ty, term: EvTerm) -> Ev {
+    let v = tc.ev_var_numbered(unique, pred)
+    tc.set_ev_bind(v, term, .Given)
+    tc.add_ev(EvData { pred, dest: .Given { v }, loc })
+}
+
+/// `emitNewGivens`: given equalities between the types, except where both are the same already.
+pub fn Tc.emit_new_givens(mut tc: Tc, loc: Loc, items: [NewGiven]) {
+    let evs: Vec<Ev> = []
+    for g in items {
+        if tc.s.tc_eq_type(g.a, g.b) { continue }
+        let pred = tc.s.mk_prim_eq_pred_role(g.role, g.a, g.b)
+        evs.push(tc.new_given_ev_var(loc, pred, tc.s.ev_coercion(g.co)))
+    }
+    tc.emit_work_nc(evs[..])
+}
+
+/// A given equality with its proof.
+@derive(Copy)
+pub struct NewGiven { pub role: Role, pub a: Ty, pub b: Ty, pub co: Co }
+
+/// `emitNewWantedEq`
+pub fn Tc.emit_new_wanted_eq(mut tc: Tc, loc: Loc, rewriters: fhc.exact.Map64, role: Role, a: Ty, b: Ty) -> Co {
+    let (ev, co) = tc.new_wanted_eq(loc, rewriters, role, a, b)
+    tc.add_eq_work(rewriters, tc.mk_non_canonical(ev))
+    co
+}
+
+/// `newWantedEq`
+pub fn Tc.new_wanted_eq(mut tc: Tc, loc: Loc, rewriters: fhc.exact.Map64, role: Role, a: Ty, b: Ty) -> (Ev, Co) {
+    let pred = tc.s.mk_prim_eq_pred_role(role, a, b)
+    let hole = tc.new_coercion_hole(loc, pred)
+    (tc.add_ev(EvData { pred, dest: .Hole { hole }, loc, rewriters }), tc.s.add_co(.Hole { hole }))
+}
+
+/// `newWantedEvVarNC`
+pub fn Tc.new_wanted_ev_var_nc(mut tc: Tc, loc: Loc, rewriters: fhc.exact.Map64, pred: Ty) -> Ev {
+    let v = tc.new_ev_var(pred)
+    tc.add_ev(EvData { pred, dest: .Var { v }, loc, rewriters })
+}
+
+/// `newWanted` of the solver: evidence, and whether it is new (`Fresh`) or was known (`Cached`).
+pub fn Tc.new_solver_wanted(mut tc: Tc, loc: Loc, rewriters: fhc.exact.Map64, pred: Ty) -> (Ev, bool) {
+    if tc.s.eq_pred_tys_maybe(pred) is .Some((role, a, b)) {
+        let (ev, _) = tc.new_wanted_eq(loc, rewriters, role, a, b)
+        return (ev, true)
+    }
+    let known = tc.lookup_in_inerts(loc, pred)
+    if known.id != 0 { (known, false) } else { (tc.new_wanted_ev_var_nc(loc, rewriters, pred), true) }
+}
+
+/// `newWantedNC`
+pub fn Tc.new_solver_wanted_nc(mut tc: Tc, loc: Loc, rewriters: fhc.exact.Map64, pred: Ty) -> Ev {
+    if tc.s.eq_pred_tys_maybe(pred) is .Some((role, a, b)) {
+        let (ev, _) = tc.new_wanted_eq(loc, rewriters, role, a, b)
+        return ev
+    }
+    tc.new_wanted_ev_var_nc(loc, rewriters, pred)
+}
+
+// ---- Instances ----
+
+/// `InstanceWhat`: what kind of instance solved a constraint.
+@derive(Copy)
+pub enum InstanceWhat {
+    /// `BuiltinEqInstance`
+    BuiltinEq
+    /// `BuiltinTypeableInstance`
+    BuiltinTypeable { tc: TyCon }
+    /// `BuiltinInstance`
+    Builtin
+    /// `LocalInstance`: a quantified constraint.
+    Local
+    /// `TopLevInstance`; `safe` is `iw_safe_over`.
+    TopLevel { dfun: Var, safe: bool }
+}
+
+/// `instanceReturnsDictCon`
+pub fn InstanceWhat.returns_dict_con(x: InstanceWhat) -> bool { !(x is .BuiltinEq | .Local) }
+
+/// `checkWellStagedDFun`
+pub fn Tc.check_well_staged_dfun(mut tc: Tc, loc: Loc, what: InstanceWhat) fails { Stop } {
+    let level = match what {
+        .TopLevel { dfun, safe: _ } => tc.top_id_level(dfun)
+        .BuiltinTypeable { tc: con } => if tc.s.names.names[tc.s.tycon(con).name.id.to_u64()].module_ == tc.gbl.module_.id { OUTER_LEVEL } else { IMP_LEVEL }
+        _ => IMP_LEVEL
+    }
+    if level > IMP_LEVEL {
+        let outer = tc.lcl
+        tc.at_loc(loc)
+        tc.check_well_staged(level, tc.th_level(tc.lcl.stage))?
+        tc.lcl = outer
+    }
+}
+
+/// `checkReductionDepth`
+pub fn Tc.check_reduction_depth(tc: Tc, loc: Loc) fails { Stop } { tc.check_depth(loc, tc.loc(loc).depth)? }
+
+/// `checkReductionDepth` for a location that is `depth` steps deep.
+pub fn Tc.check_depth(tc: Tc, loc: Loc, depth: u32) fails { Stop } {
+    let most = tc.gbl.limits.reduction_depth
+    if most != 0 && depth > most { fail tc.err_at(tc.loc_span(loc), "TcRnSolverDepthError") }
+}
+
+/// `matchFam`
+pub fn Tc.match_fam(mut tc: Tc, con: TyCon, tys: Tys) -> Option<Redn> { tc.s.reduce_ty_fam_app(.Nominal, con, tys) }
+
+// ---- The right side of an equality ----
+
+/// `checkTouchableTyVarEq`: whether `tv` may become `rhs`, perhaps with new variables in place of type family applications.
+pub fn Tc.check_touchable_ty_var_eq(mut tc: Tc, ev: Ev, tv: Var, rhs: Ty) -> RhsCheck {
+    if tc.s.simple_unify_check(true, tv, rhs) { return tc.unchanged_rhs(rhs) }
+    let info: MetaInfo = .Tau
+    let level = 0u32
+    if tc.s.meta_of(tv) is .Some(m) {
+        info = m.info
+        level = m.level
+    } else { tc.s.panic("checkTouchableTyVarEq") }
+    let fam_app: FamAppCheck = if tc.is_cycle_breaker_loc(tc.ev(ev).loc) { .Recurse } else { .BreakWanted { ev } }
+    let flags = TyEqFlags { lhs: .TyVar { tv }, unifying: .Yes { info, level, check: .Promote }, fam_app, occurs: CTE_INSOLUBLE_OCCURS }
+    let base = tc.deferred.len()
+    let out = match tc.can_ty_fam_eq_lhs(rhs) {
+        .Some(.TyFam { tc: con, args }) => {
+            if info is .Concrete { origin: _ } { RhsCheck { problem: CheckResult { bits: CTE_CONCRETE }, redn: Redn { co: Co {}, ty: Ty {} } } } else {
+                tc.recurse_into_ty_con_app(flags.for_fam_app_args(), con, args)
+            }
+        }
+        _ => tc.check_ty_eq_rhs(flags, rhs)
+    }
+    let new = tc.bag_items(tc.take_deferred(base))
+    if out.problem.is_ok() { tc.emit_work(new[..]) }
+    out
+}
+
+/// `checkTypeEq`: whether `rhs` can stay on the right side of an equality that rewrites `lhs`.
+pub fn Tc.check_type_eq(mut tc: Tc, ev: Ev, rel: EqRel, lhs: CanEqLhs, rhs: Ty) -> RhsCheck {
+    let occurs = if rel is .NomEq { CTE_INSOLUBLE_OCCURS } else { CTE_SOLUBLE_OCCURS }
+    if tc.is_wanted(ev) {
+        let base = tc.deferred.len()
+        let out = tc.check_ty_eq_rhs(TyEqFlags { lhs, fam_app: .Recurse, occurs }, rhs)
+        let new = tc.bag_items(tc.take_deferred(base))
+        if out.problem.is_ok() { tc.emit_work(new[..]) }
+        return out
+    }
+    let fam_app: FamAppCheck = if rel is .ReprEq || tc.is_cycle_breaker_loc(tc.ev(ev).loc) { .Recurse } else { .BreakGiven }
+    let flags = TyEqFlags { lhs, fam_app, occurs }
+    let base = tc.cycle_breakers.len()
+    let out = match tc.can_ty_fam_eq_lhs(rhs) {
+        .Some(.TyFam { tc: con, args }) => tc.recurse_into_ty_con_app(flags.for_fam_app_args(), con, args)
+        _ => tc.check_ty_eq_rhs(flags, rhs)
+    }
+    let new = tc.cycle_breakers[base..].to_vec()
+    tc.cycle_breakers.truncate(base)
+    if out.problem.is_ok() && new.len() > 0 {
+        let loc = tc.cycle_breaker_loc(ev)
+        let givens: Vec<Ev> = []
+        for b in new {
+            let t = tc.s.mk_ty_var_ty(b.tv)
+            let pred = tc.s.mk_prim_eq_pred(b.ty, t)
+            givens.push(tc.new_given_ev_var(loc, pred, tc.s.ev_coercion(tc.s.mk_nom_refl_co(t))))
+        }
+        tc.emit_work_nc(givens[..])
+        tc.add_cycle_breakers(new[..])
+    }
+    out
+}
+
+priv fn Tc.is_cycle_breaker_loc(tc: Tc, l: Loc) -> bool { tc.origin(tc.loc(l).origin) is .CycleBreaker { origin: _ } }
+
+priv fn Tc.unchanged_rhs(mut tc: Tc, t: Ty) -> RhsCheck { RhsCheck { problem: CheckResult {}, redn: tc.s.mk_refl_redn(.Nominal, t) } }

@@ -1,0 +1,386 @@
+/// Maps whose keys are a type constructor and its arguments: the solver's known dictionaries and type family equations, and its caches.
+///
+/// They are GHC's tries, branch for branch, because the solver walks them: the order in which a trie gives its values back decides the order
+/// of the solver's work, and with it the numbers of the variables it makes. Only keys that are `forall` types are simplified: they are kept in
+/// the order in which they came.
+///
+/// A `TypeMap` also has a scope: a variable bound around a key counts by its number, not by its name, so `k -> Type` under one binder is the same
+/// key as `j -> Type` under another.
+///
+/// Ported from GHC.Data.TrieMap, GHC.Core.Map.Type (`LooseTypeMap`, `TypeMap`), GHC.Tc.Solver.Types.
+namespace fhc.exact.core
+
+/// `TcAppMap a`: from the unique of a type constructor to a `ListMap`. The values are the user's numbers; 0 means "nothing".
+@derive(Copy)
+pub struct AppMap { pub map: fhc.exact.DMap = fhc.exact.DMap {} }
+
+/// `TypeMap a`: by the kind of a type, then by the type. The values are the user's numbers; 0 means "nothing".
+@derive(Copy)
+pub struct TypeMap { at: u32 = 0 }
+
+/// The nodes of all tries. A node never changes: setting a key makes new nodes on the way to it. The first node of each kind is empty.
+pub struct TypeMaps {
+    lists: Vec<ListNode>
+    gens: Vec<GenNode>
+    nodes: Vec<TrieNode>
+    for_alls: Vec<ForAllKey>
+    /// `CmEnv` of the key that is being looked up: the numbers, from 1, of the variables bound around it, by their unique.
+    scope: fhc.exact.Map64
+    /// The ids of the `RESERVED_WORDS`, from the first string key on.
+    reserved: Vec<u32> = []
+}
+
+/// `reservedWordsFM`. GHC keeps strings in the order in which it first met them (`UniqFM FastString`), and it meets these words before those of the module that it reads.
+/// Some of them can be labels of fields, so `HasField "group" r a` comes before `HasField "name" r b` wherever the two stand.
+priv const RESERVED_WORDS: [str; 55] = [
+    "_", "as", "case", "cases", "class", "data", "default", "deriving", "do", "else", "hiding", "if", "import", "in", "infix", "infixl", "infixr", "instance", "let", "module"
+    "newtype", "of", "qualified", "then", "type", "where", "forall", "mdo", "family", "role", "pattern", "static", "stock", "anyclass", "via", "group", "by", "using", "foreign"
+    "export", "label", "dynamic", "safe", "interruptible", "unsafe", "stdcall", "ccall", "capi", "prim", "javascript", "unit", "dependency", "signature", "rec", "proc"
+]
+
+/// `ListMap LooseTypeMap a`: the value of the empty list, and by the first type (`gens`) the maps for the rest of the list (`lists`).
+@derive(Copy)
+priv struct ListNode { nil: u32 = 0, cons: u32 = 0 }
+
+/// `GenMap TypeMapX a`: a map with a single key is the key itself.
+@derive(Copy)
+priv enum GenNode { Empty, One { key: Ty, scope: fhc.exact.Map64, value: u32 }, Many { node: u32 } }
+
+/// `TypeMapX a`. Free variables and type constructors are keyed by their unique, strings by `string_key`.
+@derive(Copy)
+priv struct TrieNode {
+    /// By number
+    bound: fhc.exact.Map64 = fhc.exact.Map64 {}
+    vars: fhc.exact.DMap = fhc.exact.DMap {}
+    /// By the function (`gens`) maps by the argument (`gens`).
+    apps: u32 = 0
+    tycons: fhc.exact.DMap = fhc.exact.DMap {}
+    /// The first `ForAllKey` added.
+    for_alls: u32 = 0
+    strs: fhc.exact.Map64 = fhc.exact.Map64 {}
+    nums: fhc.exact.Map64 = fhc.exact.Map64 {}
+    chars: fhc.exact.Map64 = fhc.exact.Map64 {}
+    coercion: u32 = 0
+}
+
+@derive(Copy)
+priv struct ForAllKey { key: Ty, value: u32, next: u32 }
+
+/// What a key starts with. A type constructor with arguments is an application, one argument after the other; casts are dropped.
+@derive(Copy)
+priv enum TrieKey { Bound { number: u64 }, Var { unique: u64 }, App { fun: Ty, arg: Ty }, Con { unique: u64 }, ForAll { ty: Ty }, Str { id: u64 }, Num { n: u64 }, Char { c: u64 }, Coercion }
+
+/// A map that is there and empty, unlike 0, which isn't there.
+priv const EMPTY_GEN: u32 = 1
+
+pub fn TypeMaps.new() -> TypeMaps {
+    TypeMaps {
+        lists: [ListNode {}]
+        gens: [.Empty, .Empty]
+        nodes: [TrieNode {}]
+        for_alls: [ForAllKey { key: Ty {}, value: 0, next: 0 }]
+        scope: fhc.exact.Map64 {}
+    }
+}
+
+pub fn AppMap.is_empty(m: AppMap) -> bool { m.map.is_empty() }
+
+/// `findTcApp`: the value of a type constructor (its unique) and its arguments, or 0.
+pub fn Store.find_app(mut s: Store, m: AppMap, tc: u64, tys: Tys) -> u32 {
+    let at = s.maps.dget(m.map, tc)
+    if at == 0 { 0 } else { s.list_get(at, tys, 0) }
+}
+
+/// `insertTcApp`, `alterTcApp`: the type constructor moves to the end.
+pub fn Store.insert_app(mut s: Store, m: AppMap, tc: u64, tys: Tys, value: u32) -> AppMap {
+    let new = s.list_set(s.maps.dget(m.map, tc), tys, 0, value)
+    AppMap { map: s.maps.move_to_end(m.map, tc, new) }
+}
+
+/// `delTcApp`: the type constructor keeps its place.
+pub fn Store.delete_app(mut s: Store, m: AppMap, tc: u64, tys: Tys) -> AppMap {
+    let at = s.maps.dget(m.map, tc)
+    if at == 0 { return m }
+    AppMap { map: s.maps.dinsert(m.map, tc, s.list_set(at, tys, 0, 0)) }
+}
+
+/// The values, in the order in which `foldTcAppMap` hands them to its function.
+pub fn Store.app_values(s: Store, m: AppMap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for (_, at) in s.maps.dentries(m.map) { s.list_values(at, mut out) }
+    out
+}
+
+/// `findDictsByTyConKey`: the values of one type constructor.
+pub fn Store.app_values_of(s: Store, m: AppMap, tc: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = s.maps.dget(m.map, tc)
+    if at != 0 { s.list_values(at, mut out) }
+    out
+}
+
+/// `lookupTypeMapWithScope`: the value, or 0. `scope` numbers the variables bound around the type from 1.
+pub fn Store.find_type(mut s: Store, m: TypeMap, scope: fhc.exact.Map64, t: Ty) -> u32 {
+    let kind = s.type_kind(t)
+    s.type_maps.scope = scope
+    let of_kind = s.gen_get(m.at, kind)
+    let value = if of_kind == 0 { 0 } else { s.gen_get(of_kind, t) }
+    s.type_maps.scope = fhc.exact.Map64 {}
+    value
+}
+
+/// `extendTypeMapWithScope`
+pub fn Store.insert_type(mut s: Store, m: TypeMap, scope: fhc.exact.Map64, t: Ty, value: u32) -> TypeMap {
+    let kind = s.type_kind(t)
+    s.type_maps.scope = scope
+    let of_kind = s.gen_set(s.gen_get(m.at, kind), t, value)
+    let at = s.gen_set(m.at, kind, of_kind)
+    s.type_maps.scope = fhc.exact.Map64 {}
+    TypeMap { at }
+}
+
+/// The values, in the order in which `foldTypeMap` hands them to its function.
+pub fn Store.type_values(s: Store, m: TypeMap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let kinds: Vec<u32> = []
+    s.gen_values(m.at, mut kinds)
+    for x in kinds { s.gen_values(x, mut out) }
+    out
+}
+
+/// `D env1 t == D env2 key`: whether the type looked up, in its scope, is a map's key, in that one's scope.
+priv fn Store.is_key(mut s: Store, t: Ty, key: Ty, scope: fhc.exact.Map64) -> bool {
+    if s.type_maps.scope.is_empty() && scope.is_empty() { s.eq_type(t, key) } else { s.eq_scoped(t, key, scope) }
+}
+
+/// `eqDeBruijnType`, without `forall`s and casts.
+priv fn Store.eq_scoped(mut s: Store, a: Ty, b: Ty, scope: fhc.exact.Map64) -> bool {
+    let x = s.core_full_view(a)
+    let y = s.core_full_view(b)
+    match (s.ty(x), s.ty(y)) {
+        (.Var { v }, .Var { v: w }) => {
+            let i = s.maps.get(s.type_maps.scope, s.var(v).unique)
+            let j = s.maps.get(scope, s.var(w).unique)
+            if i == 0 && j == 0 { v.id == w.id || s.var(v).unique == s.var(w).unique } else { i == j }
+        }
+        (.App { fun, arg }, .App { fun: fun2, arg: arg2 }) => s.eq_scoped(fun, fun2, scope) && s.eq_scoped(arg, arg2, scope)
+        (.Fun { af, mult, arg, res }, .Fun { af: af2, mult: mult2, arg: arg2, res: res2 }) => {
+            af == af2 && s.eq_scoped(arg, arg2, scope) && s.eq_scoped(res, res2, scope) && s.eq_scoped(mult, mult2, scope)
+        }
+        (.ConApp { tc, args }, .ConApp { tc: tc2, args: args2 }) => {
+            if !s.same_tycon(tc, tc2) || args.len != args2.len { return false }
+            for i in 0..args.len { if !s.eq_scoped(s.ty_at(args, i), s.ty_at(args2, i), scope) { return false } }
+            true
+        }
+        (.Num { .. } | .Str { .. } | .Char { .. }, _) => s.eq_type(x, y)
+        _ => false
+    }
+}
+
+// ---- Lists of types ----
+
+priv fn Store.list_get(mut s: Store, at: u32, tys: Tys, i: u32) -> u32 {
+    let node = s.type_maps.lists[at.to_u64()]
+    if i == tys.len { return node.nil }
+    let below = s.gen_get(node.cons, s.ty_at(tys, i))
+    if below == 0 { 0 } else { s.list_get(below, tys, i + 1) }
+}
+
+/// `xtList`
+priv fn Store.list_set(mut s: Store, at: u32, tys: Tys, i: u32, value: u32) -> u32 {
+    let node = s.type_maps.lists[at.to_u64()]
+    if i == tys.len {
+        node.nil = value
+    } else {
+        let t = s.ty_at(tys, i)
+        let below = s.list_set(s.gen_get(node.cons, t), tys, i + 1, value)
+        node.cons = s.gen_set(node.cons, t, below)
+    }
+    s.type_maps.lists.push(node)
+    (s.type_maps.lists.len() - 1).to_u32()
+}
+
+priv fn Store.list_values(s: Store, at: u32, mut out: Vec<u32>) {
+    let node = s.type_maps.lists[at.to_u64()]
+    if node.nil != 0 { out.push(node.nil) }
+    let below: Vec<u32> = []
+    s.gen_values(node.cons, mut below)
+    for x in below { s.list_values(x, mut out) }
+}
+
+// ---- Maps that may be a single key ----
+
+/// `lkG`
+priv fn Store.gen_get(mut s: Store, at: u32, t: Ty) -> u32 {
+    match s.type_maps.gens[at.to_u64()] {
+        .Empty => 0
+        .One { key, scope, value } => if s.is_key(t, key, scope) { value } else { 0 }
+        .Many { node } => s.trie_get(node, t)
+    }
+}
+
+/// `xtG`
+priv fn Store.gen_set(mut s: Store, at: u32, t: Ty, value: u32) -> u32 {
+    let new: GenNode = match s.type_maps.gens[at.to_u64()] {
+        .Empty => {
+            if value == 0 { return at }
+            .One { key: t, scope: s.type_maps.scope, value }
+        }
+        .One { key, scope, value: old } => {
+            if s.is_key(t, key, scope) {
+                if value == 0 { return EMPTY_GEN }
+                .One { key, scope, value }
+            } else {
+                if value == 0 { return at }
+                let here = s.type_maps.scope
+                s.type_maps.scope = scope
+                let first = s.trie_set(0, key, old)
+                s.type_maps.scope = here
+                .Many { node: s.trie_set(first, t, value) }
+            }
+        }
+        .Many { node } => .Many { node: s.trie_set(node, t, value) }
+    }
+    s.type_maps.gens.push(new)
+    (s.type_maps.gens.len() - 1).to_u32()
+}
+
+/// `fdG`
+priv fn Store.gen_values(s: Store, at: u32, mut out: Vec<u32>) {
+    match s.type_maps.gens[at.to_u64()] {
+        .Empty => {}
+        .One { value, .. } => out.push(value)
+        .Many { node } => s.trie_values(node, mut out)
+    }
+}
+
+// ---- Tries ----
+
+/// The place of a string among those that GHC has met: the reserved words, then the others by their number in `Names`.
+priv fn Store.string_key(mut s: Store, text: Str) -> u64 {
+    if s.type_maps.reserved.is_empty() { for word in RESERVED_WORDS { s.type_maps.reserved.push(s.names.str(word)) } }
+    for i in 0..s.type_maps.reserved.len() { if s.type_maps.reserved[i] == text.id { return i + 1 } }
+    s.type_maps.reserved.len() + 1 + text.id.to_u64()
+}
+
+/// `trieMapView`
+priv fn Store.trie_key(mut s: Store, of: Ty) -> TrieKey {
+    let t = of
+    loop {
+        if s.split_ty_con_app(t) is .Some((tc, args)) {
+            if args.len == 0 { return .Con { unique: s.tycon_unique(tc) } }
+            let fun = s.add_ty(.ConApp { tc, args: args.take(args.len - 1) })
+            return .App { fun, arg: s.ty_at(args, args.len - 1) }
+        }
+        let seen = s.core_view(t)
+        if seen.id != 0 {
+            t = seen
+            continue
+        }
+        match s.ty(t) {
+            .Var { v } => {
+                let unique = s.var(v).unique
+                let number = s.maps.get(s.type_maps.scope, unique)
+                return if number != 0 { .Bound { number: number.to_u64() } } else { .Var { unique } }
+            }
+            .App { fun, arg } => return .App { fun, arg }
+            .ForAll { .. } => return .ForAll { ty: t }
+            .Str { s: text } => return .Str { id: s.string_key(text) }
+            .Char { c } => return .Char { c: c.to_u64() + 1 }
+            .Coercion { co: _ } => return .Coercion
+            .Num { value } => {
+                if value.len > 1 || value.negative { s.panic("trie_key: a number beyond 64 bits") }
+                return .Num { n: if value.len == 0 { 0 } else { s.limbs[value.from.to_u64()] } }
+            }
+            .Cast { ty, co: _ } => t = ty
+            .Missing | .Later { .. } | .ConApp { .. } | .Fun { .. } => {
+                s.panic("trie_key")
+                return .Coercion
+            }
+        }
+    }
+}
+
+/// `lkT`
+priv fn Store.trie_get(mut s: Store, at: u32, t: Ty) -> u32 {
+    let key = s.trie_key(t)
+    let node = s.type_maps.nodes[at.to_u64()]
+    match key {
+        .Bound { number } => s.maps.get(node.bound, number)
+        .Var { unique } => s.maps.dget(node.vars, unique)
+        .App { fun, arg } => {
+            let by_arg = s.gen_get(node.apps, fun)
+            if by_arg == 0 { 0 } else { s.gen_get(by_arg, arg) }
+        }
+        .Con { unique } => s.maps.dget(node.tycons, unique)
+        .ForAll { ty } => {
+            let i = node.for_alls
+            while i != 0 {
+                let one = s.type_maps.for_alls[i.to_u64()]
+                if s.eq_type(ty, one.key) { return one.value }
+                i = one.next
+            }
+            0
+        }
+        .Str { id } => s.maps.get(node.strs, id)
+        .Num { n } => s.maps.get(node.nums, n)
+        .Char { c } => s.maps.get(node.chars, c)
+        .Coercion => node.coercion
+    }
+}
+
+/// `xtT`
+priv fn Store.trie_set(mut s: Store, at: u32, t: Ty, value: u32) -> u32 {
+    let key = s.trie_key(t)
+    let node = s.type_maps.nodes[at.to_u64()]
+    match key {
+        .Bound { number } => node.bound = s.maps.set_or_delete(node.bound, number, value)
+        .Var { unique } => node.vars = s.maps.move_to_end(node.vars, unique, value)
+        .App { fun, arg } => {
+            let by_arg = s.gen_set(s.gen_get(node.apps, fun), arg, value)
+            node.apps = s.gen_set(node.apps, fun, if by_arg == 0 { EMPTY_GEN } else { by_arg })
+        }
+        .Con { unique } => node.tycons = s.maps.move_to_end(node.tycons, unique, value)
+        .ForAll { ty } => node.for_alls = s.for_alls_set(node.for_alls, ty, value)
+        .Str { id } => node.strs = s.maps.set_or_delete(node.strs, id, value)
+        .Num { n } => node.nums = s.maps.set_or_delete(node.nums, n, value)
+        .Char { c } => node.chars = s.maps.set_or_delete(node.chars, c, value)
+        .Coercion => node.coercion = value
+    }
+    s.type_maps.nodes.push(node)
+    (s.type_maps.nodes.len() - 1).to_u32()
+}
+
+priv fn Store.for_alls_set(mut s: Store, at: u32, t: Ty, value: u32) -> u32 {
+    let one = s.type_maps.for_alls[at.to_u64()]
+    let here = at != 0 && s.eq_type(t, one.key)
+    if here && value == 0 { return one.next }
+    if at == 0 && value == 0 { return 0 }
+    let new = if at == 0 || here {
+        ForAllKey { key: if at == 0 { t } else { one.key }, value, next: one.next }
+    } else {
+        ForAllKey { key: one.key, value: one.value, next: s.for_alls_set(one.next, t, value) }
+    }
+    s.type_maps.for_alls.push(new)
+    (s.type_maps.for_alls.len() - 1).to_u32()
+}
+
+/// `fdT`
+priv fn Store.trie_values(s: Store, at: u32, mut out: Vec<u32>) {
+    let node = s.type_maps.nodes[at.to_u64()]
+    s.maps.values(node.bound, mut out)
+    for (_, x) in s.maps.dentries(node.vars) { out.push(x) }
+    let by_fun: Vec<u32> = []
+    s.gen_values(node.apps, mut by_fun)
+    for x in by_fun { s.gen_values(x, mut out) }
+    for (_, x) in s.maps.dentries(node.tycons) { out.push(x) }
+    let i = node.for_alls
+    while i != 0 {
+        out.push(s.type_maps.for_alls[i.to_u64()].value)
+        i = s.type_maps.for_alls[i.to_u64()].next
+    }
+    s.maps.values(node.strs, mut out)
+    s.maps.values(node.nums, mut out)
+    s.maps.values(node.chars, mut out)
+    if node.coercion != 0 { out.push(node.coercion) }
+}
