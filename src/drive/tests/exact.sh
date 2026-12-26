@@ -113,6 +113,26 @@ sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Short ()/' ropes/
 check "a splice waits for code that is still being made" 0 "Ropes.Short: .* and for code [0-9]{4,} us$" "$fhc" build all -v2
 sed -i '' '1s/^/{-# OPTIONS_GHC -O #-}/' ropes/src/Ropes/Short.hs; printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Long.hs
 check "and so does GHC" 0 "^GHC compiles ropes/src/Ropes/Short.hs: it asks for -O" "$fhc" build all
+printf 'most :: Int\nmost = 2\n' >>ropes/src/Ropes/Long.hs
+check "also when it gets the module at once" 0 "Compiling Ropes.Short" "$fhc" build all
+# Neither fhc's code generator nor GHC's can do this. By then others wait for the module's code, because its interface was there.
+cat >ropes/src/Ropes/Long.hs <<'END'
+{-# LANGUAGE MagicHash, UnboxedTuples #-}
+module Ropes.Long where
+import GHC.Exts
+long7 :: Int -> Int
+long7 (I# n) = case unpackFloatX4# (broadcastFloatX4# (int2Float# n)) of (# a, _, _, _ #) -> I# (float2Int# a)
+END
+sed -i '' '1s/^{-# OPTIONS_GHC -O #-}//' ropes/src/Ropes/Short.hs
+for lanes in 1 8; do
+    "$fhc" build all -v2 -j$lanes >"$tmp/out" 2>&1; code=$?
+    check "a module waits in vain for code that can't be made (-j$lanes)" 0 "Compiling Ropes.Short" cat "$tmp/out"
+    check "GHC says why, and the build ends" 1 "^\s+SIMD vector instructions require the LLVM back-end" bash -c "cat '$tmp/out'; exit $code"
+    check "the module that waited isn't left to GHC" 0 "!GHC compiles ropes/src/Ropes/Short.hs" cat "$tmp/out"
+    echo "-- again" >>ropes/src/Ropes/Long.hs
+done
+printf 'module Ropes.Long where\nlong7 :: Int -> Int\nlong7 = (* 7)\n' >ropes/src/Ropes/Long.hs
+check "then the build is good again" 0 "Compiling Ropes.Short" "$fhc" build all
 
 sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
 check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all

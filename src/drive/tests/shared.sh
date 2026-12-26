@@ -78,6 +78,8 @@ cp "$tmp/one/ropes/include/length.h" ropes/include/length.h
 check "what comes back needs no compiler" 0 "^compiled: $" compiled
 sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
 check "changed code reaches the splices that run it" 0 "Ropes.Spliced" compiled
+cp ropes/src/Ropes/Table.hs "$tmp/one/ropes/src/Ropes/Table.hs"
+check "elsewhere neither is compiled again: the splices are kept with the code that they ran" 0 "" elsewhere
 
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled
