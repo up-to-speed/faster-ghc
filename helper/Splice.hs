@@ -35,6 +35,7 @@ import Data.Dynamic (Dynamic, fromDynamic, toDyn)
 import Data.Foldable (toList)
 import Data.Int (Int64)
 import Data.IORef
+import qualified Data.IntMap.Strict as IntMap
 import Data.List (intercalate, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
@@ -47,7 +48,7 @@ import Data.Word
 import Foreign hiding (void)
 import Foreign.C
 import GHC.Conc (getNumProcessors)
-import GHC.Exts (Any, addrToAny#)
+import GHC.Exts (Any, addrToAny#, isTrue#, reallyUnsafePtrEquality#)
 import GHC.Ptr (Ptr (..))
 import System.Directory
 import System.Environment (getArgs)
@@ -215,7 +216,7 @@ client shared fd = go Nothing
     go conn = do
       message <- receive fd
       forM_ message $ \bytes -> do
-        i <- input bytes
+        i <- newIORef Map.empty >>= \ms -> input ms id bytes
         verb <- runGet word8 i
         case (verb, conn) of
           (1, _) -> runGet (opening shared fd) i >>= \c -> go (Just c)
@@ -597,8 +598,10 @@ data Conn = Conn
     -- ^ The file it stands in, which is another one than `source` after a line marker.
   , current :: IORef Int
     -- ^ Which splice of the batch it is.
-  , answers :: IORef (Map.Map B.ByteString Any)
+  , answers :: IORef (Map.Map B.ByteString Told)
     -- ^ What fhc has answered in this batch, by question.
+  , modules :: IORef (Map.Map (B.ByteString, B.ByteString) (String, String))
+    -- ^ The packages and modules of names in answers, so that each is in memory once.
   , notes :: IORef [Note]
     -- ^ Latest first.
   , tops :: IORef [[Dec]]
@@ -614,6 +617,15 @@ data Conn = Conn
   , didIO :: IORef Bool
     -- ^ Whether a splice did input or output, which fhc can't follow.
   }
+
+-- | What is known about a question that was asked before.
+data Told
+  = Same Any
+    -- ^ The answer.
+  | Once
+    -- ^ New names were made for the answer. Those of the first time can be more than later ones, because fhc then also reads declarations.
+  | Again Word64 Word64 B.ByteString
+    -- ^ The second answer, for which that many names were made from that number on: the next one is the same but for those numbers.
 
 -- | Start line and column, end line and column.
 data Spot = Spot !Int !Int !Int !Int
@@ -643,7 +655,7 @@ openingWith whole getExtensions s fd = do
     made <- newIORef False
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
     Conn s whole fd u m file (dir, vars) on (Map.fromList objs) which
-      <$> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty
+      <$> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
       <*> newIORef Map.empty <*> newIORef [] <*> newIORef False
 
@@ -1002,7 +1014,11 @@ asked c what question = do
 
 -- | Send a question and read the answer.
 waitFor :: Conn -> Out -> Get a -> (String -> IO a) -> IO a
-waitFor c o answer none = do
+waitFor c o answer none = fst <$> waitForAll c o answer none
+
+-- | The same, with the bytes of the answer.
+waitForAll :: Conn -> Out -> Get a -> (String -> IO a) -> IO (a, B.ByteString)
+waitForAll c o answer none = do
   when (exact c) $ do
     p <- peek (start o)
     readIORef (uniques c) >>= pokeByteOff p 6
@@ -1012,31 +1028,41 @@ waitFor c o answer none = do
   case reply of
     Nothing -> throwIO ThreadKilled
     Just b -> do
-      i <- input b
+      i <- input (modules c) id b
       when (exact c) (runGet eight i >>= writeIORef (uniques c))
       status <- runGet word8 i
-      if status == 0 then runGet answer i else runGet str i >>= none
+      n <- readIORef (offset i)
+      x <- if status == 0 then runGet answer i else runGet str i >>= none
+      pure (x, B.drop n b)
 
 -- | Put a question from a splice to fhc. Splices ask the same over and over, such as what a type is that
--- many others mention, so the answers are kept while the batch runs. An answer for which new names were made has others the next time.
+-- many others mention, so the answers are kept while the batch runs.
 asking :: Word8 -> Put -> Get a -> S a
 asking what question answer = conn $ \c -> do
   at' <- readIORef (current c)
   o <- asked c what (number at' <> question)
-  before <- readIORef (uniques c)
   n <- peek (used o)
   key <- peek (start o) >>= \p -> B.packCStringLen (castPtr p `plusPtr` 4, n - 4)
-  told <- Map.lookup key <$> readIORef (answers c)
-  case told of
+  known' <- Map.lookup key <$> readIORef (answers c)
+  before <- readIORef (uniques c)
+  case known' of
     -- The key says which question it is, and that decides the type.
-    Just x -> unsafeCoerce x <$ release o
-    Nothing -> do
-      x <- waitFor c o answer $ \why -> do
+    Just (Same x) -> unsafeCoerce x <$ release o
+    Just (Again first count b) -> do
+      release o
+      writeIORef (uniques c) (before + count)
+      input (modules c) (\u -> if u - first < count then u - first + before else u) b >>= runGet answer
+    _ -> do
+      (x, b) <- waitForAll c o answer $ \why -> do
         -- An empty reason means that fhc can't tell, but GHC might.
         if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c True why
         throwIO IOEnvFailure
       after <- readIORef (uniques c)
-      x <$ when (before == after) (modifyIORef' (answers c) (Map.insert key (unsafeCoerce x)))
+      let told' = case known' of
+            _ | before == after -> Same (unsafeCoerce x)
+            Nothing -> Once
+            _ -> Again before (after - before) b
+      x <$ modifyIORef' (answers c) (Map.insert key told')
 
 -- ---------------------------------------------------------------------------------------------
 -- Writing
@@ -1046,7 +1072,7 @@ data Out = Out
   { start :: Ptr (Ptr Word8)
   , room :: Ptr Int
   , used :: Ptr Int
-  , known :: IORef (Map.Map Name Int)
+  , known :: IORef Names
   , origins :: IORef (Map.Map (String, String) Int)
   , whole :: Bool
     -- ^ Whether pragmas and the exact value of every fraction count.
@@ -1062,15 +1088,15 @@ output all' = do
   u <- malloc
   p <- mallocBytes 4096
   poke s p >> poke r 4096 >> poke u 4
-  Out s r u <$> newIORef Map.empty <*> newIORef Map.empty <*> pure all'
+  Out s r u <$> newIORef (Names 0 IntMap.empty) <*> newIORef Map.empty <*> pure all'
 
 release :: Out -> IO ()
 release o = peek (start o) >>= free >> free (start o) >> free (room o) >> free (used o)
 
-snapshot :: Out -> IO (Int, Map.Map Name Int, Map.Map (String, String) Int)
+snapshot :: Out -> IO (Int, Names, Map.Map (String, String) Int)
 snapshot o = (,,) <$> peek (used o) <*> readIORef (known o) <*> readIORef (origins o)
 
-restore :: (Int, Map.Map Name Int, Map.Map (String, String) Int) -> Out -> IO ()
+restore :: (Int, Names, Map.Map (String, String) Int) -> Out -> IO ()
 restore (n, k, g) o = poke (used o) n >> writeIORef (known o) k >> writeIORef (origins o) g
 
 -- | Make sure that `n` more bytes fit, and return where they go.
@@ -1160,13 +1186,47 @@ maybeOut :: (a -> Put) -> Maybe a -> Put
 maybeOut _ Nothing = word8Out 0
 maybeOut f (Just x) = word8Out 1 <> f x
 
+-- | How many names were written, and the place of each, by `hashed`. A result has hundreds of thousands of names, but few different ones.
+data Names = Names !Int !(IntMap.IntMap Places)
+
+data Places = Place' !Name !Int Places | NoPlace
+
+-- | The text of a name and its number, but not its module: that is long, and names of the same text in several modules are rare.
+hashed :: Name -> Int
+hashed (Name (OccName occ) flavour) = go 5381 occ
+  where
+    go !h (c : cs) = go (h * 33 + ord c) cs
+    go !h [] = case flavour of
+      NameS -> h
+      NameQ _ -> h + 1
+      NameU u -> h * 33 + fromIntegral u
+      NameL u -> h * 33 + fromIntegral u + 1
+      NameG {} -> h + 2
+
+placeOf :: Name -> Places -> Int
+placeOf _ NoPlace = 0
+placeOf n (Place' m i more) = if sameName n m then i else placeOf n more
+
+-- | As `==`, but quick if the parts are the same in memory.
+sameName :: Name -> Name -> Bool
+sameName (Name (OccName a) x) (Name (OccName b) y) = same a b && case (x, y) of
+  (NameG VarName (PkgName p) (ModName m), NameG VarName (PkgName q) (ModName n)) -> same m n && same p q
+  (NameG DataName (PkgName p) (ModName m), NameG DataName (PkgName q) (ModName n)) -> same m n && same p q
+  (NameG TcClsName (PkgName p) (ModName m), NameG TcClsName (PkgName q) (ModName n)) -> same m n && same p q
+  _ -> x == y
+
+same :: String -> String -> Bool
+same !a !b = isTrue# (reallyUnsafePtrEquality# a b) || a == b
+
 -- | A name in full the first time, then its place among the names written.
 name :: Name -> Put
 name n@(Name (OccName occ) flavour) o = do
-  m <- readIORef (known o)
-  case Map.lookup n m of
-    Just i -> number i o
-    Nothing -> do
+  Names count m <- readIORef (known o)
+  let h = hashed n
+      there = IntMap.findWithDefault NoPlace h m
+  case placeOf n there of
+    i | i > 0 -> number i o
+    _ -> do
       number 0 o
       string occ o
       case flavour of
@@ -1181,7 +1241,7 @@ name n@(Name (OccName occ) flavour) o = do
         NameG (FldName parent) p q -> (tag 7 <> origin p q <> string parent) o
 #endif
       -- After its parts were forced: they may have thrown.
-      modifyIORef' (known o) (\k -> Map.insert n (Map.size k + 1) k)
+      writeIORef (known o) $! Names (count + 1) (IntMap.insert h (Place' n (count + 1) there) m)
   where
     origin (PkgName p) (ModName q) out = do
       m <- readIORef (origins out)
@@ -1523,6 +1583,10 @@ bangOut (Bang u s) = word8Out (3 * unpack + strict)
 data In = In
   { bytes :: B.ByteString
   , offset :: IORef Int
+  , origins' :: IORef (Map.Map (B.ByteString, B.ByteString) (String, String))
+    -- ^ The packages and modules of names seen so far, in this message and in others.
+  , numbered :: Word64 -> Word64
+    -- ^ The number of a new name, given the one in the message.
   , seen :: IORef (Map.Map Int Name)
   , seenOrigins :: IORef (Map.Map Int (String, String))
   }
@@ -1539,8 +1603,8 @@ instance Monad Get where
 instance MonadIO Get where
   liftIO m = Get (const m)
 
-input :: B.ByteString -> IO In
-input b = In b <$> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
+input :: IORef (Map.Map (B.ByteString, B.ByteString) (String, String)) -> (Word64 -> Word64) -> B.ByteString -> IO In
+input ms f b = (\at' -> In b at' ms f) <$> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
 
 word8 :: Get Word8
 word8 = Get $ \i -> do
@@ -1576,7 +1640,10 @@ chunk = do
     pure (B.take n (B.drop k (bytes i)))
 
 str :: Get String
-str = decode . B.unpack <$> chunk
+str = decoded <$> chunk
+
+decoded :: B.ByteString -> String
+decoded = decode . B.unpack
   where
     decode [] = []
     decode (a : as)
@@ -1603,7 +1670,7 @@ nameIn = do
     n <- Name occ <$> case t of
       0 -> pure NameS
       1 -> NameQ . ModName <$> str
-      2 -> NameU . fromIntegral <$> word64
+      2 -> word64 >>= \u -> Get (\i -> pure $! NameU (fromIntegral (numbered i u)))
       3 -> NameL . fromIntegral <$> word64
       4 -> global VarName
       5 -> global DataName
@@ -1620,7 +1687,12 @@ nameIn = do
     origin = do
       k <- word
       if k > 0 then Get (\i -> (Map.! k) <$> readIORef (seenOrigins i)) else do
-        o <- (,) <$> str <*> str
+        p <- chunk
+        m <- chunk
+        o <- Get $ \i -> do
+          others <- readIORef (origins' i)
+          let o = (decoded p, decoded m)
+          maybe (o <$ writeIORef (origins' i) (Map.insert (p, m) o others)) pure (Map.lookup (p, m) others)
         o <$ Get (\i -> modifyIORef' (seenOrigins i) (\m -> Map.insert (Map.size m + 1) o m))
 
 integerIn :: Get Integer
