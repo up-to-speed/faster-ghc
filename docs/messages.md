@@ -1,11 +1,11 @@
 # What the compiler tells the user
 
-A module with warnings doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus of
-Hackage packages, and those that `-Werror` makes errors. Other errors still go to GHC, which compiles the module again and words them. So does a warning that nobody
-has ported yet: nothing is ever compiled silently.
+A module with warnings or with type errors doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus
+of Hackage packages, those that `-Werror` makes errors, and what is wrong with types: a wrong argument, a missing instance, a misspelt variable. Other errors still go to GHC, which
+compiles the module again and words them ("Errors", below). So does every message that nobody has ported yet: nothing wrong is ever compiled silently.
 
     let made = finish_module(mut m)?                 // fails with `NotCompiled { messages, .. }` if the module is refused: `messages` is all that GHC says about it, or
-                                                     // empty if GHC has to say it (always, unless it is refused for `-Werror` alone)
+                                                     // empty if GHC has to say it
     if made.warned != "" { .. }                      // `FILE:LINE:COL: FLAG` of a warning without a text: GHC must compile the module if somebody reads warnings
     for x in shown_with_source(made.messages) { .. } // each warning with its excerpt; reads the files that the places name
 
@@ -16,7 +16,9 @@ has ported yet: nothing is ever compiled silently.
 | `msg/msg` | `Tc/Errors/Types`, `Parser/Errors/Types`, `HsToCore/Errors/Types` | `Msg`, one case for each warning, and the functions that note one |
 | `msg/doing` | `Tc/Utils/Monad` (`addErrCtxt`), `Tc/Gen/*` | `Doing`: what the type checker is at ("In the first argument of ‘f’, namely ..") |
 | `msg/{text,renamer,checker,desugarer}` | `Tc/Errors/Ppr`, `Parser/Errors/Ppr`, `HsToCore/Errors/Ppr`, `Types/Hint/Ppr`, `Types/Error/Codes` | the words and the code of each message |
-| `msg/{holes,inaccessible}` | `Tc/Errors`, `Tc/Errors/Ppr` | holes in types, the local variables that messages mention, and code behind two types that can't be equal |
+| `msg/unsolved` | `Tc/Errors` | which of the constraints that can't be solved are told, and in which order |
+| `msg/{mismatch,no_instance,unbound,holes}` | `Tc/Errors`, `Tc/Errors/Ppr`, `Rename/Unbound` | the reports about them: types that don't match, missing or ambiguous instances, names that aren't in scope and what GHC suggests, holes in types |
+| `tc/attempt` | `Tc/Utils/Monad` (`recoverM`, `checkNoErrs`, ..) | going on with the next declaration after an error |
 | `msg/report` | `Types/Error`, `Utils/Error`, `Driver/Errors` | order, first line, bullets, excerpt of the source |
 | `ppr/*` | `Utils/Ppr`, `Hs/*`, `Iface/Type`, `Core/Ppr`, `Types/Name/Ppr` | documents, and how types, expressions, patterns, declarations and Core are printed |
 | `flags/{warnings,remarks}` | `Driver/Flags`, `Driver/Session` | which warnings are on, and what GHC says about the options themselves |
@@ -49,7 +51,7 @@ GHC prints four groups, one after the other. Within a group it sorts by place.
 | Warning | What it needs |
 |---|---|
 | Orphan rules and rules with a wrong left side, if a coercion stands in them (a newtype's constructor, for example) | the printer of coercions |
-| Inaccessible code, if one of the types isn't known yet, comes from a type family, or has the name of a type in another package | more of GHC's type error messages |
+| Two types of the same name from different packages in one message | the versions of the packages |
 | `-Wunsafe`, if an overlapping instance was used | the reasons that the solver gives |
 | What the C preprocessor says | clang's own words: fhc's preprocessor only knows that there is something to say |
 
@@ -66,9 +68,31 @@ The driver itself warns about modules that are missing from the `.cabal` file (`
 
 ## Errors
 
-**An error with a text ends the module without GHC:** `NotCompiled.messages` has the whole output, the driver prints it and doesn't ask GHC. Until now only `-Werror` gives such errors
-(`Told.error`). GHC's type checker and desugarer never see `-Werror`: they go on, and all messages come at the end of the desugarer, warnings and errors together by place. Only in the
-first three groups above a fatal warning ends the run after its own group.
+**An error with a text ends the module without GHC:** `NotCompiled.messages` has the whole output, the driver prints it and doesn't ask GHC. That is so if all errors of the
+module are of these kinds:
+
+- **What the solver can't solve** (`reportUnsolved`): types that don't match, too many or too few arguments, missing, ambiguous and overlapping instances, type families without
+  an equation, `TypeError` and `Unsatisfiable`, implicit parameters, representations that aren't fixed. Variables and constructors that aren't in scope in an expression belong
+  here, too, because GHC takes them for holes.
+- **Warnings that `-Werror` makes errors.**
+
+Still with GHC: parse errors, missing modules and imports, types, classes and qualified names that aren't in scope, wrong declarations, and typed holes (`_`).
+
+**Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
+only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
+Warnings are lost then, as with GHC. **All other errors stop the module at once,** with `fail tc.err("TcRnX")`. Such a stop isn't told, and GHC compiles the module again.
+
+Two rules keep a list of errors complete:
+
+- **Where GHC catches an error and goes on, do so too** (`begin_attempt`, `recover`, `end_attempt`; `begin_check` and `end_check` for `checkNoErrs`), **or make the stop untold:**
+  `catch { e => fail e.untold() }`. Otherwise the user would see the first error and miss the others.
+- **An error that is noted is never forgotten.** `tc_rn_module` ends with `fail_if_errs_since(0, false)`: if a noted error reached the end after all, GHC looks at the module.
+
+**With `-Werror`** GHC's type checker and desugarer see no difference: they go on, and all messages come at the end of the desugarer, warnings and errors together by place. Only
+in the first three groups above a fatal warning ends the run after its own group.
+
+**Instances that a message counts** ("...plus 35 instances involving out-of-scope types") are those of the interface files that were open when the constraint was reported. With
+`ghc --make` that depends on the modules compiled before in the same process; fhc gives the numbers of `ghc -c`.
 
 ## Tests
 
