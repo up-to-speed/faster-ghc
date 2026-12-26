@@ -62,6 +62,8 @@ loop inside a loop.
 - **Packages from git are fetched once**, all at the same time, and only the commits that are needed (`Checkouts` in
   `src/cabal/project/checkouts.blood`). fhc keeps the packed packages by commit, so the first build of a new worktree takes 0.3 s. cabal clones
   every repository with its history, one after another, and again for each worktree.
+- **What one worktree has compiled serves in the others** (`src/drive/shared.blood`): Cubix's 138 modules are ready in 0.8 s in a new worktree, against
+  2.6 s if they are compiled again. Keeping a module takes less than 1 ms, after everybody who waits for it has been told.
 - **Only new packages' interfaces are read.** fhc's compiler needs what all packages declare in one database (`helper/Export.hs`). When
   one package changes, a new database starts from the last one: 0.4 s for a new version of cubix (100 modules) instead of 2 s for all 220 packages.
 - **What GHC and the C compiler say about themselves is kept** as long as their files stay the same (`answers` in the cache).

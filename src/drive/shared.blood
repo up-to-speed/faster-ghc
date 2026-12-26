@@ -1,0 +1,316 @@
+namespace fhc.drive
+
+// Compiled modules for all folders: `~/.cache/fhc/modules`.
+//
+// A project often stands in several folders, such as git worktrees, and comes back to earlier versions of its files. What the exact compiler made of a module
+// serves again wherever the module has the same text, options and imports. In what is kept, marks stand for the project's folders, and `moved_iface` gives an
+// interface file the paths of the place where it is used, so that it is still GHC's to the byte. `FHC_SHARE=off` does without.
+
+/// The shared modules, as one project uses them.
+struct SharedModules {
+    dir: str
+    folders: Folders
+    /// For each unit, what stands for how its modules are compiled.
+    how: Vec<str>
+    /// The directories of C headers that aren't the project's.
+    headers: Vec<str>
+}
+
+/// What is known about such a module besides its interface and its object file.
+@derive(std.Json)
+struct SharedModule {
+    messages: Vec<str>
+    printed: str
+    iface: str
+    object: str
+    abi: str
+    flags: fhc.exact.core.FlagText
+    /// What its compilation turned out to depend on besides text, options and imports: files that CPP and splices read, and modules whose code splices ran.
+    files: Vec<SharedFile>
+    ran: Vec<SharedFile>
+}
+
+/// A file, or a module as `unit:Module`, with the hash of its content or of its object file.
+@derive(std.Json)
+struct SharedFile { name: str, hash: str }
+
+/// Where a project and fhc's files for it are, with the marks that stand for these paths.
+struct Folders { places: Vec<(str, str)> }
+
+/// Entries of another version are never found.
+const SHARED_VERSION: str = "1"
+/// How many results are kept for a module with the same text, options and imports. They differ in the files that it read.
+const MAX_VARIANTS: u64 = 8
+/// How much all of them may take, and which part of the space that the disk has left. Most of it is shared with the projects' own files, where the disk can do that.
+const SHARED_BYTES: u64 = 2_000_000_000
+const SHARED_PART: u64 = 8
+/// How long nobody looks whether it is more.
+const TIDY_AFTER: i64 = 3_600_000_000_000
+const REFUSAL_DAYS: i64 = 30
+
+/// The folder for shared modules, or nothing.
+fn shared_dir() -> str needs { std.sys.Env } { if (std.sys.Env.var("FHC_SHARE") ?? "") == "off" { "" } else { "${cache_dir()}/modules" } }
+
+fn Folders.of(root: str, state: str) -> Folders needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    // `state` is usually in `root`.
+    for (path, mark) in [(state.clone(), "\u{1}state\u{1}"), (root.clone(), "\u{1}root\u{1}")] {
+        out.push((path.clone(), mark.clone()))
+        let real = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+        if real != path { out.push((real, "\u{1}real$mark")) }
+    }
+    Folders { places: out }
+}
+
+/// A text with marks in place of the folders.
+fn Folders.hide(f: Folders, text: str) -> str {
+    let out = text.clone()
+    for (path, mark) in f.places { if out.contains(path) { out = replaced(out, path, mark) } }
+    out
+}
+
+/// The same text for a project with these folders.
+fn Folders.show(f: Folders, text: str) -> str {
+    if !text.contains("\u{1}") { return text.clone() }
+    let out = text.clone()
+    for (path, mark) in f.places { out = out.replace(mark, path) }
+    out
+}
+
+/// Whether some bytes name one of the folders.
+fn Folders.are_in(f: Folders, bytes: [u8]) -> bool { f.places.any({ p: (str, str) => std.bytes.rfind(bytes, std.bytes.of_str(p.0)) is .Some(_) }) }
+
+/// `text` with `to` in place of the path `from`, except where a longer name starts with it.
+fn replaced(text: str, from: str, to: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = std.text.find(rest, from) catch { NotFound => break }
+        let end = at + from.len()
+        let next = if end < rest.len() { std.bytes.of_str(rest)[end] } else { '/' }
+        let longer = next >= 'a' && next <= 'z' || next >= 'A' && next <= 'Z' || next >= '0' && next <= '9' || next == '_' || next == '-' || next == '.' || next > 127
+        out.push(rest[..at])
+        out.push(if longer { from } else { to })
+        rest = rest[end..].clone()
+    }
+    "$out$rest"
+}
+
+/// None if they aren't wanted. `packs` stands for the installed packages, `headers` has where each unit finds their C headers, and `warn` is whether somebody reads
+/// the warnings.
+fn SharedModules.of(job: Job, packs: str, headers: Vec<Vec<str>>, warn: bool) -> Option<SharedModules> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = shared_dir()
+    if dir == "" || job.root.len() < 2 { return .None }
+    let folders = Folders.of(job.root, job.state)
+    let about = "$SHARED_VERSION ${this_fhc()} $packs $warn ${std.sys.Env.var("GHC_NO_UNICODE") is .Some(_)}"
+    let how: Vec<str> = []
+    let others: Vec<str> = []
+    for i in 0..job.units.len() {
+        let u = job.units[i]
+        how.push(digest("$about\n${u.id}\n${u.package}\n${folders.hide(u.dir)}\n${folders.hide(std.text.join(u.options, "\n"))}\n\n${folders.hide(std.text.join(headers[i], "\n"))}"))
+        for l in [headers[i].clone(), u.header_dirs()] { for d in l { if folders.hide(d) == d && !others.contains(within(u.dir, d)) { others.push(within(u.dir, d)) } } }
+    }
+    others.push(within("/", std.path.parent(job.version_header()) catch { NotFound => "/none" }))
+    .Some(SharedModules { dir, folders, how, headers: move others })
+}
+
+/// The folder for the results of a module: its name stands for all that is known before the module is compiled. `w` knows the interfaces that it imports.
+fn SharedModules.entry(m: SharedModules, s: Shop, w: Works, node: u64) -> str {
+    let n = s.graph.nodes[node]
+    // Sums, because the order of the project's modules doesn't matter.
+    let (a, b) = (0u64, 0u64)
+    for l in [s.reach[node][..], s.boots[node][..]] {
+        for r in l {
+            let iface = std.bytes.of_str(w.notes[s.note[r]].iface)
+            let seed = s.names[r]
+            a = a.wrapping_add(std.hash.xxh64(iface, seed))
+            b = b.wrapping_add(std.hash.xxh64(iface, seed ^ 0x9e3779b97f4a7c15))
+        }
+    }
+    let twin = if n.twin is .Some(boot) { w.notes[s.note[boot]].iface.clone() } else { "" }
+    let key = digest("${m.how[n.unit]}\n${n.header.name} ${n.boot}\n${m.folders.hide(under(s.job.units[n.unit].dir, n.file))}\n${n.hash}\n$a $b $twin")
+    "${m.dir}/${key[..2]}/${key[2..]}"
+}
+
+/// Stands for a node's module among all of a project's.
+fn module_seed(unit: str, n: Node) -> u64 { std.hash.xxh64(std.bytes.of_str("$unit:${n.header.name}${if n.boot { " boot" } else { "" }}"), 0) }
+
+/// Puts the interface and the object file of a module in place that were made of the same things before, and says what there is to say about them. None if there
+/// are none.
+fn Shop.find_shared(s: Shop, b: Begun) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(m) = s.shared else { return .None }
+    if b.entry == "" || s.job.force { return .None }
+    for e in std.sys.Fs.list(b.entry) catch { _ => { return .None } } {
+        if !e.name.ends_with(".json") { continue }
+        let file = "${b.entry}/${e.name}"
+        let x: SharedModule = std.json.decode(std.sys.Fs.read_text(file) catch { _ => { continue } }) catch { _ => { continue } }
+        if !m.holds(s, b, x) { continue }
+        let stem = file[..file.len() - 5].clone()
+        let n = s.graph.nodes[b.node]
+        let (iface, object) = s.outputs(b.node)
+        let hidden = std.sys.Fs.read("$stem.hi") catch { _ => { continue } }
+        let flags = fhc.exact.core.FlagText { includes: [ m.folders.show(d) for d in x.flags.includes ], cpp: [ m.folders.show(o) for o in x.flags.cpp ], ..x.flags.clone() }
+        let .Some(bytes) = fhc.exact.core.moved_iface(hidden, s.job.units[n.unit].id, n.header.name, flags, { t => m.folders.show(t) }) else { continue }
+        let placed = try {
+            put_bytes(iface, bytes)?
+            let _ = std.sys.Fs.copy_file("$stem.o", object)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !placed || Stamp.take(object).hash != x.object { continue }
+        if is_older_than_a_day(file) { std.sys.Fs.set_times(file, .Omit, .Now) catch { _ => () } }
+        let ran: Vec<u32> = []
+        for i in 0..b.task.imports.len() { if x.ran.any({ r: SharedFile => r.name == s.module_name(s.reach[b.node][i]) }) { ran.push(b.task.imports[i].number) } }
+        return .Some(Answer {
+            ok: true, messages: [ m.folders.show(t) for t in x.messages ], printed: m.folders.show(x.printed), files: [ m.folders.show(f.name) for f in x.files ], ran: move ran, source: n.hash.clone(), iface: x.iface.clone()
+            object: x.object.clone(), abi: x.abi.clone(), laps: "shared", ..Answer.refuse("")
+        })
+    }
+    .None
+}
+
+/// Whether a result fits: the files and the code that it depends on are the same here.
+fn SharedModules.holds(m: SharedModules, s: Shop, b: Begun, x: SharedModule) -> bool needs { std.sys.Fs } {
+    for f in x.files { if Stamp.take(m.folders.show(f.name)).hash != f.hash { return false } }
+    for r in x.ran {
+        let found = false
+        for i in 0..b.task.imports.len() { found = found || b.task.imports[i].object == r.hash && s.module_name(s.reach[b.node][i]) == r.name }
+        if !found { return false }
+    }
+    true
+}
+
+/// A node's module as others in the project can call it.
+fn Shop.module_name(s: Shop, node: u64) -> str { "${s.job.units[s.graph.nodes[node].unit].id}:${s.graph.nodes[node].header.name}" }
+
+/// Keeps what the exact compiler made of a module. `files` are those that it read. Says why that can't be, or nothing.
+fn Shop.share(s: Shop, b: Begun, a: Answer, files: Vec<Stamp>) -> str needs { std.sys.Fs } {
+    let .Some(m) = s.shared else { return "nothing is shared" }
+    let n = s.graph.nodes[b.node]
+    if b.entry == "" || !a.ok || a.source != n.hash { return "it has no result" }
+    if a.apart != "" { return a.apart.clone() }
+    let .Some(flags) = a.flags else { return "its options aren't known" }
+    let x = SharedModule {
+        messages: [ m.folders.hide(t) for t in a.messages ], printed: m.folders.hide(a.printed), iface: a.iface.clone(), object: a.object.clone(), abi: a.abi.clone()
+        flags: fhc.exact.core.FlagText { includes: [ m.folders.hide(d) for d in flags.includes ], cpp: [ m.folders.hide(o) for o in flags.cpp ], ..flags.clone() }
+        files: [], ran: []
+    }
+    for f in files {
+        let name = m.folders.hide(f.path)
+        // Another folder may have another file in the place of one that is neither the project's nor a package's.
+        if f.hash == "" || name == f.path && !m.headers.any({ d: str => f.path.starts_with("$d/") }) { return "it depends on ${f.path}" }
+        x.files.push(SharedFile { name, hash: f.hash.clone() })
+    }
+    for i in 0..b.task.imports.len() { if a.ran.contains(b.task.imports[i].number) { x.ran.push(SharedFile { name: s.module_name(s.reach[b.node][i]), hash: b.task.imports[i].object.clone() }) } }
+    let text = std.json.encode(x)
+    let (iface, object) = s.outputs(b.node)
+    try {
+        let hidden = fhc.exact.core.moved_iface(std.sys.Fs.read(iface)?, s.job.units[n.unit].id, n.header.name, x.flags, { t => m.folders.hide(t) })
+        let .Some(bytes) = hidden else { return "its interface can't be moved" }
+        // What else names the project's folder belongs to this folder only.
+        if m.folders.are_in(bytes) || m.folders.are_in(std.bytes.of_str(text)) || m.folders.are_in(std.sys.Fs.read(object)?) { return "it contains the name of the project's folder" }
+        let others = std.sys.Fs.list(b.entry) catch { _ => [] }
+        if others.len() >= 3 * MAX_VARIANTS { std.sys.Fs.remove_tree(b.entry)? }
+        std.sys.Fs.make_dir_all(b.entry)?
+        let stem = "${b.entry}/${digest("${std.json.encode(x.files)} ${std.json.encode(x.ran)}")[..12]}"
+        std.sys.Fs.write_atomic("$stem.hi", bytes)?
+        let _ = std.sys.Fs.copy_file(object, "$stem.o")?
+        // Without this file the others don't count.
+        std.sys.Fs.write_atomic("$stem.json", text)?
+        ""
+    } catch { std.sys.IoError { path, .. } => "$path can't be written" }
+}
+
+/// What the fast compiler couldn't compile, wherever it tried: files that say why.
+struct Refusals {
+    /// Their folder, or nothing.
+    dir: str
+    /// For each unit, what stands for how its modules are compiled.
+    how: Vec<str>
+}
+
+fn Refusals.of(job: Job) -> Refusals needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = shared_dir()
+    if dir == "" { return Refusals { dir, how: [] } }
+    let folders = Folders.of(job.root, job.state)
+    let about = this_fhc()
+    Refusals { dir: "$dir/refused", how: [ digest("$about\n${u.id}\n${folders.hide(std.text.join(u.options, "\n"))}") for u in job.units ] }
+}
+
+fn Refusals.file(r: Refusals, n: Node) -> str { "${r.dir}/${digest("${r.how[n.unit]} ${n.header.name} ${n.hash}")}" }
+
+/// Why it couldn't compile a module with this text and these options, or nothing.
+fn Refusals.why(r: Refusals, n: Node) -> str needs { std.sys.Fs } { if r.dir == "" { "" } else { std.sys.Fs.read_text(r.file(n)) ?? "" } }
+
+fn Refusals.note(r: Refusals, n: Node, why: str) needs { std.sys.Fs } {
+    if r.dir == "" { return }
+    std.sys.Fs.make_dir_all(r.dir) catch { _ => () }
+    std.sys.Fs.write_atomic(r.file(n), why) catch { _ => () }
+}
+
+/// Has another process look whether the shared modules take too much space, unless one did so a short while ago.
+fn SharedModules.tidy(m: SharedModules) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let note = "${m.dir}/tidied"
+    if look(note) is .Some(t) && std.sys.Clock.wall().ns - t.modified.ns < TIDY_AFTER { return }
+    std.sys.Fs.write_atomic(note, "") catch { _ => { return } }
+    start_aside("/usr/bin/nice", ["-n", "10", std.sys.Process.self_path() ?? "", "--tidy-modules", m.dir.clone()], "/")
+}
+
+/// `fhc --tidy-modules DIR`: drops the modules that nobody has used for the longest time, until the others are no more than `SHARED_BYTES` and leave the disk
+/// some space.
+pub fn tidy_modules_process(dir: str) -> u8 needs { Machine } {
+    drop_unused(dir, std.num.min(SHARED_BYTES, free_space(dir) * 1024 / SHARED_PART))
+    0
+}
+
+fn drop_unused(dir: str, limit: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let all: Vec<(i64, u64, str)> = []
+    for a in std.sys.Fs.list(dir) catch { _ => [] } {
+        if a.kind != .Dir { continue }
+        for b in std.sys.Fs.list("$dir/${a.name}") catch { _ => [] } {
+            let path = "$dir/${a.name}/${b.name}"
+            if a.name == "refused" {
+                if look(path) is .Some(f) && now - f.modified.ns > REFUSAL_DAYS * 86_400_000_000_000 { std.sys.Fs.remove(path) catch { _ => () } }
+                continue
+            }
+            let (used, size) = (0i64, 0u64)
+            for f in std.sys.Fs.list(path) catch { _ => [] } {
+                let .Some(about) = look("$path/${f.name}") else { continue }
+                size += about.len
+                used = std.num.max(used, about.modified.ns)
+            }
+            all.push((used, size, path))
+        }
+    }
+    all.sort_by({ a, b => b.0.cmp(a.0) })
+    let sum = 0u64
+    for (_, size, path) in all {
+        sum += size
+        if sum > limit { std.sys.Fs.remove_tree(path) catch { _ => () } }
+    }
+}
+
+test "marks stand for a project's folders" {
+    let f = Folders { places: [("/w/a/dist/fhc", "\u{1}state\u{1}"), ("/w/a", "\u{1}root\u{1}")] }
+    let text = "-I/w/a/include /w/a/dist/fhc/gen:/w/a /w/ab /w/a.b/c '/w/a'"
+    let hidden = f.hide(text)
+    assert hidden == "-I\u{1}root\u{1}/include \u{1}state\u{1}/gen:\u{1}root\u{1} /w/ab /w/a.b/c '\u{1}root\u{1}'"
+    assert f.show(hidden) == text
+    let g = Folders { places: [("/z/state", "\u{1}state\u{1}"), ("/z/b", "\u{1}root\u{1}")] }
+    assert g.show(hidden) == "-I/z/b/include /z/state/gen:/z/b /w/ab /w/a.b/c '/z/b'"
+    assert f.are_in(std.bytes.of_str("x/w/a/y")) && !g.are_in(std.bytes.of_str("x/w/a/y")) && f.hide("none") == "none"
+}
+
+test "the modules that nobody used for the longest time go first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for (name, time) in [("aa/1", 10i64), ("aa/2", 30), ("bb/3", 20), ("refused/x", 1)] {
+            let dir = if name.starts_with("refused") { "/m/refused" } else { "/m/$name" }
+            std.sys.Fs.make_dir_all(dir)?
+            let file = if name.starts_with("refused") { "/m/$name" } else { "$dir/v.json" }
+            std.sys.Fs.write_atomic(file, "0123456789")?
+            std.sys.Fs.set_times(file, .Omit, .At(std.time.Timestamp { ns: time }))?
+        }
+        drop_unused("/m", 20)
+        assert exists("/m/aa/2/v.json") && exists("/m/bb/3/v.json") && !exists("/m/aa/1")
+    }
+}

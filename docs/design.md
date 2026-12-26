@@ -45,6 +45,13 @@ work is lost. fhc remembers the sources that a compiler couldn't compile by thei
 another library of the project needs that library itself in GHC, which isn't there: then GHC compiles the whole project. The exact
 compiler needs only the object files.
 
+**What the exact compiler makes of a module serves in every folder** (`src/drive/shared.blood`). A module's entry in `~/.cache/fhc/modules` is found by all
+that is known before compiling: this fhc, the packages, options, text, and the hashes of the interfaces that it reaches. It lists what only compiling
+showed: the files that CPP and splices read, and the modules whose code splices ran, with their hashes. If those are the same here, the module is taken. Object files don't depend
+on the folder and are copied as clones, which take no space. Interface files name headers and object files by their full paths and have a hash of the
+options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. A module stays where it is if its splices do input
+or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), or if GHC compiled it.
+
 **Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
 module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,
 `src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and

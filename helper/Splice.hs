@@ -611,6 +611,8 @@ data Conn = Conn
     -- ^ Finalizers of the exact compiler's splices, by a number for each splice that had some, the last ones first.
   , lacking :: IORef [String]
     -- ^ What a splice asked for that fhc doesn't do.
+  , didIO :: IORef Bool
+    -- ^ Whether a splice did input or output, which fhc can't follow.
   }
 
 -- | Start line and column, end line and column.
@@ -643,7 +645,7 @@ openingWith whole getExtensions s fd = do
     Conn s whole fd u m file (dir, vars) on (Map.fromList objs) which
       <$> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
-      <*> newIORef Map.empty <*> newIORef []
+      <*> newIORef Map.empty <*> newIORef [] <*> newIORef False
 
 -- | All code the module may use. The modules of a component name the same list of libraries, which
 -- is sent once.
@@ -852,6 +854,7 @@ trailer c o = do
   listOut string ls o
   os <- atomicModifyIORef' (ran c) (\r -> (Set.empty, Set.toList r))
   listOut string os o
+  atomicModifyIORef' (didIO c) (\b -> (False, b)) >>= \b -> boolOut b o
   where
     takeAll r = reverse <$> atomicModifyIORef' r (\xs -> ([], xs))
     spotOut (Spot a b x y) = number a <> number b <> number x <> number y
@@ -955,6 +958,10 @@ instance Quasi S where
     file <- readIORef (hereIn c)
     pure (Loc file (unit c) (modul c) (l1, c1) (l2, c2))
   qGetPackageRoot = pure "."
+  qRunIO act = liftIO $ do
+    me <- myThreadId
+    readIORef conns >>= maybe (pure ()) (\c -> writeIORef (didIO c) True) . Map.lookup me
+    act
   qAddDependentFile f = conn $ \c -> modifyIORef' (files c) (f :)
   qAddTempFile suffix = liftIO $ do
     dir <- getTemporaryDirectory

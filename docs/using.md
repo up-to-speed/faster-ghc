@@ -81,6 +81,11 @@ cabal built, so the first real `cabal build` after a switch continues where caba
   library, once with `-threaded` and once without. Copies of a program need it too, so they work on this machine
   only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
   A new program's first start takes 0.1 to 0.4 s longer, because macOS examines it.
+- **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
+  what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text, options
+  and imports. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
+  what the disk has free. A splice that reads a file and doesn't tell GHC so (`addDependentFile`) runs in every worktree. `FHC_SHARE=off`
+  does without all this.
 - **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
   the same; `cabal check` stays what it was.)
 - **The fast compiler prints no warnings.** `FHC_COMPILER=ghc cabal typecheck` shows GHC's.

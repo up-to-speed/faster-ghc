@@ -9,6 +9,8 @@ o=$(slot 1 blood check src/exact 2>&1); [ "$(tail -1 <<< "$o")" = "ok: check" ] 
 slot 2 blood build fhc.exact.core.tools.main -o out/exact-tools > out/suites/build.txt 2>&1 || { head -40 out/suites/build.txt; exit 1; }
 export EXACT_TOOLS=$PWD/out/exact-tools TOOL=$PWD/out/compile-tool
 for t in hi-tool compile-tool; do rm -f out/$t; sh tests/build-tool.sh - out/$t; done
+# The suites build it too. Two at once would disturb each other.
+tools/oracle/stages/build.sh "$PWD/out/stages" 2> out/suites/setup.txt || { tail -3 out/suites/setup.txt; exit 1; }
 bash tests/hi/setup.sh > out/suites/setup.txt 2>&1 || { tail -3 out/suites/setup.txt; exit 1; }
 run() {
     name=$1; n=$2; shift 2; s=$SECONDS

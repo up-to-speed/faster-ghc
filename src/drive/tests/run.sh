@@ -171,7 +171,7 @@ echo "-- the last comment" >>$internal
 both() { "$fhc" build all & "$fhc" build all; local first=$?; wait $! && return $first; }
 check "two builds at once take turns" 0 "^Up to date$" both
 "$fhc" clean; rm -rf dist-newstyle/fhc
-check "a build after clean compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all
+check "a build after clean compiles everything" 0 "Compiling .*Data.Shape.Embedded" env FHC_SHARE=off "$fhc" build all
 if [ "$(cabal --numeric-version)" = 3.14.1.0 ]; then
     check "fhc plans without cabal" 1 "" test -d dist-newstyle/fhc/cabal/src
     check "fhc's plan is cabal's" 0 "" diff "$tmp/plan" <(plan)

@@ -1,0 +1,89 @@
+#!/bin/bash
+# A project in two folders: what one has compiled serves in the other (`src/drive/shared.blood`), with the same bytes as if it was compiled there.
+# Needs what run.sh needs.
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+fhc=${FHC_PROGRAM:-$root/out/fhc}
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
+# A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
+mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
+if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+export HOME=$tmp/home
+finish() { for d in one other/two other/three other/four; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
+trap finish EXIT
+failures=0
+
+# check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
+check() {
+    local name=$1 want=$2 pattern=$3 text code good=1
+    shift 3
+    text=$("$@" 2>&1); code=$?
+    [ "$code" = "$want" ] || good=0
+    if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$text" && good=0
+    else grep -Eq -- "$pattern" <<<"$text" || good=0; fi
+    if [ $good = 1 ]; then echo "ok      $name"; else
+        failures=$((failures + 1))
+        echo "FAILED  $name: exit status $code, wanted $want and /$pattern/ in:"; sed 's/^/        /' <<<"$text" | tail -${LINES_SHOWN:-15}
+    fi
+}
+# Which modules a build compiles, in one line.
+compiled() { "$fhc" build all "$@" >"$tmp/out" 2>&1 || { cat "$tmp/out"; return 1; }; echo "compiled: $(sed -n 's/.*\] Compiling \([^ ]*\) .*/\1/p' "$tmp/out" | sort | tr '\n' ' ')"; }
+
+cp -R "$here/exact" "$tmp/one"; cd "$tmp/one" || exit 1
+# Two splices that read a file. One says so.
+echo first >ropes/word.txt
+cat >ropes/src/Ropes/Word.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+module Ropes.Word (word) where
+import Language.Haskell.TH
+import Language.Haskell.TH.Syntax
+word :: String
+word = $(addDependentFile "word.txt" >> runIO (readFile "word.txt") >>= litE . stringL . head . lines)
+END
+sed 's/Ropes.Word/Ropes.Secret/; s/addDependentFile "word.txt" >> //' ropes/src/Ropes/Word.hs >ropes/src/Ropes/Secret.hs
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import qualified Ropes.Word; import qualified Ropes.Secret/' ropes/src/Ropes.hs
+sed -i '' 's/^module Ropes (/module Ropes (words2, /' ropes/src/Ropes.hs
+sed -i '' 's/^report = \[/report = [words2, /; s/^import Ropes (total)/import Ropes (total, words2)/' climb/src/Climb.hs
+printf '\nwords2 :: String\nwords2 = Ropes.Word.word ++ " " ++ Ropes.Secret.word\n' >>ropes/src/Ropes.hs
+sed -i '' 's/^\( *\)Ropes.Table$/&\n\1Ropes.Word\n\1Ropes.Secret/' ropes/ropes.cabal
+
+# Another folder with the same sources.
+folder() { mkdir -p "$tmp/other"; rsync -a --exclude dist-newstyle "$tmp/one/" "$tmp/other/$1"; cd "$tmp/other/$1" || exit 1; }
+
+"$fhc" build all >"$tmp/first" 2>&1; code=$?
+check "a first build compiles everything" 0 "Compiling Ropes.Table" bash -c "cat '$tmp/first'; exit $code"
+folder two
+export FHC_SHARE=off
+check "without sharing, another folder compiles everything too" 0 "Ropes.Table" compiled
+unset FHC_SHARE
+cp -R dist-newstyle/fhc/exact "$tmp/alone"; rm -rf dist-newstyle
+# GHC compiles Fast. Calls has a C header, and nobody knows what Secret reads.
+check "with it, only what can't be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
+same() { (cd "$tmp/alone" && find . -name '*.dyn_*' -type f | sort) >"$tmp/files"; [ -s "$tmp/files" ] && while read -r f; do cmp "$tmp/alone/$f" "dist-newstyle/fhc/exact/$f" || return 1; done <"$tmp/files"; }
+check "all files are the same as without" 0 "" same
+check "the program runs" 0 "^first first$" "$fhc" run climb
+check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
+
+echo "waste x = ()" >>ropes/strands/Ropes/Strand.hs
+sed -i '' '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Strand.hs
+check "a changed module is compiled" 0 "^compiled: Ropes.Strand $" compiled
+warning="^ropes/strands/Ropes/Strand.hs:[0-9]+:7: warning: .GHC-40910. .-Wunused-matches.$"
+cp ropes/strands/Ropes/Strand.hs "$tmp/one/ropes/strands/Ropes/Strand.hs"
+elsewhere() { (cd "$tmp/one" && "$fhc" build all >"$tmp/out" 2>&1 && ! grep Compiling "$tmp/out" && cat "$tmp/out"); }
+check "elsewhere it isn't, but its warnings are shown" 0 "$warning" elsewhere
+sed 's/LENGTH 40/LENGTH 42/' ropes/include/length.h >"$tmp/length.h"; cat "$tmp/length.h" >ropes/include/length.h
+check "a changed header reaches CPP" 0 "Ropes.Macros" compiled
+cp "$tmp/one/ropes/include/length.h" ropes/include/length.h
+check "what comes back needs no compiler" 0 "^compiled: $" compiled
+sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
+check "changed code reaches the splices that run it" 0 "Ropes.Spliced" compiled
+
+folder three; echo second >ropes/word.txt
+check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled
+check "and get its content" 0 "^second second$" "$fhc" run climb
+for f in "$FHC_CACHE"/modules/*/*/*.o; do echo damaged >"$f"; done
+folder four
+check "damaged files are of no use" 0 "Ropes.Table" compiled
+check "nor do they reach a program" 0 "^first first$" "$fhc" run climb
+[ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

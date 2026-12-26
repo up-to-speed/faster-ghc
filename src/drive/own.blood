@@ -105,6 +105,8 @@ struct Shop {
     graph: Graph
     /// The place of each node's module in the notes.
     note: Vec<u64>
+    /// By node, its `module_seed`.
+    names: Vec<u64>
     /// The nodes that each node reaches through imports, in order. If one way leads to a module and another to its `hs-boot` file, the file is in `boots`.
     reach: Vec<Vec<u64>>
     boots: Vec<Vec<u64>>
@@ -125,10 +127,17 @@ struct Shop {
     compiler: Compiler
     ghc: GhcAlone
     job: Job
+    /// Where the units find the C headers of packages, for the exact compiler.
+    headers: Vec<Vec<str>>
+    shared: Option<SharedModules>
+    refusals: Refusals
 }
 
 /// A message for each module that waits: for fhc's compiler, and for GHC. `Works.begin` says which module it is.
 struct Queues { ours: std.sync.Channel<()>, ghc: std.sync.Channel<()> }
+
+/// A module that a lane has taken up. `entry` is its place among the shared modules, or nothing.
+struct Begun { node: u64, task: Task, entry: str }
 
 /// What the lanes change, one at a time.
 struct Works {
@@ -142,8 +151,11 @@ struct Works {
     /// Modules that are not up to date yet, and those of them that are being compiled or wait for a lane.
     left: u64
     busy: u64
-    /// The nodes that were taken up so far.
+    /// The nodes that somebody compiled or is compiling.
     begun: Vec<u64>
+    /// How many modules were found among the shared ones, and how many are new there.
+    found: u64
+    added: u64
     /// Why somebody else has to take over.
     why: str
     news: bool
@@ -187,13 +199,16 @@ fn flag_for_ghc(o: str) -> str {
     ""
 }
 
-/// Why the fast compiler couldn't compile a module, if it tried this source before.
-fn Job.refused_before(job: Job, g: Graph, notes: Vec<Note>) -> str {
+/// Why the fast compiler couldn't compile a module, if it tried this source before, here or in another folder.
+fn Job.refused_before(job: Job, g: Graph, notes: Vec<Note>, refusals: Refusals) -> str needs { std.sys.Fs } {
     let refused: Map<str, u64> = Map.new()
     for i in 0..notes.len() { if notes[i].refused != "" { refused.insert("${notes[i].unit} ${notes[i].name} ${notes[i].refused}", i) } }
-    if refused.is_empty() { return "" }
     let how = [options_digest(u) for u in job.units]
-    for n in g.nodes { if refused.lookup("${job.units[n.unit].id} ${n.header.name} ${attempt(how, n)}") is .Some(i) { return notes[i].why.clone() } }
+    for n in g.nodes {
+        if refused.lookup("${job.units[n.unit].id} ${n.header.name} ${attempt(how, n)}") is .Some(i) { return notes[i].why.clone() }
+        let why = refusals.why(n)
+        if why != "" { return why }
+    }
     ""
 }
 
@@ -213,8 +228,9 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let about = "${this_fhc()} ${packages.key}$packs"
     let dir = "${job.state}/${if maker == .Own { "own" } else { "exact" }}"
     let notes = Notes.read("$dir/notes.json", about)
+    let refusals = if maker == .Own { Refusals.of(job) } else { Refusals { dir: "", how: [] } }
     if maker == .Own {
-        let known = job.refused_before(g, notes)
+        let known = job.refused_before(g, notes, refusals)
         if known != "" { fail Broken { text: known } }
         job.make_packages(packages)?
     } else if notes.is_empty() {
@@ -233,15 +249,17 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     c.args = [if maker == .Own { "--compiler" } else { "--exact-compiler" }, order_in(dir), "$memory"]
     c.cwd = job.root.clone()
     c.env = .Some(job.environment())
+    let headers = if maker == .Own { [] } else { job.headers() }
+    let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
-        graph: g.clone(), note: [], reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
         ghc: GhcAlone.new(job, limit / 2), job: job.clone()
     }
     let all = shop.survey(move notes)
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
     let runs = [ shop.has_splices(i) || maker != .Own && shop.graph.nodes[i].runs for i in 0..count ]
-    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], why: "", news: false, wrong: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -261,6 +279,8 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let Queues { ours, ghc } = move queues
     std.sync.Channel.release(move ours)
     std.sync.Channel.release(move ghc)
+    if works.found > 0 { job.report.detail("Compiled before, here or in another folder: ${works.found} modules") }
+    if works.added > 0 { if shop.shared is .Some(m) { m.tidy() } }
     put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: works.notes.clone() }))?
     let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty(), errors: [], modules: [], files: [] }
     if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
@@ -308,6 +328,7 @@ fn Job.ask_ghc(job: Job, shop: Shop, works: Works, dir: str, about: str) -> Made
     for n in works.wrong {
         notes[shop.note[n]].refused = attempt(shop.how, shop.graph.nodes[n])
         notes[shop.note[n]].why = why.clone()
+        shop.refusals.note(shop.graph.nodes[n], why)
     }
     put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: move notes }))?
     Made { why, news: true, outcome }
@@ -455,21 +476,23 @@ fn Works.give_to_ghc(mut w: Works, node: u64, queues: Queues) {
     let _ = queues.ghc.send(())
 }
 
-/// Hands out the module that holds up the most of those that wait for fhc's compiler, or for GHC. The last number is its place in the count, or 0 if some lane
-/// had it before. Nothing if the build is over.
-fn Works.begin(mut w: Works, s: Shop, by_ghc: bool) -> Option<(u64, Task, u64)> {
+/// Hands out the module that holds up the most of those that wait for fhc's compiler, or for GHC. Nothing if the build is over.
+fn Works.begin(mut w: Works, s: Shop, by_ghc: bool) -> Option<Begun> {
     if w.why != "" { return .None }
     let .Some(node) = (if by_ghc { w.schedule.foremost(mut w.theirs) } else { w.schedule.foremost(mut w.ours) }) else { return .None }
-    let place = 0u64
-    if !w.begun.contains(node) {
-        w.begun.push(node)
-        place = w.begun.len()
-    }
     let imports: Vec<Reached> = []
     for r in s.reach[node] { imports.push(Reached { number: s.note[r].to_u32() + 1, object: w.notes[s.note[r]].object.clone() }) }
     let boot = if s.graph.nodes[node].twin is .Some(t) { s.note[t].to_u32() + 1 } else { 0u32 }
     let boots = [ s.note[r].to_u32() + 1 for r in s.boots[node] ]
-    .Some((node, Task { number: s.note[node].to_u32() + 1, imports, boots: move boots, boot }, place))
+    let entry = if s.shared is .Some(m) && !by_ghc { m.entry(s, w, node) } else { "" }
+    .Some(Begun { node, task: Task { number: s.note[node].to_u32() + 1, imports, boots: move boots, boot }, entry })
+}
+
+/// The place of a module in the count of those that are compiled, or 0 if some lane had it before.
+fn Works.place(mut w: Works, node: u64) -> u64 {
+    if w.begun.contains(node) { return 0 }
+    w.begun.push(node)
+    w.begun.len()
 }
 
 /// Lets others go on with a module's interface while its code is being made.
@@ -491,6 +514,7 @@ fn Works.finish(mut w: Works, s: Shop, node: u64, a: Answer, move made: Vec<Stam
     if a.lacks != "" {
         w.notes[at].refused = attempt(s.how, n)
         w.notes[at].why = "$file: ${a.lacks}"
+        if s.maker == .Own { s.refusals.note(n, w.notes[at].why) }
         if s.maker != .Own && !by_ghc {
             news = "GHC compiles $file: ${a.lacks}."
             w.give_to_ghc(node, queues)
@@ -529,11 +553,20 @@ fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.
     let child: Option<std.sys.IoChild> = .None
     loop {
         let _ = queues.ours.recv() catch { _ => break }
-        let .Some((node, t)) = s.take(false, works) else { continue }
-        let a = s.compiler.ask(mut child, t, { a => s.announce(node, a, queues, works) })
-        let n = s.graph.nodes[node]
+        let .Some(b) = s.take(false, works) else { continue }
+        if s.find_shared(b) is .Some(a) {
+            let _: () = works.with({ w => w.found += 1 })
+            let _ = s.settle(b.node, a, false, queues, works)
+            continue
+        }
+        s.tell(b.node, works)
+        let a = s.compiler.ask(mut child, b.task, { a => s.announce(b.node, a, queues, works) })
+        let n = s.graph.nodes[b.node]
         a.messages = [ from_root(m, under(s.job.units[n.unit].dir, n.file), under(s.job.root, n.file)) for m in a.messages ]
-        s.settle(node, a, false, queues, works)
+        let files = s.settle(b.node, a, false, queues, works)
+        if s.shared is .None || !a.ok { continue }
+        let why = s.share(b, a, files)
+        if why == "" { let _: () = works.with({ w => w.added += 1 }) } else { s.job.report.detail("${n.header.name} isn't kept for other folders: $why") }
     }
     match move child {
         .Some(c) => {
@@ -545,25 +578,32 @@ fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.
     }
 }
 
-/// Takes up a module, for GHC or for fhc's compiler, and announces it. Nothing if the build is over.
-fn Shop.take(s: Shop, by_ghc: bool, works: std.sync.Mutex<Works>) -> Option<(u64, Task)> needs { std.sys.Stdio } {
-    let begun: Option<(u64, Task, u64)> = works.with({ w => w.begin(s, by_ghc) })
-    let .Some((node, task, place)) = begun else { return .None }
+/// Takes up a module, for GHC or for fhc's compiler. Nothing if the build is over.
+fn Shop.take(s: Shop, by_ghc: bool, works: std.sync.Mutex<Works>) -> Option<Begun> needs { std.sys.Stdio } {
+    let begun: Option<Begun> = works.with({ w => w.begin(s, by_ghc) })
+    if begun is .Some(b) {
+        let unit = s.graph.nodes[b.node].unit
+        if s.unlisted[unit] != "" {
+            let new: bool = works.with({ w => w.told.insert("$unit\n${s.unlisted[unit]}") })
+            if new { complain(s.unlisted[unit]) }
+        }
+    }
+    begun
+}
+
+/// Says that a module is being compiled now.
+fn Shop.tell(s: Shop, node: u64, works: std.sync.Mutex<Works>) needs { std.sys.Stdio } {
+    let place: u64 = works.with({ w => w.place(node) })
     let n = s.graph.nodes[node]
     let total = s.graph.nodes.len()
-    if place > 0 && s.unlisted[n.unit] != "" {
-        let new: bool = works.with({ w => w.told.insert("${n.unit}\n${s.unlisted[n.unit]}") })
-        if new { complain(s.unlisted[n.unit]) }
-    }
     if place > 0 && s.job.suspects.is_empty() { s.job.report.say("[${pad("$place", "$total".len(), true)} of $total] Compiling ${pad(if n.boot { "${n.header.name}[boot]" } else { n.header.name.clone() }, 16, false)} ( ${under(s.job.root, n.file)} )") }
-    .Some((node, task))
 }
 
 /// `Works.see` for a lane.
 fn Shop.announce(s: Shop, node: u64, a: Answer, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs } { let _: () = works.with({ w => w.see(s, node, a, queues) }) }
 
-/// Shows what came of a module and notes it.
-fn Shop.settle(s: Shop, node: u64, a: Answer, by_ghc: bool, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Stdio } {
+/// Shows what came of a module and notes it. Gives the files that it was made from besides its source.
+fn Shop.settle(s: Shop, node: u64, a: Answer, by_ghc: bool, queues: Queues, works: std.sync.Mutex<Works>) -> Vec<Stamp> needs { std.sys.Fs, std.sys.Stdio } {
     if a.printed != "" { std.sys.Stdio.write_out(a.printed) catch { _ => () } }
     if a.ok || a.final || by_ghc {
         let unit = s.job.units[s.graph.nodes[node].unit].id.clone()
@@ -577,8 +617,9 @@ fn Shop.settle(s: Shop, node: u64, a: Answer, by_ghc: bool, queues: Queues, work
     let files = [ Stamp.take(f) for f in a.files ]
     let (iface, object) = s.outputs(node)
     let made: Vec<Stamp> = if a.ok { [Stamp.take(iface), Stamp.take(object)] } else { [] }
-    let news: str = works.with({ w => w.finish(s, node, a, move made, move files, by_ghc, queues) })
+    let news: str = works.with({ w => w.finish(s, node, a, move made, files.clone(), by_ghc, queues) })
     if news != "" { if s.job.suspects.is_empty() { s.job.report.say(news) } else { s.job.report.detail(news) } }
+    files
 }
 
 fn pad(text: str, width: u64, in_front: bool) -> str {
