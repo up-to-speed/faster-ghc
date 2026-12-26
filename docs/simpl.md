@@ -107,8 +107,12 @@ The simplifier takes a quarter to a third of GHC's time, the simple optimiser an
 
 **Bindings that didn't change are taken over** (`simpl/again.blood`). GHC simplifies the whole program up to four times, as long as anything changes, and rounds 3 and 4 make
 almost only what was there before. A binding, at the top or nested, is kept if simplifying it took no tick and no new name. A later round takes the result over if the occurrence analyser finds
-the same binding again (`Again.compare`), and if each free variable is still the very same `Var`, with the same unfolding and arity (`Again.is_current`). A recursive group gets the `Var`s of
-the round before if nothing about them has changed. Steps of the four rounds on Cubix's 20 most expensive modules, in millions: 2.66, 2.51, 2.31 and 0.46 before, now 2.66, 2.37, 0.86 and 0.25.
+the same binding again (`Again.compare`), and if each free variable is still the very same `Var`, with the same unfolding and arity (`Again.is_current`). A binding that is simplified and comes
+out as in the round before gets that round's `Var` (`Again.as_before`), or nothing that mentions it could be taken over. Steps of the four rounds on Cubix's 20 most expensive modules, in
+millions: 2.66, 2.51, 2.31 and 0.46 before, now 1.16, 0.96, 0.35 and 0.08. The first round has fewer because a call and all its arguments are one step.
+
+**What was made for one binding at the top is given back** once it is done (`Simplifier.release`), if nothing that comes later needs it. A big module filled a gigabyte in each round
+otherwise. Expressions stay, and an application whose parts didn't change is the old node again (`Store.app_again`).
 
 Templates of unfoldings that were read from interface files are analysed when somebody asks for them (`s.unfolding_template(u)`), as GHC does: most never are.
 

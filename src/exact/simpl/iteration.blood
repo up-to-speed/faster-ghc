@@ -27,10 +27,10 @@ struct LazyBind { top: bool, rec: bool, old: Var, old_env: u32, new: Var, env: u
 /// What to do with an expression once it is done. `acc` are the floats so far of what the expression is a part of.
 @derive(Copy)
 enum SimplFrame {
-    /// An argument of a call.
-    Arg { acc: SimplFloats, env: SimplEnv, info: ArgInfo, hole: LazyTy, k: u32 }
+    /// An argument of a call, on which there is this demand. `was` is the application it was found in, or 0.
+    Arg { acc: SimplFloats, env: SimplEnv, info: ArgInfo, demand: u32, hole: LazyTy, was: Expr, k: u32 }
     /// The argument that `rebuild` gives to `fun`.
-    RebuildArg { acc: SimplFloats, env: SimplEnv, fun: Expr, k: u32 }
+    RebuildArg { acc: SimplFloats, env: SimplEnv, fun: Expr, was: Expr, k: u32 }
     /// The body of a lambda.
     Lambda { acc: SimplFloats, env: SimplEnv, vars: Vars, k: u32 }
     /// The right side of a `let`, whose body comes next.
@@ -74,21 +74,58 @@ priv fn FromWhat.body(from: FromWhat, env: SimplEnv, e: Expr, k: u32) -> SimplSt
 
 /// `simplTopBinds`
 fn Simplifier.top_binds(mut z: Simplifier, mut s: Store, from: SimplEnv, binds: [Bind]) -> (SimplFloats, SimplEnv) {
-    let env = from
-    for b in binds { env = if b.rec { z.group_binders(mut s, env, b) } else { z.rec_binders(mut s, env, s.bind_vars(b), .None) } }
+    // Everything at the top is in scope from here on. So it goes into the table that changes in place, always before anything else is asked.
+    let env = from.within(s.maps.begin_base(MAX_LOCAL_UNIQUE))
+    let start = s.maps.plus(env.in_scope, from.in_scope)
+    env.in_scope = s.maps.sink(start)
+    for b in binds {
+        let (mark, ids) = (s.maps.mark(), env.ids)
+        env = if b.rec { z.group_binders(mut s, env, b) } else { z.rec_binders(mut s, env, s.bind_vars(b), .None) }
+        env.in_scope = s.maps.sink(env.in_scope)
+        if env.ids == ids { s.maps.release(mark) }
+    }
     let floats = env.no_floats()
     for b in binds {
         let c = BindContext.Let { top: true, rec: b.rec }
         let (f, next) = if b.rec { z.rec_bind(mut s, env, c, s.pairs_of(b)) } else {
+            let mark = z.mark(s)
             let p = s.pairs[b.pairs.from.to_u64()]
             let known = z.lookup_rec_bndr(mut s, env, p.v)
             let (inner, v) = z.add_bndr_rules(mut s, env, p.v, known, c)
-            z.rec_or_top_pair(mut s, inner, c, p.v, v, p.rhs)
+            let (f, next) = z.rec_or_top_pair(mut s, inner, c, p.v, v, p.rhs)
+            z.release(mut s, mark, env, f, next)
         }
         floats = z.add_floats(floats, f)
         env = next
     }
     (floats, env)
+}
+
+/// Where the tables end that only the work on one binding needs.
+@derive(Copy)
+priv struct SimplMark { envs: u64, types: u64, conts: u64, specs: u64, calls: u64, srs: u64, maps: fhc.exact.Mark }
+
+priv fn Simplifier.mark(z: Simplifier, s: Store) -> SimplMark {
+    SimplMark { envs: z.envs.len(), types: z.types.len(), conts: z.conts.len(), specs: z.specs.len(), calls: z.calls.len(), srs: z.srs.len(), maps: s.maps.mark() }
+}
+
+/// Gives back what was made since `mark`, where a binding at the top was begun in `env`, and returns what came of it, `f` and `next`. Nothing else is still needed
+/// then: a big module would fill a gigabyte in each round, and most of what it reads again wouldn't be in the processor's cache any more.
+priv fn Simplifier.release(mut z: Simplifier, mut s: Store, mark: SimplMark, env: SimplEnv, f: SimplFloats, next: SimplEnv) -> (SimplFloats, SimplEnv) {
+    // The simplifier has given up: what came of the binding is nothing, and nobody wants it.
+    if z.steps == 0 { return (SimplFloats {}, env) }
+    z.envs.truncate(mark.envs)
+    z.types.truncate(mark.types)
+    z.conts.truncate(mark.conts)
+    z.origins.truncate(mark.conts)
+    z.specs.truncate(mark.specs)
+    z.calls.truncate(mark.calls)
+    let in_scope = s.maps.sink(next.in_scope)
+    if next.ids == env.ids && next.tvs == env.tvs && next.cvs == env.cvs && next.rec_ids == env.rec_ids {
+        z.srs.truncate(mark.srs)
+        s.maps.release(mark.maps)
+    }
+    (SimplFloats { in_scope, ..f }, next.within(in_scope))
 }
 
 /// `simplRecBind`
@@ -109,7 +146,13 @@ priv fn Simplifier.rec_bind(mut z: Simplifier, mut s: Store, from: SimplEnv, c: 
     }
     let floats = env.no_floats()
     for i in 0..pairs.len() {
+        let mark = z.mark(s)
         let (f, next) = z.rec_or_top_pair(mut s, env, c, pairs[i].v, new[i], pairs[i].rhs)
+        if c.is_top() {
+            let (g, after) = z.release(mut s, mark, env, f, next)
+            f = g
+            next = after
+        }
         floats = z.add_floats(floats, f)
         env = next
     }
@@ -149,17 +192,14 @@ priv fn Simplifier.kept(mut z: Simplifier, mut s: Store, env: SimplEnv, p: Pair,
 /// Counts what makes a difference to what comes later: ticks and new names.
 priv fn Simplifier.effects(z: Simplifier, s: Store) -> u64 { z.ticks + s.uniques.core_names }
 
-/// `simplRecBndrs`. Binders that are what they were in the round before are the same `Var`s again, for `Again.is_current`.
+/// `simplRecBndrs`. Binders that are what they were in the round before are the same `Var`s again (`Again.as_before`).
 priv fn Simplifier.group_binders(mut z: Simplifier, mut s: Store, env: SimplEnv, b: Bind) -> SimplEnv {
     let out = env
     for p in s.pairs_of(b) {
         let (next, v) = z.id_binder(mut s, out, p.v, .None)
         out = next
-        let at = z.again.find(p)
-        if at != 0 {
-            let old = z.again.kept[at.to_u64()].inside
-            if s.is_same_var_data(v, old) { out.in_scope = s.add_to_set(out.in_scope, old) }
-        }
+        let old = z.again.inside_before(p.v)
+        if old.id != 0 && s.is_same_var_data(v, old) { out.in_scope = s.add_to_set(out.in_scope, old) }
     }
     out
 }
@@ -217,10 +257,20 @@ priv fn Simplifier.finish_lazy_bind(mut z: Simplifier, mut s: Store, b: LazyBind
     let old_env = z.envs[b.old_env.to_u64()]
     let (f, env2) = z.complete_bind(mut s, .Let { top: b.top, rec: b.rec }, b.old, old_env, b.new, rhs, env1)
     let all = z.add_floats(floats, f)
-    if b.plain && z.effects(s) == b.before && s.same_var(b.old, b.new) && all.joins == 0 { if z.ropes[all.lets.binds.to_u64()] is .One { bind } {
-        z.again.keep(s, Kept { from: Pair { v: b.old, rhs: b.rhs }, inside: b.new, bind, mode: env.mode, top: b.top, rec: b.rec, depth: old_env.depth, group: z.group })
+    if all.joins == 0 { if z.ropes[all.lets.binds.to_u64()] is .One { bind } {
+        if b.rec { z.again.note_inside(s, s.pairs[bind.pairs.from.to_u64()].v, b.new) }
+        if b.plain && z.effects(s) == b.before && s.same_var(b.old, b.new) {
+            z.again.keep(s, Kept { from: Pair { v: b.old, rhs: b.rhs }, bind, mode: env.mode, top: b.top, rec: b.rec, depth: old_env.depth, group: z.group })
+        }
     } }
     (all, env2)
+}
+
+/// `mkFloatBind` for what became of the binding of `old`.
+priv fn Simplifier.result_bind(mut z: Simplifier, mut s: Store, env: SimplEnv, old: Var, v: Var, rhs: Expr) -> (SimplFloats, SimplEnv) {
+    let p = z.again.as_before(mut s, old, Pair { v, rhs })
+    let bind = s.non_rec(p.v, p.rhs)
+    z.mk_float_bind(mut s, env, bind)
 }
 
 /// `completeBind`
@@ -245,15 +295,14 @@ priv fn Simplifier.complete_bind(mut z: Simplifier, mut s: Store, c: BindContext
 
 /// `tryCastWorkerWrapper`: `x = e |> co` becomes `y = e; x = y |> co`.
 priv fn Simplifier.try_cast_worker_wrapper(mut z: Simplifier, mut s: Store, env: SimplEnv, c: BindContext, old: Var, occ: Occ, v: Var, rhs: Expr) -> (SimplFloats, SimplEnv) {
-    let bind = s.non_rec(v, rhs)
-    let (top, rec) = match c { .Let { top, rec } => (top, rec), _ => return z.mk_float_bind(mut s, env, bind) }
-    let (e, co) = match s.expr(rhs) { .Cast { e, co } => (e, co), _ => return z.mk_float_bind(mut s, env, bind) }
-    if s.id_details(v) is .DFun { .. } || s.expr_is_trivial(e) || s.id_inline_pragma(old).spec is .Opaque { return z.mk_float_bind(mut s, env, bind) }
+    let (top, rec) = match c { .Let { top, rec } => (top, rec), _ => return z.result_bind(mut s, env, old, v, rhs) }
+    let (e, co) = match s.expr(rhs) { .Cast { e, co } => (e, co), _ => return z.result_bind(mut s, env, old, v, rhs) }
+    if s.id_details(v) is .DFun { .. } || s.expr_is_trivial(e) || s.id_inline_pragma(old).spec is .Opaque { return z.result_bind(mut s, env, old, v, rhs) }
     let info = s.id_info(v)
     // `hasInlineUnfolding`
-    if s.is_stable_at(info.unfolding) && is_inline_unfolding(s.id_unfolding(v)) { return z.mk_float_bind(mut s, env, bind) }
+    if s.is_stable_at(info.unfolding) && is_inline_unfolding(s.id_unfolding(v)) { return z.result_bind(mut s, env, old, v, rhs) }
     let ty = s.coercion_l_kind(co)
-    if !s.is_concrete_type(s.type_kind(ty)) { return z.mk_float_bind(mut s, env, bind) }
+    if !s.is_concrete_type(s.type_kind(ty)) { return z.result_bind(mut s, env, old, v, rhs) }
     let text = s.occ_text(v)
     let unique = s.uniques.next('s')
     let work = s.mk_local_id(s.mk_system_name(unique, .Var, text), s.wired.many_ty, ty)
@@ -431,13 +480,19 @@ priv fn Simplifier.eval(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, e
             let by = s.simpl_coercion(env, co)
             .Eval { env, e: x, k: if s.is_refl_co(by) { k } else { z.add_coerce(mut s, env, by, k) } }
         }
-        .App { fun, arg } => {
-            let hole = z.type_of(env, fun)
-            let next = if s.expr(arg) is .Type { ty } { z.cont(.Ty { arg: s.simpl_type(env, ty), hole, next: k }) } else {
-                let at = z.save(env)
-                z.cont(.Val { dup: .No, hole, arg, env: at, next: k })
+        .App { .. } => {
+            // All arguments at once
+            let head = e
+            let next = k
+            let at = z.save(env)
+            while s.expr(head) is .App { fun, arg } {
+                let hole = z.lazy_ty(.ExprType { env: at, e: fun })
+                let c = if s.expr(arg) is .Type { ty } { SimplCont.Ty { arg: s.simpl_type(env, ty), hole, next } } else { SimplCont.Val { dup: .No, hole, arg, env: at, next } }
+                next = z.arg_cont(c, head)
+                head = fun
             }
-            .Eval { env, e: fun, k: next }
+            if s.expr(head) is .Var { v } { return z.eval_id(mut s, env, v, head, next) }
+            .Eval { env, e: head, k: next }
         }
         .Lam { .. } => .Lam { env, e: s.zap_lambda_bndrs(e, z.count_args(k, false)), k }
         .Case { scrut, binder, alts, .. } => {
@@ -537,7 +592,9 @@ priv fn Simplifier.eval_id(mut z: Simplifier, mut s: Store, env: SimplEnv, v: Va
         .ContEx { tvs, cvs, ids, e: x } => .Eval { env: SimplEnv { tvs, cvs, ids, ..env }, e: x, k }
         .DoneId { v: w } => {
             let next = z.trim_join_cont(mut s, s.join_arity(w), k)
-            .Call { env, info: z.mk_arg_info(mut s, env, w, next), k: next }
+            let info = z.mk_arg_info(mut s, env, w, next)
+            if w == v { info.head = e }
+            .Call { env, info, k: next }
         }
         .DoneEx { e: x, join } => .Eval { env: env.zap(), e: x, k: z.trim_join_cont(mut s, join, k) }
     }
@@ -719,22 +776,75 @@ priv fn Simplifier.run_with(mut z: Simplifier, mut s: Store, acc: SimplFloats, s
 }
 
 /// `rebuild`
-priv fn Simplifier.rebuild(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, e: Expr, k: u32) -> SimplStep {
-    match z.conts[k.to_u64()] {
-        .Stop { .. } => .Done { in_scope: env.in_scope, e }
-        .Cast { co, next } => .Rebuild { env, e: s.mk_cast(e, co), k: next }
-        .Select { binder, alts, env: at, next, .. } => z.rebuild_case(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), e, binder, alts, next)
-        .StrictArg { fun, fun_ty, next, .. } => .Call { env, info: z.add_val_arg(mut s, z.calls[fun.to_u64()], e, fun_ty), k: next }
-        .StrictBind { binder, body, env: at, next, from, .. } => z.complete_bind_x(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), from, binder, e, body, next)
-        .Ty { arg, next, .. } => .Rebuild { env, e: s.mk_app(e, s.mk_ty_arg(arg)), k: next }
-        .Val { arg, env: at, dup, next, hole } => {
-            if !(dup is .No) { return .Rebuild { env, e: s.mk_app(e, arg), k: next } }
-            z.frames.push(.RebuildArg { acc, env, fun: e, k: next })
-            acc = SimplFloats {}
-            let ty = z.lazy_ty(.ArgOf { of: hole })
-            .Eval { env: z.envs[at.to_u64()].within(env.in_scope), e: arg, k: z.boring_stop(ty) }
+priv fn Simplifier.rebuild(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from: Expr, from_k: u32) -> SimplStep {
+    let e = from
+    let k = from_k
+    while true {
+        match z.conts[k.to_u64()] {
+            .Stop { .. } => return .Done { in_scope: env.in_scope, e }
+            .Cast { co, next } => {
+                e = s.mk_cast(e, co)
+                k = next
+            }
+            .Select { binder, alts, env: at, next, .. } => return z.rebuild_case(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), e, binder, alts, next)
+            .StrictArg { fun, fun_ty, next, .. } => return .Call { env, info: z.add_val_arg(mut s, z.calls[fun.to_u64()], e, fun_ty), k: next }
+            .StrictBind { binder, body, env: at, next, from: why, .. } => return z.complete_bind_x(mut s, mut acc, z.envs[at.to_u64()].within(env.in_scope), why, binder, e, body, next)
+            .Ty { arg, next, .. } => {
+                e = s.ty_app_again(z.origins[k.to_u64()], e, arg)
+                k = next
+            }
+            .Val { arg, env: at, dup, next, hole } => {
+                let was = z.origins[k.to_u64()]
+                let new = arg
+                if dup is .No && !s.is_done_arg(arg) {
+                    let ty = z.lazy_ty(.ArgOf { of: hole })
+                    let stop = z.boring_stop(ty)
+                    match z.begin_arg(mut s, z.envs[at.to_u64()].within(env.in_scope), arg, stop) {
+                        .Done { e: done, .. } => new = done
+                        step => {
+                            z.frames.push(.RebuildArg { acc, env, fun: e, was, k: next })
+                            acc = SimplFloats {}
+                            return step
+                        }
+                    }
+                }
+                e = s.app_again(was, e, new)
+                k = next
+            }
         }
     }
+    .Done { in_scope: env.in_scope, e }
+}
+
+/// Whether an argument is its own result: a literal or a constructor.
+priv fn Store.is_done_arg(s: Store, arg: Expr) -> bool {
+    match s.expr(arg) { .Lit { .. } => true, .Var { v } => s.data_con_of_work_id(v).id != 0, _ => false }
+}
+
+/// The first step for an argument with the continuation `k`. Most arguments are variables that stay what they are: such a one is `Done` at once.
+priv fn Simplifier.begin_arg(mut z: Simplifier, mut s: Store, env: SimplEnv, arg: Expr, k: u32) -> SimplStep {
+    let v = match s.expr(arg) { .Var { v } => v, _ => return .Eval { env, e: arg, k } }
+    let w = match z.subst_id(mut s, env, v) { .DoneId { v: w } => w, _ => return .Eval { env, e: arg, k } }
+    if s.is_join_id(w) { return .Eval { env, e: arg, k } }
+    // What `rebuildCall` does for a function without arguments
+    let info = z.mk_arg_info(mut s, env, w, k)
+    if info.dmds.is_empty() { if !z.cont_is_trivial(k) { return .Call { env, info, k } } } else {
+        let d = info.dmds
+        let _ = s.next_arg_ty(mut d)
+        info.dmds = d
+    }
+    if info.rewrite is .Rules { .. } {
+        if z.try_rules(mut s, env, info, k) is .Some((e, rest)) { return .Eval { env: env.zap(), e, k: rest } }
+        info.rewrite = .Inlining
+    }
+    if info.rewrite is .Inlining {
+        let e = if s.may_inline(env.mode, w) { z.try_inlining(mut s, env, w, k) } else { Expr {} }
+        if e.id != 0 {
+            z.checked_tick(mut s)
+            return .Eval { env: env.zap(), e, k }
+        }
+    }
+    .Done { in_scope: env.in_scope, e: if w.id == v.id { arg } else { s.mk_var(w) } }
 }
 
 /// `completeBindX`: binds a variable to an expression that is done, and goes on with the body.
@@ -761,13 +871,13 @@ priv fn Simplifier.resume(mut z: Simplifier, mut s: Store, mut acc: SimplFloats,
     // What `simplExprC` gives, where that is what GHC calls.
     let whole = if f is .LazyBind { .. } { e } else { z.wrap_floats(mut s, acc, e) }
     match f {
-        .Arg { acc: before, env, info, hole, k } => {
+        .Arg { acc: before, env, info, demand, hole, was, k } => {
             acc = before
-            .Call { env, info: z.add_val_arg(mut s, info, whole, hole), k }
+            .Call { env, info: z.add_known_arg(info, demand, whole, hole, was), k }
         }
-        .RebuildArg { acc: before, env, fun, k } => {
+        .RebuildArg { acc: before, env, fun, was, k } => {
             acc = before
-            .Rebuild { env, e: s.mk_app(fun, whole), k }
+            .Rebuild { env, e: s.app_again(was, fun, whole), k }
         }
         .Lambda { acc: before, env, vars, k } => {
             acc = before
@@ -806,7 +916,8 @@ priv fn Simplifier.resume(mut z: Simplifier, mut s: Store, mut acc: SimplFloats,
 // ---- Calls ----
 
 /// `rebuildCall`
-priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, env: SimplEnv, from: ArgInfo, from_k: u32) -> SimplStep {
+priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplFloats, from_env: SimplEnv, from: ArgInfo, from_k: u32) -> SimplStep {
+    let env = from_env
     let info = from
     let k = from_k
     while true {
@@ -823,11 +934,13 @@ priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplF
         }
         match info.rewrite {
             .Inlining => {
-                let full = if info.args == 0 { k } else { z.push_simplified_args(env, info.args, k) }
-                let e = z.try_inlining(mut s, env, info.fun, full)
-                if e.id != 0 {
-                    z.checked_tick(mut s)
-                    return .Eval { env: env.zap(), e, k: full }
+                if s.may_inline(env.mode, info.fun) {
+                    let full = if info.args == 0 { k } else { z.push_simplified_args(env, info.args, k) }
+                    let e = z.try_inlining(mut s, env, info.fun, full)
+                    if e.id != 0 {
+                        z.checked_tick(mut s)
+                        return .Eval { env: env.zap(), e, k: full }
+                    }
                 }
                 info.rewrite = .Nothing
             }
@@ -844,7 +957,7 @@ priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplF
                 k = next
             }
             .Ty { arg, hole, next } => {
-                info = z.add_ty_arg(info, arg, hole)
+                info = z.add_ty_arg(info, arg, hole, z.origins[k.to_u64()])
                 k = next
             }
             .Val { dup, hole, arg, env: at, next } => {
@@ -858,15 +971,37 @@ priv fn Simplifier.rebuild_call(mut z: Simplifier, mut s: Store, mut acc: SimplF
                     k = next
                     continue
                 }
+                let was = z.origins[k.to_u64()]
                 let inner = z.envs[at.to_u64()].within(env.in_scope)
-                if env.mode.case_case && s.is_strict_arg(mut info) {
-                    let fun = z.save_call(info)
-                    return .Eval { env: inner, e: arg, k: z.cont(.StrictArg { dup: .Simplified, fun, fun_ty: hole, next }) }
+                // `isStrictArgInfo`
+                let d = info.dmds
+                let demand = s.next_demand(mut d)
+                info.dmds = d
+                let strict = env.mode.case_case && !d.is_empty() && s.is_str_used_dmd(demand)
+                let new = arg
+                if !s.is_done_arg(arg) {
+                    let after = if strict {
+                        let fun = z.save_call(info)
+                        z.cont(.StrictArg { dup: .Simplified, fun, fun_ty: hole, next })
+                    } else {
+                        let ty = z.lazy_ty(.ArgOf { of: hole })
+                        z.lazy_arg_stop(mut s, ty, info, demand)
+                    }
+                    match z.begin_arg(mut s, inner, arg, after) {
+                        .Done { e, .. } => new = e
+                        step => {
+                            if !strict {
+                                z.frames.push(.Arg { acc, env, info, demand, hole, was, k: next })
+                                acc = SimplFloats {}
+                            }
+                            return step
+                        }
+                    }
                 }
-                z.frames.push(.Arg { acc, env, info, hole, k: next })
-                acc = SimplFloats {}
-                let ty = z.lazy_ty(.ArgOf { of: hole })
-                return .Eval { env: inner, e: arg, k: z.lazy_arg_stop(mut s, ty, info) }
+                info = z.add_known_arg(info, demand, new, hole, was)
+                // GHC goes on in the environment of a strict argument.
+                if strict { env = inner }
+                k = next
             }
             _ => return .Rebuild { env, e: z.call_expr(mut s, info), k }
         }
@@ -1236,7 +1371,7 @@ priv fn Simplifier.dupable_cont(mut z: Simplifier, mut s: Store, env: SimplEnv, 
                 }
                 new.reverse()
                 info.args = 0
-                for a in new { info = z.with_spec(info, a) }
+                for a in new { info = z.with_spec(info, a, Expr {}) }
                 let at = z.save_call(info)
                 return (f, z.cont(.StrictArg { dup: .Ok, fun: at, fun_ty, next: dup }))
             }
