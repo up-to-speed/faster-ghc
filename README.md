@@ -3,13 +3,15 @@
 `fhc` builds Haskell projects that use cabal, without the wait. It takes the place of cabal, GHC, the linker, `alex`, `happy`, `hsc2hs`, `ghc-pkg` and `shake`, and is written in
 [Blood](https://github.com/anomalyco/blood).
 
-| our second project (74 modules, six programs) | cabal and GHC | cabal and GHC with `-O0` | fhc |
-|---|---|---|---|
-| First build of the project's own packages | 511 s | 59 s | 0.3 s |
-| Type changed in a module most others use | 206 to 270 s | not measured | 0.18 s |
+| Cubix, 138 modules, without optimization | cabal and GHC 9.8.4 | fhc |
+|---|---|---|
+| First build in a new checkout | 168 s | 5.7 s |
+| The same in a new worktree, once another one is built | 168 s | 1 s |
+| Function changed in `Cubix.Language.Info`, which most modules need | 111 s | 1.4 s |
+| Function added to a module that no other one imports | 7.2 s | 0.2 s |
 
-fhc has two compilers. The fast one compiles most projects at 0.9 million lines a second. The exact one is a port of GHC 9.8.4 that writes the same object and interface files as
-`ghc -O0`, byte for byte, so its files mix with GHC's. GHC still compiles what neither can, and words every error message.
+**Its compiler is a port of GHC 9.8.4 without optimization.** It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's. GHC still
+compiles single modules that ask for `-O` or do something rare, and words some errors. A second compiler is three times as fast but prints no warnings; `FHC_COMPILER=own` chooses it.
 
 **To use it**, build it and put `bin` on PATH: [docs/using.md](docs/using.md) says how, and what changes for you.
 
