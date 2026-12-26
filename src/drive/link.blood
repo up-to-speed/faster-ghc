@@ -3,23 +3,48 @@ namespace fhc.drive
 /// What to link into one program.
 pub struct Program {
     pub unit: Unit
-    /// Object files, of this unit and of every local library it uses.
+    /// Its own object files.
     pub objects: Vec<str>
+    /// The object files of the local libraries it uses. It gets those that it needs.
+    pub spare: Vec<str>
     pub to: str
 }
 
 /// A program that has to be linked.
 struct Linking {
     program: Program
-    /// The same program at a place where nobody looks, for linkers that don't write a file and then rename it. A program's
+    /// Where linkers put it that don't write a file and then rename it. A program's
     /// path never goes without a whole program: macOS's `syspolicyd`, which reads each program when it is first started,
     /// crashes if it finds nothing there, and until it is back no new program can start.
-    aside: Program
-    key: str
+    aside: str
+    /// Everything but the object files that it is made of.
+    words: Vec<str>
+    key: LinkKey
+    /// Those of `program.spare` that it needs.
+    taken: Vec<str>
     libraries: Libraries
     with_ghc: std.sys.Command
+}
+
+/// What a program was made of, in a file next to it.
+@derive(std.Eq)
+struct LinkKey {
+    /// All that could be in it.
+    all: str
     /// The directory of a bundle for it, or nothing.
     bundle: str
+    /// What is in it.
+    taken: str
+}
+
+fn LinkKey.read(program: str) -> LinkKey needs { std.sys.Fs } {
+    let lines = (std.sys.Fs.read_text("$program.key") ?? "").split("\n")
+    if lines.len() != 3 || !exists(program) { return LinkKey { all: "", bundle: "", taken: "" } }
+    LinkKey { all: lines[0].clone(), bundle: lines[1].clone(), taken: lines[2].clone() }
+}
+
+fn LinkKey.write(k: LinkKey, program: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$program.key", "${k.all}\n${k.bundle}\n${k.taken}")?
 }
 
 /// An order for fhc's own linker, or why there is none.
@@ -28,7 +53,19 @@ struct Attempt { order: fhc.link.Order, why: str }
 /// Links programs against GHC's and the store's shared libraries, side by side. A program whose
 /// object files haven't been written since it was linked is left alone.
 pub fn Setup.link(s: Setup, plan: Plan, programs: Vec<Program>, r: Report) needs { Machine } fails { Broken, std.sys.IoError } {
-    let work: Vec<Linking> = []
+    let started = std.sys.Clock.wall().ns
+    // Each object file with its age. A compiler writes one only when it has compiled the module again.
+    let ages = Map.new<str, str>()
+    for p in programs {
+        for list in [p.objects.view_of(), p.spare.view_of()] {
+            for o in list {
+                if ages.contains(o) { continue }
+                let .Some(a) = look(o) else { fail Broken { text: "Error: the object file $o is missing." } }
+                ages.insert(o.clone(), "$o ${a.modified.ns} ${a.len}")
+            }
+        }
+    }
+    let changed: Vec<Linking> = []
     let confs = plan.confs(programs)
     let kit = plan.tools.apple_kit()
     let loaders = s.loaders(plan)
@@ -42,39 +79,62 @@ pub fn Setup.link(s: Setup, plan: Plan, programs: Vec<Program>, r: Report) needs
         }
         let l = s.libraries(plan, p.unit, confs)?
         let words = l.words.clone()
-        // GHC writes an object file only when it has compiled the module again.
-        for o in p.objects {
-            let .Some(s) = look(o) else { fail Broken { text: "Error: the object file $o is missing." } }
-            words.push("$o ${s.modified.ns} ${s.len}")
-        }
         for w in [l.main.clone(), p.to.clone(), plan.tools.ghc.clone(), VERSION.clone()] { words.push(w.clone()) }
-        // `is_linked` looks for the bundle here.
-        let key = "${digest(std.text.join(words, "\n"))}\n$bundle"
-        if exists(p.to) && (std.sys.Fs.read_text("${p.to}.key") ?? "") == key { continue }
+        let key = LinkKey { all: digest_with(words, p.objects, p.spare, ages), bundle, taken: "" }
+        let old = LinkKey.read(p.to)
+        if old.all == key.all && old.bundle == key.bundle { continue }
+        let aside = "${p.to}.${std.sys.Process.pid()}/${p.unit.name()}"
+        let with_ghc = s.link_with_ghc(plan, p, aside, l)
+        changed.push(Linking { program: p.clone(), aside, words: move words, key: move key, taken: [], libraries: move l, with_ghc })
+    }
+    if changed.is_empty() { return }
+    r.lap("programs' libraries listed", started)
+    let started = std.sys.Clock.wall().ns
+    let attempts = std.tasks.par_map_dynamic(changed.view_of(), 1, { w => w.attempt(kit) })
+    r.lap("programs' libraries found", started)
+    let started = std.sys.Clock.wall().ns
+    let taken = fhc.link.choose([ a.order.clone() for a in attempts ])
+    r.lap("programs' object files chosen", started)
+    let work: Vec<Linking> = []
+    let orders: Vec<fhc.link.Order> = []
+    let whys: Vec<str> = []
+    for i in 0..changed.len() {
+        let w = changed[i].clone()
+        let a = attempts[i]
+        // Without an order nobody knows which names the options ask for.
+        w.taken = if a.why == "" { taken[i].clone() } else { w.program.spare.clone() }
+        w.key.taken = digest_with(w.words, w.program.objects, w.taken, ages)
+        let p = w.program
+        let old = LinkKey.read(p.to)
+        if old.taken == w.key.taken && old.bundle == w.key.bundle {
+            // It doesn't have what has changed.
+            w.key.write(p.to)?
+            continue
+        }
         std.sys.Fs.make_dir_all(std.path.parent(p.to) catch { NotFound => "/" })?
         r.say("[link] Linking ${s.under_root(p.to)}")
-        let aside = Program { to: "${p.to}.${std.sys.Process.pid()}/${p.unit.name()}", ..p.clone() }
-        let with_ghc = s.link_with_ghc(plan, aside, l)
-        work.push(Linking { program: p.clone(), aside, key: move key, libraries: move l, with_ghc, bundle })
-    }
-    if work.is_empty() { return }
-    if r.verbosity > 1 && kit.ld != "" {
-        for w in work {
-            let c = kit.command(w.program, w.libraries)
+        if r.verbosity > 1 && kit.ld != "" {
+            let c = kit.command(p.to, w.objects(), w.libraries)
             r.detail("[link] The same as: ${c.program} ${std.text.join(c.args, " ")}")
         }
+        let o = a.order.clone()
+        if a.why == "" { o.objects.append_cloned(w.taken) }
+        orders.push(move o)
+        whys.push(a.why.clone())
+        work.push(move w)
     }
-    let attempts = std.tasks.par_map_dynamic(work.view_of(), 1, { w => w.attempt(kit) })
-    let files = Set.new<str>()
-    for a in attempts { for l in a.order.libraries { files.insert(l.clone()) } }
-    let shelf = fhc.link.Shelf.open(files.items())
+    let started = std.sys.Clock.wall().ns
+    let shelf = fhc.link.Shelf.open(orders)
+    r.lap("their files read", started)
+    let started = std.sys.Clock.wall().ns
     let all = Vec.from_fn(work.len(), { i => i })
-    let results = std.tasks.par_map_dynamic(all.view_of(), 1, { i => work[i].run(attempts[i], shelf, kit) })
+    let results = std.tasks.par_map_dynamic(all.view_of(), 1, { i => work[i].run(orders[i], whys[i], shelf, kit) })
+    r.lap("programs written", started)
     for i in 0..work.len() {
         let p = work[i].program
         if results[i].note != "" { r.detail(results[i].note) }
         if results[i].says != "" { fail Broken { text: "${results[i].says}\nError: linking ${p.unit.name()} failed." } }
-        std.sys.Fs.write_atomic("${p.to}.key", work[i].key)?
+        work[i].key.write(p.to)?
     }
     for (_, b) in bundles.entries() {
         if b.dir != "" { r.detail("[link] Programs load their packages as one library, ${b.dir}") }
@@ -85,24 +145,40 @@ pub fn Setup.link(s: Setup, plan: Plan, programs: Vec<Program>, r: Report) needs
     }
 }
 
+/// Stands for some words and object files with their ages.
+fn digest_with(words: Vec<str>, objects: Vec<str>, more: Vec<str>, ages: Map<str, str>) -> str {
+    let all = words.clone()
+    for list in [objects.view_of(), more.view_of()] { for o in list { all.push(ages.lookup(o) ?? "") } }
+    digest(std.text.join(all, "\n"))
+}
+
+/// The object files that are linked.
+fn Linking.objects(w: Linking) -> Vec<str> {
+    let all = w.program.objects.clone()
+    all.append_cloned(w.taken)
+    all
+}
+
 /// What a linker had to say if it failed, and for `-v2` why fhc's own wasn't used.
 struct Linked { says: str, note: str }
 
-/// Tries one linker after another, the fastest first. Only GHC knows all that can be asked for.
-fn Linking.run(w: Linking, a: Attempt, shelf: fhc.link.Shelf, kit: Kit) -> Linked needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
-    let why = a.why.clone()
+/// Tries one linker after another, the fastest first. Only GHC knows all that can be asked for. `unfit` says why fhc's
+/// own can't be used, if that is known.
+fn Linking.run(w: Linking, order: fhc.link.Order, unfit: str, shelf: fhc.link.Shelf, kit: Kit) -> Linked needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let why = unfit.clone()
     if why == "" {
-        try { shelf.link(a.order)? } catch {
+        try { shelf.link(order)? } catch {
             fhc.link.Unfit { why: x } => why = move x,
             _ => why = "its program can't be written",
         }
         if why == "" { return Linked { says: "", note: "" } }
-        if w.bundle != "" {
+        if w.key.bundle != "" {
             // Without it more is possible.
             let plain = w.clone()
-            plain.bundle = ""
-            let b = plain.attempt(kit)
-            let l = plain.run(b, fhc.link.Shelf.open(b.order.libraries), kit)
+            plain.key.bundle = ""
+            let a = plain.attempt(kit)
+            a.order.objects.append_cloned(w.taken)
+            let l = plain.run(a.order, a.why, fhc.link.Shelf.open([a.order.clone()]), kit)
             return Linked { says: l.says.clone(), note: "[link] ${w.program.unit.name()} loads its libraries one by one: $why\n${l.note}" }
         }
     }
@@ -111,23 +187,28 @@ fn Linking.run(w: Linking, a: Attempt, shelf: fhc.link.Shelf, kit: Kit) -> Linke
 
 /// Has Apple's linker or GHC make the program, and returns what they say if they fail.
 fn Linking.with_others(w: Linking, kit: Kit) -> str needs { std.sys.Process, std.sys.Fs } {
-    let dir = std.path.parent(w.aside.to) catch { NotFound => { return "" } }
+    let dir = std.path.parent(w.aside) catch { NotFound => { return "" } }
     std.sys.Fs.make_dir_all(dir) catch { _ => { return "$dir can't be made." } }
-    let done = kit.ld != "" && w.libraries.plain && what_it_says(kit.command(w.aside, w.libraries)) == ""
+    let done = kit.ld != "" && w.libraries.plain && what_it_says(kit.command(w.aside, w.objects(), w.libraries)) == ""
     let says = if done { "" } else { what_it_says(w.with_ghc) }
-    if says == "" { std.sys.Fs.rename(w.aside.to, w.program.to) catch { _ => says = "${w.program.to} can't be written." } }
+    if says == "" { std.sys.Fs.rename(w.aside, w.program.to) catch { _ => says = "${w.program.to} can't be written." } }
     std.sys.Fs.remove_tree(dir) catch { _ => () }
     says
 }
 
+/// The order for the program, still without what it needs from the project's libraries.
 fn Linking.attempt(w: Linking, kit: Kit) -> Attempt needs { std.sys.Fs, std.tasks.Tasks } {
-    let none = fhc.link.Order { objects: [], libraries: [], paths: [], names: [], starters: [], to: "" }
+    let none = fhc.link.Order { objects: [], spare: [], libraries: [], paths: [], names: [], starters: [], to: "" }
     if kit.sdk == "" { return Attempt { order: move none, why: "it needs Apple's development kit" } }
     if !w.libraries.plain { return Attempt { order: move none, why: "it has options for the C compiler" } }
-    let c = kit.command(w.program, w.libraries)
+    let c = kit.command(w.program.to, w.program.objects, w.libraries)
     // Without what `ld` is told about the system.
     let words = c.args.slice(KIT_WORDS, c.args.len())
-    try { Attempt { order: fhc.link.Order.read(words, kit.sdk, w.bundle)?, why: "" } } catch { fhc.link.Unfit { why } => Attempt { order: move none, why } }
+    try {
+        let o = fhc.link.Order.read(words, kit.sdk, w.key.bundle)?
+        o.spare = w.program.spare.clone()
+        Attempt { order: move o, why: "" }
+    } catch { fhc.link.Unfit { why } => Attempt { order: move none, why } }
 }
 
 /// Runs a command, and returns nothing if it goes well.
@@ -304,13 +385,13 @@ fn Tools.apple_kit(t: Tools) -> Kit needs { std.sys.Fs, std.sys.Process } {
 /// How many words of `Kit.command` come from `Kit.words`.
 const KIT_WORDS: u64 = 10
 
-/// Calls Apple's linker without a compiler in between.
-fn Kit.command(k: Kit, p: Program, l: Libraries) -> std.sys.Command {
+/// Calls Apple's linker without a compiler in between, to make a program at `to`.
+fn Kit.command(k: Kit, to: str, objects: Vec<str>, l: Libraries) -> std.sys.Command {
     let c = std.sys.command(k.ld)
     c.args = k.words()
-    c.args.append_move(["-o", p.to.clone()])
+    c.args.append_move(["-o", to.clone()])
     if l.main != "" { c.args.push(l.main.clone()) }
-    for o in p.objects { c.args.push(o.clone()) }
+    c.args.append_cloned(objects)
     for w in l.words { c.args.push(w.clone()) }
     c.args.push("-lSystem")
     c
@@ -335,16 +416,17 @@ fn Tools.xcrun(t: Tools, words: Vec<str>) -> str needs { std.sys.Process } {
     if out.status is .Code { code: 0 } { out.stdout.trim().clone() } else { "" }
 }
 
-/// Links with GHC: slower, but it knows every platform's ways.
-fn Setup.link_with_ghc(s: Setup, plan: Plan, p: Program, l: Libraries) -> std.sys.Command needs { std.sys.Env } {
+/// Links with GHC: slower, but it knows every platform's ways. The program, at `to`, gets all object files.
+fn Setup.link_with_ghc(s: Setup, plan: Plan, p: Program, to: str, l: Libraries) -> std.sys.Command needs { std.sys.Env } {
     // The linker that Nix gives GHC calls itself for each step from one function to the next, and 154 object files took more than its 8 MB of stack.
     let c = std.sys.command("/bin/sh")
     c.args = ["-c", "ulimit -s hard 2>/dev/null; exec \"$$0\" \"$$@\"", plan.tools.ghc.clone()]
-    c.args.append_move(["-v0", "-dynamic", "-package-env", "-", "-hide-all-packages", "-no-user-package-db", "-o", p.to.clone()])
+    c.args.append_move(["-v0", "-dynamic", "-package-env", "-", "-hide-all-packages", "-no-user-package-db", "-o", to.clone()])
     for d in plan.databases() { c.args.append_move(["-package-db", d.clone()]) }
     for i in plan.reach(p.unit.id).installed { if plan.installed[i].conf != "" && plan.installed[i].name != "rts" { c.args.append_move(["-package-id", plan.installed[i].id.clone()]) } }
     for o in l.ghc_options { c.args.push(o.clone()) }
-    for o in p.objects { c.args.push(o.clone()) }
+    c.args.append_cloned(p.objects)
+    c.args.append_cloned(p.spare)
     c.env = .Some(plan.tools.environment([]))
     c
 }

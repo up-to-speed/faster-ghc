@@ -78,6 +78,9 @@ loop inside a loop.
 - **fhc links programs itself** (`src/link`): 10 MB in 5 ms, where Apple's `ld` takes 110 ms, most of it to read the names in 150
   libraries. fhc looks up only the names it needs, first in the library that a Haskell name starts with, and fills the file on
   all processors.
+- **A program gets only the object files that it needs** (`src/link/choose.blood`), as if the project's libraries were archives, which they are
+  with cabal. Programs that are linked together share what was read of each file. Cubix's 25 programs take 0.14 s; with all object files of
+  each library, 17 of them took 0.53 s, and the linker needed 2.3 GB instead of 1.0.
 - **A program loads one library instead of a hundred** (`src/link/bundle.blood`). macOS takes more than a millisecond for each,
   mostly to read its list of names, 0.2 s in all. This one exports a single name. Another process makes it, so no build waits.
 - **That library has one path, in the cache.** macOS searches a library for malware when it is new, a second for 280 MB, and again

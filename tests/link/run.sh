@@ -15,6 +15,12 @@ failed=0
 both() {
     name=$1; shift
     "${apple[@]}" -o "$tmp/$name.apple" "$@" && "$tmp/link" -o "$tmp/$name.own" "$@" || { echo "$name: can't be linked"; failed=1; return; }
+    alike $name
+}
+
+# alike NAME: compares what the two made, and runs both.
+alike() {
+    name=$1
     said=$(python3 -I "$here/same.py" "$tmp/$name.apple" "$tmp/$name.own") || failed=1
     echo "$name: $said"
     codesign -v "$tmp/$name.own" || failed=1
@@ -29,7 +35,7 @@ both() {
 # unfit WHY WORDS..: must refuse, for that reason, and write nothing.
 unfit() {
     why=$1; shift
-    said=$("$tmp/link" -o "$tmp/unfit" "$@" 2>&1) && { echo "links what it shouldn't: $why"; failed=1; }
+    said=$("$tmp/link" "$@" -o "$tmp/unfit" 2>&1) && { echo "links what it shouldn't: $why"; failed=1; }
     case "$said" in *"$why"*) ;; *) echo "expected \"$why\", but it says \"$said\""; failed=1;; esac
     [ ! -e "$tmp/unfit" ] || { echo "leaves a file: $why"; failed=1; }
 }
@@ -61,6 +67,11 @@ unfit "there is no library nothing" main0.o other0.o -lnothing -lSystem
 unfit "z is an archive" -Larchive main0.o -lz -lSystem
 unfit "it doesn't know the option -dead_strip" -dead_strip main0.o other0.o -lSystem
 unfit "it has no main" other0.o -lSystem
+
+# Of a library's object files a program gets those that it needs, as from an archive.
+ar -cr archive/libother.a missing.o other0.o
+"${apple[@]}" -o spare.apple main0.o -Larchive -lother -lSystem && "$tmp/link" -spare missing.o -spare other0.o -o spare.own main0.o -lSystem && alike spare || failed=1
+unfit "it isn't an object file for this machine" -spare text.o main0.o other0.o -lSystem
 
 python3 -I "$here/broken.py" "$tmp/link" 300 1 main0.o other0.o -lSystem || failed=1
 echo 'int early; __attribute__((constructor)) static void f(void) { early = 1; } int main(void) { return !early; }' > early.c

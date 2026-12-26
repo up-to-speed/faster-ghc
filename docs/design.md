@@ -108,7 +108,7 @@ be built at all, that also gives the user cabal's message.
 | Template Haskell | `src/th` | splices → syntax, by asking the helper process |
 | Lowering | `src/lower` | `fhc.core` → `fhc.stg` |
 | Code generator | `src/gen` | `fhc.stg` → Mach-O object |
-| Linker | `src/link` | object files and shared libraries → program. What it doesn't know it leaves to Apple's `ld` |
+| Linker | `src/link` | object files and shared libraries → program, with only those object files of the project's libraries that it needs. What it doesn't know it leaves to Apple's `ld` |
 | Interfaces | `src/db` | reads and writes the format in `docs/interfaces.md` |
 | Haskell helpers | `helper` | built with the project's own GHC: export interfaces, run Template Haskell, compile packages |
 
