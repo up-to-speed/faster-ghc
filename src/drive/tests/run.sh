@@ -14,6 +14,8 @@ mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home
 cp -R "$here/project" "$tmp/project"
+chmod +x "$tmp/project/shapes/nested/discover.sh"
+export PATH=$PATH:$tmp/project/shapes/nested
 cd "$tmp/project" || exit 1
 finish() { "$fhc" clean; rm -rf "$tmp"; }
 trap finish EXIT
@@ -66,6 +68,14 @@ if [ "$FHC_COMPILER" != ghc ]; then
     undo
     check "GHC's server isn't needed" 1 "" test -e dist-newstyle/fhc/server
 fi
+check "a program writes a suite's main module, and a splice finds its own file" 0 "^test/PlaceCase.hs has 11 lines" "$fhc" test found --test-show-details=streaming
+# GHC doesn't look for them either.
+if [ "$FHC_COMPILER" != ghc ]; then
+    printf 'module NewCase (run) where\nrun :: IO ()\nrun = putStrLn "the new case runs"\n' >shapes/nested/test/NewCase.hs
+    check "such a program sees new files" 0 "^the new case runs" "$fhc" test found --test-show-details=streaming
+    rm shapes/nested/test/NewCase.hs
+    "$fhc" test found >/dev/null
+fi
 check "test options reach the suite" 1 'arguments: ."fail"' "$fhc" test shapes-test --test-options=fail
 check "a failing suite is named" 1 "Tests failed for test:shapes-test from shapes-0.2.1" "$fhc" test shapes-test --test-options=fail
 check "a suite's output can be left out" 0 "!data files: ok" "$fhc" test shapes-test --test-show-details=failures
@@ -96,6 +106,8 @@ check "programs run with it" 0 "^hello$" "$fhc" run shapely -- hello
 check "test suites pass with it" 0 "Test suite app-test: PASS" "$fhc" test all
 check "with it there is nothing to do" 0 "^Up to date$" "$fhc" build all
 library=$(otool -L "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p')
+# Another one that waits for its turn would make it again.
+while pgrep -qf -- "--bundle [^ ]*${tmp##*/}"; do sleep 0.2; done
 mv "$FHC_CACHE/bundles/$library" "$tmp/library"
 check "a program whose library is gone is linked again" 0 "Linking" "$fhc" build shapely
 check "and runs" 0 "^hello$" "$fhc" run shapely -- hello
