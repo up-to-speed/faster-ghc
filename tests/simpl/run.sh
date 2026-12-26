@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 ulimit -s 65520
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.core.simpltool.main -o "$tmp/simpl" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.core.simpltool.main "$tmp/simpl" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 [ $# = 0 ] || tools/oracle/stages/build.sh
 stages=dsraw,ds,simpl,tidy
 

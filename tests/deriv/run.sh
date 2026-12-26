@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 ulimit -s 65520
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.core.hitool.main -o out/hi-tool > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.core.hitool.main out/hi-tool > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 [ $# = 0 -a -f out/hi/index.txt ] || tools/oracle/stages/build.sh "$PWD/out/stages" 2> /dev/null
 [ -f out/hi/index.txt ] || tests/hi/setup.sh > /dev/null
 
@@ -27,7 +27,7 @@ case "$1" in
         gzip -9 -n < "$tmp/dump/${f/:/.}" > "tests/deriv/${f/:/.}.gz"
     done ;;
 esac
-blood build fhc.exact.core.derivtool.main -o "$tmp/deriv" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.core.derivtool.main "$tmp/deriv" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 for f in tests/deriv/*.gz; do gunzip < "$f" > "$tmp/$(basename "$f" .gz)"; done
 "$tmp/deriv" "$tmp"/*.generated
 out/hi-tool out/hi/builtin.things deriving out/hi/index.txt /dev/null "$tmp"/*.deriving

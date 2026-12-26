@@ -12,7 +12,7 @@ set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.core.hitool.main -o "$tmp/hi" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.core.hitool.main "$tmp/hi" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 tools/oracle/stages/build.sh "$PWD/out/stages" 2> /dev/null
 out/stages --builtin "$tmp/builtin"
 ghc=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}

@@ -7,7 +7,7 @@ set -e
 cd "$(dirname "$0")/../.."
 mkdir -p out/hi
 [ -x out/hi-tool ] || command -v blood > /dev/null || . tools/env.sh
-[ -x out/hi-tool ] || blood build fhc.exact.core.hitool.main -o out/hi-tool > out/hi/log 2>&1 || { cat out/hi/log; exit 1; }
+[ -x out/hi-tool ] || sh tests/build-tool.sh fhc.exact.core.hitool.main out/hi-tool > out/hi/log 2>&1 || { cat out/hi/log; exit 1; }
 out/stages --builtin out/hi/builtin.things
 ghc=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}
 find -L "$("$ghc" --print-libdir)" -name '*.hi' | sort -u > out/hi/ghc-files.txt

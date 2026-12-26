@@ -14,7 +14,7 @@ command -v blood > /dev/null || . tools/env.sh
 ulimit -s 65520
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.core.dstool.main -o "$tmp/ds" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.core.dstool.main "$tmp/ds" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 [ $# = 0 -a -f out/hi/index.txt ] || tools/oracle/stages/build.sh "$root/out/stages" 2> /dev/null
 [ -f out/hi/index.txt ] || tests/hi/setup.sh > /dev/null
 files="--files $root/out/hi/builtin.things $root/out/hi/index.txt"

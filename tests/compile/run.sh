@@ -17,7 +17,7 @@ mkdir -p out/compile
 if [ -z "$TOOL" ]; then
     TOOL=$PWD/out/compile-tool
     if [ ! -x "$TOOL" ] || [ -n "$(find src -name '*.blood' -newer "$TOOL" -print -quit)" ]; then
-        blood build fhc.exact.core.compiletool.main -o "$TOOL" > out/compile/log 2>&1 || { cat out/compile/log; exit 1; }
+        sh tests/build-tool.sh fhc.exact.core.compiletool.main "$TOOL" > out/compile/log 2>&1 || { cat out/compile/log; exit 1; }
     fi
 fi
 python3 -I tests/compile/cases.py "$TOOL" "$@"
