@@ -58,9 +58,18 @@ scripts that GHC installs. Any other program in their place is started, and so i
 **Checkouts are packed as `cabal sdist` packs them.** The archive's hash goes into the unit id, so `units/deflate.blood`
 gives the same bytes as zlib 1.3.1 at its default level.
 
+**The driver fetches only the commits that are needed** (`Checkouts.only_commits` in `project/checkouts.blood`), without their history, all
+repositories and submodules at the same time. The ten git packages of Cubix take 1.5 s this way from repositories on the same disk. It keeps the packed packages in
+`~/.cache/fhc/checkouts` for all projects. A tag or a branch, whose commit only the server knows, and a checkout with a
+`post-checkout-command` are cloned as cabal does it. So is everything when you run this program without the driver: then the
+clones in `dist-newstyle/src` are part of the result.
+
+**C, C++ and assembler files of a component are compiled at the same time**, at most eight for each component, and one after another with
+`-j1`. Their messages come in the order of the files.
+
 ## Tests
 
-`tests/cabal/run.sh` takes 50 seconds on fast cores and doesn't need the original, whose answers are recorded:
+`tests/cabal/run.sh` takes 70 seconds on fast cores and doesn't need the original, whose answers are recorded:
 
 - `session.py` runs 1241 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
@@ -71,6 +80,8 @@ gives the same bytes as zlib 1.3.1 at its default level.
 - `odd.py` damages `.cabal` files, project files, the user's configuration and options in 900 ways, and compares what is
   refused, in what words, and what is made of the rest. It also builds a package 60 times, each time with other fields and
   options. `odd.py --random SEED COUNT` asks the original about other files.
+- `commits.py` plans 13 projects with packages from git through the driver and with whole clones. Plans and packed packages must be the
+  same. It makes the repositories itself, among them a server that refuses to give single commits.
 
 `session.py --real` builds seven more projects with the real GHC and Haddock and compares all files (4 minutes).
 `packages.py` asks the original, too: it builds 107 packages from Hackage with stand-ins, in one project, with `--tests`
@@ -85,6 +96,7 @@ A new behaviour is best tested by a line in a case's `session`: record it, and s
 On purpose:
 
 - Downloads run at the same time, after a failed one too. The messages are in the original's order.
+- C files are compiled at the same time. The original compiles them one after another, whatever `-j` says.
 - A git repository that was just fetched isn't fetched a second time, and checkouts at the right commits not at all. An
   archive that `packages:` names by its address is downloaded once. The original asks for it again in the next run, and in
   each one if the server doesn't name versions.

@@ -41,8 +41,9 @@ loop inside a loop.
 - **A build with nothing to do starts no process.** It compares times and sizes of files.
 - **fhc chooses the packages itself** (`src/drive/planner.blood`) in 35 ms, and only when a file that matters has changed. cabal
   takes 0.1 s with its caches and 2.2 s without.
-- **Packages from git are fetched once.** fhc keeps their descriptions by commit (`Checkouts` in `src/cabal/project/packages.blood`),
-  so the first build of a new worktree takes 0.3 s. cabal clones them for each worktree.
+- **Packages from git are fetched once**, all at the same time, and only the commits that are needed (`Checkouts` in
+  `src/cabal/project/checkouts.blood`). fhc keeps the packed packages by commit, so the first build of a new worktree takes 0.3 s. cabal clones
+  every repository with its history, one after another, and again for each worktree.
 - **Only new packages' interfaces are read.** fhc's compiler needs what all packages declare in one database (`helper/Export.hs`). When
   one package changes, a new database starts from the last one: 0.4 s for a new version of cubix (100 modules) instead of 2 s for all 220 packages.
 - **What GHC and the C compiler say about themselves is kept** as long as their files stay the same (`answers` in the cache).

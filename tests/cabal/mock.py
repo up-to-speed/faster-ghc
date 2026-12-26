@@ -3,7 +3,7 @@
 prepare(ROOT) puts them into ROOT/bin and asks the real programs beside GHC, once, what cabal will
 ask the stand-ins. calls(LOG, ..) gives the notes in a form that can be compared.
 """
-import json, os, re, shutil, subprocess
+import fcntl, json, os, re, shutil, subprocess
 
 # What cabal asks. Programs that aren't part of GHC get made-up answers.
 QUESTIONS = {
@@ -27,7 +27,13 @@ def setting(info, name):
     return m.group(1) if m else ""
 
 def prepare(root, program, ghc):
-    """Makes the directory with the stand-ins, unless it's there and newer than the program."""
+    """Makes the directory with the stand-ins, unless it's there and newer than the program. Several tests can ask at the same time."""
+    os.makedirs(os.path.dirname(root), exist_ok=True)
+    with open(root + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        make(root, program, ghc)
+
+def make(root, program, ghc):
     done = os.path.join(root, "done")
     if os.path.exists(done) and os.path.getmtime(done) > os.path.getmtime(program): return
     shutil.rmtree(root, ignore_errors=True)
