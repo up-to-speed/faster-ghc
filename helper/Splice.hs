@@ -478,7 +478,7 @@ arrived c code
   | stamp code /= 0 = pure code
   | otherwise = do
       now <- maybe 0 stamp . Map.lookup (prefix code) <$> readIORef (homes c)
-      new <- if now /= 0 then pure now else ask c 10 (string (path code)) eight (throwIO . ErrorCall)
+      new <- if now /= 0 then pure now else ask c 11 (string (path code)) eight (throwIO . ErrorCall)
       let code' = code {stamp = new}
       code' <$ modifyIORef' (homes c) (Map.insert (prefix code) code')
 
