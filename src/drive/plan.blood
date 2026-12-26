@@ -1,0 +1,443 @@
+namespace fhc.drive
+
+/// A project as cabal planned it, with everything fhc needs to build it. Kept between builds.
+@derive(std.Json)
+pub struct Plan {
+    /// Stands for the options and tools this plan was made with.
+    pub key: str
+    /// The project files and package descriptions it was made from.
+    pub inputs: Vec<Stamp>
+    pub tools: Tools
+    /// The project's own components, dependencies first.
+    pub units: Vec<Unit>
+    /// The packages from GHC and the stores that the units depend on, directly or not.
+    pub installed: Vec<Installed>
+    /// fhc's own store, if some of the packages are in it or belong there. Otherwise the original cabal builds what's missing.
+    pub own: str
+}
+
+/// One component of a package in the project. fhc compiles it as one unit.
+@derive(std.Json)
+pub struct Unit {
+    /// Cabal's name for it, such as `shapes-0.2.1-inplace-extras`.
+    pub id: str
+    pub package: PackageInfo
+    /// The units and installed packages it may import from, by id.
+    pub depends: Vec<str>
+    /// The local units whose programs it needs while it compiles or runs, by id.
+    pub local_tools: Vec<str>
+    /// Directories of the other programs it needs.
+    pub tool_dirs: Vec<str>
+    pub about: Component
+}
+
+/// A package from GHC or from a store.
+@derive(std.Json)
+pub struct Installed {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub depends: Vec<str>
+    /// Its description in a package database; empty if it has none (a program) or isn't built yet.
+    pub conf: str
+    /// Not built yet.
+    pub missing: bool
+}
+
+/// Increase this when the meaning of anything stored changes.
+const FORMAT: str = "fhc plan 3"
+
+// ---- Cabal's plan.json ----
+
+@derive(std.Json)
+struct CabalPlan {
+    @std.Json(rename: "compiler-id") compiler: str
+    @std.Json(rename: "install-plan") items: Vec<Item>
+}
+
+@derive(std.Json)
+struct Item {
+    @std.Json(rename: "type") kind: str
+    id: str
+    @std.Json(rename: "pkg-name") name: str
+    @std.Json(rename: "pkg-version") version: str
+    flags: Map<str, bool> = Map.new()
+    style: str = ""
+    @std.Json(rename: "pkg-src") source: Option<Origin> = .None
+    depends: Vec<str> = []
+    @std.Json(rename: "exe-depends") tools: Vec<str> = []
+    @std.Json(rename: "component-name") component: str = ""
+    @std.Json(rename: "bin-file") program: str = ""
+    components: Map<str, Parts> = Map.new()
+}
+
+@derive(std.Json)
+struct Origin {
+    @std.Json(rename: "type") kind: str
+    path: str = ""
+}
+
+@derive(std.Json)
+struct Parts { depends: Vec<str> = [] }
+
+// ---- Loading ----
+
+/// The project's plan: the stored one while nothing it depends on has changed, or a new one.
+pub fn Plan.load(p: Project, r: Request) -> Plan needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let file = "${p.state}/plan.json"
+    let known: Option<Plan> = stored(file)
+    let old_tools: Option<Tools> = if known is .Some(k) { .Some(k.tools.clone()) } else { .None }
+    let tools = Tools.locate(p, r.compiler, old_tools)?
+    let key = plan_key(p, r, tools, r.packages_dir())
+    if known is .Some(k) && k.key == key {
+        let plan = k.clone()
+        let same = true
+        // The same tools can be found another way: on the PATH now, through devenv before.
+        let touched = plan.tools != tools
+        plan.tools = tools.clone()
+        for s in mut plan.inputs {
+            let time = s.time
+            same = same && s.holds()
+            touched = touched || s.time != time
+        }
+        if same {
+            if touched { put(file, std.json.encode(plan))? }
+            return plan
+        }
+    }
+    if r.verb != .ListBin && r.optimize == 0 { Splicer { tools: tools.clone(), root: p.root.clone(), state: p.state.clone() }.expect() }
+    let plan = Plan.make(p, r, move tools, key)?
+    put(file, std.json.encode(plan))?
+    plan
+}
+
+fn stored(file: str) -> Option<Plan> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) catch { _ => { return .None } }
+    let plan: Plan = std.json.decode(text) catch { _ => { return .None } }
+    .Some(move plan)
+}
+
+fn plan_key(p: Project, r: Request, tools: Tools, packages: str) -> str {
+    let parts: Vec<str> = [FORMAT.clone(), tools.ghc.clone(), tools.cabal.clone(), r.compiler.clone(), if wants_benchmarks(p, r) { "benchmarks" } else { "" }, packages.clone()]
+    for list in [r.plan_options.view_of(), r.global_options.view_of(), p.cabals.view_of(), p.files.view_of()] {
+        parts.push("|")
+        for x in list { parts.push(x.clone()) }
+    }
+    digest(std.text.join(parts, "\n"))
+}
+
+fn wants_benchmarks(p: Project, r: Request) -> bool { p.benchmarks || r.benchmarks || r.verb == .Bench }
+
+/// Makes cabal's plan. The files for that go to a build directory of fhc's own, so the project's
+/// `dist-newstyle` stays as cabal left it.
+fn Plan.make(p: Project, r: Request, move tools: Tools, key: str) -> Plan needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    // Taken first, so that an edit made while cabal thinks isn't missed.
+    let inputs = [Stamp.take(f) for f in p.files]
+    for f in p.cabals { inputs.push(Stamp.take(f)) }
+    let say = Report { verbosity: r.verbosity }
+    std.sys.Fs.make_dir_all("${p.state}/cabal")?
+    let described = p.plan_alone(r, tools, say)
+    if described is .Err(why) {
+        if tools.cabal == "" { fail Broken { text: "$why\nThere is no cabal on the PATH that could plan instead." } }
+        say.detail("cabal plans this project: $why")
+        p.plan_with_cabal(r, tools, say)?
+        // Now that cabal has fetched the git dependencies, fhc can plan too. That is the fastest way to read the package
+        // descriptions, and it keeps for other projects what they need to do without the network.
+        if why.contains("not fetched yet") { described = p.plan_alone(r, tools, say) }
+    }
+    // For a user who has no settings file, planning wrote one, as cabal does.
+    let settings = user_config()
+    for i in 0..inputs.len() { if inputs[i].path == settings && inputs[i].time == 0 { inputs[i] = Stamp.take(settings) } }
+    let since = std.sys.Clock.wall().ns
+    let text = std.sys.Fs.read_text("${p.state}/cabal/cache/plan.json") catch { _ => fail Broken { text: "Error: cabal wrote no plan for this project." } }
+    let found: CabalPlan = std.json.decode(text) catch { e => fail Broken { text: "Error: cabal's plan can't be read: ${e.format()}" } }
+    if found.compiler != "ghc-${tools.version}" { fail Unsupported { why: "cabal chose ${found.compiler}, not ghc-${tools.version}" } }
+    let own = OwnPackages { store: "", renamed: Map.new() }
+    if described is .Ok(_) && r.packages_dir() != "" { own = OwnPackages.read(p) }
+    let packages = if described is .Ok(d) { d.clone() } else { describe(p, tools, found)? }
+    let stores = store_roots(r)
+    let theirs = store_of(found, tools, stores)
+    found.rename(own)
+    let plan = found.combine(tools, packages, [theirs, own.store.clone()])?
+    say.lap("package descriptions read", since)
+    Plan { key: key.clone(), inputs: move inputs, tools: move tools, units: move plan.units, installed: move plan.installed, own: own.store.clone() }
+}
+
+/// Which packages a project has that cabal's store lacks.
+@derive(std.Json)
+struct OwnPackages {
+    /// fhc's own store for them. Empty if there are none.
+    store: str
+    /// What cabal calls them, and what they are called there.
+    renamed: Map<str, str>
+}
+
+/// Where the planning process notes them.
+fn OwnPackages.file(p: Project) -> str { "${p.state}/own-packages.json" }
+
+fn OwnPackages.read(p: Project) -> OwnPackages needs { std.sys.Fs } {
+    let none = OwnPackages { store: "", renamed: Map.new() }
+    let text = std.sys.Fs.read_text(OwnPackages.file(p)) catch { _ => { return none } }
+    let found: OwnPackages = std.json.decode(text) catch { _ => { return none } }
+    found
+}
+
+/// Below which directory fhc builds missing packages itself, or nothing if cabal does it. fhc builds without optimization, so not for a program
+/// that has to be fast.
+fn Request.packages_dir(r: Request) -> str needs { std.sys.Env } {
+    if r.optimize != 0 { return "" }
+    match PackageBuilder.chosen() { .Cabal => "", .Optimized => "${cache_dir()}/optimized", .Fast | .ByGhc => cache_dir() }
+}
+
+/// Who builds the packages that no store has. `FHC_PACKAGES` says it.
+enum PackageBuilder {
+    /// fhc, without optimization.
+    Fast
+    /// fhc, but packages that ask for `-O` themselves get it, as cabal gives it to them when it builds with `-O0`. The results are kept apart
+    /// from the others. The comparison with cabal in `tests/packages` needs that.
+    Optimized
+    /// fhc, but GHC generates all the code.
+    ByGhc
+    Cabal
+}
+
+fn PackageBuilder.chosen() -> PackageBuilder needs { std.sys.Env } {
+    match std.sys.Env.var("FHC_PACKAGES") ?? "" { "cabal" => .Cabal, "optimized" => .Optimized, "ghc" => .ByGhc, _ => .Fast }
+}
+
+fn OwnPackages.names_of(own: OwnPackages, ids: Vec<str>) -> Vec<str> { [own.renamed.lookup(d) ?? d.clone() for d in ids] }
+
+/// Gives packages the names that they have in fhc's own store.
+fn CabalPlan.rename(mut c: CabalPlan, own: OwnPackages) {
+    if own.renamed.is_empty() { return }
+    for item in mut c.items {
+        if own.renamed.lookup(item.id) is .Some(new) {
+            if item.program != "" { item.program = "${own.store}/$new/bin/${std.path.file_name(item.program) ?? ""}" }
+            item.id = new.clone()
+        }
+        item.depends = own.names_of(item.depends)
+        item.tools = own.names_of(item.tools)
+        let parts: Map<str, Parts> = Map.new()
+        for (name, part) in item.components.entries() { parts.insert(name.clone(), Parts { depends: own.names_of(part.depends) }) }
+        item.components = move parts
+    }
+}
+
+/// Has the original cabal write its plan.
+fn Project.plan_with_cabal(p: Project, r: Request, tools: Tools, say: Report) needs { Machine } fails { Broken, std.sys.IoError } {
+    adopt_sources(p, say)
+    let since = std.sys.Clock.wall().ns
+    let ask = p.cabal_command(r, tools, ["build", "all", "--dry-run", "--enable-tests"])
+    let out = std.sys.Process.run_status(ask)?
+    if !(out.status is .Code { code: 0 }) {
+        // Perhaps only the test suites' dependencies don't fit.
+        ask = p.cabal_command(r, tools, ["build", "all", "--dry-run"])
+        let again = std.sys.Process.run_status(ask)?
+        if !(again.status is .Code { code: 0 }) {
+            fail Broken { text: "${out.stdout}${out.stderr}".trim().clone() }
+        }
+    }
+    say.lap("planned by cabal", since)
+}
+
+/// A cabal command that works in fhc's own build directory.
+pub fn Project.cabal_command(p: Project, r: Request, tools: Tools, words: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(tools.cabal)
+    c.args = p.cabal_words(r, words)
+    c.cwd = p.root.clone()
+    c.env = .Some(tools.environment([]))
+    c
+}
+
+/// The command's arguments.
+fn Project.cabal_words(p: Project, r: Request, words: [str]) -> Vec<str> {
+    let out = r.global_options.clone()
+    for w in words { out.push(w.clone()) }
+    out.push("--builddir=${p.state}/cabal")
+    if r.places.project_file != "" { out.push("--project-file=${r.places.project_file}") }
+    if r.compiler != "" { out.push("--with-compiler=${r.compiler}") }
+    if wants_benchmarks(p, r) { out.push("--enable-benchmarks") }
+    for o in r.plan_options { out.push(o.clone()) }
+    out
+}
+
+/// Where cabal itself puts what it fetches for this project.
+fn Project.fetched_sources(p: Project) -> str { within(std.path.parent(p.state) catch { NotFound => "/" }, "src") }
+
+/// Git dependencies are large. If cabal has fetched them for this project, use a copy of those:
+/// on APFS and similar file systems it takes no space. Without them cabal fetches them again.
+pub fn adopt_sources(p: Project, r: Report) needs { Machine } {
+    let ours = "${p.state}/cabal/src"
+    let theirs = p.fetched_sources()
+    if exists(ours) || !exists(theirs) { return }
+    let since = std.sys.Clock.wall().ns
+    // Named in full: in a Nix shell the first cp on PATH is GNU's, which doesn't know `-c`.
+    let copy = std.sys.command("/bin/cp")
+    copy.args = if std.os.target() is .MacOs { ["-cR", theirs, ours.clone()] } else { ["-R", "--reflink=auto", theirs, ours.clone()] }
+    let said = what_it_says(copy)
+    r.lap("copied cabal's git checkouts", since)
+    if said == "" { return }
+    r.say("fhc: cabal will fetch git dependencies again, because copying them failed: $said")
+    std.sys.Fs.remove_tree(ours) catch { _ => () }
+}
+
+struct Combined { units: Vec<Unit>, installed: Vec<Installed> }
+
+/// Joins cabal's plan with what the package descriptions say.
+fn CabalPlan.combine(c: CabalPlan, tools: Tools, described: Vec<Package>, stores: Vec<str>) -> Combined needs { Machine } fails { Unsupported } {
+    let at = Map.new<str, u64>()
+    for i in 0..c.items.len() { at.insert(c.items[i].id.clone(), i) }
+    let units: Vec<Unit> = []
+    let done = Set.new<str>()
+    for item in c.items { if item.style == "local" { c.visit(item, at, described, mut units, mut done)? } }
+    // Installed packages that a unit can reach.
+    let databases = databases_of(tools, stores)
+    let installed: Vec<Installed> = []
+    let queue: Vec<str> = []
+    for u in units {
+        for d in u.depends { queue.push(d.clone()) }
+        for item in c.items { if item.id == u.id { for t in item.tools { queue.push(t.clone()) } } }
+    }
+    loop {
+        let id = queue.pop() catch { NotFound => break }
+        if !done.insert(id.clone()) { continue }
+        let .Some(i) = at.lookup(id) else { continue }
+        let item = c.items[i]
+        let depends = item.depends.clone()
+        for (_, part) in item.components.entries() { depends.append_move(part.depends.clone()) }
+        let conf = databases.conf_of(id)
+        installed.push(Installed {
+            id: id.clone(), name: item.name.clone(), version: item.version.clone(), depends: depends.clone(),
+            missing: conf == "" && item.style == "global" && !databases.has_program(id), conf: move conf,
+        })
+        queue.append_move(move depends)
+    }
+    Combined { units: move units, installed: move installed }
+}
+
+/// Adds a local component after everything it depends on.
+fn CabalPlan.visit(c: CabalPlan, item: Item, at: Map<str, u64>, described: Vec<Package>, mut units: Vec<Unit>, mut done: Set<str>) needs { std.sys.Fs } fails { Unsupported } {
+    if !done.insert(item.id.clone()) { return }
+    let .Some(source) = item.source else { return }
+    if source.kind != "local" { fail Unsupported { why: "${item.name} comes from a ${source.kind} and depends on this project" } }
+    if item.component == "" { fail Unsupported { why: "cabal can't build the parts of ${item.name} one by one" } }
+    let local_tools: Vec<str> = []
+    let tool_dirs: Vec<str> = []
+    for list in [item.depends.view_of(), item.tools.view_of()] {
+        for id in list {
+            let .Some(i) = at.lookup(id) else { continue }
+            let other = c.items[i]
+            if other.style == "inplace" { fail Unsupported { why: "cabal builds ${other.name} inside this project" } }
+            if other.style == "local" { c.visit(other, at, described, mut units, mut done)? }
+        }
+    }
+    for id in item.tools {
+        let .Some(i) = at.lookup(id) else { continue }
+        let other = c.items[i]
+        if other.style == "local" { local_tools.push(id.clone()) } else if other.program != "" {
+            tool_dirs.push(std.path.parent(other.program) catch { NotFound => "/" })
+        }
+    }
+    let dir = std.path.normalize(source.path)
+    for package in described {
+        if package.info.dir != dir && (std.sys.Fs.resolve(package.info.dir) ?? "") != (std.sys.Fs.resolve(dir) ?? "?") { continue }
+        for part in package.components {
+            if part.name != item.component { continue }
+            units.push(Unit {
+                id: item.id.clone(), package: package.info.clone(), depends: item.depends.clone(),
+                local_tools: move local_tools, tool_dirs: move tool_dirs, about: part.clone(),
+            })
+            return
+        }
+    }
+    fail Unsupported { why: "cabal plans ${item.name}:${item.component}, which its package description doesn't have" }
+}
+
+// ---- Package databases ----
+
+/// Where installed packages are described: GHC's own database, and the stores.
+struct Databases {
+    /// Descriptions in GHC's database, by package id.
+    global: Map<str, str>
+    /// One of cabal's stores and fhc's own. Empty if there is none yet.
+    stores: Vec<str>
+}
+
+fn databases_of(tools: Tools, stores: Vec<str>) -> Databases needs { std.sys.Fs, std.sys.Env } {
+    let global = Map.new<str, str>()
+    let dir = "${tools.libdir}/package.conf.d"
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        if !e.name.ends_with(".conf") { continue }
+        let text = std.sys.Fs.read_text("$dir/${e.name}") catch { _ => { continue } }
+        for s in settings(text) { if s.name == "id" { global.insert(s.value.clone(), "$dir/${e.name}") } }
+    }
+    Databases { global: move global, stores: [s.clone() for s in stores if s != ""] }
+}
+
+/// Where cabal may keep its stores, likeliest first: where it was told to, and where it does if not.
+fn store_roots(r: Request) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? "$home/.local/state"
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let roots: Vec<str> = []
+    let configs: Vec<str> = []
+    for o in r.global_options {
+        if o.starts_with("--store-dir=") { roots.push(o[12..].clone()) }
+        if o.starts_with("--config-file=") { configs.push(o[14..].clone()) }
+    }
+    if std.sys.Env.var("CABAL_CONFIG") is .Some(file) { configs.push(file) }
+    let old = std.sys.Env.var("CABAL_DIR")
+    if old is .Some(dir) { configs.push("$dir/config") }
+    configs.append_move(["$config/cabal/config", "$home/.cabal/config"])
+    for file in configs {
+        let text = std.sys.Fs.read_text(file) catch { _ => { continue } }
+        for s in settings(text) { if s.name == "store-dir" && s.value != "" { roots.push(s.value.clone()) } }
+        // Cabal reads one configuration file: the first there is.
+        break
+    }
+    if old is .Some(dir) { roots.push("$dir/store") }
+    roots.append_move(["$state/cabal/store", "$home/.cabal/store"])
+    roots
+}
+
+/// Cabal's store for this compiler: the one that has a package of the plan, or the likely one.
+fn store_of(c: CabalPlan, tools: Tools, roots: Vec<str>) -> str needs { std.sys.Fs } {
+    let likely = ""
+    for root in roots {
+        for e in std.sys.Fs.list(root) catch { _ => [] } {
+            if e.name != "ghc-${tools.version}" && !e.name.starts_with("ghc-${tools.version}-") { continue }
+            let store = "$root/${e.name}"
+            if likely == "" { likely = store.clone() }
+            for item in c.items { if item.style == "global" && exists("$store/${item.id}") { return store } }
+        }
+    }
+    likely
+}
+
+fn Databases.conf_of(d: Databases, id: str) -> str needs { std.sys.Fs } {
+    if d.global.get_view(id) is .Some(path) { return path.to_owned() }
+    for s in d.stores { if exists("$s/package.db/$id.conf") { return "$s/package.db/$id.conf" } }
+    ""
+}
+
+fn Databases.has_program(d: Databases, id: str) -> bool needs { std.sys.Fs } {
+    for s in d.stores { if exists("$s/$id") { return true } }
+    false
+}
+
+/// The package databases that this plan needs besides GHC's own.
+pub fn Plan.databases(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in p.installed {
+        if i.conf == "" || i.conf.starts_with(p.tools.libdir) { continue }
+        let dir = std.path.parent(i.conf) catch { NotFound => continue }
+        if !out.contains(dir) { out.push(dir) }
+    }
+    out.sort()
+    out
+}
+
+pub fn Plan.unit(p: Plan, id: str) -> Option<u64> {
+    for i in 0..p.units.len() { if p.units[i].id == id { return .Some(i) } }
+    .None
+}

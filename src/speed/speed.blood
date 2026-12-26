@@ -1,0 +1,426 @@
+/// Developer tool for speed work. It runs the compiler's stages over many modules in one process, says how long
+/// each stage takes and how many instructions it runs, and writes down a digest of everything each stage made. The
+/// digests of two builds of this tool show whether a change to the code left its results alone.
+namespace fhc.speed
+
+const STAGES: [str; 9] = ["read", "header", "cpp", "lex", "parse", "rename", "check", "lower", "gen"]
+const READ: u64 = 0
+const HEADER: u64 = 1
+const CPP: u64 = 2
+const LEX: u64 = 3
+const PARSE: u64 = 4
+const RENAME: u64 = 5
+const CHECK: u64 = 6
+const LOWER: u64 = 7
+const GEN: u64 = 8
+
+/// What some work cost.
+@derive(Copy)
+pub struct Cost { pub ns: u64 = 0, pub instructions: u64 = 0, pub cycles: u64 = 0, pub allocations: u64 = 0, pub bytes: u64 = 0, pub copies: u64 = 0 }
+
+fn Cost.add(mut c: Cost, d: Cost) {
+    c.ns += d.ns
+    c.instructions += d.instructions
+    c.cycles += d.cycles
+    c.allocations += d.allocations
+    c.bytes += d.bytes
+    c.copies += d.copies
+}
+
+/// What has been spent since the process began.
+pub fn now(hw: std.perf.HwCounters) -> Cost {
+    let s = hw.read()
+    Cost {
+        ns: std.perf.now_ns(), instructions: s.instructions ?? 0, cycles: s.cycles ?? 0
+        allocations: std.perf.heap_allocs(), bytes: std.perf.heap_bytes(), copies: std.perf.buffer_copies()
+    }
+}
+
+/// What has been spent since `before`.
+pub fn since(hw: std.perf.HwCounters, before: Cost) -> Cost {
+    let after = now(hw)
+    Cost {
+        ns: after.ns - before.ns, instructions: after.instructions - before.instructions, cycles: after.cycles - before.cycles
+        allocations: after.allocations - before.allocations, bytes: after.bytes - before.bytes, copies: after.copies - before.copies
+    }
+}
+
+/// A module that has been through the compiler.
+struct Unit { file: str, name: str, iface: Vec<u8>, failed: bool = false }
+
+/// What to do, from the command line.
+struct Plan {
+    rounds: u64 = 1
+    /// Where to write digests, if anywhere.
+    digest: str = ""
+    /// Where to write what the digests are of, for modules whose name contains `only`.
+    dump: str = ""
+    only: str = ""
+    /// Print each module's cost.
+    modules: bool = false
+    /// Stop after parsing.
+    parse_only: bool = false
+    /// The modules don't see each other.
+    single: bool = false
+}
+
+/// What a run found out.
+struct Totals {
+    /// By stage.
+    costs: Vec<Cost>
+    ok: u64 = 0
+    bad: u64 = 0
+    skipped: u64 = 0
+    lines: u64 = 0
+    source: u64 = 0
+    digest: std.bytes.Bytes
+    modules: std.bytes.Bytes
+}
+
+/// `fhc.speed.main DEPS [-r ROUNDS] [-digest FILE] [-dump DIR -only NAME] [-modules] [-parse] [-single] LIST..`
+///
+/// A LIST names one module's source per line, imports first, after `@FLAGS` lines. FLAGS is a file of compiler flags,
+/// `--all-units`, `--unit NAME`, `--hide NAME` and `--this-unit ID`.
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        let hw = std.perf.HwCounters.open()
+        defer hw.close()
+        let start = now(hw)
+        let bytes = std.sys.Fs.read(args[0])?
+        let deps = fhc.db.Iface { bytes: bytes.view_of() }
+        let known = fhc.known.Known.load(deps)
+        let opened = since(hw, start)
+        let plan = Plan {}
+        let lists: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            match args[i] {
+                "-r" => plan.rounds = std.num.parse_u64(args[i + 1]) ?? 1
+                "-digest" => plan.digest = args[i + 1].clone()
+                "-dump" => plan.dump = args[i + 1].clone()
+                "-only" => plan.only = args[i + 1].clone()
+                "-modules" => { plan.modules = true; i -= 1 }
+                "-parse" => { plan.parse_only = true; i -= 1 }
+                "-single" => { plan.single = true; i -= 1 }
+                _ => { lists.push(args[i].clone()); i -= 1 }
+            }
+            i += 2
+        }
+        let runs: Vec<Totals> = []
+        for round in 0..plan.rounds {
+            let t = Totals { costs: Vec.filled(STAGES.len(), Cost {}), digest: std.bytes.Bytes.new(), modules: std.bytes.Bytes.new() }
+            for l in lists { run_list(hw, deps, known, plan, l, mut t)? }
+            runs.push(move t)
+        }
+        if plan.digest != "" { std.sys.Fs.write_atomic(plan.digest, runs[0].digest)? }
+        if plan.modules { std.sys.Stdio.write_out(runs[0].modules)? }
+        report(runs, opened)?
+        0
+    }
+}
+
+/// Prints one line per stage: the median and 95th percentile of its time over the rounds, and the median of the rest.
+fn report(runs: Vec<Totals>, opened: Cost) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let first = runs[0]
+    let out = std.bytes.Bytes.new()
+    out.push_str("${first.ok} modules ok, ${first.bad} bad, ${first.skipped} skipped; ${first.lines} lines, ${first.source} bytes; ${runs.len()} rounds\n")
+    out.push_str("open ${opened.ns / 1000} us, ${opened.instructions / 1000} thousand instructions, ${opened.allocations} allocations\n")
+    out.push_str("stage   median us     p95 us    k-instr   k-cycles     allocs   alloc KB     copies\n")
+    let whole: Vec<Cost> = Vec.filled(runs.len(), Cost {})
+    for s in 0..STAGES.len() + 1 {
+        let costs: Vec<Cost> = []
+        for r in 0..runs.len() {
+            if s == STAGES.len() { costs.push(whole[r]) } else {
+                costs.push(runs[r].costs[s])
+                // Parsing includes the lexer, which also runs on its own to be measured.
+                if s != LEX { whole[r].add(runs[r].costs[s]) }
+            }
+        }
+        let name = if s == STAGES.len() { "total" } else { STAGES[s] }
+        out.push_str(name)
+        for _ in name.len()..6 { out.push_byte(' ') }
+        number(mut out, middle([c.ns for c in costs], 50) / 1000)
+        number(mut out, middle([c.ns for c in costs], 95) / 1000)
+        number(mut out, middle([c.instructions for c in costs], 50) / 1000)
+        number(mut out, middle([c.cycles for c in costs], 50) / 1000)
+        number(mut out, costs[0].allocations)
+        number(mut out, costs[0].bytes / 1024)
+        number(mut out, costs[0].copies)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Writes a number at the right of a column.
+pub fn number(mut out: std.bytes.Bytes, n: u64) {
+    let text = "$n"
+    for _ in text.len()..11 { out.push_byte(' ') }
+    out.push_str(text)
+}
+
+/// The value that `percent` of `xs` don't exceed.
+fn middle(move xs: Vec<u64>, percent: u64) -> u64 {
+    xs.sort()
+    xs[(xs.len() - 1) * percent / 100]
+}
+
+/// Compiles the modules a list names, in its order.
+fn run_list(hw: std.perf.HwCounters, deps: fhc.db.Iface, known: fhc.known.Known, plan: Plan, list: str, mut t: Totals) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let set = Component.none(deps)
+    let done: Vec<Unit> = [Unit { file: "", name: "", iface: [] }]
+    for line in std.sys.Fs.read_text(list)?.lines() {
+        if line == "" { continue }
+        if line.starts_with("@") {
+            set = Component.read(hw, deps, line[1..].clone(), mut t)?
+            continue
+        }
+        if plan.single {
+            done.truncate(1)
+            // Says which file it was, should the compiler crash.
+            std.sys.Stdio.eprintln(line)
+        }
+        let before = done.len()
+        match one(hw, deps, known, plan, set, line, mut done, mut t)? {
+            .Good => t.ok += 1
+            .Bad => t.bad += 1
+            .Skipped => t.skipped += 1
+        }
+        if done.len() == before && !plan.single {
+            let text = std.sys.Fs.read(line)?
+            done.push(Unit { file: line.clone(), name: fhc.parse.header(text).module_, iface: [], failed: true })
+        }
+    }
+}
+
+/// The flags that modules are compiled with.
+struct Component { visible: Vec<bool>, flags: Vec<str> = [], unit: str = "main", cpp: fhc.cpp.Prepared }
+
+fn Component.none(deps: fhc.db.Iface) -> Component needs { std.sys.Fs } {
+    Component { visible: Vec.filled(deps.count(fhc.db.UNITS).to_u64(), false), cpp: fhc.cpp.prepare(fhc.cpp.Options { path: "" }) }
+}
+
+fn Component.read(hw: std.perf.HwCounters, deps: fhc.db.Iface, path: str, mut t: Totals) -> Component needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let set = Component.none(deps)
+    let words = [w.clone() for w in std.sys.Fs.read_text(path)?.split_whitespace()]
+    let i: u64 = 0
+    while i < words.len() {
+        match words[i] {
+            "--all-units" => {
+                for u in 1..deps.count(fhc.db.UNITS) {
+                    let name = deps.text_of(deps.unit(u).name)
+                    if !(name is "ghc" | "ghc-boot" | "ghc-boot-th" | "ghci" | "ghc-heap" | "unit") { set.visible[u.to_u64()] = true }
+                }
+            }
+            "--unit" | "--hide" => {
+                let u = deps.find_unit(std.bytes.of_str(words[i + 1]))
+                for k in 1..deps.count(fhc.db.UNITS) { if u == 0 && deps.text_of(deps.unit(k).name) == words[i + 1] { u = k } }
+                set.visible[u.to_u64()] = words[i] == "--unit"
+                i += 1
+            }
+            "--this-unit" => {
+                set.unit = words[i + 1].clone()
+                i += 1
+            }
+            _ => set.flags.push(words[i].clone())
+        }
+        i += 1
+    }
+    let at = now(hw)
+    set.cpp = fhc.cpp.prepare(fhc.cpp.Options.of_flags("", set.flags))
+    t.costs[CPP].add(since(hw, at))
+    set
+}
+
+enum Outcome { Good, Bad, Skipped }
+
+/// Everything about one module that has to stay the same, as numbers.
+struct Digest { out: std.bytes.Bytes, dir: str, name: str }
+
+fn Digest.note(mut d: Digest, what: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    d.out.push_str(" $what=")
+    d.out.push_hex(std.hash.xxh64(bytes, 0), 16, .Lower)
+    if d.dir != "" { std.sys.Fs.write_atomic("${d.dir}/${d.name}.$what", bytes)? }
+}
+
+fn one(hw: std.perf.HwCounters, deps: fhc.db.Iface, known: fhc.known.Known, plan: Plan, set: Component, file: str, mut done: Vec<Unit>, mut t: Totals) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let costs: Vec<Cost> = Vec.filled(STAGES.len(), Cost {})
+    let digest = Digest { out: std.bytes.Bytes.new(), dir: "", name: "" }
+    let made: Vec<Unit> = []
+    let result = stages(hw, deps, known, plan, set, file, done, mut made, mut t, mut costs, mut digest)?
+    done.append_move(move made)
+    for i in 0..STAGES.len() { t.costs[i].add(costs[i]) }
+    if plan.digest != "" {
+        t.digest.push_str(file)
+        t.digest.push_bytes(digest.out)
+        t.digest.push_byte('\n')
+    }
+    if plan.modules {
+        for i in 0..STAGES.len() { number(mut t.modules, costs[i].instructions / 1000) }
+        t.modules.push_str("  $file\n")
+    }
+    result
+}
+
+fn stages(hw: std.perf.HwCounters, deps: fhc.db.Iface, known: fhc.known.Known, plan: Plan, set: Component, file: str, done: Vec<Unit>, mut made: Vec<Unit>, mut t: Totals, mut costs: Vec<Cost>, mut digest: Digest) -> Outcome needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let checking = plan.digest != ""
+    let at = now(hw)
+    let text = std.sys.Fs.read(file)?
+    costs[READ] = since(hw, at)
+    t.source += text.len()
+
+    at = now(hw)
+    let h = fhc.parse.header(text)
+    let exts = fhc.parse.exts_of(set.flags, h.flags)
+    costs[HEADER] = since(hw, at)
+    if checking {
+        if plan.dump != "" && h.module_.contains(plan.only) {
+            digest.dir = plan.dump.clone()
+            digest.name = h.module_.clone()
+        }
+        digest.note("header", std.bytes.of_str(header_text(h)))?
+    }
+
+    if exts.has(.CPP) {
+        at = now(hw)
+        let out = set.cpp.run(text, file)
+        costs[CPP] = since(hw, at)
+        text = out.text.clone()
+        if checking {
+            digest.note("cpp", text)?
+            let said = ""
+            for p in out.problems { said.push("${p.path}:${p.line}:${p.col} ${p.text}\n") }
+            digest.note("cpp-errors", std.bytes.of_str(said))?
+        }
+    }
+
+    at = now(hw)
+    let lexed = fhc.lex.lex(text, fhc.lex.LexOptions.of(exts))
+    costs[LEX] = since(hw, at)
+    t.lines += lexed.lines.len()
+    if checking { digest.note("tokens", tokens_text(lexed))? }
+
+    at = now(hw)
+    let parsed = fhc.parse.parse(text, exts)
+    costs[PARSE] = since(hw, at)
+    if checking {
+        digest.note("syntax", fhc.parsedump.tree_text(fhc.parse.parse(text, exts), text.clone(), file, true))?
+        digest.note("names", parsed.names.text)?
+        digest.note("parse-errors", errors_text(parsed.diags))?
+    }
+    if parsed.failed { return .Bad }
+    if plan.parse_only { return .Good }
+
+    let fhc.parse.Parsed { ast, names, lines, marks, files, .. } = move parsed
+    let modules: Vec<u32> = []
+    let homes: Vec<fhc.db.Iface> = []
+    let seen: Vec<u32> = []
+    for i in 0..done.len() {
+        homes.push(fhc.db.Iface { bytes: done[i].iface.view_of() })
+        if i > 0 { seen.push(i.to_u32()) }
+    }
+    homes.push(fhc.db.Iface { bytes: fhc.db.NO_IFACE })
+    for d in ast.imports {
+        let name = names.str_of(d.module_)
+        for u in done { if u.failed && u.name == name { return .Skipped } }
+        let to = find(deps, set.visible, done, name)
+        if to == 0 { return .Skipped }
+        modules.push(to)
+    }
+    let prelude: u32 = 0
+    if exts.has(.ImplicitPrelude) {
+        prelude = find(deps, set.visible, done, "Prelude")
+        for d in ast.imports { if names.str_of(d.module_) == "Prelude" { prelude = 0 } }
+    }
+    let me = done.len().to_u32()
+    let name = names.str_of(ast.module_)
+
+    at = now(hw)
+    let tc = fhc.tc.Tc.new(deps, homes, seen, me, known, text, file, set.unit, move lines, move marks, move files)
+    let r = fhc.rename.rename(tc.world, tc.known, move ast, move names, exts, me, modules, prelude)
+    let finished = r.done()
+    costs[RENAME] = since(hw, at)
+    let exports = finished.exports.clone()
+    if checking { digest.note("rename-errors", errors_text(finished.diags))? }
+    for d in finished.diags { if d.severity is .Error { return .Bad } }
+    finished.diags = []
+
+    at = now(hw)
+    tc.take(move finished)
+    tc.check_module(exports)
+    let iface = tc.world.current.finish()
+    costs[CHECK] = since(hw, at)
+    let good = true
+    for d in tc.diags { if d.severity is .Error { good = false } }
+    if checking {
+        digest.note("check-errors", errors_text(tc.diags))?
+        digest.note("iface", iface)?
+        let types = ""
+        for i in 1..tc.top_ty.len() {
+            if tc.top_ty[i] == 0 { continue }
+            let n = tc.names.str_of(tc.tops[i].name)
+            let ty = tc.show_type(tc.top_ty[i])
+            types.push("$n :: $ty\n")
+        }
+        digest.note("types", std.bytes.of_str(types))?
+    }
+    made.push(Unit { file: file.clone(), name, iface: move iface, failed: !good })
+    if !good { return .Bad }
+
+    at = now(hw)
+    let low = fhc.lower.module(tc.core, tc.world, tc.known, set.unit.clone())
+    costs[LOWER] = since(hw, at)
+    if checking {
+        digest.note("lower-errors", errors_text(low.diags))?
+        digest.note("stg", std.bytes.of_str(fhc.stg.print(low.module_)))?
+    }
+    for d in low.diags { if d.severity is .Error { return .Bad } }
+
+    at = now(hw)
+    let diags: Vec<fhc.diag.Diag> = []
+    let object = fhc.gen.object(low.module_, mut diags)
+    costs[GEN] = since(hw, at)
+    if checking {
+        digest.note("gen-errors", errors_text(diags))?
+        digest.note("object", object)?
+    }
+    if diags.len() > 0 { .Bad } else { .Good }
+}
+
+fn find(deps: fhc.db.Iface, visible: Vec<bool>, done: Vec<Unit>, name: str) -> u32 {
+    for i in 1..done.len() { if done[i].name == name { return fhc.db.home_ref(i.to_u32(), 0) } }
+    let bytes = std.bytes.of_str(name)
+    deps.find_module(deps.find_str(fhc.lex.hash_name(bytes), bytes), visible).module_
+}
+
+fn header_text(h: fhc.parse.Header) -> str {
+    let out = "${h.module_} ${h.at.start} ${h.at.end} ${h.cpp}\n"
+    for f in h.flags { out.push("${f.text} ${f.start} ${f.end}\n") }
+    for m in h.imports { out.push("${m.module_} ${m.package} ${m.source} ${m.qualified} ${m.start} ${m.end}\n") }
+    for d in h.problems { out.push("${d.start} ${d.end} ${d.code} ${d.text}\n") }
+    out
+}
+
+fn tokens_text(l: fhc.lex.Lexed) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(l.tokens.len() * 32)
+    for t in l.tokens {
+        out.push_str(std.text.show(t.kind))
+        for n in [t.flags.to_u32(), t.col, t.start, t.end, t.name, t.qual] {
+            out.push_byte(' ')
+            out.push_u64(n.to_u64())
+        }
+        out.push_byte('\n')
+    }
+    for n in l.lines { out.push_str(" $n") }
+    for m in l.marks { out.push_str("\nmark ${m.at} ${m.col} ${m.next} ${m.file}") }
+    for f in l.files { out.push_str("\nfile $f") }
+    for e in l.errors { out.push_str("\nerror ${e.what} ${e.start} ${e.end}") }
+    out
+}
+
+fn errors_text(diags: Vec<fhc.diag.Diag>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for d in diags { out.push_str("${d.severity is .Error} ${d.code} ${d.flag} ${d.start} ${d.end} ${d.text}\n") }
+    out
+}

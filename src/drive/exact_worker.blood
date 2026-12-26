@@ -1,0 +1,325 @@
+namespace fhc.drive
+
+// The exact compiler as a process: `fhc --exact-compiler ORDER MEMORY`. It makes the files that `ghc -O0 -dynamic -c` makes, so they mix with those of GHC.
+
+/// What such a process is told when it starts.
+@derive(std.Json)
+struct ExactOrder {
+    units: Vec<ExactUnit>
+    modules: Vec<Home>
+    /// The list of packs with the interface files of the installed packages.
+    packs: str
+    /// The file with what GHC knows without reading anything.
+    builtin: str
+    /// GHC's own `ghcversion.h`.
+    version_header: str
+    splices: SpliceOrder
+}
+
+/// A unit whose modules such a process compiles.
+@derive(std.Json)
+pub struct ExactUnit {
+    pub id: str
+    /// The name of its package, for imports that name it.
+    pub package: str
+    pub dir: str
+    /// How its modules are compiled, or the file that says so once the unit's first module is.
+    pub how: ExactHow
+    pub how_file: str = ""
+    /// Its modules. The process also learns of them when it reads their interfaces.
+    pub modules: Vec<str>
+    /// What other units can import from it, and the units from which it can import.
+    pub offers: Vec<fhc.exact.core.PackOffer>
+    pub depends: Vec<str>
+}
+
+/// How GHC is called for the modules of a unit.
+@derive(std.Json)
+pub struct ExactHow {
+    /// Its options, as `exact_options` leaves them.
+    pub options: Vec<str>
+    /// Where the C headers of the packages are that the unit uses.
+    pub headers: Vec<str>
+    /// Whether somebody reads its warnings.
+    pub warn: bool
+    /// Where its splices look for programs, if not where this process does.
+    pub path: str = ""
+    /// `MIN_VERSION_x` and the like for the packages that the options name (`fhc.cpp.version_macros`), if cabal's header doesn't have them.
+    pub macros: str = ""
+    /// `fhc.exact.core.ModuleSource.plain`
+    pub plain: bool = false
+}
+
+struct ExactWork {
+    session: fhc.exact.core.Session
+    version_header: str
+    units: Vec<ExactUnit>
+    /// By number: the project's modules, and those of their interface files that are in the session.
+    homes: Map<u32, Home>
+    held: Map<u32, u32>
+    /// Directories that are there.
+    dirs: Set<str>
+    splices: SpliceOrder
+    /// Read when the first module needs it.
+    code: Option<SpliceCode>
+    /// Where the hashes of libraries are kept, for all processes.
+    kept: str
+    /// `fhc.exact.core.ModuleSource.ascii`
+    ascii: bool
+}
+
+/// How many bytes of interface files a project itself may have.
+const HOME_BYTES: u64 = 1 << 30
+
+/// Compiles modules for another fhc, with at most `memory` MB. Requests and answers are those of `compiler_process`.
+pub fn exact_compiler_process(file: str, memory: u64) -> u8 needs { Machine, Mapper } fails { std.sys.IoError, Broken } {
+    let order: ExactOrder = std.json.decode(std.sys.Fs.read_text(file)?) catch { _ => fail Broken { text: "$file is damaged" } }
+    let (bytes, packs) = mapped_packs(order.packs, HOME_BYTES)?
+    let image = std.sys.Fs.read(order.builtin)?
+    let session = fhc.exact.core.Session.new(move image, move bytes, packs) catch { fhc.exact.core.NoSession { why } => fail Broken { text: why } }
+    let w = ExactWork { session: move session, version_header: order.version_header.clone(), units: [], homes: Map.new(), held: Map.new(), dirs: Set.new(), splices: order.splices.clone(), code: .None, kept: std.path.parent(order.packs) catch { NotFound => "" }, ascii: std.sys.Env.var("GHC_NO_UNICODE") is .Some(_) }
+    w.learn(order.units, order.modules)
+    let unread = std.bytes.Bytes.new()
+    loop {
+        let .Some(task) = next_task(mut unread)? else { return 0 }
+        w.learn(task.units, task.homes)
+        let answer = w.compile(task) catch {
+            Broken { text } => Answer.refuse(text),
+            std.sys.IoError { path, .. } => Answer.refuse("$path can't be read or written"),
+        }
+        std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+        // While the other fhc looks at the answer.
+        w.session.tidy()
+        fhc.limit.give_back(memory * 6 / 10)
+    }
+}
+
+/// Takes note of units and modules. A unit comes after those that it depends on.
+fn ExactWork.learn(mut w: ExactWork, units: Vec<ExactUnit>, modules: Vec<Home>) {
+    for u in units {
+        w.session.add_unit(fhc.exact.core.HomeUnit { id: u.id.clone(), package: u.package.clone(), modules: u.modules.clone(), offers: u.offers.clone(), depends: u.depends.clone() })
+        w.units.push(u.clone())
+    }
+    for m in modules { w.homes.insert(m.number, m.clone()) }
+}
+
+fn ExactWork.home(w: ExactWork, number: u32) -> Home fails { Broken } {
+    let .Some(m) = w.homes.lookup(number) else { fail Broken { text: "module $number is unknown" } }
+    m.clone()
+}
+
+/// The interface file of a module, which is read when a module needs it for the first time.
+fn ExactWork.held_file(mut w: ExactWork, number: u32) -> u32 needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    if w.held.lookup(number) is .Some(file) { return file }
+    let home = w.home(number)?
+    let file = w.session.add_iface(home.unit, home.name, std.sys.Fs.read(home.iface)?)
+    w.held.insert(number, file)
+    file
+}
+
+fn ExactWork.compile(mut w: ExactWork, t: Task) -> Answer needs { Machine, Mapper } fails { Broken, std.sys.IoError } {
+    let me = w.home(t.number)?
+    w.splices.confs.append_cloned(t.confs)
+    let later = w.units[me.unit].how_file.clone()
+    if later != "" {
+        w.units[me.unit].how = std.json.decode(std.text.from_utf8_lossy(std.sys.Fs.read(later)?)) catch { _ => fail Broken { text: "$later is damaged" } }
+        w.units[me.unit].how_file = ""
+    }
+    let u = w.units[me.unit].clone()
+    let (reached, boots) = (Vec.new<u32>(), Vec.new<u32>())
+    for i in t.imports { reached.push(w.held_file(i.number)?) }
+    for number in t.boots { boots.push(w.held_file(number)?) }
+    let self_boot: Vec<u8> = if t.boot == 0 { [] } else { std.sys.Fs.read(w.home(t.boot)?.iface)? }
+    let text = std.sys.Fs.read(me.file)?
+    let source = digest(text)
+    for file in [me.iface.clone(), me.object.clone()] {
+        let dir = std.path.parent(file) catch { NotFound => "." }
+        if w.dirs.insert(dir.clone()) { std.sys.Fs.make_dir_all(dir)? }
+    }
+    // CPP finds files from here, and so does what GHC writes about them.
+    work_in(u.dir)?
+    let how = fhc.exact.core.ModuleSource { path: under(u.dir, me.file), boot: me.boot, options: u.how.options.clone(), version_header: w.version_header.clone(), package_macros: u.how.macros.clone(), package_dirs: u.how.headers.clone(), ascii: w.ascii, plain: u.how.plain }
+    let task = fhc.exact.core.SessionModule { unit: me.unit, name: me.name.clone(), source: how, reached: move reached, boots: move boots, self_boot: move self_boot }
+    let facts: Option<fhc.exact.core.IfaceFacts> = .None
+    let compiled = if can_have_splices(u.how.options, text) { w.with_splices(t, me, u, task, move text, { m => facts = me.announce(m, u.how.warn) })? } else {
+        provide { fhc.exact.core.SpliceHost.None } { try w.session.compile(task, move text, { m => facts = me.announce(m, u.how.warn) }) }
+    }
+    let made = match move compiled {
+        .Ok(m) => {
+            if u.how.warn && m.warned != "" { return Answer.refuse("only GHC can word its warnings: ${m.warned}") }
+            m
+        }
+        .Err(fhc.exact.core.NotCompiled { stage, why, file, line, col, error }) => {
+            let a = Answer.refuse(if stage == "options" { "it asks for $why" } else { "$stage: $why" })
+            if error {
+                a.lacks = ""
+                a.messages.push("$file:$line:$col: error: $why")
+            }
+            return a
+        }
+    }
+    let said = Vec.new<str>()
+    if made.stub.source.len() > 0 {
+        let words = w.splices.splicer.tools.stub_tools().join(mut made) catch {
+            fhc.exact.core.NoStub { why } => { return Answer.refuse("C code: $why") }
+            _ => ?
+        }
+        if words != "" { said.push(words) }
+    }
+    if made.stub.header.len() > 0 {
+        let dir = std.path.parent(made.stub.header_path) catch { NotFound => "." }
+        if w.dirs.insert(dir.clone()) { std.sys.Fs.make_dir_all(dir)? }
+    }
+    if facts is .None { facts = fhc.exact.core.IfaceFacts.of(made.iface) }
+    let .Some(facts) = facts else { fail Broken { text: "its interface can't be read again" } }
+    put_bytes(me.iface, made.iface)?
+    put_bytes(me.object, made.object)?
+    if made.stub.header.len() > 0 { put_bytes(made.stub.header_path, made.stub.header)? }
+    let laps = std.text.join([ "$stage ${ns / 1000}" for (stage, ns) in made.laps ], ", ")
+    let ran: Vec<u32> = []
+    if !facts.ran.is_empty() {
+        for i in t.imports {
+            let home = w.home(i.number)?
+            if home.boot { continue }
+            if if home.unit == me.unit { facts.ran.contains(home.name) } else { made.loose.contains(home.object) } { ran.push(i.number) }
+        }
+    }
+    let messages = if u.how.warn { shown_warnings(made.messages) } else { [] }
+    messages.append_move(said)
+    Answer {
+        ok: true, lacks: "", messages, printed: made.printed.clone(), files: [ within(u.dir, f) for f in facts.files if !f.ends_with(".dylib") ], ran, source, iface: digest(facts.outside), object: digest(made.object), abi: facts.abi.clone()
+        laps: "$laps us"
+    }
+}
+
+/// The warnings of a module as GHC prints them: those about the command line each by itself, because GHC gives them only once for a component, then all others in
+/// one text.
+fn shown_warnings(all: [fhc.exact.core.Told]) -> Vec<str> needs { std.sys.Fs } {
+    let shown = fhc.exact.core.shown_with_source(all)
+    let out: Vec<str> = []
+    let others: Vec<str> = []
+    for i in 0..all.len() { if all[i].file == "" { out.push(shown[i].trim().clone()) } else { others.push(shown[i].clone()) } }
+    if !others.is_empty() { out.push(std.text.join(others, "").trim().clone()) }
+    out
+}
+
+/// Writes the interface of a module whose code is still missing, and says that it is there. Nothing if that has to wait for the final answer.
+fn Home.announce(me: Home, m: fhc.exact.core.CompiledModule, warn: bool) -> Option<fhc.exact.core.IfaceFacts> needs { std.sys.Fs, std.sys.Stdio } {
+    if warn && m.warned != "" { return .None }
+    let .Some(facts) = fhc.exact.core.IfaceFacts.of(m.iface) else { return .None }
+    let written = try put_bytes(me.iface, m.iface)
+    if written is .Err(_) { return .None }
+    tell_early(digest(facts.outside), facts.abi)
+    .Some(facts)
+}
+
+/// Compiles a module, and has a server run its splices.
+fn ExactWork.with_splices(
+    mut w: ExactWork, t: Task, me: Home, u: ExactUnit, move m: fhc.exact.core.SessionModule, move text: Vec<u8>, early: |fhc.exact.core.CompiledModule| -> ()
+) -> Result<fhc.exact.core.CompiledModule, fhc.exact.core.NotCompiled> needs { Machine } fails { Broken, std.sys.IoError } {
+    let code = std.mem.replace(mut w.code, .None) ?? SpliceCode.new(w.kept)
+    code.read(w.splices)?
+    let loose = LooseCode { homes: [], own: Map.new(), others: Map.new(), units: [] }
+    for i in t.imports {
+        let home = w.home(i.number)?
+        let unit = w.units[home.unit].id.clone()
+        // The code of a package that is done is in its library.
+        if home.boot || home.unit != me.unit && code.places.contains(unit) { continue }
+        loose.homes.push(fhc.th.Code { prefix: "${symbol_prefix(unit)}${symbol_prefix(home.name)}", path: home.object.clone(), version: std.hash.xxh64(std.bytes.of_str(i.object), 0) })
+        if home.unit == me.unit { loose.own.insert(home.name.clone(), object_for_ghc(u.how.options, home)) } else { loose.others.insert(home.object.clone(), home.name.clone()) }
+    }
+    if !loose.others.is_empty() {
+        for x in w.units {
+            if code.places.contains(x.id) { continue }
+            let depends = [ if code.places.lookup(d) is .Some(at) { code.units[at].unit.clone() } else { d.clone() } for d in x.depends ]
+            loose.units.push(fhc.exact.core.SpliceUnit { id: x.id.clone(), depends: move depends, library: "" })
+        }
+    }
+    let splicer = if t.splices == "" { w.splices.splicer.clone() } else { w.splices.splicer.in_dir(t.splices) }
+    if code.server != splicer.state {
+        code.server = splicer.state.clone()
+        code.socket = ""
+    }
+    let line = std.sync.Shared.new_mutex(code.line(u.how, u.dir, move loose))
+    let made = provide { SpliceServerOf(splicer, code.socket), fhc.exact.core.SpliceHost.Process(line) } { try w.session.compile(m, move text, early) }
+    let waited = 0u64
+    std.sync.Shared.release_with(move line, |move l: std.sync.Mutex<fhc.exact.core.SpliceLine>| {
+        let (socket, digests, ns) = std.sync.Mutex.into_inner(move l).finish()
+        if socket != "" { code.socket = move socket }
+        code.digests = move digests
+        waited = ns
+    })
+    w.code = .Some(move code)
+    match move made {
+        .Ok(m) => {
+            let m = move m
+            m.laps.push(("of that waiting for splices", waited))
+            .Ok(move m)
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// The path of a module's object file as GHC has it, which puts it into the interfaces of modules whose splices need it.
+fn object_for_ghc(options: Vec<str>, m: Home) -> str {
+    let (dir, ending) = ("", "o")
+    for i in 1..options.len() {
+        if options[i - 1] == "-odir" { dir = options[i].clone() }
+        if options[i - 1] == "-osuf" { ending = options[i].clone() }
+    }
+    if dir == "" { m.object.clone() } else { "$dir/${m.name.replace(".", "/")}.$ending" }
+}
+
+/// Whether a module may have splices, by the names of the extensions that allow them, or other code that runs while it is compiled.
+fn can_have_splices(options: Vec<str>, text: [u8]) -> bool {
+    for x in ["TemplateHaskell", "QuasiQuotes"] { if options.contains("-X$x") || std.bytes.rfind(text, std.bytes.of_str(x)) is .Some(_) { return true } }
+    may_run_code(text)
+}
+
+/// Whether a module may run code while it is compiled although its own extensions don't tell: annotations are values made then, and a file with Haskell code that
+/// it includes can have splices.
+pub fn may_run_code(text: [u8]) -> bool { has_annotation(text) || includes_code(text) }
+
+/// Whether CPP puts something other than C headers into a module.
+fn includes_code(text: [u8]) -> bool {
+    let end = text.len()
+    while std.bytes.rfind(text[..end], std.bytes.of_str("include")) is .Some(at) {
+        let i = at
+        while i > 0 && text[i - 1] == ' ' { i -= 1 }
+        end = at
+        if i == 0 || text[i - 1] != '#' || i > 1 && text[i - 2] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(text[at..std.bytes.find_byte(text, at, text.len(), '\n')])
+        if !line.contains(".h\"") && !line.contains(".h>") { return true }
+    }
+    false
+}
+
+test "included files with code" {
+    assert includes_code(std.bytes.of_str("#define X 1\n#include \"../Internal.hs\"\n")) && includes_code(std.bytes.of_str("#  include \"a.inc\""))
+    assert !includes_code(std.bytes.of_str("#include \"a.h\"\n# include <b.h> /* c */\n-- #include \"d.hs\"\ninclude = 1\n")) && !includes_code([])
+}
+
+/// Whether a module has an `ANN` pragma.
+pub fn has_annotation(text: [u8]) -> bool {
+    let end = text.len()
+    while std.bytes.rfind(text[..end], std.bytes.of_str("ANN")) is .Some(at) {
+        let i = at
+        while i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\n') { i -= 1 }
+        if i > 2 && text[i - 3] == '{' && text[i - 2] == '-' && text[i - 1] == '#' { return true }
+        end = at
+    }
+    false
+}
+
+test "annotations are pragmas" {
+    assert has_annotation(std.bytes.of_str("module A where\n{-# ANN f 1 #-}\nANNA = 1")) && has_annotation(std.bytes.of_str("{-#ANN module 1 #-}"))
+    assert !has_annotation(std.bytes.of_str("-- # ANN\nANN = {- ANN -} 1")) && !has_annotation([])
+}
+
+/// Makes `dir` this process's directory.
+fn work_in(dir: str) needs { Mapper } fails { Broken } {
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(dir) catch { _ => fail Broken { text: "$dir is no path" } }
+        if Mapper.change_directory(path) != 0 { fail Broken { text: "$dir can't be entered" } }
+    }
+}

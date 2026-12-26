@@ -1,0 +1,287 @@
+namespace fhc.drive
+
+/// The compiler and the cabal a project uses.
+@derive(std.Json, std.Eq)
+pub struct Tools {
+    /// GHC's real path, after following links.
+    pub ghc: str
+    pub version: str
+    pub libdir: str
+    /// The real cabal; empty if there is none.
+    pub cabal: str
+    /// What `devenv shell` adds to the environment, as `NAME=value`.
+    pub env: Vec<str>
+    /// Files that decided the above, when it came from devenv.
+    pub inputs: Vec<Stamp>
+    /// The path GHC was found under, before following links.
+    pub found: str
+}
+
+/// A file in this repository's `bin`, which stands in for cabal and must not be taken for it.
+const SHIM_MARK: str = "fhc's stand-in for cabal"
+
+/// Finds the project's tools: on PATH if GHC is there, otherwise in the project's devenv shell.
+/// `known` is the answer from last time, reused while nothing that decided it has changed.
+pub fn Tools.locate(p: Project, compiler: str, known: Option<Tools>) -> Tools needs { Machine } fails { Broken, std.sys.IoError } {
+    let wanted = if compiler != "" { compiler.clone() } else if p.compiler != "" { p.compiler.clone() } else { "ghc" }
+    let path = std.sys.Env.var("PATH") ?? ""
+    let ghc = find_program(wanted, path)
+    if known is .Some(k) {
+        let still = if ghc is .Some(g) { k.inputs.is_empty() && k.found == g && (std.sys.Fs.resolve(g) ?? "") == k.ghc && k.cabal == find_cabal(path) } else { !k.inputs.is_empty() }
+        let t = k.clone()
+        for s in mut t.inputs { still = still && s.holds() }
+        if still && exists(t.ghc) && (t.cabal == "" || exists(t.cabal)) { return t }
+    }
+    if ghc is .Some(g) {
+        return Tools.of(g, find_cabal(path), [], [])?
+    }
+    let shell = devenv_above(p.root)
+    if shell == "" || compiler.contains("/") {
+        fail Broken { text: "Error: [Cabal-4345]\nThe program '$wanted' is required but it could not be found on the PATH. Start fhc from the shell your project uses (devenv, nix or ghcup)." }
+    }
+    let env = devenv_environment(shell)?
+    let inner = ""
+    for e in env { if e.starts_with("PATH=") { inner = e[5..].clone() } }
+    let .Some(g) = find_program(wanted, inner) else { fail Broken { text: "Error: [Cabal-4345]\nThe program '$wanted' is neither on the PATH nor in the devenv shell of $shell." } }
+    Tools.of(g, find_cabal(inner), move env, [Stamp.take(within(shell, f)) for f in ["devenv.nix", "devenv.yaml", "devenv.lock", "devenv.local.nix"]])?
+}
+
+fn Tools.of(ghc: str, cabal: str, move env: Vec<str>, move inputs: Vec<Stamp>) -> Tools needs { Machine } fails { Broken, std.sys.IoError } {
+    let real = std.sys.Fs.resolve(ghc)?
+    let said = recall(real, "--info")
+    if said == "" {
+        let ask = std.sys.command(ghc)
+        ask.args = ["--info"]
+        let out = std.sys.Process.run(ask) catch {
+            std.sys.Nonzero { output } => fail Broken { text: "$ghc doesn't work: ${output.stderr}" },
+            std.sys.IoError { .. } => fail Broken { text: "$ghc can't be started" },
+        }
+        said = out.stdout.clone()
+        if stays(real, info(said, "LibDir")) { remember(real, "--info", said) }
+    }
+    Tools {
+        ghc: move real,
+        version: info(said, "Project version"),
+        libdir: info(said, "LibDir"),
+        cabal: cabal.clone(),
+        env: move env,
+        inputs: move inputs,
+        found: ghc.clone(),
+    }
+}
+
+/// Whether GHC's path always means the same GHC while the file there stays the same.
+fn Tools.is_fixed(t: Tools) -> bool needs { std.sys.Fs } { stays(t.ghc, t.libdir) }
+
+/// The version of the project's cabal, or nothing if it doesn't say.
+fn Tools.cabal_version(t: Tools) -> str needs { Machine } { version_of(t.cabal, .Some(t.environment([]))) }
+
+/// The version of a cabal, which gets this environment if it has to be asked.
+fn version_of(cabal: str, env: Option<Vec<str>>) -> str needs { Machine } {
+    let real = std.sys.Fs.resolve(cabal) ?? cabal
+    let said = recall(real, "--numeric-version")
+    if said != "" { return said }
+    let ask = std.sys.command(cabal)
+    ask.args = ["--numeric-version"]
+    ask.env = env.clone()
+    let out = std.sys.Process.run(ask) catch { _ => { return "" } }
+    said = out.stdout.trim().clone()
+    if stays(real, "") { remember(real, "--numeric-version", said) }
+    said
+}
+
+/// Whether the same file is always the same program. A script may start another one tomorrow, unless it lies in a
+/// Nix store, where nothing changes, or names the directory that the program's answer was about.
+fn stays(program: str, names: str) -> bool needs { std.sys.Fs } {
+    if program.starts_with("/nix/store/") { return true }
+    // Anything longer isn't a script that only starts another program.
+    let bytes = std.sys.Fs.read_regular_bounded(program, 16384) catch { _ => { return true } }
+    let text = std.text.from_utf8_lossy(bytes)
+    !text.starts_with("#!") || names != "" && text.contains(names)
+}
+
+/// What `program` once answered to `question`, for any project, or nothing. GHC takes 90 ms to describe itself.
+fn recall(program: str, question: str) -> str needs { std.sys.Fs, std.sys.Env } { std.sys.Fs.read_text(answer_file(program, question)) ?? "" }
+
+fn remember(program: str, question: str, answer: str) needs { std.sys.Fs, std.sys.Env } { keep(answer_file(program, question), answer) }
+
+/// The file changes its name when the program changes.
+fn answer_file(program: str, question: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let from = if look(program) is .Some(s) { "${s.modified.ns} ${s.len}" } else { "" }
+    "${cache_dir()}/answers/${digest("$program $from $question")}"
+}
+
+/// One value from `ghc --info`, which prints a Haskell list of string pairs.
+fn info(text: str, name: str) -> str {
+    let key = "(\"$name\",\""
+    let at = (text.find(key) catch { NotFound => { return "" } }) + key.len()
+    let end = text.find_from("\")", at) catch { NotFound => text.len() }
+    text[at..end].clone()
+}
+
+/// Finds a program by name in `path`, a list like PATH. A name with a slash is a path already.
+pub fn find_program(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return if is_program(name) { .Some(name.clone()) } else { .None } }
+    for dir in path.split(":") {
+        if dir == "" { continue }
+        let file = std.path.join(dir, name)
+        if is_program(file) { return .Some(file) }
+    }
+    .None
+}
+
+fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(s) = look(path) else { return false }
+    s.kind == .File && s.mode & 0o111u16 != 0
+}
+
+/// The first cabal in `path` that isn't fhc's own stand-in.
+fn find_cabal(path: str) -> str needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        let file = std.path.join(dir, "cabal")
+        if dir != "" && is_program(file) && !is_shim(file) { return file }
+    }
+    ""
+}
+
+fn is_shim(path: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4096) catch { _ => { return false } }
+    std.text.from_utf8_lossy(bytes).contains(SHIM_MARK)
+}
+
+fn devenv_above(root: str) -> str needs { std.sys.Fs } {
+    let dir = root.clone()
+    loop {
+        if exists(within(dir, "devenv.nix")) { return dir }
+        let up = std.path.parent(dir) catch { NotFound => { return "" } }
+        if up == dir { return "" }
+        dir = move up
+    }
+}
+
+/// What the devenv shell in `dir` sets that this process doesn't have.
+fn devenv_environment(dir: str) -> Vec<str> needs { Machine } fails { Broken } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    let .Some(program) = find_program("devenv", "$path:$home/.nix-profile/bin:/nix/var/nix/profiles/default/bin") else {
+        fail Broken { text: "Error: [Cabal-4345]\nThe program 'ghc' is required but it could not be found on the PATH, and devenv, which $dir uses, isn't there either." }
+    }
+    let ask = std.sys.command(program)
+    ask.args = ["shell", "--", "sh", "-c", "echo; echo fhc-environment; env -0"]
+    ask.cwd = dir.clone()
+    let out = std.sys.Process.run(ask) catch {
+        std.sys.Nonzero { output } => fail Broken { text: "`devenv shell` fails in $dir:\n${output.stderr}" },
+        std.sys.IoError { .. } => fail Broken { text: "`devenv shell` can't be started in $dir" },
+    }
+    let mark = "\nfhc-environment\n"
+    let at = (out.stdout.find(mark) catch { NotFound => fail Broken { text: "`devenv shell` printed no environment in $dir" } }) + mark.len()
+    let result: Vec<str> = []
+    let here = std.sys.Env.vars()
+    let listing = out.stdout[at..].clone()
+    for entry in listing.split("\0") {
+        let eq = entry.find("=") catch { NotFound => { continue } }
+        let name = entry[0..eq]
+        if is_one_of(name, ["PWD", "OLDPWD", "SHLVL", "_", "TERM", "SHELL"]) { continue }
+        let same = false
+        for (n, v) in here { if n == name && v == entry[eq + 1..] { same = true } }
+        if !same { result.push(entry.clone()) }
+    }
+    result
+}
+
+/// The environment for a program fhc starts: this process's, then devenv's, then `more`.
+pub fn Tools.environment(t: Tools, more: [str]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let name_of = Set.new<str>()
+    for list in [more, t.env.view_of()] {
+        for entry in list {
+            let name = entry[0..entry.find("=") catch { NotFound => entry.len() }]
+            if name_of.insert(name.clone()) { out.push(entry.clone()) }
+        }
+    }
+    for (name, value) in fhc.limit.environment() {
+        if name_of.insert(name.clone()) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// PATH as the project's programs see it.
+pub fn Tools.path(t: Tools) -> str needs { std.sys.Env } {
+    for e in t.env { if e.starts_with("PATH=") { return e[5..].clone() } }
+    std.sys.Env.var("PATH") ?? ""
+}
+
+/// GHC's options for the fastest assembler there is: fhc itself, which writes the same object files as
+/// the clang that GHC 9.6 and 9.8 come with, or else Apple's clang, because the one in a Nix store is a
+/// wrapper script that takes 50 ms to start.
+pub fn Tools.assembler(t: Tools) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return [] }
+    if t.version.starts_with("9.8.") || t.version.starts_with("9.6.") {
+        let me = std.sys.Process.self_path() ?? ""
+        if me != "" { return ["-pgma", me, "-opta--assemble", "-opta-Qunused-arguments"] }
+    }
+    let clang = "/Library/Developer/CommandLineTools/usr/bin/clang"
+    if exists(clang) { ["-pgma", clang, "-opta-Qunused-arguments"] } else { [] }
+}
+
+/// The macros that tell C code what it is compiled for, as cabal defines them.
+fn Tools.macros(t: Tools) -> Vec<str> needs { std.sys.Fs } {
+    let version = t.version.split(".")
+    let platform = info(std.sys.Fs.read_text("${t.libdir}/settings") ?? "", "target platform string").split("-")
+    if version.len() < 2 || platform.len() < 2 { return [] }
+    let out: Vec<str> = ["-D__GLASGOW_HASKELL__=${version[0]}${if version[1].len() == 1 { "0" } else { "" }}${version[1]}"]
+    for at in ["BUILD", "HOST"] { out.append_move(["-D${platform[platform.len() - 1]}_${at}_OS=1", "-D${platform[0]}_${at}_ARCH=1"]) }
+    out
+}
+
+/// The C compiler GHC calls.
+pub fn Tools.c_compiler(t: Tools) -> str needs { std.sys.Fs } {
+    info(std.sys.Fs.read_text("${t.libdir}/settings") ?? "", "C compiler command")
+}
+
+/// What GHC calls for the C code of foreign declarations.
+fn Tools.stub_tools(t: Tools) -> fhc.exact.core.StubTools needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${t.libdir}/settings") ?? ""
+    fhc.exact.core.StubTools {
+        cc: info(text, "C compiler command"), cc_flags: [w.clone() for w in info(text, "C compiler flags").split_whitespace()]
+        merge: info(text, "Merge objects command"), merge_flags: [w.clone() for w in info(text, "Merge objects flags").split_whitespace()]
+    }
+}
+
+/// A tool that belongs to GHC, such as `hsc2hs` or `ghc-pkg`: next to the compiler, or on PATH.
+pub fn Tools.companion(t: Tools, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for ghc in [t.ghc.clone(), t.found.clone()] {
+        let dir = std.path.parent(ghc) catch { NotFound => { continue } }
+        for file in ["$dir/$name", "$dir/$name-ghc-${t.version}", "$dir/$name-${t.version}"] {
+            if is_program(file) { return file.clone() }
+        }
+    }
+    find_program(name, t.path()) ?? name.clone()
+}
+
+test "ghc's description of itself" {
+    let text = " [(\"Project name\",\"The Glorious Glasgow Haskell Compilation System\")\n ,(\"Project version\",\"9.8.4\")\n ,(\"LibDir\",\"/x/lib\")\n ]\n"
+    assert info(text, "Project version") == "9.8.4"
+    assert info(text, "LibDir") == "/x/lib"
+    assert info(text, "Nothing") == ""
+}
+
+/// How to start the real cabal: a program, and arguments to put before cabal's own.
+pub struct RealCabal { pub program: str, pub before: Vec<str> }
+
+/// Whether fhc's own cabal does the same as this one. The one from devenv needs that shell's environment.
+pub fn RealCabal.is_ported(c: RealCabal) -> bool needs { Machine } {
+    c.before.is_empty() && (std.sys.Env.var("FHC_PLANNER") ?? "") != "cabal" && version_of(c.program, .None) == PLANNED_LIKE
+}
+
+/// The real cabal, from PATH or else from the devenv shell around the current directory.
+pub fn real_cabal() -> RealCabal needs { Machine } fails { Broken } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    let found = find_cabal(path)
+    if found != "" { return RealCabal { program: found, before: [] } }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if devenv_above(std.sys.Fs.resolve(".") ?? "/") != "" {
+        if find_program("devenv", "$path:$home/.nix-profile/bin") is .Some(devenv) { return RealCabal { program: devenv, before: ["shell", "--", "cabal"] } }
+    }
+    fail Broken { text: "Error: no cabal was found on the PATH." }
+}

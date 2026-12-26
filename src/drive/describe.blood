@@ -1,0 +1,242 @@
+namespace fhc.drive
+
+/// A package's own description, without its components.
+@derive(std.Json)
+pub struct PackageInfo {
+    pub name: str
+    pub version: str
+    pub cabal: str
+    pub dir: str
+    pub data_dir: str
+    pub synopsis: str
+    pub copyright: str
+    pub homepage: str
+    /// Files outside the source directories that the build may read, as absolute paths.
+    pub other_files: Vec<str>
+}
+
+/// A package description after its flags are decided: what `helper/Describe.hs` prints.
+struct Package { info: PackageInfo, components: Vec<Component> }
+
+/// A component's fields as the `.cabal` file has them. Paths are relative to the package.
+@derive(std.Json)
+pub struct Component {
+    /// `lib`, `lib:extras`, `exe:app`, `test:app-test` or `bench:speed`.
+    pub name: str
+    pub kind: str
+    pub buildable: bool
+    pub source_dirs: Vec<str>
+    pub exposed: Vec<str> = []
+    pub other_modules: Vec<str>
+    pub autogen_modules: Vec<str>
+    pub virtual_modules: Vec<str>
+    pub main_is: str = ""
+    pub reexported: Vec<str> = []
+    pub language: str
+    pub extensions: Vec<str>
+    pub ghc_options: Vec<str>
+    pub cpp_options: Vec<str>
+    pub cc_options: Vec<str>
+    pub cxx_options: Vec<str>
+    pub ld_options: Vec<str>
+    pub hsc2hs_options: Vec<str>
+    pub include_dirs: Vec<str>
+    pub includes: Vec<str>
+    pub install_includes: Vec<str>
+    pub c_sources: Vec<str>
+    pub cxx_sources: Vec<str>
+    pub asm_sources: Vec<str>
+    pub cmm_sources: Vec<str>
+    pub extra_libs: Vec<str>
+    pub extra_lib_dirs: Vec<str>
+    pub frameworks: Vec<str>
+    pub framework_dirs: Vec<str>
+    pub pkgconfig: Vec<str>
+    pub signatures: Vec<str> = []
+    pub mixins: Vec<str>
+    /// What it is, if only the real cabal can build it: `a foreign library`.
+    pub unsupported: str = ""
+}
+
+@derive(std.Json)
+struct Printed {
+    cabal: str
+    error: str = ""
+    name: str = ""
+    version: str = ""
+    build_type: str = ""
+    data_dir: str = ""
+    data_files: Vec<str> = []
+    extra_files: Vec<str> = []
+    synopsis: str = ""
+    copyright: str = ""
+    homepage: str = ""
+    components: Vec<Component> = []
+}
+
+/// Reads the local packages' `.cabal` files with the flags cabal chose. Only the Cabal library can
+/// read them faithfully, so a small Haskell program that uses it does the work.
+fn describe(p: Project, tools: Tools, plan: CabalPlan) -> Vec<Package> needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let program = helper(tools, "Describe")?
+    let lines = ""
+    for cabal in p.cabals {
+        let dir = std.path.parent(cabal) catch { NotFound => "/" }
+        let flags: Vec<str> = []
+        let tests = "-"
+        let benchmarks = "-"
+        let used = false
+        for item in plan.items {
+            let .Some(source) = item.source else { continue }
+            if item.style != "local" || !is_same_dir(source.path, dir) { continue }
+            used = true
+            if item.component.starts_with("test:") { tests = "tests" }
+            if item.component.starts_with("bench:") { benchmarks = "benchmarks" }
+            if flags.is_empty() { for (name, on) in item.flags.entries() { flags.push(if on { "+$name" } else { "-$name" }) } }
+        }
+        if used { lines.push("$cabal\t${std.text.join(flags, " ")}\t$tests\t$benchmarks\n") }
+    }
+    let request = "${p.state}/describe.txt"
+    std.sys.Fs.write_atomic(request, lines)?
+    let ask = std.sys.command(program)
+    ask.args = [request, "+RTS"]
+    ask.args.append_move(runtime_options(memory_limit() / 2, 1, 4))
+    ask.env = .Some(tools.environment([]))
+    let out = std.sys.Process.run_status(ask)?
+    let result = read_packages(out.stdout)?
+    if !(out.status is .Code { code: 0 }) { fail Broken { text: "Error: the package descriptions can't be read:\n${out.stderr}" } }
+    result
+}
+
+/// The packages from what the program printed, one on each line.
+fn read_packages(text: str) -> Vec<Package> fails { Broken, Unsupported } {
+    let result: Vec<Package> = []
+    for line in text.lines() {
+        let printed: Printed = std.json.decode(line) catch { e => fail Broken { text: "Error: a package description can't be read: ${e.format()}" } }
+        if printed.error != "" { fail Unsupported { why: "GHC's Cabal library can't read ${printed.cabal}: ${printed.error}" } }
+        if printed.build_type != "Simple" { fail Unsupported { why: "${printed.name} has build-type ${printed.build_type}" } }
+        let dir = std.path.parent(printed.cabal) catch { NotFound => "/" }
+        let others: Vec<str> = []
+        for list in [printed.data_files.view_of(), printed.extra_files.view_of()] { for f in list { others.push(within(dir, f)) } }
+        result.push(Package {
+            info: PackageInfo {
+                name: printed.name.clone(), version: printed.version.clone(), cabal: printed.cabal.clone(), dir: move dir,
+                data_dir: printed.data_dir.clone(), synopsis: printed.synopsis.clone(), copyright: printed.copyright.clone(),
+                homepage: printed.homepage.clone(), other_files: move others,
+            },
+            components: printed.components.clone(),
+        })
+    }
+    result
+}
+
+fn is_same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
+    std.path.normalize(a) == b || (std.sys.Fs.resolve(a) ?? "") == (std.sys.Fs.resolve(b) ?? "?")
+}
+
+/// One of the Haskell programs in `helper/`, compiled with the project's GHC. Compiled programs are
+/// shared by all projects that use this GHC.
+pub fn helper(tools: Tools, name: str) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    let h = helper_program(tools, name)?
+    if exists(h.path) { return h.path }
+    std.sys.Fs.make_dir_all(h.dir)?
+    // Another fhc may be doing the same.
+    std.sys.Fs.with_lock("${h.dir}/lock", .Exclusive, { => h.make(tools, name)? })?
+}
+
+fn HelperProgram.make(h: HelperProgram, tools: Tools, name: str) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    if exists(h.path) { return h.path.clone() }
+    let mine = "${h.dir}/new"
+    std.sys.Fs.make_dir_all(mine)?
+    let c = std.sys.command(tools.ghc)
+    c.args = ["-v0", "-j8", "-i${std.path.parent(h.source) catch { NotFound => "." }}", "-outputdir", mine.clone(), "-o", "$mine/$name"]
+    c.args.append_move(helper_options(name))
+    // Memory for GHC itself, which takes half as long with it.
+    c.args.append_move([h.source.clone(), "+RTS"])
+    c.args.append_move(runtime_options(memory_limit() / 2, 8, 64))
+    c.args.push("-RTS")
+    c.env = .Some(tools.environment([]))
+    let out = std.sys.Process.run_status(c)?
+    let good = out.status is .Code { code: 0 }
+    if good { std.sys.Fs.rename("$mine/$name", h.path)? }
+    std.sys.Fs.remove_tree(mine) catch { _ => () }
+    if !good { fail Broken { text: "Error: ${h.source} doesn't compile with ${tools.ghc}:\n${out.stderr}" } }
+    h.path.clone()
+}
+
+/// Compiles helpers that will soon be needed, each in a process of its own: `fhc --helper NAME TOOLS`.
+fn Tools.expect_helpers(t: Tools, names: [str], cwd: str) needs { Machine } {
+    for n in names { start_aside(std.sys.Process.self_path() ?? "", ["--helper", n.clone(), std.json.encode(t)], cwd) }
+}
+
+/// `fhc --helper NAME TOOLS`
+pub fn helper_process(name: str, tools: str) -> u8 needs { Machine } {
+    let t: Tools = std.json.decode(tools) catch { _ => { return 1 } }
+    let _ = helper(t, name) catch { _ => { return 1 } }
+    0
+}
+
+struct HelperProgram { source: str, dir: str, path: str }
+
+/// GHC's options for a helper, besides those that say where things are.
+fn helper_options(name: str) -> Vec<str> {
+    let all: Vec<str> = ["-O0", "-dynamic", "-rtsopts", "-package-env", "-"]
+    all.append_move(match name {
+        "Describe" => ["-package", "Cabal", "-package", "Cabal-syntax"],
+        "Export" => ["-O1", "-threaded", "-with-rtsopts=-N8", "-package", "ghc", "-package", "ghc-boot"],
+        "Splice" => ["-threaded", "-package", "ghc", "-package", "ghc-boot", "-package", "ghci"],
+        "Compile" => ["-package", "ghc", "-package", "ghc-boot", "-package", "bytestring", "-package", "containers", "-package", "directory", "-package", "filepath", "-package", "unix"],
+        _ => ["-threaded", "-package", "ghc"],
+    })
+    all
+}
+
+/// Where a helper's program goes, whether it's there or not.
+fn helper_program(tools: Tools, name: str) -> HelperProgram needs { Machine } fails { Broken, std.sys.IoError } {
+    let source = "${helper_dir()?}/$name.hs"
+    let texts = std.text.join(helper_options(name), " ")
+    for file in helper_files(source)? { texts.push(digest(std.sys.Fs.read(file)?)) }
+    let dir = "${cache_dir()}/${digest("${tools.ghc} $texts")}/$name"
+    HelperProgram { source: move source, path: "$dir/$name", dir }
+}
+
+/// A helper's file and those of the modules it imports from the same directory.
+fn helper_files(main: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [main.clone()]
+    let dir = std.path.parent(main) catch { NotFound => "." }
+    loop (at: u64 = 0) {
+        if at == out.len() { break }
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read(out[at])?).split("\n") {
+            if !line.starts_with("import ") { continue }
+            for word in line.split(" ") {
+                let file = "$dir/$word.hs"
+                if word != "" && word != "import" && !word.contains(".") && !out.contains(file) && exists(file) { out.push(file) }
+            }
+        }
+        continue(at + 1)
+    }
+    out
+}
+
+/// `helper/` beside this program's directory, or where `FHC_HOME` says.
+fn helper_dir() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Broken } {
+    if std.sys.Env.var("FHC_HOME") is .Some(home) { return "$home/helper" }
+    let me = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(std.sys.Fs.resolve(me) ?? me) catch { NotFound => "/" }
+    for place in ["$dir/../helper", "$dir/helper", "$dir/../../helper"] {
+        if exists("$place/Describe.hs") { return std.path.normalize(place) }
+    }
+    fail Broken { text: "Error: fhc's helper directory isn't beside $dir. Set FHC_HOME to fhc's directory." }
+}
+
+/// Keeps an answer in a file of the cache. A build goes on without it if that fails.
+fn keep(file: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(file) catch { NotFound => { return } }) catch { _ => () }
+    std.sys.Fs.write_atomic(file, text) catch { _ => () }
+}
+
+/// Where fhc keeps what all projects share.
+fn cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FHC_CACHE") is .Some(dir) { return dir }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "${std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"}/fhc"
+}

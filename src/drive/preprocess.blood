@@ -1,0 +1,135 @@
+namespace fhc.drive
+
+/// Turns grammars, `.hsc` files and C sources into what GHC and the linker take.
+struct Preprocess {
+    plan: Tools
+    unit: Unit
+    /// Where generated modules go.
+    gen: str
+    /// Where the project has C headers for this unit: its own, then those of the units it uses.
+    include_dirs: Vec<str>
+    /// The headers there: a change to one makes everything generated from C out of date.
+    headers: Vec<str>
+    /// GHC's options for the installed packages that the unit imports from.
+    packages: Vec<str>
+    /// The descriptions of these packages and of all that they use.
+    confs: Vec<str>
+    inputs: Vec<str>
+}
+
+/// The Haskell file for a module, given as `Data/Shape`, or nothing if there is none. Generates it
+/// if the module is written in another language.
+fn Preprocess.find(mut p: Preprocess, source_dirs: Vec<str>, stem: str, r: Report) -> str needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    for dir in source_dirs {
+        for ending in ["hs", "lhs"] {
+            let file = "$dir/$stem.$ending"
+            if exists(file) { return file.clone() }
+        }
+    }
+    for dir in source_dirs {
+        for ending in ["hsc", "x", "y", "ly", "chs", "cpphs", "gc"] {
+            let file = "$dir/$stem.$ending"
+            if exists(file) { return p.generate(file, ending, "${p.gen}/$stem.hs", r)? }
+        }
+    }
+    ""
+}
+
+fn Preprocess.generate(mut p: Preprocess, from: str, ending: str, to: str, r: Report) -> str needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let c = p.unit.about
+    let tool = match ending {
+        "hsc" => "hsc2hs",
+        "x" => "alex",
+        "y" | "ly" => "happy",
+        _ => fail Unsupported { why: "$from needs a preprocessor fhc doesn't run" },
+    }
+    let path = p.tool(tool)
+    let args: Vec<str> = match tool {
+        "alex" => ["-g", "-o", to.clone(), from.clone()],
+        "happy" => ["-agc", from.clone(), "-o", to.clone()],
+        _ => ["-o", to.clone(), from.clone()],
+    }
+    p.inputs.push(from.clone())
+    if tool == "hsc2hs" {
+        for o in p.c_options() { args.push("--cflag=$o") }
+        for o in c.hsc2hs_options { args.push(o.clone()) }
+        for h in p.headers { p.inputs.push(h.clone()) }
+    }
+    p.run(path, args, [from.clone()], to, "Preprocessing $from", r)?
+    to.clone()
+}
+
+/// What hsc2hs has to tell the C compiler: the same as with cabal.
+fn Preprocess.c_options(p: Preprocess) -> Vec<str> needs { std.sys.Fs } {
+    let c = p.unit.about
+    let options = p.plan.macros()
+    for d in p.include_dirs { options.push("-I$d") }
+    options.push("-I${p.plan.libdir}/include")
+    options.append_cloned(c.cc_options)
+    options.append_cloned(c.cpp_options)
+    options.append_move(["-include", "${p.gen}/cabal_macros.h"])
+    for f in p.confs {
+        for s in package_fields(f, std.sys.Fs.read_text(f) ?? "") {
+            if s.name == "include-dirs" { for d in split_options(s.value) { options.push("-I$d") } }
+            if s.name == "cc-options" { options.append_move(split_options(s.value)) }
+        }
+    }
+    options
+}
+
+/// Compiles a C, C++, assembly or Cmm file with GHC, which knows where the headers of installed packages are.
+fn Preprocess.compile_foreign(mut p: Preprocess, file: str, r: Report) -> str needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let c = p.unit.about
+    let from = within(p.unit.package.dir, file)
+    if std.text.from_utf8_lossy(std.sys.Fs.read(from)?).contains("_stub.h") { fail Unsupported { why: "$file includes a header that GHC makes from a module" } }
+    let to = "${p.gen}/foreign/$file.o"
+    let args: Vec<str> = ["-c", "-v0", "-dynamic", "-fPIC", "-package-env", "-", from.clone(), "-o", to.clone()]
+    for d in p.include_dirs { args.push("-I$d") }
+    args.append_cloned(p.packages)
+    for o in c.cc_options { args.push("-optc$o") }
+    for o in c.cxx_options { args.push("-optcxx$o") }
+    p.inputs.push(from.clone())
+    for h in p.headers { p.inputs.push(h.clone()) }
+    p.run(p.plan.ghc, args, [from.clone()], to, "Compiling $file", r)?
+    to
+}
+
+/// Runs a tool that makes `to`, unless it has already been run on the same input.
+fn Preprocess.run(p: Preprocess, program: str, args: Vec<str>, from: [str], to: str, doing: str, r: Report) needs { Machine } fails { Broken, std.sys.IoError } {
+    let parts: Vec<str> = [program.clone(), std.text.join(args, "\n")]
+    for f in from { parts.push(digest(std.sys.Fs.read(f)?)) }
+    for h in p.headers { parts.push(digest(std.sys.Fs.read(h) ?? [])) }
+    let key = digest(std.text.join(parts, "\n"))
+    if exists(to) && (std.sys.Fs.read_text("$to.key") ?? "") == key { return }
+    std.sys.Fs.make_dir_all(std.path.parent(to) catch { NotFound => "/" })?
+    r.detail(doing)
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = p.unit.package.dir.clone()
+    c.env = .Some(p.plan.environment([]))
+    r.command(c)
+    if program.ends_with("/hsc2hs") && fhc.cabal.hsc2hs_inside([c.clone()])[0] is .Some(files) {
+        for f in files { std.sys.Fs.write_atomic(within(c.cwd, f.path), f.bytes)? }
+        return std.sys.Fs.write_atomic("$to.key", key)?
+    }
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => fail Broken { text: "Error: $doing needs `$program`, which can't be started." } }
+    let text = "${out.stdout}${out.stderr}".trim().clone()
+    if !(out.status is .Code { code: 0 }) { fail Broken { text: "$text\nError: $doing failed." } }
+    if text != "" { complain(text) }
+    std.sys.Fs.write_atomic("$to.key", key)?
+}
+
+/// A tool from the packages the component names in `build-tool-depends`, or from GHC, or on PATH.
+fn Preprocess.tool(p: Preprocess, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for dir in p.unit.tool_dirs { if exists("$dir/$name") { return "$dir/$name" } }
+    p.plan.companion(name)
+}
+
+fn headers_in(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in dirs {
+        if dir.ends_with("/gen") { continue }
+        for e in std.sys.Fs.list(dir) catch { _ => [] } { if e.name.ends_with(".h") { out.push("$dir/${e.name}") } }
+    }
+    out
+}

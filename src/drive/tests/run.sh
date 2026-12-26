@@ -1,0 +1,281 @@
+#!/bin/bash
+# Builds the example project beside this script in all the ways fhc has, and checks what comes out.
+# Needs ghc and cabal on PATH, and fhc built: `blood build fhc.main -o out/fhc`.
+# Usage: run.sh [WORD]    runs the checks whose names contain WORD, after those they rely on
+# FHC_COMPILER chooses the compiler, as for fhc.
+here=$(cd "$(dirname "$0")" && pwd)
+fhc=${FHC_PROGRAM:-$here/../../../out/fhc}
+tmp=$(mktemp -d)
+umask 022
+only=${1:-}
+export FHC_CACHE=${FHC_CACHE:-$tmp/cache}
+# A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
+mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
+if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+export HOME=$tmp/home
+cp -R "$here/project" "$tmp/project"
+cd "$tmp/project" || exit 1
+finish() { "$fhc" clean; rm -rf "$tmp"; }
+trap finish EXIT
+failures=0
+
+# check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
+check() {
+    local name=$1 want=$2 pattern=$3 out code
+    shift 3
+    case "$name" in *"$only"*) ;; *) "$@" >/dev/null 2>&1; return ;; esac
+    out=$("$@" 2>&1); code=$?
+    local good=1
+    [ "$code" = "$want" ] || good=0
+    if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$out" && good=0
+    else grep -Eq -- "$pattern" <<<"$out" || good=0; fi
+    if [ $good = 1 ]; then echo "ok      $name"; else
+        failures=$((failures + 1))
+        echo "FAILED  $name: exit status $code, wanted $want and /$pattern/ in:"
+        sed 's/^/        /' <<<"$out" | tail -${LINES_SHOWN:-15}
+    fi
+}
+# edit FILE FROM TO: replaces text and remembers how it was
+edit() { cp "$1" "$tmp/before"; edited=$1; sed "s/$2/$3/" "$tmp/before" >"$1"; cmp -s "$1" "$tmp/before" && echo "FAILED  nothing to edit in $1"; }
+undo() { cp "$tmp/before" "$edited"; }
+
+internal=shapes/src/Data/Shape/Internal.hs
+# Something cabal fetched, and a cp like GNU's, which refuses macOS's options.
+mkdir -p dist-newstyle/src/fetched "$tmp/gnu"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/gnu/cp"; chmod +x "$tmp/gnu/cp"
+check "a first build compiles everything" 0 "Linking .*shapely" env FHC_PLANNER=cabal "PATH=$tmp/gnu:$PATH" "$fhc" build all
+[ $failures = 0 ] || exit 1
+check "cabal's git checkouts are reused" 0 "" test -d dist-newstyle/fhc/cabal/src/fetched
+plan() { sed 's/"time":[0-9]*//g' dist-newstyle/fhc/plan.json; }
+plan >"$tmp/plan"
+# `other` is a compiler that isn't used here.
+other=ghc
+case "$FHC_COMPILER" in
+    ghc) other=own object=o0/shapes-0.2.1-inplace/Data/Shape/Internal.o;;
+    exact|ghc-modules) object=exact/shapes-0.2.1-inplace/Data/Shape/Internal.dyn_o;;
+    *) object=o0/shapes-0.2.1-inplace/own/Data.Shape.Internal.o;;
+esac
+check "object files get the usual permissions" 0 "^-rw-r--r--" ls -l dist-newstyle/fhc/$object
+check "a second build has nothing to do" 0 "^Up to date$" "$fhc" build all
+echo "-- a comment" >>$internal
+check "a package compiles while another one that hides modules isn't wanted" 0 "!rror" "$fhc" build shapes
+check "test suites pass" 0 "Test suite app-test: PASS" "$fhc" test all
+if [ "$FHC_COMPILER" != ghc ]; then
+    edit $internal "Circle r -> circle r" "Circle r -> 'x'"
+    check "GHC words the first error" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+    undo
+    check "GHC's server isn't needed" 1 "" test -e dist-newstyle/fhc/server
+fi
+check "test options reach the suite" 1 'arguments: ."fail"' "$fhc" test shapes-test --test-options=fail
+check "a failing suite is named" 1 "Tests failed for test:shapes-test from shapes-0.2.1" "$fhc" test shapes-test --test-options=fail
+check "a suite's output can be left out" 0 "!data files: ok" "$fhc" test shapes-test --test-show-details=failures
+check "a program runs with arguments" 0 "^hello$" "$fhc" run shapely -- hello
+check "C files find the headers of other packages in the project" 0 "^twice 18.0$" "$fhc" run shapely
+check "-v0 prints only the program's output" 0 "!Up to date" "$fhc" run -v0 shapely -- hello
+check "list-bin names the program" 0 "/shapely$" "$fhc" list-bin shapely
+check "an unknown target is an error" 1 "Cannot build the package nonsense, it is not in this project" "$fhc" build nonsense
+
+echo "-- a comment" >>$internal
+check "a comment recompiles one module" 0 "!Compiling Data.Shape " "$fhc" build all
+check "another compiler compiles everything again" 0 "Compiling Data.Shape " env FHC_COMPILER=$other "$fhc" build all
+check "and this one still has what it made" 0 "!Compiling" "$fhc" build all
+
+shapely=$("$fhc" list-bin shapely)
+# Another process makes one library of all packages, and the next build that links uses it.
+relink() { rm "$shapely"; echo "-- once more" >>$internal; "$fhc" build all; }
+bundled() {
+    for _ in $(seq 60); do
+        FHC_BUNDLE=always relink >/dev/null || return 1
+        otool -L "$shapely" | grep packages.dylib && return
+        sleep 1
+    done
+    return 1
+}
+check "programs load their packages as one library" 0 "^.@rpath/[0-9a-f]+/packages.dylib" bundled
+check "programs run with it" 0 "^hello$" "$fhc" run shapely -- hello
+check "test suites pass with it" 0 "Test suite app-test: PASS" "$fhc" test all
+check "with it there is nothing to do" 0 "^Up to date$" "$fhc" build all
+library=$(otool -L "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p')
+mv "$FHC_CACHE/bundles/$library" "$tmp/library"
+check "a program whose library is gone is linked again" 0 "Linking" "$fhc" build shapely
+check "and runs" 0 "^hello$" "$fhc" run shapely -- hello
+mv "$tmp/library" "$FHC_CACHE/bundles/$library"
+export FHC_BUNDLE=off
+check "programs can do without it" 0 "Linking" relink
+check "then they load each package's own library" 0 "libHSbase" otool -L "$shapely"
+unset FHC_BUNDLE
+
+edit $internal "Circle r -> circle r" "Circle r -> 'x'"
+check "a type error is reported" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+check "the broken component is named" 1 "Failed to build shapes-0.2.1" "$fhc" build all
+embedded=shapes/src/Data/Shape/Embedded.hs
+cp $embedded "$tmp/embedded"; echo "wrong = not 'x'" >>$embedded
+errors() { "$fhc" build all 2>&1 | grep -c ": error: "; }
+check "one build shows the errors of modules that don't import each other" 0 "^2$" errors
+cp "$tmp/embedded" $embedded
+check "check finds a type error" 1 "error: \[GHC-83865\]" "$fhc" check all
+undo
+check "check passes once it is fixed" 0 "!rror" "$fhc" check all
+check "a fixed error leaves a good build" 0 "area: ok" "$fhc" test shapes-test
+edit shapes/include/area.h 40 41
+check "a changed header reaches hsc2hs" 1 "limit: FAILED" "$fhc" test shapes-test
+undo
+edit shapes/cbits/area.c 3.0 4.0
+check "a changed C file is compiled" 1 "area: FAILED" "$fhc" test shapes-test
+undo
+edit shapes/data/names.txt circle triangle
+check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
+undo
+edit shapes/src/Data/Shape/Greeting.hs 'replicate n' 'replicate (n + 1)'
+check "changed code reaches the splices that run it" 1 "greeted: FAILED" "$fhc" test shapes-test
+undo
+edit shapes/shapes.cabal DSHAPES_EXTRA=3 DSHAPES_EXTRA=4
+check "a changed .cabal file changes options" 1 "cpp: FAILED" "$fhc" test shapes-test
+undo
+check "all is well after undoing the edits" 0 "limit: ok" "$fhc" test shapes-test
+edit shapes/shapes.cabal "exposed-modules: Data.Shape.Extras" "exposed-modules: Data.Shape.Extras, Data.Shape.More"
+echo "module Data.Shape.More where { more :: Int; more = 1 }" >shapes/extras/Data/Shape/More.hs
+check "a new module is compiled" 0 "Compiling .*Data.Shape.More" "$fhc" build all
+undo
+edit shapes/extras/Data/Shape/Extras.hs "^import Data.Shape$" "import Data.Shape; import Data.Shape.More ()"
+check "a module that isn't listed is compiled with a warning" 0 "^ +These modules are needed for compilation but not listed in your .cabal file's other-modules for ‘shapes-0.2.1-inplace-extras’ :$" "$fhc" build all
+undo; rm shapes/extras/Data/Shape/More.hs
+check "a removed module is forgotten" 0 "!rror" "$fhc" build all
+
+check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all --ghc-options=-fforce-recomp
+check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" build all
+check "-O1 works" 0 "area: ok" "$fhc" test shapes-test -O1
+check "-O1 leaves the -O0 build alone" 0 "^Up to date$" "$fhc" build all
+server=$(cat dist-newstyle/fhc/server)
+pkill -9 -f "$server"
+echo "-- another comment" >>$internal
+check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" build all
+echo "-- one more comment" >>$internal
+check "GHC works without a server" 0 "Compiling .*Data.Shape.Internal" env FHC_SERVER=off "$fhc" build all
+edit $internal "Circle r -> circle r" "Circle r -> 'x'"
+check "GHC reports a type error without a server" 1 "error: \[GHC-83865\]" env FHC_SERVER=off "$fhc" build all
+undo
+echo "-- the last comment" >>$internal
+both() { "$fhc" build all & "$fhc" build all; local first=$?; wait $! && return $first; }
+check "two builds at once take turns" 0 "^Up to date$" both
+"$fhc" clean; rm -rf dist-newstyle/fhc
+check "a build after clean compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all
+if [ "$(cabal --numeric-version)" = 3.14.1.0 ]; then
+    check "fhc plans without cabal" 1 "" test -d dist-newstyle/fhc/cabal/src
+    check "fhc's plan is cabal's" 0 "" diff "$tmp/plan" <(plan)
+fi
+shim=$here/../../../bin/cabal
+# It starts out/fhc. If FHC_PROGRAM is another, that has something to do, and says -O0 where cabal says -O1.
+check "the shim builds with fhc" 0 "^Up to date$|^Build profile: .* -O0$" "$shim" build all
+check "the shim leaves the rest to cabal" 0 "^cabal-install version" "$shim" --version
+mkdir "$tmp/same"; printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "cabal gets: $*"\n' >"$tmp/same/cabal"; chmod +x "$tmp/same/cabal"
+check "fhc's own cabal stands in for the same version" 0 "!cabal gets" env "PATH=$tmp/same:$PATH" "$fhc" path --store-dir
+check "the real cabal has the other commands" 0 "^cabal gets: list tar$" env "PATH=$tmp/same:$PATH" "$fhc" list tar
+
+# What fhc can't build goes to cabal: here a script that plans with the real one and otherwise only
+# says what it was asked.
+printf '#!/bin/sh\ncase " $* " in *" --dry-run "*) exec "%s" "$@";; esac\necho "cabal gets: $*"\n' "$(command -v cabal)" >"$tmp/gnu/cabal"
+chmod +x "$tmp/gnu/cabal"; rm "$tmp/gnu/cp"
+printf '\nforeign-library ffi\n  type: native-shared\n  build-depends: base\n  other-modules: Ffi\n  hs-source-dirs: ffi\n  default-language: Haskell2010\n' >>app/app.cabal
+mkdir app/ffi; echo "module Ffi where" >app/ffi/Ffi.hs
+check "cabal builds a foreign library" 0 "^cabal gets: build all$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all
+check "fhc still builds the rest" 0 "!cabal gets" env "PATH=$tmp/gnu:$PATH" "$fhc" build shapes shapely
+check "cabal gets options fhc lacks" 0 "^cabal gets: build all --enable-profiling$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all --enable-profiling
+
+# Packages that no store has. One is a dependency of the other and has a loop of modules, C code, a splice, a program that the other
+# needs while it is compiled, a data file, and asks for optimization, in its .cabal file and in a module.
+mkdir -p "$tmp/packages/rope-1.0/"{src/Rope,cbits,data,tool} "$tmp/packages/knot-1.0" "$tmp/packages/tie"; cd "$tmp/packages" || exit 1
+printf 'BSD\n' | tee rope-1.0/LICENSE >knot-1.0/LICENSE
+printf 'forty-two\n' >rope-1.0/data/word.txt
+cat >rope-1.0/rope.cabal <<'END'
+cabal-version: 2.4
+name: rope
+version: 1.0
+license: BSD-3-Clause
+license-file: LICENSE
+data-dir: data
+data-files: word.txt
+library
+  hs-source-dirs: src
+  exposed-modules: Rope, Rope.Knot
+  other-modules: Rope.End, Rope.Table, Paths_rope
+  autogen-modules: Paths_rope
+  build-depends: base, template-haskell
+  c-sources: cbits/rope.c
+  include-dirs: cbits
+  install-includes: rope.h
+  ghc-options: -O2
+  default-language: Haskell2010
+executable twice
+  main-is: Twice.hs
+  hs-source-dirs: tool
+  build-depends: base
+  default-language: Haskell2010
+END
+printf '#define ROPE 40\nint rope(int);\n' >rope-1.0/cbits/rope.h
+printf '#include "rope.h"\nint rope(int n) { return ROPE + n; }\n' >rope-1.0/cbits/rope.c
+cat >rope-1.0/src/Rope.hs <<'END'
+{-# LANGUAGE ForeignFunctionInterface, TemplateHaskell #-}
+module Rope (rope, word, table) where
+import Paths_rope (getDataFileName)
+import Rope.Table (squares)
+foreign import ccall "rope" rope :: Int -> Int
+word :: IO String
+word = getDataFileName "word.txt" >>= fmap (head . lines) . readFile
+table :: [Int]
+table = $(squares 3)
+END
+printf 'module Rope.Knot where\nimport {-# SOURCE #-} Rope.End\ndata Knot = Knot End | Loose\nknots :: Knot -> Int\nknots Loose = 0\nknots (Knot e) = 1 + ends e\n' >rope-1.0/src/Rope/Knot.hs
+printf 'module Rope.End where\nimport Rope.Knot\ndata End = End Knot\nends :: End -> Int\nends (End k) = knots k\n' >rope-1.0/src/Rope/End.hs
+printf 'module Rope.End where\ndata End\nends :: End -> Int\n' >rope-1.0/src/Rope/End.hs-boot
+printf '{-# OPTIONS_GHC -O2 -ddump-simpl #-}\nmodule Rope.Table where\nimport Language.Haskell.TH\nsquares :: Integer -> Q Exp\nsquares n = pure (ListE [LitE (IntegerL (i * i)) | i <- [1 .. n]])\n' >rope-1.0/src/Rope/Table.hs
+printf 'import System.Environment\nmain :: IO ()\nmain = do\n  [_, from, to] <- getArgs\n  text <- readFile from\n  writeFile to (concatMap (\\c -> if c == (toEnum 64) then "2 *" else [c]) text)\n' >rope-1.0/tool/Twice.hs
+cat >knot-1.0/knot.cabal <<'END'
+cabal-version: 2.4
+name: knot
+version: 1.0
+license: BSD-3-Clause
+license-file: LICENSE
+library
+  exposed-modules: Knot
+  build-depends: base, rope
+  build-tool-depends: rope:twice
+  default-language: Haskell2010
+END
+printf '{-# OPTIONS_GHC -F -pgmF twice #-}\nmodule Knot (knot, word, table) where\nimport Rope\nimport Rope.Knot\nknot :: Int\nknot = knots Loose + @ rope 1\n' >knot-1.0/Knot.hs
+# Without the variable macOS adds a file `._rope.cabal`.
+pack() { for p in "$@"; do COPYFILE_DISABLE=1 tar czf $p.tar.gz $p; done; }
+pack rope-1.0 knot-1.0
+printf 'packages: tie, rope-1.0.tar.gz, knot-1.0.tar.gz\n' >cabal.project
+printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Tie.hs\n  build-depends: base, knot\n  default-language: Haskell2010\n' >tie/tie.cabal
+printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
+"$fhc" build all -v2 >log 2>&1
+check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
+check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
+check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run tie
+check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
+rm -rf dist-newstyle/fhc
+check "another build finds them in the store" 0 "!Building 3" "$fhc" build all
+printf 'knots :: Knot -> String\n' >>rope-1.0/src/Rope/Knot.hs; pack rope-1.0
+check "a package that doesn't compile is an error" 1 "error: \[GHC-[0-9]+\]" "$fhc" build all
+check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all
+cd "$tmp/project" || exit 1
+
+# A build must not take the whole machine. Here it gets 1 GB: one module has a splice that never stops, and one has more white space
+# than fits into the memory of one of fhc's 40 compilers.
+mkdir -p "$tmp/memory/src"; cd "$tmp/memory" || exit 1
+export FHC_MEMORY=1
+names=$(for i in $(seq 39); do echo "M$i"; echo "module M$i where" >"src/M$i.hs"; done)
+{ echo "module Big where"; yes "$(printf '%80s' '')" | head -c 30000000; } >src/Big.hs
+endless() { printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Endless where\nx :: Int\nx = $(let xs = 1 : map (+ 1) xs in [| %s |])\n' "$1" >src/Endless.hs; }
+endless 'const 1 $(if last xs > (0 :: Int) then [| () |] else [| () |])'
+echo "packages: ." >cabal.project
+printf 'cabal-version: 2.4\nname: memory\nversion: 1\ncommon all\n  build-depends: base, template-haskell\n  default-language: Haskell2010\n' >memory.cabal
+printf 'library\n  import: all\n  hs-source-dirs: src\n  exposed-modules: %s\n' "Big $(echo $names)" >>memory.cabal
+printf 'library endless\n  import: all\n  hs-source-dirs: src\n  exposed-modules: Endless\n' >>memory.cabal
+check "GHC compiles what is too much for fhc's own compiler" 0 "!rror" "$fhc" build lib:memory -j40
+check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs" "$fhc" build endless
+endless 1
+check "the next build is fine" 0 "Compiling Endless" "$fhc" build all
+"$fhc" clean; unset FHC_MEMORY; cd "$tmp/project" || exit 1
+[ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

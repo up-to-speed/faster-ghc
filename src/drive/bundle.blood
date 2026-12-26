@@ -1,0 +1,268 @@
+namespace fhc.drive
+
+/// How the programs of a project load their packages: as one library instead of a hundred, see `src/link/bundle.blood`.
+/// Making that library takes Apple's `ld` a few seconds, so another process does it once the build is over, and the next
+/// build uses it. Projects with the same packages share one. `FHC_BUNDLE=off` does without, and `FHC_BUNDLE=always`
+/// makes one even for few packages.
+struct Bundle {
+    /// Its directory; empty if there is none yet.
+    dir: str
+    /// What has to be done to get it, and nothing if that is done or can't be.
+    order: Option<BundleOrder>
+}
+
+/// What to make a bundle of.
+@derive(std.Json)
+struct BundleOrder {
+    /// Where it goes.
+    dir: str
+    /// The packages' shared libraries, and the archives that belong to them.
+    parts: Vec<str>
+    archives: Vec<str>
+    ld: str
+    /// The words for `ld`, without the archives and the output.
+    words: Vec<str>
+    /// The lines of `MADE_OF`.
+    made_of: Vec<str>
+}
+
+/// With fewer libraries a program starts fast enough.
+const FEW_LIBRARIES: u64 = 24
+/// How many to keep, 300 MB each with GHC's own library and 100 MB without. When one that a program needs is gone, the
+/// program is linked again.
+const MAX_BUNDLES: u64 = 4
+/// A file in the bundle: the runtime system, compiler and linker, and for each package its description and that file's age.
+/// A bundle also serves programs that need only some of its packages.
+const MADE_OF: str = "made-of"
+/// A disk with less space than this, in KB, is left alone.
+const SPACE_NEEDED: u64 = 5_000_000
+
+/// Packages with which a program runs Haskell code that it was not made of. GHC's interpreter in it would load all
+/// packages again, because it can't look up names in a bundle.
+const INTERPRETERS: [str; 4] = ["ghc", "ghci", "hint", "plugins"]
+
+/// A program that may load a bundle, whether it is being built or not.
+struct Loader {
+    unit: str
+    /// Which runtime system it has. That is part of the bundle.
+    suffix: str
+    installed: Vec<u64>
+}
+
+/// All such programs of the project. They share a bundle, or each choice of targets would need its own.
+fn Setup.loaders(s: Setup, plan: Plan) -> Vec<Loader> {
+    let interpreters = [ i.id.clone() for i in plan.installed if is_one_of(i.name, INTERPRETERS[..]) ]
+    let out: Vec<Loader> = []
+    for i in 0..plan.units.len() {
+        let u = plan.units[i]
+        if u.about.kind == "library" || !u.about.buildable || u.about.unsupported != "" || !plan.missing_for(i).is_empty() { continue }
+        let reached = plan.reach(u.id)
+        if reached.units.any({ k => plan.units[k].depends.any({ d => interpreters.contains(d) }) }) { continue }
+        out.push(Loader { unit: u.id.clone(), suffix: s.runtime(u).suffix(), installed: reached.installed.clone() })
+    }
+    out
+}
+
+/// Finds the bundle for all programs of the project with this kind of runtime system.
+fn Setup.bundle(s: Setup, plan: Plan, loaders: Vec<Loader>, kit: Kit, suffix: str) -> Bundle needs { Machine } {
+    let none = Bundle { dir: "", order: .None }
+    let wish = std.sys.Env.var("FHC_BUNDLE") ?? ""
+    if kit.ld == "" || wish == "off" { return none }
+    let used = Vec.filled(plan.installed.len(), false)
+    for l in loaders { if l.suffix == suffix { for i in l.installed { used[i] = true } } }
+    let installed = [ i for i in 0..used.len() if used[i] ]
+    if installed.is_empty() || installed.len() < FEW_LIBRARIES && wish != "always" { return none }
+    // A package that is built again gets a new description.
+    let paths = [ plan.installed[i].conf.clone() for i in installed ]
+    let made_of: Vec<str> = ["1 runtime$suffix ${plan.tools.version} ${kit.ld} ${kit.sdk}"]
+    made_of.append_move(std.tasks.par_map_dynamic(paths.view_of(), 32, { f => if look(f) is .Some(a) { "$f ${a.modified.ns} ${a.len}" } else { f.clone() } }))
+    // Programs load it from there. A copy or another name in the project would have macOS look through all of it again
+    // at the next start, which takes a second.
+    let all = "${cache_dir()}/bundles"
+    let found = find_bundle(all, made_of)
+    if found != "" {
+        if is_older_than_a_day("$all/$found/used") { std.sys.Fs.write_atomic("$all/$found/used", "") catch { _ => () } }
+        return Bundle { dir: "$all/$found", order: .None }
+    }
+    let next = "$all/${digest(std.text.join(made_of, "\n"))}"
+    // What didn't work a day ago may work now: a full disk, for example.
+    if exists("$next/trouble") && !is_older_than_a_day("$next/trouble") { return none }
+    let order = plan.bundle_order(next, installed, kit, suffix) catch { _ => .None }
+    if order is .Some(o) { return Bundle { dir: "", order: .Some(BundleOrder { made_of, ..o }) } }
+    note_trouble(next, "a package has no archive, or needs a C compiler to be linked")
+    none
+}
+
+/// The name of the bundle in `dir` with the most packages, among those that have all of these; or nothing.
+fn find_bundle(dir: str, made_of: Vec<str>) -> str needs { std.sys.Fs } {
+    let best = ""
+    let most: u64 = 0
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        // Those with a dot are being made.
+        if e.name.contains(".") { continue }
+        let has = std.sys.Fs.read_text("$dir/${e.name}/$MADE_OF") catch { _ => { continue } }
+        let count = has.split("\n").len()
+        if count > most && includes(has, made_of) {
+            best = e.name.clone()
+            most = count
+        }
+    }
+    best
+}
+
+/// Whether a text has all these lines.
+fn includes(text: str, lines: Vec<str>) -> bool {
+    let known = Set.new<str>()
+    for l in text.split("\n") { known.insert(l.clone()) }
+    lines.all({ l => known.contains(l) })
+}
+
+fn is_older_than_a_day(file: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if look(file) is .Some(t) { std.sys.Clock.wall().ns - t.modified.ns > 86_400_000_000_000 } else { false }
+}
+
+/// What the bundle of these packages is made of, or nothing if it can't be made.
+fn Plan.bundle_order(plan: Plan, dir: str, installed: Vec<u64>, kit: Kit, suffix: str) -> Option<BundleOrder> needs { Machine } fails { Broken } {
+    let paths = [ plan.installed[i].conf.clone() for i in installed ]
+    let confs = std.tasks.par_map_dynamic(paths.view_of(), 8, { f => Conf.read(f) })
+    let l = Libraries { words: [], main: "", plain: true, ghc_options: [] }
+    let sought = Sought { dirs: [], names: [] }
+    let o = BundleOrder { dir: dir.clone(), parts: [], archives: [], ld: kit.ld.clone(), words: ["-dylib", "-arch", "arm64", "-platform_version", "macos", "14.0", "14.0", "-syslibroot", kit.sdk.clone(), "-w", "-fixup_chains", "-exported_symbol", "_hs_init", "-all_load"], made_of: [] }
+    for i in 0..installed.len() {
+        let c = confs[i]
+        l.add_package(c, plan.installed[installed[i]].name, suffix, plan.tools.version, mut sought)?
+        for x in c.haskell {
+            if !x.starts_with("HS") { continue }
+            let name = if plan.installed[installed[i]].name == "rts" { "$x$suffix" } else { x.clone() }
+            for d in if c.dynamic_dirs.is_empty() { c.dirs } else { c.dynamic_dirs } {
+                if exists("$d/lib$name-ghc${plan.tools.version}.dylib") {
+                    o.parts.push("$d/lib$name-ghc${plan.tools.version}.dylib")
+                    break
+                }
+            }
+            for d in c.dirs {
+                if exists("$d/lib$name.a") {
+                    o.archives.push("$d/lib$name.a")
+                    break
+                }
+            }
+        }
+    }
+    // Some packages have no archive, or need a compiler's help to be linked.
+    if o.archives.len() != o.parts.len() || !l.plain { return .None }
+    l.look_for(sought)
+    loop (i: u64 = 0) {
+        if i >= l.words.len() { break }
+        // Here every name must be found.
+        if is_one_of(l.words[i], ["-U", "-u", "-undefined"]) { continue(i + 2) }
+        if !l.words[i].starts_with("-lHS") { o.words.push(l.words[i].clone()) }
+        continue(i + 1)
+    }
+    o.words.push("-lSystem")
+    .Some(o)
+}
+
+/// Whether a program is there, and the bundle that it loads.
+fn Setup.is_linked(s: Setup, u: Unit) -> bool needs { std.sys.Fs } {
+    if !exists(s.program(u)) { return false }
+    let key = std.sys.Fs.read_text("${s.program(u)}.key") ?? ""
+    let bundle = key[std.num.min(key.len(), (std.text.find(key, "\n") ?? key.len()) + 1)..].clone()
+    bundle == "" || exists("$bundle/$MADE_OF")
+}
+
+/// Has another process make a bundle: `fhc --bundle FILE`, behind everything else that the machine does.
+fn BundleOrder.start(o: BundleOrder, s: Setup) needs { Machine } {
+    let file = "${s.state}/bundle-${std.path.file_name(o.dir) ?? ""}.json"
+    std.sys.Fs.write_atomic(file, std.json.encode(o)) catch { _ => { return } }
+    start_aside("/usr/bin/nice", ["-n", "10", std.sys.Process.self_path() ?? "", "--bundle", file], s.root)
+}
+
+/// `fhc --bundle FILE`
+pub fn bundle_process(file: str) -> u8 needs { Machine } {
+    let o: BundleOrder = std.json.decode(std.sys.Fs.read_text(file) ?? "") catch { _ => { return 1 } }
+    std.sys.Fs.remove(file) catch { _ => () }
+    let dir = std.path.parent(o.dir) catch { NotFound => "/" }
+    let why = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock("${o.dir}.lock", .Exclusive, { => o.make() })?
+    } catch { std.sys.IoError { path, .. } => "$path can't be written" }
+    std.sys.Fs.remove("${o.dir}.lock") catch { _ => () }
+    if why == "" {
+        // Programs that need fewer packages use this one from now on.
+        let mine = std.text.join(o.made_of, "\n")
+        for e in std.sys.Fs.list(dir) catch { _ => [] } {
+            if "$dir/${e.name}" == o.dir { continue }
+            let other = std.sys.Fs.read_text("$dir/${e.name}/$MADE_OF") catch { _ => { continue } }
+            if includes(mine, [ l.clone() for l in other.split("\n") ]) { std.sys.Fs.remove_tree("$dir/${e.name}") catch { _ => () } }
+        }
+    }
+    drop_oldest(dir, MAX_BUNDLES)
+    if why == "" { return 0 }
+    note_trouble(o.dir, why)
+    1
+}
+
+/// Notes why there is no bundle in a directory.
+fn note_trouble(dir: str, why: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => () }
+    std.sys.Fs.write_atomic("$dir/trouble", why) catch { _ => () }
+}
+
+/// Makes the bundle unless another process has done it, and says what is in the way.
+fn BundleOrder.make(o: BundleOrder) -> str needs { Machine } {
+    if exists("${o.dir}/$MADE_OF") { return "" }
+    if free_space(std.path.parent(o.dir) catch { NotFound => "/" }) < SPACE_NEEDED { return "the disk is nearly full" }
+    let mine = "${o.dir}.${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(mine) catch { _ => { return "$mine can't be written" } }
+    let ld = std.sys.command(o.ld)
+    ld.args = o.words.clone()
+    // `drive/link.blood` gives programs the bundle's path, so its own name means nothing.
+    ld.args.append_move(["-install_name", "@rpath/${fhc.link.BUNDLE_FILES[0]}", "-o", "$mine/raw"])
+    ld.args.append_move(o.archives.clone())
+    let why = what_it_says(ld)
+    if why == "" {
+        try { fhc.link.pack("$mine/raw", o.parts, mine)? } catch {
+            fhc.link.Unfit { why: x } => why = move x,
+            _ => why = "its files can't be written",
+        }
+    }
+    std.sys.Fs.remove("$mine/raw") catch { _ => () }
+    if why == "" {
+        std.sys.Fs.remove_tree(o.dir) catch { _ => () }
+        try {
+            std.sys.Fs.write_atomic("$mine/used", "")?
+            std.sys.Fs.rename(mine, o.dir)?
+        } catch { _ => why = "${o.dir} can't be written" }
+    }
+    if why != "" {
+        std.sys.Fs.remove_tree(mine) catch { _ => () }
+        return why
+    }
+    // macOS examines a new library when it is first loaded, for a second or so, and again when it has another name. Better now than
+    // when a program waits. While that goes on nobody else has the library, because without `MADE_OF` it doesn't count.
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    c.args = ["--version"]
+    let env = [ "$name=$value" for (name, value) in std.sys.Env.vars() ]
+    env.push("DYLD_INSERT_LIBRARIES=${o.dir}/${fhc.link.BUNDLE_FILES[0]}")
+    c.env = .Some(env)
+    why = what_it_says(c)
+    if why == "" { std.sys.Fs.write_atomic("${o.dir}/$MADE_OF", std.text.join(o.made_of, "\n")) catch { _ => why = "${o.dir} can't be written" } }
+    if why != "" { std.sys.Fs.remove_tree(o.dir) catch { _ => () } }
+    why
+}
+
+/// How much space the disk has that a directory is on, in KB.
+fn free_space(dir: str) -> u64 needs { std.sys.Process } {
+    let c = std.sys.command("/bin/df")
+    c.args = ["-k", dir.clone()]
+    let out = std.sys.Process.run_status(c) catch { _ => { return 0 } }
+    // The fourth word of the second line.
+    let words = [w.clone() for w in out.stdout[std.text.find(out.stdout, "\n") ?? 0..].clone().split_whitespace()]
+    if words.len() > 3 { std.num.parse_u64(words[3]) ?? 0 } else { 0 }
+}
+
+test "a bundle with more packages will do" {
+    assert includes("runtime\n/a.conf 1 2\n/b.conf 3 4", ["runtime", "/b.conf 3 4"])
+    assert !includes("runtime\n/a.conf 1 2", ["runtime", "/a.conf 1 3"])
+    assert !includes("runtime_thr\n/a.conf 1 2", ["runtime", "/a.conf 1 2"])
+}

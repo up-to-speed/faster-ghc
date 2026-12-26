@@ -1,0 +1,155 @@
+namespace fhc.drive
+
+/// The server that runs a project's splices, `helper/Splice.hs`. It stays alive for the next build, with the
+/// libraries that splices use in memory.
+@derive(std.Json)
+struct Splicer {
+    tools: Tools
+    root: str
+    state: str
+    /// After how many seconds without work it ends.
+    idle: u64 = IDLE
+}
+
+/// The same with its files in another folder, where its splices run too.
+fn Splicer.in_dir(s: Splicer, dir: str) -> Splicer { Splicer { tools: s.tools.clone(), root: dir.clone(), state: dir.clone(), idle: s.idle } }
+
+/// Where the server listens if this is its program.
+fn Splicer.socket(s: Splicer, program: str) -> str needs { Machine } { "${servers_dir()}/t${digest("$program\n${s.root}\n${memory_limit()}")[0..20]}" }
+
+/// Where the server listens. Starts it if need be.
+fn Splicer.ready(s: Splicer) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    std.sys.Fs.with_lock("${s.state}/splicer.lock", .Exclusive, { => s.start()? })?
+}
+
+fn Splicer.start(s: Splicer) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    let program = helper(s.tools, "Splice")?
+    let socket = s.socket(program)
+    let noted = "${s.state}/splicer"
+    let before = std.sys.Fs.read_text(noted) ?? ""
+    // With another limit on memory or another GHC a project gets another server.
+    if before != "" && before != socket { dismiss_splicer(before) }
+    if is_listening(socket) {
+        if before != socket { put(noted, socket)? }
+        return socket
+    }
+    let c = std.sys.command(program)
+    // A splice that waits for ever is found after 5 seconds without work, as in GHC. Without `-I5` that would take place after every 0.3 seconds.
+    c.args = [socket.clone(), s.tools.libdir.clone(), "${s.idle}", "+RTS", "-I5"]
+    // With GHC's usual 4 MB for new data a third of a splice's time goes to garbage collection.
+    c.args.append_move(runtime_options(memory_limit() / 4, 8, 16))
+    c.cwd = s.root.clone()
+    let log: std.sys.Stream = .File { path: "$socket.log", append: false }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log.clone(), own_group: true, reset_sigpipe: true, detached: true }) catch { _ => fail Broken { text: "the program that runs splices can't be started" } }
+    put("${s.state}/splicer.pid", "${child.pid()}") catch { _ => () }
+    for _ in 0..2000u64 {
+        if is_listening(socket) {
+            if !leave(move child) { fail Broken { text: "the program that runs splices can't be left running" } }
+            put(noted, socket)?
+            return socket
+        }
+        if (child.try_wait() ?? .None) is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    child.abort()
+    fail Broken { text: "the program that runs splices doesn't start: ${std.sys.Fs.read_text("$socket.log") ?? ""}" }
+}
+
+/// Lets a process go on without this one. False, and the process is gone, if that can't be.
+fn leave(move child: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: still_ours, error: _ } = move e
+            still_ours.abort()
+            false
+        },
+    }
+}
+
+/// Starts the server ahead of time if the project had one before: it takes 0.1 s to start and to load what the
+/// splices need, and by the time a module asks for it that has passed.
+fn Splicer.expect(s: Splicer) needs { Machine } {
+    if why_not_own(s.tools) != "" { return }
+    let program = helper_program(s.tools, "Splice") catch { _ => { return } }
+    if !exists(program.path) {
+        // The first build with this GHC needs both of these, and each takes some seconds.
+        s.tools.expect_helpers(["Export", "Splice"], s.root)
+        return
+    }
+    let socket = s.socket(program.path)
+    if !exists("$socket$LIBRARIES_NOTE") || is_listening(socket) { return }
+    SplicesAhead { splices: SpliceOrder { confs: [], splicer: s.clone() }, packages: [] }.start()
+}
+
+/// A server for splices to start ahead of time. Another fhc sees to it, `fhc --splicer SPLICES-AHEAD`, so nobody waits.
+@derive(std.Json)
+struct SplicesAhead {
+    splices: SpliceOrder
+    /// The packages that the splices' units depend on, if it isn't known yet which libraries the server will need.
+    packages: Vec<str>
+}
+
+fn SplicesAhead.start(a: SplicesAhead) needs { std.sys.Process } { start_aside(std.sys.Process.self_path() ?? "", ["--splicer", std.json.encode(a)], a.splices.splicer.root) }
+
+/// `fhc --splicer SPLICES-AHEAD`
+pub fn start_splicer(text: str) -> u8 needs { Machine } {
+    let a: SplicesAhead = std.json.decode(text) catch { _ => { return 1 } }
+    let _ = a.note_libraries() catch { _ => () }
+    let _ = a.splices.splicer.ready() catch { _ => { return 1 } }
+    0
+}
+
+/// Writes down which libraries splices will probably need, if no server has noted yet which ones they do. A server loads them when it starts.
+fn SplicesAhead.note_libraries(a: SplicesAhead) needs { Machine } fails { Broken, std.sys.IoError } {
+    if a.packages.is_empty() { return }
+    let note = "${a.splices.splicer.socket(helper(a.splices.splicer.tools, "Splice")?)}$LIBRARIES_NOTE"
+    if exists(note) { return }
+    let c = SpliceCode.new("")
+    c.read(a.splices)?
+    put(note, std.text.join(c.likely(a.packages), "\n"))?
+}
+
+/// Starts a program that goes on when this one ends, and says nothing.
+pub fn start_aside(program: str, words: Vec<str>, cwd: str) needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = words.clone()
+    c.cwd = cwd.clone()
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) catch { _ => { return } }
+    let _ = leave(move child)
+}
+
+/// The server keeps a list of the libraries that splices needed in a file with this after the socket's name.
+const LIBRARIES_NOTE: str = ".libraries"
+
+/// The project needs GHC, so its next build shouldn't start a server ahead of time.
+fn Splicer.forget(s: Splicer) needs { Machine } {
+    let program = helper_program(s.tools, "Splice") catch { _ => { return } }
+    std.sys.Fs.remove("${s.socket(program.path)}$LIBRARIES_NOTE") catch { _ => () }
+}
+
+fn Job.splicer(job: Job) -> Splicer { Splicer { tools: job.tools.clone(), root: job.root.clone(), state: job.state.clone() } }
+
+/// Asks the server to stop once it has nothing left to do, and clears up after it.
+fn dismiss_splicer(socket: str) needs { Machine } {
+    try {
+        let fd = std.sys.Unix.connect(socket)?
+        std.sys.Fs.write_all(fd, [1, 0, 0, 0, 4]) catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
+    } catch { std.sys.IoError { .. } => {} }
+    for ending in ["", ".log"] { std.sys.Fs.remove("$socket$ending") catch { _ => () } }
+}
+
+/// The process of the server that has this directory as its `state`, or 0.
+pub fn splicer_in(dir: str) -> u32 needs { std.sys.Fs } { (std.num.parse_u64(std.sys.Fs.read_text("$dir/splicer.pid") ?? "") ?? 0).to_u32() }
+
+/// Stops that server. There won't be another one with this directory.
+pub fn dismiss_splicer_in(dir: str) needs { Machine } {
+    let socket = std.sys.Fs.read_text("$dir/splicer") ?? ""
+    if socket == "" { return }
+    dismiss_splicer(socket)
+    std.sys.Fs.remove("$socket$LIBRARIES_NOTE") catch { _ => () }
+}
+
+/// The same in another process, for threads that can't connect to a server: `fhc --dismiss DIR`.
+pub fn dismiss_splicer_aside(dir: str) needs { std.sys.Process } { start_aside(std.sys.Process.self_path() ?? "", ["--dismiss", dir.clone()], dir) }

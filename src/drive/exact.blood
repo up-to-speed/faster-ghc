@@ -1,0 +1,356 @@
+namespace fhc.drive
+
+// What the driver needs for the exact compiler (`exact_worker.blood`), and for GHC when it compiles a single module in its place. Both write the same files, and each reads the other's.
+
+/// How GHC compiles single modules: `ghc -c`.
+struct GhcAlone {
+    /// How many at once, and how many MB all of them may take together.
+    lanes: u64
+    memory: u64
+    /// A permit for each. One that needs more memory than its share takes them all.
+    room: std.sync.Semaphore
+}
+
+/// More than this don't help: such modules are few.
+const MOST_ALONE: u64 = 4
+
+fn GhcAlone.new(job: Job, memory: u64) -> GhcAlone {
+    let lanes = std.num.max(1, std.num.min(job.jobs, MOST_ALONE))
+    GhcAlone { lanes, memory, room: std.sync.Semaphore.new(lanes) }
+}
+
+/// Those of GHC's options that the exact compiler has to know. It finds packages by itself and needs no assembler.
+pub fn exact_options(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["-dynamic"]
+    let i = 0u64
+    while i < all.len() {
+        let o = all[i]
+        i += if o == "-pgma" || o == "-package-db" { 2 } else { 1 }
+        if o != "-pgma" && o != "-package-db" && !o.starts_with("-opta") { out.push(o.clone()) }
+    }
+    out
+}
+
+/// The first of GHC's options that the exact compiler can't follow, or nothing. `plain` as in `fhc.exact.core.ModuleSource`.
+pub fn lacking(all: Vec<str>, plain: bool) -> str {
+    let f = fhc.exact.flags.Flags.new()
+    f.dumps_unread = plain
+    f.add(exact_options(all))
+    if plain { f.keep_plain() }
+    f.lacks() ?? ""
+}
+
+/// The file with what this GHC knows without reading anything, for the exact compiler.
+fn Tools.builtin(t: Tools) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Broken, std.sys.IoError } {
+    let file = "${helper_dir()?}/builtin-${t.version}.txt"
+    if !exists(file) { fail Broken { text: "$file isn't there" } }
+    file
+}
+
+/// Processes of the exact compiler that hear of units as they go. The files `confs` describe the installed packages, `version_header` is GHC's
+/// `ghcversion.h`, and `dir` is where the order for these processes goes.
+pub fn Tools.exact_compiler(t: Tools, confs: Vec<str>, version_header: str, dir: str, memory: u64) -> Compiler needs { Machine } fails { Broken, std.sys.IoError } {
+    let splices = SpliceOrder { confs: confs.clone(), splicer: Splicer { tools: t.clone(), root: dir.clone(), state: dir.clone(), idle: SHORT_IDLE } }
+    put(order_in(dir), std.json.encode(ExactOrder { units: [], modules: [], packs: packs_of(confs)?, builtin: t.builtin()?, version_header: version_header.clone(), splices: splices.clone() }))?
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    c.args = ["--exact-compiler", order_in(dir), "$memory"]
+    c.env = .Some(t.environment([]))
+    Compiler { command: c, log: "$dir/exact.log", memory, splices: .Some(move splices) }
+}
+
+/// How many seconds a server for splices waits for more if nobody needs it after the build. The build itself ends it (`dismiss_splicer_in`), unless it is interrupted.
+const SHORT_IDLE: u64 = 120
+
+/// Starts the server for the splices of a package before the first of them needs it. Its files are in `dir` (`Task.splices`). `confs` describe packages that were built
+/// since the order was written, and `packages` are those that the package depends on.
+///
+/// Each package has a server of its own. In one for all, their splices would wait for each other, because each package has its own current directory.
+pub fn Compiler.expect_splices(c: Compiler, dir: str, confs: Vec<str>, packages: Vec<str>) needs { std.sys.Process } {
+    let .Some(known) = c.splices else { return }
+    let o = known.clone()
+    o.confs.append_cloned(confs)
+    o.splicer = o.splicer.in_dir(dir)
+    SplicesAhead { splices: move o, packages: packages.clone() }.start()
+}
+
+/// The values of an option that a unit may have several times.
+fn Source.values_of(s: Source, option: str) -> Vec<str> { [s.options[i + 1].clone() for i in 0..s.options.len() if s.options[i] == option && i + 1 < s.options.len()] }
+
+fn Source.is_library(s: Source) -> bool { s.component == "lib" || s.component.starts_with("lib:") }
+
+/// The modules that others can import from each unit: its own, and those that it passes on (`reexported-modules`).
+fn Job.offers(job: Job) -> Vec<Vec<fhc.exact.core.PackOffer>> needs { std.sys.Fs } {
+    let all: Vec<Vec<fhc.exact.core.PackOffer>> = []
+    for u in job.units {
+        let mine: Vec<fhc.exact.core.PackOffer> = []
+        if u.is_library() {
+            let hidden = u.values_of("-hidden-module")
+            for m in u.modules { if !hidden.contains(m) { mine.push(fhc.exact.core.PackOffer { name: m.clone(), unit: "", module_: m.clone() }) } }
+            let own = mine.len()
+            for text in u.values_of("-reexported-module") {
+                // `package:Module as Name`
+                let words = [ w.clone() for w in text.split_whitespace() ]
+                if words.is_empty() { continue }
+                let colon = words[0].find(":") catch { NotFound => words[0].len() }
+                let package = if colon < words[0].len() { words[0][..colon].clone() } else { "" }
+                let module_ = if colon < words[0].len() { words[0][colon + 1..].clone() } else { words[0].clone() }
+                let name = if words.len() == 3 { words[2].clone() } else { module_.clone() }
+                if (package == "" || package == u.package) && [ o.name.clone() for o in mine[..own] ].contains(module_) {
+                    mine.push(fhc.exact.core.PackOffer { name, unit: "", module_ })
+                    continue
+                }
+                if job.find_offer(all, u.depends, package, module_) is .Some(o) { mine.push(fhc.exact.core.PackOffer { name, unit: o.unit.clone(), module_: o.module_.clone() }) }
+            }
+        }
+        all.push(move mine)
+    }
+    all
+}
+
+/// Which of these units offers a module, and where the module really is. `known` has what the project's first units offer.
+fn Job.find_offer(job: Job, known: Vec<Vec<fhc.exact.core.PackOffer>>, among: Vec<str>, package: str, name: str) -> Option<fhc.exact.core.PackOffer> needs { std.sys.Fs } {
+    for id in among {
+        let offers: Vec<fhc.exact.core.PackOffer> = []
+        for i in 0..known.len() { if job.units[i].id == id && (package == "" || package == job.units[i].package) { offers = known[i].clone() } }
+        for p in job.installed {
+            if p.id != id || p.conf == "" || package != "" && package != p.name { continue }
+            let conf = std.sys.Fs.read(p.conf) catch { _ => { continue } }
+            for s in settings(std.text.from_utf8_lossy(conf)) { if s.name == "exposed-modules" { offers = offers_of(s.value) } }
+        }
+        for o in offers { if o.name == name { return .Some(fhc.exact.core.PackOffer { name: name.clone(), unit: if o.unit == "" { id.clone() } else { o.unit.clone() }, module_: o.module_.clone() }) } }
+    }
+    .None
+}
+
+/// `ghcversion.h`, by the path under which GHC finds it: in the first include directory of the package `rts` that has it. That path is in the interface of each
+/// module with CPP.
+fn Job.version_header(job: Job) -> str needs { std.sys.Fs } {
+    for p in job.installed { if p.name == "rts" { return version_header_in(p.header_dirs()) } }
+    ""
+}
+
+/// Where a package's C headers are.
+fn Installed.header_dirs(p: Installed) -> Vec<str> needs { std.sys.Fs } {
+    if p.conf == "" { return [] }
+    for s in package_fields(p.conf, std.sys.Fs.read_text(p.conf) ?? "") { if s.name == "include-dirs" { return split_options(s.value) } }
+    []
+}
+
+/// The directories in which a unit has the C preprocessor look for headers.
+fn Source.header_dirs(s: Source) -> Vec<str> { [o[2..].clone() for o in s.options if o.starts_with("-I") && o.len() > 2] }
+
+/// For each unit, where the headers of all are that it uses. GHC has the C preprocessor look there too.
+fn Job.headers(job: Job) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let depends: Map<str, Vec<str>> = Map.new()
+    let packages: Map<str, u64> = Map.new()
+    for i in 0..job.installed.len() {
+        depends.insert(job.installed[i].id.clone(), job.installed[i].depends.clone())
+        packages.insert(job.installed[i].id.clone(), i)
+    }
+    let known: Map<str, Vec<str>> = Map.new()
+    for u in job.units {
+        depends.insert(u.id.clone(), u.depends.clone())
+        known.insert(u.id.clone(), u.header_dirs())
+    }
+    let all: Vec<Vec<str>> = []
+    for u in job.units {
+        let dirs: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        let next = u.depends.clone()
+        let at = 0u64
+        while at < next.len() {
+            let id = next[at].clone()
+            at += 1
+            if !seen.insert(id.clone()) { continue }
+            next.append_move(depends.lookup(id) ?? [])
+            if known.lookup(id).is_none() { if packages.lookup(id) is .Some(i) { known.insert(id.clone(), job.installed[i].header_dirs()) } }
+            for d in known.lookup(id) ?? [] { if !dirs.contains(d) { dirs.push(d.clone()) } }
+        }
+        all.push(move dirs)
+    }
+    all
+}
+
+/// The same, given the include directories of `rts`.
+pub fn version_header_in(dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    for d in dirs { if exists("$d/ghcversion.h") { return "$d/ghcversion.h" } }
+    ""
+}
+
+/// Writes what the exact compiler and GHC need to know about the project.
+fn Shop.write_exact_order(s: Shop, packs: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Broken, std.sys.IoError } {
+    let offers = s.job.offers()
+    let headers = s.job.headers()
+    let units: Vec<ExactUnit> = []
+    for i in 0..s.job.units.len() {
+        let u = s.job.units[i]
+        let modules = [ n.header.name.clone() for n in s.graph.nodes if n.unit == i && !n.boot ]
+        let options = exact_options(u.options)
+        // As `words_for_ghc`. The interfaces of modules with splices name object files.
+        options.append_move(["-odir", "${s.dir}/${u.id}", "-osuf", "dyn_o"])
+        units.push(ExactUnit { id: u.id.clone(), package: u.package.clone(), dir: u.dir.clone(), how: ExactHow { options: move options, headers: headers[i].clone(), warn: s.job.suspects.is_empty() }, modules: move modules, offers: offers[i].clone(), depends: u.depends.clone() })
+        std.sys.Fs.make_dir_all("${s.dir}/${u.id}")?
+        put(s.words(u), fhc.cabal.response_file(s.words_for_ghc(u)))?
+    }
+    put(order_in(s.dir), std.json.encode(ExactOrder { units: move units, modules: s.homes(), packs: packs.clone(), builtin: s.job.tools.builtin()?, version_header: s.job.version_header(), splices: SpliceOrder { confs: [p.conf.clone() for p in s.job.installed if p.conf != ""], splicer: s.job.splicer() } }))?
+    s.write_database(offers)?
+}
+
+/// The file with GHC's options for a unit.
+fn Shop.words(s: Shop, u: Source) -> str { "${s.dir}/${u.id}.words" }
+
+fn Shop.words_for_ghc(s: Shop, u: Source) -> Vec<str> needs { std.sys.Fs } {
+    let out = u.options.clone()
+    let dir = "${s.dir}/${u.id}"
+    out.append_move(["-dynamic", "-fforce-recomp", "-package-db", s.database(), "-hidir", dir.clone(), "-odir", dir.clone(), "-hisuf", "dyn_hi", "-osuf", "dyn_o"])
+    // fhc's own preprocessor takes the words that GHC has for the C compiler. GHC splits this at spaces.
+    let settings = std.sys.Fs.read_text("${s.job.tools.libdir}/settings") ?? ""
+    let words = "${s.program} --cpp ${info(settings, "Haskell CPP command")} ${info(settings, "Haskell CPP flags")}"
+    if s.program != "" && !s.program.contains(" ") { out.append_move(["-pgmP", words.trim().clone()]) }
+    out
+}
+
+/// The package database that tells `ghc -c` about the project's libraries.
+fn Shop.database(s: Shop) -> str { "${s.dir}/local.db" }
+
+fn Shop.write_database(s: Shop, offers: Vec<Vec<fhc.exact.core.PackOffer>>) needs { std.sys.Fs } fails { Broken, std.sys.IoError } {
+    let units: Vec<fhc.ghc_pkg.Unit> = []
+    let abis: Vec<Vec<(str, str)>> = []
+    for i in 0..s.job.units.len() {
+        let u = s.job.units[i]
+        if !u.is_library() { continue }
+        let (unit, _) = fhc.ghc_pkg.read_unit(std.bytes.of_str(s.describe_unit(u, offers[i]))) catch { fhc.ghc_pkg.BadUnit { errors } => fail Broken { text: "${u.id} can't be described to GHC: ${std.text.join(errors, "; ")}" } }
+        units.push(unit)
+        abis.push([])
+    }
+    std.sys.Fs.make_dir_all(s.database())?
+    put_bytes("${s.database()}/package.cache", fhc.ghc_pkg.cache_of(units, abis))?
+}
+
+/// A unit as package databases have it, with no more than GHC needs to find its modules.
+fn Shop.describe_unit(s: Shop, u: Source, offers: Vec<fhc.exact.core.PackOffer>) -> str {
+    let extra = if u.component == "lib" { "" } else { u.component[4..].clone() }
+    let name = if extra == "" { u.package.clone() } else { "z-${u.package}-z-$extra" }
+    let more = if extra == "" { "" } else { "package-name: ${u.package}\nlib-name: $extra\n" }
+    let modules = std.text.join([ if o.unit == "" && o.module_ == o.name { o.name.clone() } else { "${o.name} from ${if o.unit == "" { u.id } else { o.unit }}:${o.module_}" } for o in offers ], ", ")
+    "name: $name\nversion: ${u.version}\n${more}id: ${u.id}\nkey: ${u.id}\nexposed: True\nexposed-modules: $modules\nhidden-modules: ${std.text.join(u.values_of("-hidden-module"), " ")}\nimport-dirs: ${fhc.cabal.haskell_string("${s.dir}/${u.id}")}\ninclude-dirs: ${std.text.join([fhc.cabal.haskell_string(d) for d in u.header_dirs()], " ")}\ndepends: ${std.text.join(u.depends, " ")}\n"
+}
+
+/// Whether a module may have splices.
+fn Shop.has_splices(s: Shop, node: u64) -> bool {
+    let n = s.graph.nodes[node]
+    for x in ["TemplateHaskell", "QuasiQuotes"] { if n.header.extensions.contains(x) || s.job.units[n.unit].options.contains("-X$x") { return true } }
+    false
+}
+
+/// Has GHC compile modules one after another, each in a process of its own.
+fn Shop.lane_of_ghc(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    loop {
+        let _ = queues.ghc.recv() catch { _ => break }
+        let .Some((node, _)) = s.take(true, works) else { continue }
+        let share = s.ghc.memory / s.ghc.lanes
+        let used: bool = works.with({ w => w.early.contains(node) })
+        let a: Option<Answer> = s.ghc.room.with_permit(1, { => s.compile_alone(node, share, used) })
+        if a is .None { a = s.ghc.room.with_permit(s.ghc.lanes, { => s.compile_alone(node, s.ghc.memory, used) }) }
+        let file = under(s.job.root, s.graph.nodes[node].file)
+        let answer = match a {
+            .Some(x) => x
+            .None => Answer.wrong(out_of_memory(s.ghc.memory, 2 * s.ghc.memory, [file.clone()]))
+        }
+        s.settle(node, answer, true, queues, works)
+    }
+}
+
+/// A module that GHC doesn't compile, and why.
+fn Answer.wrong(message: str) -> Answer {
+    let a = Answer.refuse("")
+    a.messages.push(message.clone())
+    a
+}
+
+/// Compiles a module with `ghc -c` and at most so many MB of memory. None if that isn't enough. `used` says that others may be reading the interface that fhc
+/// wrote before it had to give the module up: GHC's then takes its place in one step.
+fn Shop.compile_alone(s: Shop, node: u64, memory: u64, used: bool) -> Option<Answer> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let n = s.graph.nodes[node]
+    let u = s.job.units[n.unit]
+    let since = std.sys.Clock.wall().ns
+    let file = under(u.dir, n.file)
+    let c = std.sys.command(s.job.tools.ghc)
+    c.args = ["-c", "@${s.words(u)}"]
+    if s.job.report.verbosity == 0 { c.args.push("-v0") }
+    if !s.job.suspects.is_empty() { c.args.append_move(["-v0", "-w"]) }
+    // Splices can call the unit's C code.
+    if s.has_splices(node) { c.args.append_cloned(u.objects) }
+    let (iface, object) = s.outputs(node)
+    let written = if used { "$iface.new" } else { iface.clone() }
+    if used { c.args.append_move(["-ohi", written.clone()]) }
+    c.args.append_move([file.clone(), "+RTS"])
+    c.args.append_move(runtime_options(memory, 1, 16))
+    c.args.push("-RTS")
+    c.cwd = u.dir.clone()
+    c.env = .Some(s.environment.clone())
+    let out = std.sys.Process.run_status(c) catch { _ => return .Some(Answer.wrong("Error: ${s.job.tools.ghc} can't be started.")) }
+    let good = out.status is .Code { code: 0 }
+    // If GHC gets to say it itself, it calls that a panic.
+    if out.status is .Code { code: OUT_OF_MEMORY } || !good && out.stderr.contains("\theap overflow\n") { return .None }
+    let a = Answer.refuse("")
+    a.printed = out.stdout.clone()
+    let words = out.stderr.trim()
+    if words != "" { a.messages.push(from_root(words, file, under(s.job.root, n.file))) }
+    if !good {
+        if words == "" { a.messages.push("Error: GHC stopped while it compiled ${under(s.job.root, n.file)}.") }
+        return .Some(a)
+    }
+    if used { std.sys.Fs.rename(written, iface) catch { _ => () } }
+    let bytes = std.sys.Fs.read(iface) catch { _ => return .Some(Answer.wrong("Error: GHC didn't write $iface.")) }
+    let .Some(facts) = fhc.exact.core.IfaceFacts.of(bytes) else { return .Some(Answer.wrong("Error: $iface can't be read.")) }
+    let code = std.sys.Fs.read(object) catch { _ => return .Some(Answer.wrong("Error: GHC didn't write $object.")) }
+    let source = std.sys.Fs.read(n.file) catch { _ => [] }
+    a.ok = true
+    a.iface = digest(facts.outside)
+    a.object = digest(code)
+    a.source = digest(source)
+    // Splices also need the libraries of packages, which stay as they are.
+    a.files = [ within(u.dir, f) for f in facts.files if !f.ends_with(".dylib") ]
+    for r in s.reach[node] { if s.graph.nodes[r].unit == n.unit && !s.graph.nodes[r].boot && facts.ran.contains(s.graph.nodes[r].header.name) { a.ran.push(s.note[r].to_u32() + 1) } }
+    a.laps = "GHC ${(std.sys.Clock.wall().ns - since) / 1000} us"
+    .Some(a)
+}
+
+/// GHC's messages name a file as it was given to GHC. This has them name it as seen from the project's directory.
+fn from_root(text: str, file: str, better: str) -> str {
+    if file == better { return text.clone() }
+    let lines = [ if line.starts_with("$file:") { "$better${line[file.len()..]}" } else { line.clone() } for line in text.split("\n") ]
+    std.text.join(lines, "\n")
+}
+
+test "messages name files from the project's directory" {
+    assert from_root("src/A.hs:3:1: error: no\n  |\n3 | src/A.hs:", "src/A.hs", "lib/src/A.hs") == "lib/src/A.hs:3:1: error: no\n  |\n3 | src/A.hs:"
+}
+
+test "what a library offers, with modules of others under new names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write_atomic("/db/c-3.conf", "name: c\nid: c-3\nexposed-modules: C, D from d-4:Real.D\n")?
+        let blank = Source { id: "a-1", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: ["-hidden-module", "A.Hidden"], source_dirs: [], modules: ["A", "A.Hidden"], main: "", objects: [], inputs: [], depends: [] }
+        let b = blank.clone()
+        b.id = "b-2"
+        b.package = "b"
+        b.modules = ["B"]
+        b.depends = ["a-1", "c-3"]
+        b.options = ["-reexported-module", "A as Again", "-reexported-module", "c:D", "-reexported-module", "B as Own", "-reexported-module", "Nowhere"]
+        let job = Job {
+            units: [blank, b], others: [], types_only: false, suspects: [], force: false, headers_changed: false, jobs: 1, root: "/", state: "/s", tool_dirs: [], databases: [], report: Report { verbosity: 0 }
+            tools: Tools { ghc: "", version: "", libdir: "", cabal: "", env: [], inputs: [], found: "" }, installed: [Installed { id: "c-3", name: "c", version: "3", depends: [], conf: "/db/c-3.conf", missing: false }]
+        }
+        let got = [ std.text.join([ "${o.name}=${o.unit}:${o.module_}" for o in all ], " ") for all in job.offers() ]
+        assert got == ["A=:A", "B=:B Again=a-1:A D=d-4:Real.D Own=:B"]
+        // The headers of a package that `c` uses, and those of the project's other library.
+        std.sys.Fs.make_dir_all("/db/package.conf.d")?
+        std.sys.Fs.write_atomic("/db/package.conf.d/e-5.conf", "name: e\nid: e-5\ninclude-dirs: $${pkgroot}/e/include /usr/e\n")?
+        job.units[0].options.append_move(["-Iinclude", "-I", "-optP-Ixx"])
+        job.installed[0].depends = ["e-5", "a-1"]
+        job.installed.push(Installed { id: "e-5", name: "e", version: "5", depends: ["c-3"], conf: "/db/package.conf.d/e-5.conf", missing: false })
+        assert job.headers() == [[], ["include", "/db/e/include", "/usr/e"]]
+    }
+}

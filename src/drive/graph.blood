@@ -1,0 +1,319 @@
+namespace fhc.drive
+
+/// The modules of some units and how they depend on one another, dependencies first.
+pub struct Graph { pub nodes: Vec<Node> }
+
+pub struct Node {
+    /// Index of the unit in the list the graph was made from.
+    pub unit: u64
+    pub file: str
+    /// Stands for the file's content.
+    pub hash: str
+    /// How many bytes it has.
+    pub size: u64
+    pub header: Header
+    /// Whether it may run code while it is compiled, though its extensions don't tell (`may_run_code`).
+    pub runs: bool
+    /// Whether this is an `.hs-boot` file.
+    pub boot: bool
+    /// The nodes it imports, as indexes into `Graph.nodes`. Its own `hs-boot` file is one of them, if some module imports that.
+    pub imports: Vec<u64>
+    /// The node of that file.
+    pub twin: Option<u64>
+}
+
+/// Finds every module the units need, starting from the ones they list.
+pub fn Graph.of(sources: [Source]) -> Graph needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], read: read_ahead(sources) }
+    for u in 0..sources.len() {
+        let s = sources[u]
+        if s.main != "" { let _ = b.add_file(sources, u, "main", s.main, false)? }
+        for m in s.modules { let _ = b.add(sources, u, m, false)? }
+    }
+    b.add_twins()?
+    // Nodes were numbered as they were met; number them again in the order they were finished.
+    let place = Vec.filled(b.nodes.len(), 0u64)
+    for i in 0..b.order.len() { place[b.order[i]] = i }
+    let nodes: Vec<Node> = []
+    for old in b.order {
+        let n = b.nodes[old].clone()
+        n.imports = [place[i] for i in n.imports]
+        if n.twin is .Some(t) { n.twin = .Some(place[t]) }
+        nodes.push(move n)
+    }
+    Graph { nodes: move nodes }
+}
+
+/// What GHC says about the modules that each unit needs but doesn't list (`warnMissingHomeModules`), or nothing.
+fn Graph.unlisted(g: Graph, units: [Source]) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in 0..units.len() {
+        let names = [n.header.name.clone() for n in g.nodes if n.unit == u && n.file != units[u].main && !units[u].modules.contains(n.header.name)]
+        out.push(if names.is_empty() || !units[u].warnings().has(fhc.exact.flags.WARN_MISSING_HOME_MODULES) { "" } else { about_unlisted(units[u].id, move names) })
+    }
+    out
+}
+
+/// `DriverMissingHomeModules`, as GHC prints it.
+fn about_unlisted(unit: str, move names: Vec<str>) -> str {
+    names.sort()
+    // `sep`: on one line if they have room there.
+    let apart = if std.text.join(names, " ").len() <= 67 { " " } else { "\n        " }
+    "<no location info>: warning: [GHC-32850] [-Wmissing-home-modules]\n    These modules are needed for compilation but not listed in your .cabal file's other-modules for ‘$unit’ :\n        ${std.text.join(names, apart)}"
+}
+
+test "the message about modules that aren't listed" {
+    assert about_unlisted("a-1-inplace", ["B.C", "A"]).ends_with(" for ‘a-1-inplace’ :\n        A B.C")
+    let long = [ "Module.With.A.Long.Name$i" for i in 1..4 ]
+    assert about_unlisted("a-1-inplace", move long).ends_with(" :\n        Module.With.A.Long.Name1\n        Module.With.A.Long.Name2\n        Module.With.A.Long.Name3")
+}
+
+/// A module needs its own `hs-boot` file if some module imports that, whether it reaches that module or not.
+fn Builder.add_twins(mut b: Builder) fails { Broken } {
+    let some = false
+    for i in 0..b.nodes.len() {
+        if b.nodes[i].boot { continue }
+        let .Some(boot) = b.at.lookup("${b.nodes[i].unit} ${b.nodes[i].header.name} true") else { continue }
+        b.nodes[i].imports.push(boot)
+        b.nodes[i].twin = .Some(boot)
+        some = true
+    }
+    if !some { return }
+    b.order.clear()
+    for i in 0..b.nodes.len() { b.state[i] = 0 }
+    for i in 0..b.nodes.len() { b.visit(i)? }
+}
+
+/// Puts a node into the order after all that it imports.
+fn Builder.visit(mut b: Builder, node: u64) fails { Broken } {
+    if b.state[node] == 2 { return }
+    if b.state[node] == 1 { fail Broken { text: cycle(b.nodes[node].file, b.nodes[node].header.name) } }
+    b.state[node] = 1
+    for i in b.nodes[node].imports.clone() { b.visit(i)? }
+    b.state[node] = 2
+    b.order.push(node)
+}
+
+fn cycle(file: str, name: str) -> str { "$file: error: [GHC-92213]\n    Module graph contains a cycle through module ‘$name’" }
+
+struct Builder {
+    nodes: Vec<Node>
+    /// Node by unit and module name.
+    at: Map<str, u64>
+    /// Nodes in the order their imports were done.
+    order: Vec<u64>
+    /// 1 while a node's imports are followed, 2 when they are done.
+    state: Vec<u8>
+    /// Files that have been read already.
+    read: Map<str, Text>
+}
+
+/// What the graph needs of a source file.
+struct Text { hash: str, size: u64, runs: bool, header: Header }
+
+fn Text.of(file: str) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(file)?
+    let hash = digest(text)
+    Text { hash, size: text.len(), runs: may_run_code(text), header: header(if file.contains(".lhs") { unlit(text) } else { move text }) }
+}
+
+/// Reads the modules that the units list side by side, in the place where most are.
+fn read_ahead(sources: [Source]) -> Map<str, Text> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    for s in sources { if !s.source_dirs.is_empty() { for m in s.modules { files.push("${s.source_dirs[0]}/${m.replace(".", "/")}.hs") } } }
+    let texts = std.tasks.par_map_dynamic(files.view_of(), 4, { f => try Text.of(f) })
+    let out: Map<str, Text> = Map.new()
+    for i in 0..files.len() { if texts[i] is .Ok(t) { out.insert(files[i].clone(), t.clone()) } }
+    out
+}
+
+/// Adds a module of a unit and all it imports. Nothing if the unit has no such file.
+fn Builder.add(mut b: Builder, sources: [Source], unit: u64, name: str, boot: bool) -> Option<u64> needs { std.sys.Fs } fails { Broken } {
+    if b.at.lookup("$unit $name $boot") is .Some(i) {
+        if b.state[i] == 1 { fail Broken { text: cycle(b.nodes[i].file, name) } }
+        return .Some(i)
+    }
+    let stem = name.replace(".", "/")
+    let dirs = sources[unit].source_dirs.clone()
+    dirs.push("${sources[unit].out}/gen")
+    for dir in dirs {
+        for ending in if boot { ["hs-boot", "lhs-boot"] } else { ["hs", "lhs"] } {
+            let file = "$dir/$stem.$ending"
+            if exists(file) { return .Some(b.add_file(sources, unit, name, file, boot)?) }
+        }
+    }
+    .None
+}
+
+fn Builder.add_file(mut b: Builder, sources: [Source], unit: u64, name: str, file: str, boot: bool) -> u64 needs { std.sys.Fs } fails { Broken } {
+    let known = b.read.remove(file)
+    let Text { hash, size, runs, header: h } = if known is .Some(t) { t.clone() } else { Text.of(file) catch { _ => fail Broken { text: "$file: error: can't be read" } } }
+    let me = b.nodes.len()
+    b.at.insert("$unit $name $boot", me)
+    b.state.push(1)
+    b.nodes.push(Node { unit, file: file.clone(), hash, size, runs, header: h.clone(), boot, imports: [], twin: .None })
+    let found: Vec<u64> = []
+    for i in h.imports {
+        let own = b.add(sources, unit, i.module_name, i.boot)?
+        if own is .Some(n) {
+            found.push(n)
+            continue
+        }
+        for other in 0..sources.len() {
+            if other == unit || !sources[unit].depends.contains(sources[other].id) || !sources[other].modules.contains(i.module_name) { continue }
+            if b.add(sources, other, i.module_name, false)? is .Some(n) { found.push(n) }
+        }
+    }
+    b.nodes[me].imports = move found
+    b.state[me] = 2
+    b.order.push(me)
+    me
+}
+
+/// Keeps the code of a literate file, in place: lines that start with `>`, and those between
+/// `\begin{code}` and `\end{code}`.
+pub fn unlit(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let in_code = false
+    for line in std.text.from_utf8_lossy(text).split("\n") {
+        if line.starts_with("\\end{code}") { in_code = false }
+        if in_code { out.push_str(line) } else if line.starts_with(">") {
+            out.push(' ')
+            out.push_str(line[1..])
+        }
+        if line.starts_with("\\begin{code}") { in_code = true }
+        out.push('\n')
+    }
+    out
+}
+
+/// Hands out modules as soon as what they need is there, and those first that hold up the most work. A module needs the interfaces of what it imports. One that
+/// runs code while it is compiled also needs the object files of all that it reaches.
+pub struct Schedule {
+    ready: Vec<u64>
+    /// Whether each node runs code.
+    runs: Vec<bool>
+    /// How many imports each node still waits for.
+    waits: Vec<u64>
+    users: Vec<Vec<u64>>
+    /// Whether a node's interface is there.
+    seen: Vec<bool>
+    /// How much of the code is missing that a node reaches: 1 for its own, and 1 for each import behind which something is missing.
+    missing: Vec<u64>
+    /// How much work there is on the longest way from a node to the end, in bytes of source.
+    rank: Vec<u64>
+}
+
+/// Running code takes a module about this many times as long.
+const RUNNING: u64 = 4
+
+pub fn Graph.schedule(g: Graph, runs: Vec<bool>) -> Schedule {
+    let count = g.nodes.len()
+    let s = Schedule { ready: [], runs: runs.clone(), waits: [n.imports.len() for n in g.nodes], users: [[] for _ in 0..count], seen: Vec.filled(count, false), missing: [n.imports.len() + 1 for n in g.nodes], rank: Vec.filled(count, 0u64) }
+    for i in 0..count {
+        for d in g.nodes[i].imports { s.users[d].push(i) }
+        if s.waits[i] == 0 { s.ready.push(i) }
+    }
+    // Whoever imports a node comes after it.
+    for k in 0..count {
+        let i = count - 1 - k
+        let behind = 0u64
+        for u in s.users[i] { behind = std.num.max(behind, s.rank[u]) }
+        s.rank[i] = behind + (g.nodes[i].size + 1) * (if runs[i] { RUNNING } else { 1 })
+    }
+    s
+}
+
+/// A module that can be compiled now. Nothing means all are done, or the rest wait for ones in progress.
+pub fn Schedule.next(mut s: Schedule) -> Option<u64> {
+    let ready = std.mem.take(mut s.ready)
+    let node = s.foremost(mut ready)
+    s.ready = move ready
+    node
+}
+
+/// Takes the node out of `among` that holds up the most work.
+fn Schedule.foremost(s: Schedule, mut among: Vec<u64>) -> Option<u64> {
+    if among.is_empty() { return .None }
+    let best = 0u64
+    for i in 1..among.len() { if s.rank[among[i]] > s.rank[among[best]] { best = i } }
+    let node = among.remove(best) catch { NotFound => { return .None } }
+    .Some(node)
+}
+
+/// Notes that a module's interface is there.
+pub fn Schedule.see(mut s: Schedule, node: u64) {
+    if s.seen[node] { return }
+    s.seen[node] = true
+    for u in s.users[node].clone() { if !s.runs[u] { s.release(u) } }
+}
+
+/// Notes that a module is done.
+pub fn Schedule.finish(mut s: Schedule, node: u64) {
+    s.see(node)
+    let next: Vec<u64> = [node]
+    while next.try_pop() is .Some(n) {
+        s.missing[n] -= 1
+        if s.missing[n] > 0 { continue }
+        for u in s.users[n].clone() {
+            if s.runs[u] { s.release(u) }
+            next.push(u)
+        }
+    }
+}
+
+priv fn Schedule.release(mut s: Schedule, node: u64) {
+    s.waits[node] -= 1
+    if s.waits[node] == 0 { s.ready.push(node) }
+}
+
+test "modules come after what they import" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (file, text) in [("/a/A.hs", "module A where\nimport B\nimport Data.List\n"), ("/a/B.hs", "module B where\nimport {-# SOURCE #-} A\n"), ("/a/A.hs-boot", "module A where\n"), ("/m/Main.hs", "import A\nmain = x\n")] {
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            std.sys.Fs.write_atomic(file, text)?
+        }
+        let library = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["A", "B"], main: "", objects: [], inputs: [], depends: [] }
+        let program = Source { id: "m", package: "m", version: "1", component: "exe:m", dir: "/m", out: "/o/m", options: [], source_dirs: ["/m"], modules: [], main: "/m/Main.hs", objects: [], inputs: [], depends: ["a"] }
+        let g = Graph.of([library, program])?
+        assert [n.file.clone() for n in g.nodes] == ["/a/A.hs-boot", "/a/B.hs", "/a/A.hs", "/m/Main.hs"]
+        assert g.nodes[3].imports == [2] && g.nodes[2].imports == [1, 0] && g.nodes[2].twin == .Some(0) && g.nodes[1].twin == .None
+        let s = g.schedule([false, false, false, false])
+        assert s.next() == .Some(0)
+        assert s.next() == .None
+        s.finish(0)
+        assert s.next() == .Some(1)
+        s.see(1)
+        assert s.next() == .Some(2)
+    }
+}
+
+test "a module that runs code waits for the code of all that it reaches, and the longest way comes first" {
+    let blank = Node { unit: 0, file: "", hash: "", size: 10, header: Header { name: "", extensions: [], options: [], imports: [] }, runs: false, boot: false, imports: [], twin: .None }
+    // 1 and 2 import 0, 3 imports 1 and runs code, 4 imports 2.
+    let g = Graph { nodes: [] }
+    for imports in [Vec.new<u64>(), [0], [0], [1], [2]] {
+        let n = blank.clone()
+        n.imports = imports.clone()
+        g.nodes.push(move n)
+    }
+    let s = g.schedule([false, false, false, true, false])
+    assert s.next() == .Some(0)
+    s.see(0)
+    assert s.next() == .Some(1) && s.next() == .Some(2) && s.next() == .None
+    s.finish(1)
+    // The code of 0 isn't there yet.
+    assert s.next() == .None
+    s.see(2)
+    assert s.next() == .Some(4) && s.next() == .None
+    s.finish(0)
+    assert s.next() == .Some(3)
+    s.finish(2)
+    s.finish(3)
+    s.finish(4)
+    assert s.next() == .None
+}
+
+test "literate code" {
+    assert unlit("Words\n> x = 1\n\\begin{code}\ny = 2\n\\end{code}\n") == std.bytes.of_str("\n  x = 1\n\ny = 2\n\n\n")
+}

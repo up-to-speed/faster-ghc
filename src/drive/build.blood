@@ -1,0 +1,302 @@
+namespace fhc.drive
+
+/// What the last successful build of a unit was made from.
+@derive(std.Json)
+struct Built {
+    unit: str
+    /// Stands for the plan and the options it was built with.
+    how: str
+    files: Vec<Stamp>
+    /// The object files a program that uses this unit must link.
+    objects: Vec<str>
+}
+
+/// One invocation at work.
+pub struct Build {
+    pub project: Project
+    pub request: Request
+    pub plan: Plan
+    pub setup: Setup
+    pub report: Report
+}
+
+/// Brings `wanted` up to date, given as indexes into the plan's units, with everything they need.
+/// False if something doesn't compile; that has been reported then.
+pub fn Build.run(mut b: Build, wanted: Vec<u64>) -> bool needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    // Libraries of packages that are built for this. A program that starts afterwards needs all of them.
+    let unseen = b.unseen_libraries()
+    let starts = b.request.verb == .Run || b.request.verb == .Test || b.request.verb == .Bench
+    defer fhc.cabal.end_examination(unseen, starts)
+    let needed = b.plan.closure(wanted)
+    if b.fetch_missing(needed)? { needed = b.plan.closure(wanted) }
+    let types_only = b.request.verb == .Check
+    let how = b.fingerprint()
+    let known = b.setup.built("built")
+    let also: Vec<Built> = if types_only { b.setup.built("checked") } else { [] }
+
+    // What has to be built, and why.
+    let reasons: Vec<str> = []
+    let stale = Set.new<str>()
+    let headers_changed = false
+    for i in needed {
+        let u = b.plan.units[i]
+        let why = b.reason(u, known, how)
+        if types_only && why != "" {
+            let other = b.reason(u, also, how)
+            if other.len() < why.len() || other == "" { why = move other }
+        }
+        if why != "" && !(why.contains(".hs changed") || why.contains(".lhs changed")) { headers_changed = true }
+        if why == "" { for d in u.depends { if stale.contains(d) { why = "dependency rebuilt" } } }
+        if b.request.force && why == "" { why = "recompilation forced" }
+        if why == "" { continue }
+        stale.insert(u.id.clone())
+        reasons.push(" - ${u.package.name}-${u.package.version} (${u.about.name}) ($why)")
+    }
+    let programs: Vec<u64> = []
+    if !types_only { for i in needed { if b.plan.units[i].about.kind != "library" { programs.push(i) } } }
+    let unlinked = false
+    for i in programs { unlinked = unlinked || !b.setup.is_linked(b.plan.units[i]) }
+    if reasons.is_empty() && !unlinked {
+        if b.request.verb == .Build || types_only { b.report.say("Up to date") }
+        return true
+    }
+
+    if known.is_empty() { b.expect_splices(needed) }
+    b.report.say("Build profile: -w ghc-${b.plan.tools.version} -O${b.setup.optimize}")
+    if !reasons.is_empty() {
+        b.report.say("In order, the following will be ${if types_only { "checked" } else { "built" }}:")
+        for line in reasons { b.report.say(line) }
+    }
+    let started = std.sys.Clock.wall().ns
+    let sources: Vec<Source> = []
+    let others: Vec<Source> = []
+    let tool_dirs: Vec<str> = []
+    for i in 0..b.plan.units.len() {
+        let u = b.plan.units[i]
+        let is_needed = needed.contains(i)
+        for d in u.tool_dirs { if !tool_dirs.contains(d) { tool_dirs.push(d.clone()) } }
+        if is_needed { sources.push(b.setup.prepare(b.plan, u, b.report)?) } else if u.about.buildable && b.plan.missing_for(i).is_empty() {
+            // Not needed now, so a problem with it can wait until it is.
+            let ready: Option<Source> = try { .Some(b.setup.prepare(b.plan, u, Report { verbosity: 0 })?) } catch { _ => .None }
+            if ready is .Some(s) { others.push(s) }
+        }
+    }
+    let job = Job {
+        units: move sources, others: move others, types_only, suspects: [], force: b.request.force, headers_changed, jobs: b.jobs(),
+        root: b.project.root.clone(), state: b.project.state.clone(), tools: b.plan.tools.clone(), tool_dirs: move tool_dirs,
+        installed: b.plan.installed.clone(), databases: b.plan.databases(), report: b.report,
+    }
+    b.report.lap("prepared", started)
+    let compiling = std.sys.Clock.wall().ns
+    let outcome = job.compile()?
+    b.report.lap("compiled", compiling)
+    if !outcome.ok {
+        b.blame(job.units, outcome.errors)
+        return false
+    }
+    let fresh = b.setup.record(job.units, outcome, how, started, if types_only { also } else { known })
+    if types_only {
+        put("${b.setup.out}/checked.json", std.json.encode(fresh))?
+        return true
+    }
+    let to_link: Vec<Program> = []
+    for i in programs {
+        let u = b.plan.units[i]
+        let objects: Vec<str> = []
+        for r in b.plan.reach(u.id).units {
+            for f in fresh { if f.unit == b.plan.units[r].id { for o in f.objects { objects.push(o.clone()) } } }
+        }
+        to_link.push(Program { unit: u.clone(), objects: move objects, to: b.setup.program(u) })
+    }
+    let linking = std.sys.Clock.wall().ns
+    b.setup.link(b.plan, to_link, b.report)?
+    b.report.lap("linked", linking)
+    put("${b.setup.out}/built.json", std.json.encode(fresh))?
+    true
+}
+
+/// Starts the server for splices before anything is compiled, for the first build of units that seem to have some. Later builds know the libraries that it needs
+/// (`Splicer.expect`).
+fn Build.expect_splices(b: Build, needed: Vec<u64>) needs { Machine } {
+    if why_not_own(b.plan.tools) != "" { return }
+    let packages: Vec<str> = []
+    for i in needed {
+        let u = b.plan.units[i]
+        if u.seems_to_run_code() { for d in u.depends { if !packages.contains(d) { packages.push(d.clone()) } } }
+    }
+    if packages.is_empty() { return }
+    let splicer = Splicer { tools: b.plan.tools.clone(), root: b.project.root.clone(), state: b.project.state.clone() }
+    SplicesAhead { splices: SpliceOrder { confs: [p.conf.clone() for p in b.plan.installed if p.conf != ""], splicer: move splicer }, packages: move packages }.start()
+}
+
+/// Whether some module of a unit seems to have splices, before the unit is prepared.
+fn Unit.seems_to_run_code(u: Unit) -> bool needs { std.sys.Fs } {
+    let dirs = [within(u.package.dir, d) for d in u.about.source_dirs]
+    if dirs.is_empty() { dirs.push(u.package.dir.clone()) }
+    for list in [u.about.exposed.view_of(), u.about.other_modules.view_of()] { for m in list { for dir in dirs {
+        let text = std.sys.Fs.read("$dir/${m.replace(".", "/")}.hs") catch { _ => continue }
+        if can_have_splices([ "-X$e" for e in u.about.extensions ], text) { return true }
+        break
+    } } }
+    false
+}
+
+/// Where a program's executable goes.
+pub fn Setup.program(s: Setup, u: Unit) -> str { "${s.out}/${u.id}/bin/${u.name()}" }
+
+/// The units reachable from `wanted`, with the programs they run while they build, in plan order.
+pub fn Plan.closure(p: Plan, wanted: Vec<u64>) -> Vec<u64> {
+    let seen = Vec.filled(p.units.len(), false)
+    let queue = wanted.clone()
+    loop {
+        let i = queue.pop() catch { NotFound => break }
+        if seen[i] { continue }
+        seen[i] = true
+        for list in [p.units[i].depends.view_of(), p.units[i].local_tools.view_of()] {
+            for d in list { if p.unit(d) is .Some(j) { queue.push(j) } }
+        }
+    }
+    [i for i in 0..p.units.len() if seen[i]]
+}
+
+/// The packages a unit needs that cabal hasn't built yet.
+fn Plan.missing_for(p: Plan, unit: u64) -> Vec<str> {
+    [ "${p.installed[j].name}-${p.installed[j].version}" for j in p.reach(p.units[unit].id).installed if p.installed[j].missing ]
+}
+
+/// The packages that these units need and that aren't built yet.
+fn Plan.missing_for_all(p: Plan, units: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in units { for name in p.missing_for(i) { if !out.contains(name) { out.push(name.clone()) } } }
+    out
+}
+
+/// Builds the packages that these units need and no store has. True if there were any.
+fn Build.fetch_missing(mut b: Build, needed: Vec<u64>) -> bool needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let missing = b.plan.missing_for_all(needed)
+    if missing.is_empty() { return false }
+    let file = "${b.project.state}/plan.json"
+    if b.plan.own != "" {
+        b.build_packages(needed)?
+        b.plan.look_again()
+        if b.plan.missing_for_all(needed).is_empty() {
+            put(file, std.json.encode(b.plan))?
+            return true
+        }
+        // The packages to choose from have changed since the plan was made.
+        std.sys.Fs.remove(file) catch { _ => () }
+        b.plan = Plan.load(b.project, b.request)?
+        missing = b.plan.missing_for_all(needed)
+        if missing.is_empty() { return true }
+    }
+    if b.plan.tools.cabal == "" { fail Broken { text: "Error: no cabal was found on the PATH. fhc needs it to build ${std.text.join(missing, ", ")}." } }
+    adopt_sources(b.project, b.report)
+    b.report.say("Building ${missing.len()} packages this project depends on, with cabal: ${std.text.join(missing, ", ")}")
+    let words: Vec<str> = ["build", "all", "--only-dependencies", "--enable-tests"]
+    if b.report.verbosity == 0 { words.push("-v0") }
+    let c = b.project.cabal_command(b.request, b.plan.tools, words)
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let out = std.sys.Process.run_status(c)?
+    if !(out.status is .Code { code: 0 }) { fail Broken { text: "" } }
+    std.sys.Fs.remove(file) catch { _ => () }
+    b.plan = Plan.load(b.project, b.request)?
+    true
+}
+
+/// Stands for everything but the source files that decides what a unit compiles to.
+fn Build.fingerprint(b: Build) -> str needs { Machine } {
+    let parts: Vec<str> = [this_fhc(), std.sys.Env.var("FHC_COMPILER") ?? "", b.plan.key.clone(), std.text.join(b.request.ghc_options, "\n")]
+    for s in b.plan.inputs { parts.push(s.hash.clone()) }
+    digest(std.text.join(parts, "\n"))
+}
+
+/// Stands for this fhc. Another one may compile in another way.
+fn this_fhc() -> str needs { std.sys.Fs, std.sys.Process } {
+    let path = std.sys.Process.self_path() ?? ""
+    "$VERSION ${if look(path) is .Some(s) { "${s.modified.ns} ${s.len}" } else { path.clone() }}"
+}
+
+/// What was asked for, or three quarters of the processors: GHC gains nothing from more than twelve.
+fn Build.jobs(b: Build) -> u64 needs { Machine } {
+    if b.request.jobs > 0 { return std.num.min(b.request.jobs, 64) }
+    let all = std.tasks.Tasks.width()
+    std.num.max(std.num.min(all, 8), std.num.min(all * 3 / 4, 12))
+}
+
+fn Setup.built(s: Setup, name: str) -> Vec<Built> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${s.out}/$name.json") catch { _ => { return [] } }
+    let list: Vec<Built> = std.json.decode(text) catch { _ => { return [] } }
+    list
+}
+
+/// Why a unit isn't up to date; empty if it is.
+fn Build.reason(b: Build, u: Unit, known: Vec<Built>, how: str) -> str needs { std.sys.Fs } {
+    for k in known {
+        if k.unit != u.id { continue }
+        if k.how != how { return "configuration changed" }
+        for file in k.files {
+            let s = file.clone()
+            if !s.holds() { return "file ${b.setup.under_root(s.path)} changed" }
+        }
+        return ""
+    }
+    "first run"
+}
+
+/// Notes what each unit was made from, and keeps what is known about the units not built now.
+fn Setup.record(s: Setup, units: Vec<Source>, o: Outcome, how: str, started: i64, before: Vec<Built>) -> Vec<Built> needs { std.sys.Fs } {
+    let out: Vec<Built> = []
+    for u in units {
+        let files: Vec<Stamp> = []
+        let done = Set.new<str>()
+        let objects = u.objects.clone()
+        for m in o.modules { if m.unit == u.id { objects.push(m.object.clone()) } }
+        let paths = u.inputs.clone()
+        for m in o.modules { if m.unit == u.id { paths.push(m.source.clone()) } }
+        for f in o.files { if f.unit == u.id { paths.push(within(u.dir, f.path)) } }
+        for path in paths {
+            if !done.insert(path.clone()) || path.starts_with("${u.out}/") { continue }
+            let stamp = Stamp.take(path)
+            // Edited while GHC was at work: what it saw is unknown.
+            if stamp.time >= started { stamp.hash = "unknown" }
+            if stamp.time >= started { stamp.time = 0 }
+            files.push(move stamp)
+        }
+        out.push(Built { unit: u.id.clone(), how: how.clone(), files: move files, objects: move objects })
+    }
+    for k in before {
+        let again = false
+        for u in units { again = again || u.id == k.unit }
+        if !again { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Cabal's closing words after a failure: which components it was.
+fn Build.blame(b: Build, units: Vec<Source>, errors: Vec<str>) needs { std.sys.Stdio } {
+    let names: Vec<str> = []
+    for e in errors {
+        let file = within(b.project.root, e)
+        let name = ""
+        let closest: u64 = 0
+        for s in units {
+            let dirs = s.source_dirs.clone()
+            dirs.push(s.out.clone())
+            for d in dirs {
+                if d.len() <= closest || !file.starts_with("$d/") { continue }
+                closest = d.len()
+                if b.plan.unit(s.id) is .Some(i) { name = b.plan.units[i].full_name() }
+            }
+        }
+        if name != "" && !names.contains(name) { names.push(move name) }
+    }
+    if names.is_empty() { names.push(b.plan.units[b.plan.units.len() - 1].full_name()) }
+    complain("\nError: [Cabal-7125]\nFailed to build ${std.text.join(names, " and ")}.")
+}
+
+/// `shapes-0.2.1` for a main library, otherwise `test:shapes-test from shapes-0.2.1`.
+pub fn Unit.full_name(u: Unit) -> str {
+    let package = "${u.package.name}-${u.package.version}"
+    if u.about.name == "lib" { package } else { "${u.about.name} from $package" }
+}

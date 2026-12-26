@@ -1,0 +1,144 @@
+namespace fhc.drive
+
+/// What fhc's own compiler knows about the packages a project uses. Projects with the same packages share it.
+@derive(std.Json)
+struct Packages {
+    /// Stands for these packages in these versions.
+    key: str
+    /// All they declare, in the format of docs/interfaces.md.
+    database: str
+    /// A line for each shared library: what its symbols start with, and where it is.
+    libraries: str
+}
+
+/// How many projects' packages to keep, 30 MB each.
+const MAX_PACKAGES: u64 = 8
+
+/// Increase this when `library_list` changes.
+const LIBRARIES: str = "libraries 2"
+
+/// Where to find what the fast compiler knows about the installed packages, once `make_packages` has been called.
+fn Job.packages(job: Job) -> Packages needs { Machine } fails { Broken, std.sys.IoError } {
+    let exporter = helper_program(job.tools, "Export")?.path
+    let key = digest("${std.text.join(job.installed_ids(), "\n")}\n${std.text.join(job.databases, "\n")}\n$exporter\n${fhc.db.VERSION}\n$LIBRARIES")
+    let dir = "${cache_dir()}/packages/$key"
+    Packages { key, database: "$dir/packages.fdb", libraries: "$dir/libraries" }
+}
+
+fn Job.installed_ids(job: Job) -> Vec<str> {
+    let ids = [ p.id.clone() for p in job.installed if p.conf != "" ]
+    ids.sort()
+    ids
+}
+
+/// Reads the interfaces of the installed packages with a program that uses GHC, unless that has been done before.
+fn Job.make_packages(job: Job, made: Packages) needs { Machine } fails { Broken, std.sys.IoError } {
+    let key = made.key.clone()
+    let dir = "${cache_dir()}/packages"
+    if exists(made.libraries) {
+        // Its time tells when it was last used.
+        std.sys.Fs.write_atomic("$dir/$key/used", "") catch { _ => () }
+        return
+    }
+    let exporter = helper(job.tools, "Export")?
+    let ids = job.installed_ids()
+    let since = std.sys.Clock.wall().ns
+    let maker = "$exporter ${fhc.db.VERSION} ${job.tools.libdir}"
+    let earlier = Earlier.closest(dir, maker, ids)
+    let fresh = ids.len() - earlier.common
+    job.report.say("Reading the interfaces of $fresh packages")
+    let mine = "$dir/$key.${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(mine)?
+    let words: Vec<str> = ["--libdir", job.tools.libdir.clone(), "--out", "$mine/raw"]
+    for d in job.databases { words.append_move(["--package-db", d.clone()]) }
+    for id in ids { words.append_move(["--unit", id.clone()]) }
+    words.push("+RTS")
+    words.append_move(runtime_options(memory_limit() / 2, 8, 64))
+    let c = std.sys.command(exporter)
+    c.env = .Some(job.tools.environment([]))
+    if earlier.dir != "" { c.args = ["--onto", "${earlier.dir}/packages.fdb"] }
+    c.args.append_cloned(words)
+    let out = std.sys.Process.run_status(c)?
+    if !(out.status is .Code { code: 0 }) && earlier.dir != "" {
+        job.report.detail("the packages read earlier are of no use: ${out.stderr.trim()}")
+        earlier.units = []
+        c.args = move words
+        out = std.sys.Process.run_status(c)?
+    }
+    if !(out.status is .Code { code: 0 }) {
+        std.sys.Fs.remove_tree(mine) catch { _ => () }
+        fail Broken { text: "the interfaces of its packages can't be read: ${out.stderr.trim()}" }
+    }
+    for id in earlier.units { if !ids.contains(id) { ids.push(id.clone()) } }
+    std.sys.Fs.write_atomic("$mine/units", "$maker\n${std.text.join(ids, "\n")}")?
+    let raw = std.sys.Fs.read("$mine/raw")?
+    let database = fhc.db.build_index(fhc.db.Iface { bytes: raw.view_of() }, true)
+    std.sys.Fs.write_atomic("$mine/packages.fdb", database)?
+    std.sys.Fs.remove("$mine/raw") catch { _ => () }
+    std.sys.Fs.write_atomic("$mine/libraries", job.library_list(fhc.db.Iface { bytes: database.view_of() })?)?
+    std.sys.Fs.write_atomic("$mine/used", "")?
+    std.sys.Fs.rename(mine, "$dir/$key") catch { _ => std.sys.Fs.remove_tree(mine)? }
+    drop_oldest(dir, MAX_PACKAGES)
+    job.report.lap("interfaces read", since)
+}
+
+/// A database that another one can start from. `dir` is empty if there is none.
+struct Earlier { dir: str = "", units: Vec<str> = [], common: u64 = 0 }
+
+/// The database in `dir` that has most of these units. It may have others too, which nobody notices, but not too many of them.
+fn Earlier.closest(dir: str, maker: str, ids: Vec<str>) -> Earlier needs { std.sys.Fs } {
+    let best = Earlier {}
+    let wanted: Set<str> = Set.new()
+    for id in ids { wanted.insert(id.clone()) }
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        let text = std.sys.Fs.read_text("$dir/${e.name}/units") catch { _ => { continue } }
+        let lines = std.text.lines(text)
+        if lines.is_empty() || lines[0] != maker { continue }
+        let units: Vec<str> = [lines[i].clone() for i in 1..lines.len()]
+        let common: u64 = 0
+        for u in units { if wanted.contains(u) { common += 1 } }
+        if common > best.common && 4 * (units.len() - common) <= units.len() { best = Earlier { dir: "$dir/${e.name}", units: move units, common } }
+    }
+    best
+}
+
+/// The shared libraries that splices may need.
+fn Job.library_list(job: Job, deps: fhc.db.Iface) -> str needs { Machine } fails { Broken } {
+    let out = ""
+    for p in job.installed {
+        if p.conf == "" || p.name == "rts" { continue }
+        let c = Conf.read(p.conf)
+        c.check()?
+        for x in c.haskell {
+            for dir in if c.dynamic_dirs.is_empty() { c.dirs } else { c.dynamic_dirs } {
+                let file = "$dir/lib$x-ghc${job.tools.version}.${if std.os.target() is .MacOs { "dylib" } else { "so" }}"
+                if exists(file) {
+                    // `base` for a package that GHC knows by name, and otherwise its id.
+                    let name = deps.str_of(deps.unit(deps.find_unit(std.bytes.of_str(p.id))).wired)
+                    out.push("${symbol_prefix(std.text.from_utf8_lossy(name))} $file\n")
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the symbols of a unit start with.
+fn symbol_prefix(unit: str) -> str {
+    let out = std.bytes.Bytes.new()
+    fhc.db.zencode(std.bytes.of_str(unit), mut out)
+    out.push_byte('_')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Keeps those directories in `dir` that were used last, by the time of the file `used` in them.
+fn drop_oldest(dir: str, keep: u64) needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        let used = std.sys.Fs.stat("$dir/${e.name}/used") catch { _ => { continue } }
+        all.push((used.modified.ns, "$dir/${e.name}"))
+    }
+    all.sort_by({ a, b => b.0.cmp(a.0) })
+    for i in keep..std.num.max(all.len(), keep) { std.sys.Fs.remove_tree(all[i].1) catch { _ => () } }
+}

@@ -1,0 +1,246 @@
+namespace fhc.drive
+
+/// Where one build keeps its results and how it compiles. Each optimization level has its own
+/// directory, so switching between levels doesn't undo work.
+pub struct Setup {
+    pub root: str
+    pub state: str
+    /// `STATE/o0`
+    pub out: str
+    pub optimize: u64
+    pub ghc_options: Vec<str>
+    pub extras: Vec<Extras>
+}
+
+pub fn Setup.of(p: Project, r: Request) -> Setup {
+    let extras: Vec<Extras> = []
+    for e in p.extras {
+        extras.push(Extras { package: e.package.clone(), ghc_options: e.ghc_options.clone(), include_dirs: e.include_dirs.clone(), lib_dirs: e.lib_dirs.clone() })
+    }
+    Setup {
+        root: p.root.clone(), state: p.state.clone(), out: "${p.state}/o${r.optimize}", optimize: r.optimize,
+        ghc_options: r.ghc_options.clone(), extras: move extras,
+    }
+}
+
+/// A unit whose generated sources exist, described for a back end.
+@derive(std.Json)
+pub struct Source {
+    pub id: str
+    /// Its package, and which component of it this is: `lib`, `lib:extras`, `exe:app`.
+    pub package: str
+    pub version: str
+    pub component: str
+    /// The package's directory, where Template Haskell code expects to run.
+    pub dir: str
+    /// Where to put interfaces and object files.
+    pub out: str
+    /// GHC's options, in GHC's own notation. The last one wins.
+    pub options: Vec<str>
+    /// Directories to look for modules in.
+    pub source_dirs: Vec<str>
+    /// The modules to build. Others they import from `source_dirs` are built too.
+    pub modules: Vec<str>
+    /// The main module's file, for a program.
+    pub main: str
+    /// Object files that belong to the unit but aren't Haskell.
+    pub objects: Vec<str>
+    /// Files read to get here: C sources, headers, grammars.
+    pub inputs: Vec<str>
+    pub depends: Vec<str>
+}
+
+/// Which warnings its options ask for.
+fn Source.warnings(s: Source) -> fhc.exact.flags.Warnings {
+    let f = fhc.exact.flags.Flags.new()
+    f.add(exact_options(s.options))
+    f.warnings.clone()
+}
+
+/// Generates what a unit needs before GHC can see it, and collects its options.
+pub fn Setup.prepare(s: Setup, plan: Plan, u: Unit, r: Report) -> Source needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let c = u.about
+    let dir = u.package.dir
+    let out = "${s.out}/${u.id}"
+    let gen = "$out/gen"
+    std.sys.Fs.make_dir_all(gen)?
+    if !c.signatures.is_empty() || !c.mixins.is_empty() { fail Unsupported { why: "${u.package.name} uses Backpack" } }
+    if c.unsupported != "" { fail Unsupported { why: "${u.name()} is ${c.unsupported}" } }
+    let paths = "Paths_${u.package.name.replace("-", "_")}"
+    let about = "PackageInfo_${u.package.name.replace("-", "_")}"
+    let modules: Vec<str> = []
+    for list in [c.exposed.view_of(), c.other_modules.view_of()] {
+        for m in list { if !c.virtual_modules.contains(m) && !modules.contains(m) { modules.push(m.clone()) } }
+    }
+    if modules.contains(paths) { put("$gen/$paths.hs", paths_module(paths, u.package, s))? }
+    if modules.contains(about) { put("$gen/$about.hs", package_info_module(about, u.package))? }
+    put("$gen/cabal_macros.h", macros(plan, u))?
+
+    let source_dirs: Vec<str> = []
+    for d in c.source_dirs { source_dirs.push(within(dir, d)) }
+    if source_dirs.is_empty() { source_dirs.push(dir.clone()) }
+    let extra = s.extras_of(u.package.name)
+    let include_dirs = s.include_dirs(u)
+    let tool = s.preprocess(plan, u)
+    for m in modules {
+        if m == paths || m == about { continue }
+        tool.find(source_dirs, m.replace(".", "/"), r)?
+    }
+    let main = ""
+    let haskell_main = c.main_is.ends_with(".hs") || c.main_is.ends_with(".lhs")
+    if c.main_is != "" && haskell_main {
+        main = tool.find(source_dirs, c.main_is[0..c.main_is.len() - (if c.main_is.ends_with(".lhs") { 4 } else { 3 })], r)?
+        if main == "" { fail Broken { text: "Error: [Cabal-3678]\ncan't find source for ${c.main_is} in ${std.text.join(c.source_dirs, ", ")} (${u.package.name} ${u.name()})" } }
+    }
+
+    let options: Vec<str> = ["-this-unit-id", u.id.clone(), "-this-package-name", u.package.name.clone(), "-hide-all-packages", "-package-env", "-", "-no-user-package-db"]
+    for d in plan.databases() { options.append_move(["-package-db", d.clone()]) }
+    options.push("-i")
+    for d in source_dirs { options.push("-i$d") }
+    options.push("-i$gen")
+    for flag in ["-odir", "-hidir", "-stubdir", "-dumpdir"] { options.append_move([flag.clone(), out.clone()]) }
+    for d in include_dirs { options.push("-I$d") }
+    for o in c.cpp_options { options.push("-optP$o") }
+    options.append_move(["-optP-include", "-optP$gen/cabal_macros.h"])
+    options.push("-X${if c.language == "" { "Haskell98" } else { c.language.clone() }}")
+    for e in c.extensions { options.push("-X$e") }
+    for d in u.depends { options.append_move(["-package-id", d.clone()]) }
+    options.append_move(["-fbuilding-cabal-package", "-Wmissing-home-modules"])
+    options.append_move(plan.tools.assembler())
+    for list in [c.ghc_options.view_of(), extra.ghc_options.view_of(), s.ghc_options.view_of()] {
+        options.append_move(for_ghc(list, s.optimize)?)
+    }
+    options.push("-O${s.optimize}")
+    if c.kind == "library" {
+        for m in c.other_modules { options.append_move(["-hidden-module", m.clone()]) }
+        for m in c.reexported { options.append_move(["-reexported-module", m.clone()]) }
+    }
+
+    let objects: Vec<str> = []
+    let foreign: Vec<str> = []
+    for list in [c.c_sources.view_of(), c.cxx_sources.view_of(), c.asm_sources.view_of(), c.cmm_sources.view_of()] {
+        for f in list { foreign.push(f.clone()) }
+    }
+    if c.main_is != "" && !haskell_main { foreign.push(c.main_is.clone()) }
+    for f in foreign { objects.push(tool.compile_foreign(f, r)?) }
+    let inputs = std.mem.take(mut tool.inputs)
+    Source {
+        id: u.id.clone(), package: u.package.name.clone(), version: u.package.version.clone(), component: c.name.clone(), dir: dir.clone(), out: move out, options: move options, source_dirs: move source_dirs,
+        modules: move modules, main: move main, objects: move objects, inputs: move inputs, depends: u.depends.clone(),
+    }
+}
+
+/// Where a unit has C headers: generated ones, its own, and those that the project files add.
+fn Setup.include_dirs(s: Setup, u: Unit) -> Vec<str> {
+    let dirs: Vec<str> = ["${s.out}/${u.id}/gen"]
+    for d in u.about.include_dirs { dirs.push(within(u.package.dir, d)) }
+    dirs.append_cloned(s.extras_of(u.package.name).include_dirs)
+    dirs
+}
+
+fn Setup.preprocess(s: Setup, plan: Plan, u: Unit) -> Preprocess needs { std.sys.Fs } {
+    let used = plan.reach(u.id)
+    let dirs: Vec<str> = []
+    // The unit itself is the first.
+    for i in used.units { dirs.append_move(s.include_dirs(plan.units[i])) }
+    let packages: Vec<str> = []
+    for d in plan.databases() { packages.append_move(["-package-db", d.clone()]) }
+    for d in u.depends { if plan.unit(d).is_none() { packages.append_move(["-package-id", d.clone()]) } }
+    Preprocess {
+        plan: plan.tools.clone(), unit: u.clone(), gen: "${s.out}/${u.id}/gen", headers: headers_in(dirs), include_dirs: move dirs, packages: move packages,
+        confs: [ plan.installed[i].conf.clone() for i in used.installed if plan.installed[i].conf != "" ], inputs: [],
+    }
+}
+
+/// What the project files add for a package: settings for all packages, for local ones, and for it.
+pub fn Setup.extras_of(s: Setup, package: str) -> Extras {
+    let all = Extras { package: package.clone(), ghc_options: [], include_dirs: [], lib_dirs: [] }
+    for name in ["*", "", package.clone()] {
+        for e in s.extras {
+            if e.package != name { continue }
+            all.ghc_options.append_move(e.ghc_options.clone())
+            all.include_dirs.append_move(e.include_dirs.clone())
+            all.lib_dirs.append_move(e.lib_dirs.clone())
+        }
+    }
+    all
+}
+
+/// Drops options that only matter to a GHC run by hand, or that would only slow this build down.
+pub fn for_ghc(options: [str], optimize: u64) -> Vec<str> fails { Unsupported } {
+    let out: Vec<str> = []
+    let in_rts = false
+    for o in options {
+        if o == "+RTS" { in_rts = true }
+        let skip = in_rts || o == "" || o == "-j" || (o.starts_with("-j") && o.byte(2) <= '9') || o == "-dynamic-too" || o == "-static"
+        if o == "-RTS" { in_rts = false }
+        if o == "-prof" || o == "-fhpc" { fail Unsupported { why: "the project asks for $o" } }
+        if skip || (optimize == 0 && is_optimization(o)) { continue }
+        out.push(o.clone())
+    }
+    out
+}
+
+/// Whether an option asks GHC to spend time on faster code.
+pub fn is_optimization(o: str) -> bool {
+    if is_one_of(o, ["-O", "-O1", "-O2", "-O3", "-fllvm", "-split-sections", "-fexpose-all-unfoldings", "-fstatic-argument-transformation", "-funbox-strict-fields"]) { return true }
+    for start in ["-fspec", "-flate-", "-funfolding-", "-fworker-wrapper"] { if o.starts_with(start) { return true } }
+    false
+}
+
+// ---- Generated modules ----
+
+/// Cabal's `Paths_*` module. Data files are found where they are in the source tree, so a program
+/// works no matter how it's started.
+fn paths_module(name: str, p: PackageInfo, s: Setup) -> str {
+    let variable = "${p.name.replace("-", "_")}_"
+    let data = within(p.dir, p.data_dir)
+    let dirs = ""
+    for (get, part, place) in [("getBinDir", "bindir", "${s.out}/bin"), ("getLibDir", "libdir", "${s.out}/lib"), ("getDynLibDir", "dynlibdir", "${s.out}/lib"), ("getDataDir", "datadir", data), ("getLibexecDir", "libexecdir", "${s.out}/libexec"), ("getSysconfDir", "sysconfdir", "${s.out}/etc")] {
+        dirs.push("\n$get :: IO FilePath\n$get = fromMaybe ${haskell_string(place)} <$$> lookupEnv ${haskell_string("$variable$part")}\n")
+    }
+    "{-# LANGUAGE NoRebindableSyntax #-}\n{-# OPTIONS_GHC -w #-}\nmodule $name (version, getBinDir, getLibDir, getDynLibDir, getDataDir, getLibexecDir, getDataFileName, getSysconfDir) where\n\nimport Data.Functor ((<$$>))\nimport Data.Maybe (fromMaybe)\nimport Data.Version (Version (..))\nimport System.Environment (lookupEnv)\nimport Prelude\n\nversion :: Version\nversion = Version [${p.version.replace(".", ", ")}] []\n$dirs\ngetDataFileName :: FilePath -> IO FilePath\ngetDataFileName name = (\\dir -> dir ++ \"/\" ++ name) <$$> getDataDir\n"
+}
+
+fn package_info_module(module_name: str, p: PackageInfo) -> str {
+    let texts = ""
+    for (name, value) in [("name", p.name.clone()), ("synopsis", p.synopsis.clone()), ("copyright", p.copyright.clone()), ("homepage", p.homepage.clone())] {
+        texts.push("\n$name :: String\n$name = ${haskell_string(value)}\n")
+    }
+    "{-# LANGUAGE NoRebindableSyntax #-}\n{-# OPTIONS_GHC -w #-}\nmodule $module_name (name, version, synopsis, copyright, homepage) where\n\nimport Data.Version (Version (..))\nimport Prelude\n\nversion :: Version\nversion = Version [${p.version.replace(".", ", ")}] []\n$texts"
+}
+
+pub fn haskell_string(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            std.text.push_scalar(mut out, c)
+        } else if c >= 32 && c < 127 { std.text.push_scalar(mut out, c) } else { out.push("\\${c.to_u64()}\\&") }
+    }
+    out.push("\"")
+    out
+}
+
+/// `cabal_macros.h`: the versions of what a component depends on, for CPP.
+fn macros(plan: Plan, u: Unit) -> str {
+    let out = "/* Made by fhc in place of Cabal's own. */\n"
+    let done = Set.new<str>()
+    for d in u.depends {
+        let found = ("", "")
+        for i in plan.installed { if i.id == d { found = (i.name.clone(), i.version.clone()) } }
+        for other in plan.units { if other.id == d { found = (other.package.name.clone(), other.package.version.clone()) } }
+        if found.0 != "" && done.insert(found.0.clone()) { out.push(version_macros("", found.0, found.1)) }
+    }
+    out.push(version_macros("TOOL_", "ghc", plan.tools.version))
+    out.push("#define CURRENT_COMPONENT_ID \"${u.id}\"\n#define CURRENT_PACKAGE_VERSION \"${u.package.version}\"\n")
+    out
+}
+
+fn version_macros(kind: str, package: str, version: str) -> str {
+    let name = package.replace("-", "_")
+    let parts = version.split(".")
+    let part = [if i < parts.len() { parts[i].clone() } else { "0" } for i in 0..3]
+    let min = if kind == "" { "MIN_VERSION_$name" } else { "MIN_TOOL_VERSION_$name" }
+    "#ifndef ${kind}VERSION_$name\n#define ${kind}VERSION_$name \"$version\"\n#endif\n#ifndef $min\n#define $min(major1,major2,minor) (\\\n  (major1) <  ${part[0]} || \\\n  (major1) == ${part[0]} && (major2) <  ${part[1]} || \\\n  (major1) == ${part[0]} && (major2) == ${part[1]} && (minor) <= ${part[2]})\n#endif\n"
+}

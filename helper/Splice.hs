@@ -1,0 +1,1725 @@
+{-# LANGUAGE BangPatterns, CPP, DeriveFunctor, InstanceSigs, InterruptibleFFI, MagicHash, RankNTypes, ScopedTypeVariables, TypeApplications, UnboxedTuples #-}
+{-# OPTIONS_GHC -O1 #-}
+-- | Runs Template Haskell for fhc.
+--
+-- Usage: @splice SOCKET LIBDIR IDLE@
+--
+-- * SOCKET: the Unix socket to listen on.
+-- * LIBDIR: GHC's library directory.
+-- * IDLE: seconds without a client after which the server exits.
+--
+-- One server runs all splices of a project and stays alive between builds, so the libraries that
+-- splices use are loaded once. fhc opens a connection for each module that has splices, says what
+-- the module may use, then sends the splices of one declaration group at a time. A splice is a
+-- closure of type @Q Exp@, @Q Pat@, @Q Type@ or @Q [Dec]@ in an object file, or a quasi-quoter
+-- and its text. The syntax it returns goes back in a compact form. While splices run, the server
+-- asks fhc what only the compiler knows, such as what 'reify' returns.
+--
+-- fhc has two compilers, and the exact one (src/exact) has to make of a splice what GHC makes of it. It sends one splice at a time, as
+-- the code of an object file, and gets all of the syntax, pragmas included. Its messages also carry the next free number for
+-- new names in both directions, because both sides make names while a splice runs.
+module Main (main) where
+
+import Control.Concurrent
+import Control.Concurrent.STM
+import Control.Exception
+import Control.Monad
+import Control.Monad.IO.Class
+import Data.Bits
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Internal as BI
+import qualified Data.ByteString.Unsafe as BU
+import Data.Char (chr, ord)
+import Data.Dynamic (Dynamic, fromDynamic, toDyn)
+import Data.Foldable (toList)
+import Data.Int (Int64)
+import Data.IORef
+import Data.List (intercalate, sort)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy (..))
+import Data.Ratio (denominator, numerator)
+import qualified Data.Set as Set
+import Data.Typeable (TypeRep, Typeable, typeOf, typeRep)
+import Data.Unique (Unique, newUnique)
+import Data.Word
+import Foreign hiding (void)
+import Foreign.C
+import GHC.Conc (getNumProcessors)
+import GHC.Exts (Any, addrToAny#)
+import GHC.Ptr (Ptr (..))
+import System.Directory
+import System.Environment (getArgs)
+import System.IO
+import System.IO.Unsafe (unsafeInterleaveIO, unsafePerformIO)
+import System.Mem (performMajorGC)
+import System.Posix.DynamicLinker (RTLDFlags (..), dlopen, undl)
+import System.Posix.Env (getEnvironment, setEnvironment)
+import System.Posix.Files (fileSize, getFdStatus, setFdSize)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, fdReadBuf, fdSeek, fdWriteBuf, openFd, stdError, stdOutput)
+import System.Posix.Process (exitImmediately, getProcessID)
+import System.Posix.Types (CSsize (..), Fd (..))
+import System.Exit (ExitCode (..))
+import System.Timeout (timeout)
+import Unsafe.Coerce (unsafeCoerce)
+
+import GHCi.ObjLink hiding (loadDLL)
+import Language.Haskell.TH hiding (Code)
+import Language.Haskell.TH.Quote (QuasiQuoter (..))
+import Language.Haskell.TH.Syntax hiding (Code)
+
+import GHC (getSession, runGhc)
+import GHC.Desugar (AnnotationWrapper (..))
+import GHC.Data.Bag (bagToList)
+import GHC.Data.FastString (fsLit, unpackFS)
+import GHC.Data.IOEnv (IOEnv, IOEnvFailure (..), getEnv)
+import GHC.Driver.Env.Types (HscEnv)
+import GHC.Tc.Types (Env (..), TcGblEnv, TcLclEnv (..))
+#if __GLASGOW_HASKELL__ >= 910
+import GHC.Tc.Types.LclEnv (tcl_errs)
+#endif
+import GHC.Tc.Utils.Monad (initTc)
+import GHC.Serialized (serializeWithData, toSerialized)
+import GHC.Types.Error
+import GHC.Types.SourceFile (HscSource (..))
+import GHC.Types.SrcLoc
+import GHC.Unit.Types (mkModule, stringToUnit)
+import GHC.Unit.Module (mkModuleName)
+import GHC.Utils.Binary (openBinMem, withBinBuffer)
+import qualified GHC.Utils.Binary as Binary
+import GHC.Utils.Binary.Typeable ()
+import GHC.Utils.Outputable (defaultSDocContext, renderWithContext)
+import GHC.Utils.Error (formatBulleted)
+
+-- ---------------------------------------------------------------------------------------------
+-- Clients
+
+foreign import ccall unsafe "socket" c_socket :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall unsafe "bind" c_bind :: CInt -> Ptr () -> CUInt -> IO CInt
+foreign import ccall unsafe "listen" c_listen :: CInt -> CInt -> IO CInt
+foreign import ccall interruptible "accept" c_accept :: CInt -> Ptr () -> Ptr () -> IO CInt
+foreign import ccall unsafe "recv" c_recv :: CInt -> Ptr () -> CSize -> CInt -> IO CSsize
+
+listenOn :: FilePath -> IO CInt
+listenOn path = do
+  fd <- throwErrnoIfMinus1 "socket" (c_socket 1 1 0)
+  allocaBytes 110 $ \p -> do
+    fillBytes p 0 110
+#if defined(darwin_HOST_OS)
+    pokeByteOff p 0 (fromIntegral (2 + length path + 1) :: Word8)
+    pokeByteOff p 1 (1 :: Word8)
+#else
+    pokeByteOff p 0 (1 :: Word16)
+#endif
+    zipWithM_ (\i c -> pokeByteOff p (2 + i) (fromIntegral (fromEnum c) :: Word8)) [0 ..] path
+    _ <- throwErrnoIfMinus1 "bind" (c_bind fd p (fromIntegral (2 + length path + 1)))
+    _ <- throwErrnoIfMinus1 "listen" (c_listen fd 128)
+    pure fd
+
+main :: IO ()
+main = do
+  [socket, libdir, idle] <- getArgs
+  -- Bind before anything slow, so that a client can connect at once and wait.
+  _ <- try (removeFile socket) :: IO (Either IOException ())
+  listener <- listenOn socket
+  cores <- getNumProcessors
+  setNumCapabilities (max 1 (min 8 cores))
+  diary <- dup stdError >>= fdToHandle
+  hSetBuffering diary LineBuffering
+  heard <- capture
+  initObjLinker RetainCAFs
+  shared <- newShared libdir heard
+  -- What the last server needed, before anything asks for it.
+  let notes' = socket ++ ".libraries"
+  before <- B.readFile notes' `catch` \e -> const (pure B.empty) (e :: IOException)
+  writeIORef (noted shared) before
+  _ <- forkIO (mapM_ (ignoringIO . openLibrary shared . BC.unpack) (BC.lines before))
+  busy <- newTVarIO (0 :: Int)
+  _ <- forkIO (watch shared)
+  let serve = do
+        next <- timeout (read idle * 1000000) $
+          throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr)
+        case next of
+          Just fd -> do
+            atomically (modifyTVar' busy (+ 1))
+            _ <- forkFinally (client shared (Fd fd)) $ \end -> do
+              either (ignoringIO . hPutStrLn diary . displayException) pure end
+              ignoringIO (closeFd (Fd fd))
+              atomically (modifyTVar' busy (subtract 1))
+              n <- readTVarIO busy
+              -- Nobody is waiting: a good time to tidy up.
+              when (n == 0) $ void $ forkIO $ do
+                ignoringIO (remember shared notes')
+                threadDelay 300000
+                performMajorGC
+            grown <- readIORef (leaked shared)
+            unless (grown > enough) serve
+          Nothing -> readTVarIO busy >>= \n -> when (n > 0) serve
+      -- GHC's runtime system tells the main thread when memory runs out, and nobody else.
+      wait over = takeMVar over `catch` \e -> do
+        unless (e == HeapOverflow) (throwIO e)
+        -- What was used is given back only when the process ends, so let that be soon.
+        atomicModifyIORef' (leaked shared) (\n -> (n + enough, ()))
+        now <- readTVarIO (serving shared)
+        forM_ (Map.keys now) $ \thread -> forkIO (throwTo thread HeapOverflow)
+        wait over
+      enough = 2000000000
+  served <- newEmptyMVar
+  _ <- forkFinally serve (\_ -> ignoringIO (removeFile socket) >> putMVar served ())
+  wait served
+  -- A new client starts a new server; the ones still here are served to the end.
+  atomically (readTVar busy >>= check . (== 0))
+  exitImmediately ExitSuccess
+
+ignoringIO :: IO () -> IO ()
+ignoringIO act = act `catch` \e -> const (pure ()) (e :: IOException)
+
+-- | Read one message: four bytes of length, then the message.
+receive :: Fd -> IO (Maybe B.ByteString)
+receive fd = do
+  size <- exactly 4
+  case size of
+    Nothing -> pure Nothing
+    Just s -> exactly (foldr (\b n -> n * 256 + fromIntegral b) 0 (B.unpack s))
+  where
+    exactly n = do
+      done <- newIORef True
+      bytes <- BI.create n $ \p ->
+        let go i
+              | i >= n = pure ()
+              | otherwise = do
+                  k <- fdReadBuf fd (p `plusPtr` i) (fromIntegral (n - i))
+                  if k == 0 then writeIORef done False else go (i + fromIntegral k)
+        in go 0
+      ok <- readIORef done
+      pure (if ok then Just bytes else Nothing)
+
+-- | Send what `Out` holds, with its length in front.
+send :: Fd -> Out -> IO ()
+send fd o = do
+  n <- peek (used o)
+  p <- peek (start o)
+  pokeByteOff p 0 (fromIntegral (n - 4) :: Word32)
+  let go i
+        | i >= n = pure ()
+        | otherwise = do
+            k <- fdWriteBuf fd (p `plusPtr` i) (fromIntegral (n - i))
+            go (i + fromIntegral k)
+  go 0
+
+-- | Serve one connection, which belongs to one module.
+client :: Shared -> Fd -> IO ()
+client shared fd = go Nothing
+  where
+    go conn = do
+      message <- receive fd
+      forM_ message $ \bytes -> do
+        i <- input bytes
+        verb <- runGet word8 i
+        case (verb, conn) of
+          (1, _) -> runGet (opening shared fd) i >>= \c -> go (Just c)
+          (2, Just c) -> do
+            batch <- runGet getBatch i
+            answering c (runBatch c batch)
+            go conn
+          (3, Just c) -> answering c (finishing c) >> go conn
+          (4, _) -> exitImmediately ExitSuccess
+          (5, _) -> runGet (openingExactly shared fd) i >>= \c -> go (Just c)
+          (6, Just c) -> do
+            one <- runGet getOne i
+            answering c (runOne c one)
+            go conn
+          (7, Just c) -> do
+            left <- runGet getLeft i
+            answering c (runLeft c left)
+            go conn
+          _ -> pure ()
+    answering c act = do
+      o <- output (exact c)
+      number 1 o
+      when (exact c) (fixed 0 o)
+      watched shared fd (act o)
+      when (exact c) $ do
+        p <- peek (start o)
+        readIORef (uniques c) >>= pokeByteOff p 5
+      -- What splices printed. Several modules may run splices at once; then any of them may
+      -- pass on the text.
+      drain (stdouts (common c)) >>= \t -> bytesOf t o
+      send fd o
+      release o
+
+-- | Stop splices whose client has hung up. While they run it sends nothing but answers.
+watch :: Shared -> IO ()
+watch s = go Map.empty
+  where
+    go gone = do
+      -- Between builds this process waits for minutes, and then it shouldn't wake up at all.
+      atomically (readTVar (serving s) >>= check . not . Map.null)
+      threadDelay 1000000
+      now <- readTVarIO (serving s)
+      left <- filterM (fmap (== 0) . peekEnd . fst . snd) (Map.toList now)
+      let still = [n | (_, (_, n)) <- left, Map.member n gone]
+      -- Code that never allocates can't be interrupted.
+      when (any (> 10) (Map.elems (Map.restrictKeys gone (Set.fromList still)))) (exitImmediately (ExitFailure 1))
+      forM_ left $ \(thread, _) -> forkIO (throwTo thread ThreadKilled)
+      go (Map.fromList [(n, 1 + Map.findWithDefault (0 :: Int) n gone) | (_, (_, n)) <- left])
+    peekEnd (Fd fd) = allocaBytes 1 $ \p -> c_recv fd p 1 (msgPeek .|. msgDontWait)
+    msgPeek = 2
+#if defined(darwin_HOST_OS)
+    msgDontWait = 0x80
+#else
+    msgDontWait = 0x40
+#endif
+
+-- | Let `watch` stop this if the client of `fd` hangs up.
+watched :: Shared -> Fd -> IO a -> IO a
+watched s fd act = do
+  me <- myThreadId
+  n <- newUnique
+  bracket_
+    (atomically (modifyTVar' (serving s) (Map.insert me (fd, n))))
+    (atomically (modifyTVar' (serving s) (Map.delete me)))
+    act
+
+-- ---------------------------------------------------------------------------------------------
+-- What all connections share
+
+data Shared = Shared
+  { linker :: MVar Linked
+  , told :: IORef (Set.Set B.ByteString)
+    -- ^ The symbols of libraries that the linker knows from `tell`. Who changes this has `linker`.
+  , libraries :: IORef (Map.Map FilePath Library)
+    -- ^ The libraries in memory, by path. They stay.
+  , opener :: MVar ()
+    -- ^ Held while a library is opened.
+  , noted :: IORef B.ByteString
+    -- ^ What `remember` wrote last.
+  , compiler :: HscEnv
+    -- ^ GHC's own state, made when something asks for it.
+  , standing :: TVar (Place, Int)
+    -- ^ The directory and environment in force and how many batches rely on them; -1 while they
+    -- change.
+  , stdouts :: Captured
+  , serving :: TVar (Map.Map ThreadId (Fd, Unique))
+    -- ^ Threads that run splices, and the batch each is at.
+  , lists :: IORef (Map.Map Word64 Table)
+    -- ^ Libraries by the hash fhc gives their list.
+  , leaked :: IORef Integer
+    -- ^ Bytes that stay in memory for nothing: object code that was replaced, or what a splice used that never stopped.
+  , written :: IORef Int
+    -- ^ How many object files the exact compiler's splices have had.
+  }
+
+type Place = (FilePath, [(String, String)])
+
+newShared :: FilePath -> Captured -> IO Shared
+newShared libdir heard = do
+  linked <- newMVar (Linked Map.empty 0)
+  symbols <- newIORef Set.empty
+  opened <- newIORef Map.empty
+  free' <- newMVar ()
+  blank <- newIORef B.empty
+  env <- unsafeInterleaveIO (runGhc (Just libdir) getSession)
+  dir <- getCurrentDirectory
+  vars <- getEnvironment
+  at <- newTVarIO ((dir, vars), 0)
+  Shared linked symbols opened free' blank env at heard <$> newTVarIO Map.empty <*> newIORef Map.empty <*> newIORef 0 <*> newIORef 0
+
+-- | Run with the directory and environment of the module's package. Modules of one package run at
+-- the same time; those of another wait.
+inPlace :: Shared -> Place -> IO a -> IO a
+inPlace s place act = bracket_ enter leave act
+  where
+    enter = do
+      change <- atomically $ do
+        (now, n) <- readTVar (standing s)
+        if n >= 0 && now == place then False <$ writeTVar (standing s) (now, n + 1)
+        else if n == 0 then True <$ writeTVar (standing s) (now, -1)
+        else retry
+      when change $ do
+        r <- try (setCurrentDirectory (fst place) >> setEnvironment (snd place)) :: IO (Either IOException ())
+        atomically (writeTVar (standing s) (place, 1))
+        either throwIO pure r `onException` leave
+    leave = atomically (modifyTVar' (standing s) (fmap (subtract 1)))
+
+-- | Standard output and error of the process go to a file without a name, for what splices print.
+-- It holds the bytes from the last `drain` on.
+type Captured = MVar Fd
+
+capture :: IO Captured
+capture = do
+  dir <- getTemporaryDirectory
+  (file, h) <- openBinaryTempFile dir "splice.out"
+  hClose h
+  fd <- openFd file ReadWrite defaultFileFlags {append = True}
+  removeFile file
+  _ <- dupTo fd stdOutput
+  -- Messages of the runtime linker go there too.
+  _ <- dupTo fd stdError
+  hSetBuffering stdout LineBuffering
+  newMVar fd
+
+-- | Everything printed since the last time.
+drain :: Captured -> IO B.ByteString
+drain c = withMVar c $ \fd -> do
+  hFlush stdout
+  hFlush stderr
+  size <- fromIntegral . fileSize <$> getFdStatus fd
+  if size == 0 then pure B.empty else do
+    _ <- fdSeek fd AbsoluteSeek 0
+    text <- BI.createAndTrim size (\p -> fromIntegral <$> fdReadBuf fd p (fromIntegral size))
+    text <$ setFdSize fd 0
+
+-- ---------------------------------------------------------------------------------------------
+-- Loading code
+
+-- | A file with code: a library, or the object file of a home module.
+data Code = Code
+  { prefix :: B.ByteString
+    -- ^ What its symbols start with: @containerszm0zi6zi8_@ for a library, @main_Foo_@ for a
+    -- module.
+  , path :: FilePath
+  , stamp :: Word64
+    -- ^ Differs when an object file does. Libraries never change.
+  , isLibrary :: Bool
+  }
+
+-- | Code by its prefix.
+type Table = Map.Map B.ByteString Code
+
+data Linked = Linked
+  { objects :: Map.Map FilePath Object
+  , loads :: !Int
+    -- ^ How many times an object was loaded.
+  }
+
+-- | An object file in memory.
+data Object = Object
+  { load :: !Int
+    -- ^ Tells it from other versions of the same file.
+  , defines :: B.ByteString
+    -- ^ What its symbols start with.
+  , version :: Word64
+  , uses :: [B.ByteString]
+    -- ^ The code it refers to, by prefix.
+  , linkedTo :: [(FilePath, Int)]
+    -- ^ The versions of other objects that its references were bound to.
+  }
+
+-- | Load what `symbols` and the file `batch` need and then the file, if there is one. Objects that
+-- changed are loaded again, and so are the ones that were bound to them. `next` runs before anyone else can load code; without its
+-- result something couldn't be linked.
+loadCode :: Conn -> Table -> FilePath -> [B.ByteString] -> IO a -> IO (Maybe a)
+loadCode c table batch symbols next = do
+  before <- objects <$> readMVar (linker s)
+  let owner = Map.elems . owners table
+      -- What an object refers to: known if it is loaded, otherwise read from the file.
+      usesOf code
+        | Just o <- Map.lookup (path code) before, version o == stamp code =
+            pure ([u | p <- uses o, Just u <- [Map.lookup p table]], [])
+        | otherwise = (\names -> (owner names, names)) <$> undefinedSymbols (path code)
+      reach seen [] = pure seen
+      reach seen (code : more)
+        | Map.member (path code) seen = reach seen more
+        | isLibrary code = reach (Map.insert (path code) (code, [], []) seen) more
+        | otherwise = do
+            (us, names) <- usesOf code
+            reach (Map.insert (path code) (code, us, names) seen) (us ++ more)
+  roots <- if null batch then pure [] else undefinedSymbols batch
+  (libs, objs) <- Map.partition (\(code, _, _) -> isLibrary code) <$> reach Map.empty (owner (roots ++ symbols))
+  modifyIORef' (ran c) (Set.union (Map.keysSet objs))
+  -- This can take long, so others may use the linker meanwhile.
+  mapM_ (openLibrary s) (Map.keys libs)
+  -- Stopped halfway, this would leave objects in memory that nobody knows of.
+  modifyMVar (linker s) $ \l -> mask_ $ do
+    let loaded = Map.intersection (objects l) objs
+        changed = Map.keysSet $ flip Map.filterWithKey loaded $ \p o ->
+          Just (version o) /= fmap (\(code, _, _) -> stamp code) (Map.lookup p objs)
+            || or [fmap load (Map.lookup q (objects l)) /= Just n | (q, n) <- linkedTo o]
+        spread gone
+          | Set.null more = gone
+          | otherwise = spread (Set.union gone more)
+          where more = Map.keysSet (Map.filterWithKey (\p o -> Set.notMember p gone && any ((`Set.member` gone) . fst) (linkedTo o)) loaded)
+        -- The modules of a package are objects while it is being built. Afterwards its library has them.
+        replaced = Map.keysSet (Map.filterWithKey (\p o -> Map.notMember p objs && any (`B.isPrefixOf` defines o) [prefix code | (code, _, _) <- Map.elems libs]) (objects l))
+        gone = spread (Set.union changed replaced)
+        kept = Map.withoutKeys (objects l) gone
+        new = [(code, us) | (code, us, _) <- Map.elems objs, Map.notMember (path code) kept]
+        numbered = zip [loads l ..] new
+        loadOf = Map.fromList [(path code, n) | (n, (code, _)) <- numbered] `Map.union` Map.map load kept
+        added = Map.fromList
+          [ (path code, Object n (prefix code) (stamp code) (map prefix us) [(path u, k) | u <- us, not (isLibrary u), Just k <- [Map.lookup (path u) loadOf]])
+          | (n, (code, us)) <- numbered ]
+    forM_ (Set.toList gone) $ \p -> do
+      purgeObj p
+      size <- getFileSize p `catch` \e -> const (pure 0) (e :: IOException)
+      atomicModifyIORef' (leaked s) (\n -> (n + size, ()))
+    mapM_ (tell s table) (concat (roots : [names | (_, _, names) <- Map.elems objs]))
+    let files = [path code | (code, _) <- new] ++ [batch | not (null batch)]
+        -- Objects that can't be linked must go: every later link would fail because of them.
+        undo = forM_ files (\p -> try (purgeObj p) :: IO (Either ErrorCall ()))
+        now = l {loads = loads l + length new}
+    r <- try $ do
+      mapM_ loadObj files
+      ok <- if null files then pure True else resolveObjs
+      unless ok (throwIO (ErrorCall "the code of a splice can't be linked"))
+    case r of
+      Right () -> (,) now {objects = Map.union added kept} . Just <$> next
+      -- The code already in memory stays usable.
+      Left e -> undo >> modifyIORef' (lacking c) ((displayException (e :: ErrorCall)) :) >> pure (now {objects = kept}, Nothing)
+  where s = common c
+
+-- | A library in memory.
+data Library = Library
+  { order :: !Int
+    -- ^ How many were opened before it.
+  , image :: !(Ptr ())
+    -- ^ For `dlsym`.
+  }
+
+foreign import ccall unsafe "addDLL" c_addDLL :: CString -> IO CString
+foreign import ccall safe "dlsym" c_dlsym :: Ptr () -> CString -> IO (Ptr ())
+foreign import ccall unsafe "insertSymbol" c_insertSymbol :: CString -> CString -> Ptr () -> IO Int
+
+-- | Bring a library into memory if it isn't there.
+openLibrary :: Shared -> FilePath -> IO ()
+openLibrary s p = missing $ withMVar (opener s) $ \_ -> missing $ do
+  -- The linker would open it too, but while it does, no garbage collection can start, and all wait.
+  h <- undl <$> dlopen p [RTLD_LAZY, RTLD_LOCAL]
+  e <- withCString p c_addDLL
+  unless (e == nullPtr) (peekCString e >>= throwIO . userError)
+  atomicModifyIORef' (libraries s) (\m -> (Map.insert p (Library (Map.size m) h) m, ()))
+  where missing act = readIORef (libraries s) >>= \m -> unless (Map.member p m) act
+
+-- | Note which libraries splices need, for the next server of the project. Those that are no longer
+-- among the project's packages are left out.
+remember :: Shared -> FilePath -> IO ()
+remember s file = do
+  open <- readIORef (libraries s)
+  mine <- Set.fromList . map path . concatMap Map.elems <$> readIORef (lists s)
+  let new = BC.pack (unlines [p | (_, p) <- sort [(order l, p) | (p, l) <- Map.toList open], Set.member p mine])
+  old <- atomicModifyIORef' (noted s) (\o -> (new, o))
+  unless (new == old) (B.writeFile (file ++ ".new") new >> renameFile (file ++ ".new") file)
+
+-- | Tell GHC's linker where a symbol is, if an open library has it. By itself the linker would look for
+-- it in one library after another, and in all that they depend on.
+tell :: Shared -> Table -> B.ByteString -> IO ()
+tell s table name' = do
+  known' <- Set.member name' <$> readIORef (told s)
+  open <- readIORef (libraries s)
+  forM_ (take 1 [image l | not known', code <- Map.elems (owners table [name']), isLibrary code, Just l <- [Map.lookup (path code) open]]) $ \h -> do
+    -- The linker keeps the name.
+    let n = B.length name'
+    p <- mallocBytes (n + 2)
+    let bare = p `plusPtr` 1
+    pokeByteOff p 0 (95 :: Word8)
+    BU.unsafeUseAsCString name' $ \q -> copyBytes bare q n
+    pokeByteOff bare n (0 :: Word8)
+    a <- c_dlsym h bare
+    if a == nullPtr then free p else do
+      _ <- c_insertSymbol p (if underscored then p else bare) a
+      key <- BU.unsafePackCStringLen (bare, n)
+      modifyIORef' (told s) (Set.insert key)
+  where
+#if defined(darwin_HOST_OS)
+    underscored = True
+#else
+    underscored = False
+#endif
+
+-- | The code that symbols belong to, by path. A symbol of code that isn't in the table is in one of
+-- GHC's own libraries, which the server is linked with.
+owners :: Table -> [B.ByteString] -> Map.Map FilePath Code
+owners t symbols = Map.fromList [(path code, code) | name' <- symbols, code <- owner name']
+  where
+    -- Both the names of modules and those in them can hold an underscore, so try them all.
+    owner name' = [code | i <- B.elemIndices 95 name', Just code <- [Map.lookup (BU.unsafeTake (i + 1) name') t]]
+
+-- | The symbols that an object file refers to and doesn't define, without their leading
+-- underscore.
+undefinedSymbols :: FilePath -> IO [B.ByteString]
+undefinedSymbols file = do
+  b <- B.readFile file
+  let word32At i = foldr (\k n -> n `unsafeShiftL` 8 .|. fromIntegral (B.index b (i + k))) 0 [0 .. 3] :: Word32
+      at i = fromIntegral (word32At i) :: Int
+      commands i n
+        | n == 0 = []
+        | at i == 2 = [(at (i + 8), at (i + 12), at (i + 16))]
+        | otherwise = commands (i + at (i + 4)) (n - 1 :: Int)
+  if B.length b < 32 || word32At 0 /= 0xFEEDFACF
+    then throwIO (ErrorCall (file ++ " is not an object file"))
+    else pure
+      [ B.takeWhile (/= 0) (B.drop (strings + at entry + 1) b)
+      | (symbols, count, strings) <- commands 32 (at 16)
+      , i <- [0 .. count - 1]
+      , let entry = symbols + 16 * i
+      -- An external symbol that no section holds.
+      , BU.unsafeIndex b (entry + 4) .&. 0x0F == 1
+      ]
+
+-- | The value a symbol stands for.
+symbolValue :: Conn -> Table -> String -> IO a
+symbolValue c table name' = do
+  open <- readIORef (libraries (common c))
+  let library = [image l | p <- Map.keys (owners table [BC.pack name']), Just l <- [Map.lookup p open]]
+  found' <- case library of
+    h : _ -> (\a -> if a == nullPtr then Nothing else Just a) <$> withCString name' (c_dlsym h)
+    _ -> lookupSymbol name'
+  case found' of
+    Nothing -> throwIO (ErrorCall ("there is no symbol " ++ name'))
+    Just (Ptr a) -> case addrToAny# a of (# x #) -> pure x
+
+-- ---------------------------------------------------------------------------------------------
+-- A module's connection
+
+data Conn = Conn
+  { common :: Shared
+  , exact :: Bool
+    -- ^ Whether the exact compiler is at the other end.
+  , sock :: Fd
+  , unit :: String
+  , modul :: String
+  , source :: String
+  , place :: Place
+  , extensions :: [Extension]
+  , homes :: Table
+  , listed :: Word64
+    -- ^ Which list of libraries the module may use.
+  , uniques :: IORef Word64
+  , tc :: Env TcGblEnv TcLclEnv
+    -- ^ GHC's own environment, for code that sneaks into its type checker, as PyF does to report
+    -- errors with a location. Only made if something looks at it.
+  , tcMade :: IORef Bool
+  , here :: IORef Spot
+    -- ^ Where the running splice stands.
+  , hereIn :: IORef String
+    -- ^ The file it stands in, which is another one than `source` after a line marker.
+  , current :: IORef Int
+    -- ^ Which splice of the batch it is.
+  , answers :: IORef (Map.Map B.ByteString Any)
+    -- ^ What fhc has answered in this batch, by question.
+  , notes :: IORef [Note]
+    -- ^ Latest first.
+  , tops :: IORef [[Dec]]
+  , files :: IORef [FilePath]
+  , ran :: IORef (Set.Set FilePath)
+    -- ^ The object files of home modules that splices needed.
+  , saved :: IORef (Map.Map TypeRep Dynamic)
+  , finals :: IORef [(Spot, Q ())]
+  , kept :: IORef (Map.Map Int [Q ()])
+    -- ^ Finalizers of the exact compiler's splices, by a number for each splice that had some, the last ones first.
+  , lacking :: IORef [String]
+    -- ^ What a splice asked for that fhc doesn't do.
+  }
+
+-- | Start line and column, end line and column.
+data Spot = Spot !Int !Int !Int !Int
+
+data Note = Note { isError :: Bool, at :: Maybe (String, Spot), text :: String }
+
+opening :: Shared -> Fd -> Get Conn
+opening = openingWith False ((\exts -> [e | x <- exts, Just e <- [Map.lookup (if x == "CPP" then "Cpp" else x) byName]]) <$> listOf str)
+  where byName = Map.fromList [(show e, e) | e <- [minBound .. maxBound :: Extension]]
+
+-- | The same for the exact compiler. It gives extensions by their place in GHC's list, in the order in which GHC has them.
+openingExactly :: Shared -> Fd -> Get Conn
+openingExactly = openingWith True (listOf (toEnum <$> word))
+
+openingWith :: Bool -> Get [Extension] -> Shared -> Fd -> Get Conn
+openingWith whole getExtensions s fd = do
+  dir <- str
+  vars <- listOf ((,) <$> str <*> str)
+  u <- str
+  m <- str
+  file <- str
+  on <- getExtensions
+  base <- word
+  which <- word64
+  objs <- listOf ((\p f n -> (p, Code p f n False)) <$> chunk <*> str <*> word64)
+  liftIO $ do
+    made <- newIORef False
+    env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
+    Conn s whole fd u m file (dir, vars) on (Map.fromList objs) which
+      <$> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty
+      <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
+      <*> newIORef Map.empty <*> newIORef []
+
+-- | All code the module may use. The modules of a component name the same list of libraries, which
+-- is sent once.
+tableOf :: Conn -> IO Table
+tableOf c = do
+  known' <- readIORef (lists (common c))
+  Map.union (homes c) <$> case Map.lookup (listed c) known' of
+    Just t -> pure t
+    Nothing -> do
+      t <- ask c 9 (const (pure ())) (Map.fromList <$> listOf ((\p f -> (p, Code p f 0 True)) <$> chunk <*> str)) (throwIO . ErrorCall)
+      t <$ atomicModifyIORef' (lists (common c)) (\m -> (Map.insert (listed c) t m, ()))
+
+-- | The environment GHC's type checker starts a module with.
+checkerEnv :: Shared -> String -> String -> String -> IO (Env TcGblEnv TcLclEnv)
+checkerEnv s u m file = do
+  ref <- newIORef (error "no environment")
+  let loc = mkRealSrcLoc (fsLit file) 1 1
+  _ <- initTc (compiler s) HsSrcFile False (mkModule (stringToUnit u) (mkModuleName m)) (realSrcLocSpan loc) $
+    getEnv >>= liftIO . writeIORef ref
+  readIORef ref
+
+-- | A group's splices, and the object file that holds their code.
+data Batch = Batch { object :: FilePath, splices :: [Splice] }
+
+data Splice = Splice { kind :: Word8, stands :: Spot, body :: Source }
+
+-- | A closure, or a quasi-quoter and its text. Both are given by symbol.
+data Source = Closure String | Quoted String String
+
+getBatch :: Get Batch
+getBatch = Batch <$> str <*> listOf one
+  where
+    one = do
+      k <- word8
+      p <- Spot <$> word <*> word <*> word <*> word
+      quasi <- bool
+      Splice k p <$> if quasi then Quoted <$> str <*> str else Closure <$> str
+
+runBatch :: Conn -> Batch -> Out -> IO ()
+runBatch c b o = do
+  table <- tableOf c
+  _ <- loadCode c table (object b) [BC.pack q | Splice _ _ (Quoted q _) <- splices b] (pure ())
+  broken <- readIORef (lacking c)
+  let runnable = if null broken then splices b else []
+  number (length runnable) o
+  writeIORef (answers c) Map.empty
+  running c $ forM_ (zip [0 ..] runnable) $ \(n, s) -> do
+    writeIORef (here c) (stands s)
+    writeIORef (current c) n
+    let q :: IO (Q a)
+        q = case body s of
+          Closure name' -> symbolValue c table name'
+          Quoted quoter t -> do
+            quoter' <- symbolValue c table quoter
+            pure $ case kind s of
+              0 -> unsafeCoerce (quoteExp quoter' t)
+              1 -> unsafeCoerce (quotePat quoter' t)
+              2 -> unsafeCoerce (quoteType quoter' t)
+              _ -> unsafeCoerce (quoteDec quoter' t)
+    attempt c o $ case kind s of
+      0 -> q >>= runIn c >>= \e -> exp_ e o
+      1 -> q >>= runIn c >>= \p -> pat p o
+      2 -> q >>= runIn c >>= \t -> type_ t o
+      _ -> q >>= runIn c >>= \ds -> decs ds o
+  trailer c o
+
+-- | A splice of the exact compiler.
+data One = One
+  { firstNew :: Word64
+    -- ^ The number for the first new name.
+  , sort' :: Word8
+    -- ^ As `kind`, and 4 for the value of an annotation.
+  , inFile :: String
+  , spot :: Spot
+  , symbol :: String
+  , code :: B.ByteString
+    -- ^ An object file. All that it exports starts with the name of a module of its own.
+  }
+
+getOne :: Get One
+getOne = One <$> eight <*> word8 <*> str <*> (Spot <$> word <*> word <*> word <*> word) <*> str <*> chunk
+
+-- | Write the result of a splice as `attempt` does, and what goes with it.
+runOne :: Conn -> One -> Out -> IO ()
+runOne c x o = do
+  writeIORef (uniques c) (firstNew x)
+  writeIORef (here c) (spot x)
+  writeIORef (hereIn c) (inFile x)
+  writeIORef (answers c) Map.empty
+  table <- tableOf c
+  dir <- getTemporaryDirectory
+  me <- getProcessID
+  n <- atomicModifyIORef' (written (common c)) (\n -> (n + 1, n))
+  let file = dir ++ "/fhc-splice-" ++ show me ++ "-" ++ show n ++ ".o"
+      -- Purged, its code stays, but its symbols make room for those of the next splice.
+      value :: IO (Maybe a)
+      value = (B.writeFile file (code x) >> loadCode c table file [] (symbolValue c table (symbol x) <* purgeObj file)) `finally` ignoringIO (removeFile file)
+      run :: (a -> Put) -> Q a -> IO ()
+      run put q = running c (attempt c o (runIn c q >>= \r -> put r o))
+      failed = word8Out 1 o
+  case sort' x of
+    0 -> value >>= maybe failed (run exp_)
+    1 -> value >>= maybe failed (run pat)
+    2 -> value >>= maybe failed (run type_)
+    4 -> value >>= maybe failed (\a -> running c (attempt c o (annotation a o)))
+    _ -> value >>= maybe failed (run decs)
+  ending c o
+
+-- | The value of an annotation as an interface file has it (@AnnPayload@).
+annotation :: AnnotationWrapper -> Put
+annotation (AnnotationWrapper a) o = do
+  bh <- openBinMem 4096
+  Binary.put_ bh (toSerialized serializeWithData a)
+  withBinBuffer bh (\b -> bytesOf b o)
+
+-- | What follows the result of an exact compiler's splice: as `trailer`, and how many finalizers it leaves. They stay here until the compiler asks for them.
+ending :: Conn -> Out -> IO ()
+ending c o = do
+  trailer c o
+  fs <- atomicModifyIORef' (finals c) (\qs -> ([], qs))
+  unless (null fs) (modifyIORef' (kept c) (\m -> Map.insert (Map.size m) (map snd fs) m))
+  number (length fs) o
+
+-- | The finalizers of an earlier splice: the number for the first new name, the place that they see as theirs, and which splice it was.
+data Left' = Left' Word64 String Spot Int
+
+getLeft :: Get Left'
+getLeft = Left' <$> eight <*> str <*> (Spot <$> word <*> word <*> word <*> word) <*> word
+
+runLeft :: Conn -> Left' -> Out -> IO ()
+runLeft c (Left' first file at' which) o = do
+  writeIORef (uniques c) first
+  writeIORef (here c) at'
+  writeIORef (hereIn c) file
+  writeIORef (answers c) Map.empty
+  qs <- Map.findWithDefault [] which <$> readIORef (kept c)
+  running c (attempt c o (mapM_ (runIn c) qs))
+  ending c o
+
+-- | Run what splices left for the end of the module.
+finishing :: Conn -> Out -> IO ()
+finishing c o = do
+  number 0 o
+  -- Finalizers return nothing, so what `attempt` writes is of no use.
+  scratch <- output (exact c)
+  -- More than there are splices: none of them asks.
+  writeIORef (current c) maxBound
+  writeIORef (answers c) Map.empty
+  let loop = do
+        qs <- atomicModifyIORef' (finals c) (\qs -> ([], reverse qs))
+        forM_ qs $ \(p, q) -> writeIORef (here c) p >> attempt c scratch (runIn c q)
+        unless (null qs) loop
+  running c loop
+  release scratch
+  trailer c o
+
+-- | The connection that each thread runs splices for.
+conns :: IORef (Map.Map ThreadId Conn)
+conns = unsafePerformIO (newIORef Map.empty)
+{-# NOINLINE conns #-}
+
+-- | Run splices for `c` in this thread.
+running :: Conn -> IO a -> IO a
+running c act = inPlace (common c) (place c) $ do
+  me <- myThreadId
+  bracket_
+    (atomicModifyIORef' conns (\m -> (Map.insert me c m, ())))
+    (atomicModifyIORef' conns (\m -> (Map.delete me m, ())))
+    act
+
+-- | Write a splice's result: 0 and the syntax, or 1 when it failed. The syntax is lazy, so the
+-- splice's code may still fail while it is written.
+attempt :: Conn -> Out -> IO () -> IO ()
+attempt c o act = do
+  back <- snapshot o
+  r <- try (word8Out 0 o >> act)
+  collect c
+  case r of
+    Right () -> pure ()
+    Left e -> do
+      restore back o
+      word8Out 1 o
+      case fromException e of
+        Just IOEnvFailure -> pure ()
+        _ | Just (_ :: SomeAsyncException) <- fromException e, fromException e /= Just HeapOverflow -> throwIO e
+          | otherwise -> do
+              shown <- safely (displayException e)
+              noteHere c True ("Exception when trying to run compile-time code:\n  " ++ intercalate "\n  " (lines shown))
+
+-- | Showing an exception can throw another.
+safely :: String -> IO String
+safely s = (length s `seq` pure s) `catch` \e -> do
+  inner <- safely (displayException (e :: SomeException))
+  pure ("exception when showing an exception: " ++ inner)
+
+-- | Everything that goes with a batch's results.
+trailer :: Conn -> Out -> IO ()
+trailer c o = do
+  ns <- takeAll (notes c)
+  listOut (\n -> boolOut (isError n) <> maybeOut (\(f, p) -> string f <> spotOut p) (at n) <> string (text n)) ns o
+  ds <- takeAll (tops c)
+  decs (concat ds) o
+  fs <- takeAll (files c)
+  listOut string fs o
+  ls <- takeAll (lacking c)
+  listOut string ls o
+  os <- atomicModifyIORef' (ran c) (\r -> (Set.empty, Set.toList r))
+  listOut string os o
+  where
+    takeAll r = reverse <$> atomicModifyIORef' r (\xs -> ([], xs))
+    spotOut (Spot a b x y) = number a <> number b <> number x <> number y
+
+note :: Conn -> Note -> IO ()
+note c n = modifyIORef' (notes c) (n :)
+
+-- | A message about the running splice.
+noteHere :: Conn -> Bool -> String -> IO ()
+noteHere c bad msg = do
+  p <- readIORef (here c)
+  file <- readIORef (hereIn c)
+  note c (Note bad (Just (file, p)) msg)
+
+-- | Take over the messages that went to GHC's own type checker.
+collect :: Conn -> IO ()
+collect c = do
+  made <- readIORef (tcMade c)
+  when made $ do
+    let ref = tcl_errs (env_lcl (tc c))
+    messages <- atomicModifyIORef' ref (\m -> (emptyMessages, m))
+    forM_ (bagToList (getMessages messages)) $ \m -> do
+      let shown = renderWithContext defaultSDocContext (formatBulleted (diagnosticMessage' (errMsgDiagnostic m)))
+          spot = case errMsgSpan m of
+            RealSrcSpan r _ -> Just (unpackFS (srcSpanFile r), Spot (srcSpanStartLine r) (srcSpanStartCol r) (srcSpanEndLine r) (srcSpanEndCol r))
+            _ -> Nothing
+      note c (Note (errMsgSeverity m == SevError) spot shown)
+  where
+#if __GLASGOW_HASKELL__ >= 906
+    diagnosticMessage' d = diagnosticMessage (defaultDiagnosticOpts' d) d
+    defaultDiagnosticOpts' :: forall a. Diagnostic a => a -> DiagnosticOpts a
+    defaultDiagnosticOpts' _ = defaultDiagnosticOpts @a
+#endif
+
+-- ---------------------------------------------------------------------------------------------
+-- The monad splices run in
+
+-- | The same as GHC's `TcM` in memory, so that code written for that one runs here too.
+newtype S a = S (Env TcGblEnv TcLclEnv -> IO a)
+
+unS :: S a -> Env TcGblEnv TcLclEnv -> IO a
+unS (S f) = f
+
+instance Functor S where
+  fmap f (S g) = S (fmap f . g)
+
+instance Applicative S where
+  pure x = S (\_ -> pure x)
+  (<*>) = ap
+
+instance Monad S where
+  S m >>= f = S (\e -> m e >>= \x -> unS (f x) e)
+
+instance MonadFail S where
+  fail _ = liftIO (throwIO IOEnvFailure)
+
+instance MonadIO S where
+  liftIO m = S (\_ -> m)
+
+runIn :: Conn -> Q a -> IO a
+runIn c q = unS (runQ q) (tc c)
+
+-- | With the connection of this thread.
+conn :: (Conn -> IO a) -> S a
+conn f = liftIO $ do
+  me <- myThreadId
+  m <- readIORef conns
+  maybe (throwIO (ErrorCall "Template Haskell code ran outside a splice")) f (Map.lookup me m)
+
+instance Quasi S where
+  qNewName s = conn $ \c -> do
+    n <- atomicModifyIORef' (uniques c) (\n -> (n + 1, n))
+    pure (mkNameU s (fromIntegral n))
+  -- A text that can't be computed is the splice's fault, so that has to come out here (@seqList@).
+  qReport bad msg = conn $ \c -> foldr seq () msg `seq` noteHere c bad msg
+  qRecover (S handler) (S main') = S $ \env -> do
+    c <- unS (conn pure) env
+    collect c
+    before <- readIORef (notes c)
+    writeIORef (notes c) []
+    r <- try (main' env) `onException` (collect c >> modifyIORef' (notes c) (++ before))
+    collect c
+    new <- readIORef (notes c)
+    case r of
+      Right x | not (any isError new) -> x <$ writeIORef (notes c) (new ++ before)
+      Right _ -> writeIORef (notes c) before >> handler env
+      Left IOEnvFailure -> writeIORef (notes c) before >> handler env
+  qLookupName types s = asking 1 (boolOut types <> string s) (maybeOf nameIn)
+  qReify n = asking 2 (name n) info
+  qReifyFixity n = asking 3 (name n) (maybeOf fixity)
+  qReifyType n = asking 4 (name n) typeIn
+  qReifyInstances n ts = asking 5 (name n <> listOut type_ ts) (listOf dec)
+  qReifyRoles n = asking 6 (name n) (listOf role)
+  qReifyModule (Module (PkgName p) (ModName m)) = asking 7 (string p <> string m) $
+    ModuleInfo <$> listOf ((\p' m' -> Module (PkgName p') (ModName m')) <$> str <*> str)
+  qReifyConStrictness n = asking 8 (name n) (listOf decided)
+    where decided = ([DecidedLazy, DecidedStrict, DecidedUnpack] !!) . fromIntegral <$> word8
+  qReifyAnnotations _ = lacks "reifyAnnotations"
+  qLocation = conn $ \c -> do
+    Spot l1 c1 l2 c2 <- readIORef (here c)
+    file <- readIORef (hereIn c)
+    pure (Loc file (unit c) (modul c) (l1, c1) (l2, c2))
+  qGetPackageRoot = pure "."
+  qAddDependentFile f = conn $ \c -> modifyIORef' (files c) (f :)
+  qAddTempFile suffix = liftIO $ do
+    dir <- getTemporaryDirectory
+    (f, h) <- openTempFile dir ("splice" ++ suffix)
+    f <$ hClose h
+  qAddTopDecls ds = conn $ \c -> modifyIORef' (tops c) (ds :)
+  qAddForeignFilePath _ _ = lacks "addForeignSource"
+  qAddModFinalizer q = conn $ \c -> readIORef (here c) >>= \p -> modifyIORef' (finals c) ((p, q) :)
+  qAddCorePlugin _ = lacks "addCorePlugin"
+  qGetQ :: forall a. Typeable a => S (Maybe a)
+  qGetQ = conn $ \c -> (Map.lookup (typeRep (Proxy :: Proxy a)) >=> fromDynamic) <$> readIORef (saved c)
+  qPutQ x = conn $ \c -> modifyIORef' (saved c) (Map.insert (typeOf x) (toDyn x))
+  qIsExtEnabled e = conn (pure . elem e . extensions)
+  qExtsEnabled = conn (pure . extensions)
+  -- fhc writes no documentation.
+  qPutDoc _ _ = pure ()
+  qGetDoc _ = pure Nothing
+
+-- | Something only GHC can do. fhc then leaves the module to GHC.
+lacks :: String -> S a
+lacks what = conn $ \c -> modifyIORef' (lacking c) (what :) >> throwIO IOEnvFailure
+
+-- | Put a question to fhc and wait for the answer. When it has none, say why and call the last
+-- argument.
+ask :: Conn -> Word8 -> Put -> Get a -> (String -> IO a) -> IO a
+ask c what question answer none = do
+  o <- asked c what question
+  waitFor c o answer none
+
+-- | A question as it is sent.
+asked :: Conn -> Word8 -> Put -> IO Out
+asked c what question = do
+  o <- output (exact c)
+  word8Out 2 o
+  word8Out what o
+  when (exact c) (fixed 0 o)
+  o <$ question o
+
+-- | Send a question and read the answer.
+waitFor :: Conn -> Out -> Get a -> (String -> IO a) -> IO a
+waitFor c o answer none = do
+  when (exact c) $ do
+    p <- peek (start o)
+    readIORef (uniques c) >>= pokeByteOff p 6
+  send (sock c) o
+  release o
+  reply <- receive (sock c)
+  case reply of
+    Nothing -> throwIO ThreadKilled
+    Just b -> do
+      i <- input b
+      when (exact c) (runGet eight i >>= writeIORef (uniques c))
+      status <- runGet word8 i
+      if status == 0 then runGet answer i else runGet str i >>= none
+
+-- | Put a question from a splice to fhc. Splices ask the same over and over, such as what a type is that
+-- many others mention, so the answers are kept while the batch runs. An answer for which new names were made has others the next time.
+asking :: Word8 -> Put -> Get a -> S a
+asking what question answer = conn $ \c -> do
+  at' <- readIORef (current c)
+  o <- asked c what (number at' <> question)
+  before <- readIORef (uniques c)
+  n <- peek (used o)
+  key <- peek (start o) >>= \p -> B.packCStringLen (castPtr p `plusPtr` 4, n - 4)
+  told <- Map.lookup key <$> readIORef (answers c)
+  case told of
+    -- The key says which question it is, and that decides the type.
+    Just x -> unsafeCoerce x <$ release o
+    Nothing -> do
+      x <- waitFor c o answer $ \why -> do
+        -- An empty reason means that fhc can't tell, but GHC might.
+        if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c True why
+        throwIO IOEnvFailure
+      after <- readIORef (uniques c)
+      x <$ when (before == after) (modifyIORef' (answers c) (Map.insert key (unsafeCoerce x)))
+
+-- ---------------------------------------------------------------------------------------------
+-- Writing
+
+-- | A buffer that grows, and the names already in it.
+data Out = Out
+  { start :: Ptr (Ptr Word8)
+  , room :: Ptr Int
+  , used :: Ptr Int
+  , known :: IORef (Map.Map Name Int)
+  , origins :: IORef (Map.Map (String, String) Int)
+  , whole :: Bool
+    -- ^ Whether pragmas and the exact value of every fraction count.
+  }
+
+type Put = Out -> IO ()
+
+-- | An empty message, with space for its length.
+output :: Bool -> IO Out
+output all' = do
+  s <- malloc
+  r <- malloc
+  u <- malloc
+  p <- mallocBytes 4096
+  poke s p >> poke r 4096 >> poke u 4
+  Out s r u <$> newIORef Map.empty <*> newIORef Map.empty <*> pure all'
+
+release :: Out -> IO ()
+release o = peek (start o) >>= free >> free (start o) >> free (room o) >> free (used o)
+
+snapshot :: Out -> IO (Int, Map.Map Name Int, Map.Map (String, String) Int)
+snapshot o = (,,) <$> peek (used o) <*> readIORef (known o) <*> readIORef (origins o)
+
+restore :: (Int, Map.Map Name Int, Map.Map (String, String) Int) -> Out -> IO ()
+restore (n, k, g) o = poke (used o) n >> writeIORef (known o) k >> writeIORef (origins o) g
+
+-- | Make sure that `n` more bytes fit, and return where they go.
+space :: Int -> Out -> IO (Ptr Word8)
+space n o = do
+  u <- peek (used o)
+  r <- peek (room o)
+  p <- peek (start o)
+  if u + n <= r then pure (p `plusPtr` u) else do
+    let r' = max (2 * r) (u + n)
+    p' <- reallocBytes p r'
+    poke (start o) p' >> poke (room o) r'
+    pure (p' `plusPtr` u)
+
+word8Out :: Word8 -> Put
+word8Out b o = do
+  p <- space 1 o
+  poke p b
+  u <- peek (used o)
+  poke (used o) (u + 1)
+
+tag :: Word8 -> Put
+tag = word8Out
+
+-- | Eight bytes, lowest first.
+fixed :: Word64 -> Put
+fixed n o = do
+  p <- space 8 o
+  poke (castPtr p) n
+  u <- peek (used o)
+  poke (used o) (u + 8)
+
+boolOut :: Bool -> Put
+boolOut b = word8Out (if b then 1 else 0)
+
+-- | Seven bits a byte, lowest first; the top bit says that more follow.
+wide :: Word64 -> Put
+wide n o
+  | n < 128 = word8Out (fromIntegral n) o
+  | otherwise = word8Out (fromIntegral (n .&. 127) .|. 128) o >> wide (n `shiftR` 7) o
+
+number :: Int -> Put
+number = wide . fromIntegral
+
+bytesOf :: B.ByteString -> Put
+bytesOf b o = do
+  let n = B.length b
+  number n o
+  p <- space n o
+  BU.unsafeUseAsCString b (\q -> copyBytes p (castPtr q) n)
+  u <- peek (used o)
+  poke (used o) (u + n)
+
+-- | UTF-8, where a lone surrogate is written like any other character.
+string :: String -> Put
+string s o = do
+  let size = sum' (map width s)
+  number size o
+  p <- space size o
+  let go _ [] = pure ()
+      go i (c : cs)
+        | n < 0x80 = put 0 n >> go (i + 1) cs
+        | n < 0x800 = put 0 (0xC0 .|. shiftR n 6) >> put 1 (low n) >> go (i + 2) cs
+        | n < 0x10000 = put 0 (0xE0 .|. shiftR n 12) >> put 1 (low (shiftR n 6)) >> put 2 (low n) >> go (i + 3) cs
+        | otherwise = put 0 (0xF0 .|. shiftR n 18) >> put 1 (low (shiftR n 12)) >> put 2 (low (shiftR n 6)) >> put 3 (low n) >> go (i + 4) cs
+        where
+          n = ord c
+          low x = 0x80 .|. (x .&. 0x3F)
+          put k x = pokeByteOff p (i + k) (fromIntegral x :: Word8)
+  go (0 :: Int) s
+  u <- peek (used o)
+  poke (used o) (u + size)
+  where
+    width c
+      | c < '\x80' = 1
+      | c < '\x800' = 2
+      | c < '\x10000' = 3
+      | otherwise = 4 :: Int
+    sum' = go 0 where
+      go !n [] = n
+      go !n (x : xs) = go (n + x) xs
+
+listOut :: (a -> Put) -> [a] -> Put
+listOut f xs o = number (length xs) o >> mapM_ (\x -> f x o) xs
+
+maybeOut :: (a -> Put) -> Maybe a -> Put
+maybeOut _ Nothing = word8Out 0
+maybeOut f (Just x) = word8Out 1 <> f x
+
+-- | A name in full the first time, then its place among the names written.
+name :: Name -> Put
+name n@(Name (OccName occ) flavour) o = do
+  m <- readIORef (known o)
+  case Map.lookup n m of
+    Just i -> number i o
+    Nothing -> do
+      number 0 o
+      string occ o
+      case flavour of
+        NameS -> tag 0 o
+        NameQ (ModName q) -> (tag 1 <> string q) o
+        NameU u -> (tag 2 <> wide (fromIntegral u)) o
+        NameL u -> (tag 3 <> wide (fromIntegral u)) o
+        NameG VarName p q -> (tag 4 <> origin p q) o
+        NameG DataName p q -> (tag 5 <> origin p q) o
+        NameG TcClsName p q -> (tag 6 <> origin p q) o
+#if __GLASGOW_HASKELL__ >= 908
+        NameG (FldName parent) p q -> (tag 7 <> origin p q <> string parent) o
+#endif
+      -- After its parts were forced: they may have thrown.
+      modifyIORef' (known o) (\k -> Map.insert n (Map.size k + 1) k)
+  where
+    origin (PkgName p) (ModName q) out = do
+      m <- readIORef (origins out)
+      case Map.lookup (p, q) m of
+        Just i -> number i out
+        Nothing -> do
+          (number 0 <> string p <> string q) out
+          writeIORef (origins out) (Map.insert (p, q) (Map.size m + 1) m)
+
+-- | The sign and size of a number: 0 and 1 for one that fits 64 bits, 2 and 3 for the digits of
+-- a longer one.
+integer :: Integer -> Put
+integer n
+  | n >= 0 = if n < bound then tag 0 <> wide (fromInteger n) else tag 2 <> string (show n)
+  | n > negate bound = tag 1 <> wide (fromInteger (negate n))
+  | otherwise = tag 3 <> string (show (negate n))
+  where bound = 18446744073709551616
+
+-- | A fraction as a decimal literal when it has one, else its two parts.
+rational :: Rational -> Put
+rational r = \o -> (boolOut (r < 0) <> case decimal (abs r) of
+  Just s | not (whole o) -> tag 0 <> string s
+  _ -> tag 1 <> integer (numerator (abs r)) <> integer (denominator r)) o
+  where
+    decimal x =
+      let d = denominator x
+          strip p k n = if n `mod` p == 0 then strip p (k + 1) (n `div` p) else (k :: Int, n)
+          (twos, d') = strip 2 0 d
+          (fives, d'') = strip 5 0 d'
+          places = max 1 (max twos fives)
+          digits = show (numerator x * 10 ^ places `div` d)
+          padded = replicate (places + 1 - length digits) '0' ++ digits
+          (whole, part) = splitAt (length padded - places) padded
+      in if d'' == 1 then Just (whole ++ "." ++ part) else Nothing
+
+exp_ :: Exp -> Put
+exp_ e = case e of
+  VarE n -> tag 1 <> name n
+  ConE n -> tag 2 <> name n
+  LitE l -> tag 3 <> lit l
+  AppE f x -> tag 4 <> exp_ f <> exp_ x
+  AppTypeE f t -> tag 5 <> exp_ f <> type_ t
+  InfixE a f b -> tag 6 <> maybeOut exp_ a <> exp_ f <> maybeOut exp_ b
+  UInfixE a f b -> tag 7 <> exp_ a <> exp_ f <> exp_ b
+  ParensE x -> tag 8 <> exp_ x
+  LamE ps x -> tag 9 <> listOut pat ps <> exp_ x
+  LamCaseE ms -> tag 10 <> listOut match_ ms
+  LamCasesE cs -> tag 11 <> listOut clause_ cs
+  TupE xs -> tag 12 <> listOut (maybeOut exp_) xs
+  UnboxedTupE xs -> tag 13 <> listOut (maybeOut exp_) xs
+  UnboxedSumE x a n -> tag 14 <> exp_ x <> number a <> number n
+  CondE a b c -> tag 15 <> exp_ a <> exp_ b <> exp_ c
+  MultiIfE as -> tag 16 <> listOut guarded as
+  LetE ds x -> tag 17 <> decs ds <> exp_ x
+  CaseE x ms -> tag 18 <> exp_ x <> listOut match_ ms
+  DoE m ss -> tag 19 <> maybeOut modName m <> listOut stmt ss
+  MDoE m ss -> tag 20 <> maybeOut modName m <> listOut stmt ss
+  CompE ss -> tag 21 <> listOut stmt ss
+  ArithSeqE r -> tag 22 <> case r of
+    FromR a -> exp_ a <> none <> none
+    FromThenR a b -> exp_ a <> maybeOut exp_ (Just b) <> none
+    FromToR a b -> exp_ a <> none <> maybeOut exp_ (Just b)
+    FromThenToR a b c -> exp_ a <> maybeOut exp_ (Just b) <> maybeOut exp_ (Just c)
+  ListE xs -> tag 23 <> listOut exp_ xs
+  SigE x t -> tag 24 <> exp_ x <> type_ t
+  RecConE n fs -> tag 25 <> name n <> listOut field fs
+  RecUpdE x fs -> tag 26 <> exp_ x <> listOut field fs
+  StaticE x -> tag 27 <> exp_ x
+  UnboundVarE n -> tag 28 <> name n
+  LabelE s -> tag 29 <> string s
+  ImplicitParamVarE s -> tag 30 <> string s
+  GetFieldE x s -> tag 31 <> exp_ x <> string s
+  ProjectionE ss -> tag 32 <> listOut string (toList ss)
+#if __GLASGOW_HASKELL__ >= 908
+  TypedBracketE x -> tag 33 <> exp_ x
+  TypedSpliceE x -> tag 34 <> exp_ x
+#endif
+#if __GLASGOW_HASKELL__ >= 910
+  TypeE t -> tag 35 <> type_ t
+#endif
+  where
+    field (n, x) = name n <> exp_ x
+    modName (ModName m) = string m
+    none = word8Out 0
+
+lit :: Lit -> Put
+lit l = case l of
+  CharL c -> tag 1 <> number (ord c)
+  StringL s -> tag 2 <> string s
+  IntegerL n -> tag 3 <> integer n
+  RationalL r -> tag 4 <> rational r
+  IntPrimL n -> tag 5 <> integer n
+  WordPrimL n -> tag 6 <> integer n
+  FloatPrimL r -> tag 7 <> rational r
+  DoublePrimL r -> tag 8 <> rational r
+  StringPrimL ws -> tag 9 <> bytesOf (B.pack ws)
+  BytesPrimL (Bytes p off size) -> \o -> do
+    b <- withForeignPtr p $ \q -> B.packCStringLen (castPtr q `plusPtr` fromIntegral off, fromIntegral size)
+    (tag 9 <> bytesOf b) o
+  CharPrimL c -> tag 11 <> number (ord c)
+
+guarded :: (Guard, Exp) -> Put
+guarded (g, x) = (case g of
+  NormalG c -> tag 0 <> exp_ c
+  PatG ss -> tag 1 <> listOut stmt ss) <> exp_ x
+
+bodyOut :: Body -> Put
+bodyOut (NormalB x) = tag 0 <> exp_ x
+bodyOut (GuardedB as) = tag 1 <> listOut guarded as
+
+match_ :: Match -> Put
+match_ (Match p b ds) = pat p <> bodyOut b <> decs ds
+
+clause_ :: Clause -> Put
+clause_ (Clause ps b ds) = listOut pat ps <> bodyOut b <> decs ds
+
+stmt :: Stmt -> Put
+stmt s = case s of
+  BindS p x -> tag 1 <> pat p <> exp_ x
+  LetS ds -> tag 2 <> decs ds
+  NoBindS x -> tag 3 <> exp_ x
+  ParS sss -> tag 4 <> listOut (listOut stmt) sss
+  RecS ss -> tag 5 <> listOut stmt ss
+
+pat :: Pat -> Put
+pat p = case p of
+  LitP l -> tag 1 <> lit l
+  VarP n -> tag 2 <> name n
+  TupP ps -> tag 3 <> listOut pat ps
+  UnboxedTupP ps -> tag 4 <> listOut pat ps
+  UnboxedSumP q a n -> tag 5 <> pat q <> number a <> number n
+  ConP n ts ps -> tag 6 <> name n <> listOut type_ ts <> listOut pat ps
+  InfixP a n b -> tag 7 <> pat a <> name n <> pat b
+  UInfixP a n b -> tag 8 <> pat a <> name n <> pat b
+  ParensP q -> tag 9 <> pat q
+  TildeP q -> tag 10 <> pat q
+  BangP q -> tag 11 <> pat q
+  AsP n q -> tag 12 <> name n <> pat q
+  WildP -> tag 13
+  RecP n fs -> tag 14 <> name n <> listOut (\(f, q) -> name f <> pat q) fs
+  ListP ps -> tag 15 <> listOut pat ps
+  SigP q t -> tag 16 <> pat q <> type_ t
+  ViewP x q -> tag 17 <> exp_ x <> pat q
+#if __GLASGOW_HASKELL__ >= 910
+  TypeP t -> tag 18 <> type_ t
+  InvisP t -> tag 19 <> type_ t
+#endif
+
+type_ :: Type -> Put
+type_ t = case t of
+  ForallT bs c x -> tag 1 <> listOut binderOut bs <> cxt_ c <> type_ x
+  ForallVisT bs x -> tag 2 <> listOut binderOut bs <> type_ x
+  AppT f x -> tag 3 <> type_ f <> type_ x
+  AppKindT f k -> tag 4 <> type_ f <> type_ k
+  SigT x k -> tag 5 <> type_ x <> type_ k
+  VarT n -> tag 6 <> name n
+  ConT n -> tag 7 <> name n
+  PromotedT n -> tag 8 <> name n
+  InfixT a n b -> tag 9 <> type_ a <> name n <> type_ b
+  UInfixT a n b -> tag 10 <> type_ a <> name n <> type_ b
+  PromotedInfixT a n b -> tag 11 <> type_ a <> name n <> type_ b
+  PromotedUInfixT a n b -> tag 12 <> type_ a <> name n <> type_ b
+  ParensT x -> tag 13 <> type_ x
+  TupleT n -> tag 14 <> number n
+  UnboxedTupleT n -> tag 15 <> number n
+  UnboxedSumT n -> tag 16 <> number n
+  ArrowT -> tag 17
+  MulArrowT -> tag 18
+  EqualityT -> tag 19
+  ListT -> tag 20
+  PromotedTupleT n -> tag 21 <> number n
+  PromotedNilT -> tag 22
+  PromotedConsT -> tag 23
+  StarT -> tag 24
+  ConstraintT -> tag 25
+  LitT l -> tag 26 <> case l of
+    NumTyLit n -> tag 0 <> integer n
+    StrTyLit s -> tag 1 <> string s
+    CharTyLit c -> tag 2 <> number (ord c)
+  WildCardT -> tag 27
+  ImplicitParamT s x -> tag 28 <> string s <> type_ x
+
+cxt_ :: Cxt -> Put
+cxt_ = listOut type_
+
+-- | How a binder may be given: 0 for the usual way, 1 for `{a}` in a `forall` and `@a` in a
+-- declaration.
+class Flag f where
+  flagOut :: f -> Word8
+  flagIn :: Word8 -> f
+
+instance Flag () where
+  flagOut _ = 0
+  flagIn _ = ()
+
+instance Flag Specificity where
+  flagOut s = if s == InferredSpec then 1 else 0
+  flagIn n = if n == 1 then InferredSpec else SpecifiedSpec
+
+#if __GLASGOW_HASKELL__ >= 908
+instance Flag BndrVis where
+  flagOut s = if s == BndrInvis then 1 else 0
+  flagIn n = if n == 1 then BndrInvis else BndrReq
+#endif
+
+binderOut :: Flag f => TyVarBndr f -> Put
+binderOut b = case b of
+  PlainTV n f -> word8Out (flagOut f) <> name n <> word8Out 0
+  KindedTV n f k -> word8Out (flagOut f) <> name n <> word8Out 1 <> type_ k
+
+-- | Declarations, without the pragmas that fhc's fast compiler ignores if they are for that one.
+decs :: [Dec] -> Put
+decs ds o = listOut decOut (if whole o then ds else filter used' ds) o
+  where
+    used' (PragmaD (CompleteP {})) = True
+    used' (PragmaD _) = False
+    used' _ = True
+
+decOut :: Dec -> Put
+decOut d = case d of
+  FunD n cs -> tag 1 <> name n <> listOut clause_ cs
+  ValD p b ds -> tag 2 <> pat p <> bodyOut b <> decs ds
+  DataD c n bs k cons ders -> tag 3 <> cxt_ c <> name n <> listOut binderOut bs <> maybeOut type_ k <> listOut con cons <> listOut deriv ders
+  NewtypeD c n bs k co ders -> tag 4 <> cxt_ c <> name n <> listOut binderOut bs <> maybeOut type_ k <> con co <> listOut deriv ders
+  TypeDataD n bs k cons -> tag 5 <> name n <> listOut binderOut bs <> maybeOut type_ k <> listOut con cons
+  TySynD n bs t -> tag 6 <> name n <> listOut binderOut bs <> type_ t
+  ClassD c n bs fds ds -> tag 7 <> cxt_ c <> name n <> listOut binderOut bs <> listOut funDep fds <> decs ds
+  InstanceD o c t ds -> tag 8 <> maybeOut overlap o <> cxt_ c <> type_ t <> decs ds
+  SigD n t -> tag 9 <> name n <> type_ t
+  KiSigD n t -> tag 10 <> name n <> type_ t
+  ForeignD (ImportF cc s e n t) -> tag 11 <> tag 0 <> callConv cc <> safety s <> string e <> name n <> type_ t
+  ForeignD (ExportF cc e n t) -> tag 11 <> tag 1 <> callConv cc <> tag 0 <> string e <> name n <> type_ t
+#if __GLASGOW_HASKELL__ >= 910
+  InfixD (Fixity p dir) _ n -> tag 12 <> number p <> direction dir <> name n
+  DefaultD ts -> tag 13 <> listOut type_ ts
+#else
+  InfixD (Fixity p dir) n -> tag 12 <> number p <> direction dir <> name n
+  DefaultD ts -> tag 13 <> listOut type_ ts
+#endif
+  PragmaD p -> pragma p
+  DataFamilyD n bs k -> tag 15 <> name n <> listOut binderOut bs <> maybeOut type_ k
+  DataInstD c bs t k cons ders -> tag 16 <> cxt_ c <> maybeOut (listOut binderOut) bs <> type_ t <> maybeOut type_ k <> listOut con cons <> listOut deriv ders
+  NewtypeInstD c bs t k co ders -> tag 17 <> cxt_ c <> maybeOut (listOut binderOut) bs <> type_ t <> maybeOut type_ k <> con co <> listOut deriv ders
+  TySynInstD e -> tag 18 <> equation e
+  OpenTypeFamilyD h -> tag 19 <> familyHead h
+  ClosedTypeFamilyD h es -> tag 20 <> familyHead h <> listOut equation es
+  RoleAnnotD n rs -> tag 21 <> name n <> listOut (word8Out . roleTag) rs
+  StandaloneDerivD s c t -> tag 22 <> maybeOut strategy s <> cxt_ c <> type_ t
+  DefaultSigD n t -> tag 23 <> name n <> type_ t
+  PatSynD n as dir p -> tag 24 <> name n <> patSynArgs as <> patSynDir dir <> pat p
+  PatSynSigD n t -> tag 25 <> name n <> type_ t
+  ImplicitParamBindD s x -> tag 26 <> string s <> exp_ x
+  where
+    callConv cc = word8Out (case cc of CCall -> 0; CApi -> 1; Prim -> 2; StdCall -> 3; JavaScript -> 4)
+    safety s = word8Out (case s of Safe -> 0; Unsafe -> 1; Interruptible -> 2)
+    direction x = word8Out (case x of InfixL -> 0; InfixR -> 1; InfixN -> 2)
+    funDep (FunDep a b) = listOut name a <> listOut name b
+    overlap o = word8Out (case o of Overlappable -> 1; Overlapping -> 2; Overlaps -> 3; Incoherent -> 4)
+    roleTag r = case r of NominalR -> 0; RepresentationalR -> 1; PhantomR -> 2; InferR -> 3
+    patSynArgs a = case a of
+      PrefixPatSyn ns -> tag 0 <> listOut name ns
+      InfixPatSyn x y -> tag 1 <> listOut name [x, y]
+      RecordPatSyn ns -> tag 2 <> listOut name ns
+    patSynDir x = case x of
+      Unidir -> tag 0
+      ImplBidir -> tag 1
+      ExplBidir cs -> tag 2 <> listOut clause_ cs
+
+pragma :: Pragma -> Put
+pragma p = case p of
+  CompleteP ns t -> tag 14 <> listOut name ns <> maybeOut name t
+  InlineP n i m ps -> tag 27 <> name n <> inline i <> word8Out (case m of ConLike -> 1; FunLike -> 0) <> phases ps
+  OpaqueP n -> tag 28 <> name n
+  SpecialiseP n t i ps -> tag 29 <> name n <> type_ t <> maybeOut inline i <> phases ps
+  SpecialiseInstP t -> tag 30 <> type_ t
+  RuleP s bs vs l r ps -> tag 31 <> string s <> maybeOut (listOut binderOut) bs <> listOut var vs <> exp_ l <> exp_ r <> phases ps
+  AnnP t e -> tag 32 <> target t <> exp_ e
+  LineP n f -> tag 33 <> number n <> string f
+#if __GLASGOW_HASKELL__ >= 910
+  SCCP n s -> tag 34 <> name n <> maybeOut string s
+#endif
+  where
+    inline i = word8Out (case i of NoInline -> 0; Inline -> 1; Inlinable -> 2)
+    phases ps = case ps of
+      AllPhases -> tag 0
+      FromPhase n -> tag 1 <> number n
+      BeforePhase n -> tag 2 <> number n
+    var v = case v of
+      RuleVar n -> name n <> tag 0
+      TypedRuleVar n t -> name n <> tag 1 <> type_ t
+    target t = case t of
+      ModuleAnnotation -> tag 0
+      TypeAnnotation n -> tag 1 <> name n
+      ValueAnnotation n -> tag 2 <> name n
+
+strategy :: DerivStrategy -> Put
+strategy s = case s of
+  StockStrategy -> tag 1
+  NewtypeStrategy -> tag 2
+  AnyclassStrategy -> tag 3
+  ViaStrategy t -> tag 4 <> type_ t
+
+deriv :: DerivClause -> Put
+deriv (DerivClause s c) = maybeOut strategy s <> cxt_ c
+
+equation :: TySynEqn -> Put
+equation (TySynEqn bs l r) = maybeOut (listOut binderOut) bs <> type_ l <> type_ r
+
+familyHead :: TypeFamilyHead -> Put
+familyHead (TypeFamilyHead n bs r inj) = name n <> listOut binderOut bs <> result <> maybeOut injective inj
+  where
+    result = case r of
+      NoSig -> tag 0
+      KindSig k -> tag 1 <> type_ k
+      TyVarSig b -> tag 2 <> binderOut b
+    injective (InjectivityAnn a bs') = name a <> listOut name bs'
+
+con :: Con -> Put
+con c = case c of
+  NormalC n fs -> tag 1 <> name n <> listOut bang fs
+  RecC n fs -> tag 2 <> name n <> listOut varBang fs
+  InfixC a n b -> tag 3 <> bang a <> name n <> bang b
+  ForallC bs cx x -> tag 4 <> listOut binderOut bs <> cxt_ cx <> con x
+  GadtC ns fs t -> tag 5 <> listOut name ns <> listOut bang fs <> type_ t
+  RecGadtC ns fs t -> tag 6 <> listOut name ns <> listOut varBang fs <> type_ t
+  where
+    bang (b, t) = bangOut b <> type_ t
+    varBang (n, b, t) = name n <> bangOut b <> type_ t
+
+bangOut :: Bang -> Put
+bangOut (Bang u s) = word8Out (3 * unpack + strict)
+  where
+    unpack = case u of NoSourceUnpackedness -> 0; SourceNoUnpack -> 1; SourceUnpack -> 2
+    strict = case s of NoSourceStrictness -> 0; SourceLazy -> 1; SourceStrict -> 2
+
+-- ---------------------------------------------------------------------------------------------
+-- Reading
+
+data In = In
+  { bytes :: B.ByteString
+  , offset :: IORef Int
+  , seen :: IORef (Map.Map Int Name)
+  , seenOrigins :: IORef (Map.Map Int (String, String))
+  }
+
+newtype Get a = Get { runGet :: In -> IO a } deriving Functor
+
+instance Applicative Get where
+  pure x = Get (\_ -> pure x)
+  (<*>) = ap
+
+instance Monad Get where
+  Get m >>= f = Get (\i -> m i >>= \x -> runGet (f x) i)
+
+instance MonadIO Get where
+  liftIO m = Get (const m)
+
+input :: B.ByteString -> IO In
+input b = In b <$> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
+
+word8 :: Get Word8
+word8 = Get $ \i -> do
+  n <- readIORef (offset i)
+  writeIORef (offset i) $! n + 1
+  if n < B.length (bytes i) then pure (BU.unsafeIndex (bytes i) n) else throwIO (ErrorCall "message cut short")
+
+bool :: Get Bool
+bool = (/= 0) <$> word8
+
+word64 :: Get Word64
+word64 = go 0 0
+  where
+    go !shift !n = do
+      b <- word8
+      let n' = n .|. (fromIntegral (b .&. 127) `unsafeShiftL` shift)
+      if b >= 128 then go (shift + 7) n' else pure n'
+
+word :: Get Int
+word = fromIntegral <$> word64
+
+-- | What `fixed` writes.
+eight :: Get Word64
+eight = foldr (\b n -> n `unsafeShiftL` 8 .|. fromIntegral b) 0 <$> replicateM 8 word8
+
+chunk :: Get B.ByteString
+chunk = do
+  n <- word
+  Get $ \i -> do
+    k <- readIORef (offset i)
+    when (k + n > B.length (bytes i)) (throwIO (ErrorCall "message cut short"))
+    writeIORef (offset i) $! k + n
+    pure (B.take n (B.drop k (bytes i)))
+
+str :: Get String
+str = decode . B.unpack <$> chunk
+  where
+    decode [] = []
+    decode (a : as)
+      | a < 0x80 = chr (fromIntegral a) : decode as
+      | a < 0xE0, b : r <- as = make [a .&. 0x1F, b] : decode r
+      | a < 0xF0, b : c : r <- as = make [a .&. 0x0F, b, c] : decode r
+      | b : c : d : r <- as = make [a .&. 0x07, b, c, d] : decode r
+      | otherwise = []
+    make (x : xs) = chr (foldl (\n b -> n * 64 + fromIntegral (b .&. 0x3F)) (fromIntegral x) xs)
+    make [] = '?'
+
+listOf :: Get a -> Get [a]
+listOf g = word >>= \n -> replicateM n g
+
+maybeOf :: Get a -> Get (Maybe a)
+maybeOf g = bool >>= \b -> if b then Just <$> g else pure Nothing
+
+nameIn :: Get Name
+nameIn = do
+  k <- word
+  if k > 0 then Get (\i -> (Map.! k) <$> readIORef (seen i)) else do
+    occ <- OccName <$> str
+    t <- word8
+    n <- Name occ <$> case t of
+      0 -> pure NameS
+      1 -> NameQ . ModName <$> str
+      2 -> NameU . fromIntegral <$> word64
+      3 -> NameL . fromIntegral <$> word64
+      4 -> global VarName
+      5 -> global DataName
+      6 -> global TcClsName
+#if __GLASGOW_HASKELL__ >= 908
+      _ -> origin >>= \(p, m) -> (\parent -> NameG (FldName parent) (PkgName p) (ModName m)) <$> str
+#else
+      _ -> origin >>= \(p, m) -> NameG VarName (PkgName p) (ModName m) <$ str
+#endif
+    Get (\i -> modifyIORef' (seen i) (\m -> Map.insert (Map.size m + 1) n m))
+    pure n
+  where
+    global s = (\(p, m) -> NameG s (PkgName p) (ModName m)) <$> origin
+    origin = do
+      k <- word
+      if k > 0 then Get (\i -> (Map.! k) <$> readIORef (seenOrigins i)) else do
+        o <- (,) <$> str <*> str
+        o <$ Get (\i -> modifyIORef' (seenOrigins i) (\m -> Map.insert (Map.size m + 1) o m))
+
+integerIn :: Get Integer
+integerIn = word8 >>= \t -> case t of
+  0 -> toInteger <$> word64
+  1 -> negate . toInteger <$> word64
+  2 -> read <$> str
+  _ -> negate . read <$> str
+
+typeIn :: Get Type
+typeIn = word8 >>= \t -> case t of
+  1 -> ForallT <$> listOf binder <*> listOf typeIn <*> typeIn
+  2 -> ForallVisT <$> listOf binder <*> typeIn
+  3 -> AppT <$> typeIn <*> typeIn
+  4 -> AppKindT <$> typeIn <*> typeIn
+  5 -> SigT <$> typeIn <*> typeIn
+  6 -> VarT <$> nameIn
+  7 -> ConT <$> nameIn
+  8 -> PromotedT <$> nameIn
+  14 -> TupleT <$> word
+  15 -> UnboxedTupleT <$> word
+  16 -> UnboxedSumT <$> word
+  17 -> pure ArrowT
+  18 -> pure MulArrowT
+  19 -> pure EqualityT
+  20 -> pure ListT
+  21 -> PromotedTupleT <$> word
+  22 -> pure PromotedNilT
+  23 -> pure PromotedConsT
+  24 -> pure StarT
+  25 -> pure ConstraintT
+  26 -> LitT <$> (word8 >>= \k -> case k of
+    0 -> NumTyLit <$> integerIn
+    1 -> StrTyLit <$> str
+    _ -> CharTyLit . chr <$> word)
+  27 -> pure WildCardT
+  28 -> ImplicitParamT <$> str <*> typeIn
+  _ -> bad "type" t
+
+bad :: String -> Word8 -> Get a
+bad what t = liftIO (throwIO (ErrorCall ("unknown " ++ what ++ " " ++ show t)))
+
+binder :: Flag f => Get (TyVarBndr f)
+binder = do
+  f <- flagIn <$> word8
+  n <- nameIn
+  k <- maybeOf typeIn
+  pure (maybe (PlainTV n f) (KindedTV n f) k)
+
+info :: Get Info
+info = word8 >>= \t -> case t of
+  1 -> ClassI <$> dec <*> listOf dec
+  2 -> ClassOpI <$> nameIn <*> typeIn <*> nameIn
+  3 -> TyConI <$> dec
+  4 -> FamilyI <$> dec <*> listOf dec
+  5 -> PrimTyConI <$> nameIn <*> word <*> bool
+  6 -> DataConI <$> nameIn <*> typeIn <*> nameIn
+  7 -> PatSynI <$> nameIn <*> typeIn
+  8 -> (\n x -> VarI n x Nothing) <$> nameIn <*> typeIn
+  9 -> TyVarI <$> nameIn <*> typeIn
+  _ -> bad "info" t
+
+-- | The declarations that 'reify' returns.
+dec :: Get Dec
+dec = word8 >>= \t -> case t of
+  3 -> (\c n bs k cons -> DataD c n bs k cons []) <$> listOf typeIn <*> nameIn <*> listOf binder <*> maybeOf typeIn <*> listOf conIn
+  4 -> (\c n bs k co -> NewtypeD c n bs k co []) <$> listOf typeIn <*> nameIn <*> listOf binder <*> maybeOf typeIn <*> conIn
+  5 -> TypeDataD <$> nameIn <*> listOf binder <*> maybeOf typeIn <*> listOf conIn
+  6 -> TySynD <$> nameIn <*> listOf binder <*> typeIn
+  7 -> ClassD <$> listOf typeIn <*> nameIn <*> listOf binder <*> listOf (FunDep <$> listOf nameIn <*> listOf nameIn) <*> listOf dec
+  8 -> (\o c x -> InstanceD o c x []) <$> maybeOf overlap <*> listOf typeIn <*> typeIn
+  9 -> SigD <$> nameIn <*> typeIn
+  15 -> DataFamilyD <$> nameIn <*> listOf binder <*> maybeOf typeIn
+  16 -> (\c bs x k cons -> DataInstD c bs x k cons []) <$> listOf typeIn <*> maybeOf (listOf binder) <*> typeIn <*> maybeOf typeIn <*> listOf conIn
+  17 -> (\c bs x k co -> NewtypeInstD c bs x k co []) <$> listOf typeIn <*> maybeOf (listOf binder) <*> typeIn <*> maybeOf typeIn <*> conIn
+  18 -> TySynInstD <$> eqn
+  19 -> OpenTypeFamilyD <$> headIn
+  20 -> ClosedTypeFamilyD <$> headIn <*> listOf eqn
+  23 -> DefaultSigD <$> nameIn <*> typeIn
+  _ -> bad "declaration" t
+  where
+    overlap = (\n -> [Overlappable, Overlapping, Overlaps, Incoherent] !! (fromIntegral n - 1)) <$> word8
+    eqn = TySynEqn <$> maybeOf (listOf binder) <*> typeIn <*> typeIn
+    headIn = TypeFamilyHead <$> nameIn <*> listOf binder <*> result <*> maybeOf (InjectivityAnn <$> nameIn <*> listOf nameIn)
+    result = word8 >>= \k -> case k of
+      0 -> pure NoSig
+      1 -> KindSig <$> typeIn
+      _ -> TyVarSig <$> binder
+
+conIn :: Get Con
+conIn = word8 >>= \t -> case t of
+  1 -> NormalC <$> nameIn <*> listOf bang
+  2 -> RecC <$> nameIn <*> listOf varBang
+  3 -> InfixC <$> bang <*> nameIn <*> bang
+  4 -> ForallC <$> listOf binder <*> listOf typeIn <*> conIn
+  5 -> GadtC <$> listOf nameIn <*> listOf bang <*> typeIn
+  _ -> RecGadtC <$> listOf nameIn <*> listOf varBang <*> typeIn
+  where
+    bang = (,) <$> bangIn <*> typeIn
+    varBang = (,,) <$> nameIn <*> bangIn <*> typeIn
+    bangIn = do
+      (u, s) <- (`divMod` 3) . fromIntegral <$> word8
+      pure (Bang ([NoSourceUnpackedness, SourceNoUnpack, SourceUnpack] !! u) ([NoSourceStrictness, SourceLazy, SourceStrict] !! s))
+
+fixity :: Get Fixity
+fixity = Fixity <$> word <*> ((\n -> [InfixL, InfixR, InfixN] !! fromIntegral n) <$> word8)
+
+role :: Get Role
+role = (\n -> [NominalR, RepresentationalR, PhantomR, InferR] !! fromIntegral n) <$> word8

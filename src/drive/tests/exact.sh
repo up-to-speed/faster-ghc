@@ -1,0 +1,104 @@
+#!/bin/bash
+# The exact compiler in the driver: its files and those of `ghc -c` for the project `exact` must be the same, and each must take the other's.
+# Needs what run.sh needs.
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+fhc=${FHC_PROGRAM:-$root/out/fhc}
+tmp=$(cd "$(mktemp -d)" && pwd -P)
+export FHC_CACHE=${FHC_CACHE:-$tmp/cache} FHC_COMPILER=exact
+# A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
+mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
+if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+export HOME=$tmp/home
+cp -R "$here/exact" "$tmp/exact"; cd "$tmp/exact" || exit 1
+trap '"$fhc" clean; rm -rf "$tmp"' EXIT
+failures=0
+out=dist-newstyle/fhc/exact
+
+# check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
+check() {
+    local name=$1 want=$2 pattern=$3 text code good=1
+    shift 3
+    text=$("$@" 2>&1); code=$?
+    [ "$code" = "$want" ] || good=0
+    if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$text" && good=0
+    else grep -Eq -- "$pattern" <<<"$text" || good=0; fi
+    if [ $good = 1 ]; then echo "ok      $name"; else
+        failures=$((failures + 1))
+        echo "FAILED  $name: exit status $code, wanted $want and /$pattern/ in:"; sed 's/^/        /' <<<"$text" | tail -${LINES_SHOWN:-15}
+    fi
+}
+# The interface and object files that a build left, in a folder of their own.
+keep() { rm -rf "$tmp/$1"; mkdir "$tmp/$1"; (cd $out && find . -name '*.dyn_*' -type f | cpio -pdm --quiet "$tmp/$1"); }
+# compare KEPT PATTERN COMMAND: runs a command on each of GHC's files $1 and the one in KEPT, $2. There have to be as many of both.
+compare() {
+    local one=$1 pattern=$2 files
+    files=$(cd "$tmp/ghc" && find . -name "$pattern" | sort)
+    [ "$files" ] && [ "$files" = "$(cd "$tmp/$one" && find . -name "$pattern" | sort)" ] || { echo "not the same files"; return 1; }
+    for f in $files; do bash -c "$3" compare "$tmp/ghc/$f" "$tmp/$one/$f" || { echo "$f"; return 1; }; done
+}
+
+"$fhc" build all >"$tmp/first" 2>&1; code=$?
+check "a first build works" 0 "Linking" bash -c "cat '$tmp/first'; exit $code"
+check "GHC compiles the module that asks for -O" 0 "^GHC compiles ropes/src/Ropes/Fast.hs: it asks for -O\.$" cat "$tmp/first"
+check "and no others, although one has splices" 0 "^1$" grep -c "^GHC compiles" "$tmp/first"
+check "C code of foreign declarations gets its header" 0 "ropes_pull" grep -r --include=Calls_stub.h ropes_pull dist-newstyle/fhc
+check "no server is needed" 1 "" test -e dist-newstyle/fhc/server
+check "the program runs" 0 "^\[4,3,1\]$" "$fhc" run climb
+check "hs-boot files get their files" 0 "" ls $out/ropes-0.3-inplace/Ropes/End.dyn_hi-boot $out/ropes-0.3-inplace/Ropes/End.dyn_o-boot
+check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
+keep ours
+
+echo "-- a comment" >>ropes/src/Ropes/Table.hs
+check "what splices ran and what depends on it by its interface only: a comment changes neither" 0 "!Compiling Ropes.Spliced" "$fhc" build all
+sed -i '' 's/(table)/(table, other)/; s/^-- a comment$/other = ()/' ropes/src/Ropes/Table.hs
+at_once() { "$fhc" build all >"$tmp/out" && grep "Compiling Ropes.Fast" "$tmp/out" && ! grep "^GHC compiles" "$tmp/out"; }
+check "GHC gets its modules at once when only their imports have changed" 0 "" at_once
+sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
+check "changed code reaches the splices that run it" 0 "Compiling Ropes.Spliced" "$fhc" build all
+sed -i '' 's/i \* i \* i/i * i/; s/(table, other)/(table)/; /^other = ()$/d' ropes/src/Ropes/Table.hs
+sed -i '' 's/LENGTH 40/LENGTH 42/' ropes/include/length.h
+check "a changed header reaches CPP" 0 "Compiling Ropes.Macros" "$fhc" build all
+sed -i '' 's/LENGTH 42/LENGTH 40/' ropes/include/length.h
+echo "wrong = not 'x'" >>ropes/strands/Ropes/Strand.hs
+check "GHC words an error, with the path from the project's directory" 1 "^ropes/strands/Ropes/Strand.hs:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+check "the broken component is named" 1 "Failed to build" "$fhc" build all
+sed -i '' '$d' ropes/strands/Ropes/Strand.hs
+check "the build is good again" 0 "!rror" "$fhc" build all
+sed -i '' '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Strand.hs; echo "waste x = ()" >>ropes/strands/Ropes/Strand.hs
+warned() { "$fhc" build all >"$tmp/out" 2>&1 && ! grep "^GHC compiles" "$tmp/out" && cat "$tmp/out"; }
+check "a warning needs no GHC, and has the path from the project's directory" 0 "^ropes/strands/Ropes/Strand.hs:[0-9]+:7: warning: \[GHC-40910\] \[-Wunused-matches\]$" warned
+sed -i '' '1s/^{-# OPTIONS_GHC -Wunused-matches #-} //; $d' ropes/strands/Ropes/Strand.hs
+
+mkdir ropes/src/Extra; echo "module Extra.More where" >ropes/src/Extra/More.hs
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Extra.More ()/' ropes/src/Ropes.hs
+check "a new module is compiled" 0 "Compiling Extra.More" "$fhc" build all
+sed -i '' 's/; import Extra.More ()//' ropes/src/Ropes.hs; rm -r ropes/src/Extra
+"$fhc" build all >/dev/null 2>&1
+check "the files of a removed module go" 1 "" test -e $out/ropes-0.3-inplace/Extra/More.dyn_hi
+keep again
+
+# The same places, or the paths in the files would differ.
+"$fhc" clean
+check "GHC can compile every module by itself" 0 "Linking" env FHC_COMPILER=ghc-modules "$fhc" build all
+keep ghc
+check "that program runs too" 0 "^\[4,3,1\]$" env FHC_COMPILER=ghc-modules "$fhc" run climb
+for one in ours again; do
+    # Numbers in local labels may differ, and so may the hashes of object files, which are in the interfaces of modules whose splices ran them.
+    check "all interface files are GHC's ($one)" 0 "" compare $one '*.dyn_hi*' 'shown() { ghc --show-iface "$1" | grep -v "^addDependentFile .*dyn_o\|^  interface hash:"; }; cmp -s "$1" "$2" || { shown "$1" | grep "^addDependentFile"; diff <(shown "$1") <(shown "$2"); }'
+    check "all object files have GHC's symbols ($one)" 0 "" compare $one '*.dyn_o' 'diff <(nm -gj "$1") <(nm -gj "$2") && diff <(size "$1" | cut -f 1-5) <(size "$2" | cut -f 1-5)'
+done
+
+# GHC would need a library of the unit whose code a splice runs; its object files are enough for fhc.
+sed -i '' 's/^module Climb/{-# LANGUAGE TemplateHaskell #-}\nmodule Climb/; s/show total,/show total, $(pure (LitE (StringL (show total)))),/; s/^import Ropes (total)/import Language.Haskell.TH (Exp (..), Lit (..)); import Ropes (total)/' climb/src/Climb.hs
+sed -i '' 's/base, ropes, ropes:strands/base, ropes, ropes:strands, template-haskell/' climb/climb.cabal
+check "a splice can run code of another package" 0 "!^GHC compiles this project" "$fhc" build all
+one_total() { [ "$("$fhc" run climb | head -2 | sort -u | grep -c .)" = 1 ]; }
+check "and gets its value" 0 "" one_total
+sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
+check "changed code reaches the splices of other packages" 0 "Compiling Climb" "$fhc" build all
+check "which get the new value" 0 "" one_total
+# GHC can't do this for several packages at once.
+sed -i '' 's/Ropes.Knot as Ropes.Again,//' ropes/ropes.cabal; sed -i '' 's/Ropes.Again/Ropes.Knot/; s/^module Climb/{-# OPTIONS_GHC -O #-}\nmodule Climb/' climb/src/Climb.hs
+check "GHC compiles the whole project if it has to compile such a module" 0 "^GHC compiles this project: the splices in climb/src/Climb.hs may need ropes" "$fhc" build all
+[ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

@@ -1,0 +1,287 @@
+namespace fhc.drive
+
+/// What the processes that compile modules are told when they start.
+@derive(std.Json)
+struct Order {
+    units: Vec<Source>
+    modules: Vec<Home>
+    packages: Packages
+    tools: Tools
+    root: str
+    state: str
+}
+
+/// A module of the project.
+@derive(std.Json)
+pub struct Home {
+    /// Stands for it in the interfaces of others.
+    pub number: u32
+    /// Index into the units.
+    pub unit: u64
+    pub name: str
+    pub file: str
+    /// Whether this is its `hs-boot` file.
+    pub boot: bool
+    /// Where its interface and its object file go.
+    pub iface: str
+    pub object: str
+}
+
+/// A module to compile.
+@derive(std.Json)
+pub struct Task {
+    pub number: u32
+    /// The modules it imports, directly or not.
+    pub imports: Vec<Reached>
+    /// The numbers of `hs-boot` files that it reaches besides the modules themselves.
+    pub boots: Vec<u32> = []
+    /// The number of its own `hs-boot` file, or 0.
+    pub boot: u32
+    /// What the process hasn't been told of yet. The first of these units comes after those that it knows.
+    pub units: Vec<ExactUnit> = []
+    pub homes: Vec<Home> = []
+    /// The files that describe packages built since the process started. They are only said for a module that may have splices, which can run their code.
+    pub confs: Vec<str> = []
+    /// The folder of the server that runs the module's splices, if it isn't the one of the order.
+    pub splices: str = ""
+}
+
+@derive(std.Json)
+pub struct Reached {
+    pub number: u32
+    /// The hash of its object file.
+    pub object: str
+}
+
+@derive(std.Json)
+pub struct Answer {
+    pub ok: bool
+    /// Whether this only says that the interface is there, so that other modules can go on with it. Another answer follows when the object file is there too.
+    more: bool = false
+    /// What fhc can't do that the module needs.
+    pub lacks: str
+    pub messages: Vec<str>
+    printed: str
+    /// Files read by CPP and by splices.
+    files: Vec<str>
+    /// The modules whose code splices needed.
+    ran: Vec<u32>
+    /// The hashes of the source as it was read, of the interface and of the object file.
+    source: str
+    iface: str
+    object: str
+    /// The hash of what the module offers to others, as GHC has it (`mi_mod_hash`). Only from the exact compiler.
+    pub abi: str
+    /// How long its stages took, for `-v2`.
+    pub laps: str
+}
+
+/// How to start a process that compiles modules.
+pub struct Compiler {
+    pub command: std.sys.Command
+    /// The file to which it writes what goes wrong in itself.
+    pub log: str
+    /// How many MB it may take.
+    pub memory: u64
+    /// What splices run with, if the process is the exact compiler and hears of units as it goes.
+    splices: Option<SpliceOrder> = .None
+}
+
+/// Has a process compile a module, starting it if there is none. There is none afterwards if it didn't survive that. `early` gets an answer with the hashes of the
+/// interface as soon as that is there. The process may still refuse the module after this.
+pub fn Compiler.ask(c: Compiler, mut child: Option<std.sys.IoChild>, t: Task, early: |Answer| -> ()) -> Answer needs { std.sys.Process } {
+    let p = match std.mem.replace(mut child, .None) {
+        .Some(p) => p
+        .None => std.sys.spawn_io(c.command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: c.log.clone(), append: true }, own_group: false, reset_sigpipe: true }) catch { _ => { return Answer.refuse("fhc can't start itself") } }
+    }
+    let got = std.bytes.Bytes.new()
+    let answer = Answer.refuse("a damaged answer")
+    let ok = try {
+        p.write_all(std.bytes.of_str("${std.json.encode(t)}\n"))?
+        loop {
+            let end = std.bytes.find_byte(got.view_of(), 0, got.len(), '\n')
+            if end == got.len() {
+                if p.read_stdout_some(mut got)? == 0 { break false }
+                continue
+            }
+            let a: Answer = std.json.decode(std.text.from_utf8_lossy(got.view_of()[0..end])) catch { _ => Answer.refuse("a damaged answer") }
+            got.consume(end + 1)
+            if !a.more {
+                answer = move a
+                break true
+            }
+            early(a)
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        let end = p.wait_within(1_000_000_000) ?? .None
+        p.abort()
+        // macOS kills a process that reaches its limit.
+        if end is .Some(.Signal { number: 9 }) { return Answer.refuse("it takes fhc's own compiler more than ${amount(c.memory)} of memory") }
+        return Answer.refuse("fhc's own compiler crashes on it")
+    }
+    match std.mem.replace(mut child, .Some(move p)) {
+        .Some(old) => old.abort()
+        .None => {}
+    }
+    answer
+}
+
+/// Says that a module's interface is there, while its object file is still being made.
+fn tell_early(iface: str, abi: str) needs { std.sys.Stdio } {
+    let a = Answer.refuse("")
+    a.ok = true
+    a.more = true
+    a.iface = iface.clone()
+    a.abi = abi.clone()
+    std.sys.Stdio.write_out("${std.json.encode(a)}\n") catch { _ => () }
+}
+
+/// Compiles modules for another fhc: `fhc --compiler ORDER MEMORY`, with at most so many MB of memory. Requests come on standard input
+/// and answers go to standard output, one line of JSON each.
+pub fn compiler_process(file: str) -> u8 needs { Machine } fails { std.sys.IoError, Broken } {
+    let order: Order = std.json.decode(std.sys.Fs.read_text(file)?) catch { _ => fail Broken { text: "$file is damaged" } }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(order.packages.database))?
+    defer { try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} } }
+    let deps = fhc.db.Iface { bytes: map.view_of() }
+    if !deps.is_valid() { fail Broken { text: "${order.packages.database} is damaged" } }
+    let known = fhc.known.Known.load(deps)
+    let held: Vec<Vec<u8>> = []
+    for m in order.modules { while held.len() <= m.number.to_u64() { held.push([]) } }
+    let site = fhc.th.Site { socket: "", dir: "", environment: fhc.limit.environment(), libraries: [], list: 0, homes: [], work: "${order.state}/splices" }
+    let unread = std.bytes.Bytes.new()
+    loop {
+        let .Some(task) = next_task(mut unread)? else { return 0 }
+        let answer = order.compile(deps, known, task, mut held, mut site) catch {
+            Broken { text } => Answer.refuse(text),
+            std.sys.IoError { path, .. } => Answer.refuse("$path can't be read or written"),
+        }
+        std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+    }
+}
+
+/// Waits for the next line of standard input. None when there will be no more.
+fn next_task(mut unread: std.bytes.Bytes) -> Option<Task> needs { std.sys.Stdio } fails { std.sys.IoError, Broken } {
+    loop {
+        let end = std.bytes.find_byte(unread.view_of(), 0, unread.len(), '\n')
+        if end < unread.len() {
+            let line = std.text.from_utf8_lossy(unread.view_of()[0..end])
+            unread.consume(end + 1)
+            let task: Task = std.json.decode(line) catch { _ => fail Broken { text: "a damaged task" } }
+            return .Some(task)
+        }
+        if std.sys.Stdio.read_in(mut unread)? == 0 { return .None }
+    }
+}
+
+fn Answer.refuse(why: str) -> Answer {
+    Answer { ok: false, lacks: why.clone(), messages: [], printed: "", files: [], ran: [], source: "", iface: "", object: "", abi: "", laps: "" }
+}
+
+fn Order.compile(o: Order, deps: fhc.db.Iface, known: fhc.known.Known, r: Task, mut held: Vec<Vec<u8>>, mut site: fhc.th.Site) -> Answer needs { Machine } fails { Broken, std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let me = o.module_(r.number)?
+    let u = o.units[me.unit]
+    let m = fhc.compile.read(me.file, under(u.dir, me.file), u.options)?
+    let parsed = std.sys.Clock.now()
+    // This compiler doesn't know where the headers of packages are.
+    for text in m.messages { if text.contains("' file not found") { fail Broken { text: "it includes a file that isn't the project's" } } }
+    // Its imports.
+    let visible = u.visible_packages(deps)
+    let modules: Vec<u32> = []
+    if !m.failed {
+        for d in m.parsed.ast.imports {
+            let name = m.parsed.names.str_of(d.module_)
+            if d.package != 0 { fail Broken { text: "the import of $name names its package" } }
+            modules.push(o.find(deps, visible, me.unit, name)?)
+        }
+    }
+    let prelude = if m.wants_prelude() { o.find(deps, visible, me.unit, "Prelude")? } else { 0 }
+    // The interfaces of what it reaches.
+    for i in r.imports {
+        if held[i.number.to_u64()].len() == 0 { held[i.number.to_u64()] = std.sys.Fs.read(o.module_(i.number)?.iface)? }
+    }
+    let reached = Vec.filled(held.len(), false)
+    for i in r.imports { reached[i.number.to_u64()] = true }
+    let none = fhc.db.Iface { bytes: fhc.db.NO_IFACE }
+    let homes: Vec<fhc.db.Iface> = []
+    for n in 0..held.len() { homes.push(if reached[n] { fhc.db.Iface { bytes: held[n].view_of() } } else { none }) }
+    if m.exts.has(.TemplateHaskell) || m.exts.has(.QuasiQuotes) {
+        if site.socket == "" {
+            site.socket = Splicer { tools: o.tools.clone(), root: o.root.clone(), state: o.state.clone() }.ready()?
+            let list = std.sys.Fs.read_text(o.packages.libraries) catch { _ => "" }
+            site.list = std.hash.xxh64(std.bytes.of_str(list), 0)
+            let words = [w.clone() for w in list.split_whitespace()]
+            for i in 0..words.len() / 2 { site.libraries.push(fhc.th.Code { prefix: words[2 * i].clone(), path: words[2 * i + 1].clone() }) }
+            std.sys.Fs.make_dir_all(site.work)?
+        }
+        site.dir = u.dir.clone()
+        site.homes = []
+        for i in r.imports {
+            let home = o.module_(i.number)?
+            let prefix = "${symbol_prefix(o.units[home.unit].id)}${symbol_prefix(home.name)}"
+            site.homes.push(fhc.th.Code { prefix, path: home.object.clone(), version: std.hash.xxh64(std.bytes.of_str(i.object), 0) })
+        }
+    }
+    let visible_homes = [ i.number for i in r.imports ]
+    let includes = m.includes.clone()
+    let place = fhc.compile.Place { deps, known, homes, visible: visible_homes, me: r.number, modules, prelude, unit: u.id.clone() }
+    let made = m.compile(place, site, [], { p =>
+        let written = try put_bytes(me.iface, p.iface)
+        if written is .Ok(_) { tell_early(digest(p.iface), "") }
+    })
+    let a = Answer { ok: made.ok, lacks: made.lacks.clone(), messages: made.messages.clone(), printed: made.printed.clone(), files: move includes, ran: [], source: digest(std.sys.Fs.read(me.file)?), iface: "", object: "", abi: "", laps: "parse ${(parsed - started) / 1000}, names and splices ${made.laps[0] / 1000}, types ${made.laps[1] / 1000}, code ${made.laps[2] / 1000} us" }
+    for f in made.files { a.files.push(within(u.dir, f)) }
+    for i in 0..site.homes.len() { if made.ran.contains(site.homes[i].path) { a.ran.push(r.imports[i].number) } }
+    if a.ok {
+        put_bytes(me.iface, made.iface)?
+        put_bytes(me.object, made.object)?
+        a.iface = digest(made.iface)
+        a.object = digest(made.object)
+    }
+    a
+}
+
+fn Order.module_(o: Order, number: u32) -> Home fails { Broken } {
+    for m in o.modules { if m.number == number { return m.clone() } }
+    fail Broken { text: "module $number is unknown" }
+}
+
+/// Which units of the database a component may import from.
+fn Source.visible_packages(s: Source, deps: fhc.db.Iface) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(deps.count(fhc.db.UNITS).to_u64(), false)
+    for i in 1..s.options.len() {
+        if s.options[i - 1] == "-package-id" { out[deps.find_unit(std.bytes.of_str(s.options[i])).to_u64()] = true }
+    }
+    out[0] = false
+    out
+}
+
+/// What an import of `name` in a module of `unit` means.
+fn Order.find(o: Order, deps: fhc.db.Iface, visible: Vec<bool>, unit: u64, name: str) -> u32 fails { Broken } {
+    for m in o.modules { if m.unit == unit && m.name == name { return fhc.db.home_ref(m.number, 0) } }
+    let found: u32 = 0
+    for m in o.modules {
+        if m.name != name || m.unit == unit { continue }
+        let other = o.units[m.unit]
+        if !o.units[unit].depends.contains(other.id) || !other.modules.contains(name) { continue }
+        if found != 0 { fail Broken { text: "more than one package has the module $name" } }
+        found = fhc.db.home_ref(m.number, 0)
+    }
+    let bytes = std.bytes.of_str(name)
+    let there = deps.find_module(deps.find_str(fhc.lex.hash_name(bytes), bytes), visible)
+    if found != 0 && there.module_ != 0 || there.other != 0 { fail Broken { text: "more than one package has the module $name" } }
+    if found == 0 { found = there.module_ }
+    if found == 0 { fail Broken { text: "the module $name can't be found" } }
+    found
+}
+
+/// Writes a file unless it has this content already.
+fn put_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = try std.sys.Fs.read(path)
+    if old is .Ok(was) && was.len() == bytes.len() && std.bytes.eq(was, bytes) { return }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// `path` without `dir` in front, if it's in there.
+fn under(dir: str, path: str) -> str { if path.starts_with("$dir/") { path[dir.len() + 1..].clone() } else { path.clone() } }

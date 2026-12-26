@@ -1,0 +1,197 @@
+namespace fhc.drive
+
+// The interface files of the packages that a project uses, for the exact compiler: a pack for each package (`fhc.exact.core.Pack`), made once for all projects,
+// and a list of packs for each set of packages. A process that compiles maps the packs into memory.
+
+/// What the compiling process needs of macOS: to map files into memory, and to work in a unit's directory.
+pub extern service Mapper {
+    fn open(path: std.ffi.CStr, flags: i32, mode: i32) -> i32 = "open"
+    fn map_over(mut at: [u8], protection: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn close(fd: i32) -> i32 = "close"
+    fn change_directory(to: std.ffi.CStr) -> i32 = "chdir"
+}
+
+/// How many days a list of packs is kept after its last use. Packs in no list go too.
+const PACK_DAYS: i64 = 30
+
+/// The list of packs for the installed packages of a job.
+fn Job.packs(job: Job) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    let since = std.sys.Clock.wall().ns
+    let list = packs_of([ p.conf.clone() for p in job.installed if p.conf != "" ])?
+    job.report.lap("interfaces packed", since)
+    list
+}
+
+/// The list of packs for the packages that these files of package databases describe: a line for each, with its length and its path. Makes the packs that
+/// aren't there yet.
+pub fn packs_of(confs: Vec<str>) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    let confs = confs.clone()
+    confs.sort()
+    let dir = "${cache_dir()}/packs"
+    let list = "$dir/${digest("${fhc.exact.core.PACK_VERSION}\n${std.text.join(confs, "\n")}")}.list"
+    let now = std.sys.Clock.wall().ns
+    if look(list) is .Some(seen) {
+        // Its time tells when it was last used. Once a day is enough.
+        if now - seen.modified.ns > 24 * 3600 * 1_000_000_000 { std.sys.Fs.write_atomic(list, std.sys.Fs.read(list)?)? }
+        return list
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let made = std.tasks.par_map_dynamic(confs.view_of(), 1, { conf => pack_of(dir, conf) })
+    let lines = ""
+    for i in 0..confs.len() {
+        if made[i] == "" { fail Broken { text: "the interfaces of ${confs[i]} can't be read" } }
+        lines.push("${made[i]}\n")
+    }
+    std.sys.Fs.write_atomic(list, lines)?
+    drop_packs(dir, now)
+    list
+}
+
+/// The line of a list for the package that a file of a package database describes. Empty if that fails.
+priv fn pack_of(dir: str, conf: str) -> str needs { std.sys.Fs } {
+    let to = "$dir/${digest("${fhc.exact.core.PACK_VERSION}\n$conf")}.pack"
+    if look(to) is .Some(seen) { return "${seen.len} $to" }
+    try {
+        let bytes = read_package(conf)?.bytes()
+        std.sys.Fs.write_atomic(to, bytes)?
+        "${bytes.len()} $to"
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+/// All interface files of a package, for the dynamic way.
+priv fn read_package(conf: str) -> fhc.exact.core.Pack needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = fhc.exact.core.Pack { id: "", package: "", title: "", modules: [], offers: [] }
+    let (version, library) = ("", "")
+    let dirs: Vec<str> = []
+    let names: Vec<str> = []
+    for s in package_fields(conf, std.text.from_utf8_lossy(std.sys.Fs.read(conf)?)) {
+        match s.name {
+            "id" => p.id = s.value.clone()
+            // For the libraries inside a package `name` is one that Cabal made up.
+            "name" => if p.package == "" { p.package = s.value.clone() }
+            "package-name" => p.package = s.value.clone()
+            "version" => version = s.value.clone()
+            "lib-name" => library = s.value.clone()
+            "import-dirs" => dirs = [ std.path.normalize(v) for v in split_options(s.value) ]
+            "exposed-modules" => p.offers = offers_of(s.value)
+            "hidden-modules" => names = [ w.clone() for w in s.value.replace(",", " ").split_whitespace() ]
+            _ => {}
+        }
+    }
+    p.title = if library == "" { "${p.package}-$version" } else { "${p.package}-$version:$library" }
+    for o in p.offers { if o.unit == "" { names.push(o.module_.clone()) } }
+    for name in names {
+        for d in dirs {
+            // Without this file GHC can't use the module here either.
+            let bytes = std.sys.Fs.read("$d/${name.replace(".", "/")}.dyn_hi") catch { _ => { continue } }
+            p.modules.push((name.clone(), move bytes))
+            break
+        }
+    }
+    p
+}
+
+/// `A, B from unit:C`: the modules that a package exposes. The commas are only there if one is from another unit.
+priv fn offers_of(text: str) -> Vec<fhc.exact.core.PackOffer> {
+    let words = [ w.clone() for w in text.replace(",", " ").split_whitespace() ]
+    let out: Vec<fhc.exact.core.PackOffer> = []
+    let i = 0u64
+    while i < words.len() {
+        let name = words[i].clone()
+        i += 1
+        if i + 1 < words.len() && words[i] == "from" {
+            let from = words[i + 1].split(":")
+            let parts = [ x.clone() for x in from ]
+            i += 2
+            if parts.len() == 2 { out.push(fhc.exact.core.PackOffer { name, unit: parts[0].clone(), module_: parts[1].clone() }) }
+        } else { out.push(fhc.exact.core.PackOffer { name: name.clone(), unit: "", module_: name }) }
+    }
+    out
+}
+
+/// Deletes lists that nothing has used for a while, packs that are in none, and old hashes of libraries.
+priv fn drop_packs(dir: str, now: i64) needs { std.sys.Fs } {
+    let wanted: Set<str> = Set.new()
+    let all = std.sys.Fs.list(dir) catch { _ => [] }
+    for e in all {
+        if !e.name.ends_with(".list") && !e.name.ends_with(fhc.exact.core.KEPT_DIGEST) { continue }
+        let file = "$dir/${e.name}"
+        let .Some(seen) = look(file) else { continue }
+        if now - seen.modified.ns > PACK_DAYS * 24 * 3600 * 1_000_000_000 {
+            std.sys.Fs.remove(file) catch { _ => () }
+            continue
+        }
+        if e.name.ends_with(".list") { for line in std.text.lines(std.sys.Fs.read_text(file) catch { _ => "" }) { for w in line.split_whitespace() { wanted.insert(w.clone()) } } }
+    }
+    for e in all { if e.name.ends_with(".pack") && !wanted.contains("$dir/${e.name}") { std.sys.Fs.remove("$dir/${e.name}") catch { _ => () } } }
+}
+
+/// The memory page of a Mac. Each pack starts at one.
+const PAGE: u64 = 16384
+
+/// The bytes of all packs of a list, one after the other, and where each starts and how long it is. There is room for `spare` more bytes behind them, which cost
+/// nothing until they are used, and so do the packs' own: their pages are those of the files.
+fn mapped_packs(list: str, spare: u64) -> (Vec<u8>, Vec<(u64, u64)>) needs { Mapper, std.sys.Fs } fails { Broken, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let places: Vec<(u64, u64)> = []
+    let end = 0u64
+    for line in std.text.lines(std.text.from_utf8_lossy(std.sys.Fs.read(list)?)) {
+        let words = [ w.clone() for w in line.split(" ") ]
+        if words.len() != 2 { continue }
+        let len = std.num.parse_u64(words[0]) catch { _ => fail Broken { text: "$list is damaged" } }
+        places.push((end, len))
+        paths.push(words[1].clone())
+        end = (end + len + PAGE - 1) / PAGE * PAGE
+    }
+    // Large vectors start at a page. Their memory is all zeros without anything having written to it.
+    let bytes = std.Vec.zeroed_u8(end + spare)
+    for i in 0..paths.len() {
+        let (at, len) = places[i]
+        if !map_file(paths[i], mut bytes, at, len) {
+            let copy = std.sys.Fs.read(paths[i])?
+            if copy.len() != len { fail Broken { text: "${paths[i]} is damaged" } }
+            bytes.copy_from_slice(at, copy, 0, len)
+        }
+    }
+    bytes.truncate(end)
+    (move bytes, move places)
+}
+
+/// Lets a file's pages take the place of a part of `bytes`. False if that isn't possible. What is written there later stays in this process.
+priv fn map_file(path: str, mut bytes: Vec<u8>, at: u64, len: u64) -> bool needs { Mapper } {
+    if !(std.os.target() is .MacOs) || len == 0 { return false }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => return false }
+        let fd = Mapper.open(name, 0, 0)
+        if fd < 0 { return false }
+        // PROT_READ | PROT_WRITE, and MAP_PRIVATE | MAP_FIXED
+        let there = Mapper.map_over(mut bytes[at..at + len], 3, 0x12, fd, 0)
+        let _ = Mapper.close(fd)
+        there != std.u64.MAX
+    }
+}
+
+test "a package's modules, with those of other units" {
+    let a = offers_of("Data.A Data.B\nData.C")
+    assert a.len() == 3 && a[2].name == "Data.C" && a[2].unit == "" && a[2].module_ == "Data.C"
+    let b = offers_of("X, Y from b-1.2-abc:Z.Y,\nW")
+    assert b.len() == 3 && b[1].name == "Y" && b[1].unit == "b-1.2-abc" && b[1].module_ == "Z.Y" && b[2].name == "W"
+}
+
+test "packs lie in memory one after the other" {
+    provide { std.os.Libc, std.sys.SystemFs, Mapper } {
+        let dir = std.os.temp_dir("/tmp", "fhc_packs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let big = [ (i % 251).to_u8() for i in 0..40000u64 ]
+        std.sys.Fs.write_atomic("$dir/a.pack", big)?
+        std.sys.Fs.write_atomic("$dir/b.pack", "second")?
+        std.sys.Fs.write_atomic("$dir/x.list", "40000 $dir/a.pack\n6 $dir/b.pack\n")?
+        let (bytes, places) = mapped_packs("$dir/x.list", 1 << 30)?
+        assert places == [(0, 40000), (49152, 6)] && bytes.len() == 65536
+        assert bytes[0..40000] == big[..] && bytes[49152..49158] == b"second" && bytes[49158] == 0
+        // New files come behind them, and the packs stay as they are.
+        bytes.push_bytes(b"more")
+        bytes[3] = 9
+        assert bytes[65536..65540] == b"more" && std.sys.Fs.read("$dir/a.pack")?[3] == 3
+    }
+}

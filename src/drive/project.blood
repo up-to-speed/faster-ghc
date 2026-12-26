@@ -1,0 +1,298 @@
+namespace fhc.drive
+
+/// A cabal project: where it is, and what its project files say that cabal's plan doesn't repeat.
+pub struct Project {
+    pub root: str
+    /// Where fhc keeps everything it makes for this project.
+    pub state: str
+    /// The project files, whether they exist or not, and the ones they import.
+    pub files: Vec<str>
+    /// The local packages' `.cabal` files.
+    pub cabals: Vec<str>
+    /// The compiler asked for by name or path; empty for whichever `ghc` is found first.
+    pub compiler: str
+    pub tests: bool
+    pub benchmarks: bool
+    pub extras: Vec<Extras>
+}
+
+/// What a project file adds to a package's own description.
+@derive(std.Json, std.Eq)
+pub struct Extras {
+    /// A package's name, `*` for all, or empty for every local package.
+    pub package: str
+    pub ghc_options: Vec<str>
+    pub include_dirs: Vec<str>
+    pub lib_dirs: Vec<str>
+}
+
+/// How the command line changes where to look.
+pub struct Places {
+    pub project_file: str
+    pub project_dir: str
+    pub builddir: str
+}
+
+/// Finds the project around `cwd`, as cabal does: the nearest directory up from here that holds a
+/// `cabal.project`, or else this directory's own package.
+pub fn Project.find(cwd: str, places: Places) -> Project needs { std.sys.Fs, std.sys.Env } fails { Broken, Unsupported } {
+    let start = if places.project_dir == "" { cwd.clone() } else { within(cwd, places.project_dir) }
+    let name = if places.project_file == "" { "cabal.project" } else { places.project_file.clone() }
+    let root = root_of(start, name)
+    let named = within(root, name)
+    let p = Project {
+        root: root.clone(),
+        state: "${within(root, if places.builddir == "" { "dist-newstyle" } else { places.builddir })}/fhc",
+        files: [],
+        cabals: [],
+        compiler: "",
+        tests: false,
+        benchmarks: false,
+        extras: [],
+    }
+    let patterns: Vec<str> = []
+    for suffix in ["", ".freeze", ".local"] { p.read_file("$named$suffix", mut patterns)? }
+    if !exists(named) && patterns.is_empty() { patterns.push(".") }
+    p.files.push(user_config())
+    for pattern in patterns { p.add_packages(pattern)? }
+    if p.cabals.is_empty() {
+        fail Broken { text: "Error: [Cabal-7136]\nThere is no <pkgname>.cabal package file or cabal.project file. To build packages locally you need at minimum a <pkgname>.cabal file. You can use 'cabal init' to create one." }
+    }
+    p
+}
+
+fn root_of(start: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = start.clone()
+    loop {
+        if exists(within(dir, name)) { return dir }
+        let up = std.path.parent(dir) catch { NotFound => { return start.clone() } }
+        if up == dir { return start.clone() }
+        dir = move up
+    }
+}
+
+/// The user's cabal settings. A change to them can change the plan.
+fn user_config() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("CABAL_CONFIG") is .Some(file) { return file }
+    if std.sys.Env.var("CABAL_DIR") is .Some(dir) { return "$dir/config" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let old = "$home/.cabal/config"
+    if exists(old) { return old }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    "$config/cabal/config"
+}
+
+// ---- Project files ----
+
+/// One setting: `ghc-options: -Wall` inside `package shapes`.
+@derive(std.Eq, std.Show)
+pub struct Setting { pub section: str, pub name: str, pub value: str }
+
+/// Splits a project file into settings. A more deeply indented line continues the one above it.
+pub fn settings(text: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let section = ""
+    let field_indent: u64 = 0
+    let in_field = false
+    for line in text.lines() {
+        let body = line.trim()
+        if body == "" || body.starts_with("--") { continue }
+        let indent = std.text.skip_bytes(line, 0, { b => b == ' ' || b == '\t' })
+        if in_field && indent > field_indent {
+            let last = out.len() - 1
+            if out[last].value != "" { out[last].value.push("\n") }
+            out[last].value.push(body)
+            continue
+        }
+        if indent == 0 { section = "" }
+        let name = field_name(body)
+        in_field = name != ""
+        field_indent = indent
+        if in_field {
+            out.push(Setting { section: section.clone(), name: std.text.ascii_lower_str(name), value: body[name.len() + 1..].trim() })
+        } else if indent == 0 || section == "" || body.starts_with("if ") || body == "else" || body.starts_with("elif ") {
+            section = std.text.join([w.clone() for w in body.split(" ") if w != ""], " ")
+        }
+    }
+    out
+}
+
+/// What the file `conf` of a package database, which has this text, says about its package.
+fn package_fields(conf: str, text: str) -> Vec<Setting> {
+    let root = std.path.parent(std.path.parent(conf) catch { NotFound => "/" }) catch { NotFound => "/" }
+    settings(text.replace("$${pkgroot}", root))
+}
+
+/// The name in `name: value`, or nothing if the line doesn't start a field.
+fn field_name(body: str) -> str {
+    let end = std.text.skip_bytes(body, 0, { b => b == '-' || b == '_' || std.text.is_ascii_alnum(b) })
+    if end > 0 && end < body.len() && body.byte(end) == ':' { body[0..end].clone() } else { "" }
+}
+
+/// Splits options at spaces and commas. Double quotes keep a space or comma inside an option.
+pub fn split_options(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let quoted = false
+    let some = false
+    loop (i: u64 = 0) {
+        if i == text.len() { break }
+        let c = text.byte(i)
+        if quoted && c == '\\' && i + 1 < text.len() {
+            word.push(text.byte(i + 1))
+            continue(i + 2)
+        }
+        if c == '"' {
+            quoted = !quoted
+            some = true
+        } else if !quoted && (c == ' ' || c == '\n' || c == '\t' || c == ',') {
+            if some { out.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+            some = false
+        } else {
+            word.push(c)
+            some = true
+        }
+        continue(i + 1)
+    }
+    if some { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+fn Project.read_file(mut p: Project, path: str, mut patterns: Vec<str>) needs { std.sys.Fs } fails { Broken, Unsupported } {
+    if p.files.contains(path) { return }
+    p.files.push(path.clone())
+    let text = std.sys.Fs.read_text(path) catch { _ => { return } }
+    let dir = std.path.parent(path) catch { NotFound => "/" }
+    for s in settings(text) {
+        match s.name {
+            "import" => {
+                if s.value.contains("://") { fail Unsupported { why: "$path imports a project file from the network" } }
+                p.read_file(within(dir, s.value), mut patterns)?
+            },
+            "packages" | "optional-packages" => patterns.append_move(split_options(s.value)),
+            "with-compiler" => p.compiler = s.value.clone(),
+            "tests" => p.tests = is_true(s.value),
+            "benchmarks" => p.benchmarks = is_true(s.value),
+            "ghc-options" | "ghc-option" | "extra-include-dirs" | "extra-lib-dirs" => {
+                if s.section.starts_with("if ") || s.section.starts_with("el") {
+                    fail Unsupported { why: "$path sets ${s.name} under a condition" }
+                }
+                let package = if s.section.starts_with("package ") { s.section[8..].clone() } else if s.section == "program-options" || s.section == "" { "" } else { continue }
+                let at = p.extras_for(package)
+                let values = split_options(s.value)
+                match s.name {
+                    "extra-include-dirs" => p.extras[at].include_dirs.append_move([within(dir, v) for v in values]),
+                    "extra-lib-dirs" => p.extras[at].lib_dirs.append_move([within(dir, v) for v in values]),
+                    _ => p.extras[at].ghc_options.append_move(move values),
+                }
+            },
+            "profiling" | "library-profiling" | "executable-profiling" | "coverage" | "library-coverage" if is_true(s.value) => {
+                fail Unsupported { why: "$path turns on ${s.name}" }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn is_true(value: str) -> bool { std.text.ascii_lower_str(value) == "true" }
+
+fn Project.extras_for(mut p: Project, package: str) -> u64 {
+    for i in 0..p.extras.len() { if p.extras[i].package == package { return i } }
+    p.extras.push(Extras { package: package.clone(), ghc_options: [], include_dirs: [], lib_dirs: [] })
+    p.extras.len() - 1
+}
+
+// ---- Packages ----
+
+/// Finds the packages one entry of `packages:` names: a `.cabal` file, a directory that holds one, an archive,
+/// or a pattern with `*` for any of these.
+fn Project.add_packages(mut p: Project, pattern: str) needs { std.sys.Fs } fails { Unsupported } {
+    if pattern.contains("://") { fail Unsupported { why: "the project builds $pattern, which isn't on this computer" } }
+    let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { p.root.clone() }]
+    for part in pattern.split("/") {
+        if part == "" || part == "." { continue }
+        let next: Vec<str> = []
+        for dir in found {
+            if !part.contains("*") {
+                let path = within(dir, part)
+                if exists(path) { next.push(move path) }
+                continue
+            }
+            for e in std.sys.Fs.list(dir) catch { _ => [] } {
+                if matches(part, e.name) && !(e.name.starts_with(".") && !part.starts_with(".")) { next.push(within(dir, e.name)) }
+            }
+        }
+        found = move next
+    }
+    for path in found {
+        if path.ends_with(".cabal") {
+            if !p.cabals.contains(path) { p.cabals.push(path.clone()) }
+            continue
+        }
+        if path.ends_with(".tar.gz") {
+            // It's built like a package from Hackage, but it can change.
+            p.files.push(path.clone())
+            continue
+        }
+        for e in std.sys.Fs.list(path) catch { _ => [] } {
+            let file = within(path, e.name)
+            if e.name.ends_with(".cabal") && e.name.len() > 6 && !p.cabals.contains(file) { p.cabals.push(move file) }
+        }
+    }
+}
+
+/// Whether `name` fits `pattern`, in which `*` stands for anything.
+pub fn matches(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    let last = parts.len() - 1
+    if !name.starts_with(parts[0]) || !name.ends_with(parts[last]) || name.len() < parts[0].len() + parts[last].len() { return false }
+    let at = parts[0].len()
+    for i in 1..last {
+        at = (name.find_from(parts[i], at) catch { NotFound => { return false } }) + parts[i].len()
+    }
+    at + parts[last].len() <= name.len()
+}
+
+test "settings of a project file" {
+    let s = settings("packages: a\n          b/*.cabal -- not a comment\n-- a comment\npackage foo\n  ghc-options: -Wall\n    \"-with x\"\n  flags: +x\n\ntests: True\nprogram-options\n  ghc-options: -j\n")
+    assert s.len() == 5
+    assert s[0] == Setting { section: "", name: "packages", value: "a\nb/*.cabal -- not a comment" }
+    assert s[1] == Setting { section: "package foo", name: "ghc-options", value: "-Wall\n\"-with x\"" }
+    assert s[2].section == "package foo"
+    assert s[3] == Setting { section: "", name: "tests", value: "True" }
+    assert s[4] == Setting { section: "program-options", name: "ghc-options", value: "-j" }
+}
+
+test "options split at spaces" {
+    assert split_options("-Wall\n\"-with-rtsopts=-N2 -A2m\", -O") == ["-Wall", "-with-rtsopts=-N2 -A2m", "-O"]
+    assert split_options("  ").is_empty()
+}
+
+test "patterns with stars" {
+    assert matches("*.cabal", "a.cabal")
+    assert !matches("*.cabal", "a.cabal.bak")
+    assert matches("lib-*-x", "lib-a-x")
+    assert !matches("a*a", "a")
+    assert matches("*", "anything")
+}
+
+test "a project is found from a directory inside it" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/p/one/src")?
+        std.sys.Fs.make_dir_all("/p/libs/two")?
+        std.sys.Fs.write_atomic("/p/cabal.project", "packages: one libs/*/\nimport: more.config\npackage two\n  ghc-options: -Wall -Werror\n")?
+        std.sys.Fs.write_atomic("/p/more.config", "tests: True\nwith-compiler: ghc-9.8.4\n")?
+        std.sys.Fs.write_atomic("/p/one/one.cabal", "name: one")?
+        std.sys.Fs.write_atomic("/p/libs/two/two.cabal", "name: two")?
+        let p = Project.find("/p/one/src", Places { project_file: "", project_dir: "", builddir: "" })?
+        assert p.root == "/p"
+        assert p.state == "/p/dist-newstyle/fhc"
+        assert p.cabals == ["/p/one/one.cabal", "/p/libs/two/two.cabal"]
+        assert p.tests && !p.benchmarks
+        assert p.compiler == "ghc-9.8.4"
+        assert p.extras == [Extras { package: "two", ghc_options: ["-Wall", "-Werror"], include_dirs: [], lib_dirs: [] }]
+        assert p.files.contains("/p/more.config") && p.files.contains("/p/cabal.project.local")
+    }
+}

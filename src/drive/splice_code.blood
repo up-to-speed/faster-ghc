@@ -1,0 +1,201 @@
+namespace fhc.drive
+
+// What the splices of the exact compiler run with: the code of packages, in the order in which GHC loads it, and the server.
+
+/// How a process of the exact compiler gets splices run.
+@derive(std.Json)
+struct SpliceOrder {
+    /// The files that describe the installed packages. More can come.
+    confs: Vec<str>
+    splicer: Splicer
+}
+
+/// A package whose code splices may need.
+struct CodeUnit {
+    /// Its id in the package database, and what interface files and symbols call it: `base` for a package that GHC knows by name.
+    id: str
+    unit: str
+    /// The ids of those that it depends on.
+    depends: Vec<str>
+    /// Empty if it has none.
+    library: str
+    /// GHC sorts packages by the numbers of their names, which they get in the order of the databases.
+    rank: u64 = 0
+}
+
+/// All of them.
+struct SpliceCode {
+    /// How many of the files in `SpliceOrder.confs` have been read.
+    seen: u64
+    units: Vec<CodeUnit>
+    places: Map<str, u64>
+    /// The folder of the server that ran the last splice, and where it listened then, or empty.
+    server: str
+    socket: str
+    environment: Vec<(str, str)>
+    /// The hashes of libraries that interface files name, and the folder where all processes keep them.
+    digests: Map<str, fhc.exact.core.Fingerprint>
+    kept: str
+}
+
+/// The packages that GHC knows by name (`wiredInUnitIds`), in the order in which it first makes their names. That is before it reads a database.
+const KNOWN_PACKAGES: [str; 6] = ["ghc-prim", "ghc-bignum", "base", "rts", "ghc", "template-haskell"]
+
+/// `kept` is the folder for hashes of libraries.
+fn SpliceCode.new(kept: str) -> SpliceCode needs { std.sys.Env } {
+    SpliceCode { seen: 0, units: [], places: Map.new(), server: "", socket: "", environment: fhc.limit.environment(), digests: Map.new(), kept: kept.clone() }
+}
+
+/// Reads what the packages say about themselves that it doesn't know yet.
+fn SpliceCode.read(mut c: SpliceCode, o: SpliceOrder) needs { std.sys.Fs } fails { Broken } {
+    let from = c.units.len()
+    while c.seen < o.confs.len() {
+        let file = o.confs[c.seen]
+        c.seen += 1
+        let text = std.sys.Fs.read_text(file) catch { _ => fail Broken { text: "Error: the package description $file can't be read." } }
+        let (id, name, depends) = ("", "", Vec.new<str>())
+        // Paths stay as the description has them: interface files contain them.
+        let (names, dirs, dynamic_dirs) = (Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+        for s in package_fields(file, text) {
+            match s.name {
+                "id" => id = s.value.clone()
+                "name" => name = s.value.clone()
+                "depends" => depends = [w.clone() for w in s.value.split_whitespace()]
+                "hs-libraries" => names = split_options(s.value)
+                "library-dirs" => dirs = split_options(s.value)
+                "dynamic-library-dirs" => dynamic_dirs = split_options(s.value)
+                _ => {}
+            }
+        }
+        if dynamic_dirs.is_empty() { dynamic_dirs = move dirs }
+        let library = ""
+        if name != "rts" { for x in names { for dir in dynamic_dirs {
+            let path = "$dir/lib$x-ghc${o.splicer.tools.version}.${if std.os.target() is .MacOs { "dylib" } else { "so" }}"
+            if library == "" && exists(path) { library = move path }
+        } } }
+        c.add(CodeUnit { unit: if is_one_of(name, KNOWN_PACKAGES) { name } else { id.clone() }, id, depends: move depends, library: move library })
+    }
+    // Packages that are built now are in no database yet.
+    let ranks: Map<str, u64> = if from == 0 { database_order("${o.splicer.tools.libdir}/package.conf.d", o.confs) } else { Map.new() }
+    for i in from..c.units.len() {
+        c.units[i].rank = ranks.lookup(c.units[i].id) ?? std.u64.MAX
+        for k in 0..KNOWN_PACKAGES.len() { if c.units[i].unit == KNOWN_PACKAGES[k] { c.units[i].rank = k } }
+    }
+}
+
+/// The places of packages in GHC's own database, and behind it in those of the files `confs`, which GHC gets in the order of `Plan.databases`.
+priv fn database_order(global: str, confs: Vec<str>) -> Map<str, u64> needs { std.sys.Fs } {
+    let others: Vec<str> = []
+    for f in confs {
+        let dir = std.path.parent(f) catch { NotFound => continue }
+        if dir != global && !others.contains(dir) { others.push(dir) }
+    }
+    others.sort()
+    let dirs: Vec<str> = [global.clone()]
+    dirs.append_move(others)
+    let out: Map<str, u64> = Map.new()
+    let next = KNOWN_PACKAGES.len()
+    for dir in dirs {
+        let units: Vec<fhc.ghc_pkg.Unit> = []
+        try { units = fhc.ghc_pkg.read_cache(std.sys.Fs.read("$dir/package.cache")?)? } catch { std.sys.IoError { .. } => (), fhc.ghc_pkg.BadCache { .. } => () }
+        for u in units {
+            if !out.contains(u.id()) { out.insert(u.id(), next) }
+            next += 1
+        }
+    }
+    out
+}
+
+fn SpliceCode.add(mut c: SpliceCode, move u: CodeUnit) {
+    c.places.insert(u.id.clone(), c.units.len())
+    c.units.push(u)
+}
+
+/// The packages that these options of GHC name and all that those depend on, in the order in which GHC's loader has them (`initLoaderState`).
+fn SpliceCode.loaded(c: SpliceCode, options: Vec<str>) -> Vec<u64> {
+    let named: Vec<u64> = []
+    for i in 1..options.len() { if options[i - 1] == "-package-id" { if c.places.lookup(options[i]) is .Some(at) { if !named.contains(at) { named.push(at) } } } }
+    named.sort_by({ a, b => if c.units[a].rank == c.units[b].rank { c.units[a].id.cmp(c.units[b].id) } else { c.units[a].rank.cmp(c.units[b].rank) } })
+    let first: Vec<u64> = []
+    for name in ["base", "rts"] { for i in 0..c.units.len() { if c.units[i].unit == name { first.push(i) } } }
+    // `closeUnitDeps`: the last unit comes first, and each before those that it depends on.
+    let closed: Vec<u64> = []
+    for at in first { c.close(at, mut closed) }
+    for at in named { c.close(at, mut closed) }
+    closed.reverse()
+    // `loadPackages'`: those it depends on first. The runtime system is there from the start.
+    let out: Vec<u64> = []
+    for i in 0..c.units.len() { if c.units[i].unit == "rts" { out.push(i) } }
+    for at in closed { c.close(at, mut out) }
+    out
+}
+
+/// The libraries of those of `packages` that seem to have code for splices: they use the package `template-haskell`.
+fn SpliceCode.likely(c: SpliceCode, packages: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in packages {
+        let .Some(at) = c.places.lookup(p) else { continue }
+        let u = c.units[at]
+        let some = false
+        for d in u.depends { if c.places.lookup(d) is .Some(i) { some = some || c.units[i].unit == "template-haskell" } }
+        if some && u.library != "" && !out.contains(u.library) { out.push(u.library.clone()) }
+    }
+    out
+}
+
+/// Adds a unit behind those that it depends on.
+fn SpliceCode.close(c: SpliceCode, at: u64, mut out: Vec<u64>) {
+    if out.contains(at) { return }
+    for d in c.units[at].depends { if c.places.lookup(d) is .Some(i) { c.close(i, mut out) } }
+    out.push(at)
+}
+
+/// The object files of modules that aren't in a library: all that a module reaches; by name those of its own unit, as GHC calls them; and the modules of the
+/// others, by file. `units` are those others.
+struct LooseCode { homes: Vec<fhc.th.Code>, own: Map<str, str>, others: Map<str, str>, units: Vec<fhc.exact.core.SpliceUnit> }
+
+/// What the splices of a module run with whose unit is compiled this way and stands in `dir`.
+fn SpliceCode.line(mut c: SpliceCode, how: ExactHow, dir: str, move loose: LooseCode) -> fhc.exact.core.SpliceLine {
+    let units: Vec<fhc.exact.core.SpliceUnit> = []
+    let libraries: Vec<fhc.th.Code> = []
+    let all = ""
+    for at in c.loaded(how.options) {
+        let u = c.units[at]
+        let depends: Vec<str> = []
+        for d in u.depends { if c.places.lookup(d) is .Some(i) { depends.push(c.units[i].unit.clone()) } }
+        units.push(fhc.exact.core.SpliceUnit { id: u.unit.clone(), depends: move depends, library: u.library.clone() })
+        if u.library != "" {
+            all.push("${u.library}\n")
+            libraries.push(fhc.th.Code { prefix: symbol_prefix(u.unit), path: u.library.clone() })
+        }
+    }
+    let LooseCode { homes, own, others, units: rest } = move loose
+    units.append_move(rest)
+    let environment = [ if name == "PATH" && how.path != "" { (name.clone(), how.path.clone()) } else { (name.clone(), value.clone()) } for (name, value) in c.environment ]
+    let site = fhc.th.Site { socket: "", dir: dir.clone(), environment: move environment, libraries: move libraries, list: std.hash.xxh64(std.bytes.of_str(all), 0), homes: move homes, work: "" }
+    fhc.exact.core.SpliceLine.new(move site, move units, move own, move others, std.mem.take(mut c.digests), c.kept)
+}
+
+/// The server of a project or of a package. `known` is where it listened before.
+layer SpliceServerOf(s: Splicer, known: str): fhc.exact.core.SpliceServer needs { Machine } {
+    fn socket() -> str fails { fhc.exact.core.NoSplice } {
+        // It may have ended because nobody needed it, or because it took too much memory.
+        if known != "" && is_listening(known) { return known.clone() }
+        s.ready() catch {
+            Broken { text } => fail fhc.exact.core.NoSplice { why: text }
+            std.sys.IoError { path, .. } => fail fhc.exact.core.NoSplice { why: "$path can't be read or written" }
+        }
+    }
+}
+
+test "packages in the order of GHC's loader" {
+    let c = SpliceCode { seen: 0, units: [], places: Map.new(), server: "", socket: "", environment: [], digests: Map.new(), kept: "" }
+    for (id, depends) in [("rts", ""), ("prim-1", "rts"), ("base-4", "prim-1"), ("a", "base-4"), ("b", "a"), ("c", "base-4 a")] {
+        c.add(CodeUnit { id: id.clone(), unit: if id == "base-4" { "base" } else { id.clone() }, depends: [w.clone() for w in depends.split_whitespace()], library: "", rank: c.units.len() })
+    }
+    let order = [c.units[i].id.clone() for i in c.loaded(["-package-id", "c", "-O0", "-package-id", "b"])]
+    assert order == ["rts", "prim-1", "base-4", "a", "c", "b"]
+    c.add(CodeUnit { id: "th-2", unit: "template-haskell", depends: ["base-4"], library: "/th" })
+    c.add(CodeUnit { id: "d", unit: "d", depends: ["a", "th-2"], library: "/d" })
+    assert c.likely(["a", "c", "d", "none", "th-2"]) == ["/d"]
+}

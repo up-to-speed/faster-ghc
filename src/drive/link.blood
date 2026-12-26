@@ -1,0 +1,436 @@
+namespace fhc.drive
+
+/// What to link into one program.
+pub struct Program {
+    pub unit: Unit
+    /// Object files, of this unit and of every local library it uses.
+    pub objects: Vec<str>
+    pub to: str
+}
+
+/// A program that has to be linked.
+struct Linking {
+    program: Program
+    /// The same program at a place where nobody looks, for linkers that don't write a file and then rename it. A program's
+    /// path never goes without a whole program: macOS's `syspolicyd`, which reads each program when it is first started,
+    /// crashes if it finds nothing there, and until it is back no new program can start.
+    aside: Program
+    key: str
+    libraries: Libraries
+    with_ghc: std.sys.Command
+    /// The directory of a bundle for it, or nothing.
+    bundle: str
+}
+
+/// An order for fhc's own linker, or why there is none.
+struct Attempt { order: fhc.link.Order, why: str }
+
+/// Links programs against GHC's and the store's shared libraries, side by side. A program whose
+/// object files haven't been written since it was linked is left alone.
+pub fn Setup.link(s: Setup, plan: Plan, programs: Vec<Program>, r: Report) needs { Machine } fails { Broken, std.sys.IoError } {
+    let work: Vec<Linking> = []
+    let confs = plan.confs(programs)
+    let kit = plan.tools.apple_kit()
+    let loaders = s.loaders(plan)
+    let bundles: Map<str, Bundle> = Map.new()
+    for p in programs {
+        let bundle = ""
+        for l in loaders {
+            if l.unit != p.unit.id { continue }
+            if !bundles.contains(l.suffix) { bundles.insert(l.suffix.clone(), s.bundle(plan, loaders, kit, l.suffix)) }
+            if bundles.lookup(l.suffix) is .Some(b) { bundle = b.dir.clone() }
+        }
+        let l = s.libraries(plan, p.unit, confs)?
+        let words = l.words.clone()
+        // GHC writes an object file only when it has compiled the module again.
+        for o in p.objects {
+            let .Some(s) = look(o) else { fail Broken { text: "Error: the object file $o is missing." } }
+            words.push("$o ${s.modified.ns} ${s.len}")
+        }
+        for w in [l.main.clone(), p.to.clone(), plan.tools.ghc.clone(), VERSION.clone()] { words.push(w.clone()) }
+        // `is_linked` looks for the bundle here.
+        let key = "${digest(std.text.join(words, "\n"))}\n$bundle"
+        if exists(p.to) && (std.sys.Fs.read_text("${p.to}.key") ?? "") == key { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(p.to) catch { NotFound => "/" })?
+        r.say("[link] Linking ${s.under_root(p.to)}")
+        let aside = Program { to: "${p.to}.${std.sys.Process.pid()}/${p.unit.name()}", ..p.clone() }
+        let with_ghc = s.link_with_ghc(plan, aside, l)
+        work.push(Linking { program: p.clone(), aside, key: move key, libraries: move l, with_ghc, bundle })
+    }
+    if work.is_empty() { return }
+    if r.verbosity > 1 && kit.ld != "" {
+        for w in work {
+            let c = kit.command(w.program, w.libraries)
+            r.detail("[link] The same as: ${c.program} ${std.text.join(c.args, " ")}")
+        }
+    }
+    let attempts = std.tasks.par_map_dynamic(work.view_of(), 1, { w => w.attempt(kit) })
+    let files = Set.new<str>()
+    for a in attempts { for l in a.order.libraries { files.insert(l.clone()) } }
+    let shelf = fhc.link.Shelf.open(files.items())
+    let all = Vec.from_fn(work.len(), { i => i })
+    let results = std.tasks.par_map_dynamic(all.view_of(), 1, { i => work[i].run(attempts[i], shelf, kit) })
+    for i in 0..work.len() {
+        let p = work[i].program
+        if results[i].note != "" { r.detail(results[i].note) }
+        if results[i].says != "" { fail Broken { text: "${results[i].says}\nError: linking ${p.unit.name()} failed." } }
+        std.sys.Fs.write_atomic("${p.to}.key", work[i].key)?
+    }
+    for (_, b) in bundles.entries() {
+        if b.dir != "" { r.detail("[link] Programs load their packages as one library, ${b.dir}") }
+        if b.order is .Some(o) {
+            r.detail("[link] Another process makes one library of ${o.parts.len()}, for the next build")
+            o.start(s)
+        }
+    }
+}
+
+/// What a linker had to say if it failed, and for `-v2` why fhc's own wasn't used.
+struct Linked { says: str, note: str }
+
+/// Tries one linker after another, the fastest first. Only GHC knows all that can be asked for.
+fn Linking.run(w: Linking, a: Attempt, shelf: fhc.link.Shelf, kit: Kit) -> Linked needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let why = a.why.clone()
+    if why == "" {
+        try { shelf.link(a.order)? } catch {
+            fhc.link.Unfit { why: x } => why = move x,
+            _ => why = "its program can't be written",
+        }
+        if why == "" { return Linked { says: "", note: "" } }
+        if w.bundle != "" {
+            // Without it more is possible.
+            let plain = w.clone()
+            plain.bundle = ""
+            let b = plain.attempt(kit)
+            let l = plain.run(b, fhc.link.Shelf.open(b.order.libraries), kit)
+            return Linked { says: l.says.clone(), note: "[link] ${w.program.unit.name()} loads its libraries one by one: $why\n${l.note}" }
+        }
+    }
+    Linked { says: w.with_others(kit), note: "[link] fhc's own linker leaves ${w.program.unit.name()} to others: $why" }
+}
+
+/// Has Apple's linker or GHC make the program, and returns what they say if they fail.
+fn Linking.with_others(w: Linking, kit: Kit) -> str needs { std.sys.Process, std.sys.Fs } {
+    let dir = std.path.parent(w.aside.to) catch { NotFound => { return "" } }
+    std.sys.Fs.make_dir_all(dir) catch { _ => { return "$dir can't be made." } }
+    let done = kit.ld != "" && w.libraries.plain && what_it_says(kit.command(w.aside, w.libraries)) == ""
+    let says = if done { "" } else { what_it_says(w.with_ghc) }
+    if says == "" { std.sys.Fs.rename(w.aside.to, w.program.to) catch { _ => says = "${w.program.to} can't be written." } }
+    std.sys.Fs.remove_tree(dir) catch { _ => () }
+    says
+}
+
+fn Linking.attempt(w: Linking, kit: Kit) -> Attempt needs { std.sys.Fs, std.tasks.Tasks } {
+    let none = fhc.link.Order { objects: [], libraries: [], paths: [], names: [], starters: [], to: "" }
+    if kit.sdk == "" { return Attempt { order: move none, why: "it needs Apple's development kit" } }
+    if !w.libraries.plain { return Attempt { order: move none, why: "it has options for the C compiler" } }
+    let c = kit.command(w.program, w.libraries)
+    // Without what `ld` is told about the system.
+    let words = c.args.slice(KIT_WORDS, c.args.len())
+    try { Attempt { order: fhc.link.Order.read(words, kit.sdk, w.bundle)?, why: "" } } catch { fhc.link.Unfit { why } => Attempt { order: move none, why } }
+}
+
+/// Runs a command, and returns nothing if it goes well.
+fn what_it_says(c: std.sys.Command) -> str needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(c) catch { _ => { return "${c.program} can't be started." } }
+    if out.status is .Code { code: 0 } { return "" }
+    let text = "${out.stdout}${out.stderr}".trim().clone()
+    if text == "" { "${c.program} fails." } else { text }
+}
+
+pub fn Setup.under_root(s: Setup, path: str) -> str {
+    if path.starts_with("${s.root}/") { path[s.root.len() + 1..].clone() } else { path.clone() }
+}
+
+/// The libraries and options a program needs, for Apple's `ld`.
+struct Libraries {
+    words: Vec<str>
+    /// The C program that starts the Haskell one; empty if the project has its own.
+    main: str
+    /// Whether `words` say everything, so that `ld` can be called without a compiler in between.
+    plain: bool
+    /// GHC's options that concern linking.
+    ghc_options: Vec<str>
+}
+
+fn Setup.libraries(s: Setup, plan: Plan, u: Unit, confs: Vec<Conf>) -> Libraries needs { Machine } fails { Broken, std.sys.IoError } {
+    let l = Libraries { words: [], main: "", plain: true, ghc_options: [] }
+    let sought = Sought { dirs: [], names: [] }
+    let reached = plan.reach(u.id)
+    // Options of the program and of the local libraries in it.
+    for i in reached.units {
+        let other = plan.units[i]
+        let extra = s.extras_of(other.package.name)
+        for d in other.about.extra_lib_dirs { sought.dirs.push(within(other.package.dir, d)) }
+        for d in extra.lib_dirs { sought.dirs.push(d.clone()) }
+        for x in other.about.extra_libs { sought.names.push(x.clone()) }
+        for d in other.about.framework_dirs { l.words.append_move(["-F", within(other.package.dir, d)]) }
+        for f in other.about.frameworks { l.words.append_move(["-framework", f.clone()]) }
+        for o in other.about.ld_options { l.add_option(o) }
+        if !other.about.pkgconfig.is_empty() { for o in plan.tools.pkg_config(other.about.pkgconfig, "--libs")? { l.add_option(o) } }
+    }
+    for o in s.options_of(u) {
+        if o.starts_with("-optl") { l.add_option(o[5..].clone()) } else if o.starts_with("-l") || o.starts_with("-L") { l.add_option(o) }
+        if o == "-threaded" || o == "-debug" || o.starts_with("-rtsopts") || o.starts_with("-with-rtsopts") || o == "-no-hs-main" { l.ghc_options.push(o.clone()) }
+    }
+    let rts = s.runtime(u)
+    let include = ""
+    for i in reached.installed {
+        l.add_package(confs[i], plan.installed[i].name, rts.suffix(), plan.tools.version, mut sought)?
+        if plan.installed[i].name == "rts" { include = std.text.join([ "-I$d" for d in confs[i].include_dirs ], "\n") }
+    }
+    l.look_for(sought)
+    if !u.about.ghc_options.contains("-no-hs-main") { l.main = rts.start_object(plan.tools.start_code(), include)? }
+    l
+}
+
+/// GHC's options for a unit, from everywhere, in order.
+fn Setup.options_of(s: Setup, u: Unit) -> Vec<str> {
+    let out = u.about.ghc_options.clone()
+    out.append_move(s.extras_of(u.package.name).ghc_options.clone())
+    out.append_move(s.ghc_options.clone())
+    out
+}
+
+fn Setup.runtime(s: Setup, u: Unit) -> Rts {
+    Rts.of(s.options_of(u))
+}
+
+/// Libraries by name, and the directories to look in.
+struct Sought { dirs: Vec<str>, names: Vec<str> }
+
+/// Adds what an installed package needs. `suffix` says which runtime system it is.
+fn Libraries.add_package(mut l: Libraries, c: Conf, package: str, suffix: str, version: str, mut to: Sought) fails { Broken } {
+    c.check()?
+    for d in if c.dynamic_dirs.is_empty() { c.dirs.clone() } else { c.dynamic_dirs.clone() } { if !to.dirs.contains(d) { to.dirs.push(d.clone()) } }
+    for x in c.haskell {
+        if package == "rts" { to.names.push("$x$suffix-ghc$version") } else if x.starts_with("HS") { to.names.push("$x-ghc$version") } else if x.starts_with("C") { to.names.push(x[1..].clone()) } else { to.names.push(x.clone()) }
+    }
+    for x in c.extra { if !to.names.contains(x) { to.names.push(x.clone()) } }
+    for f in c.frameworks { l.words.append_move(["-framework", f.clone()]) }
+    for d in c.framework_dirs { l.words.append_move(["-F", d.clone()]) }
+    for o in c.ld_options { l.add_option(o) }
+}
+
+fn Libraries.look_for(mut l: Libraries, s: Sought) needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    for d in s.dirs { if !known.contains(d) && exists(d) { known.push(d.clone()) } }
+    for d in known { l.words.push("-L$d") }
+    for x in s.names { if x != "" && x != "m" && x != "dl" && x != "pthread" && x != "c" { l.words.push("-l$x") } }
+    for d in known { l.words.append_move(["-rpath", d.clone()]) }
+}
+
+/// Translates an option meant for a C compiler that links.
+fn Libraries.add_option(mut l: Libraries, option: str) {
+    if option.starts_with("-Wl,") {
+        for w in option[4..].clone().split(",") { l.words.push(w.clone()) }
+    } else if option.starts_with("-l") || option.starts_with("-L") || option.starts_with("-F") || option == "-framework" || !option.starts_with("-") {
+        l.words.push(option.clone())
+    } else if option != "-pthread" && option != "" {
+        // Leave it to the compiler.
+        l.plain = false
+        l.ghc_options.push("-optl$option")
+    }
+}
+
+/// How the runtime system is set up by GHC's options.
+pub struct Rts { threaded: bool, debug: bool, options: str, with: str }
+
+/// What some options for GHC say about the runtime system.
+pub fn Rts.of(options: Vec<str>) -> Rts {
+    let r = Rts { threaded: false, debug: false, options: "Some", with: "" }
+    for o in options { r.read(o) }
+    r
+}
+
+fn Rts.read(mut r: Rts, option: str) {
+    match option {
+        "-threaded" => r.threaded = true,
+        "-debug" => r.debug = true,
+        "-rtsopts" | "-rtsopts=all" => r.options = "All",
+        "-rtsopts=some" => r.options = "SafeOnly",
+        "-rtsopts=none" | "-no-rtsopts" => r.options = "None",
+        "-rtsopts=ignore" => r.options = "Ignore",
+        "-rtsopts=ignoreAll" => r.options = "IgnoreAll",
+        _ => if option.starts_with("-with-rtsopts=") { r.with = option[14..].clone() },
+    }
+}
+
+/// The end of the names of the runtime system's libraries.
+pub fn Rts.suffix(r: Rts) -> str { if r.threaded && r.debug { "_thr_debug" } else if r.threaded { "_thr" } else if r.debug { "_debug" } else { "" } }
+
+/// Where the C code that starts programs is kept, and what compiling it takes.
+pub struct StartCode { dir: str, ghc: str, env: Vec<str> }
+
+pub fn Tools.start_code(t: Tools) -> StartCode needs { std.sys.Env } { StartCode { dir: "${cache_dir()}/start", ghc: t.ghc.clone(), env: t.environment([]) } }
+
+/// The object file with C's `main`, which starts the runtime system. Programs with the same
+/// runtime options share it, in all projects.
+pub fn Rts.start_object(r: Rts, start: StartCode, include: str) -> str needs { Common } fails { Broken, std.sys.IoError } {
+    let options = if r.options == "Some" { "SafeOnly" } else { r.options.clone() }
+    let with = if r.with == "" { "" } else { "    conf.rts_opts = ${haskell_string(r.with).replace("\\&", "")};\n" }
+    let text = "#include <Rts.h>\nextern StgClosure ZCMain_main_closure;\nint main(int argc, char *argv[]) {\n    RtsConfig conf = defaultRtsConfig;\n    conf.rts_opts_enabled = RtsOpts$options;\n    conf.rts_opts_suggestions = true;\n    conf.rts_hs_main = true;\n$with    return hs_main(argc, argv, &ZCMain_main_closure, conf);\n}\n"
+    let file = "${start.dir}/${digest("$text ${start.ghc} $include")}"
+    if exists("$file.o") { return "$file.o" }
+    std.sys.Fs.make_dir_all(start.dir)?
+    // Another fhc or another thread of this one may be doing the same, so each writes its own files.
+    let mine = "$file.${std.sys.Process.pid()}.${std.sys.Clock.now()}"
+    std.sys.Fs.write_atomic("$mine.c", text)?
+    let c = std.sys.command(if std.os.target() is .MacOs { "/usr/bin/cc" } else { "cc" })
+    c.args = ["-c", "-O1", "-w", "-o", "$mine.o", "$mine.c"]
+    for i in include.split("\n") { c.args.push(i.clone()) }
+    c.env = .Some(start.env.clone())
+    let out = std.sys.Process.run_status(c)?
+    std.sys.Fs.remove("$mine.c") catch { _ => () }
+    if !(out.status is .Code { code: 0 }) { fail Broken { text: "Error: the program's C start-up code doesn't compile:\n${out.stderr}" } }
+    std.sys.Fs.rename("$mine.o", "$file.o")?
+    "$file.o"
+}
+
+/// Apple's linker and the descriptions of the system's libraries; empty if there are none.
+struct Kit { ld: str, sdk: str }
+
+fn Tools.apple_kit(t: Tools) -> Kit needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return Kit { ld: "", sdk: "" } }
+    let kit = "/Library/Developer/CommandLineTools"
+    let k = Kit { ld: "$kit/usr/bin/ld", sdk: "$kit/SDKs/MacOSX.sdk" }
+    if !exists(k.ld) || !exists(k.sdk) { k = Kit { ld: t.xcrun(["--find", "ld"]), sdk: t.xcrun(["--show-sdk-path"]) } }
+    k
+}
+
+/// How many words of `Kit.command` come from `Kit.words`.
+const KIT_WORDS: u64 = 10
+
+/// Calls Apple's linker without a compiler in between.
+fn Kit.command(k: Kit, p: Program, l: Libraries) -> std.sys.Command {
+    let c = std.sys.command(k.ld)
+    c.args = k.words()
+    c.args.append_move(["-o", p.to.clone()])
+    if l.main != "" { c.args.push(l.main.clone()) }
+    for o in p.objects { c.args.push(o.clone()) }
+    for w in l.words { c.args.push(w.clone()) }
+    c.args.push("-lSystem")
+    c
+}
+
+/// Apple's linker and the words it always gets. Fails on other systems.
+pub fn linker_kit(t: Tools) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+    let k = t.apple_kit()
+    if k.ld == "" || k.sdk == "" { fail Broken { text: "Apple's linker can't be found" } }
+    let words: Vec<str> = [k.ld.clone()]
+    words.append_move(k.words())
+    words
+}
+
+/// What `ld` is told about the system. `KIT_WORDS` is how many words there are.
+fn Kit.words(k: Kit) -> Vec<str> { ["-arch", "arm64", "-platform_version", "macos", "14.0", "14.0", "-syslibroot", k.sdk.clone(), "-w", "-dead_strip_dylibs"] }
+
+fn Tools.xcrun(t: Tools, words: Vec<str>) -> str needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/xcrun")
+    c.args = words.clone()
+    let out = std.sys.Process.run_status(c) catch { _ => { return "" } }
+    if out.status is .Code { code: 0 } { out.stdout.trim().clone() } else { "" }
+}
+
+/// Links with GHC: slower, but it knows every platform's ways.
+fn Setup.link_with_ghc(s: Setup, plan: Plan, p: Program, l: Libraries) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(plan.tools.ghc)
+    c.args = ["-v0", "-dynamic", "-package-env", "-", "-hide-all-packages", "-no-user-package-db", "-o", p.to.clone()]
+    for d in plan.databases() { c.args.append_move(["-package-db", d.clone()]) }
+    for i in plan.reach(p.unit.id).installed { if plan.installed[i].conf != "" && plan.installed[i].name != "rts" { c.args.append_move(["-package-id", plan.installed[i].id.clone()]) } }
+    for o in l.ghc_options { c.args.push(o.clone()) }
+    for o in p.objects { c.args.push(o.clone()) }
+    c.env = .Some(plan.tools.environment([]))
+    c
+}
+
+// ---- Descriptions of installed packages ----
+
+/// The parts of a package database entry that matter for linking.
+struct Conf {
+    path: str
+    /// Whether it could be read.
+    known: bool
+    dirs: Vec<str>
+    dynamic_dirs: Vec<str>
+    include_dirs: Vec<str>
+    haskell: Vec<str>
+    extra: Vec<str>
+    ld_options: Vec<str>
+    frameworks: Vec<str>
+    framework_dirs: Vec<str>
+}
+
+fn Conf.read(path: str) -> Conf needs { std.sys.Fs } {
+    let c = Conf { path: path.clone(), known: true, dirs: [], dynamic_dirs: [], include_dirs: [], haskell: [], extra: [], ld_options: [], frameworks: [], framework_dirs: [] }
+    if path == "" { return c }
+    let text = std.sys.Fs.read_text(path) catch { _ => {
+        c.known = false
+        return c
+    } }
+    for s in package_fields(path, text) {
+        let values = split_options(s.value)
+        match s.name {
+            "library-dirs" => c.dirs = [std.path.normalize(v) for v in values],
+            "dynamic-library-dirs" => c.dynamic_dirs = [std.path.normalize(v) for v in values],
+            "include-dirs" => c.include_dirs = [std.path.normalize(v) for v in values],
+            "hs-libraries" => c.haskell = move values,
+            "extra-libraries" => c.extra = move values,
+            "ld-options" => c.ld_options = move values,
+            "frameworks" => c.frameworks = move values,
+            "framework-dirs" => c.framework_dirs = move values,
+            _ => {},
+        }
+    }
+    c
+}
+
+fn Conf.check(c: Conf) fails { Broken } { if !c.known { fail Broken { text: "Error: the package description ${c.path} can't be read." } } }
+
+/// What the packages say that these programs use. The others' entries are empty.
+fn Plan.confs(p: Plan, programs: Vec<Program>) -> Vec<Conf> needs { std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = Vec.filled(p.installed.len(), "")
+    for x in programs { for i in p.reach(x.unit.id).installed { paths[i] = p.installed[i].conf.clone() } }
+    std.tasks.par_map_dynamic(paths.view_of(), 8, { f => Conf.read(f) })
+}
+
+/// Flags from `pkg-config` for the system libraries a component names.
+pub fn Tools.pkg_config(t: Tools, names: Vec<str>, what: str) -> Vec<str> needs { Machine } fails { Broken } {
+    let c = std.sys.command(find_program("pkg-config", t.path()) ?? "pkg-config")
+    c.args = [what.clone()]
+    // `zlib >=1.2 && <2` and the like: only the name matters here.
+    for n in names { c.args.push(n[0..std.text.skip_bytes(n, 0, { b => b > ' ' })].clone()) }
+    c.env = .Some(t.environment([]))
+    let out = std.sys.Process.run_status(c) catch { _ => fail Broken { text: "Error: [Cabal-4345]\nThe program 'pkg-config' is required for ${std.text.join(names, ", ")} but it could not be found." } }
+    if !(out.status is .Code { code: 0 }) { fail Broken { text: "Error: ${out.stderr}" } }
+    split_options(out.stdout)
+}
+
+/// What a unit depends on, directly or not, as indexes into the plan's lists. Its own index is
+/// first among the units.
+struct Reach { units: Vec<u64>, installed: Vec<u64> }
+
+fn Plan.reach(p: Plan, id: str) -> Reach {
+    let out = Reach { units: [], installed: [] }
+    let local = Map.new<str, u64>()
+    for i in 0..p.units.len() { local.insert(p.units[i].id.clone(), i) }
+    let other = Map.new<str, u64>()
+    for i in 0..p.installed.len() { other.insert(p.installed[i].id.clone(), i) }
+    let done = Set.new<str>()
+    let queue: Vec<str> = [id.clone()]
+    loop (at: u64 = 0) {
+        if at == queue.len() { break }
+        let next = queue[at].clone()
+        if done.insert(next.clone()) {
+            if local.lookup(next) is .Some(i) {
+                out.units.push(i)
+                for d in p.units[i].depends { queue.push(d.clone()) }
+            } else if other.lookup(next) is .Some(i) {
+                out.installed.push(i)
+                for d in p.installed[i].depends { queue.push(d.clone()) }
+            }
+        }
+        continue(at + 1)
+    }
+    out
+}

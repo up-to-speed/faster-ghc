@@ -1,0 +1,596 @@
+namespace fhc.drive
+
+/// Compiles the units of a job and everything they import from one another. Diagnostics go to standard error as
+/// they come, in GHC's format, and progress to `job.report`.
+///
+/// fhc has two compilers of its own, and the first that can compiles the project. The fast one makes object files of its
+/// own kind, so it has to compile all modules or none. The files of the exact one are GHC's, byte for byte: GHC only
+/// compiles the modules that this one can't, and those with errors, because GHC has the last word on errors. If neither
+/// works here, GHC compiles everything. `FHC_COMPILER` can name one: `own`, `exact`, `ghc`, or `ghc-modules`, which
+/// does as `exact` does and has GHC compile every module by itself.
+pub fn Job.compile(job: Job) -> Outcome needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let only = std.sys.Env.var("FHC_COMPILER") ?? ""
+    let why = why_not_own(job.tools)
+    if why == "" {
+        let graph = try Graph.of(job.units)
+        match graph {
+            .Err(Broken { text }) => why = text
+            .Ok(g) => {
+                for maker in [Maker.Own, Maker.Exact, Maker.GhcModules] {
+                    if !maker.is_wanted(only) { continue }
+                    let made = job.compile_with(g, maker, why) catch { Broken { text } => Made { why: text, news: false, outcome: Outcome { ok: false, errors: [], modules: [], files: [] } }, _ => ? }
+                    if made.why == "" { return made.outcome }
+                    if maker == .Own { job.splicer().forget() }
+                    if made.news { job.report.say(if maker == .Own && only == "" { "fhc's exact compiler takes over: ${made.why}." } else { "GHC compiles this project: ${made.why}." }) }
+                    job.report.detail("fhc's ${maker.title()} compiler isn't used: ${made.why}")
+                    why = made.why
+                }
+            }
+        }
+    }
+    job.report.detail("GHC compiles everything: $why")
+    job.with_ghc()?
+}
+
+/// Who compiles, module by module.
+@derive(Copy, std.Eq)
+enum Maker {
+    /// fhc's fast compiler
+    Own
+    /// The one that makes GHC's files
+    Exact
+    /// GHC, in the place of the exact compiler
+    GhcModules
+}
+
+/// Whether `FHC_COMPILER` allows it.
+fn Maker.is_wanted(m: Maker, only: str) -> bool {
+    match m {
+        .Own => only == "" || only == "own"
+        .Exact => only == "" || only == "exact"
+        .GhcModules => only == "ghc-modules"
+    }
+}
+
+fn Maker.title(m: Maker) -> str { if m == .Own { "fast" } else { "exact" } }
+
+/// How it went.
+struct Made {
+    /// Why somebody else has to compile the project, or nothing.
+    why: str
+    /// Whether that is new.
+    news: bool
+    outcome: Outcome
+}
+
+/// What is known about the project's modules from earlier builds.
+@derive(std.Json)
+struct Notes {
+    /// Stands for the compiler and the packages. With others, nothing here counts.
+    about: str
+    /// The place in this list, counted from 1, stands for the module in the interfaces of others.
+    modules: Vec<Note>
+}
+
+@derive(std.Json)
+struct Note {
+    unit: str
+    name: str
+    /// Whether this is about its `hs-boot` file.
+    boot: bool
+    /// Stands for all that the module was compiled from; empty if it isn't up to date.
+    key: str
+    /// The hashes of what others depend on: its interface, and its object file.
+    iface: str
+    object: str
+    /// Its interface and object file.
+    made: Vec<Stamp>
+    /// Files that CPP and splices read.
+    files: Vec<Stamp>
+    /// The numbers of the modules whose code its splices needed.
+    ran: Vec<u32>
+    /// The source that this compiler couldn't compile, with the options that it had then (`attempt`), and why.
+    refused: str
+    why: str
+}
+
+/// More modules than this can't be numbered.
+const MAX_MODULES: u64 = 8191
+
+/// How many MB a process of the exact compiler needs even for small modules.
+const EXACT_ROOM: u64 = 256
+
+/// What the lanes of a build share and don't change.
+struct Shop {
+    graph: Graph
+    /// The place of each node's module in the notes.
+    note: Vec<u64>
+    /// The nodes that each node reaches through imports, in order. If one way leads to a module and another to its `hs-boot` file, the file is in `boots`.
+    reach: Vec<Vec<u64>>
+    boots: Vec<Vec<u64>>
+    /// If the job is about modules that seem to have errors: which nodes these are, and which ones nobody needs for them.
+    suspect: Vec<bool>
+    unwanted: Vec<bool>
+    /// What each unit is compiled with.
+    how: Vec<str>
+    /// A warning about each unit, or nothing (`Graph.unlisted`).
+    unlisted: Vec<str>
+    maker: Maker
+    /// Where the files of this compiler are.
+    dir: str
+    program: str
+    environment: Vec<str>
+    /// How many processes compile, and how to start one.
+    lanes: u64
+    compiler: Compiler
+    ghc: GhcAlone
+    job: Job
+}
+
+/// A message for each module that waits: for fhc's compiler, and for GHC. `Works.begin` says which module it is.
+struct Queues { ours: std.sync.Channel<()>, ghc: std.sync.Channel<()> }
+
+/// What the lanes change, one at a time.
+struct Works {
+    schedule: Schedule
+    /// The nodes that wait for fhc's compiler, and those that wait for GHC.
+    ours: Vec<u64>
+    theirs: Vec<u64>
+    /// By node, the hash of an interface that others already use while the module's code is being made.
+    early: Map<u64, str>
+    notes: Vec<Note>
+    /// Modules that are not up to date yet, and those of them that are being compiled or wait for a lane.
+    left: u64
+    busy: u64
+    /// The nodes that were taken up so far.
+    begun: Vec<u64>
+    /// Why somebody else has to take over.
+    why: str
+    news: bool
+    /// The nodes with errors.
+    wrong: Vec<u64>
+    messages: Vec<str>
+    /// What the user was told about a unit's options (`UNIT`, a new line, and the message): GHC says that only once.
+    told: Set<str>
+}
+
+/// Why fhc's own compilers can't work with this GHC, or nothing.
+fn why_not_own(t: Tools) -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("FHC_COMPILER") ?? "") == "ghc" { return "FHC_COMPILER is ghc" }
+    if t.version != "9.8.4" { return "fhc's own compilers work with GHC 9.8.4 and this is ${t.version}" }
+    if !(std.os.target() is .MacOs) { return "fhc's own compilers make code for macOS on ARM only" }
+    ""
+}
+
+/// Why this compiler can't even try the project, or nothing.
+fn Job.why_not(job: Job, g: Graph, maker: Maker) -> str {
+    for u in job.units {
+        let what: Vec<str> = if maker == .Own { [flag_for_ghc(o) for o in u.options] } else { [lacking(u.options, false)].to_vec() }
+        for w in what { if w != "" { return "${u.id} is compiled with $w" } }
+    }
+    let unlisted = g.unlisted(job.units)
+    for i in 0..job.units.len() {
+        if unlisted[i] != "" && job.units[i].warnings().is_fatal(fhc.exact.flags.WARN_MISSING_HOME_MODULES) { return "${job.units[i].id} needs modules that it doesn't list, and is compiled with -Werror" }
+    }
+    if maker != .Own { return "" }
+    for n in g.nodes {
+        if n.boot { return "${under(job.root, n.file)} is an hs-boot file" }
+        for o in n.header.options { if flag_for_ghc(o) != "" { return "${under(job.root, n.file)} asks for ${flag_for_ghc(o)}" } }
+    }
+    ""
+}
+
+/// An option that the fast compiler can't follow, or nothing.
+fn flag_for_ghc(o: str) -> str {
+    if is_one_of(o, ["-O", "-O1", "-O2", "-F", "-prof", "-fhpc", "-main-is", "-Werror", "-fobject-code", "-fbyte-code"]) { return o.clone() }
+    for start in ["-pgmF", "-fplugin", "-Werror=", "-ddump-"] { if o.starts_with(start) { return o.clone() } }
+    ""
+}
+
+/// Why the fast compiler couldn't compile a module, if it tried this source before.
+fn Job.refused_before(job: Job, g: Graph, notes: Vec<Note>) -> str {
+    let refused: Map<str, u64> = Map.new()
+    for i in 0..notes.len() { if notes[i].refused != "" { refused.insert("${notes[i].unit} ${notes[i].name} ${notes[i].refused}", i) } }
+    if refused.is_empty() { return "" }
+    let how = [options_digest(u) for u in job.units]
+    for n in g.nodes { if refused.lookup("${job.units[n.unit].id} ${n.header.name} ${attempt(how, n)}") is .Some(i) { return notes[i].why.clone() } }
+    ""
+}
+
+/// Stands for a unit's options.
+fn options_digest(u: Source) -> str { digest(std.text.join(u.options, "\n")) }
+
+/// Stands for a module's source and options. `how` has the digest of the options of each unit.
+fn attempt(how: Vec<str>, n: Node) -> str { "${how[n.unit]} ${n.hash}" }
+
+/// `before` is why the compiler before this one didn't do it.
+fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let since = std.sys.Clock.wall().ns
+    let why = job.why_not(g, maker)
+    if why != "" { fail Broken { text: why } }
+    let packages = if maker == .Own { job.packages()? } else { Packages { key: "", database: "", libraries: "" } }
+    let packs = if maker == .Own { "" } else { job.packs()? }
+    let about = "${this_fhc()} ${packages.key}$packs"
+    let dir = "${job.state}/${if maker == .Own { "own" } else { "exact" }}"
+    let notes = Notes.read("$dir/notes.json", about)
+    if maker == .Own {
+        let known = job.refused_before(g, notes)
+        if known != "" { fail Broken { text: known } }
+        job.make_packages(packages)?
+    } else if notes.is_empty() {
+        // GHC takes any interface file it finds for a module that is there.
+        std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let count = g.nodes.len()
+    let lanes = if maker == .GhcModules { 0 } else { std.num.max(1, std.num.min(std.num.min(job.jobs, count), 48)) }
+    let limit = memory_limit()
+    let mine = if maker == .Own { limit } else { limit / 2 }
+    if maker == .Exact { lanes = std.num.min(lanes, std.num.max(1, mine / EXACT_ROOM)) }
+    let memory = std.num.max(mine, if std.sys.Env.var("FHC_MEMORY").is_none() { lanes * 1024 } else { 0 }) / std.num.max(lanes, 1)
+    let program = std.sys.Process.self_path() ?? ""
+    let c = std.sys.command(program)
+    c.args = [if maker == .Own { "--compiler" } else { "--exact-compiler" }, order_in(dir), "$memory"]
+    c.cwd = job.root.clone()
+    c.env = .Some(job.environment())
+    let shop = Shop {
+        graph: g.clone(), note: [], reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        ghc: GhcAlone.new(job, limit / 2), job: job.clone()
+    }
+    let all = shop.survey(move notes)
+    if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
+    shop.forget_gone(mut all)
+    let runs = [ shop.has_splices(i) || maker != .Own && shop.graph.nodes[i].runs for i in 0..count ]
+    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], why: "", news: false, wrong: [], messages: [], told: Set.new() }
+    let dirs = Set.new<str>()
+    for i in 0..count {
+        let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
+        if dirs.insert(to.clone()) { std.sys.Fs.make_dir_all(to)? }
+    }
+    job.report.lap("modules listed", since)
+
+    if maker == .Own { shop.write_order(packages)? } else { shop.write_exact_order(packs)? }
+    let queues = Queues { ours: std.sync.Channel.unbounded(), ghc: std.sync.Channel.unbounded() }
+    works.advance(shop, queues)
+    if works.left > 0 && works.why == "" {
+        if before != "" && maker == .Exact { job.report.detail("The exact compiler is used: $before") }
+        let state = std.sync.Mutex.new(move works)
+        let _ = std.tasks.run_workers(lanes + shop.ghc.lanes, { i => if i < lanes { shop.lane(queues, state) } else { shop.lane_of_ghc(queues, state) } })
+        works = std.sync.Mutex.into_inner(move state)
+    }
+    let Queues { ours, ghc } = move queues
+    std.sync.Channel.release(move ours)
+    std.sync.Channel.release(move ghc)
+    put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: works.notes.clone() }))?
+    let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty(), errors: [], modules: [], files: [] }
+    if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
+    if !works.wrong.is_empty() {
+        if maker == .Own { return job.ask_ghc(shop, works, dir, about)? }
+        for i in works.wrong { outcome.errors.push(under(job.root, shop.graph.nodes[i].file)) }
+        return Made { why: "", news: false, outcome }
+    }
+    for i in 0..count {
+        if shop.unwanted[i] { continue }
+        let n = shop.graph.nodes[i]
+        let u = job.units[n.unit]
+        if n.boot { outcome.files.push(Used { unit: u.id.clone(), path: n.file.clone() }) } else {
+            outcome.modules.push(Compiled { unit: u.id.clone(), name: n.header.name.clone(), source: n.file.clone(), object: works.notes[shop.note[i]].made[1].path.clone() })
+        }
+        for f in works.notes[shop.note[i]].files { if !f.path.starts_with("$dir/") { outcome.files.push(Used { unit: u.id.clone(), path: f.path.clone() }) } }
+    }
+    Made { why: "", news: false, outcome }
+}
+
+/// The fast compiler found errors. GHC decides whether they are real, and its words are the ones to show. It compiles just the modules with errors, and the
+/// exact compiler makes the interface files that it reads for that. If that isn't possible, GHC checks everything that these modules import.
+fn Job.ask_ghc(job: Job, shop: Shop, works: Works, dir: str, about: str) -> Made needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    for m in works.messages { job.report.detail("fhc's own compiler says:\n$m") }
+    let check = job.clone()
+    check.force = false
+    for i in works.wrong {
+        let n = shop.graph.nodes[i]
+        check.suspects.push("${job.units[n.unit].id}:${n.header.name}")
+    }
+    let made = check.compile_with(shop.graph, .Exact, "") catch { Broken { text } => Made { why: text, news: false, outcome: Outcome { ok: false, errors: [], modules: [], files: [] } }, _ => ? }
+    let outcome = made.outcome.clone()
+    if made.why != "" {
+        job.report.detail("GHC checks the modules with errors and all that they import: ${made.why}")
+        check.types_only = true
+        outcome = check.with_ghc()?
+    }
+    if !outcome.ok { return Made { why: "", news: false, outcome } }
+    // Remember, or every build would go this way.
+    let notes = works.notes.clone()
+    let first = works.wrong[0]
+    let file = under(job.root, shop.graph.nodes[first].file)
+    let why = "fhc's own compiler finds an error in $file, and GHC doesn't"
+    for n in works.wrong {
+        notes[shop.note[n]].refused = attempt(shop.how, shop.graph.nodes[n])
+        notes[shop.note[n]].why = why.clone()
+    }
+    put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: move notes }))?
+    Made { why, news: true, outcome }
+}
+
+fn Notes.read(file: str, about: str) -> Vec<Note> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) catch { _ => { return [] } }
+    let n: Notes = std.json.decode(text) catch { _ => { return [] } }
+    if n.about != about { return [] }
+    n.modules
+}
+
+/// Works out what follows from the graph. `notes` are those of the last build; the result has one for each module.
+fn Shop.survey(mut s: Shop, move notes: Vec<Note>) -> Vec<Note> {
+    let places = Map.new<str, u64>()
+    for i in 0..notes.len() { places.insert("${notes[i].unit} ${notes[i].name} ${notes[i].boot}", i) }
+    for u in s.job.units { s.how.push(options_digest(u)) }
+    // By the node of an hs-boot file: that of the module.
+    let whole = Vec.filled(s.graph.nodes.len(), std.u64.MAX)
+    for i in 0..s.graph.nodes.len() { if s.graph.nodes[i].twin is .Some(boot) { whole[boot] = i } }
+    let all: Vec<Vec<u64>> = []
+    for i in 0..s.graph.nodes.len() {
+        let n = s.graph.nodes[i]
+        let u = s.job.units[n.unit]
+        let name = "${u.id} ${n.header.name} ${n.boot}"
+        if places.lookup(name) is .Some(at) { s.note.push(at) } else {
+            places.insert(name, notes.len())
+            s.note.push(notes.len())
+            notes.push(Note { unit: u.id.clone(), name: n.header.name.clone(), boot: n.boot, key: "", iface: "", object: "", made: [], files: [], ran: [], refused: "", why: "" })
+        }
+        let here = Vec.filled(i, false)
+        for d in n.imports {
+            here[d] = true
+            for r in all[d] { here[r] = true }
+        }
+        all.push([r for r in 0..i if here[r]])
+        s.reach.push([r for r in all[i] if whole[r] == std.u64.MAX || whole[r] != i && !(whole[r] < i && here[whole[r]])])
+        s.boots.push([r for r in all[i] if whole[r] != std.u64.MAX && whole[r] < i && here[whole[r]]])
+    }
+    s.suspect = [ s.job.suspects.contains("${s.job.units[n.unit].id}:${n.header.name}") && !n.boot for n in s.graph.nodes ]
+    s.unwanted = Vec.filled(s.graph.nodes.len(), !s.job.suspects.is_empty())
+    let todo = [ i for i in 0..s.suspect.len() if s.suspect[i] ]
+    while todo.try_pop() is .Some(i) {
+        if !s.unwanted[i] { continue }
+        s.unwanted[i] = false
+        todo.append_cloned(s.graph.nodes[i].imports)
+        if s.graph.nodes[i].twin is .Some(boot) { todo.push(boot) }
+    }
+    move notes
+}
+
+/// Deletes the files of modules that are gone: GHC would think that they are there.
+fn Shop.forget_gone(s: Shop, mut notes: Vec<Note>) needs { std.sys.Fs } {
+    let here = Vec.filled(notes.len(), false)
+    for at in s.note { here[at] = true }
+    let units = [u.id.clone() for u in s.job.units]
+    for i in 0..notes.len() {
+        if here[i] || notes[i].made.is_empty() || !units.contains(notes[i].unit) { continue }
+        for f in notes[i].made { std.sys.Fs.remove(f.path) catch { _ => () } }
+        notes[i].made = []
+        notes[i].key = ""
+    }
+}
+
+/// Where a module's interface and its object file go.
+fn Shop.outputs(s: Shop, node: u64) -> (str, str) {
+    let n = s.graph.nodes[node]
+    let u = s.job.units[n.unit]
+    if s.maker == .Own { return ("${u.out}/own/${n.header.name}.fi", "${u.out}/own/${n.header.name}.o") }
+    // GHC finds these by itself, with the options of `words_for_ghc`.
+    let end = if n.boot { "-boot" } else { "" }
+    let stem = "${s.dir}/${u.id}/${n.header.name.replace(".", "/")}"
+    ("$stem.dyn_hi$end", "$stem.dyn_o$end")
+}
+
+/// Where each module of the project is and how others call it.
+fn Shop.homes(s: Shop) -> Vec<Home> {
+    let out: Vec<Home> = []
+    for i in 0..s.graph.nodes.len() {
+        let n = s.graph.nodes[i]
+        let (iface, object) = s.outputs(i)
+        out.push(Home { number: s.note[i].to_u32() + 1, unit: n.unit, name: n.header.name.clone(), file: n.file.clone(), boot: n.boot, iface, object })
+    }
+    out
+}
+
+fn Shop.write_order(s: Shop, packages: Packages) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(order_in(s.dir), std.json.encode(Order { units: s.job.units.clone(), modules: s.homes(), packages: packages.clone(), tools: s.job.tools.clone(), root: s.job.root.clone(), state: s.job.state.clone() }))?
+}
+
+/// The file with the order for the compiling processes.
+fn order_in(dir: str) -> str { "$dir/order.json" }
+
+/// Stands for all that a module is compiled from. What it reaches must be up to date. Splices also depend on the
+/// code they run: with everything else the same, that is the code of the modules they ran before.
+fn Works.key(w: Works, s: Shop, node: u64) -> str {
+    let n = s.graph.nodes[node]
+    let text = "${s.how[n.unit]}\n${n.hash}\n${n.file}\n"
+    for r in s.reach[node] { text.push("${s.note[r]} ${w.notes[s.note[r]].iface}\n") }
+    if s.maker != .Own { for r in s.boots[node] { text.push("boot ${s.note[r]} ${w.notes[s.note[r]].iface}\n") } }
+    if n.twin is .Some(boot) { text.push("boot ${w.notes[s.note[boot]].iface}\n") }
+    for m in w.notes[s.note[node]].ran { text.push("$m ${w.notes[m.to_u64() - 1].object}\n") }
+    digest(text)
+}
+
+/// Hands out the modules whose imports are done. Those that are up to date are done at once. A module with
+/// errors holds up only those that import it, as with GHC, so one build shows the errors of all others.
+fn Works.advance(mut w: Works, s: Shop, queues: Queues) needs { std.sys.Fs } {
+    loop {
+        if w.why != "" { break }
+        let .Some(node) = w.schedule.next() else { break }
+        if s.unwanted[node] {
+            w.left -= 1
+            w.schedule.finish(node)
+            continue
+        }
+        let n = s.graph.nodes[node]
+        let at = s.note[node]
+        let refused = w.notes[at].refused == attempt(s.how, n)
+        let good = !s.job.force && w.notes[at].key == w.key(s, node) && !w.notes[at].made.is_empty()
+        if good { for f in mut w.notes[at].made { good = good && f.holds() } }
+        if good { for f in mut w.notes[at].files { good = good && f.holds() } }
+        if good {
+            w.left -= 1
+            w.schedule.finish(node)
+            continue
+        }
+        w.notes[at].key = ""
+        if refused || s.suspect[node] || s.maker == .GhcModules { w.give_to_ghc(s, node, queues) } else {
+            w.busy += 1
+            w.ours.push(node)
+            let _ = queues.ours.send(())
+        }
+    }
+    if w.busy == 0 || w.why != "" {
+        queues.ours.close()
+        queues.ghc.close()
+    }
+}
+
+/// Leaves a module to GHC.
+fn Works.give_to_ghc(mut w: Works, s: Shop, node: u64, queues: Queues) {
+    let n = s.graph.nodes[node]
+    if s.has_splices(node) {
+        for r in s.reach[node] {
+            if s.graph.nodes[r].unit == n.unit { continue }
+            w.why = "the splices in ${under(s.job.root, n.file)} may need ${s.job.units[s.graph.nodes[r].unit].id}"
+            return
+        }
+    }
+    w.busy += 1
+    w.theirs.push(node)
+    let _ = queues.ghc.send(())
+}
+
+/// Hands out the module that holds up the most of those that wait for fhc's compiler, or for GHC. The last number is its place in the count, or 0 if some lane
+/// had it before. Nothing if the build is over.
+fn Works.begin(mut w: Works, s: Shop, by_ghc: bool) -> Option<(u64, Task, u64)> {
+    if w.why != "" { return .None }
+    let .Some(node) = (if by_ghc { w.schedule.foremost(mut w.theirs) } else { w.schedule.foremost(mut w.ours) }) else { return .None }
+    let place = 0u64
+    if !w.begun.contains(node) {
+        w.begun.push(node)
+        place = w.begun.len()
+    }
+    let imports: Vec<Reached> = []
+    for r in s.reach[node] { imports.push(Reached { number: s.note[r].to_u32() + 1, object: w.notes[s.note[r]].object.clone() }) }
+    let boot = if s.graph.nodes[node].twin is .Some(t) { s.note[t].to_u32() + 1 } else { 0u32 }
+    let boots = [ s.note[r].to_u32() + 1 for r in s.boots[node] ]
+    .Some((node, Task { number: s.note[node].to_u32() + 1, imports, boots: move boots, boot }, place))
+}
+
+/// Lets others go on with a module's interface while its code is being made.
+fn Works.see(mut w: Works, s: Shop, node: u64, a: Answer, queues: Queues) needs { std.sys.Fs } {
+    if w.why != "" { return }
+    w.notes[s.note[node]].iface = a.iface.clone()
+    w.early.insert(node, a.iface.clone())
+    w.schedule.see(node)
+    w.advance(s, queues)
+}
+
+/// Notes how a module went. Says who compiles it now if that is news.
+fn Works.finish(mut w: Works, s: Shop, node: u64, a: Answer, move made: Vec<Stamp>, move files: Vec<Stamp>, by_ghc: bool, queues: Queues) -> str needs { std.sys.Fs } {
+    let n = s.graph.nodes[node]
+    let at = s.note[node]
+    let file = under(s.job.root, n.file)
+    let news = ""
+    w.busy -= 1
+    if a.lacks != "" {
+        w.notes[at].refused = attempt(s.how, n)
+        w.notes[at].why = "$file: ${a.lacks}"
+        if s.maker != .Own && !by_ghc {
+            news = "GHC compiles $file: ${a.lacks}."
+            w.give_to_ghc(s, node, queues)
+            w.news = w.why != ""
+        } else if w.why == "" {
+            w.why = w.notes[at].why.clone()
+            w.news = true
+        }
+    } else if !a.ok && s.maker == .Exact && !by_ghc {
+        for m in a.messages { w.messages.push(m.clone()) }
+        w.give_to_ghc(s, node, queues)
+    } else if !a.ok {
+        w.wrong.push(node)
+        for m in a.messages { w.messages.push(m.clone()) }
+    } else {
+        // What GHC had to compile goes to it at once the next time.
+        w.notes[at].refused = if by_ghc && s.maker == .Exact { attempt(s.how, n) } else { "" }
+        w.notes[at].iface = a.iface.clone()
+        w.notes[at].object = a.object.clone()
+        w.notes[at].made = move made
+        w.notes[at].files = move files
+        w.notes[at].ran = a.ran.clone()
+        w.notes[at].key = if a.source == n.hash { w.key(s, node) } else { "" }
+        w.left -= 1
+        if (w.early.lookup(node) ?? a.iface) != a.iface {
+            w.why = "$file has another interface in the end than the one that others were compiled with"
+            w.news = true
+        }
+        w.schedule.finish(node)
+    }
+    w.advance(s, queues)
+    news
+}
+
+/// Compiles modules one after another, in a process that is started for the first.
+fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let child: Option<std.sys.IoChild> = .None
+    loop {
+        let _ = queues.ours.recv() catch { _ => break }
+        let .Some((node, t)) = s.take(false, works) else { continue }
+        let a = s.compiler.ask(mut child, t, { a => s.announce(node, a, queues, works) })
+        let n = s.graph.nodes[node]
+        a.messages = [ from_root(m, under(s.job.units[n.unit].dir, n.file), under(s.job.root, n.file)) for m in a.messages ]
+        s.settle(node, a, false, queues, works)
+    }
+    match move child {
+        .Some(c) => {
+            let last = move c
+            last.close_stdin()
+            let _ = last.wait() catch { _ => .Unknown }
+        }
+        .None => {}
+    }
+}
+
+/// Takes up a module, for GHC or for fhc's compiler, and announces it. Nothing if the build is over.
+fn Shop.take(s: Shop, by_ghc: bool, works: std.sync.Mutex<Works>) -> Option<(u64, Task)> needs { std.sys.Stdio } {
+    let begun: Option<(u64, Task, u64)> = works.with({ w => w.begin(s, by_ghc) })
+    let .Some((node, task, place)) = begun else { return .None }
+    let n = s.graph.nodes[node]
+    let total = s.graph.nodes.len()
+    if place > 0 && s.unlisted[n.unit] != "" {
+        let new: bool = works.with({ w => w.told.insert("${n.unit}\n${s.unlisted[n.unit]}") })
+        if new { complain(s.unlisted[n.unit]) }
+    }
+    if place > 0 && s.job.suspects.is_empty() { s.job.report.say("[${pad("$place", "$total".len(), true)} of $total] Compiling ${pad(if n.boot { "${n.header.name}[boot]" } else { n.header.name.clone() }, 16, false)} ( ${under(s.job.root, n.file)} )") }
+    .Some((node, task))
+}
+
+/// `Works.see` for a lane.
+fn Shop.announce(s: Shop, node: u64, a: Answer, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs } { let _: () = works.with({ w => w.see(s, node, a, queues) }) }
+
+/// Shows what came of a module and notes it.
+fn Shop.settle(s: Shop, node: u64, a: Answer, by_ghc: bool, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Stdio } {
+    if a.printed != "" { std.sys.Stdio.write_out(a.printed) catch { _ => () } }
+    if a.ok || by_ghc {
+        let unit = s.job.units[s.graph.nodes[node].unit].id.clone()
+        for m in a.messages {
+            let once = m.starts_with("on the commandline: ") || m.starts_with("when making flags consistent: ")
+            let new: bool = !once || works.with({ w => w.told.insert("$unit\n$m") })
+            if new { complain(m) }
+        }
+    }
+    if a.laps != "" { s.job.report.detail("[time] ${s.graph.nodes[node].header.name}: ${a.laps}") }
+    let files = [ Stamp.take(f) for f in a.files ]
+    let (iface, object) = s.outputs(node)
+    let made: Vec<Stamp> = if a.ok { [Stamp.take(iface), Stamp.take(object)] } else { [] }
+    let news: str = works.with({ w => w.finish(s, node, a, move made, move files, by_ghc, queues) })
+    if news != "" { if s.job.suspects.is_empty() { s.job.report.say(news) } else { s.job.report.detail(news) } }
+}
+
+fn pad(text: str, width: u64, in_front: bool) -> str {
+    let more = ""
+    for _ in text.len()..std.num.max(width, text.len()) { more.push(" ") }
+    if in_front { "$more$text" } else { "$text$more" }
+}

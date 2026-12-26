@@ -1,0 +1,342 @@
+namespace fhc.drive
+
+/// Compiles with GHC. All units go to one GHC process, which reads each package's interfaces once
+/// and compiles modules of different units side by side. The process, `helper/Server.hs`, stays
+/// alive for the next build. Without it, `ghc --make` does the same work from a cold start.
+fn Job.with_ghc(job: Job) -> Outcome needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    for u in job.units { for m in u.values_of("-reexported-module") { if m.contains(" as ") { fail Unsupported { why: "${u.id} offers a module under another name, which GHC can't do in a session with several packages" } } } }
+    if (std.sys.Env.var("FHC_SERVER") ?? "") != "off" {
+        let units: Vec<str> = []
+        for list in [job.units.view_of(), job.others.view_of()] { for s in list { units.append_move([s.dir.clone(), s.write_arguments()?]) } }
+        if job.ask_server(units)? is .Some(o) { return o }
+    }
+    job.run_ghc()?
+}
+
+/// Seconds without work after which a server exits.
+const IDLE: u64 = 1200
+/// How many servers may run at once, for all projects. An idle one holds up to two gigabytes; macOS counts
+/// what it gave back too, until something else needs it.
+const MAX_SERVERS: u64 = 3
+
+fn Source.arguments(s: Source, with_objects: bool) -> Vec<str> {
+    let words = s.options.clone()
+    for i in 1..words.len() {
+        // `package:Module`: in a session with several units GHC takes nothing but the module's name.
+        if words[i - 1] == "-reexported-module" && words[i].contains(":") { words[i] = std.text.strip_prefix(words[i], "${words[i].split(":")[0]}:") ?? "" }
+    }
+    if with_objects { for o in s.objects { words.push(o.clone()) } }
+    if s.main != "" { words.push(s.main.clone()) }
+    for m in s.modules { words.push(m.clone()) }
+    words
+}
+
+/// One file per unit with GHC's arguments for the server, one per line. Says where it is.
+fn Source.write_arguments(s: Source) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${s.out}/arguments"
+    put(file, "${std.text.join(s.arguments(true), "\n")}\n")?
+    file
+}
+
+// ---- The server ----
+
+/// Sends the job to this project's server, starting one if need be. `units` holds the directory and the
+/// file of arguments of each. Nothing if servers don't work here, for instance because the helper
+/// doesn't compile with this GHC.
+fn Job.ask_server(job: Job, units: Vec<str>) -> Option<Outcome> needs { Machine } fails { std.sys.IoError } {
+    let program = helper(job.tools, "Server") catch {
+        Broken { text } => {
+            job.report.detail(text)
+            return .None
+        },
+        std.sys.IoError { .. } => { return .None },
+    }
+    let parts: Vec<str> = [program.clone(), job.root.clone(), "${job.jobs}", "${memory_limit()}", std.text.join(job.tool_dirs, ":")]
+    for u in units { parts.push(if u.ends_with("/arguments") { digest(std.sys.Fs.read(u)?) } else { u.clone() }) }
+    let socket = "${servers_dir()}/${digest(std.text.join(parts, "\n"))[0..20]}"
+    let first = !is_listening(socket)
+    if first {
+        let since = std.sys.Clock.wall().ns
+        if !job.start_server(program, socket, units)? { return .None }
+        job.report.lap("GHC server started", since)
+    }
+    let answer = job.converse(socket, first)?
+    if answer is .None { complain("fhc: the GHC server stopped unexpectedly; its last words are in $socket.log. Trying again without it.") }
+    move answer
+}
+
+/// Unix socket paths can hold about a hundred bytes, so this must be short.
+fn servers_dir() -> str needs { Machine } {
+    let user = std.sys.Env.var("USER") ?? digest(std.sys.Env.var("HOME") ?? "")[0..8].clone()
+    let dir = "/tmp/fhc-$user"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => () }
+    dir
+}
+
+/// Some units to build together, and the directory their Template Haskell code runs in.
+struct Phase { dir: str, units: Vec<str> }
+
+/// Cabal compiles each package from its own directory, and splices that read files count on it. A plain
+/// GHC has one directory, so packages with such splices take turns; mostly there is only one.
+fn Job.phases(job: Job) -> Vec<Phase> needs { std.sys.Fs } {
+    let out: Vec<Phase> = []
+    let so_far: Vec<str> = []
+    let last = ""
+    for u in job.units {
+        if u.dir != last && u.reads_files_in_splices() {
+            if last != "" { out.push(Phase { dir: last.clone(), units: so_far.clone() }) }
+            last = u.dir.clone()
+        }
+        so_far.push(u.id.clone())
+    }
+    out.push(Phase { dir: if last == "" { job.root.clone() } else { move last }, units: move so_far })
+    out
+}
+
+/// Whether some module may run Template Haskell code that names files. Errs on the side of yes.
+fn Source.reads_files_in_splices(s: Source) -> bool needs { std.sys.Fs } {
+    for text in s.splices() {
+        for word in ["File", "embed", "runIO", "Directory"] { if text.contains(word) { return true } }
+    }
+    false
+}
+
+/// Whether some module may use Template Haskell.
+fn Job.has_splices(job: Job) -> bool needs { std.sys.Fs } {
+    for u in job.units { if !u.splices().is_empty() { return true } }
+    false
+}
+
+/// The texts of the modules that may use Template Haskell.
+fn Source.splices(s: Source) -> Vec<str> needs { std.sys.Fs } {
+    let everywhere = s.options.contains("-XTemplateHaskell") || s.options.contains("-XQuasiQuotes")
+    let files: Vec<str> = []
+    if s.main != "" { files.push(s.main.clone()) }
+    for m in s.modules {
+        for dir in s.source_dirs { files.push("$dir/${m.replace(".", "/")}.hs") }
+    }
+    let out: Vec<str> = []
+    for f in files {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(f) catch { _ => { continue } })
+        if everywhere || text.contains("TemplateHaskell") || text.contains("QuasiQuotes") { out.push(move text) }
+    }
+    out
+}
+
+fn is_listening(socket: str) -> bool needs { Machine } {
+    if !exists(socket) { return false }
+    let fd = std.sys.Unix.connect(socket) catch { _ => { return false } }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// Starts a server and waits until it listens. False if it doesn't.
+fn Job.start_server(job: Job, program: str, socket: str, units: Vec<str>) -> bool needs { Machine } fails { std.sys.IoError } {
+    // The project's previous server was started for other options.
+    let note = "${job.state}/server"
+    let before = std.sys.Fs.read_text(note) ?? ""
+    if before != "" { dismiss(before) }
+    make_room()
+    let c = std.sys.command(program)
+    c.args = [socket.clone(), job.tools.libdir.clone(), job.root.clone(), "${job.jobs}", "$IDLE"]
+    for u in units { c.args.push(u.clone()) }
+    c.args.append_move(["+RTS", "-N${job.jobs}", "-I0"])
+    c.args.append_move(runtime_options(memory_limit(), job.jobs, 64))
+    c.cwd = job.root.clone()
+    c.env = .Some(job.environment())
+    job.report.command(c)
+    let log: std.sys.Stream = .File { path: "$socket.log", append: false }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log.clone(), own_group: true, reset_sigpipe: true, detached: true }) catch { _ => { return false } }
+    for _ in 0..4000u64 {
+        if is_listening(socket) {
+            match child.detach() {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: still_ours, error: _ } = move e
+                    still_ours.abort()
+                    return false
+                },
+            }
+            put(note, socket)?
+            return true
+        }
+        if (child.try_wait() ?? .None) is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    child.abort()
+    job.report.detail("The GHC server doesn't start: ${std.sys.Fs.read_text("$socket.log") ?? ""}")
+    false
+}
+
+/// The environment GHC runs in: the project's, with the units' build tools on PATH.
+fn Job.environment(job: Job) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dirs = job.tool_dirs.clone()
+    dirs.push(job.tools.path())
+    // GHC's server calls fhc back: `--link` and `--cpp` instead of the C compiler, and `--assemble`, which
+    // leaves what it can't read to `FHC_CC`.
+    job.tools.environment(["PATH=${std.text.join(dirs, ":")}", "FHC_CC=${job.tools.c_compiler()}", "FHC_PROGRAM=${std.sys.Process.self_path() ?? ""}"])
+}
+
+/// Asks a server to stop once it has nothing left to do, and clears up after it.
+fn dismiss(socket: str) needs { Machine } {
+    try {
+        let fd = std.sys.Unix.connect(socket)?
+        std.sys.Fs.write_all(fd, "quit\n") catch { _ => () }
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        // Nobody listens: the server was killed and couldn't remove its socket.
+        std.sys.IoError { .. } => { std.sys.Fs.remove(socket) catch { _ => () } },
+    }
+    for ending in [".log", ".used"] { std.sys.Fs.remove("$socket$ending") catch { _ => () } }
+}
+
+/// Dismisses the servers used longest ago, until there is room for one more.
+fn make_room() needs { Machine } {
+    let dir = servers_dir()
+    let servers: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        if e.name.contains(".") { continue }
+        let used = std.sys.Fs.stat("$dir/${e.name}.used") catch { _ => { continue } }
+        servers.push((used.modified.ns, "$dir/${e.name}"))
+    }
+    servers.sort_by({ a, b => a.0.cmp(b.0) })
+    if servers.len() < MAX_SERVERS { return }
+    for i in 0..servers.len() + 1 - MAX_SERVERS { dismiss(servers[i].1) }
+}
+
+/// Sends one request, the server's first or a later one, and relays the answer. Nothing if the server dies
+/// before it's done.
+fn Job.converse(job: Job, socket: str, first: bool) -> Option<Outcome> needs { Machine } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$socket.used", "") catch { _ => () }
+    let fd = std.sys.Unix.connect(socket)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let options: Vec<str> = []
+    if job.force { options.push("force") }
+    if job.headers_changed { options.push("headers") }
+    if first && job.has_splices() { options.push("splices") }
+    let wanted = if job.suspects.is_empty() { [u.id.clone() for u in job.units] } else { job.suspects.clone() }
+    std.sys.Fs.write_all(fd, "${if job.types_only { "check" } else { "build" }}\t${std.text.join(options, ",")}\t${std.text.join(wanted, "\t")}\n")?
+    let got = std.bytes.Bytes.new()
+    let result = Outcome { ok: false, errors: [], modules: [], files: [] }
+    let in_error = false
+    loop {
+        let at: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(got.view_of(), at, got.len(), '\n')
+            if end == got.len() { break }
+            let line = std.text.from_utf8_lossy(got.view_of()[at..end])
+            at = end + 1
+            if line == "\u{2}ok" || line == "\u{2}failed" {
+                result.ok = line == "\u{2}ok"
+                return .Some(move result)
+            }
+            job.relay(line, mut result, mut in_error)
+        }
+        got.consume(at)
+        if std.sys.Fs.read_some(fd, mut got)? == 0 { return .None }
+    }
+}
+
+/// Handles one line from the server. `in_error` says whether the diagnostic that the last line belongs to is an error.
+fn Job.relay(job: Job, line: str, mut o: Outcome, mut in_error: bool) needs { std.sys.Stdio, std.sys.Env, fhc.limit.Kernel } {
+    if !line.starts_with("\u{1}") || line.len() < 2 {
+        // What the runtime system says when the memory is used up; the server's own line about it follows.
+        if job.suspects.is_empty() && !line.starts_with("Server: ") { job.report.say(line) }
+        return
+    }
+    let rest = line[2..].clone()
+    let kind = line.byte(1)
+    if kind == 'e' {
+        let starts = begins_diagnostic(rest)
+        if starts { in_error = rest.contains(": error") }
+        if in_error || job.suspects.is_empty() { complain(rest) }
+        if !starts || !in_error { return }
+        o.errors.push(rest[0..std.text.skip_bytes(rest, 0, { b => b != ':' })].clone())
+        return
+    }
+    if kind == 'o' {
+        let files = [ under(job.root, f) for f in rest.split("\t") if f != "" ]
+        complain(out_of_memory(memory_limit(), memory_limit(), files))
+        o.errors.append_move(files)
+        return
+    }
+    let fields = rest.split("\t")
+    if kind == 'm' && fields.len() == 4 {
+        o.modules.push(Compiled { unit: fields[0].clone(), name: fields[1].clone(), source: fields[2].clone(), object: fields[3].clone() })
+    } else if kind == 'f' && fields.len() == 2 {
+        o.files.push(Used { unit: fields[0].clone(), path: fields[1].clone() })
+    }
+}
+
+/// Whether a line is the first of a diagnostic, and not one of its text or of the source shown below it.
+fn begins_diagnostic(line: str) -> bool {
+    if line.starts_with(" ") || !(line.contains(": error") || line.contains(": warning")) { return false }
+    let digits = std.text.skip_bytes(line, 0, { b => b >= '0' && b <= '9' })
+    !line[digits..].starts_with(" |")
+}
+
+test "source shown below a diagnostic doesn't begin one" {
+    assert begins_diagnostic("src/Good.hs:3:14: error: [GHC-83865]")
+    assert begins_diagnostic("3d/Good.hs:3:14: warning: [GHC-40910] [-Wunused-top-binds]")
+    assert !begins_diagnostic("    • No instance for ‘Show (Int -> Int)’: error")
+    assert !begins_diagnostic("3 | data Result = Fine | Bad : errors")
+}
+
+// ---- GHC on its own ----
+
+/// How a program that GHC made ends when it reaches its limit.
+const OUT_OF_MEMORY: u8 = 251
+
+/// Runs `ghc --make` on all units at once.
+fn Job.run_ghc(job: Job) -> Outcome needs { Machine } fails { Broken, std.sys.IoError } {
+    // Compiled C code matters only to splices that call it. GHC warns about it if nothing links.
+    let splices = job.has_splices()
+    for u in job.units { put("${u.out}/words", fhc.cabal.response_file(u.arguments(splices)))? }
+    for phase in job.phases() {
+        let c = std.sys.command(job.tools.ghc)
+        c.args = ["--make", "-dynamic", "-no-link", "-j${job.jobs}", "-package-env", "-"]
+        if job.report.verbosity == 0 || !job.suspects.is_empty() { c.args.push("-v0") }
+        if !job.suspects.is_empty() { c.args.push("-w") }
+        if job.force { c.args.push("-fforce-recomp") }
+        if job.types_only { c.args.append_move(["-fno-code", "-fwrite-interface"]) }
+        for u in job.units {
+            if phase.units.contains(u.id) { c.args.append_move(["-unit", "@${u.out}/words"]) }
+        }
+        c.args.push("+RTS")
+        c.args.append_move(runtime_options(memory_limit(), job.jobs, 64))
+        c.args.push("-RTS")
+        c.cwd = phase.dir.clone()
+        c.env = .Some(job.environment())
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+        job.report.command(c)
+        let out = std.sys.Process.run_status(c)?
+        if !(out.status is .Code { code: 0 }) {
+            if out.status is .Code { code: OUT_OF_MEMORY } { complain(out_of_memory(memory_limit(), memory_limit(), [])) }
+            return Outcome { ok: false, errors: [], modules: [], files: [] }
+        }
+    }
+    let result = Outcome { ok: true, errors: [], modules: [], files: [] }
+    let g = Graph.of(job.units)?
+    for n in g.nodes {
+        let u = job.units[n.unit]
+        if n.boot {
+            result.files.push(Used { unit: u.id.clone(), path: n.file.clone() })
+            continue
+        }
+        result.modules.push(Compiled { unit: u.id.clone(), name: n.header.name.clone(), source: n.file.clone(), object: "${u.out}/${n.header.name.replace(".", "/")}.o" })
+    }
+    result
+}
+
+/// Removes what fhc built for a project and stops its server. Cabal's downloads stay.
+pub fn Project.clean(p: Project) needs { Machine } fails { std.sys.IoError } {
+    let server = std.sys.Fs.read_text("${p.state}/server") ?? ""
+    if server != "" { dismiss(server) }
+    let splicer = std.sys.Fs.read_text("${p.state}/splicer") ?? ""
+    if splicer != "" { dismiss_splicer(splicer) }
+    for e in std.sys.Fs.list(p.state) catch { _ => [] } {
+        if e.name == "cabal" || e.name == "lock" { continue }
+        if e.kind == .Dir { std.sys.Fs.remove_tree("${p.state}/${e.name}")? } else { std.sys.Fs.remove("${p.state}/${e.name}")? }
+    }
+}
