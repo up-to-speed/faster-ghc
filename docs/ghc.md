@@ -14,7 +14,7 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 
 | Command | What for |
 |---|---|
-| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object and interface, also with `-dynamic-too` |
+| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock` |
 | `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words |
 | `-M` | rules for `make`, for all modules at once |
 | no mode, or `--make`, without modules | links programs and libraries, with GHC's order of packages and libraries |
@@ -24,8 +24,8 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 ## What goes to the real GHC
 
 - `--make`, `-e` and `--interactive` with modules, `.cmm` files, `-prof`, options of plugins and hs-boot signatures.
-- Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, `foreign import capi` and other
-  declarations that need C code, `-haddock`, and the few warnings whose text isn't ported ([messages.md](messages.md)).
+- Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, and the few warnings whose text isn't
+  ported ([messages.md](messages.md)).
 - Modules with warnings if `GHC_COLORS` asks for other colours than GHC's own.
 - `-c` for a module whose object is newer than its source, where GHC would first see whether anything has to be done.
 
@@ -47,6 +47,16 @@ package, which is mapped into memory. A package whose files can still change, su
 | `foreign.blood`, `link.blood` | the C compiler and the linker | `GHC.SysTools.Tasks`, `GHC.Linker` |
 
 `tools/gen_ghc_options.py` writes `table.blood`, the list of all 1,074 options, from GHC's source.
+
+## Tests
+
+| What | How |
+|---|---|
+| 114 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
+
+`packages.py` compared 2,164 modules, those of 145 Hackage packages and GHC's own `ghc` package, with `-haddock`: 2,149 are GHC's in every byte, none differs,
+and the others go to GHC, nearly all because they ask for `-O` ([haddock.md](haddock.md)).
 
 ## Building GHC with it
 

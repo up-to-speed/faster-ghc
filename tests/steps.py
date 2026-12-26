@@ -5,8 +5,8 @@
 CASES is a directory with one directory for each case: `project/`, the files to start from (it may be missing), and
 `session`, a shell command on each line, in which the tool is called NAME. Lines that begin with # are remarks.
 After every step the output, the exit status and the files are compared. What the original did is in `answers.json`;
---again records it anew. The environment has only HOME, CASE, the names in STEPS_PLACES and PATH, where the directories
-in STEPS_PATH come before the system's. STEPS_READER=FILE.py names a module that turns files into a text to compare: `text(data)` for those
+--again records it anew. The environment has only HOME, CASE, the names in STEPS_PLACES and STEPS_ENV (NAME=VALUE ..) and PATH, where
+the directories in STEPS_PATH come before the system's. STEPS_READER=FILE.py names a module that turns files into a text to compare: `text(data)` for those
 called as in its set NAMES.
 Both programs run in the same place, out/.steps/NAME/CASE; what the original left is in CASE.original after --again.
 """
@@ -15,6 +15,7 @@ import concurrent.futures, difflib, hashlib, importlib.util, json, os, re, shuti
 TREE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # Where the session of a case names other things that differ between computers: WORD=PATH.
 PLACES = [w.split("=", 1) for w in os.environ.get("STEPS_PLACES", "").split()]
+ENV = dict(w.split("=", 1) for w in os.environ.get("STEPS_ENV", "").split())
 
 reader = None
 if os.environ.get("STEPS_READER"):
@@ -55,7 +56,7 @@ def play(source, top, name, program):
     else: os.makedirs(top + "/p")
     os.makedirs(top + "/bin")
     os.symlink(program, top + "/bin/" + name)
-    env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **dict(PLACES)}
+    env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **dict(PLACES), **ENV}
     steps, before = [], {}
     for line in open(source + "/session"):
         line = line.strip()
