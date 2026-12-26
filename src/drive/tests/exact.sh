@@ -106,6 +106,14 @@ sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices that GHC runs" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total
 
+# A module with splices starts as soon as the interfaces are there, and waits for the code that its splices need. That of 2000 functions takes a while.
+{ echo "module Ropes.Long where"; for i in $(seq 2000); do echo "long$i :: Int -> Int"; echo "long$i n = if n > $i then n * $i else long$i (n + $i)"; done; } >ropes/src/Ropes/Long.hs
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Ropes.Short where\nimport Language.Haskell.TH.Syntax (lift)\nimport Ropes.Long (long7)\nshort :: Int\nshort = $(lift (long7 8))\n' >ropes/src/Ropes/Short.hs
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Short ()/' ropes/src/Ropes.hs
+check "a splice waits for code that is still being made" 0 "Ropes.Short: .* and for code [0-9]{4,} us$" "$fhc" build all -v2
+sed -i '' '1s/^/{-# OPTIONS_GHC -O #-}/' ropes/src/Ropes/Short.hs; printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Long.hs
+check "and so does GHC" 0 "^GHC compiles ropes/src/Ropes/Short.hs: it asks for -O" "$fhc" build all
+
 sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
 check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

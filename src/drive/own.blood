@@ -78,7 +78,7 @@ struct Note {
     name: str
     /// Whether this is about its `hs-boot` file.
     boot: bool
-    /// Stands for all that the module was compiled from; empty if it isn't up to date.
+    /// Stands for all that the module was compiled from, but for the code that its splices needed; empty if it isn't up to date.
     key: str
     /// The hashes of what others depend on: its interface, and its object file.
     iface: str
@@ -87,8 +87,9 @@ struct Note {
     made: Vec<Stamp>
     /// Files that CPP and splices read.
     files: Vec<Stamp>
-    /// The numbers of the modules whose code its splices needed.
+    /// The numbers of the modules whose code its splices needed, and the hashes of their object files then.
     ran: Vec<u32>
+    ran_code: Vec<str>
     /// The source that this compiler couldn't compile, with the options that it had then (`attempt`), and why.
     refused: str
     why: str
@@ -109,6 +110,8 @@ struct Shop {
     note: Vec<u64>
     /// By node, its `module_seed`.
     names: Vec<u64>
+    /// By node, whether the module may run code while it is compiled.
+    runs: Vec<bool>
     /// The nodes that each node reaches through imports, in order. If one way leads to a module and another to its `hs-boot` file, the file is in `boots`.
     reach: Vec<Vec<u64>>
     boots: Vec<Vec<u64>>
@@ -127,6 +130,8 @@ struct Shop {
     /// How many processes compile, and how to start one.
     lanes: u64
     compiler: Compiler
+    /// By lane, a permit when it can go on (`Works.waiting`).
+    wake: Vec<std.sync.Semaphore>
     ghc: GhcAlone
     /// Open when the project's C code is compiled, as far as it can be.
     c_code: std.sync.Latch
@@ -154,6 +159,15 @@ struct Works {
     /// By node, the hash of an interface that others already use while the module's code is being made.
     early: Map<u64, str>
     notes: Vec<Note>
+    /// By place in the notes, whether the module is up to date.
+    done: Vec<bool>
+    /// The nodes that are up to date if the code that their splices need stays the same, but some of that is still being made.
+    undecided: Vec<u64>
+    /// Those that GHC will compile when all code is there that their splices can need.
+    late: Vec<u64>
+    /// The lanes that wait for the code of modules, and those among the lanes' nodes that waited in vain.
+    waiting: Vec<Waiting>
+    stopped: Vec<u64>
     /// Modules that are not up to date yet, and those of them that are being compiled or wait for a lane.
     left: u64
     busy: u64
@@ -174,6 +188,9 @@ struct Works {
     /// What the user was told about a unit's options (`UNIT`, a new line, and the message): GHC says that only once.
     told: Set<str>
 }
+
+/// A lane that waits until these modules, by their places in the notes, are done.
+struct Waiting { lane: u64, missing: Vec<u64> }
 
 /// Why fhc's own compilers can't work with this GHC, or nothing.
 fn why_not_own(t: Tools) -> str needs { std.sys.Env } {
@@ -263,14 +280,14 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let headers = if maker == .Own { [] } else { job.headers() }
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
-        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
         ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), job: job.clone()
     }
     let all = shop.survey(move notes)
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
-    let runs = [ shop.has_splices(i) || maker != .Own && shop.graph.nodes[i].runs for i in 0..count ]
-    let works = Works { schedule: shop.graph.schedule(runs), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
+    let done = Vec.filled(all.len(), false)
+    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], waiting: [], stopped: [], left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -301,6 +318,10 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if works.found > 0 { job.report.detail("Compiled before, here or in another folder: ${works.found} modules") }
     if works.added > 0 { if shop.shared is .Some(m) { m.tidy() } }
     put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: works.notes.clone() }))?
+    if works.why == "" && works.wrong.is_empty() && works.left > 0 {
+        works.why = "fhc left out ${works.left} modules"
+        works.news = true
+    }
     let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty() && works.broken.is_empty(), errors: works.broken.clone(), modules: [], files: [] }
     if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
     if !works.wrong.is_empty() {
@@ -377,7 +398,7 @@ fn Shop.survey(mut s: Shop, move notes: Vec<Note>) -> Vec<Note> {
         if places.lookup(name) is .Some(at) { s.note.push(at) } else {
             places.insert(name, notes.len())
             s.note.push(notes.len())
-            notes.push(Note { unit: u.id.clone(), name: n.header.name.clone(), boot: n.boot, key: "", iface: "", object: "", made: [], files: [], ran: [], refused: "", why: "" })
+            notes.push(Note { unit: u.id.clone(), name: n.header.name.clone(), boot: n.boot, key: "", iface: "", object: "", made: [], files: [], ran: [], ran_code: [], refused: "", why: "" })
         }
         let here = Vec.filled(i, false)
         for d in n.imports {
@@ -442,16 +463,51 @@ fn Shop.write_order(s: Shop, packages: Packages) needs { std.sys.Fs } fails { st
 /// The file with the order for the compiling processes.
 fn order_in(dir: str) -> str { "$dir/order.json" }
 
-/// Stands for all that a module is compiled from. What it reaches must be up to date. Splices also depend on the
-/// code they run: with everything else the same, that is the code of the modules they ran before.
+/// Stands for all that a module is compiled from, but for the code that its splices run. The interfaces of what it reaches must be up to date.
 fn Works.key(w: Works, s: Shop, node: u64) -> str {
     let n = s.graph.nodes[node]
     let text = "${s.how[n.unit]}\n${n.hash}\n${n.file}\n"
     for r in s.reach[node] { text.push("${s.note[r]} ${w.notes[s.note[r]].iface}\n") }
     if s.maker != .Own { for r in s.boots[node] { text.push("boot ${s.note[r]} ${w.notes[s.note[r]].iface}\n") } }
     if n.twin is .Some(boot) { text.push("boot ${w.notes[s.note[boot]].iface}\n") }
-    for m in w.notes[s.note[node]].ran { text.push("$m ${w.notes[m.to_u64() - 1].object}\n") }
     digest(text)
+}
+
+/// Whether what a module was compiled from is as it was.
+@derive(Copy, std.Eq)
+enum Standing {
+    Same
+    Changed
+    /// It is but for code that is still being made.
+    Open
+}
+
+/// Whether the code that a module's splices needed is as it was. With everything else the same they need that of the same modules again.
+fn Works.code_of(w: Works, at: u64) -> Standing {
+    let open = false
+    let n = w.notes[at]
+    if n.ran.len() != n.ran_code.len() { return .Changed }
+    for i in 0..n.ran.len() {
+        let m = n.ran[i].to_u64() - 1
+        if !w.done[m] { open = true } else if w.notes[m].object != n.ran_code[i] { return .Changed }
+    }
+    if open { .Open } else { .Same }
+}
+
+/// Whether a module is up to date, now that all that it imports has an interface.
+fn Works.standing(mut w: Works, s: Shop, node: u64) -> Standing needs { std.sys.Fs } {
+    let at = s.note[node]
+    if s.job.force || w.notes[at].key != w.key(s, node) || w.notes[at].made.is_empty() { return .Changed }
+    for f in mut w.notes[at].made { if !f.holds() { return .Changed } }
+    for f in mut w.notes[at].files { if !f.holds() { return .Changed } }
+    w.code_of(at)
+}
+
+/// Notes that a module is up to date.
+fn Works.pass(mut w: Works, s: Shop, node: u64) {
+    w.left -= 1
+    w.done[s.note[node]] = true
+    w.schedule.finish(node)
 }
 
 /// Hands out the modules whose imports are done. Those that are up to date are done at once. A module with
@@ -459,49 +515,94 @@ fn Works.key(w: Works, s: Shop, node: u64) -> str {
 fn Works.advance(mut w: Works, s: Shop, queues: Queues) needs { std.sys.Fs } {
     loop {
         if w.why != "" { break }
-        let .Some(node) = w.schedule.next() else { break }
+        let .Some(node) = w.schedule.next() else {
+            if w.decide(s, queues) { continue }
+            break
+        }
         if s.unwanted[node] {
-            w.left -= 1
-            w.schedule.finish(node)
+            w.pass(s, node)
             continue
         }
-        let n = s.graph.nodes[node]
-        let at = s.note[node]
-        let refused = w.notes[at].refused == attempt(s.how, n)
-        let good = !s.job.force && w.notes[at].key == w.key(s, node) && !w.notes[at].made.is_empty()
-        if good { for f in mut w.notes[at].made { good = good && f.holds() } }
-        if good { for f in mut w.notes[at].files { good = good && f.holds() } }
-        if good {
-            w.left -= 1
-            w.schedule.finish(node)
-            continue
-        }
-        w.notes[at].key = ""
-        if refused || s.suspect[node] || s.maker == .GhcModules { w.give_to_ghc(node, queues) } else {
-            w.busy += 1
-            w.ours.push(node)
-            let _ = queues.ours.send(())
+        match w.standing(s, node) {
+            .Same => w.pass(s, node)
+            .Open => w.undecided.push(node)
+            .Changed => w.hand_out(s, node, queues)
         }
     }
+    for node in std.mem.take(mut w.late) { w.give_to_ghc(s, node, queues) }
+    w.wake(s)
     if w.busy == 0 || w.why != "" {
         queues.ours.close()
         queues.ghc.close()
     }
 }
 
-/// Leaves a module to GHC.
-fn Works.give_to_ghc(mut w: Works, node: u64, queues: Queues) {
+/// Looks again at the modules of which it wasn't clear whether they are up to date. Says whether it is of some now.
+fn Works.decide(mut w: Works, s: Shop, queues: Queues) -> bool {
+    let some = false
+    for node in std.mem.take(mut w.undecided) {
+        match w.code_of(s.note[node]) {
+            .Same => w.pass(s, node)
+            .Open => {
+                w.undecided.push(node)
+                continue
+            }
+            .Changed => w.hand_out(s, node, queues)
+        }
+        some = true
+    }
+    some
+}
+
+/// Has a module compiled.
+fn Works.hand_out(mut w: Works, s: Shop, node: u64, queues: Queues) {
+    let at = s.note[node]
+    w.notes[at].key = ""
+    if w.notes[at].refused == attempt(s.how, s.graph.nodes[node]) || s.suspect[node] || s.maker == .GhcModules { w.give_to_ghc(s, node, queues) } else {
+        w.busy += 1
+        w.ours.push(node)
+        let _ = queues.ours.send(())
+    }
+}
+
+/// Leaves a module to GHC, as soon as all code is there that it can need.
+fn Works.give_to_ghc(mut w: Works, s: Shop, node: u64, queues: Queues) {
+    if s.runs[node] { for r in s.reach[node] { if !w.done[s.note[r]] {
+        w.late.push(node)
+        return
+    } } }
     w.busy += 1
     w.theirs.push(node)
     let _ = queues.ghc.send(())
+}
+
+/// Lets lanes go on that wait for code: if it is there, or if it never will be. The latter is so when all others wait too. Modules hold each other up in no other
+/// way: they wait only for those that others already use, whose splices have all run.
+fn Works.wake(mut w: Works, s: Shop) {
+    let stuck = w.why != "" || w.busy == w.ours.len() + w.waiting.len()
+    for x in std.mem.take(mut w.waiting) {
+        let missing = false
+        for at in x.missing { missing = missing || !w.done[at] }
+        if missing && !stuck { w.waiting.push(x.clone()) } else { s.wake[x.lane].release(1) }
+    }
+}
+
+/// The hashes of the object files of what a node reaches, by place in `Shop.reach`. Those that aren't there yet are empty.
+fn Works.code(w: Works, s: Shop, node: u64) -> Vec<str> { [ if w.done[s.note[r]] { w.notes[s.note[r]].object.clone() } else { "" } for r in s.reach[node] ] }
+
+/// Has a lane wait for the code of modules, by number. False if there is nothing to wait for.
+fn Works.wait(mut w: Works, lane: u64, wanted: Vec<u32>) -> bool {
+    let missing = [ number.to_u64() - 1 for number in wanted if !w.done[number.to_u64() - 1] ]
+    if missing.is_empty() || w.why != "" || w.busy == w.ours.len() + w.waiting.len() + 1 { return false }
+    w.waiting.push(Waiting { lane, missing: move missing })
+    true
 }
 
 /// Hands out the module that holds up the most of those that wait for fhc's compiler, or for GHC. Nothing if the build is over.
 fn Works.begin(mut w: Works, s: Shop, by_ghc: bool) -> Option<Begun> {
     if w.why != "" { return .None }
     let .Some(node) = (if by_ghc { w.schedule.foremost(mut w.theirs) } else { w.schedule.foremost(mut w.ours) }) else { return .None }
-    let imports: Vec<Reached> = []
-    for r in s.reach[node] { imports.push(Reached { number: s.note[r].to_u32() + 1, object: w.notes[s.note[r]].object.clone() }) }
+    let imports = [ Reached { number: s.note[r].to_u32() + 1, object: "" } for r in s.reach[node] ]
     let boot = if s.graph.nodes[node].twin is .Some(t) { s.note[t].to_u32() + 1 } else { 0u32 }
     let boots = [ s.note[r].to_u32() + 1 for r in s.boots[node] ]
     let entry = if s.shared is .Some(m) && !by_ghc { m.entry(s, w, node) } else { "" }
@@ -532,20 +633,22 @@ fn Works.finish(mut w: Works, s: Shop, node: u64, a: Answer, move made: Vec<Stam
     let file = under(s.job.root, n.file)
     let news = ""
     w.busy -= 1
-    if a.lacks != "" {
+    if !a.ok && w.stopped.contains(node) {
+        // Another module has an error, or was left out for the same reason.
+    } else if a.lacks != "" {
         w.notes[at].refused = attempt(s.how, n)
         w.notes[at].why = "$file: ${a.lacks}"
         if s.maker == .Own { s.refusals.note(n, w.notes[at].why) }
         if s.maker != .Own && !by_ghc {
             news = "GHC compiles $file: ${a.lacks}."
-            w.give_to_ghc(node, queues)
+            w.give_to_ghc(s, node, queues)
         } else if w.why == "" {
             w.why = w.notes[at].why.clone()
             w.news = true
         }
     } else if !a.ok && s.maker == .Exact && !by_ghc && !a.final {
         for m in a.messages { w.messages.push(m.clone()) }
-        w.give_to_ghc(node, queues)
+        w.give_to_ghc(s, node, queues)
     } else if !a.ok {
         w.wrong.push(node)
         for m in a.messages { w.messages.push(m.clone()) }
@@ -557,60 +660,67 @@ fn Works.finish(mut w: Works, s: Shop, node: u64, a: Answer, move made: Vec<Stam
         w.notes[at].made = move made
         w.notes[at].files = move files
         w.notes[at].ran = a.ran.clone()
+        w.notes[at].ran_code = [ w.notes[m.to_u64() - 1].object.clone() for m in a.ran ]
         w.notes[at].key = if a.source == n.hash { w.key(s, node) } else { "" }
-        w.left -= 1
         if (w.early.lookup(node) ?? a.iface) != a.iface {
             w.why = "$file has another interface in the end than the one that others were compiled with"
             w.news = true
         }
-        w.schedule.finish(node)
+        w.pass(s, node)
     }
     w.advance(s, queues)
     news
 }
 
-/// Compiles modules one after another, in a process that is started for the first.
+/// Compiles modules one after another, in a process that is started for the first. `lane` is its place among such lanes.
 fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let child: Option<std.sys.IoChild> = .None
     loop {
         let _ = queues.ours.recv() catch { _ => break }
         let .Some(b) = s.take(false, works) else { continue }
-        if s.find_shared(b) is .Some(a) {
+        let code: Vec<str> = works.with({ w => w.code(s, b.node) })
+        if s.find_shared(b, lane, mut code, works) is .Some(a) {
             let _: () = works.with({ w => w.found += 1 })
             let _ = s.settle(b.node, a, false, queues, works)
             continue
         }
         s.tell(b.node, works)
-        let a = s.ask(b, lane, mut child, queues, works)
+        b.task.add(code)
+        let a = s.ask(mut b, lane, mut code, mut child, queues, works)
         let n = s.graph.nodes[b.node]
         a.messages = [ from_root(m, under(s.job.units[n.unit].dir, n.file), under(s.job.root, n.file)) for m in a.messages ]
         let files = s.settle(b.node, a, false, queues, works)
         if s.shared is .None || !a.ok { continue }
-        let why = s.share(b, a, files)
+        let why = s.share(b, code, a, files)
         if why == "" { let _: () = works.with({ w => w.added += 1 }) } else { s.job.report.detail("${n.header.name} isn't kept for other folders: $why") }
     }
     end(move child)
 }
 
 /// Has fhc's compiler compile a module. If the processes that work side by side need more memory than they may have together, the largest one ends (`watch_all`),
-/// and its module starts again in a process of its own that gets the memory meant for GHC. The next build does that at once.
+/// and its module starts again in a process of its own that gets the memory meant for GHC. The next build does that at once. `code` is as in `Shop.wait_for`.
 fn Shop.ask(
-    s: Shop, b: Begun, lane: u64, mut child: Option<std.sys.IoChild>, queues: Queues, works: std.sync.Mutex<Works>
+    s: Shop, mut b: Begun, lane: u64, mut code: Vec<str>, mut child: Option<std.sys.IoChild>, queues: Queues, works: std.sync.Mutex<Works>
 ) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let at = s.note[b.node]
+    let node = b.node
+    let at = s.note[node]
     let large: bool = works.with({ w => w.notes[at].large })
     if !large {
         if s.compiler.start(mut child) && child is .Some(c) { let _: () = works.with({ w => w.processes[lane] = c.pid() }) }
-        let a = s.compiler.ask(mut child, b.task, { a => s.announce(b.node, a, queues, works) })
+        let a = s.compiler.ask(mut child, b.task, { a => s.announce(node, a, queues, works) }, { wanted => s.wait_for(node, wanted, lane, mut code, works) })
         if !a.outgrown || s.maker != .Exact { return a }
-        let name = s.graph.nodes[b.node].header.name.clone()
+        let name = s.graph.nodes[node].header.name.clone()
         s.job.report.detail("$name is compiled again, alone: the compilers used up the ${amount(s.compiler.memory)} of memory that they may take together")
         let _: () = works.with({ w => w.notes[at].large = true })
     }
+    // While it has all the memory it must not wait for others: they may need that too.
+    let missing = [ b.task.imports[i].number for i in 0..code.len() if s.runs[node] && code[i] == "" ]
+    if !missing.is_empty() { let _ = s.wait_for(node, missing, lane, mut code, works) }
+    b.task.add(code)
     let alone = s.compiler.with_memory(s.ghc.memory)
     s.ghc.room.with_permit(s.ghc.lanes, { =>
         let own: Option<std.sys.IoChild> = .None
-        let a = alone.ask(mut own, b.task, { a => s.announce(b.node, a, queues, works) })
+        let a = alone.ask(mut own, b.task, { a => s.announce(node, a, queues, works) }, { _ => [] })
         end(move own)
         a
     })
@@ -621,6 +731,29 @@ fn end(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
     let .Some(last) = move child else { return }
     last.close_stdin()
     let _ = last.wait() catch { _ => .Unknown }
+}
+
+/// Tells a task the hashes of object files, by place in `Shop.reach`.
+fn Task.add(mut t: Task, code: Vec<str>) {
+    for i in 0..code.len() { t.imports[i].object = code[i].clone() }
+    t.later = code.any({ c: str => c == "" })
+}
+
+/// Waits until the code of some modules is there that a node reaches, or it is clear that it never will be. `code` has what is known of that node (`Works.code`), and
+/// gets the rest that has come. That is also the result.
+fn Shop.wait_for(s: Shop, node: u64, wanted: Vec<u32>, lane: u64, mut code: Vec<str>, works: std.sync.Mutex<Works>) -> Vec<Reached> {
+    let waits: bool = works.with({ w => w.wait(lane, wanted) })
+    if waits { s.wake[lane].acquire(1) }
+    let now: Vec<str> = works.with({ w =>
+        if !w.stopped.contains(node) { for number in wanted { if !w.done[number.to_u64() - 1] {
+            w.stopped.push(node)
+            break
+        } } }
+        w.code(s, node)
+    })
+    let new = [ Reached { number: s.note[s.reach[node][i]].to_u32() + 1, object: now[i].clone() } for i in 0..now.len() if code[i] != now[i] ]
+    code = move now
+    new
 }
 
 /// Compiles C sources one after another.

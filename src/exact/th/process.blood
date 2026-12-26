@@ -5,6 +5,8 @@ namespace fhc.exact.core
 pub service SpliceServer {
     /// The socket where it listens. Starts it if need be, so somebody asks only when a splice is about to run.
     fn socket() -> str fails { NoSplice };
+    /// Waits for the object file of a module, which wasn't there when this module began. Gives the numbers and versions (`fhc.th.Code`) of all that have come since.
+    fn code(number: u32) -> Vec<(u32, u64)> fails { NoSplice };
 }
 
 /// What the splices of one module run with. Whoever compiles the module makes this for `SpliceHost.Process`, and ends it afterwards.
@@ -16,27 +18,34 @@ pub struct SpliceLine {
     pub objects: Map<str, str>
     /// By object file: the module, if its unit is another one and has no library yet
     pub loose: Map<str, str>
+    /// By object file that wasn't there when the module began, under the names that the server and GHC have for it: the number of its module
+    pub coming: Map<str, u32>
+    /// The versions of those that are there now
+    came: Map<u32, u64>
     /// The hashes of libraries. They stay the same, so the next module can have them too.
     pub digests: Map<str, Fingerprint>
     /// A folder where other processes find these hashes. Empty for none.
     pub kept: str
     client: Option<fhc.th.Client>
-    /// How long the module waited for the server, in nanoseconds
+    /// How long the module waited for the server, and for code of other modules, in nanoseconds
     waited: u64
+    held: u64
 }
 
-pub fn SpliceLine.new(move site: fhc.th.Site, move units: Vec<SpliceUnit>, move objects: Map<str, str>, move loose: Map<str, str>, move digests: Map<str, Fingerprint>, kept: str) -> SpliceLine {
-    SpliceLine { site, units, objects, loose, digests, kept: kept.clone(), client: .None, waited: 0 }
+pub fn SpliceLine.new(
+    move site: fhc.th.Site, move units: Vec<SpliceUnit>, move objects: Map<str, str>, move loose: Map<str, str>, move coming: Map<str, u32>, move digests: Map<str, Fingerprint>, kept: str
+) -> SpliceLine {
+    SpliceLine { site, units, objects, loose, coming, came: Map.new(), digests, kept: kept.clone(), client: .None, waited: 0, held: 0 }
 }
 
-/// Hangs up, and gives back the socket, the hashes of libraries and how long the module waited for the server, in nanoseconds.
-pub fn SpliceLine.finish(move l: SpliceLine) -> (str, Map<str, Fingerprint>, u64) needs { std.sys.Fs } {
-    let SpliceLine { site, digests, client, waited, .. } = move l
+/// Hangs up, and gives back the socket, the hashes of libraries, and how long the module waited for the server and for code of other modules, in nanoseconds.
+pub fn SpliceLine.finish(move l: SpliceLine) -> (str, Map<str, Fingerprint>, u64, u64) needs { std.sys.Fs } {
+    let SpliceLine { site, digests, client, waited, held, .. } = move l
     match move client {
         .Some(c) => c.close()
         .None => {}
     }
-    (site.socket.clone(), digests, waited)
+    (site.socket.clone(), digests, waited, held)
 }
 
 pub layer SpliceHost.Process(line: std.sync.Shared<std.sync.Mutex<SpliceLine>>): SpliceHost needs { std.sys.Fs, std.sys.Unix, SpliceServer } {
@@ -62,6 +71,8 @@ pub layer SpliceHost.Process(line: std.sync.Shared<std.sync.Mutex<SpliceLine>>):
     fn digest(path: str) -> Fingerprint fails { NoSplice } {
         let known = std.sync.Shared.with_mutex<SpliceLine, Option<Fingerprint>>(line, |mut l: SpliceLine| -> Option<Fingerprint> { l.digests.get_cloned(path) })
         if known is .Some(d) { return d }
+        let why = std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.await_file(path) })
+        if why != "" { fail NoSplice { why } }
         // Object files change from build to build, libraries of packages don't.
         let is_library = path.ends_with(".dylib") || path.ends_with(".so")
         let kept = if is_library { std.sync.Shared.with_mutex<SpliceLine, str>(line, |mut l: SpliceLine| -> str { l.kept.clone() }) } else { "" }
@@ -118,15 +129,43 @@ priv fn SpliceLine.hold(mut l: SpliceLine, move c: fhc.th.Client) needs { std.sy
     }
 }
 
-priv fn SpliceLine.ask(mut l: SpliceLine, message: [u8]) -> Result<fhc.th.In, fhc.th.Gone> needs { std.sys.Fs } {
+priv fn SpliceLine.ask(mut l: SpliceLine, message: [u8]) -> Result<fhc.th.In, fhc.th.Gone> needs { std.sys.Fs, SpliceServer } {
     match std.mem.replace(mut l.client, .None) {
         .None => .Err(fhc.th.Gone { why: "no connection" })
         .Some(c) => {
-            let since = std.perf.now_ns()
-            let i = try c.ask(l.site, message)
-            l.waited += std.perf.now_ns() - since
+            let since = std.perf.now_ns() - l.held
+            let i = try l.converse(mut c, message)
+            l.waited += std.perf.now_ns() - l.held - since
             l.hold(move c)
             i
         }
     }
+}
+
+/// Sends a message and waits for the next one, but for the server's questions about code that was missing: they are answered here.
+priv fn SpliceLine.converse(mut l: SpliceLine, mut c: fhc.th.Client, message: [u8]) -> fhc.th.In needs { std.sys.Fs, SpliceServer } fails { fhc.th.Gone } {
+    let i = c.ask(l.site, message)?
+    loop {
+        let .Some((next, path)) = i.awaited_code() else { return i }
+        let version = l.version_of(path) catch { NoSplice { why } => fail fhc.th.Gone { why } }
+        i = c.give_code(l.site, next, version)?
+    }
+}
+
+/// The version of an object file that wasn't there when the module began, as soon as it is.
+priv fn SpliceLine.version_of(mut l: SpliceLine, path: str) -> u64 needs { SpliceServer } fails { NoSplice } {
+    let .Some(number) = l.coming.get_cloned(path) else { fail NoSplice { why: "a splice that needs $path, which no module makes" } }
+    if l.came.get_cloned(number) is .Some(version) { return version }
+    let since = std.perf.now_ns()
+    for (n, version) in SpliceServer.code(number)? { l.came.insert(n, version) }
+    l.held += std.perf.now_ns() - since
+    let .Some(version) = l.came.get_cloned(number) else { fail NoSplice { why: "a splice that needs $path, which can't be made" } }
+    version
+}
+
+/// Waits for an object file, if it is one that wasn't there when the module began. Says what went wrong, or nothing.
+priv fn SpliceLine.await_file(mut l: SpliceLine, path: str) -> str needs { SpliceServer } {
+    if !l.coming.contains(path) { return "" }
+    let _ = l.version_of(path) catch { NoSplice { why } => return why }
+    ""
 }

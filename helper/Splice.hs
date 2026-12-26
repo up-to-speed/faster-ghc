@@ -425,8 +425,9 @@ loadCode c table batch symbols next = do
         | Map.member (path code) seen = reach seen more
         | isLibrary code = reach (Map.insert (path code) (code, [], []) seen) more
         | otherwise = do
-            (us, names) <- usesOf code
-            reach (Map.insert (path code) (code, us, names) seen) (us ++ more)
+            code' <- arrived c code
+            (us, names) <- usesOf code'
+            reach (Map.insert (path code) (code', us, names) seen) (us ++ more)
   roots <- if null batch then pure [] else undefinedSymbols batch
   (libs, objs) <- Map.partition (\(code, _, _) -> isLibrary code) <$> reach Map.empty (owner (roots ++ symbols))
   modifyIORef' (ran c) (Set.union (Map.keysSet objs))
@@ -470,6 +471,16 @@ loadCode c table batch symbols next = do
       -- The code already in memory stays usable.
       Left e -> undo >> modifyIORef' (lacking c) ((displayException (e :: ErrorCall)) :) >> pure (now {objects = kept}, Nothing)
   where s = common c
+
+-- | Wait for an object file that wasn't there when the module began. The exact compiler says when it is there, and its stamp.
+arrived :: Conn -> Code -> IO Code
+arrived c code
+  | stamp code /= 0 = pure code
+  | otherwise = do
+      now <- maybe 0 stamp . Map.lookup (prefix code) <$> readIORef (homes c)
+      new <- if now /= 0 then pure now else ask c 10 (string (path code)) eight (throwIO . ErrorCall)
+      let code' = code {stamp = new}
+      code' <$ modifyIORef' (homes c) (Map.insert (prefix code) code')
 
 -- | A library in memory.
 data Library = Library
@@ -584,7 +595,8 @@ data Conn = Conn
   , source :: String
   , place :: Place
   , extensions :: [Extension]
-  , homes :: Table
+  , homes :: IORef Table
+    -- ^ The object files of the project's modules. Those that aren't there yet have the stamp 0.
   , listed :: Word64
     -- ^ Which list of libraries the module may use.
   , uniques :: IORef Word64
@@ -654,8 +666,9 @@ openingWith whole getExtensions s fd = do
   liftIO $ do
     made <- newIORef False
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
-    Conn s whole fd u m file (dir, vars) on (Map.fromList objs) which
-      <$> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
+    Conn s whole fd u m file (dir, vars) on
+      <$> newIORef (Map.fromList objs) <*> pure which
+      <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
       <*> newIORef Map.empty <*> newIORef [] <*> newIORef False
 
@@ -664,7 +677,8 @@ openingWith whole getExtensions s fd = do
 tableOf :: Conn -> IO Table
 tableOf c = do
   known' <- readIORef (lists (common c))
-  Map.union (homes c) <$> case Map.lookup (listed c) known' of
+  mine <- readIORef (homes c)
+  Map.union mine <$> case Map.lookup (listed c) known' of
     Just t -> pure t
     Nothing -> do
       t <- ask c 9 (const (pure ())) (Map.fromList <$> listOf ((\p f -> (p, Code p f 0 True)) <$> chunk <*> str)) (throwIO . ErrorCall)
