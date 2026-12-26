@@ -25,6 +25,8 @@ for way in ghc exact; do
     rm -rf dist-newstyle/fhc "$tmp/cache/store" "$tmp/cache/packages"
     FHC_PACKAGES=$([ $way = ghc ] && echo ghc) seconds "$way" "$fhc" --store-dir="$tmp/none" build "$@" -v2 ${JOBS:+-j$JOBS} > "$tmp/$way.log" 2>&1
     tail -1 "$tmp/$way.log"
+    # A process that nobody waits for deletes what the build has left behind.
+    for _ in $(seq 200); do [ -z "$(ls -d "$tmp"/cache/store/*/building.* 2> /dev/null)" ] && break; sleep 0.3; done
     mv "$tmp/cache/store" "$tmp/$way" || { tail -20 "$tmp/$way.log"; exit 1; }
 done
 grep '^GHC compiles \|^fhc compiled' "$tmp/exact.log"

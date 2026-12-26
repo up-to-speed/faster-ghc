@@ -95,7 +95,8 @@ loop inside a loop.
 - **GHC compiles the others in processes that stay alive** (`helper/Compile.hs`), of any package. Each starts once and reads each interface once.
   For modules without optimization, fhc generates the code from the program that GHC has before its own code generation (`helper/Program.hs`,
   `src/packages/object.blood`), which saves a fifth of the work.
-- **Only splices wait for libraries.** A library is linked when its last module is done, and all other modules need only its interfaces.
+- **Only splices wait for code.** A library is linked when its last module is done, and all other modules need only its interfaces. A module with splices
+  starts then, too, and waits for object files of its own package when a splice needs them.
 - **Type families over long lists reduce in one step** (`helper/Families.hs`). GHC proves each step, and each proof repeats what is left of the
   list. A module that looks up types in a list of 300 made 57 million nodes of proofs: 36 s and 9.5 GB. Now it takes 5 s and 1.5 GB.
 - **macOS searches the libraries while modules are being compiled** (`src/packages/examine.blood`). It does that when a program first loads
@@ -109,8 +110,8 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
 ## With fhc's own compilers, a module waits only for the interfaces of its imports
 
 - **Each processor gets one process that compiles modules one after another**, whatever package they are in. The process says when a
-  module's interface is there (`tell_early` in `src/drive/own_worker.blood`), and then makes the code while other modules go on. Only a module with splices waits
-  for object files.
+  module's interface is there (`tell_early` in `src/drive/own_worker.blood`), and then makes the code while other modules go on. A module with splices waits
+  for an object file only when a splice needs it.
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
 - **The hash of an interface decides who is compiled again.** After a change inside a function nobody is.
 - **If only code has changed that a module's splices ran, the splices run again and not the compiler** (`src/exact/th/record.blood`).

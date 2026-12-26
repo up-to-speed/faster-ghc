@@ -100,8 +100,8 @@ knows who compiles a module.
 steps it needs, whatever package they belong to, and the one with the longest chain of work behind it comes first
 (`src/packages/board.blood`, `site.blood`).
 
-**A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. If a package can't
-be built at all, that also gives the user cabal's message.
+**A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. After that the packages that need it are
+built here again. If a package can't be built at all, that also gives the user cabal's message.
 
 ## Pipeline
 
