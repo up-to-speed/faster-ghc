@@ -89,8 +89,8 @@ fhc puts links to its own in their places.
 - **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
   fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
 - **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
-  what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text, options
-  and imports. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
+  what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text and options
+  and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
   what the disk has free. A splice that reads a file and doesn't tell GHC so (`addDependentFile`) runs in every worktree. `FHC_SHARE=off`
   does without all this.
 - **Programs, test logs and sources are where cabal puts them**, so scripts that look there find them: links to the programs and the logs of test suites in

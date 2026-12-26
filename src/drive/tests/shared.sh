@@ -10,7 +10,7 @@ export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home
-finish() { for d in one other/two other/three other/four other/five other/six; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
+finish() { for d in one other/two other/three other/four other/five other/six other/seven other/eight; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
 
@@ -105,6 +105,21 @@ check "with the same object files" 0 "" same "$tmp/changed" '*.dyn_o'
 check "and the same records of splices" 0 "" same "$tmp/changed" '*.splices'
 sed -i '' 's/i \* i + 0/i * i + 0 + 0/' ropes/src/Ropes/Table.hs
 check "and its splices can run again there" 0 "^compiled: Ropes.Table $" compiled
+
+# A change before anything was built in a folder: nothing fits, but most modules don't see the change.
+folder seven
+sed -i '' 's/i \* i + 0/i * i + 0 + 0 + 0/' ropes/src/Ropes/Table.hs
+check "with a changed function in a new folder, only its module is compiled" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Table $" compiled
+folder eight
+sed -i '' 's/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
+sed -i '' 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
+check "with a new function and a changed type, only those that use the type" 0 "^compiled: Climb Ropes Ropes.Calls Ropes.End (Ropes.End )?Ropes.Fast Ropes.Knot Ropes.Secret Ropes.Table $" compiled
+check "the program runs with all of them" 0 "^first first 41$" "$fhc" run climb
+cp -R dist-newstyle/fhc/exact "$tmp/near"; rm -rf dist-newstyle
+export FHC_SHARE=off
+check "without sharing it compiles all" 0 "Ropes.Spliced" compiled
+unset FHC_SHARE
+check "to the same interface files" 0 "" same "$tmp/near" '*.dyn_hi'
 
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled

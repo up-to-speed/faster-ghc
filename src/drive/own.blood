@@ -163,9 +163,24 @@ struct Shop {
 /// A message for each module that waits: for fhc's compiler, and for GHC. `Works.begin` says which module it is.
 struct Queues { ours: std.sync.Channel<()>, ghc: std.sync.Channel<()> }
 
-/// A module that a lane has taken up. `entry` is its place among the shared modules, or nothing. `again` is there if it may stay as it is: if it doesn't see what is new in
-/// `below`, and its splices give the same as before. `had` is the hash of its interface before this build, and `old` the interface file.
-struct Begun { node: u64, task: Task, entry: str, again: Option<Again>, below: Vec<Below>, had: str, old: Vec<u8> }
+/// A module that a lane has taken up.
+struct Begun {
+    node: u64
+    task: Task
+    /// Its place among the shared modules, that of those with other imports, and what it is compiled with, or nothing (`SharedModules.entry`, `Works.reached`).
+    entry: str
+    near: str
+    reached: NearModule
+    /// Is there if the module may stay as it is, about which this is known: if it doesn't see what is new `below` it, and its splices give the same as before.
+    again: Option<Again>
+    known: Answer
+    below: Vec<Below>
+    /// Whether it is clear that it doesn't see that.
+    unaffected: bool
+    /// The hash of its interface before this build, and the interface file.
+    had: str
+    old: Vec<u8>
+}
 
 /// What the lanes change, one at a time.
 struct Works {
@@ -186,6 +201,8 @@ struct Works {
     late: Vec<u64>
     /// Those that may stay as they are, with what is new in the interfaces below them (`Shop.stay`).
     again: Map<u64, Vec<Below>>
+    /// What `Shop.change_since` has found out.
+    changes: Map<str, fhc.exact.core.IfaceChange>
     /// The number of this build
     build: u64
     /// The lanes that wait for the code of modules, and those among the lanes' nodes that waited in vain.
@@ -309,7 +326,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     shop.forget_gone(mut all)
     let left_out = shop.leave_out()
     let done = Vec.filled(all.len(), false)
-    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), changes: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -521,11 +538,7 @@ fn Works.key(w: Works, s: Shop, node: u64) -> str {
 }
 
 /// Stands for what the modules that a node reaches import themselves. Which code its splices need follows from that and from what they mention.
-fn Works.links_below(w: Works, s: Shop, node: u64) -> str {
-    let text = ""
-    for r in s.reach[node] { text.push("${s.note[r]} ${w.notes[s.note[r]].links}\n") }
-    digest(text)
-}
+fn Works.links_below(w: Works, s: Shop, node: u64) -> str { s.sum(s.reach[node], { r => w.notes[s.note[r]].links.clone() }) }
 
 /// Whether what a module was compiled from is as it was.
 @derive(Copy, std.Eq)
@@ -681,11 +694,12 @@ fn Works.begin(mut w: Works, s: Shop, by_ghc: bool) -> Option<Begun> {
     let imports = [ Reached { number: s.note[r].to_u32() + 1, object: "" } for r in s.reach[node] ]
     let boot = if s.graph.nodes[node].twin is .Some(t) { s.note[t].to_u32() + 1 } else { 0u32 }
     let boots = [ s.note[r].to_u32() + 1 for r in s.boots[node] ]
-    let entry = if s.shared is .Some(m) && !by_ghc { m.entry(s, w, node) } else { "" }
+    let (entry, near) = if s.shared is .Some(m) && !by_ghc { m.entry(s, w, node) } else { ("", "") }
     let n = w.notes[s.note[node]]
     let again: Option<Again> = if w.again.contains(node) { .Some(Again { record: n.record.clone(), code: [ Reached { number: n.ran[i], object: n.ran_code[i].clone() } for i in 0..n.ran.len() ] }) } else { .None }
     .Some(Begun {
-        node, task: Task { number: s.note[node].to_u32() + 1, imports, boots: move boots, boot, record: true }, entry, again: move again, below: w.again.get_cloned(node) ?? [], had: if s.maker == .Exact { n.iface.clone() } else { "" }, old: []
+        node, task: Task { number: s.note[node].to_u32() + 1, imports, boots: move boots, boot, record: true }, entry, near, reached: NearModule { stem: "", links: "", below: [] }, known: if again is .Some(_) { Answer.of_note(n) } else { Answer.refuse("") }, again: move again
+        below: w.again.get_cloned(node) ?? [], unaffected: false, had: if s.maker == .Exact { n.iface.clone() } else { "" }, old: []
     })
 }
 
@@ -771,8 +785,15 @@ fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>) n
             let _ = s.settle(b, a, false, queues, works)
             continue
         }
+        if s.shared is .Some(_) {
+            b.reached = works.with({ w => w.reached(s, b.node) })
+            if b.again is .None { s.find_near(mut b, works) }
+        }
         if b.again is .Some(again) {
-            if s.stay(b, again, lane, mut code, mut child, queues, works) { continue }
+            if s.stay(b, again, lane, mut code, mut child, queues, works) {
+                if b.unaffected { let _: () = works.with({ w => w.found += 1 }) }
+                continue
+            }
             let by_ghc: bool = works.with({ w => s.is_for_ghc(w.notes[s.note[b.node]], b.node) })
             if by_ghc {
                 let _: () = works.with({ w => w.pass_to_ghc(s, b.node, queues) })
@@ -832,14 +853,9 @@ fn Shop.splice_again(
     s.compiler.ask(mut child, t, { _ => () }, { wanted => s.wait_for(b.node, wanted, lane, mut code, works) })
 }
 
-/// Fills in what is known about a module that is as it was.
-fn Answer.stay(mut a: Answer, n: Note) {
-    a.iface = n.iface.clone()
-    a.object = n.object.clone()
-    a.links = n.links.clone()
-    a.record = n.record.clone()
-    a.files = [ f.path.clone() for f in n.files ]
-    a.ran = n.ran.clone()
+/// What is known about a module from the last build in this folder.
+fn Answer.of_note(n: Note) -> Answer {
+    Answer { files: [ f.path.clone() for f in n.files ], ran: n.ran.clone(), iface: n.iface.clone(), object: n.object.clone(), links: n.links.clone(), record: n.record.clone(), ..Answer.refuse("") }
 }
 
 /// Lets a process that compiles modules end by itself.

@@ -54,6 +54,10 @@ options, so `moved_iface` puts the new paths and hashes in: every byte is what G
 they can run again alone here, too, and a module whose splices gave the same with changed code is kept once more, with the hashes of that code. A module
 stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), or if GHC compiled it.
 
+**If no entry fits, one with other imports may** (`src/drive/near.blood`). For each text of a module the cache also has the hashes of all interfaces with which its last
+eight results were compiled, and it keeps these interfaces. So fhc can tell what has changed below a module since a result was made, and treats the result like the module's files from an earlier
+build in the same folder (see below). In a new worktree in which somebody has changed a type, only the modules that use the type are compiled.
+
 **Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
 module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,
 `src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and
@@ -77,8 +81,7 @@ declarations too, but compiles every module again that imports one with a new ex
 fixity of a pattern synonym or an associated type, and what an associated type is in an instance next to its class. When one of these changes, `ghc --make` and cabal leave modules as
 they are that would come out different from nothing, or wouldn't compile.
 
-An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone. Such a module
-isn't shared with other folders.
+An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone.
 
 **If only code has changed that a module's splices ran, the splices run again before the module does.** The exact compiler keeps what they said to the process
 that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
