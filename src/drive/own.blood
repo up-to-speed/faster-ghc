@@ -146,6 +146,8 @@ struct Begun { node: u64, task: Task, entry: str }
 /// What the lanes change, one at a time.
 struct Works {
     schedule: Schedule
+    /// The process of each lane, or 0.
+    processes: Vec<u32>
     /// The nodes that wait for fhc's compiler, and those that wait for GHC.
     ours: Vec<u64>
     theirs: Vec<u64>
@@ -250,7 +252,8 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let limit = memory_limit()
     let mine = if maker == .Own { limit } else { limit / 2 }
     if maker == .Exact { lanes = std.num.min(lanes, std.num.max(1, mine / EXACT_ROOM)) }
-    let memory = std.num.max(mine, if std.sys.Env.var("FHC_MEMORY").is_none() { lanes * 1024 } else { 0 }) / std.num.max(lanes, 1)
+    // What all of them may take together. A single one may take it all: most need little, and a long generated module needs ten times as much.
+    let memory = std.num.max(mine, if std.sys.Env.var("FHC_MEMORY").is_none() { lanes * 1024 } else { 0 })
     let program = std.sys.Process.self_path() ?? ""
     let c = std.sys.command(program)
     c.args = [if maker == .Own { "--compiler" } else { "--exact-compiler" }, order_in(dir), "$memory"]
@@ -267,7 +270,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
     let runs = [ shop.has_splices(i) || maker != .Own && shop.graph.nodes[i].runs for i in 0..count ]
-    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(runs), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -282,7 +285,14 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
         if before != "" && maker == .Exact { job.report.detail("The exact compiler is used: $before") }
         let state = std.sync.Mutex.new(move works)
         let others = lanes + shop.ghc.lanes
-        let _ = std.tasks.run_workers(others + c_lanes, { i => if i < lanes { shop.lane(queues, state) } else if i < others { shop.lane_of_ghc(queues, state) } else { shop.lane_of_c(state) } })
+        let over = std.sync.WaitFlag.new()
+        scope {
+            let watcher = fork { watch_all({ => state.with({ w => w.processes.clone() }) }, memory, over) }
+            let _ = std.tasks.run_workers(others + c_lanes, { i => if i < lanes { shop.lane(i, queues, state) } else if i < others { shop.lane_of_ghc(queues, state) } else { shop.lane_of_c(state) } })
+            over.notify_all()
+            watcher.join_ok()
+        }
+        over.close()
         works = std.sync.Mutex.into_inner(move state)
     }
     let Queues { ours, ghc } = move queues
@@ -560,7 +570,7 @@ fn Works.finish(mut w: Works, s: Shop, node: u64, a: Answer, move made: Vec<Stam
 }
 
 /// Compiles modules one after another, in a process that is started for the first.
-fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let child: Option<std.sys.IoChild> = .None
     loop {
         let _ = queues.ours.recv() catch { _ => break }
@@ -571,7 +581,7 @@ fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.
             continue
         }
         s.tell(b.node, works)
-        let a = s.ask(b, mut child, queues, works)
+        let a = s.ask(b, lane, mut child, queues, works)
         let n = s.graph.nodes[b.node]
         a.messages = [ from_root(m, under(s.job.units[n.unit].dir, n.file), under(s.job.root, n.file)) for m in a.messages ]
         let files = s.settle(b.node, a, false, queues, works)
@@ -582,17 +592,19 @@ fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.
     end(move child)
 }
 
-/// Has fhc's compiler compile a module. If that takes more memory than one of the processes that work side by side may have, as with long generated
-/// modules, it starts again in a process of its own, which gets all the memory meant for GHC. The next build does that at once.
+/// Has fhc's compiler compile a module. If the processes that work side by side need more memory than they may have together, the largest one ends (`watch_all`),
+/// and its module starts again in a process of its own that gets the memory meant for GHC. The next build does that at once.
 fn Shop.ask(
-    s: Shop, b: Begun, mut child: Option<std.sys.IoChild>, queues: Queues, works: std.sync.Mutex<Works>
+    s: Shop, b: Begun, lane: u64, mut child: Option<std.sys.IoChild>, queues: Queues, works: std.sync.Mutex<Works>
 ) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let at = s.note[b.node]
     let large: bool = works.with({ w => w.notes[at].large })
     if !large {
+        if s.compiler.start(mut child) && child is .Some(c) { let _: () = works.with({ w => w.processes[lane] = c.pid() }) }
         let a = s.compiler.ask(mut child, b.task, { a => s.announce(b.node, a, queues, works) })
-        if !a.outgrown || s.maker != .Exact || s.ghc.memory <= s.compiler.memory { return a }
-        s.job.report.detail("${s.graph.nodes[b.node].header.name} needs more than ${amount(s.compiler.memory)} of memory and may have ${amount(s.ghc.memory)}")
+        if !a.outgrown || s.maker != .Exact { return a }
+        let name = s.graph.nodes[b.node].header.name.clone()
+        s.job.report.detail("$name is compiled again, alone: the compilers used up the ${amount(s.compiler.memory)} of memory that they may take together")
         let _: () = works.with({ w => w.notes[at].large = true })
     }
     let alone = s.compiler.with_memory(s.ghc.memory)

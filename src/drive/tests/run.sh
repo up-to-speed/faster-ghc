@@ -293,12 +293,14 @@ check "GHC compiles what is too much for fhc's own compiler" 0 "!rror" "$fhc" bu
 check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs" "$fhc" build endless
 endless 1
 check "the next build is fine" 0 "Compiling Endless" "$fhc" build all
-# A module that needs more memory than one of two exact compilers may take, and less than both.
-{ echo "module Large where"; for i in $(seq 300); do echo "data R$i = R$i { a$i :: Int, b$i :: [R$i], c$i :: Maybe Bool } | S$i Int | T$i deriving (Show, Read, Eq, Ord)"; done; } >src/Large.hs
-echo "module Small where" >src/Small.hs
-printf 'library large\n  import: all\n  hs-source-dirs: src\n  exposed-modules: Large Small\n' >>memory.cabal
-check "a module that needs more memory than its share gets it" 0 "^Large needs more than 256 MB of memory and may have 512 MB" env FHC_COMPILER=exact FHC_SHARE=off "$fhc" build large -v2
-echo "-- changed" >>src/Large.hs
-check "and has it from the start in the next build" 0 "!needs more than|GHC compiles" env FHC_COMPILER=exact FHC_SHARE=off "$fhc" build large -v2
+# Two modules that fit into the memory for all exact compilers one after the other, but not together.
+for m in Large Larger; do
+    { echo "module $m where"; for i in $(seq 300); do echo "data R$i = R$i { a$i :: Int, b$i :: [R$i], c$i :: Maybe Bool } | S$i Int | T$i deriving (Show, Read, Eq, Ord)"; done; } >src/$m.hs
+done
+printf 'library large\n  import: all\n  hs-source-dirs: src\n  exposed-modules: Large Larger\n' >>memory.cabal
+large() { env FHC_COMPILER=exact FHC_SHARE=off "$fhc" build large -v2 -j2; }
+check "a module that doesn't fit beside another is compiled alone" 0 "^Large(r)? is compiled again, alone: .* 512 MB" large
+echo "-- changed" >>src/Large.hs; echo "-- changed" >>src/Larger.hs
+check "and at once in the next build, never by GHC" 0 "!compiled again|GHC compiles" large
 "$fhc" clean; unset FHC_MEMORY; cd "$tmp/project" || exit 1
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
