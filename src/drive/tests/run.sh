@@ -135,6 +135,10 @@ undo
 edit shapes/cbits/area.c 3.0 4.0
 check "a changed C file is compiled" 1 "area: FAILED" "$fhc" test shapes-test
 undo
+edit shapes/cbits/area.c return retrun
+broken_c() { "$fhc" build all >"$tmp/out" 2>&1 && return; tr '\n' ' ' <"$tmp/out"; return 1; }
+check "an error in C code is shown, with the component" 1 "area.c:[0-9]+:[0-9]+: .*retrun.* Failed to build shapes-0.2.1\\." broken_c
+undo
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo

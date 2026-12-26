@@ -63,7 +63,8 @@ def run(*args, **more):
 
 def driver(project):
     """What building with the driver takes: `project` is a project nothing has been built in."""
-    env = dict(os.environ, FHC_HOME=ROOT, FHC_CACHE=os.path.join(tools, 'cache'))
+    # Without the modules that builds in other folders have left.
+    env = dict(os.environ, FHC_HOME=ROOT, FHC_CACHE=os.path.join(tools, 'cache'), FHC_SHARE='off')
     env.pop('FHC_COMPILER', None)
     changes = iter(range(1000))
 

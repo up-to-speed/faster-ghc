@@ -126,6 +126,8 @@ struct Shop {
     lanes: u64
     compiler: Compiler
     ghc: GhcAlone
+    /// Open when the project's C code is compiled, as far as it can be.
+    c_code: std.sync.Latch
     job: Job
     /// Where the units find the C headers of packages, for the exact compiler.
     headers: Vec<Vec<str>>
@@ -161,6 +163,9 @@ struct Works {
     news: bool
     /// The nodes with errors.
     wrong: Vec<u64>
+    /// How many C sources (`Job.foreign`) were taken up, and those with errors.
+    foreign: u64
+    broken: Vec<str>
     messages: Vec<str>
     /// What the user was told about a unit's options (`UNIT`, a new line, and the message): GHC says that only once.
     told: Set<str>
@@ -249,17 +254,18 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     c.args = [if maker == .Own { "--compiler" } else { "--exact-compiler" }, order_in(dir), "$memory"]
     c.cwd = job.root.clone()
     c.env = .Some(job.environment())
+    let c_lanes = std.num.min(job.foreign.len(), C_LANES)
     let headers = if maker == .Own { [] } else { job.headers() }
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
         graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], unlisted: if job.suspects.is_empty() { g.unlisted(job.units) } else { ["" for _ in job.units] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
-        ghc: GhcAlone.new(job, limit / 2), job: job.clone()
+        ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), job: job.clone()
     }
     let all = shop.survey(move notes)
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
     let runs = [ shop.has_splices(i) || maker != .Own && shop.graph.nodes[i].runs for i in 0..count ]
-    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(runs), ours: [], theirs: [], early: Map.new(), notes: move all, left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -270,10 +276,11 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if maker == .Own { shop.write_order(packages)? } else { shop.write_exact_order(packs)? }
     let queues = Queues { ours: std.sync.Channel.unbounded(), ghc: std.sync.Channel.unbounded() }
     works.advance(shop, queues)
-    if works.left > 0 && works.why == "" {
+    if (works.left > 0 || c_lanes > 0) && works.why == "" {
         if before != "" && maker == .Exact { job.report.detail("The exact compiler is used: $before") }
         let state = std.sync.Mutex.new(move works)
-        let _ = std.tasks.run_workers(lanes + shop.ghc.lanes, { i => if i < lanes { shop.lane(queues, state) } else { shop.lane_of_ghc(queues, state) } })
+        let others = lanes + shop.ghc.lanes
+        let _ = std.tasks.run_workers(others + c_lanes, { i => if i < lanes { shop.lane(queues, state) } else if i < others { shop.lane_of_ghc(queues, state) } else { shop.lane_of_c(state) } })
         works = std.sync.Mutex.into_inner(move state)
     }
     let Queues { ours, ghc } = move queues
@@ -282,13 +289,14 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if works.found > 0 { job.report.detail("Compiled before, here or in another folder: ${works.found} modules") }
     if works.added > 0 { if shop.shared is .Some(m) { m.tidy() } }
     put("$dir/notes.json", std.json.encode(Notes { about: about.clone(), modules: works.notes.clone() }))?
-    let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty(), errors: [], modules: [], files: [] }
+    let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty() && works.broken.is_empty(), errors: works.broken.clone(), modules: [], files: [] }
     if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
     if !works.wrong.is_empty() {
         if maker == .Own { return job.ask_ghc(shop, works, dir, about)? }
         for i in works.wrong { outcome.errors.push(under(job.root, shop.graph.nodes[i].file)) }
         return Made { why: "", news: false, outcome }
     }
+    if !outcome.ok { return Made { why: "", news: false, outcome } }
     for i in 0..count {
         if shop.unwanted[i] { continue }
         let n = shop.graph.nodes[i]
@@ -576,6 +584,22 @@ fn Shop.lane(s: Shop, queues: Queues, works: std.sync.Mutex<Works>) needs { std.
         }
         .None => {}
     }
+}
+
+/// Compiles C sources one after another.
+fn Shop.lane_of_c(s: Shop, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    loop {
+        let next: u64 = works.with({ w => w.next_foreign() })
+        if next >= s.job.foreign.len() { break }
+        let r = s.job.foreign[next]
+        if !r.follow(s.job.report) { let _: () = works.with({ w => w.broken.push(r.from[0].clone()) }) }
+    }
+    s.c_code.count_down()
+}
+
+fn Works.next_foreign(mut w: Works) -> u64 {
+    w.foreign += 1
+    w.foreign - 1
 }
 
 /// Takes up a module, for GHC or for fhc's compiler. Nothing if the build is over.

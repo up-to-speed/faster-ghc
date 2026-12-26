@@ -1,5 +1,65 @@
 namespace fhc.drive
 
+/// A command that makes a file from others.
+struct Recipe {
+    command: std.sys.Command
+    to: str
+    /// The files it reads, and other files for which it has to run again.
+    from: Vec<str>
+    doing: str
+}
+
+/// What a file was made from. It lies beside the file.
+@derive(std.Json)
+struct MadeFrom {
+    /// Stands for the command.
+    how: str
+    files: Vec<Stamp>
+}
+
+/// Whether the file is there and up to date.
+fn Recipe.is_done(r: Recipe) -> bool needs { std.sys.Fs } {
+    if !exists(r.to) { return false }
+    let m: MadeFrom = std.json.decode(std.sys.Fs.read_text("${r.to}.key") catch { _ => { return false } }) catch { _ => { return false } }
+    if m.how != r.how() || [f.path.clone() for f in m.files] != r.from { return false }
+    let before = m.files.clone()
+    for f in mut m.files { if !f.holds() { return false } }
+    // Only times have changed. With them, nothing has to be read the next time.
+    if m.files != before { std.sys.Fs.write_atomic("${r.to}.key", std.json.encode(m)) catch { _ => () } }
+    true
+}
+
+fn Recipe.how(r: Recipe) -> str { digest("${r.command.program}\n${std.text.join(r.command.args, "\n")}") }
+
+/// Makes the file.
+fn Recipe.run(r: Recipe, report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Broken, std.sys.IoError } {
+    // As they are before the command reads them.
+    let made = MadeFrom { how: r.how(), files: [Stamp.take(f) for f in r.from] }
+    std.sys.Fs.make_dir_all(std.path.parent(r.to) catch { NotFound => "/" })?
+    report.detail(r.doing)
+    report.command(r.command)
+    let inside: Option<Vec<fhc.hsc2hs.NewFile>> = if r.command.program.ends_with("/hsc2hs") { fhc.cabal.hsc2hs_inside([r.command.clone()])[0].clone() } else { .None }
+    if inside is .Some(files) { for f in files { std.sys.Fs.write_atomic(within(r.command.cwd, f.path), f.bytes)? } } else {
+        let out = std.sys.Process.run_status(r.command) catch { std.sys.IoError { .. } => fail Broken { text: "Error: ${r.doing} needs `${r.command.program}`, which can't be started." } }
+        let text = "${out.stdout}${out.stderr}".trim().clone()
+        if !(out.status is .Code { code: 0 }) { fail Broken { text: "$text\nError: ${r.doing} failed." } }
+        if text != "" { complain(text) }
+    }
+    std.sys.Fs.write_atomic("${r.to}.key", std.json.encode(made))?
+}
+
+/// Makes the file if it isn't up to date. False if that fails; that has been reported then.
+fn Recipe.follow(r: Recipe, report: Report) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if r.is_done() { return true }
+    let why = ""
+    try { r.run(report)? } catch {
+        Broken { text } => why = move text,
+        std.sys.IoError { path, .. } => why = "Error: $path can't be read or written.",
+    }
+    if why != "" { complain(why) }
+    why == ""
+}
+
 /// Turns grammars, `.hsc` files and C sources into what GHC and the linker take.
 struct Preprocess {
     plan: Tools
@@ -15,6 +75,8 @@ struct Preprocess {
     /// The descriptions of these packages and of all that they use.
     confs: Vec<str>
     inputs: Vec<str>
+    /// The C sources that have to be compiled again. Haskell modules don't wait for them.
+    later: Vec<Recipe>
 }
 
 /// The Haskell file for a module, given as `Data/Shape`, or nothing if there is none. Generates it
@@ -55,7 +117,8 @@ fn Preprocess.generate(mut p: Preprocess, from: str, ending: str, to: str, r: Re
         for o in c.hsc2hs_options { args.push(o.clone()) }
         for h in p.headers { p.inputs.push(h.clone()) }
     }
-    p.run(path, args, [from.clone()], to, "Preprocessing $from", r)?
+    let recipe = p.recipe(path, args, from, to, "Preprocessing $from")
+    if !recipe.is_done() { recipe.run(r)? }
     to.clone()
 }
 
@@ -77,11 +140,11 @@ fn Preprocess.c_options(p: Preprocess) -> Vec<str> needs { std.sys.Fs } {
     options
 }
 
-/// Compiles a C, C++, assembly or Cmm file with GHC, which knows where the headers of installed packages are.
-fn Preprocess.compile_foreign(mut p: Preprocess, file: str, r: Report) -> str needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+/// Where the object file of a C, C++, assembly or Cmm file goes. GHC has to compile it, because it knows where the headers of installed packages are: that is noted
+/// for later if it isn't done.
+fn Preprocess.compile_foreign(mut p: Preprocess, file: str) -> str needs { Machine } fails { Unsupported, std.sys.IoError } {
     let c = p.unit.about
     let from = within(p.unit.package.dir, file)
-    if std.text.from_utf8_lossy(std.sys.Fs.read(from)?).contains("_stub.h") { fail Unsupported { why: "$file includes a header that GHC makes from a module" } }
     let to = "${p.gen}/foreign/$file.o"
     let args: Vec<str> = ["-c", "-v0", "-dynamic", "-fPIC", "-package-env", "-", from.clone(), "-o", to.clone()]
     for d in p.include_dirs { args.push("-I$d") }
@@ -90,33 +153,23 @@ fn Preprocess.compile_foreign(mut p: Preprocess, file: str, r: Report) -> str ne
     for o in c.cxx_options { args.push("-optcxx$o") }
     p.inputs.push(from.clone())
     for h in p.headers { p.inputs.push(h.clone()) }
-    p.run(p.plan.ghc, args, [from.clone()], to, "Compiling $file", r)?
+    let recipe = p.recipe(p.plan.ghc, args, from, to, "Compiling $file")
+    if !recipe.is_done() {
+        if std.text.from_utf8_lossy(std.sys.Fs.read(from)?).contains("_stub.h") { fail Unsupported { why: "$file includes a header that GHC makes from a module" } }
+        p.later.push(recipe)
+    }
     to
 }
 
-/// Runs a tool that makes `to`, unless it has already been run on the same input.
-fn Preprocess.run(p: Preprocess, program: str, args: Vec<str>, from: [str], to: str, doing: str, r: Report) needs { Machine } fails { Broken, std.sys.IoError } {
-    let parts: Vec<str> = [program.clone(), std.text.join(args, "\n")]
-    for f in from { parts.push(digest(std.sys.Fs.read(f)?)) }
-    for h in p.headers { parts.push(digest(std.sys.Fs.read(h) ?? [])) }
-    let key = digest(std.text.join(parts, "\n"))
-    if exists(to) && (std.sys.Fs.read_text("$to.key") ?? "") == key { return }
-    std.sys.Fs.make_dir_all(std.path.parent(to) catch { NotFound => "/" })?
-    r.detail(doing)
+/// How a tool makes `to` from the file `from` and the headers.
+fn Preprocess.recipe(p: Preprocess, program: str, args: Vec<str>, from: str, to: str, doing: str) -> Recipe needs { std.sys.Env } {
     let c = std.sys.command(program)
     c.args = args.clone()
     c.cwd = p.unit.package.dir.clone()
     c.env = .Some(p.plan.environment([]))
-    r.command(c)
-    if program.ends_with("/hsc2hs") && fhc.cabal.hsc2hs_inside([c.clone()])[0] is .Some(files) {
-        for f in files { std.sys.Fs.write_atomic(within(c.cwd, f.path), f.bytes)? }
-        return std.sys.Fs.write_atomic("$to.key", key)?
-    }
-    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { .. } => fail Broken { text: "Error: $doing needs `$program`, which can't be started." } }
-    let text = "${out.stdout}${out.stderr}".trim().clone()
-    if !(out.status is .Code { code: 0 }) { fail Broken { text: "$text\nError: $doing failed." } }
-    if text != "" { complain(text) }
-    std.sys.Fs.write_atomic("$to.key", key)?
+    let files: Vec<str> = [from.clone()]
+    files.append_cloned(p.headers)
+    Recipe { command: move c, to: to.clone(), from: move files, doing: doing.clone() }
 }
 
 /// A tool from the packages the component names in `build-tool-depends`, or from GHC, or on PATH.
