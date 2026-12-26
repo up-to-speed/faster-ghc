@@ -73,6 +73,10 @@ that it uses one of these declarations, if its text mentions one of these names,
 those that GHC would write now. A change without a name, for example an instance for another module's type, concerns every module that reaches it. GHC compares the
 declarations too, but compiles every module again that imports one with a new export list.
 
+**fhc also sees changes that GHC misses.** GHC compares hashes, and some things are in none of them: COMPLETE pragmas, annotations of a module, whether an instance may overlap, the
+fixity of a pattern synonym or an associated type, and what an associated type is in an instance next to its class. When one of these changes, `ghc --make` and cabal leave modules as
+they are that would come out different from nothing, or wouldn't compile.
+
 An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone. Such a module
 isn't shared with other folders.
 

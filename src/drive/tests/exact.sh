@@ -81,15 +81,28 @@ sed -i '' '1s/^{-# OPTIONS_GHC -Wunused-matches #-} //; $d' ropes/strands/Ropes/
 
 # What is new in an interface concerns only the modules that see it. The others get its hashes, so their interface files are those of a build from nothing.
 cat >ropes/src/Ropes/Asked.hs <<'END'
+{-# LANGUAGE PatternSynonyms, TypeFamilies #-}
 module Ropes.Asked where
 data Asked = Asked Int
 another :: Int
 another = 5
+pattern Any :: Asked
+pattern Any <- Asked _
+infixr 5 :|
+pattern (:|) :: Int -> [Int] -> [Int]
+pattern x :| xs = x : xs
+class Long a where { type Length a; long :: a -> Length a }
+instance Long Int where { type Length Int = Int; long = id }
+instance {-# OVERLAPPABLE #-} Long a => Long [a] where { type Length [a] = [Length a]; long = map long }
+instance Long [Int] where { type Length [Int] = [Length Int]; long = map long }
+longer :: Int -> Length Int
+longer n = long (n + 1)
 END
 cat >ropes/src/Ropes/Asks.hs <<'END'
 {-# LANGUAGE TemplateHaskell #-}
+{-# OPTIONS_GHC -Wincomplete-patterns #-}
 -- | Its splices use names that don't stand here.
-module Ropes.Asks (count, five) where
+module Ropes.Asks (count, five, six, seven) where
 import Language.Haskell.TH
 import Language.Haskell.TH.Syntax (lift)
 import Ropes.Asked
@@ -97,9 +110,13 @@ import Ropes.Table
 count, five :: Int
 count = $(do Just n <- lookupTypeName ("As" ++ "ked"); TyConI (DataD _ _ _ _ cs _) <- reify n; lift (length cs))
 five = $(varE (mkName ("ano" ++ "ther")))
+six :: Asked -> [Length Int]
+six a = case a of Any -> long (6 :| 6 :| [])
+seven :: Integer
+seven = toInteger (longer 6)
 END
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Asks ()/' ropes/src/Ropes.hs
-"$fhc" build all >"$tmp/out" 2>&1
+check "a pattern synonym alone doesn't cover a type" 0 "Wincomplete-patterns" "$fhc" build all
 # The modules that a build compiles
 compiled() { "$fhc" build all -v2 >"$tmp/out" 2>&1; code=$?; grep -o '\] Compiling [A-Za-z.]*' "$tmp/out" | sed 's/.* //' | sort | tr '\n' ' '; [ $code = 0 ] || cat "$tmp/out"; return $code; }
 sed -i '' 's/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
@@ -115,6 +132,17 @@ for f in $(cd "$tmp/anew" && find . -name '*.dyn_hi*' | sort); do cmp "$tmp/seen
 check "the interface files are those of a build from nothing" 0 "" bash -c "cat '$tmp/differ'; test ! -s '$tmp/differ'"
 sed -i '' 's/^data Asked = .*/& | More/' ropes/src/Ropes/Asked.hs
 check "a splice that asks about a type sees that it has changed" 0 "^Ropes.Asked Ropes.Asks $" compiled
+# `ghc --make` misses all of these.
+printf '{-# COMPLETE Any #-}\n' >>ropes/src/Ropes/Asked.hs
+check "a COMPLETE pragma reaches the modules that match on the type" 0 "Ropes.Asked Ropes.Asks " compiled
+check "and takes their warnings away" 0 "!Wincomplete-patterns" cat "$tmp/out"
+sed -i '' 's/{-# OVERLAPPABLE #-} //' ropes/src/Ropes/Asked.hs
+check "instances that may no longer overlap are an error where they are used" 1 "Overlapping instances for Long \[Int\]" compiled
+sed -i '' 's/^instance Long a/instance {-# OVERLAPPABLE #-} Long a/; s/^infixr 5/infixl 5/' ropes/src/Ropes/Asked.hs
+check "so is a pattern synonym with another fixity" 1 "Ropes/Asks.hs:.*GHC-83865" compiled
+sed -i '' 's/^infixl 5/infixr 5/; s/Length Int = Int; long = id/Length Int = Bool; long = even/' ropes/src/Ropes/Asked.hs
+check "and an associated type that is another one now" 1 "No instance for .Integral Bool" compiled
+sed -i '' 's/Length Int = Bool; long = even/Length Int = Int; long = id/' ropes/src/Ropes/Asked.hs
 sed -i '' 's/unseen)/unseen, another)/' ropes/src/Ropes/Table.hs; printf 'another :: Int\nanother = 1\n' >>ropes/src/Ropes/Table.hs
 check "a name that a splice makes can become ambiguous" 1 "Ambiguous occurrence" compiled
 sed -i '' 's/, another)/)/' ropes/src/Ropes/Table.hs

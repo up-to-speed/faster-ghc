@@ -86,6 +86,8 @@ fhc puts links to its own in their places.
   library, once with `-threaded` and once without. Copies of a program need it too, so they work on this machine
   only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
   A new program's first start takes 0.1 to 0.4 s longer, because macOS examines it.
+- **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
+  fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
 - **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
   what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text, options
   and imports. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
