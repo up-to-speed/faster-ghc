@@ -15,6 +15,9 @@ Building all of our second project (74 modules, six programs) on a 16-core Mac:
 
 A new worktree builds as fast, because fhc remembers the packages that come from git. cabal clones them again.
 
+Cubix's library takes 5.7 s instead of 168 s for the first build, and 1.4 s instead of 111 s after a change to a function in its core module.
+[speed.md](speed.md) has the times of all its commands.
+
 The very first build takes about 5 s more, once: fhc compiles its helper programs. It also takes 2 s to read the interfaces of
 all packages. When packages change later, fhc reads only the new ones, which takes 0.1 to 0.5 s.
 

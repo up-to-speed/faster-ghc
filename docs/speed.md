@@ -14,6 +14,24 @@ Building our second project (74 modules, 155 packages, six programs) on a 16-cor
 | First start of a program after a build | 1.0 s | 0.2 s; 0.02 s after a pause | 0.2 s; 0.02 s after a pause |
 | Later starts | 0.03 s | 0.02 s | 0.02 s |
 
+Cubix (commit aaa3090), with the commands that its own instructions name. Both build without optimization, and the packages from Hackage are there already:
+
+| | cabal | fhc |
+|---|---|---|
+| `cabal build` in a new checkout, 138 modules | 168 s | 5.7 s; the very first time 8.2 s |
+| then `cabal build cubix-sui-move` | 93 s | 3.0 s |
+| then `cabal build cubix-examples` | 56 s | 3.3 s |
+| then `cabal run gen-mod`, which has to be built, too | 12 s | 0.8 s |
+| then both test suites; the tests alone take 18 to 24 s | 54 s | 20 s |
+| Function changed in `Cubix.Language.Info` | 111 s | 1.4 s |
+| Type changed there | 81 s | 2.3 s |
+| Function added to a module that no other one imports | 7.2 s | 0.2 s |
+| Nothing changed | 0.19 s | 0.009 s |
+
+After a change in `Cubix.Language.Info` both compile the 24 modules again whose splices may use it. `gen-mod` and the tests give the same results as with cabal.
+All of this was measured on Dec 26 with a charger too weak for the processors' full speed; with a strong one both programs take less. `tests/speed/cubix.py`
+makes the same changes and measures again.
+
 ## Measure before and after
 
 `tests/speed/run.sh DEPS` prints one line for each measurement and how far it is from the saved numbers. It takes 40 s on a
