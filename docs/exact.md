@@ -51,7 +51,7 @@ Where the stages stand:
 | Parser | done: GHC's tree for every module of the corpus and of GHC's own packages |
 | Renamer | done: 3,225 of 3,226 modules of Hackage and GHC's own packages are GHC's |
 | Type checker | done: 1,347 of 1,348 modules of Hackage are GHC's; the last one has a splice, which the tool for this comparison doesn't run ([typecheck.md](typecheck.md)) |
-| Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 364 come out as GHC's in every byte, 20 more but for numbers in local labels; 104 are refused by both; 75 go to GHC, 48 of which it refuses and 26 of which ask for options such as `-ddump-splices`; 1 has GHC's interface and an object that differs in the order of a reference table |
+| Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 383 come out as GHC's in every byte, and 1 more but for numbers in local labels; 104 are refused by both; 75 go to GHC, 48 of which it refuses and 26 of which ask for options such as `-ddump-splices`; 1 has GHC's interface and an object that differs in the order of a reference table. Of Cubix's 235 modules all objects are GHC's in every byte, if the interface files that they import are |
 | Documentation comments (`-haddock`) | done but for `putDoc` and `getDoc` in splices: 2,149 of 2,164 modules of Hackage and GHC's own package are GHC's, none differs ([haddock.md](haddock.md)) |
 | Whole modules, from the source to both files | of 1,348 Hackage modules, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 aren't ported: 4 ask for `-O` themselves, 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,066 interfaces and 1,042 objects are GHC's; 6 modules ask for `-O2` or `-fspec-constr` and aren't ported. Of `ghc` itself, all 804 interfaces and 744 objects are GHC's; 8 modules ask for `-O2` |
 
@@ -109,8 +109,12 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **The process asks when a splice wants to know something.** `reify`, `lookupName` and the like become questions, and the compiler answers from its
   `Store` (`src/exact/th/reify*.blood`).
 - **New names have GHC's numbers.** Each message has the next free number, because `newName` in the process and the compiler take numbers from one counter.
-  Before GHC runs an expression, the simplifier and CorePrep go over it and take numbers. We do the same (`Tc.compile_splice`); the code that we make from the result
-  takes none, because GHC makes byte code from it.
+  Before GHC runs an expression, the simplifier, CorePrep and the passes on STG go over it and take numbers. We do the same (`Tc.compile_splice`); the code that we make from
+  the result takes none, because GHC makes byte code from it.
+- **The code of a splice is compiled as GHC does it for byte code** (`ToStg.for_splice`): a variable of a `let` counts as untagged, so the last pass on STG evaluates it before it
+  goes into a strict field, which takes two numbers. The code generator reads no interface file to find out whether a value is a function, because the byte code generator
+  never asks. If it did, GHC would read the same file later and take the numbers then.
+- **Every expression, pattern and type splice leaves a round for finalizers** at the end of the module, also when it has none (`Tc.add_finalizers`). The round takes two numbers.
 - **The code that a splice needs decides about recompilation.** GHC writes into the interface which object files and libraries it loaded for a splice, with
   their hashes. `src/exact/th/needed.blood` finds the same ones, from the external names in the splice's code.
 - **Typed splices run after type checking**, when their types are known (`src/exact/th/typed.blood`), then the finalizers of all splices, then the module's
@@ -120,8 +124,7 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So do splices that fail
   or report an error, `addTopDecls`, `reifyAnnotations`, `addForeignSource` and `addCorePlugin`.
 
-What can differ from GHC's files: numbers in local labels, where GHC opens interface files while it links byte code, and sometimes the order of a reference table,
-which follows from those numbers.
+What can differ from GHC's files: the order in which interface files are opened while GHC links byte code, which decides the order of a reference table in rare cases.
 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`
     tests/splices/run.py own/         # our own ones: comments around splices, names that only splices have
