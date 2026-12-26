@@ -8,12 +8,15 @@ exactly as GHC's.
 ## Using it
 
 ```blood
-let passes = fhc.exact.cmm.Passes.new(module_, external_dynamic_refs)
-// for each group, in order
-passes.run(mut names, mut labels, mut uniques, mut group)
+let passes = fhc.exact.cmm.Passes.new()
+let srts = fhc.exact.cmm.Srts.new(module_, external_dynamic_refs)
+let unit = fhc.exact.cmm.Unit.new()
+// for each group, in order: put it into `unit.g`, then
+passes.run(mut srts, names, mut labels, mut uniques, mut unit)
 ```
 
-- `Passes` holds the state GHC keeps for a whole module: which SRTs and static closures exist already.
+- `Srts` holds the state GHC keeps for a whole module: which SRTs and static closures exist already. Nothing else depends on the groups before. So `run` has three
+  parts, and only the second needs the groups in their order: `passes.first`, `unit.make_srts`, `passes.last`. A `Unit` keeps what one part leaves for the next.
 - GHC runs the passes on one more, empty group after the last one of a module. It costs unique numbers, so do the same.
 - A hand-written `.cmm` file is one group; use `run_file` for it. GHC starts its declarations each with no SRTs known.
 
@@ -26,7 +29,7 @@ passes.run(mut names, mut labels, mut uniques, mut group)
 | `switch.blood` | turns `switch` into comparisons and jump tables | `Switch/Implement.hs`, `Switch.hs` |
 | `layout.blood` | finds proc points and live variables, lays out stack frames | `LayoutStack.hs`, `ProcPoint.hs`, `Liveness.hs` |
 | `safe_call.blood` | replaces safe foreign calls by unsafe ones between `suspendThread` and `resumeThread` | `LayoutStack.hs` |
-| `srt.blood` | finds what each closure refers to, builds SRTs | `Info/Build.hs` |
+| `srt.blood` | finds what each closure refers to (`CafAnal`, `Refs`), builds SRTs (`Srts`) | `Info/Build.hs` |
 | `info.blood` | info tables as data | `Info.hs` |
 | `later.blood` | gives numbers to uniques where GHC does | |
 | `clabel.blood`, `expr.blood`, `opt.blood` | labels, expressions, constant folding | `CLabel.hs`, `Expr.hs`, `Utils.hs`, `Opt.hs` |

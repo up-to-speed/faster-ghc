@@ -1,0 +1,184 @@
+/// Makes the code of a big module with several threads.
+///
+/// The groups are divided into chunks of consecutive ones. Each worker takes the next chunk and does all of its work: the Cmm of its groups, their static
+/// reference tables, and the machine code. Only the tables depend on the groups before: a worker makes them when the chunk before has its own. In the
+/// end the pieces of the object file are joined.
+///
+/// The file is the same as with one thread. The numbers in the names of labels depend on how many the groups before have taken, so they are put in at the end
+/// (`fhc.exact.GroupNumbers`).
+namespace fhc.exact.backend
+
+/// Consecutive groups: from `from` up to `to`.
+@derive(Copy)
+struct Chunk { from: u64, to: u64 }
+
+/// Whether a module with groups of these sizes is worth several threads.
+fn is_big(sizes: [u32], threads: fhc.exact.stg.Threads) -> bool {
+    let all = 0u64
+    for s in sizes { all += s.to_u64() }
+    threads.count > 1 && all >= 4 * threads.chunk.to_u64()
+}
+
+/// Divides groups of these sizes. Each chunk is the same part of what is left, so that the last ones are small and all workers end at nearly the same time.
+fn chunks_of(sizes: [u32], threads: fhc.exact.stg.Threads) -> Vec<Chunk> {
+    let left = 0u64
+    for s in sizes { left += s.to_u64() }
+    let chunks: Vec<Chunk> = []
+    let from = 0u64
+    while from < sizes.len() {
+        let want = std.num.max(left / (2 * threads.count.to_u64()), threads.chunk.to_u64())
+        let have = 0u64
+        let to = from
+        while to < sizes.len() && have < want {
+            have += sizes[to].to_u64()
+            to += 1
+        }
+        chunks.push(Chunk { from, to })
+        left -= have
+        from = to
+    }
+    chunks
+}
+
+/// The part of the object file that belongs to a chunk.
+struct Piece {
+    asm: fhc.exact.asm.Asm
+    /// The place of the chunk.
+    at: u64
+    /// Of each of its groups.
+    numbers: Vec<fhc.exact.GroupNumbers>
+    refused: str = ""
+}
+
+/// What the workers share.
+struct Shared {
+    source: view fhc.exact.stgcmm.Source
+    chunks: Vec<Chunk>
+    /// The next chunk that nobody has taken.
+    next: std.sync.Atomic<u64>
+    /// For each chunk, whether its groups have their static reference tables.
+    done: Vec<std.sync.Latch>
+}
+
+/// One thread's generators, with memory for all groups of a chunk.
+struct Worker {
+    c: fhc.exact.stgcmm.Gen
+    passes: fhc.exact.cmm.Passes
+    n: fhc.exact.ncg.Ncg
+    /// The module's static reference tables while it is this worker's turn, else nothing.
+    srts: fhc.exact.cmm.Srts
+    units: Vec<fhc.exact.cmm.Unit>
+    /// What each group has left of its supply of uniques.
+    rests: Vec<fhc.exact.Supply>
+}
+
+fn Worker.new(source: view fhc.exact.stgcmm.Source) -> Worker {
+    let srts = fhc.exact.cmm.Srts.new(source.module_, source.options.ext_dyn_refs)
+    Worker { c: fhc.exact.stgcmm.Gen.new(source), passes: fhc.exact.cmm.Passes.new(), n: ncg_for(source), srts: move srts, units: [], rests: [] }
+}
+
+/// The object file of a module, made by several threads. The groups have these sizes.
+fn compile_with(threads: fhc.exact.stg.Threads, source: fhc.exact.stgcmm.Source, sizes: [u32], mut uniques: fhc.exact.Uniques, initializers: [fhc.exact.cmm.LabelInfo]) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused } {
+    let chunks = chunks_of(sizes, threads)
+    let shared = Shared { source, done: [std.sync.Latch.new(1) for _ in 0..chunks.len()], chunks, next: std.sync.Atomic.new(0u64) }
+    let srts = std.sync.Mutex.new(fhc.exact.cmm.Srts.new(source.module_, source.options.ext_dyn_refs))
+    let pieces: Vec<Piece> = []
+    let made = std.tasks.run_workers(std.num.min(threads.count.to_u64(), shared.chunks.len()), { _ => work(shared, srts) })
+    for list in move made { for piece in move list { pieces.push(move piece) } }
+    pieces.sort_by({ a, b => a.at.cmp(b.at) })
+    let _ = std.sync.Mutex.into_inner(move srts)
+    for p in pieces { if p.refused != "" { fail Refused { why: p.refused.clone() } } }
+
+    let numbers: Vec<fhc.exact.GroupNumbers> = []
+    for i in 0..pieces.len() { numbers.append_move(std.mem.replace(mut pieces[i].numbers, [])) }
+    let real = uniques.number_groups(numbers)
+    std.tasks.par_for_chunks_mut(mut pieces, 1, { _, out => for i in 0..out.len() { out[i].asm.settle_names(real) } })
+
+    let all = fhc.exact.asm.Asm.new(fhc.exact.asm.Options {})
+    let first = true
+    for piece in move pieces {
+        let Piece { asm, .. } = move piece
+        if first { all = move asm } else { all.append(move asm) }
+        first = false
+    }
+    if initializers.len() > 0 {
+        let labels = fhc.exact.cmm.Labels.new()
+        let g = fhc.exact.cmm.Group.new()
+        initializer_array(mut labels, mut g, source.module_, initializers)
+        let n = ncg_for(source)
+        let last = fhc.exact.asm.Asm.new(fhc.exact.asm.Options {})
+        try { n.group(mut last, mut labels, mut uniques, mut g)? } catch { fhc.exact.ncg.Refused { why } => fail Refused { why } }
+        last.close()
+        all.append(move last)
+    }
+    try { all.finish()? } catch { fhc.exact.asm.Refused { why } => fail Refused { why } }
+}
+
+/// What one thread does.
+priv fn work(shared: Shared, srts: std.sync.Mutex<fhc.exact.cmm.Srts>) -> Vec<Piece> {
+    let w = Worker.new(shared.source)
+    let made: Vec<Piece> = []
+    while true {
+        let k = shared.next.fetch_add(1, .Relaxed)
+        if k >= shared.chunks.len() { break }
+        made.push(w.piece(shared, srts, k))
+    }
+    move made
+}
+
+/// The code of a chunk.
+priv fn Worker.piece(mut w: Worker, shared: Shared, srts: std.sync.Mutex<fhc.exact.cmm.Srts>, k: u64) -> Piece {
+    let chunk = shared.chunks[k]
+    let count = chunk.to - chunk.from
+    let numbers = [fhc.exact.GroupNumbers.new() for _ in 0..count]
+    let refused = ""
+    w.c.forget()
+    w.passes.forget()
+    w.n.forget()
+    while w.units.len() < count { w.units.push(fhc.exact.cmm.Unit.new()) }
+    w.rests.clear()
+
+    // Cmm.
+    for i in 0..count {
+        w.units[i].waiting = w.c.labels.waiting()
+        w.c.supply = w.c.uniques.begin_group(chunk.from + i, 'c')
+        w.c.make(chunk.from + i)
+        if w.c.refused != "" {
+            refused = w.c.refused.clone()
+            break
+        }
+        w.rests.push(w.c.supply)
+        std.mem.swap(mut w.c.g, mut w.units[i].g)
+        w.passes.first(mut w.c.labels, mut w.c.uniques, mut w.units[i])
+        w.c.uniques.leave(mut numbers[i])
+    }
+
+    // Static reference tables, when it is this chunk's turn.
+    if k > 0 { shared.done[k - 1].wait() }
+    if refused == "" {
+        let _: () = srts.with({ s => std.mem.swap(mut s, mut w.srts) })
+        for i in 0..count {
+            w.c.uniques.enter(mut numbers[i])
+            let mark = w.c.uniques.mark()
+            w.units[i].make_srts(mut w.srts, shared.source.names, mut w.c.labels, mut w.c.uniques)
+            w.c.uniques.release(mark)
+            w.c.uniques.leave(mut numbers[i])
+        }
+        let _: () = srts.with({ s => std.mem.swap(mut s, mut w.srts) })
+    }
+    shared.done[k].count_down()
+
+    // Machine code.
+    let asm = fhc.exact.asm.Asm.new(fhc.exact.asm.Options {})
+    for i in 0..count {
+        if refused != "" { break }
+        w.c.uniques.enter(mut numbers[i])
+        let mark = w.c.uniques.mark()
+        w.passes.last(mut w.c.labels, mut w.c.uniques, mut w.units[i])
+        try { w.n.group(mut asm, mut w.c.labels, mut w.c.uniques, mut w.units[i].g)? } catch { fhc.exact.ncg.Refused { why } => refused = why.clone() }
+        w.c.uniques.release(mark)
+        w.c.uniques.end_group(mut numbers[i], w.rests[i])
+    }
+    asm.close()
+    Piece { asm, at: k, numbers, refused }
+}

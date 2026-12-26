@@ -7,15 +7,18 @@ knows in which order GHC gives the uniques in them their numbers.
 ## Using it
 
 ```blood
-let c = fhc.exact.stgcmm.Gen.new(move names, module_, options, move program)
+let source = fhc.exact.stgcmm.Source.new(move names, module_, options, move program)
+let c = fhc.exact.stgcmm.Gen.new(source)
 while c.next() {
     // c.g is the next group. If c.refused isn't empty, it says what isn't ported, and the group is wrong.
-    passes.run(mut c.names, mut c.labels, mut c.uniques, mut c.g)
 }
 ```
 
 `program` is a `fhc.exact.stg.Module`. STG there has no types: whoever makes it answers in advance what StgToCmm asks about them, such as
 how a variable is held and whether it might be a function.
+
+`Source` is what all groups share, and nothing changes it. So several `Gen`s can make different groups of it at the same time (`Gen.make`); `src/exact/backend/threads.blood`
+does that for big modules. Strings that the code generator makes, such as `(,) $dEq`, belong to the labels of a `Gen` (`Labels.str`), not to `source.names`.
 
 ## The files
 

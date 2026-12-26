@@ -24,19 +24,21 @@ fn Laps.stop(mut l: Laps, hw: std.perf.HwCounters, stage: u64) {
     l.at = now
 }
 
-/// `fhc.speed.backend.main [-r ROUNDS] [-modules] [-digest FILE] FILE.(dsraw|ds|tidy)..`
+/// `fhc.speed.backend.main [-r ROUNDS] [-j THREADS] [-modules] [-digest FILE] FILE.(dsraw|ds|tidy)..`
 ///
 /// The files come from `tools/oracle/stages --stage dsraw` (or `ds`, `tidy`): what the desugarer makes, the same after the simple optimiser, and the tidied program.
 /// Every module goes through the stages after that ROUNDS times (default 5), and the fastest time of each stage counts. If there is a `FILE.stg`, the options are read
 /// from it. `-modules` prints a line for each module, the most expensive first, with the millions of instructions of each stage. `-digest` writes a checksum of each
-/// object file: the digests of two builds of this tool show whether a change left the code alone.
+/// object file: the digests of two builds of this tool show whether a change left the code alone. With `-j`, that many threads make the code of big modules; the time
+/// from STG to the object file is then in the line "native code", and instructions are those of the first thread.
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, fhc.limit.Kernel } {
+    provide { std.sys.Host, std.tasks.PoolTasks, fhc.limit.Kernel } {
         fhc.limit.memory(8)
         let args = std.os.args()
         let hw = std.perf.HwCounters.open()
         defer hw.close()
         let rounds = 5u64
+        let threads = fhc.exact.stg.Threads {}
         let digest_file = ""
         let digest = ""
         let files: Vec<str> = []
@@ -44,6 +46,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if i >= args.len() { break }
             if args[i] == "-r" && i + 1 < args.len() {
                 rounds = std.num.parse_u64(args[i + 1]) ?? rounds
+                continue(i + 2)
+            }
+            if args[i] == "-j" && i + 1 < args.len() {
+                threads.count = (std.num.parse_u64(args[i + 1]) ?? 1).to_u32()
                 continue(i + 2)
             }
             if args[i] == "-digest" && i + 1 < args.len() {
@@ -59,7 +65,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let count = 0u64
         for f in files {
             let sum_of = ""
-            let m = try { measure(hw, f, rounds, mut sum_of)? } catch {
+            let m = try { measure(hw, f, rounds, threads, mut sum_of)? } catch {
                 fhc.exact.backend.Refused { why } => {
                     std.sys.Stdio.eprintln("$f: $why")
                     digest = "$digest$f $why\n"
@@ -131,12 +137,13 @@ fn Module.all_instructions(m: Module) -> u64 {
     n
 }
 
-fn measure(hw: std.perf.HwCounters, path: str, rounds: u64, mut digest: str) -> Module needs { std.sys.Fs } fails { std.sys.IoError, fhc.exact.BadDump, fhc.exact.backend.Refused } {
+fn measure(hw: std.perf.HwCounters, path: str, rounds: u64, threads: fhc.exact.stg.Threads, mut digest: str) -> Module needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fhc.exact.BadDump, fhc.exact.backend.Refused } {
     let dot = std.text.rfind(path, ".") ?? 0
     let stage = path[dot + 1..].clone()
     let options = fhc.exact.stg.Options { ext_dyn_refs: true, fma: true }
     if std.sys.Fs.exists("${path[..dot]}.stg")? { options = fhc.exact.stg.Dump.open(move std.sys.Fs.read("${path[..dot]}.stg")?, "stg")?.options }
     if !options.omit_if_pragmas { fail fhc.exact.backend.Refused { why: "compiled with -O" } }
+    options.threads = threads
     let bytes = std.sys.Fs.read(path)?
     let best = Module { size: 0, ns: [0; 10], instructions: [0; 10] }
     for r in 0..rounds * 2 {
@@ -154,7 +161,7 @@ fn measure(hw: std.perf.HwCounters, path: str, rounds: u64, mut digest: str) -> 
 }
 
 /// Does what `finish` in `fhc.exact.core` and `fhc.exact.backend.compile` do, with a look at the clock or the counter after each stage.
-fn stages(hw: std.perf.HwCounters, move d: fhc.exact.core.Dump, stage: str, options: fhc.exact.stg.Options, counts: bool) -> (Laps, Vec<u8>) fails { fhc.exact.backend.Refused } {
+fn stages(hw: std.perf.HwCounters, move d: fhc.exact.core.Dump, stage: str, options: fhc.exact.stg.Options, counts: bool) -> (Laps, Vec<u8>) needs { std.tasks.Tasks } fails { fhc.exact.backend.Refused } {
     let fhc.exact.core.Dump { store, guts, .. } = move d
     let s = move store
     let g = move guts
@@ -186,20 +193,29 @@ fn stages(hw: std.perf.HwCounters, move d: fhc.exact.core.Dump, stage: str, opti
     laps.stop(hw, 5)
     if after.refused != "" { fail fhc.exact.backend.Refused { why: after.refused } }
     let uniques = move after.uniques
-    let c = fhc.exact.stgcmm.Gen.new(move after.names, module_, options, move program)
+    if options.threads.count > 1 {
+        let object = fhc.exact.backend.compile_stg(mut after.names, mut uniques, module_, move program, [], options)?
+        laps.stop(hw, 8)
+        return (laps, move object)
+    }
+    let source = fhc.exact.stgcmm.Source.new(move after.names, module_, options, move program)
+    let c = fhc.exact.stgcmm.Gen.new(source)
     c.uniques.go_on_from(mut uniques)
-    let passes = fhc.exact.cmm.Passes.new(module_, options.ext_dyn_refs)
-    let n = fhc.exact.ncg.Ncg.new(fhc.exact.ncg.Config { this_module: module_, external_dynamic_refs: options.ext_dyn_refs })
+    let passes = fhc.exact.cmm.Passes.new()
+    let srts = fhc.exact.cmm.Srts.new(module_, options.ext_dyn_refs)
+    let unit = fhc.exact.cmm.Unit.new()
+    let n = fhc.exact.ncg.Ncg.new(fhc.exact.ncg.Config { this_module: module_, external_dynamic_refs: options.ext_dyn_refs }, source.names)
     let asm = fhc.exact.asm.Asm.new(fhc.exact.asm.Options {})
     let more = true
     while more {
         more = c.next()
         if !more { c.g.clear() }
+        std.mem.swap(mut c.g, mut unit.g)
         laps.stop(hw, 6)
         let mark = c.uniques.mark()
-        passes.run(mut c.names, mut c.labels, mut c.uniques, mut c.g)
+        passes.run(mut srts, source.names, mut c.labels, mut c.uniques, mut unit)
         laps.stop(hw, 7)
-        try { n.group(mut asm, mut c.names, mut c.labels, mut c.uniques, mut c.g)? } catch {
+        try { n.group(mut asm, mut c.labels, mut c.uniques, mut unit.g)? } catch {
             fhc.exact.ncg.Refused { why } => fail fhc.exact.backend.Refused { why }
         }
         c.uniques.release(mark)

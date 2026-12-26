@@ -47,7 +47,7 @@ To make one part faster, use real modules and look at what else changes:
 | `fhc.speed.main DEPS LIST..` | each stage of fhc's own compiler: time, instructions, allocations. `-modules` prints them by module |
 | `fhc.speed.main DEPS -digest FILE LIST..` | nothing; it writes a digest of what every stage made of every module. Compare the files of two builds |
 | `linktool -again N WORDS..` | the linker, with the words for `ld` that `fhc build -v2` shows |
-| `fhc.speed.backend.main FILE.dsraw..` | the exact compiler from what the desugarer makes to the object file: time and instructions of each stage, `-modules` for each module. `-digest FILE` writes checksums of the objects. Files `.ds` start after the simple optimiser, `.tidy` with the back end |
+| `fhc.speed.backend.main FILE.dsraw..` | the exact compiler from what the desugarer makes to the object file: time and instructions of each stage, `-modules` for each module. `-digest FILE` writes checksums of the objects, `-j THREADS` divides the code generator's work. Files `.ds` start after the simple optimiser, `.tidy` with the back end |
 | `ncg --time FILE.rawcmm..` | the exact code generator |
 | `asmtool --time FILE.s..` | the assembler, and its builder without the reading |
 
@@ -176,6 +176,22 @@ It compiles about 0.9 million lines a second on one core. These are its stages o
 - **Pattern matches group their rows once** (`group` in `src/lower/match.blood`). Generated tables have thousands of rows, and
   a loop over rows for each constructor or literal took 60% of this stage's time.
 - **Columns are counted from the last place asked for**, forward only, and eight bytes at a time when it is far.
+
+## The exact compiler can make a big module's code on several processors
+
+`Session.compile` asks how many threads it may take (`fhc.exact.stg.Threads`) when it has the STG of a module, and divides the code generator's work if there is
+enough of it (`src/exact/backend/threads.blood`). The file is the same with any number of threads. Milliseconds from STG to the object file:
+
+| Module of Cubix | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `C.Parametric.Full.Types`, instances of many small types | 40.8 | 25.9 | 17.5 | 11.0 |
+| `C.Parametric.Common.Cfg` | 32.2 | 25.9 | 17.1 | 12.3 |
+| `Java.Parse`, a generated parser | 28.0 | 22.5 | 19.5 | 19.6 |
+| `C.Parametric.Common.Trans`, a few huge recursive groups | 52.0 | 41.8 | 42.9 | 43.2 |
+
+- **A group of recursive functions stays with one thread**, so a module that is one big group gains nothing.
+- **Each thread keeps tables of its own**: with 4 threads `SuiMove.RawParse`, whose object file has 56 MB, takes 2.3 GB of memory instead of 1.4 GB.
+- **The driver still asks for one thread.** `fhc.speed.backend.main -j 4` and the options `--threads 4` of the test tools ask for more.
 
 ## The assembler's builder takes 15 ns for each line GHC would print
 

@@ -7,10 +7,10 @@ the order in which it numbers registers and goes through sets of them, so the po
 ## Using it
 
 ```blood
-let n = fhc.exact.ncg.Ncg.new(fhc.exact.ncg.Config { this_module, external_dynamic_refs: false })
+let n = fhc.exact.ncg.Ncg.new(fhc.exact.ncg.Config { this_module, external_dynamic_refs: false }, names)
 let asm = fhc.exact.asm.Asm.new(fhc.exact.asm.Options {})
 // for each group, in order
-n.group(mut asm, mut names, mut labels, mut uniques, mut g)?
+n.group(mut asm, mut labels, mut uniques, mut g)?
 let object = asm.finish()?
 ```
 

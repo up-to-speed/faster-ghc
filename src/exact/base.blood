@@ -139,6 +139,20 @@ pub fn Names.str(mut n: Names, bytes: [u8]) -> u32 {
     id
 }
 
+/// The id of a string that is there, or 0.
+pub fn Names.find(n: Names, bytes: [u8]) -> u32 {
+    let hash = fhc.lex.hash_name(bytes).to_u64()
+    let mask = n.by_text.len() - 1
+    let at = hash & mask
+    while n.by_text[at] != 0 {
+        let x = n.by_text[at]
+        let id = (x & 0xffff_ffff).to_u32()
+        if x >> 32 == hash && std.bytes.eq(n.text_of(id), bytes) { return id }
+        at = (at + 1) & mask
+    }
+    0
+}
+
 /// The bytes of a string.
 pub fn Names.text_of(n: Names, id: u32) -> [u8] {
     let s = n.strings[id.to_u64()]
@@ -400,6 +414,9 @@ pub struct Uniques {
     /// Nodes that wait for their numbers.
     priv path: Vec<u32>
     pub pieces: Pieces
+    /// The group whose numbers these are (`begin_group`): the node its supply hangs from, or 0 when numbers are real ones, and what is in `GroupNumbers.away`.
+    priv root: u32 = 0
+    priv away: Vec<Away>
 }
 
 /// Pieces of interface files that the back end is the first to look at. They are read before the code generator runs, but GHC reads them, and gives numbers to
@@ -461,7 +478,7 @@ pub struct Supply { priv node: u32 = 0 }
 pub fn Supply.none() -> Supply { Supply {} }
 
 pub fn Uniques.new() -> Uniques {
-    let u = Uniques { nodes: [], path: [], pieces: Pieces.new() }
+    let u = Uniques { nodes: [], path: [], pieces: Pieces.new(), away: [] }
     u.nodes.push(Node { unique: 0, above: 0, left: 0, right: 0, tag: 0 })
     u
 }
@@ -499,6 +516,7 @@ priv fn Uniques.force(mut u: Uniques, s: Supply) -> u64 {
     while u.path.len() > 0 {
         let i = u.path[u.path.len() - 1].to_u64()
         u.path.truncate(u.path.len() - 1)
+        if i == u.root.to_u64() { u.away.push(Away { after: u.counter, ask: 0 }) }
         let unique = u.next(u.nodes[i].tag)
         u.nodes[i].unique = unique
     }
@@ -555,6 +573,10 @@ pub fn Uniques.look(mut u: Uniques, unique: u64) -> u64 {
         return unique
     }
     if unique_tag(unique) == ASK {
+        if u.root != 0 {
+            if u.away.len() == 0 || u.away[u.away.len() - 1].ask != unique { u.away.push(Away { after: u.counter, ask: unique }) }
+            return unique
+        }
         let l = u.pieces.asks[unique_key(unique)]
         for i in l.from..l.from + l.len { u.look_at_piece(u.pieces.asked[i.to_u64()]) }
         return unique
@@ -656,6 +678,126 @@ pub fn Uniques.mark(u: Uniques) -> u64 { u.nodes.len() }
 
 /// Forget the supplies made since `mark`, keeping the counter.
 pub fn Uniques.release(mut u: Uniques, mark: u64) { u.nodes.truncate(mark) }
+
+// ---- Groups that are made at the same time ----
+
+/// The numbers that one group of a module's code takes.
+///
+/// Several threads generate code for the groups of a module, and how many numbers a group takes is known only when its code is done. So the numbers of a group
+/// count from a start of its own, and `RealNumbers.of` turns them into the real ones in the end. The real ones are in the same order, within a group and
+/// between groups.
+pub struct GroupNumbers {
+    /// The last number given out.
+    priv counter: u64 = 0
+    priv root: u32 = 0
+    priv away: Vec<Away>
+    /// How many nodes at the end of the group's supply have no numbers. They get them when the next group first looks at its supply, which goes on there.
+    priv left: u64 = 0
+}
+
+/// In the middle of a group, after the number `after`, something outside of it takes numbers. Only the whole module says how many: `ask` is what the group
+/// looks at (`Uniques.ask`), which something before may have looked at already, or 0 for what the groups before have left without numbers.
+@derive(Copy)
+priv struct Away { after: u64, ask: u64 }
+
+/// The numbers of a group count from here. No real number has the highest bit of the 56.
+priv fn group_start(group: u64) -> u64 { 1u64 << 55 | group << 31 }
+
+pub fn GroupNumbers.new() -> GroupNumbers { GroupNumbers { away: [] } }
+
+/// Whether this is the unique of a group, whose real number `RealNumbers.of` knows.
+pub fn is_of_group(unique: u64) -> bool { unique & 1u64 << 55 != 0 && unique_tag(unique) < ASK }
+
+/// Starts the group with this place in the module. The result is its supply.
+pub fn Uniques.begin_group(mut u: Uniques, group: u64, tag: u8) -> Supply {
+    u.counter = group_start(group)
+    u.away.clear()
+    let supply = u.supply(tag)
+    u.root = supply.node
+    supply
+}
+
+/// Goes on with a group that `leave` left.
+pub fn Uniques.enter(mut u: Uniques, mut n: GroupNumbers) {
+    u.counter = n.counter
+    u.root = n.root
+    std.mem.swap(mut u.away, mut n.away)
+}
+
+/// Leaves the group for a while.
+pub fn Uniques.leave(mut u: Uniques, mut n: GroupNumbers) {
+    n.counter = u.counter
+    n.root = u.root
+    std.mem.swap(mut u.away, mut n.away)
+    u.root = 0
+}
+
+/// Leaves the group for good. `rest` is what is left of its supply: the next group's supply is the same node.
+pub fn Uniques.end_group(mut u: Uniques, mut n: GroupNumbers, rest: Supply) {
+    n.left = 0
+    let at = u.nodes[rest.node.to_u64()].above
+    while at != 0 && u.nodes[at.to_u64()].unique == 0 {
+        n.left += 1
+        at = u.nodes[at.to_u64()].above
+    }
+    u.leave(mut n)
+}
+
+/// The real numbers of all groups.
+pub struct RealNumbers { priv groups: Vec<GroupStart>, priv shifts: Vec<Shift> }
+
+/// What to add to the numbers of a group, and a range of `shifts` for those after something else.
+@derive(Copy)
+priv struct GroupStart { add: u64, shifts: List }
+
+/// The numbers from `from` on are so much higher.
+@derive(Copy)
+priv struct Shift { from: u64, by: u64 }
+
+/// Gives the groups of a module their real numbers, one group after the other.
+pub fn Uniques.number_groups(mut u: Uniques, groups: [GroupNumbers]) -> RealNumbers {
+    let real = RealNumbers { groups: Vec.with_capacity(groups.len()), shifts: [] }
+    // What the groups so far have left without numbers.
+    let left = 0u64
+    for i in 0..groups.len() {
+        let before = u.counter
+        let start = group_start(i)
+        let from = real.shifts.len().to_u32()
+        let by = 0u64
+        for a in groups[i].away {
+            u.counter = before + (a.after - start) + by
+            let counter = u.counter
+            if a.ask == 0 {
+                u.counter += left
+                left = 0
+            } else { let _ = u.look(a.ask) }
+            if u.counter == counter { continue }
+            by += u.counter - counter
+            real.shifts.push(Shift { from: a.after - start + 1, by })
+        }
+        u.counter = before + (groups[i].counter - start) + by
+        left += groups[i].left
+        real.groups.push(GroupStart { add: before, shifts: List { from, len: real.shifts.len().to_u32() - from } })
+        // The group takes the number that `stop_at` asks about.
+        assert u.stop_at <= before || u.stop_at > u.counter
+    }
+    real
+}
+
+/// The real unique.
+pub fn RealNumbers.of(r: RealNumbers, unique: u64) -> u64 {
+    if !is_of_group(unique) { return unique }
+    let key = unique_key(unique) & ~(1u64 << 55)
+    let group = r.groups[key >> 31]
+    let number = key & 0x7fff_ffff
+    let by = 0u64
+    for i in group.shifts.from..group.shifts.from + group.shifts.len {
+        let s = r.shifts[i.to_u64()]
+        if number < s.from { break }
+        by = s.by
+    }
+    make_unique(unique_tag(unique), group.add + number + by)
+}
 
 // ---- Integers ----
 
