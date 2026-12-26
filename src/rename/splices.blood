@@ -1,0 +1,242 @@
+/// What the renamer does for Template Haskell.
+///
+/// A module with splices is renamed several times. Whatever the result of a splice or quasi-quote
+/// will replace is left alone and listed as a hole. Once the results stand in the syntax tree,
+/// which `fhc.th` sees to, a new renamer starts from the beginning. The last one finds no holes.
+namespace fhc.rename
+
+@derive(Copy, Eq)
+pub enum HoleKind { Exp, Pat, Type, Decs }
+
+/// A splice or quasi-quote that has yet to run.
+@derive(Copy)
+pub struct Hole {
+    pub kind: HoleKind
+    /// What the result replaces: an ExprId, PatId, TypeId or DeclId.
+    pub node: u32
+    /// The ExprId of a splice's code, or 0.
+    pub body: u32
+    /// For a quasi-quote, its number in `Ast.quasis`, or 0.
+    pub quasi: u32
+    pub span: fhc.ast.Span
+    /// The variables in scope there, a range of `Splices.seen`.
+    pub scope: Slice
+}
+
+pub fn Hole.none() -> Hole {
+    Hole { kind: .Decs, node: 0, body: 0, quasi: 0, span: fhc.ast.Span { start: 0, end: 0 }, scope: Slice {} }
+}
+
+/// A variable in scope at a hole.
+@derive(Copy)
+pub struct Seen { pub sym: u32, pub is_type: bool }
+
+pub struct Splices {
+    /// In the order they run in.
+    pub holes: Vec<Hole>
+    pub seen: Vec<Seen>
+    /// What is wrong with the code of splices. Other errors may come from holes and disappear.
+    pub diags: Vec<fhc.diag.Diag>
+}
+
+pub fn Splices.new() -> Splices { Splices { holes: [], seen: [], diags: [] } }
+
+/// Leave a splice for later. `body` is its code, and `node` what its result replaces.
+pub fn Renamer.splice(mut r: Renamer, kind: HoleKind, node: u32, body: u32, span: fhc.ast.Span) {
+    // `$(..)` at the top level and `$x` elsewhere mean the same.
+    if r.ast.exprs[body.to_u64()] is .QuasiQuote(quasi) { return r.quasi_quote(kind, node, quasi, span) }
+    let before = r.splices.holes.len()
+    let from = r.refs.len()
+    let first = r.locals.len()
+    let bad = r.diags.len()
+    r.expr(body)
+    // Code that contains splices itself waits until they have run.
+    if r.splices.holes.len() > before { return }
+    for k in from..r.refs.len() {
+        if !r.is_later(r.refs[k], first) { continue }
+        r.not_yet(r.refs[k], span)
+        break
+    }
+    r.refs.truncate(from)
+    for k in bad..r.diags.len() { r.splices.diags.push(r.diags[k].clone()) }
+    r.diags.truncate(bad)
+    r.leave_hole(Hole { kind, node, body, quasi: 0, span, scope: Slice {} })
+}
+
+pub fn Renamer.quasi_quote(mut r: Renamer, kind: HoleKind, node: u32, quasi: u32, span: fhc.ast.Span) {
+    let q = r.ast.quasis[quasi.to_u64()]
+    let to = r.value(q.quoter, span)
+    if to == 0 {
+        let quoted = r.quoted(q.quoter)
+        r.splices.diags.push(fhc.diag.Diag { severity: .Error, code: 88464, start: span.start, end: span.end, text: "Variable not in scope: $quoted" })
+        return
+    }
+    if r.is_later(to, 0) { return r.not_yet(to, span) }
+    r.ast.quasis[quasi.to_u64()].quoter.to = to
+    r.leave_hole(Hole { kind, node, body: 0, quasi, span, scope: Slice {} })
+}
+
+fn Renamer.leave_hole(mut r: Renamer, h: Hole) {
+    let from = r.splices.seen.len().to_u32()
+    for i in 0..r.undo.len() {
+        let u = r.undo[i]
+        r.splices.seen.push(Seen { sym: u.sym, is_type: u.is_type })
+    }
+    r.splices.holes.push(Hole { scope: Slice { from, len: r.undo.len().to_u32() }, ..h })
+}
+
+/// Whether `to` only has a value once the module runs: variables from outside the splice and what
+/// the module defines at its top level. Locals from number `first` on belong to the splice.
+priv fn Renamer.is_later(r: Renamer, to: u32, first: u64) -> bool {
+    if fhc.db.is_local(to) { return local_id(to) < first && !(r.locals[local_id(to)].kind is .TyVar) }
+    fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ && r.tops[fhc.db.local_index(to).to_u64()].ns != fhc.db.NS_TYPE
+}
+
+priv fn Renamer.not_yet(mut r: Renamer, to: u32, span: fhc.ast.Span) {
+    let name = r.names.str_of(r.name_of(to))
+    let (code, text) = if fhc.db.is_local(to) {
+        (28914u32, "Stage error: ‘$name’ is bound at stage 1 but used at stage 0")
+    } else {
+        (18157u32, "GHC stage restriction:\n  ‘$name’ is used in a top-level splice, quasi-quote, or annotation,\n  and must be imported, not defined locally")
+    }
+    r.splices.diags.push(fhc.diag.Diag { severity: .Error, code, start: span.start, end: span.end, text })
+}
+
+// Names made by `newName` ----------------------------------------------------------------------
+
+/// Bring variable `to` into scope under the plain name that `newName` made its name from, too: a
+/// use of `x` finds the nearest binding made from `x`, though not the other way round.
+pub fn Renamer.show_plain(mut r: Renamer, name: u32, to: u32, is_type: bool) {
+    let plain = r.made_from.get(name) ?? 0
+    if plain == 0 { return }
+    let i = plain.to_u64()
+    r.undo.push(Undo { sym: plain, old: if is_type { r.tyvars[i] } else { r.values[i] }, is_type })
+    if is_type { r.tyvars[i] = to } else { r.values[i] = to }
+}
+
+/// What a declaration of `sym` is called. A name that `newName` made becomes the plain one it was
+/// made from if no other declaration has that, so that the rest of the module can use it.
+pub fn Renamer.top_name(mut r: Renamer, sym: u32, is_type: bool) -> u32 {
+    if r.made_from.len() == 0 { return sym }
+    let plain = r.made_from.get(sym) ?? 0
+    if plain == 0 { return sym }
+    r.scope.grow(r.names.len())
+    let old = if is_type { r.scope.top_types[plain.to_u64()] } else { r.scope.top_values[plain.to_u64()] }
+    if old != 0 { return sym }
+    for i in 0..r.ast.top.len { if r.declares(r.item(r.ast.top, i), plain, is_type) { return sym } }
+    plain
+}
+
+/// Whether entity number `i` of this module is what `sym` stands for in its declarations.
+pub fn Renamer.is_called(r: Renamer, i: u64, sym: u32) -> bool {
+    if r.tops[i].name == sym { return true }
+    if r.made_from.len() == 0 { return false }
+    let to = fhc.db.home_ref(r.module_, i.to_u32())
+    r.scope.top_values[sym.to_u64()] == to || r.scope.top_types[sym.to_u64()] == to
+}
+
+/// Whether declaration `id` declares `sym`.
+priv fn Renamer.declares(r: Renamer, id: u32, sym: u32, is_type: bool) -> bool {
+    match r.ast.decls[id.to_u64()] {
+        .Fun { name, .. } => !is_type && name.sym == sym
+        .PatBind { pat, .. } => !is_type && r.binds_name(pat, sym)
+        .Synonym { name, .. } => is_type && name.sym == sym
+        .Family(f) => is_type && r.ast.families[f.to_u64()].name.sym == sym
+        .Foreign(f) => !is_type && r.ast.foreigns[f.to_u64()].name.sym == sym
+        .PatSyn(p) => !is_type && r.ast.patsyns[p.to_u64()].name.sym == sym
+        .Data(data) => {
+            let d = r.ast.datas[data.to_u64()]
+            if is_type { return d.name.sym == sym }
+            for k in 0..d.cons.len {
+                let c = r.ast.cons[r.item(d.cons, k).to_u64()]
+                if r.lists_name(c.names, sym) { return true }
+                for f in 0..c.fields.len { if r.lists_name(r.ast.con_fields[r.item(c.fields, f).to_u64()].names, sym) { return true } }
+            }
+            false
+        }
+        .Class(class_) => {
+            let c = r.ast.classes[class_.to_u64()]
+            if is_type && c.name.sym == sym { return true }
+            for k in 0..c.decls.len {
+                let inner = r.item(c.decls, k)
+                if r.ast.decls[inner.to_u64()] is .Sig { names, .. } {
+                    if !is_type && r.lists_name(names, sym) { return true }
+                } else if r.ast.decls[inner.to_u64()] is .Family(_) && r.declares(inner, sym, is_type) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn Renamer.lists_name(r: Renamer, names: fhc.ast.List, sym: u32) -> bool {
+    for k in 0..names.len { if r.ast.names[r.item(names, k).to_u64()].sym == sym { return true } }
+    false
+}
+
+/// Whether a pattern binds `sym`.
+priv fn Renamer.binds_name(r: Renamer, id: u32, sym: u32) -> bool {
+    match r.ast.pats[id.to_u64()] {
+        .Var(name) => name.sym == sym
+        .As { name, arg } => name.sym == sym || r.binds_name(arg, sym)
+        .Con { args, .. } | .Infix { items: args } | .Tuple { items: args, .. } | .List { items: args } => {
+            for k in 0..args.len { if r.binds_name(r.item(args, k), sym) { return true } }
+            false
+        }
+        .Record { fields, .. } => {
+            for k in 0..fields.len {
+                let f = r.ast.fields[r.item(fields, k).to_u64()]
+                if if f.arg == 0 { f.name.sym == sym } else { r.binds_name(f.arg, sym) } { return true }
+            }
+            false
+        }
+        .Lazy(arg) | .Bang(arg) | .Paren(arg) | .Sum { arg, .. } | .View { arg, .. } | .Sig { arg, .. } => r.binds_name(arg, sym)
+        _ => false
+    }
+}
+
+// Rounds ---------------------------------------------------------------------------------------
+
+/// Rename the first declarations of a module, `top`, for a round of splices. `made_from` says which
+/// names `newName` made, by symbol, and from which others.
+pub fn rename_part(world: view fhc.db.World, known: view fhc.known.Known, move ast: fhc.ast.Ast, move names: fhc.lex.Names, exts: fhc.ext.Exts, module_: u32, modules: [u32], prelude: u32, move made_from: Map<u32, u32>) -> Renamer {
+    let r = Renamer.new(world, known, move ast, move names, exts, module_)
+    r.made_from = move made_from
+    r.imports(modules, prelude)
+    r.declare_tops(r.ast.top)
+    r.finish_tops(r.ast.top)
+    r
+}
+
+/// What the splices of one round need besides what the type checker gets.
+pub struct Rest {
+    pub scope: Scope
+    pub splices: Splices
+    pub made_from: Map<u32, u32>
+}
+
+/// `done` in the middle of a module, where exports can't be worked out yet.
+pub fn Renamer.pause(move r: Renamer) -> (Done, Rest) {
+    let rest = Rest { scope: move r.scope, splices: move r.splices, made_from: move r.made_from }
+    let done = Done {
+        exts: r.exts, module_: r.module_, exports: [], ast: move r.ast, names: move r.names, locals: move r.locals
+        tops: move r.tops, words: move r.words, groups: move r.groups, inner: move r.inner, starts: move r.starts, diags: move r.diags
+    }
+    (move done, move rest)
+}
+
+/// A splice among the top-level declarations: `$(..)`, `[q|..|]`, or an expression on its own.
+pub fn Renamer.top_splice(mut r: Renamer, id: u32, arg: u32) {
+    let span = r.ast.decl_spans[id.to_u64()]
+    let body = arg
+    if r.ast.exprs[arg.to_u64()] is .Splice { arg: inner, typed } {
+        if typed { return r.unsupported(span, "typed splices") }
+        body = inner
+    }
+    r.splice(.Decs, id, body, span)
+}
+
+/// The syntax tree and what goes with it, for a renamer that only added to them.
+pub fn Renamer.into_tree(move r: Renamer) -> (fhc.ast.Ast, fhc.lex.Names, Map<u32, u32>) { (move r.ast, move r.names, move r.made_from) }

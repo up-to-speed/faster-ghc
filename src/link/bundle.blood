@@ -1,0 +1,272 @@
+/// Bundles: one shared library in place of the hundred that a Haskell program loads.
+///
+/// macOS takes about a millisecond to load a library. Most of that goes into its list of exported names, which macOS
+/// reads from end to end, and into addresses that it fills in. A bundle exports a single name, which stands for
+/// its beginning, and programs find everything by its distance from there. This linker knows the distances.
+///
+/// A bundle is a directory with three files: the library, the list of distances, and a text that names the libraries it
+/// stands for.
+namespace fhc.link
+
+pub const BUNDLE_FILES: [str; 3] = ["packages.dylib", "places", "parts"]
+
+/// The only name that a bundle exports.
+const ANCHOR: str = "_"
+/// What tells the system's loader about it: a tree of one name, at distance 0.
+const ANCHOR_TREE: [u8; 9] = [0, 1, '_', 0, 5, 2, 0, 0, 0]
+
+/// Increase this when the files change.
+const PLACES_FORM: u32 = 1
+const PLACES_START: u64 = 16
+
+/// Where a library that `ld` has written keeps what has to change. Places in its header, all of them.
+struct Raw {
+    /// The command for the last segment, those for its symbols, and the one for its signature.
+    last: u64
+    symbols: u64
+    indirect: u64
+    signature: u64
+    /// Commands that give the place and size of something in the last segment, in the file's order.
+    others: Vec<u64>
+    /// The kinds of sections that list functions which run when the library is loaded.
+    quiet: Vec<u64>
+    /// These functions, as distances from the library's beginning.
+    starters: Vec<u32>
+}
+
+/// Names of a library: which of its symbols they are, and where.
+struct Known {
+    symbols: Vec<u32>
+    /// The hash, and with it a second one (upper half) and the distance.
+    places: Vec<(u64, u64)>
+    /// The names of starters, with their numbers.
+    starters: Vec<(u64, str)>
+}
+
+/// How many symbols one thread looks at a time.
+const SYMBOLS_AT_ONCE: u64 = 0x1_0000
+
+/// Makes a bundle in the directory `dir` from `raw`, which `ld` has linked from archives. `parts` are the shared
+/// libraries that belong to the archives, in the same order.
+pub fn pack(raw: str, parts: Vec<str>, dir: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Unfit, std.sys.IoError } {
+    let file = std.sys.Fs.read(raw)?
+    let r = read_raw(file)?
+    // Only what the shared libraries export counts: other names may be the same in two of them.
+    let opened = std.tasks.par_map_dynamic(parts.view_of(), 1, { p => Library.open(p) })
+    let count: u64 = 0
+    for l in opened {
+        if l.trouble != "" { fail Unfit { why: l.trouble.clone() } }
+        count += l.starters
+    }
+    if count != r.starters.len() { fail Unfit { why: "$count functions run when the libraries are loaded, but ${r.starters.len()} do in the bundle" } }
+    let lists = std.tasks.par_map_dynamic(opened.view_of(), 1, { l => l.hashes() })
+    count = 0
+    for l in lists { count += l.len() }
+    let wanted = Names.sized(count)
+    for i in 0..lists.len() { for h in lists[i] { let _ = wanted.put(h, i) } }
+    let known = r.names(file, wanted)
+    let places: Vec<(u64, u64)> = []
+    let starters: Vec<str> = Vec.filled(r.starters.len(), "")
+    for k in known {
+        places.append_copy(k.places)
+        for (i, name) in k.starters { if starters[i] == "" { starters[i] = name.clone() } }
+    }
+    places.sort_unstable()
+    for i in 1..places.len() { if places[i].0 == places[i - 1].0 { fail Unfit { why: "two names have the same hash" } } }
+    let text = ""
+    let next: u64 = 0
+    for i in 0..parts.len() {
+        text.push(parts[i])
+        for _ in 0..opened[i].starters {
+            if place_in(places, starters[next]) != r.starters[next].to_u64() { fail Unfit { why: "${parts[i]} runs a function without a name when it is loaded" } }
+            text.push("\t${starters[next]}")
+            next += 1
+        }
+        text.push("\n")
+    }
+    let out = std.bytes.Bytes.with_capacity(PLACES_START + 16 * places.len())
+    for w in [PLACES_FORM, places.len().to_u32(), 0, 0] { out.push_u32_le(w) }
+    for p in places { out.push_u64_le(p.0) }
+    for p in places { out.push_u64_le(p.1) }
+    std.sys.Fs.write_atomic("$dir/${BUNDLE_FILES[1]}", out.view_of())?
+    r.finish(mut file, known)
+    std.sys.Fs.write_atomic("$dir/${BUNDLE_FILES[0]}", file)?
+    // The last one: with it, the bundle is complete.
+    std.sys.Fs.write_atomic("$dir/${BUNDLE_FILES[2]}", text)?
+}
+
+priv fn place_in(places: Vec<(u64, u64)>, name: str) -> u64 {
+    let hash = std.hash.xxh64(std.bytes.of_str(name), 0)
+    let at = std.slice.partition_point(places.view_of(), { p => p.0 < hash })
+    if at < places.len() && places[at].0 == hash { places[at].1 & 0xffff_ffff } else { NONE }
+}
+
+priv fn read_raw(b: [u8]) -> Raw fails { Unfit } {
+    if b.len() < 32 || word(b, 0) != 0xfeed_facf || word(b, 4) != 0x0100_000c || word(b, 12) != 6 { fail Unfit { why: "ld made no library for this machine" } }
+    let r = Raw { last: 0, symbols: 0, indirect: 0, signature: 0, others: [], quiet: [], starters: [] }
+    loop (i: u64 = 0, at: u64 = 32) {
+        if i == word(b, 16) { break }
+        match word(b, at) {
+            0x19 => {
+                if std.bytes.starts_with(b[at + 8..at + 24], std.bytes.of_str("__LINKEDIT")) { r.last = at }
+                for k in 0..word(b, at + 64) {
+                    let s = at + 72 + 80 * k
+                    match b[s + 64] {
+                        // Functions that run when the library is loaded, as distances.
+                        0x16 => {
+                            r.quiet.push(s + 64)
+                            for j in 0..word(b, s + 40) / 4 { r.starters.push(std.bytes.load_u32_le(b, word(b, s + 48) + 4 * j)) }
+                        }
+                        0x09 | 0x0a | 0x15 => if word(b, s + 40) > 0 { fail Unfit { why: "the bundle runs functions of an unusual kind" } },
+                        _ => {},
+                    }
+                }
+            }
+            0x02 => r.symbols = at,
+            0x0b => r.indirect = at,
+            0x1d => r.signature = at,
+            // Addresses to fill in, exported names, where functions start, data among code.
+            0x8000_0034 | 0x8000_0033 | 0x26 | 0x29 => r.others.push(at),
+            // Its own name, numbers and versions; the libraries it loads and where to look for them.
+            0x0d | 0x1b | 0x32 | 0x2a | 0x0c | 0x8000_0018 | 0x8000_001c => {},
+            other => fail Unfit { why: "the bundle has load command $other" },
+        }
+        continue(i + 1, at + word(b, at + 4))
+    }
+    if r.last == 0 || r.symbols == 0 || r.indirect == 0 || r.signature == 0 || word(b, 32) != 0x19 { fail Unfit { why: "the bundle lacks a part" } }
+    r
+}
+
+/// Finds the symbols of the bundle that are `wanted`, and those of its starters.
+priv fn Raw.names(r: Raw, b: [u8], wanted: Names) -> Vec<Known> needs { std.tasks.Tasks } {
+    let at = word(b, r.symbols + 8)
+    let count = word(b, r.symbols + 12)
+    let names = word(b, r.symbols + 16)
+    let end = names + word(b, r.symbols + 20)
+    let stretches = Vec.from_fn((count + SYMBOLS_AT_ONCE - 1) / SYMBOLS_AT_ONCE, { i => i * SYMBOLS_AT_ONCE })
+    std.tasks.par_map_dynamic(stretches.view_of(), 1, { first =>
+        let out = Known { symbols: [], places: [], starters: [] }
+        for i in first..std.num.min(first + SYMBOLS_AT_ONCE, count) {
+            let e = at + 16 * i
+            // Defined here, in a section.
+            if (b[e + 4] & 0xee) != 0x0e { continue }
+            let place = std.bytes.load_u64_le(b, e + 8)
+            let starter = NONE
+            for k in 0..r.starters.len() { if r.starters[k].to_u64() == place { starter = k } }
+            // Others know it, or could before it was put into the bundle.
+            if (b[e + 4] & 0x11) == 0 && starter == NONE { continue }
+            let from = names + word(b, e)
+            let name = b[from..std.bytes.find_byte(b, from, end, 0)]
+            let hash = std.hash.xxh64(name, 0)
+            if starter == NONE && wanted.find(hash) == NONE { continue }
+            if starter != NONE { out.starters.push((starter, std.text.from_utf8_lossy(name))) }
+            out.symbols.push(i.to_u32())
+            out.places.push((hash, second_hash(name) << 32 | place))
+        }
+        out
+    })
+}
+
+/// With the first one, enough to tell all names apart.
+priv fn second_hash(name: [u8]) -> u64 { std.hash.xxh64(name, 1) & 0xffff_ffff }
+
+/// Writes the last segment anew: the only exported name is `ANCHOR`, and of the symbols, which are for
+/// debuggers, the known ones stay. The functions that ran when the library was loaded are left to the programs, because
+/// each program needs only those of its own packages.
+priv fn Raw.finish(r: Raw, mut file: Vec<u8>, known: Vec<Known>) needs { std.tasks.Tasks } {
+    let b = file.view_of()
+    let from = word(b, r.last + 40)
+    let edits: Vec<(u64, u64)> = []
+    let tail = std.bytes.Bytes.new()
+    for c in r.others {
+        let part = if word(b, c) == 0x8000_0033 { ANCHOR_TREE[..] } else { b[word(b, c + 8)..word(b, c + 8) + word(b, c + 12)] }
+        edits.push((c + 8, from + tail.len()))
+        edits.push((c + 12, part.len))
+        tail.push_bytes(part)
+        tail.resize(round_up(tail.len(), 8), 0)
+    }
+    let at = word(b, r.symbols + 8)
+    let names = word(b, r.symbols + 16)
+    let end = names + word(b, r.symbols + 20)
+    let count: u64 = 0
+    for k in known { count += k.symbols.len() }
+    let missing = word(b, r.indirect + 24)
+    let needed = word(b, r.indirect + 28)
+    let strings = std.bytes.Bytes.new()
+    strings.push_str(" \0")
+    edits.append_copy([(r.symbols + 8, from + tail.len()), (r.symbols + 12, count + needed)])
+    // Local symbols, none that are exported, and those from other libraries.
+    edits.append_copy([(r.indirect + 8, 0), (r.indirect + 12, count), (r.indirect + 16, count), (r.indirect + 20, 0), (r.indirect + 24, count)])
+    for k in known { for i in k.symbols { list_symbol(b, at + 16 * i.to_u64(), names, end, mut tail, mut strings) } }
+    for i in missing..missing + needed { list_symbol(b, at + 16 * i, names, end, mut tail, mut strings) }
+    let indirect = word(b, r.indirect + 56)
+    edits.push((r.indirect + 56, from + tail.len()))
+    for i in 0..word(b, r.indirect + 60) {
+        let n = word(b, indirect + 4 * i)
+        tail.push_u32_le((if n >= missing && n < missing + needed { n - missing + count } else if n >= 0x4000_0000 { n } else { 0x8000_0000 }).to_u32())
+    }
+    tail.resize(round_up(tail.len(), 8), 0)
+    edits.append_copy([(r.symbols + 16, from + tail.len()), (r.symbols + 20, strings.len())])
+    tail.push_bytes(strings.view_of())
+    tail.resize(round_up(from + tail.len(), 16) - from, 0)
+    let name = BUNDLE_FILES[0]
+    let signed = from + tail.len()
+    let signature = signature_size(signed, name)
+    edits.append_copy([(r.signature + 8, signed), (r.signature + 12, signature), (r.last + 32, round_up(tail.len() + signature, PAGE)), (r.last + 48, tail.len() + signature)])
+    // The first segment has the code.
+    let code = word(b, 32 + 48)
+    for (place, value) in edits { file.put_u32_le(place, value.to_u32()) }
+    for place in r.quiet { file[place] = 0 }
+    file.truncate(from)
+    file.push_bytes(tail.view_of())
+    file.resize_u8(signed + signature, 0)
+    sign(mut file, signed, name, code, false)
+}
+
+priv fn list_symbol(b: [u8], entry: u64, names: u64, end: u64, mut symbols: std.bytes.Bytes, mut strings: std.bytes.Bytes) {
+    symbols.push_u32_le(strings.len().to_u32())
+    symbols.push_bytes(b[entry + 4..entry + 16])
+    let from = names + word(b, entry)
+    strings.push_bytes(b[from..std.bytes.find_byte(b, from, end, 0)])
+    strings.push_byte(0)
+}
+
+/// How far a name of a bundle is from its beginning, or `NONE`.
+fn in_places(t: [u8], name: [u8]) -> u64 {
+    let count = word(t, 4)
+    if count == 0 { return NONE }
+    let hash = std.hash.xxh64(name, 0)
+    // The hashes are sorted and spread evenly, so this is close.
+    let i = (hash >> 32) * count >> 32
+    while i > 0 && std.bytes.load_u64_le(t, PLACES_START + 8 * i) > hash { i -= 1 }
+    while i < count && std.bytes.load_u64_le(t, PLACES_START + 8 * i) < hash { i += 1 }
+    if i == count || std.bytes.load_u64_le(t, PLACES_START + 8 * i) != hash { return NONE }
+    let place = std.bytes.load_u64_le(t, PLACES_START + 8 * (count + i))
+    if place >> 32 == second_hash(name) { place & 0xffff_ffff } else { NONE }
+}
+
+/// The libraries that a bundle stands for, each with the functions that run when it is loaded.
+fn read_parts(dir: str) -> Map<str, Vec<str>> needs { std.sys.Fs } fails { Unfit } {
+    let text = std.sys.Fs.read_text("$dir/${BUNDLE_FILES[2]}") catch { _ => fail Unfit { why: "$dir isn't a bundle" } }
+    let out: Map<str, Vec<str>> = Map.new()
+    for line in text.lines() {
+        let words = line.split("\t")
+        out.insert(words[0].clone(), [w.clone() for w in words[1..words.len()]])
+    }
+    out
+}
+
+test "places" {
+    let names = ["_a", "_b", "_c"]
+    let all: Vec<(u64, u64)> = []
+    for i in 0..3 { all.push((std.hash.xxh64(std.bytes.of_str(names[i]), 0), second_hash(std.bytes.of_str(names[i])) << 32 | (i + 1) * 0x1000)) }
+    all.sort()
+    let t = std.bytes.Bytes.new()
+    for w in [PLACES_FORM, 3, 0, 0] { t.push_u32_le(w) }
+    for p in all { t.push_u64_le(p.0) }
+    for p in all { t.push_u64_le(p.1) }
+    assert in_places(t.view_of(), std.bytes.of_str("_a")) == 0x1000 && in_places(t.view_of(), std.bytes.of_str("_c")) == 0x3000
+    assert in_places(t.view_of(), std.bytes.of_str("_d")) == NONE
+}
+
+test "the anchor is found" { assert in_tree(ANCHOR_TREE[..], std.bytes.of_str(ANCHOR)) }

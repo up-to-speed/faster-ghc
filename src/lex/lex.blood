@@ -1,0 +1,861 @@
+/// Splits Haskell source into tokens, following GHC's lexer (`GHC.Parser.Lexer`).
+///
+/// Layout is left to the parser, which needs to see parse errors to close blocks. Each token
+/// carries its column and whether it starts a line, and that is all the layout rule reads.
+namespace fhc.lex
+
+/// Where the lexer is. `col` is the column of byte `col_at`; columns are worked out going
+/// forward from there, so a line is walked once however many tokens it has.
+priv struct Lexer {
+    at: u64
+    col_at: u64
+    col: u32
+    new_line: bool
+    /// The line on which a token that may span lines starts.
+    row: u32
+    opts: LexOptions
+    /// The tokens that opened the brackets still open.
+    open: Vec<u32>
+    out: Lexed
+}
+
+/// All the tokens of a file, with an `Eof` at the end. An error ends the tokens early.
+pub fn lex(src: [u8], opts: LexOptions) -> Lexed {
+    let lx = new_lexer(src, opts, src.len())
+    while lx.at < src.len() { step(mut lx, src) }
+    finish(mut lx, src)
+    let Lexer { out, .. } = move lx
+    out
+}
+
+/// Only the tokens of the module header and the imports: reading stops at the first declaration,
+/// so the rest of the file costs nothing.
+pub fn lex_head(src: [u8], opts: LexOptions) -> Lexed {
+    let lx = new_lexer(src, opts, if src.len() < 8192 { src.len() } else { 8192 })
+    let stage: Head = .Start
+    // The top-level block's column. Explicit braces have none, so then the whole file is read.
+    let block: u32 = 0
+    while lx.at < src.len() {
+        let n = lx.out.tokens.len()
+        step(mut lx, src)
+        if lx.out.tokens.len() == n { continue }
+        let t = lx.out.tokens[n]
+        if stage is .Start {
+            if t.kind is .Module {
+                stage = .Header
+                continue
+            }
+            stage = .Opening
+        } else if stage is .Header {
+            if t.kind is .Where { stage = .Opening }
+            continue
+        }
+        if stage is .Opening {
+            stage = .Block
+            if t.kind is .LBrace { continue }
+            block = t.col
+        } else if t.col > block || (t.flags & FIRST_ON_LINE) == 0 || lx.open.len() > 0 || t.kind is .RParen {
+            // Not the start of an item
+            continue
+        }
+        if !(t.kind is .Import) {
+            lx.out.tokens.truncate(n)
+            break
+        }
+    }
+    finish(mut lx, src)
+    let Lexer { out, .. } = move lx
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Head { Start, Header, Opening, Block }
+
+priv fn new_lexer(src: [u8], opts: LexOptions, size: u64) -> Lexer {
+    let lx = Lexer {
+        at: 0
+        col_at: 0
+        col: 1
+        new_line: true
+        row: 1
+        opts
+        open: Vec.with_capacity(64)
+        out: Lexed { tokens: Vec.with_capacity(size / 5 + 16), names: Names.new(), lines: Vec.with_capacity(size / 32 + 4), marks: [], files: [""], errors: [], ends: Vec.with_capacity(if opts.exact { size / 5 + 16 } else { 0 }), skipped: [], remarks: [] }
+    }
+    lx.out.lines.push(0)
+    if src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+        lx.at = 3
+        lx.col_at = 3
+    }
+    marker_line(mut lx, src)
+    lx
+}
+
+/// Adds the `Eof`, at column 0 so that no block can start with it.
+priv fn finish(mut lx: Lexer, src: [u8]) {
+    let end = src.len().to_u32()
+    lx.out.tokens.push(Token { kind: .Eof, flags: 0, col: 0, start: end, end, name: 0, qual: 0 })
+    if lx.opts.exact { token_end(mut lx, src, src.len(), lx.out.lines.len().to_u32()) }
+    for x in lx.out.skipped { lx.out.tokens[x.token.to_u64()].flags |= AFTER_PRAGMA }
+}
+
+/// Records an error. One that GHC's lexer can't go on from ends the tokens.
+priv fn fault(mut lx: Lexer, start: u64, end: u64, what: LexFault) {
+    lx.out.errors.push(LexError { start: start.to_u32(), end: end.to_u32(), what })
+    if !(what is .Underscore | .FloatUnderscore) { lx.at = 0xFFFF_FFFF }
+}
+
+/// The column of byte `to`, which must not be behind the last one asked for.
+priv fn column(mut lx: Lexer, src: [u8], to: u64) -> u32 {
+    if to > lx.col_at {
+        lx.col = column_by_byte(src, lx.col_at, to, lx.col)
+        lx.col_at = to
+    }
+    lx.col
+}
+
+/// The column of byte `at`, where a token starts that may span lines.
+priv fn starts(mut lx: Lexer, src: [u8], at: u64) -> u32 {
+    lx.row = lx.out.lines.len().to_u32()
+    column(mut lx, src, at)
+}
+
+/// Records where a token that starts on `line` ends.
+@inline
+priv fn token_end(mut lx: Lexer, src: [u8], at: u64, line: u32) {
+    let end_col = column(mut lx, src, at)
+    lx.out.ends.push(TokenEnd { line, end_line: lx.out.lines.len().to_u32(), end_col })
+}
+
+/// Records that a line starts at `at`, the byte after a newline.
+@inline
+priv fn line_starts(mut lx: Lexer, at: u64) {
+    lx.out.lines.push(at.to_u32())
+    lx.col = 1
+    lx.col_at = at
+}
+
+@inline
+priv fn push(mut lx: Lexer, src: [u8], kind: Tok, start: u64, name: u32, qual: u32, flags: u8) {
+    let first = if lx.new_line { FIRST_ON_LINE } else { 0 }
+    // A token that spans lines (a string with a gap, a quasi-quote) has moved `col_at` past its
+    // start, so such tokens ask for their column before they scan and pass through `push_at`.
+    let col = column(mut lx, src, start)
+    lx.out.tokens.push(Token { kind, flags: flags | first, col, start: start.to_u32(), end: lx.at.to_u32(), name, qual })
+    if lx.opts.exact { token_end(mut lx, src, lx.at, lx.out.lines.len().to_u32()) }
+    lx.new_line = false
+}
+
+/// Call after pushing a bracket that opens.
+@inline
+priv fn opened(mut lx: Lexer) { lx.open.push((lx.out.tokens.len() - 1).to_u32()) }
+
+/// Call after pushing a bracket that closes: links the pair, whatever kinds they are, since the
+/// parser reports a mismatch when it gets there.
+@inline
+priv fn closed(mut lx: Lexer) {
+    let n = lx.open.len()
+    if n == 0 { return }
+    let from = lx.open[n - 1].to_u64()
+    lx.open.truncate(n - 1)
+    lx.out.tokens[from].name = (lx.out.tokens.len() - 1).to_u32()
+}
+
+/// Pushes a token that may span lines. `col` is what `starts` said.
+priv fn push_at(mut lx: Lexer, src: [u8], kind: Tok, start: u64, col: u32, first: bool, name: u32) {
+    let flags = if first { FIRST_ON_LINE } else { 0 }
+    lx.out.tokens.push(Token { kind, flags, col, start: start.to_u32(), end: lx.at.to_u32(), name, qual: 0 })
+    if lx.opts.exact { token_end(mut lx, src, lx.at, lx.row) }
+    lx.new_line = false
+}
+
+@cold
+priv fn remark(mut lx: Lexer, what: LexWarning, start: u64, end: u64) {
+    if lx.opts.exact { lx.out.remarks.push(LexRemark { what, start: start.to_u32(), end: end.to_u32() }) }
+}
+
+priv fn skip_line(mut lx: Lexer, src: [u8]) {
+    lx.at = std.bytes.find_byte(src, lx.at, src.len(), '\n')
+}
+
+priv fn step(mut lx: Lexer, src: [u8]) {
+    let at = lx.at
+    let b = src[at]
+    let class = CLASS[b.to_u64()]
+    if class == C_SPACE {
+        lx.at = at + 1
+        if b == '\n' {
+            line_starts(mut lx, at + 1)
+            lx.new_line = true
+            let next = at_byte(src, at + 1)
+            if next == '#' || next == ' ' && at_byte(src, at + 2) == '#' { marker_line(mut lx, src) }
+        } else if b == '\t' {
+            if lx.out.tabs == 0 { remark(mut lx, .Tab, at, at + 1) }
+            lx.out.tabs += 1
+        }
+        return
+    }
+    if class == C_LOWER {
+        identifier(mut lx, src, at)
+        return
+    }
+    if class == C_UPPER {
+        qualified(mut lx, src, at)
+        return
+    }
+    if class == C_DIGIT {
+        number(mut lx, src, at, at)
+        return
+    }
+    if class == C_SPECIAL {
+        special(mut lx, src, at, b)
+        return
+    }
+    if class == C_QUOTE {
+        if b == '"' { string(mut lx, src, at, at) } else { quote(mut lx, src, at) }
+        return
+    }
+    if class == C_SYMBOL {
+        if b == '-' && line_comment(src, at) {
+            skip_line(mut lx, src)
+            return
+        }
+        operator(mut lx, src, at, at, 0)
+        return
+    }
+    if class == C_WIDE {
+        wide(mut lx, src, at)
+        return
+    }
+    fault(mut lx, at, at, .Stray)
+}
+
+/// `--`, any more dashes, then something that isn't a symbol: `-->` is an operator.
+priv fn line_comment(src: [u8], at: u64) -> bool {
+    if at_byte(src, at + 1) != '-' { return false }
+    let i = at + 2
+    while at_byte(src, i) == '-' { i += 1 }
+    !symbol_at(src, i)
+}
+
+/// The character outside ASCII at `at`
+priv fn wide(mut lx: Lexer, src: [u8], at: u64) {
+    let d = decode(src, at)
+    if d.c == 0 { return fault(mut lx, at, at, .Stray) }
+    match wide_class(d.c) {
+        .Space => lx.at = at + d.len
+        .Lower => identifier(mut lx, src, at)
+        .Upper => qualified(mut lx, src, at)
+        .Symbol => operator(mut lx, src, at, at, 0)
+        .Mark => {
+            if lx.opts.quotes && lx.opts.unicode_syntax && (d.c == OPEN_QUOTE || d.c == CLOSE_QUOTE) {
+                lx.at = at + d.len
+                push(mut lx, src, if d.c == OPEN_QUOTE { .QuoteExp } else { .CloseQuote }, at, 0, 0, 0)
+                if d.c == OPEN_QUOTE { opened(mut lx) } else { closed(mut lx) }
+                return
+            }
+            if lx.opts.exact && lx.opts.arrows && lx.opts.unicode_syntax && (d.c == 0x2987 || d.c == 0x2988) {
+                lx.at = at + d.len
+                push(mut lx, src, if d.c == 0x2987 { .LBanana } else { .RBanana }, at, 0, 0, 0)
+                if d.c == 0x2987 { opened(mut lx) } else { closed(mut lx) }
+                return
+            }
+            if single_smart_quote(d.c) || double_smart_quote(d.c) { return fault(mut lx, at, at, .CurlyQuote) }
+            // GHC takes the bracket for the start of a token and blames what follows it.
+            fault(mut lx, at, at + d.len, .Stray)
+        }
+        _ => fault(mut lx, at, at, .Stray)
+    }
+}
+
+// Names
+
+/// The end of the name at `at`, with the hashes `MagicHash` allows.
+@inline
+priv fn id_end(lx: Lexer, src: [u8], at: u64) -> u64 {
+    let i = name_end(src, at)
+    if lx.opts.magic_hash { while at_byte(src, i) == '#' { i += 1 } }
+    i
+}
+
+priv fn identifier(mut lx: Lexer, src: [u8], at: u64) {
+    let end = id_end(lx, src, at)
+    lx.at = end
+    let id = lx.out.names.intern(src[at..end])
+    push(mut lx, src, if id < 37 { reserved(lx, id) } else if lx.opts.exact && id <= N_USING { special_word(lx, id) } else { .VarId }, at, id, 0, 0)
+}
+
+/// Words that some extensions reserve. v1 reads them as names.
+priv fn special_word(lx: Lexer, id: u32) -> Tok {
+    if id == N_PATTERN && lx.opts.pattern_word { return .Pattern }
+    if id == N_BY && lx.opts.transform_words { return .By }
+    if id == N_USING && lx.opts.transform_words { return .Using }
+    .VarId
+}
+
+/// The token of a reserved word. Extension keywords are plain names unless switched on.
+priv fn reserved(lx: Lexer, id: u32) -> Tok {
+    let tok = RESERVED_TOKS[id.to_u64()]
+    match tok {
+        .Mdo => if lx.opts.recursive_do { .Mdo } else { .VarId }
+        .Rec => if lx.opts.recursive_do || lx.opts.arrows { .Rec } else { .VarId }
+        .Proc => if lx.opts.arrows { .Proc } else { .VarId }
+        .Static => if lx.opts.static_pointers { .Static } else { .VarId }
+        .Foreign => if lx.opts.foreign_ { .Foreign } else { .VarId }
+        _ => tok
+    }
+}
+
+/// A capitalised name, and whatever it qualifies: `Map`, `Data.Map`, `Map.lookup`, `Map.!`.
+priv fn qualified(mut lx: Lexer, src: [u8], start: u64) {
+    let from = start
+    let end = id_end(lx, src, start)
+    // `qual_end` is the end of the qualifier once there is one.
+    let qual_end: u64 = 0
+    while at_byte(src, end) == '.' && src[end - 1] != '#' {
+        let next = end + 1
+        if upper_at(src, next) {
+            qual_end = end
+            from = next
+            end = id_end(lx, src, next)
+            continue
+        }
+        if lower_at(src, next) {
+            lx.at = id_end(lx, src, next)
+            let id = lx.out.names.intern(src[next..lx.at])
+            let qual = lx.out.names.intern(src[start..end])
+            // `M.do` is the one reserved word that can be qualified. The others are names here.
+            let word: Tok = if id < 37 { reserved(lx, id) } else { .VarId }
+            push(mut lx, src, if word is .Do | .Mdo { word } else { .QVarId }, start, id, qual, 0)
+            return
+        }
+        if symbol_at(src, next) {
+            let qual = lx.out.names.intern(src[start..end])
+            operator(mut lx, src, start, next, qual)
+            return
+        }
+        break
+    }
+    lx.at = end
+    let id = lx.out.names.intern(src[from..end])
+    if qual_end == 0 {
+        push(mut lx, src, .ConId, start, id, 0, 0)
+    } else {
+        let qual = lx.out.names.intern(src[start..qual_end])
+        push(mut lx, src, .QConId, start, id, qual, 0)
+    }
+}
+
+// Operators
+
+/// An operator whose symbols start at `from`; `start` is earlier when it's qualified.
+priv fn operator(mut lx: Lexer, src: [u8], start: u64, from: u64, qual: u32) {
+    let end = from
+    while end < src.len() {
+        let c = CLASS[src[end].to_u64()]
+        if c == C_SYMBOL { end += 1 }
+        else if c == C_WIDE && symbol_at(src, end) { end += decode(src, end).len }
+        else { break }
+    }
+    let b = src[from]
+    if qual != 0 {
+        lx.at = end
+        let id = lx.out.names.intern(src[from..end])
+        push(mut lx, src, if b == ':' { .QConSym } else { .QVarSym }, start, id, qual, 0)
+        return
+    }
+    if (b == '#' || b == '?' || b == '-' || b == '|') && glued(mut lx, src, from, end) { return }
+    lx.at = end
+    let id = lx.out.names.intern(src[from..end])
+    if id < 37 {
+        push(mut lx, src, RESERVED_TOKS[id.to_u64()], start, id, 0, 0)
+        return
+    }
+    let before = closes_operand(src, from)
+    let after = opens_operand(src, end)
+    let flags = if after && !before { PREFIX } else if before && !after { SUFFIX } else { 0 }
+    let kind: Tok = if b == ':' { .ConSym } else { .VarSym }
+    if b >= 0x80 {
+        if lx.opts.unicode_syntax { kind = unicode_operator(src, from, end) ?? kind }
+    } else if end - from <= 2 {
+        kind = spaced(lx, src, from, end, before, after)
+        if kind is .At && !after { return fault(mut lx, from, end, .SuffixAt) }
+    }
+    if lx.opts.exact && lx.opts.arrows { kind = arrow_tail(lx, src, from, end) ?? kind }
+    if (flags & PREFIX) != 0 && (b == '%' || b == '$') || lx.opts.spacing && (before || after) { unusual_spacing(mut lx, src, from, end, kind, flags) }
+    push(mut lx, src, kind, start, id, 0, flags)
+}
+
+/// Notes an operator that has an operand right before or after it (`varsym`, `consym`).
+@cold
+priv fn unusual_spacing(mut lx: Lexer, src: [u8], from: u64, end: u64, kind: Tok, flags: u8) {
+    if !(kind is .VarSym | .ConSym) { return }
+    let b = src[from]
+    let short = end == from + 1
+    if (flags & PREFIX) != 0 && (short && b == '%' || b == '$' && (short || end == from + 2 && src[from + 1] == '$')) {
+        remark(mut lx, .OperatorConflict, from, end)
+    } else if lx.opts.spacing && !(short && b == '.') { 
+        remark(mut lx, .OperatorSpacing { before: (flags & PREFIX) == 0, after: (flags & SUFFIX) == 0 }, from, end)
+    }
+}
+
+/// Tokens that start with a symbol and take in what follows it: `#label`, `?x`, `-1`, `#)`, `#-}`, `|]` and `||]`.
+/// The symbols end at `end`.
+priv fn glued(mut lx: Lexer, src: [u8], at: u64, end: u64) -> bool {
+    let b = src[at]
+    let next = at_byte(src, end)
+    if b == '#' && end == at + 2 && src[at + 1] == '-' && next == '}' {
+        lx.at = end + 1
+        push(mut lx, src, .PragmaClose, at, 0, 0, 0)
+        return true
+    }
+    if b == '|' {
+        if next == ')' && end == at + 1 && lx.opts.exact && lx.opts.arrows {
+            lx.at = end + 1
+            push(mut lx, src, .RBanana, at, 0, 0, 0)
+            closed(mut lx)
+            return true
+        }
+        if next != ']' || end > at + 2 || end == at + 2 && src[at + 1] != '|' { return false }
+        lx.at = end + 1
+        push(mut lx, src, if end == at + 1 { .CloseQuote } else { .CloseTQuote }, at, 0, 0, 0)
+        closed(mut lx)
+        return true
+    }
+    if end != at + 1 { return false }
+    if b == '#' {
+        if next == ')' && lx.opts.unboxed {
+            lx.at = end + 1
+            push(mut lx, src, .RUnboxed, at, 0, 0, 0)
+            closed(mut lx)
+            return true
+        }
+        if !lx.opts.labels { return false }
+        if next == '"' {
+            string(mut lx, src, at, end)
+            return true
+        }
+    }
+    if b == '#' && id_byte(src, end) || b == '?' && lx.opts.implicit_params && lower_at(src, end) {
+        lx.at = name_end(src, end)
+        let id = lx.out.names.intern(src[end..lx.at])
+        push(mut lx, src, if b == '#' { .Label } else { .ImplicitParam }, at, id, 0, 0)
+        return true
+    }
+    if b == '-' && next >= '0' && next <= '9' && !closes_operand(src, at) {
+        // `MagicHash` always reads `-1#` as one literal.
+        let (stop, _) = number_end(lx.opts, src, end)
+        if lx.opts.negative_literals || lx.opts.lexical_negation || lx.opts.magic_hash && at_byte(src, stop) == '#' {
+            number(mut lx, src, at, end)
+            return true
+        }
+    }
+    false
+}
+
+/// Short operators that read differently next to an operand, like `!x` and `f @Int`. An `@` right after an
+/// operand is `At`, even where nothing follows it.
+priv fn spaced(lx: Lexer, src: [u8], from: u64, end: u64, before: bool, after: bool) -> Tok {
+    let b = src[from]
+    let prefix = after && !before
+    if end - from == 2 {
+        if b == '$' && src[from + 1] == '$' && prefix && lx.opts.quotes { return .PrefixDollarDollar }
+        return if b == ':' { .ConSym } else { .VarSym }
+    }
+    if b == '@' { return if prefix { .PrefixAt } else if before { .At } else { .VarSym } }
+    if b == '!' && prefix { return .PrefixBang }
+    if b == '~' && prefix { return .PrefixTilde }
+    if b == '$' && prefix && lx.opts.quotes { return .PrefixDollar }
+    if b == '-' && prefix && lx.opts.lexical_negation { return .PrefixMinus }
+    if b == '%' && prefix && lx.opts.linear_types { return .PrefixPercent }
+    if b == '.' && lx.opts.record_dot && after { return if before { .TightDot } else { .PrefixDot } }
+    if b == ':' { .ConSym } else { .VarSym }
+}
+
+/// `∷ ⇒ → ←`. The type parser reads `∀`, `⊸` and `★`.
+priv fn unicode_operator(src: [u8], from: u64, end: u64) -> Option<Tok> {
+    let d = decode(src, from)
+    if d.len != end - from { return .None }
+    if d.c == 0x2237 { return .Some(.DColon) }
+    if d.c == 0x21D2 { return .Some(.DArrow) }
+    if d.c == 0x2192 { return .Some(.RArrow) }
+    if d.c == 0x2190 { return .Some(.LArrow) }
+    .None
+}
+
+/// `-<`, `>-`, `-<<` and `>>-`, or `⤙ ⤚ ⤛ ⤜`
+priv fn arrow_tail(lx: Lexer, src: [u8], from: u64, end: u64) -> Option<Tok> {
+    if end - from > 3 { return .None }
+    let word = src[from..end]
+    if std.bytes.eq(word, b"-<") { return .Some(.ArrowTail) }
+    if std.bytes.eq(word, b">-") { return .Some(.TailArrow) }
+    if std.bytes.eq(word, b"-<<") { return .Some(.DoubleArrowTail) }
+    if std.bytes.eq(word, b">>-") { return .Some(.DoubleTailArrow) }
+    if !lx.opts.unicode_syntax || src[from] < 0x80 { return .None }
+    let d = decode(src, from)
+    if d.len != end - from { return .None }
+    match d.c { 0x2919 => .Some(.ArrowTail), 0x291A => .Some(.TailArrow), 0x291B => .Some(.DoubleArrowTail), 0x291C => .Some(.DoubleTailArrow), _ => .None }
+}
+
+// Punctuation and comments
+
+priv fn special(mut lx: Lexer, src: [u8], at: u64, b: u8) {
+    let next = at_byte(src, at + 1)
+    if b == '{' && next == '-' {
+        if at_byte(src, at + 2) == '#' {
+            if pragma(mut lx, src, at) { return }
+            if lx.opts.exact { skipped(mut lx, src, at) }
+        }
+        comment(mut lx, src, at)
+        return
+    }
+    if b == '(' && next == '#' && lx.opts.unboxed {
+        lx.at = at + 2
+        push(mut lx, src, .LUnboxed, at, 0, 0, 0)
+        opened(mut lx)
+        return
+    }
+    if b == '[' && next != ' ' && bracket(mut lx, src, at) { return }
+    if b == '(' && next == '|' && lx.opts.exact && lx.opts.arrows && !symbol_at(src, at + 2) {
+        lx.at = at + 2
+        push(mut lx, src, .LBanana, at, 0, 0, 0)
+        opened(mut lx)
+        return
+    }
+    lx.at = at + 1
+    let kind: Tok = if b == '(' { .LParen } else if b == ')' { .RParen } else if b == '[' { .LBracket } else if b == ']' { .RBracket }
+        else if b == '{' { .LBrace } else if b == '}' { .RBrace } else if b == ',' { .Comma } else if b == ';' { .Semi } else { .Backquote }
+    push(mut lx, src, kind, at, 0, 0, 0)
+    if kind is .LParen | .LBracket | .LBrace { opened(mut lx) } else if kind is .RParen | .RBracket | .RBrace { closed(mut lx) }
+}
+
+/// Skips a comment, `{-` to its matching `-}`. To the layout rule, code after it on its last line goes on with
+/// the line it starts on.
+priv fn comment(mut lx: Lexer, src: [u8], at: u64) {
+    let depth: u64 = 1
+    let i = at + 2
+    let n = src.len()
+    while i < n {
+        let b = src[i]
+        i += 1
+        if b == '-' && at_byte(src, i) == '}' {
+            i += 1
+            depth -= 1
+            if depth == 0 {
+                lx.at = i
+                return
+            }
+        } else if b == '{' && at_byte(src, i) == '-' {
+            i += 1
+            depth += 1
+        } else if b == '\n' {
+            line_starts(mut lx, i)
+            if at_byte(src, i) == '#' && marker(mut lx, src, i) is .Some(end) { i = end }
+        }
+    }
+    fault(mut lx, at, n, .Comment)
+}
+
+// Pragmas and line markers
+
+/// Each pragma the lexer knows, in small letters, with the word that goes into `Token.name`.
+const PRAGMAS: [(str, Tok, str); 23] = [
+    ("inline", .PragmaInline, "INLINE"), ("inlinable", .PragmaInline, "INLINABLE"), ("inlineable", .PragmaInline, "INLINABLE")
+    ("noinline", .PragmaInline, "NOINLINE"), ("notinline", .PragmaInline, "NOINLINE"), ("opaque", .PragmaOpaque, "OPAQUE")
+    ("specialize", .PragmaSpecialize, "SPECIALISE"), ("specialise", .PragmaSpecialize, "SPECIALISE"), ("scc", .PragmaScc, "SCC")
+    ("rules", .PragmaRules, ""), ("ann", .PragmaAnn, ""), ("overlappable", .PragmaOverlappable, "")
+    ("overlapping", .PragmaOverlapping, ""), ("overlaps", .PragmaOverlaps, ""), ("incoherent", .PragmaIncoherent, "")
+    ("complete", .PragmaComplete, ""), ("minimal", .PragmaMinimal, ""), ("source", .PragmaSource, "")
+    ("deprecated", .PragmaDeprecated, ""), ("warning", .PragmaWarning, ""), ("unpack", .PragmaUnpack, "")
+    ("nounpack", .PragmaNoUnpack, ""), ("ctype", .PragmaCType, "")
+]
+
+/// Pragmas for the head of a file, in small letters
+pub const HEAD_PRAGMAS: [str; 5] = ["language", "options_ghc", "options", "options_haddock", "include"]
+
+/// Pragmas of other compilers and tools, which GHC skips without a word
+priv const FOREIGN_PRAGMAS: [str; 8] = ["options_hugs", "options_nhc98", "options_jhc", "options_yhc", "options_catch", "options_derive", "cfiles", "contract"]
+
+/// Whether GHC gets this far when it looks for misplaced pragmas: its lexer then knows only names, brackets, commas and pragmas, and gives up at anything
+/// else (the state `option_prags`).
+priv fn only_names(lx: Lexer, src: [u8]) -> bool {
+    for t in lx.out.tokens {
+        let c = src[t.start.to_u64()]
+        let last = src[t.end.to_u64() - 1]
+        let fine = match c {
+            '(' | ')' | '[' | ']' | ',' | ';' | '`' | '}' => t.end == t.start + 1
+            '{' => t.end == t.start + 1 || src[t.start.to_u64() + 1] == '-'
+            '#' => last == '}'
+            _ => {
+                if c >= 0x80 { t.kind is .VarId | .ConId | .QVarId | .QConId } else {
+                    let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+                    letter && last != '#' && !(t.kind is .QVarSym | .QConSym)
+                }
+            }
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// Records that the pragma at `at` makes no token.
+priv fn skipped(mut lx: Lexer, src: [u8], at: u64) {
+    let col = column(mut lx, src, at)
+    lx.out.skipped.push(SkippedPragma { token: lx.out.tokens.len().to_u32(), line: lx.out.lines.len().to_u32(), col, first: lx.new_line })
+    lx.new_line = false
+    let from = spaces(src, at + 3)
+    let end = name_end(src, from)
+    let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(src[from..end]))
+    if word == "column" { return }
+    for p in FOREIGN_PRAGMAS { if p == word { return } }
+    for which in 0..HEAD_PRAGMAS.len() {
+        if HEAD_PRAGMAS[which] != word { continue }
+        let what: LexWarning = .MisplacedPragma { which: which.to_u8() }
+        if lx.out.tokens.len() == 0 || !only_names(lx, src) { return }
+        // GHC's token for `LANGUAGE` is the pragma's start; for the others it is the text after the name.
+        if word == "language" { return remark(mut lx, what, at, end) }
+        let close = end
+        while close < src.len() && !(src[close] == '#' && at_byte(src, close + 1) == '-' && at_byte(src, close + 2) == '}') { close += 1 }
+        return remark(mut lx, what, end, close)
+    }
+    remark(mut lx, .UnknownPragma, at, if end == from { at + 3 } else { end })
+}
+
+/// Reads a pragma that starts at `at`. False when it's one to skip like a comment.
+priv fn pragma(mut lx: Lexer, src: [u8], at: u64) -> bool {
+    let i = spaces(src, at + 3)
+    let from = i
+    i = name_end(src, i)
+    if i == from || i - from > 12 { return false }
+    let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(src[from..i]))
+    if word == "line" || word == "column" {
+        if lx.opts.exact && word == "column" { skipped(mut lx, src, at) }
+        let good = position_pragma(mut lx, src, at, i, word == "line")
+        if !good && lx.opts.exact { fault(mut lx, i, i, .LinePragma) }
+        return good || lx.opts.exact
+    }
+    for p in PRAGMAS {
+        if p.0 == word {
+            if !lx.opts.exact && p.1 is .PragmaUnpack | .PragmaNoUnpack | .PragmaCType { return false }
+            let first = lx.new_line
+            let col = starts(mut lx, src, at)
+            if !lx.opts.exact && p.1 is .PragmaRules | .PragmaAnn {
+                comment(mut lx, src, at)
+                if lx.at <= src.len() { push_at(mut lx, src, .PragmaRules, at, col, first, 0) }
+                return true
+            }
+            lx.at = second_word(src, i, p.2)
+            for k in at..lx.at { if src[k] == '\n' { line_starts(mut lx, k + 1) } }
+            let name = if p.2.len() > 0 { lx.out.names.intern(std.bytes.of_str(p.2)) } else { 0 }
+            push_at(mut lx, src, p.1, at, col, first, name)
+            return true
+        }
+    }
+    false
+}
+
+/// The end of the pragma's name when it has a second word, as in `INLINE CONLIKE` and `SPECIALIZE NOINLINE`; `at`
+/// when it has just the one that ends there.
+priv fn second_word(src: [u8], at: u64, first: str) -> u64 {
+    let from = spaces(src, at)
+    let end = name_end(src, from)
+    if from == at || end == from || end - from > 15 { return at }
+    let word = std.text.ascii_lower_str(std.text.from_utf8_lossy(src[from..end]))
+    let known = match first {
+        "INLINE" | "NOINLINE" => word == "conlike" || word == "constructorlike"
+        "SPECIALISE" => word == "inline" || word == "noinline" || word == "notinline"
+        _ => false
+    }
+    if known { end } else { at }
+}
+
+/// `{-# LINE 12 "File.hs" #-}` or `{-# COLUMN 5 #-}`, which starts at `at` and whose name ends at `i`. False when it
+/// isn't well formed.
+priv fn position_pragma(mut lx: Lexer, src: [u8], at: u64, i: u64, line: bool) -> bool {
+    let j = blanks(src, i)
+    let (number, end) = decimal(src, j)
+    if end == j { return false }
+    let col = column(mut lx, src, at)
+    if line {
+        j = blanks(src, end)
+        end = file_end(src, j)
+        if end == j { return false }
+        col = column_after(src, at, end, col)
+        mark(mut lx, src, j, end, col, number)
+    }
+    j = blanks(src, end)
+    if at_byte(src, j) == '#' { j += 1 }
+    if at_byte(src, j) != '-' || at_byte(src, j + 1) != '}' { return false }
+    lx.at = j + 2
+    if !line {
+        let next = place(src, lx.out.lines, lx.out.marks, at.to_u32()).line + 1
+        let n = lx.out.marks.len()
+        let file = if n > 0 { lx.out.marks[n - 1].file } else { 0 }
+        lx.out.marks.push(Mark { at: lx.at.to_u32(), col: number, next, file })
+        lx.col = number
+        lx.col_at = lx.at
+    }
+    true
+}
+
+/// Reads the line at `Lexer.at` if it's one the C preprocessor leaves behind: `# 12 "File.hs"`, `#line`, `#pragma`,
+/// or a script's `#!`.
+priv fn marker_line(mut lx: Lexer, src: [u8]) {
+    let at = lx.at
+    if at_byte(src, at) == ' ' {
+        if at_byte(src, at + 1) == '#' && at_byte(src, at + 2) == '!' { skip_line(mut lx, src) }
+        return
+    }
+    if at_byte(src, at) != '#' { return }
+    if at_byte(src, at + 1) == '!' || starts_with(src, at + 1, "pragma") {
+        skip_line(mut lx, src)
+        return
+    }
+    if marker(mut lx, src, at) is .Some(end) {
+        lx.at = end
+        return
+    }
+    let i = if starts_with(src, at + 1, "line") { at + 5 } else if at_byte(src, at + 1) == ' ' { at + 2 } else { at + 1 }
+    if i == at + 5 || digit_at(src, i, 10) {
+        let j = blanks(src, i)
+        fault(mut lx, j, j, .LinePragma)
+    }
+}
+
+/// Reads the line marker at `at`, the start of a line, and gives the line's end.
+priv fn marker(mut lx: Lexer, src: [u8], at: u64) -> Option<u64> {
+    let i = blanks(src, if starts_with(src, at + 1, "line") { at + 5 } else { at + 1 })
+    let (number, end) = decimal(src, i)
+    if end == i { return .None }
+    let name = blanks(src, end)
+    end = file_end(src, name)
+    if end == name { return .None }
+    let col = column_after(src, at, end, 1)
+    mark(mut lx, src, name, end, col, number)
+    .Some(std.bytes.find_byte(src, end, src.len(), '\n'))
+}
+
+/// Records that the line after this one is line `next` of the file named by the string `src[from..to]`.
+priv fn mark(mut lx: Lexer, src: [u8], from: u64, to: u64, col: u32, next: u32) {
+    let name: Vec<u8> = []
+    let i = from + 1
+    while i + 1 < to {
+        if src[i] == '\\' { i += 1 }
+        name.push(src[i])
+        i += 1
+    }
+    let path = std.text.from_utf8_lossy(name)
+    let file = lx.out.files.len()
+    for k in 0..lx.out.files.len() {
+        if lx.out.files[k] == path { file = k }
+    }
+    if file == lx.out.files.len() { lx.out.files.push(move path) }
+    lx.out.marks.push(Mark { at: to.to_u32(), col, next, file: file.to_u32() })
+}
+
+priv fn starts_with(src: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= src.len() && std.bytes.eq(src[at..at + word.len()], std.bytes.of_str(word))
+}
+
+/// The end of the white space at `at`, whatever it's made of.
+pub fn spaces(src: [u8], at: u64) -> u64 {
+    let i = at
+    while i < src.len() {
+        let c = CLASS[src[i].to_u64()]
+        if c == C_SPACE { i += 1 } else if c == C_WIDE && wide_at(src, i) is .Space { i += decode(src, i).len } else { break }
+    }
+    i
+}
+
+/// The end of the white space at `at`, short of a newline.
+priv fn blanks(src: [u8], at: u64) -> u64 {
+    let i = at
+    while CLASS[at_byte(src, i).to_u64()] == C_SPACE && src[i] != '\n' { i += 1 }
+    i
+}
+
+/// The number at `at` and its end.
+priv fn decimal(src: [u8], at: u64) -> (u32, u64) {
+    let i = at
+    let n: u32 = 0
+    while digit_at(src, i, 10) {
+        if n < 100_000_000 { n = n * 10 + (src[i] - '0').to_u32() }
+        i += 1
+    }
+    (n, i)
+}
+
+/// The end of the quoted file name at `at`: the line's last quotation mark. `at` itself when there's none.
+priv fn file_end(src: [u8], at: u64) -> u64 {
+    if at_byte(src, at) != '"' { return at }
+    let end = at
+    let i = at + 1
+    while i < src.len() && src[i] != '\n' {
+        if src[i] == '"' { end = i + 1 }
+        i += 1
+    }
+    end
+}
+
+// Template Haskell
+
+/// `[|`, `[e|`, `[||`, `[d|`, `[t|`, `[p|` and `[quoter|text|]`.
+priv fn bracket(mut lx: Lexer, src: [u8], at: u64) -> bool {
+    let i = at + 1
+    let b = at_byte(src, i)
+    let kind: Tok = .QuoteExp
+    let end: u64 = 0
+    if b == '|' {
+        // The renamer objects to these when Template Haskell is off.
+        end = i + 1
+        if at_byte(src, end) == '|' {
+            kind = .QuoteTExp
+            end += 1
+        }
+    } else if lx.opts.quotes && at_byte(src, i + 1) == '|' {
+        if b == 'e' || b == 'd' || b == 't' || b == 'p' { end = i + 2 }
+        if b == 'd' { kind = .QuoteDec } else if b == 't' { kind = .QuoteType } else if b == 'p' { kind = .QuotePat }
+        if b == 'e' && at_byte(src, end) == '|' {
+            kind = .QuoteTExp
+            end += 1
+        }
+    }
+    if end > 0 {
+        lx.at = end
+        push(mut lx, src, kind, at, 0, 0, 0)
+        opened(mut lx)
+        return true
+    }
+    lx.opts.quasi_quotes && quasi_quote(mut lx, src, at)
+}
+
+priv fn quasi_quote(mut lx: Lexer, src: [u8], at: u64) -> bool {
+    // A quoter is a variable, perhaps qualified, with no spaces up to the bar.
+    let name_at = at + 1
+    while upper_at(src, name_at) {
+        let e = name_end(src, name_at)
+        if at_byte(src, e) != '.' { return false }
+        name_at = e + 1
+    }
+    if !lower_at(src, name_at) { return false }
+    let e = name_end(src, name_at)
+    if at_byte(src, e) != '|' { return false }
+    let first = lx.new_line
+    let col = starts(mut lx, src, at)
+    let name = lx.out.names.intern(src[name_at..e])
+    let qual = if name_at > at + 1 { lx.out.names.intern(src[at + 1..name_at - 1]) } else { 0 }
+    let i = e + 1
+    loop {
+        if i >= src.len() {
+            fault(mut lx, e + 1, i, .QuasiQuote)
+            return true
+        }
+        if src[i] == '|' && at_byte(src, i + 1) == ']' { break }
+        if src[i] == '\n' { line_starts(mut lx, i + 1) }
+        i += 1
+    }
+    lx.at = i + 2
+    push_at(mut lx, src, .QuasiQuote, at, col, first, name)
+    lx.out.tokens[lx.out.tokens.len() - 1].qual = qual
+    true
+}

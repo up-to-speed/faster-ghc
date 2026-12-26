@@ -1,0 +1,525 @@
+/// Leaves a piece of code: calls, returns, jumps to join points. Also calls C.
+namespace fhc.gen
+
+/// The register table's offsets from BaseReg (`DerivedConstants.h`), and offsets in what they
+/// point to
+const CURRENT_TSO: i64 = 872
+const CURRENT_NURSERY: i64 = 888
+const TSO_STACK: i64 = 24
+const TSO_ALLOC_LIMIT: i64 = 112
+const STACK_SP: i64 = 16
+/// From a stack object to the lowest address its code may use without asking for more:
+/// its header, then `RESERVED_STACK_WORDS`.
+const STACK_LIMIT: u32 = 192
+const BLOCK_START: i64 = 0
+const BLOCK_FREE: i64 = 8
+const BLOCK_COUNT: i64 = 48
+const BLOCK_SIZE: u32 = 4096
+
+/// Scratch space on the C stack, in bytes from the C stack pointer. Haskell code may use the
+/// first 16 KB (`RESERVED_C_STACK_BYTES`); the start is for arguments to C functions.
+const SCRATCH: u32 = 1024
+const MOST_SCRATCH: u64 = 1900
+
+/// What to put in one place before leaving.
+@derive(Copy)
+struct Move { to: Spot, from: Source }
+
+@derive(Copy)
+enum Source {
+    Atom { atom: fhc.stg.Atom }
+    /// The address of a symbol of the runtime system, by number.
+    Rts { number: u32 }
+    Reg { reg: u32 }
+}
+
+/// A move to a register. `reads` is the register its value comes from, or that its address is
+/// based on, or `NONE`.
+@derive(Copy)
+struct RegMove { to: u32, reads: u32, from: Source }
+
+/// Makes the moves in `g.moves`, as if all at once. `Spot.Stack` counts words from where Sp will
+/// be when `top` words are on the stack.
+priv fn Gen.arrange(mut g: Gen, m: fhc.stg.Module, top: u32) {
+    let overlap = g.moves_overlap(top)
+    let scratch: u32 = SCRATCH
+    for i in 0..g.moves.len() {
+        let Move { to, from } = g.moves[i]
+        match to {
+            .Nowhere => {}
+            .Reg { reg } => {
+                let reads = match from {
+                    .Atom { atom: .Local { id } } => {
+                        let r = g.find(id)
+                        if r != NONE { r } else if !g.has_slot(id) && g.vars[id.to_u64()].home is .Field(_) { R1 } else { NONE }
+                    }
+                    .Reg { reg } => reg
+                    _ => NONE
+                }
+                g.pending.push(RegMove { to: reg, reads, from })
+            }
+            .Stack { word } => {
+                let slot = top - 1 - word
+                if !overlap && from is .Atom { atom: .Local { id } } && g.has_slot(id) && g.vars[id.to_u64()].slot == slot { continue }
+                let how = STORE
+                let r = TEMP
+                match from {
+                    .Atom { atom } => {
+                        how = slot_store(rep_of(m, atom))
+                        r = g.quick_operand(m, atom)
+                    }
+                    .Rts { number } => {
+                        let symbol = g.rts_symbol(number)
+                        g.a.got_address(TEMP, symbol)
+                    }
+                    .Reg { reg } => {
+                        r = reg
+                        if reg >= FP { how = STORE_F64 }
+                    }
+                }
+                if overlap {
+                    g.a.access(how, r & 31, CSP, scratch.to_i64())
+                    scratch += 8
+                } else { g.a.access(how, r & 31, SP, g.offset(slot)) }
+            }
+        }
+    }
+    if g.moves.len() > MOST_SCRATCH { g.refuse("a call with this many arguments") }
+    g.move_registers(m)
+    if overlap {
+        scratch = SCRATCH
+        for i in 0..g.moves.len() {
+            if g.moves[i].to is .Stack { word } {
+                g.a.load(TEMP, CSP, scratch.to_i64())
+                g.a.store(TEMP, SP, g.offset(top - 1 - word))
+                scratch += 8
+            }
+        }
+    }
+    g.moves.clear()
+}
+
+/// Whether storing one argument could overwrite another that is still to be read.
+priv fn Gen.moves_overlap(g: Gen, top: u32) -> bool {
+    let words: u32 = 0
+    for x in g.moves { if x.to is .Stack(_) { words += 1 } }
+    if words == 0 { return false }
+    for x in g.moves {
+        let .Atom { atom: .Local { id } } = x.from else { continue }
+        if g.find(id) != NONE || !g.has_slot(id) { continue }
+        let slot = g.vars[id.to_u64()].slot
+        if slot >= top || slot + words < top { continue }
+        if x.to is .Stack { word } && top - 1 - word == slot { continue }
+        return true
+    }
+    false
+}
+
+/// Makes the moves in `g.pending`: first those whose target nobody has to read any more. When
+/// only cycles are left, one value steps aside.
+priv fn Gen.move_registers(mut g: Gen, m: fhc.stg.Module) {
+    while g.pending.len() > 0 {
+        let progress = false
+        let i: u64 = 0
+        while i < g.pending.len() {
+            let p = g.pending[i]
+            let blocked = false
+            for j in 0..g.pending.len() { if j != i && g.pending[j].reads == p.to { blocked = true } }
+            if blocked {
+                i += 1
+                continue
+            }
+            g.move_register(m, p)
+            let last = g.pending.len() - 1
+            g.pending[i] = g.pending[last]
+            g.pending.truncate(last)
+            progress = true
+        }
+        if progress { continue }
+        // Every target is read by another move. In a cycle at least one is read as a value and
+        // not as the closure that captured variables are loaded from.
+        for i in 0..g.pending.len() {
+            let r = g.pending[i].reads
+            if g.pending[i].from is .Atom { atom: .Local { id } } && g.find(id) == NONE { continue }
+            if r == TEMP || r == FTEMP { continue }
+            let aside = if r >= FP { FTEMP } else { TEMP }
+            if r >= FP { g.a.fmov(31, r & 31, true) } else { g.a.mov(TEMP, r) }
+            for j in 0..g.pending.len() {
+                let q = g.pending[j]
+                if q.reads != r || q.from is .Atom { atom: .Local { id } } && g.find(id) == NONE { continue }
+                g.pending[j] = RegMove { to: q.to, reads: aside, from: .Reg(aside) }
+            }
+            break
+        }
+    }
+}
+
+priv fn Gen.move_register(mut g: Gen, m: fhc.stg.Module, p: RegMove) {
+    match p.from {
+        .Reg { reg } => if reg >= FP { g.a.fmov(p.to & 31, reg & 31, true) } else { g.a.mov(p.to, reg) }
+        .Rts { number } => {
+            let symbol = g.rts_symbol(number)
+            g.a.got_address(p.to, symbol)
+        }
+        .Atom { atom } => {
+            if p.reads != NONE && !(atom is .Local { id } && g.find(id) == NONE) {
+                if p.reads >= FP { g.a.fmov(p.to & 31, p.reads & 31, true) } else { g.a.mov(p.to, p.reads) }
+            } else { g.load_atom(m, atom, p.to) }
+        }
+    }
+}
+
+/// Gives back unused heap, all but `keep` bytes, and moves Sp so that `top` words are on the
+/// stack.
+priv fn Gen.leave(mut g: Gen, top: u32, keep: u32) {
+    let unused = g.s.reserve - g.s.used
+    if unused > keep { g.a.sub(HP, HP, unused - keep) }
+    if unused < keep { g.refuse("a join point that needs more heap than was checked for") }
+    g.s.used = g.s.reserve
+    g.set_depth(top)
+}
+
+/// Returns values: to the continuation in this function, or to the function's caller.
+fn Gen.give(mut g: Gen, m: fhc.stg.Module, values: [fhc.stg.Atom]) {
+    let spots = Spots.results()
+    for a in values { g.moves.push(Move { to: spots.next(rep_of(m, a)), from: .Atom(a) }) }
+    g.arrange(m, g.s.base + spots.on_stack)
+    g.leave(g.s.base + spots.on_stack, 0)
+    g.go_back(spots.on_stack)
+}
+
+/// Returns the value in register `r`, or nothing if that is `NONE`.
+fn Gen.give_register(mut g: Gen, r: u32, rep: fhc.stg.Rep) {
+    if r != NONE && result_spot(rep) is .Reg { reg } {
+        if reg >= FP { g.a.fmov(reg & 31, r & 31, true) } else { g.a.mov(reg, r) }
+    }
+    g.leave(g.s.base, 0)
+    g.go_back(0)
+}
+
+/// Jumps to the code that waits for results, `words` of which are on the stack.
+priv fn Gen.go_back(mut g: Gen, words: u32) {
+    if g.s.label != 0 {
+        g.a.jump(g.s.label)
+        return
+    }
+    g.a.load(TEMP, SP, words.to_i64() * 8)
+    g.a.jump_reg(TEMP)
+}
+
+fn Gen.jump(mut g: Gen, m: fhc.stg.Module, join: u32, args: [fhc.stg.Atom]) {
+    let spots = Spots.results()
+    for a in args { g.moves.push(Move { to: spots.next(rep_of(m, a)), from: .Atom(a) }) }
+    let Var { label, depth, .. } = g.vars[join.to_u64()]
+    g.arrange(m, depth)
+    g.leave(depth, g.f.heap[g.f.join_rhs[join.to_u64()].to_u64()] * 8)
+    g.a.jump(label)
+}
+
+// Calls
+
+/// The number of arguments a known function takes, or 0 if nothing is known.
+priv fn Gen.known_arity(g: Gen, m: fhc.stg.Module, fun: fhc.stg.Atom) -> u32 {
+    match fun {
+        .Global { id } => match m.globals[id.to_u64()].shape {
+            .Fun { arity, .. } => arity
+            _ => 0
+        }
+        .Local { id } => {
+            let by = g.f.bound_by[id.to_u64()]
+            if by == 0 { return 0 }
+            match m.binds[(by - 1).to_u64()].rhs {
+                .Fun { params, .. } => params.len
+                _ => 0
+            }
+        }
+        _ => 0
+    }
+}
+
+/// Whether a call may put arguments on the stack.
+fn Gen.may_push(g: Gen, m: fhc.stg.Module, fun: fhc.stg.Atom, args: [fhc.stg.Atom]) -> bool {
+    if args.len() == 0 { return false }
+    if args.len() > 5 { return true }
+    let arity = g.known_arity(m, fun).to_u64()
+    if arity != 0 && arity <= args.len() { return arity < args.len() }
+    ap_pattern(letters_of(m, args)).takes.to_u64() < args.len()
+}
+
+priv fn letters_of(m: fhc.stg.Module, args: [fhc.stg.Atom]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(args.len())
+    for a in args { out.push(letter(rep_of(m, a))) }
+    out
+}
+
+/// A call in tail position, or with no arguments the evaluation of `fun`.
+fn Gen.call(mut g: Gen, m: fhc.stg.Module, fun: fhc.stg.Atom, args: [fhc.stg.Atom]) {
+    if args.len() == 0 {
+        g.evaluate(m, fun)
+        return
+    }
+    let arity = g.known_arity(m, fun).to_u64()
+    let known = arity != 0 && arity <= args.len()
+    let letters = letters_of(m, args)
+    let pattern = ap_pattern(letters)
+    // The first group of arguments goes where the function, or the generic apply, expects it.
+    let done = if known { arity } else { pattern.takes.to_u64() }
+    let spots = Spots.arguments()
+    for i in 0..done { g.moves.push(Move { to: spots.next(rep_of(m, args[i])), from: .Atom(args[i]) }) }
+    // Each further group becomes a stack frame that applies the result to it.
+    let words = spots.on_stack
+    while done < args.len() {
+        let next = ap_pattern(letters.view_of()[done..])
+        g.moves.push(Move { to: .Stack(words), from: .Rts(AP_FRAME + next.index) })
+        words += 1
+        for i in done..done + next.takes.to_u64() {
+            if rep_of(m, args[i]) is .Void { continue }
+            g.moves.push(Move { to: .Stack(words), from: .Atom(args[i]) })
+            words += 1
+        }
+        done += next.takes.to_u64()
+    }
+    let closure_in_r1 = !known || fun is .Local { id } && !g.f.is_static[id.to_u64()]
+    if closure_in_r1 { g.moves.push(Move { to: .Reg(R1), from: .Atom(fun) }) }
+    g.arrange(m, g.s.base + words)
+    g.leave(g.s.base + words, 0)
+    if !known {
+        let symbol = g.rts_symbol(AP_FAST + pattern.index)
+        g.a.jump_symbol(symbol)
+        return
+    }
+    match fun {
+        .Local { id } => g.a.jump(g.vars[id.to_u64()].label)
+        .Global { id } if m.globals[id.to_u64()].here => g.a.jump(g.codes[id.to_u64()])
+        .Global { id } => {
+            let symbol = g.info_symbol(m, id)
+            g.a.jump_symbol(symbol)
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates `a` and returns it.
+priv fn Gen.evaluate(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom) {
+    let is_value = match a {
+        .Local { id } => g.f.evaluated[id.to_u64()]
+        .Global { id } => !(m.globals[id.to_u64()].shape is .Unknown)
+        _ => true
+    }
+    if is_value {
+        g.give(m, [a])
+        return
+    }
+    g.moves.push(Move { to: .Reg(R1), from: .Atom(a) })
+    g.arrange(m, g.s.base)
+    g.leave(g.s.base, 0)
+    if !g.s.data {
+        // It may be a function, which can't be entered. The runtime system finds out.
+        let symbol = g.rts_symbol(AP_0)
+        g.a.jump_symbol(symbol)
+        return
+    }
+    g.a.test_tag(R1)
+    g.a.jump_if(NE, g.s.label)
+    g.a.load(TEMP, R1, 0)
+    g.a.jump_reg(TEMP)
+}
+
+// C
+
+/// Where Apple's convention puts the arguments of a C function: x0 to x7, d0 to d7, and then the
+/// stack, each at its natural alignment. Variadic arguments get 8 bytes of stack each.
+@derive(Copy)
+priv struct CSpots { ints: u32 = 0, floats: u32 = 0, bytes: u32 = 0 }
+
+@derive(Copy)
+priv enum CSpot { Reg { reg: u32 }, Stack { at: u32 } }
+
+priv fn CSpots.next(mut s: CSpots, rep: fhc.stg.Rep, variadic: bool) -> CSpot {
+    if !variadic {
+        if is_float(rep) && s.floats < 8 {
+            s.floats += 1
+            return .Reg(FP + s.floats - 1)
+        }
+        if !is_float(rep) && s.ints < 8 {
+            s.ints += 1
+            return .Reg(s.ints - 1)
+        }
+    }
+    let size = if variadic { 8 } else { bytes_of(rep) }
+    s.bytes = (s.bytes + size - 1) / size * size
+    s.bytes += size
+    .Stack(s.bytes - size)
+}
+
+/// The rep of a C argument, and for a heap object how far its contents are from its address.
+priv fn c_argument(code: u32) -> (fhc.stg.Rep, u32) {
+    match code {
+        fhc.stg.PAYLOAD_BYTES | fhc.stg.PAYLOAD_SMALL_ARRAY => (.Ptr, 16)
+        fhc.stg.PAYLOAD_ARRAY => (.Ptr, 24)
+        _ => (fhc.stg.Rep.of_code(code), 0)
+    }
+}
+
+/// How to pass a C argument on the stack.
+priv fn c_store(rep: fhc.stg.Rep, variadic: bool) -> Access {
+    if variadic && !is_float(rep) { STORE } else { store_of(rep) }
+}
+
+/// Calls a C function that doesn't call back into Haskell or block. Gives the register with its
+/// result, or `NONE`.
+fn Gen.unsafe_call(mut g: Gen, m: fhc.stg.Module, c: fhc.stg.CCall, args: [fhc.stg.Atom], wanted: bool) -> u32 {
+    // C can change these registers.
+    let left = g.s.busy & C_CHANGES
+    while left != 0 {
+        let v = g.s.held[left.trailing_zeros()]
+        left &= left - 1
+        if v < SYMBOL && g.is_live_after(v) && !g.is_kept(v) { g.keep(m, v) }
+    }
+    let spots = CSpots {}
+    let codes = c.args.of(m.lists)
+    let shifts: Vec<(u32, u32)> = []
+    for i in 0..args.len() {
+        let (rep, shift) = c_argument(codes[i])
+        if rep is .Void { continue }
+        if c.dynamic && i == 0 {
+            g.moves.push(Move { to: .Reg(9), from: .Atom(args[i]) })
+            continue
+        }
+        let variadic = c.fixed != 0 && i.to_u32() >= c.fixed
+        match spots.next(rep, variadic) {
+            .Reg { reg } => {
+                g.moves.push(Move { to: .Reg(reg), from: .Atom(args[i]) })
+                if shift != 0 { shifts.push((reg, shift)) }
+            }
+            .Stack { at } => {
+                let r = g.quick_operand(m, args[i])
+                if shift != 0 {
+                    g.a.add(TEMP, r, shift)
+                    r = TEMP
+                }
+                g.a.access(c_store(rep, variadic), r & 31, CSP, at.to_i64())
+            }
+        }
+    }
+    if spots.bytes > SCRATCH { g.refuse("a C call with this many arguments") }
+    g.arrange(m, g.s.depth)
+    for (reg, shift) in shifts { g.a.add(reg, reg, shift) }
+    left = g.s.busy & C_CHANGES
+    while left != 0 {
+        let r = left.trailing_zeros().to_u32()
+        left &= left - 1
+        g.release(r)
+    }
+    g.locked = 0
+    g.call_c(c)
+    if c.result is .Void || !wanted { return NONE }
+    if is_float(c.result) {
+        g.locked = bit(FP)
+        return FP
+    }
+    g.extend(c.result, 0, 0)
+    g.locked = bit(0)
+    0
+}
+
+priv fn Gen.call_c(mut g: Gen, c: fhc.stg.CCall) {
+    if c.dynamic { g.a.call_reg(9) } else {
+        let symbol = g.c_symbol(c.symbol)
+        g.a.call_symbol(symbol)
+    }
+}
+
+/// Calls a C function that may run Haskell code or take long, in tail position. Meanwhile other
+/// threads can run and the garbage collector can move the stack, so all state goes to where the
+/// runtime system finds it (`emitSuspendThread` in `GHC.StgToCmm.Foreign`).
+fn Gen.safe_call(mut g: Gen, m: fhc.stg.Module, c: fhc.stg.CCall, args: [fhc.stg.Atom]) {
+    let codes = c.args.of(m.lists)
+    if args.len() > MOST_SCRATCH { g.refuse("a C call with this many arguments") }
+    let token = SCRATCH.to_i64()
+    let result = token + 8
+    let saved = token + 16
+    for i in 0..args.len() {
+        let (rep, shift) = c_argument(codes[i])
+        if rep is .Void { continue }
+        let r = g.quick_operand(m, args[i])
+        if shift != 0 {
+            g.a.add(TEMP, r, shift)
+            r = TEMP
+        }
+        g.a.access(slot_store(rep), r & 31, CSP, saved + i.to_i64() * 8)
+    }
+    g.leave(g.s.base, 0)
+
+    // tso->stackobj->sp = Sp, nursery->free = Hp + 1, and what was allocated in this block counts
+    // towards the thread's limit.
+    g.a.load(8, BASE, CURRENT_TSO)
+    g.a.load(9, 8, TSO_STACK)
+    g.a.store(SP, 9, STACK_SP)
+    g.a.load(10, BASE, CURRENT_NURSERY)
+    g.a.add(11, HP, 8)
+    g.a.store(11, 10, BLOCK_FREE)
+    g.a.load(12, 10, BLOCK_START)
+    g.a.op3(SUB, 11, 11, 12)
+    g.a.load(12, 8, TSO_ALLOC_LIMIT)
+    g.a.op3(SUB, 12, 12, 11)
+    g.a.store(12, 8, TSO_ALLOC_LIMIT)
+    g.a.mov(0, BASE)
+    g.a.constant(1, 0)
+    let suspend = g.rts_symbol(SUSPEND_THREAD)
+    g.a.call_symbol(suspend)
+    g.a.store(0, CSP, token)
+
+    let spots = CSpots {}
+    for i in 0..args.len() {
+        let (rep, _) = c_argument(codes[i])
+        if rep is .Void { continue }
+        let at = saved + i.to_i64() * 8
+        if c.dynamic && i == 0 {
+            g.a.load(9, CSP, at)
+            continue
+        }
+        let variadic = c.fixed != 0 && i.to_u32() >= c.fixed
+        match spots.next(rep, variadic) {
+            .Reg { reg } => g.a.access(slot_load(rep), reg & 31, CSP, at)
+            .Stack { at: to } => {
+                let r = if is_float(rep) { FTEMP } else { TEMP }
+                g.a.access(slot_load(rep), r & 31, CSP, at)
+                g.a.access(c_store(rep, variadic), r & 31, CSP, to.to_i64())
+            }
+        }
+    }
+    if spots.bytes > SCRATCH { g.refuse("a C call with this many arguments") }
+    g.call_c(c)
+
+    let has_result = !(c.result is .Void)
+    if has_result { g.a.access(slot_store(c.result), 0, CSP, result) }
+    g.a.load(0, CSP, token)
+    let resume = g.rts_symbol(RESUME_THREAD)
+    g.a.call_symbol(resume)
+    g.a.mov(BASE, 0)
+    g.a.load(8, BASE, CURRENT_TSO)
+    g.a.load(9, 8, TSO_STACK)
+    g.a.load(SP, 9, STACK_SP)
+    g.a.add(SPLIM, 9, STACK_LIMIT)
+    g.a.store(ZERO, BASE, HP_ALLOC)
+    g.a.load(10, BASE, CURRENT_NURSERY)
+    g.a.load(11, 10, BLOCK_FREE)
+    g.a.sub(HP, 11, 8)
+    g.a.load(12, 10, BLOCK_START)
+    g.a.access(LOAD_I32, 13, 10, BLOCK_COUNT)
+    g.a.constant(14, BLOCK_SIZE.to_u64())
+    g.a.op3(MUL, 13, 13, 14)
+    g.a.op3(ADD, 13, 12, 13)
+    g.a.sub(13, 13, 1)
+    g.a.store(13, BASE, HP_LIM)
+    g.a.op3(SUB, 11, 11, 12)
+    g.a.load(12, 8, TSO_ALLOC_LIMIT)
+    g.a.op3(ADD, 12, 12, 11)
+    g.a.store(12, 8, TSO_ALLOC_LIMIT)
+    if has_result && result_spot(c.result) is .Reg { reg } {
+        g.a.access(slot_load(c.result), reg & 31, CSP, result)
+        g.extend(c.result, reg, reg)
+    }
+    g.go_back(0)
+}

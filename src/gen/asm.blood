@@ -1,0 +1,588 @@
+/// Machine code as it is being written: arm64 instructions, labels, relocations and static data.
+///
+/// A module's `__text` holds its code, info tables and string literals, so references between
+/// them are fixed distances and need nothing from the linker. `__data` holds static closures.
+/// References to closures, and to anything in another module, become relocations.
+namespace fhc.gen
+
+// Registers with a fixed meaning in GHC's calling convention
+pub const BASE: u32 = 19
+pub const SP: u32 = 20
+pub const HP: u32 = 21
+pub const R1: u32 = 22
+pub const SPLIM: u32 = 28
+pub const ZERO: u32 = 31
+pub const CSP: u32 = 31
+
+// Condition codes
+pub const EQ: u32 = 0
+pub const NE: u32 = 1
+pub const HS: u32 = 2
+pub const LO: u32 = 3
+pub const MI: u32 = 4
+pub const HI: u32 = 8
+pub const LS: u32 = 9
+pub const GE: u32 = 10
+pub const LT: u32 = 11
+pub const GT: u32 = 12
+pub const LE: u32 = 13
+
+priv const UNPLACED: u32 = 0xFFFF_FFFF
+
+@derive(Copy, Eq)
+priv enum Fix {
+    /// `b`, `bl`: 26 bits
+    Branch
+    /// `b.cond`, `cbz`, `cbnz`: 19 bits
+    Cond
+    /// `adr`: 21 bits of bytes
+    Adr
+    /// `adr` of itself and then two `add` or `sub` instructions: 24 bits of bytes
+    FarAdr
+    /// The word is the distance in bytes from label `base` to the label.
+    Distance
+    /// The two words are that distance, sign-extended.
+    Distance64
+}
+
+@derive(Copy)
+priv struct Fixup { at: u32, label: u32, base: u32, kind: Fix }
+
+@derive(Copy, Eq)
+pub enum RelocKind { Branch26, Page21, PageOff12, GotPage21, GotPageOff12, Pointer }
+
+/// In `__text`, `at` counts 4-byte words; in `__data`, 8-byte words.
+@derive(Copy)
+pub struct Reloc { pub at: u32, pub symbol: u32, pub addend: u32, pub kind: RelocKind }
+
+@derive(Copy, Eq)
+pub enum Place {
+    /// Somewhere else; the linker finds it.
+    Undefined
+    /// At a label in `__text`.
+    Text { label: u32 }
+    /// At an 8-byte word of `__data`.
+    Data { word: u32 }
+}
+
+/// What follows a symbol's name: `_closure`, `_info` and so on.
+@derive(Copy, Eq)
+pub enum Suffix { None, Closure, Info, ConInfo, Slow }
+
+@derive(Copy)
+pub struct Symbol {
+    /// Index in the module's `symbols`, or in `RTS_NAMES` when `rts`.
+    pub name: u32
+    pub suffix: Suffix
+    pub rts: bool = false
+    /// Visible to other object files. A symbol that isn't has no name of its own.
+    pub external: bool = true
+    pub place: Place = .Undefined
+}
+
+pub struct Asm {
+    pub code: Vec<u32>
+    pub data: Vec<u64>
+    pub text_relocs: Vec<Reloc>
+    pub data_relocs: Vec<Reloc>
+    pub symbols: Vec<Symbol>
+    priv labels: Vec<u32>
+    priv fixups: Vec<Fixup>
+    /// Words of `__data` that hold the address of a label.
+    priv data_fixups: Vec<Fixup>
+    /// Conditional branches and `adr` only reach a megabyte. This makes them longer, and the reach
+    /// 128 MB for branches and 16 MB for addresses.
+    priv far: bool
+    /// Set when something could not reach its target.
+    pub too_far: bool
+}
+
+pub fn Asm.new(guess: u64, far: bool) -> Asm {
+    Asm {
+        code: Vec.with_capacity(guess)
+        data: Vec.with_capacity(guess / 16 + 16)
+        text_relocs: Vec.with_capacity(guess / 8 + 16)
+        data_relocs: Vec.with_capacity(guess / 16 + 16)
+        symbols: Vec.with_capacity(guess / 32 + 64)
+        labels: Vec.with_capacity(guess / 8 + 64)
+        fixups: Vec.with_capacity(guess / 8 + 64)
+        data_fixups: []
+        far
+        too_far: false
+    }
+}
+
+pub fn Asm.symbol(mut a: Asm, s: Symbol) -> u32 {
+    a.symbols.push(s)
+    (a.symbols.len() - 1).to_u32()
+}
+
+pub fn Asm.at(a: Asm) -> u32 { a.code.len().to_u32() }
+
+@inline
+pub fn Asm.word(mut a: Asm, w: u32) { a.code.push(w) }
+
+pub fn Asm.quad(mut a: Asm, q: u64) {
+    a.code.push(q.to_u32())
+    a.code.push((q >> 32).to_u32())
+}
+
+/// Pads code to a multiple of 8 bytes; info tables are read as 8-byte words.
+pub fn Asm.align8(mut a: Asm) {
+    if a.code.len() % 2 == 1 { a.code.push(0xD503_201F) }
+}
+
+// Labels
+
+pub fn Asm.label(mut a: Asm) -> u32 {
+    a.labels.push(UNPLACED)
+    (a.labels.len() - 1).to_u32()
+}
+
+pub fn Asm.place(mut a: Asm, label: u32) {
+    a.labels[label.to_u64()] = a.code.len().to_u32()
+}
+
+pub fn Asm.label_at(a: Asm, label: u32) -> u32 { a.labels[label.to_u64()] }
+
+pub fn Asm.is_placed(a: Asm, label: u32) -> bool { a.labels[label.to_u64()] != UNPLACED }
+
+priv fn Asm.fix(mut a: Asm, label: u32, kind: Fix) {
+    a.fixups.push(Fixup { at: a.code.len().to_u32(), label, base: 0, kind })
+}
+
+/// A 4-byte distance from `base` to `label`, for jump tables.
+pub fn Asm.distance(mut a: Asm, label: u32, base: u32) {
+    a.fixups.push(Fixup { at: a.code.len().to_u32(), label, base, kind: .Distance })
+    a.code.push(0)
+}
+
+/// An 8-byte distance from `base` to `label`, as info tables use.
+pub fn Asm.distance64(mut a: Asm, label: u32, base: u32) {
+    a.fixups.push(Fixup { at: a.code.len().to_u32(), label, base, kind: .Distance64 })
+    a.quad(0)
+}
+
+/// Bytes and a NUL, padded to whole words.
+pub fn Asm.text(mut a: Asm, bytes: [u8]) {
+    let word: u32 = 0
+    let n: u32 = 0
+    for b in bytes {
+        word |= b.to_u32() << (n % 4 * 8)
+        n += 1
+        if n % 4 == 0 {
+            a.code.push(word)
+            word = 0
+        }
+    }
+    a.code.push(word)
+}
+
+/// Fills in every reference to a label. Call it once, when all code is written.
+@overflow(wrap)
+pub fn Asm.resolve(mut a: Asm) {
+    for f in a.data_fixups { a.data[f.at.to_u64()] = a.labels[f.label.to_u64()].to_u64() * 4 }
+    for i in 0..a.fixups.len() {
+        let f = a.fixups[i]
+        let to = a.labels[f.label.to_u64()]
+        if to == UNPLACED {
+            a.too_far = true
+            continue
+        }
+        let at = f.at.to_u64()
+        let words = to - f.at
+        let signed = words.to_i32()
+        match f.kind {
+            .Branch => {
+                if signed >= 0x200_0000 || signed < -0x200_0000 { a.too_far = true }
+                a.code[at] |= words & 0x3FF_FFFF
+            }
+            .Cond => {
+                if signed >= 0x4_0000 || signed < -0x4_0000 { a.too_far = true }
+                a.code[at] |= (words & 0x7_FFFF) << 5
+            }
+            .Adr => {
+                if signed >= 0x4_0000 || signed < -0x4_0000 { a.too_far = true }
+                a.code[at] |= (words & 0x7_FFFF) << 5
+            }
+            .FarAdr => {
+                let bytes = (if signed < 0 { 0 - words } else { words }) * 4
+                if bytes >= 1 << 24 { a.too_far = true }
+                a.code[at + 1] |= (bytes & 0xFFF) << 10
+                a.code[at + 2] |= (bytes >> 12 & 0xFFF) << 10
+            }
+            .Distance => a.code[at] = (to - a.labels[f.base.to_u64()]) * 4
+            .Distance64 => {
+                let d = (to - a.labels[f.base.to_u64()]) * 4
+                a.code[at] = d
+                a.code[at + 1] = if d.to_i32() < 0 { 0xFFFF_FFFF } else { 0 }
+            }
+        }
+    }
+}
+
+// Relocations
+
+pub fn Asm.reloc(mut a: Asm, kind: RelocKind, symbol: u32, addend: u32) {
+    a.text_relocs.push(Reloc { at: a.code.len().to_u32(), symbol, addend, kind })
+}
+
+/// The most that can be added to the address of a symbol: relocations have room for 24 signed bits.
+pub const MOST_ADDEND: u32 = 1 << 23
+
+/// `rd` = the address of `symbol` + `addend`, where `symbol` is in this object file.
+pub fn Asm.address(mut a: Asm, rd: u32, symbol: u32, addend: u32) {
+    if addend >= MOST_ADDEND { a.too_far = true }
+    // Pointer tags don't change the page.
+    a.reloc(.Page21, symbol, if addend < 8 { 0 } else { addend })
+    a.word(0x9000_0000 | rd)
+    a.reloc(.PageOff12, symbol, addend)
+    a.add(rd, rd, 0)
+}
+
+/// `rd` = the address of `symbol`, which may be in another library.
+pub fn Asm.got_address(mut a: Asm, rd: u32, symbol: u32) {
+    a.reloc(.GotPage21, symbol, 0)
+    a.word(0x9000_0000 | rd)
+    a.reloc(.GotPageOff12, symbol, 0)
+    a.word(0xF940_0000 | rd << 5 | rd)
+}
+
+/// `b symbol`
+pub fn Asm.jump_symbol(mut a: Asm, symbol: u32) {
+    a.reloc(.Branch26, symbol, 0)
+    a.word(0x1400_0000)
+}
+
+/// `bl symbol`
+pub fn Asm.call_symbol(mut a: Asm, symbol: u32) {
+    a.reloc(.Branch26, symbol, 0)
+    a.word(0x9400_0000)
+}
+
+// Static data
+
+/// Makes a word of `__data` hold the address of `symbol` + `addend`.
+pub fn Asm.point(mut a: Asm, word: u32, symbol: u32, addend: u32) {
+    a.data_relocs.push(Reloc { at: word, symbol, addend: 0, kind: .Pointer })
+    a.data[word.to_u64()] = addend.to_u64()
+}
+
+/// Makes a word of `__data` hold the address of `label`. `text_start` is a symbol at the start of
+/// `__text`.
+pub fn Asm.point_to_label(mut a: Asm, word: u32, text_start: u32, label: u32) {
+    a.point(word, text_start, 0)
+    a.data_fixups.push(Fixup { at: word, label, base: 0, kind: .Distance64 })
+}
+
+// Branches
+
+pub fn Asm.jump(mut a: Asm, label: u32) {
+    a.fix(label, .Branch)
+    a.word(0x1400_0000)
+}
+
+pub fn Asm.call(mut a: Asm, label: u32) {
+    a.fix(label, .Branch)
+    a.word(0x9400_0000)
+}
+
+pub fn Asm.jump_if(mut a: Asm, cond: u32, label: u32) {
+    if a.far { a.jump_over(0x5400_0000 | cond ^ 1, label) } else {
+        a.fix(label, .Cond)
+        a.word(0x5400_0000 | cond)
+    }
+}
+
+pub fn Asm.jump_nonzero(mut a: Asm, rt: u32, label: u32) {
+    if a.far { a.jump_over(0xB400_0000 | rt, label) } else {
+        a.fix(label, .Cond)
+        a.word(0xB500_0000 | rt)
+    }
+}
+
+/// Jumps to `label` unless `skip`, a conditional branch, goes past that jump.
+priv fn Asm.jump_over(mut a: Asm, skip: u32, label: u32) {
+    a.word(skip | 2 << 5)
+    a.jump(label)
+}
+
+/// `rd` = the address of `label`.
+pub fn Asm.label_address(mut a: Asm, rd: u32, label: u32) {
+    a.fix(label, if a.far { .FarAdr } else { .Adr })
+    a.word(0x1000_0000 | rd)
+    if a.far {
+        let op: u32 = if a.is_placed(label) { 0xD100_0000 } else { 0x9100_0000 }
+        a.word(op | rd << 5 | rd)
+        a.word(op | 1 << 22 | rd << 5 | rd)
+    }
+}
+
+pub fn Asm.jump_reg(mut a: Asm, rn: u32) { a.word(0xD61F_0000 | rn << 5) }
+
+pub fn Asm.call_reg(mut a: Asm, rn: u32) { a.word(0xD63F_0000 | rn << 5) }
+
+pub fn Asm.ret(mut a: Asm) { a.word(0xD65F_03C0) }
+
+// Constants and moves
+
+pub fn Asm.mov(mut a: Asm, rd: u32, rm: u32) {
+    if rd != rm { a.word(0xAA00_03E0 | rm << 16 | rd) }
+}
+
+/// `rd` = any 64-bit constant, in one to four instructions.
+@overflow(wrap)
+pub fn Asm.constant(mut a: Asm, rd: u32, value: u64) {
+    let inverted = ~value
+    if inverted < 0x1_0000 {
+        a.word(0x9280_0000 | inverted.to_u32() << 5 | rd)
+        return
+    }
+    let zeros: u32 = 0
+    let ones: u32 = 0
+    for i in 0..4u32 {
+        let part = (value >> (i * 16)).to_u32() & 0xFFFF
+        if part == 0 { zeros += 1 }
+        if part == 0xFFFF { ones += 1 }
+    }
+    let first = true
+    let skip: u32 = if ones > zeros { 0xFFFF } else { 0 }
+    for i in 0..4u32 {
+        let part = (value >> (i * 16)).to_u32() & 0xFFFF
+        if part == skip { continue }
+        if first {
+            if skip == 0 { a.word(0xD280_0000 | i << 21 | part << 5 | rd) }
+            else { a.word(0x9280_0000 | i << 21 | (part ^ 0xFFFF) << 5 | rd) }
+            first = false
+        } else {
+            a.word(0xF280_0000 | i << 21 | part << 5 | rd)
+        }
+    }
+    if first { a.word(0xD280_0000 | rd) }
+}
+
+// Arithmetic. `add` and `sub` take any constant; the others take registers.
+
+pub fn Asm.add(mut a: Asm, rd: u32, rn: u32, imm: u32) {
+    if imm < 4096 {
+        a.word(0x9100_0000 | imm << 10 | rn << 5 | rd)
+    } else {
+        a.add_large(rd, rn, imm, 0x9100_0000)
+    }
+}
+
+pub fn Asm.sub(mut a: Asm, rd: u32, rn: u32, imm: u32) {
+    if imm < 4096 {
+        a.word(0xD100_0000 | imm << 10 | rn << 5 | rd)
+    } else {
+        a.add_large(rd, rn, imm, 0xD100_0000)
+    }
+}
+
+/// Two instructions reach 16 MB, more than a stack frame or allocation can be.
+priv fn Asm.add_large(mut a: Asm, rd: u32, rn: u32, imm: u32, op: u32) {
+    if imm >= 1 << 24 { a.too_far = true }
+    let low = imm & 0xFFF
+    a.word(op | 1 << 22 | (imm >> 12 & 0xFFF) << 10 | rn << 5 | rd)
+    if low != 0 { a.word(op | low << 10 | rd << 5 | rd) }
+}
+
+/// `rd = rn op rm` for the instructions that share this shape.
+@inline
+pub fn Asm.op3(mut a: Asm, op: u32, rd: u32, rn: u32, rm: u32) {
+    a.word(op | rm << 16 | rn << 5 | rd)
+}
+
+pub const ADD: u32 = 0x8B00_0000
+pub const SUB: u32 = 0xCB00_0000
+pub const AND: u32 = 0x8A00_0000
+pub const ORR: u32 = 0xAA00_0000
+pub const EOR: u32 = 0xCA00_0000
+pub const ORN: u32 = 0xAA20_0000
+pub const MUL: u32 = 0x9B00_7C00
+pub const SDIV: u32 = 0x9AC0_0C00
+pub const UDIV: u32 = 0x9AC0_0800
+pub const LSL: u32 = 0x9AC0_2000
+pub const LSR: u32 = 0x9AC0_2400
+pub const ASR: u32 = 0x9AC0_2800
+pub const FADD: u32 = 0x1E60_2800
+pub const FSUB: u32 = 0x1E60_3800
+pub const FMUL: u32 = 0x1E60_0800
+pub const FDIV: u32 = 0x1E60_1800
+/// Clears this bit of an instruction on doubles to get the one on floats.
+pub const DOUBLE: u32 = 0x0040_0000
+
+/// `rd = ra - rn * rm`
+pub fn Asm.msub(mut a: Asm, rd: u32, rn: u32, rm: u32, ra: u32) {
+    a.word(0x9B00_8000 | rm << 16 | ra << 10 | rn << 5 | rd)
+}
+
+pub fn Asm.compare(mut a: Asm, rn: u32, rm: u32) { a.word(0xEB00_001F | rm << 16 | rn << 5) }
+
+/// Compares with a constant, through `temp` when it doesn't fit the instruction. With a constant
+/// in the instruction, register 31 would be the C stack pointer instead of zero.
+@overflow(wrap)
+pub fn Asm.compare_constant(mut a: Asm, rn: u32, value: u64, temp: u32) {
+    if rn == ZERO {
+        a.constant(temp, value)
+        a.compare(rn, temp)
+    } else if value < 4096 {
+        a.word(0xF100_001F | value.to_u32() << 10 | rn << 5)
+    } else if 0 - value < 4096 {
+        a.word(0xB100_001F | (0 - value).to_u32() << 10 | rn << 5)
+    } else {
+        a.constant(temp, value)
+        a.compare(rn, temp)
+    }
+}
+
+/// `rd` = 1 if the condition holds, else 0.
+pub fn Asm.set_if(mut a: Asm, rd: u32, cond: u32) { a.word(0x9A9F_07E0 | (cond ^ 1) << 12 | rd) }
+
+/// `rd` = the pointer tag of `rn`.
+pub fn Asm.tag_of(mut a: Asm, rd: u32, rn: u32) { a.word(0x9240_0800 | rn << 5 | rd) }
+
+/// `rd` = `rn` without its pointer tag.
+pub fn Asm.untag(mut a: Asm, rd: u32, rn: u32) { a.word(0x927D_F000 | rn << 5 | rd) }
+
+/// Sets the flags for whether `rn` has a pointer tag.
+pub fn Asm.test_tag(mut a: Asm, rn: u32) { a.word(0xF240_081F | rn << 5) }
+
+/// `rd = rn << by`, 0 < by < 64
+pub fn Asm.shift_left(mut a: Asm, rd: u32, rn: u32, by: u32) {
+    a.word(0xD340_0000 | (64 - by) << 16 | (63 - by) << 10 | rn << 5 | rd)
+}
+
+/// `rd` = the low `bits` of `rn`, sign- or zero-extended.
+pub fn Asm.extend(mut a: Asm, rd: u32, rn: u32, bits: u32, signed: bool) {
+    let op: u32 = if signed { 0x9340_0000 } else { 0xD340_0000 }
+    a.word(op | (bits - 1) << 10 | rn << 5 | rd)
+}
+
+// Floating point. `d` registers are named by their number; `double` picks the width.
+
+pub fn Asm.fmov(mut a: Asm, rd: u32, rn: u32, double: bool) {
+    if rd != rn { a.word((if double { 0x1E60_4000 } else { 0x1E20_4000 }) | rn << 5 | rd) }
+}
+
+pub fn Asm.fmov_from_int(mut a: Asm, rd: u32, rn: u32, double: bool) {
+    a.word((if double { 0x9E67_0000 } else { 0x1E27_0000 }) | rn << 5 | rd)
+}
+
+pub fn Asm.fneg(mut a: Asm, rd: u32, rn: u32, double: bool) {
+    a.word((if double { 0x1E61_4000 } else { 0x1E21_4000 }) | rn << 5 | rd)
+}
+
+pub fn Asm.fcompare(mut a: Asm, rn: u32, rm: u32, double: bool) {
+    a.word((if double { 0x1E60_2000 } else { 0x1E20_2000 }) | rm << 16 | rn << 5)
+}
+
+pub fn Asm.int_to_float(mut a: Asm, rd: u32, rn: u32, double: bool) {
+    a.word((if double { 0x9E62_0000 } else { 0x9E22_0000 }) | rn << 5 | rd)
+}
+
+/// Truncates; out-of-range values become the nearest integer.
+pub fn Asm.float_to_int(mut a: Asm, rd: u32, rn: u32, double: bool) {
+    a.word((if double { 0x9E78_0000 } else { 0x9E38_0000 }) | rn << 5 | rd)
+}
+
+pub fn Asm.float_to_double(mut a: Asm, rd: u32, rn: u32) { a.word(0x1E22_C000 | rn << 5 | rd) }
+
+pub fn Asm.double_to_float(mut a: Asm, rd: u32, rn: u32) { a.word(0x1E62_4000 | rn << 5 | rd) }
+
+// Memory
+
+/// How a value is read from or written to memory: the instruction with a 9-bit byte offset, and
+/// log2 of the size, from which the scaled and indexed forms follow.
+@derive(Copy)
+pub struct Access { pub op: u32, pub shift: u32 }
+
+pub const LOAD: Access = Access { op: 0xF840_0000, shift: 3 }
+pub const STORE: Access = Access { op: 0xF800_0000, shift: 3 }
+pub const LOAD_U32: Access = Access { op: 0xB840_0000, shift: 2 }
+pub const LOAD_I32: Access = Access { op: 0xB880_0000, shift: 2 }
+pub const STORE_32: Access = Access { op: 0xB800_0000, shift: 2 }
+pub const LOAD_U16: Access = Access { op: 0x7840_0000, shift: 1 }
+pub const LOAD_I16: Access = Access { op: 0x7880_0000, shift: 1 }
+pub const STORE_16: Access = Access { op: 0x7800_0000, shift: 1 }
+pub const LOAD_U8: Access = Access { op: 0x3840_0000, shift: 0 }
+pub const LOAD_I8: Access = Access { op: 0x3880_0000, shift: 0 }
+pub const STORE_8: Access = Access { op: 0x3800_0000, shift: 0 }
+pub const LOAD_F64: Access = Access { op: 0xFC40_0000, shift: 3 }
+pub const STORE_F64: Access = Access { op: 0xFC00_0000, shift: 3 }
+pub const LOAD_F32: Access = Access { op: 0xBC40_0000, shift: 2 }
+pub const STORE_F32: Access = Access { op: 0xBC00_0000, shift: 2 }
+
+/// Reads or writes `rt` at `rn + off`. Far offsets go through x17.
+pub fn Asm.access(mut a: Asm, how: Access, rt: u32, rn: u32, off: i64) {
+    let size: i64 = 1i64 << how.shift.to_i64()
+    if off >= 0 && off % size == 0 && off / size < 4096 {
+        a.word(how.op | 0x0100_0000 | (off / size).to_u32() << 10 | rn << 5 | rt)
+    } else if off >= -256 && off < 256 {
+        a.word(how.op | (off.to_u32() & 0x1FF) << 12 | rn << 5 | rt)
+    } else {
+        if off >= 0 { a.add(17, rn, off.to_u32()) } else { a.sub(17, rn, (-off).to_u32()) }
+        a.word(how.op | 0x0100_0000 | 17 << 5 | rt)
+    }
+}
+
+/// Reads or writes `rt` at `rn + rm * size`.
+pub fn Asm.access_indexed(mut a: Asm, how: Access, rt: u32, rn: u32, rm: u32) {
+    let scaled: u32 = if how.shift == 0 { 0 } else { 1 << 12 }
+    a.word(how.op | 0x0020_6800 | scaled | rm << 16 | rn << 5 | rt)
+}
+
+pub fn Asm.load(mut a: Asm, rt: u32, rn: u32, off: i64) { a.access(LOAD, rt, rn, off) }
+
+pub fn Asm.store(mut a: Asm, rt: u32, rn: u32, off: i64) { a.access(STORE, rt, rn, off) }
+
+/// Stores two registers at `rn + off`; `off` must be a multiple of 8 from -512 to 504.
+pub fn Asm.store_pair(mut a: Asm, rt: u32, rt2: u32, rn: u32, off: i64) {
+    a.word(0xA900_0000 | ((off / 8).to_u32() & 0x7F) << 15 | rt2 << 10 | rn << 5 | rt)
+}
+
+/// Loads a word that other threads may be writing, with everything written before it visible.
+pub fn Asm.load_acquire(mut a: Asm, rt: u32, rn: u32) { a.word(0xC8DF_FC00 | rn << 5 | rt) }
+
+test "constants take few instructions" {
+    let a = Asm.new(16, false)
+    a.constant(0, 0)
+    a.constant(0, 0xFFFF_FFFF_FFFF_FFFF)
+    a.constant(0, 0x1_0000)
+    assert a.code.len() == 3
+    a.constant(0, 0xFFFF_FFFF_FFFE_1234)
+    assert a.code.len() == 5
+}
+
+test "far branches and addresses" {
+    let a = Asm.new(16, true)
+    let back = a.label()
+    let ahead = a.label()
+    a.place(back)
+    a.jump_if(EQ, ahead)
+    a.label_address(5, back)
+    a.label_address(6, ahead)
+    for _i in 0..0x5_0000 { a.word(0) }
+    a.place(ahead)
+    a.resolve()
+    assert !a.too_far
+    // b.ne +8; b ahead; adr x5, .; sub x5, x5, #8; sub x5, x5, #0, lsl #12
+    assert a.code[0] == 0x5400_0041 && a.code[1] == 0x1405_0007
+    assert a.code[2] == 0x1000_0005 && a.code[3] == 0xD100_20A5 && a.code[4] == 0xD140_00A5
+    // adr x6, .; add x6, x6, #12; add x6, x6, #320, lsl #12
+    assert a.code[6] == 0x9100_30C6 && a.code[7] == 0x9145_00C6
+}
+
+test "branches reach their labels" {
+    let a = Asm.new(16, false)
+    let l = a.label()
+    a.jump(l)
+    a.jump_nonzero(3, l)
+    a.place(l)
+    a.jump(l)
+    a.resolve()
+    assert a.code[0] == 0x1400_0002
+    assert a.code[1] == 0xB500_0023
+    assert a.code[2] == 0x1400_0000
+    assert !a.too_far
+}

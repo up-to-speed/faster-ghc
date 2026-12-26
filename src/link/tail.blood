@@ -1,0 +1,259 @@
+namespace fhc.link
+
+/// What follows the segments in the file.
+struct Tail {
+    /// For the loader: which places need an address, and from where.
+    fixups: Vec<u8>
+    /// For the loader: what the program exports.
+    tree: Vec<u8>
+    /// For debuggers: local symbols, exported ones, and those from libraries.
+    symbols: Vec<u8>
+    locals: u64
+    exported: u64
+    imported: u64
+    /// Which symbols the stubs and slots stand for.
+    indirect: Vec<u8>
+    /// The symbols' names.
+    strings: Vec<u8>
+}
+
+fn Tail.empty() -> Tail { Tail { fixups: [], tree: [], symbols: [], locals: 0, exported: 0, imported: 0, indirect: [], strings: [] } }
+
+fn Tail.size(t: Tail) -> u64 { t.fixups.len() + t.tree.len() + t.symbols.len() + t.indirect.len() + round_up(t.strings.len(), 16) }
+
+/// Writes everything behind the segments, which end at `from`.
+fn Tail.write(t: Tail, mut file: Vec<u8>, from: u64) {
+    let at = from
+    for part in [t.fixups.view_of(), t.tree.view_of(), t.symbols.view_of(), t.indirect.view_of(), t.strings.view_of()] {
+        file.copy_from_slice(at, part, 0, part.len)
+        at += part.len
+    }
+}
+
+/// Everything but the first pointers of pages, for which `finish` leaves room.
+fn Program.tail(p: Program) -> Tail {
+    let e = exported(p.objects)
+    let t = Tail.empty()
+    t.tree = e.tree(p.objects)
+    while t.tree.len() % 8 != 0 { t.tree.push(0) }
+    p.list_symbols(e, mut t)
+    p.list_fixups(mut t)
+    t
+}
+
+priv fn Program.list_symbols(p: Program, e: Exported, mut t: Tail) {
+    // Sections count from 1, without those that are empty.
+    let numbers: Vec<u8> = []
+    let number: u8 = 0
+    for x in p.layout.parts {
+        if x.size > 0 { number += 1 }
+        numbers.push(number)
+    }
+    t.strings.push_bytes(std.bytes.of_str(" \0"))
+    for o in p.objects {
+        for s in o.symbols {
+            if !(s.kind is .Local | .Hidden) { continue }
+            let name = o.bytes.view_of()[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()]
+            let part = o.sections[s.section.to_u64() - 1].part
+            // Labels that only assemblers and linkers use.
+            if name.len == 0 || name[0] == 'l' || name[0] == 'L' || part == SKIPPED { continue }
+            t.add_symbol(name, if s.kind is .Hidden { 0x1e } else { 0x0e }, numbers[part], 0, o.address(s))
+            t.locals += 1
+        }
+    }
+    for x in e.symbols {
+        let o = p.objects[x >> 32]
+        let s = o.symbols[x & 0xffff_ffff]
+        let part = if s.kind is .Common { ZEROS } else { o.sections[s.section.to_u64() - 1].part }
+        t.add_symbol(o.name(x & 0xffff_ffff), 0x0f, if part == SKIPPED { 1 } else { numbers[part] }, if part == SKIPPED { 0x10 } else { 0 }, o.address(s))
+        t.exported += 1
+    }
+    let first = t.locals + t.exported
+    for x in p.origins.imports {
+        t.add_symbol(p.objects[x.object].name(x.symbol), 0x01, 0, (x.library << 8).to_u16(), 0)
+        t.imported += 1
+    }
+    for list in [p.origins.stubs.view_of(), p.origins.slots.view_of()] { for i in list { t.indirect.push_u32_le((first + i).to_u32()) } }
+    while t.indirect.len() % 8 != 0 { t.indirect.push(0) }
+}
+
+priv fn Tail.add_symbol(mut t: Tail, name: [u8], kind: u8, section: u8, more: u16, address: u64) {
+    t.symbols.push_u32_le(t.strings.len().to_u32())
+    t.symbols.push(kind)
+    t.symbols.push(section)
+    t.symbols.push_u16_le(more)
+    t.symbols.push_u64_le(address)
+    t.strings.push_bytes(name)
+    t.strings.push(0)
+}
+
+/// How many segments there are in all, and which number a segment with pointers has.
+fn Layout.segment_count(l: Layout) -> u64 {
+    let n: u64 = 2
+    for s in l.segments { if s.size > 0 { n += 1 } }
+    n
+}
+
+/// Where the list of a segment's pages starts in `Tail.fixups`.
+priv fn Layout.pages_at(l: Layout, segment: u64) -> u64 {
+    let at = round_up(32 + 4 + 4 * l.segment_count(), 8)
+    if segment == 2 { at += pages_size(l.segments[1]) }
+    at
+}
+
+priv fn pages_size(x: Extent) -> u64 { if x.size == 0 { 0 } else { round_up(22 + 2 * (x.filled / PAGE), 8) } }
+
+priv fn Program.list_fixups(p: Program, mut t: Tail) {
+    let l = p.layout
+    let b = std.bytes.Bytes.new()
+    let g = p.origins
+    // The list of imports has two forms. Only the second can say how far behind a symbol a place is.
+    let form: u32 = if g.far.is_empty() && g.bundle == 0 { 1 } else { 2 }
+    let count = g.imports.len() + g.far.len()
+    let imports = l.pages_at(2) + pages_size(l.segments[2])
+    let names = imports + 4 * form.to_u64() * count
+    for w in [0u32, 32, imports.to_u32(), names.to_u32(), count.to_u32(), form, 0, 0] { b.push_u32_le(w) }
+    // For each segment where its pages are listed: not for the zero page, the code and this one.
+    b.push_u32_le(l.segment_count().to_u32())
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    for i in 1..3 { if l.segments[i].size > 0 { b.push_u32_le((l.pages_at(i) - 32).to_u32()) } }
+    b.push_u32_le(0)
+    b.resize(l.pages_at(1), 0)
+    for i in 1..3 {
+        let s = l.segments[i]
+        if s.size == 0 { continue }
+        b.push_u32_le((22 + 2 * (s.filled / PAGE)).to_u32())
+        b.push_u16_le(PAGE.to_u16())
+        // Pointers count from the program's beginning.
+        b.push_u16_le(6)
+        b.push_u64_le(s.address - BASE)
+        b.push_u32_le(0)
+        b.push_u16_le((s.filled / PAGE).to_u16())
+        for _ in 0..s.filled / PAGE { b.push_u16_le(0xffff) }
+        b.resize(round_up(b.len(), 8), 0)
+    }
+    // What comes from a bundle has the name that the bundle exports, the first in the list.
+    let named = std.bytes.Bytes.new()
+    named.push_byte(0)
+    if g.bundle != 0 { named.push_str("$ANCHOR\0") }
+    let entries: Vec<u32> = []
+    for x in g.imports {
+        if x.library == g.bundle { entries.push((x.library | 1 << 9).to_u32()) } else {
+            entries.push((x.library | named.len() << 9).to_u32())
+            named.push_bytes(p.objects[x.object].name(x.symbol))
+            named.push_byte(0)
+        }
+    }
+    for i in 0..entries.len() {
+        b.push_u32_le(entries[i])
+        if form == 2 { b.push_u32_le(g.imports[i].place.to_u32()) }
+    }
+    for x in g.far {
+        b.push_u32_le(entries[x >> 32])
+        b.push_u32_le((g.imports[x >> 32].place + (x & 0xffff_ffff)).to_u32())
+    }
+    b.push_bytes(named.view_of())
+    b.resize(round_up(b.len(), 8), 0)
+    t.fixups = b.into_vec()
+}
+
+/// Says where the first pointer of each page is.
+fn Tail.finish(mut t: Tail, p: Program, pages: Vec<u64>) {
+    let l = p.layout
+    for at in pages {
+        let i: u64 = if at >= l.segments[2].at && l.segments[2].filled > 0 { 2 } else { 1 }
+        let within = at - l.segments[i].at
+        t.fixups.put_u16_le(l.pages_at(i) + 22 + 2 * (within / PAGE), (within % PAGE).to_u16())
+    }
+}
+
+/// The file's header, which tells the system what is where. `signature` is the size of the signature at the end.
+fn commands(l: Layout, shelf: Shelf, g: Origins, paths: Vec<str>, t: Tail, start: u64, signature: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let count: u32 = 0
+    // A number that stands for this program, for debuggers. `sign` fills it in.
+    for w in [0x1bu32, 24, 0, 0, 0, 0] { b.push_u32_le(w) }
+    count += 1
+    // Nothing is at the first 4 GB of addresses, so that a wrong pointer is noticed.
+    segment(mut b, "__PAGEZERO", Extent { address: 0, size: BASE, at: 0, filled: 0, align: 0 }, 0, 0, 0)
+    count += 1
+    let stubs: u32 = 0
+    for i in 0..3 {
+        let s = l.segments[i]
+        if s.size == 0 { continue }
+        let sections: u32 = 0
+        for k in SEGMENT_PARTS[i]..SEGMENT_PARTS[i + 1] { if l.parts[k].size > 0 { sections += 1 } }
+        segment(mut b, SEGMENT_NAMES[i], s, sections, if i == 0 { 5 } else { 3 }, if i == 1 { 0x10 } else { 0 })
+        count += 1
+        for k in SEGMENT_PARTS[i]..SEGMENT_PARTS[i + 1] {
+            let x = l.parts[k]
+            if x.size == 0 { continue }
+            name16(mut b, PART_NAMES[k])
+            name16(mut b, SEGMENT_NAMES[i])
+            b.push_u64_le(x.address)
+            b.push_u64_le(x.size)
+            for w in [x.at.to_u32(), x.align.to_u32(), 0, 0, PART_FLAGS[k]] { b.push_u32_le(w) }
+            // Where in the list of indirect symbols its own start, and the size of a stub.
+            b.push_u32_le(if k == SLOTS { g.stubs.len().to_u32() } else { 0 })
+            b.push_u32_le(if k == STUBS { STUB_SIZE.to_u32() } else { 0 })
+            b.push_u32_le(0)
+        }
+    }
+    let last = l.segments[2]
+    segment(mut b, "__LINKEDIT", Extent { address: last.address + last.size, size: round_up(t.size() + signature, PAGE), at: l.size, filled: t.size() + signature, align: 0 }, 0, 1, 0)
+    count += 1
+    let at = l.size
+    for (kind, part) in [(0x8000_0034u32, t.fixups.len()), (0x8000_0033, t.tree.len())] {
+        for w in [kind, 16, at.to_u32(), part.to_u32()] { b.push_u32_le(w) }
+        at += part
+        count += 1
+    }
+    let indirect = at + t.symbols.len()
+    let strings = indirect + t.indirect.len()
+    for w in [0x02u32, 24, at.to_u32(), (t.symbols.len() / 16).to_u32(), strings.to_u32(), t.strings.len().to_u32()] { b.push_u32_le(w) }
+    let first = t.locals + t.exported
+    for w in [0x0bu32, 80, 0, t.locals.to_u32(), t.locals.to_u32(), t.exported.to_u32(), first.to_u32(), t.imported.to_u32(), 0, 0, 0, 0, 0, 0, indirect.to_u32(), (g.stubs.len() + g.slots.len()).to_u32(), 0, 0, 0, 0] { b.push_u32_le(w) }
+    count += 2 + name_command(mut b, 0x0e, [], "/usr/lib/dyld")
+    // The system it is for, macOS 14; no source version; where it starts.
+    for w in [0x32u32, 24, 1, 0x000e_0000, 0x000e_0000, 0, 0x2a, 16, 0, 0, 0x8000_0028, 24] { b.push_u32_le(w) }
+    b.push_u64_le(start)
+    b.push_u64_le(0)
+    count += 3
+    for i in g.libraries {
+        let x = shelf.libraries[i]
+        count += name_command(mut b, 0x0c, [2, x.version.to_u32(), x.compatible.to_u32()], x.install)
+    }
+    for d in paths { count += name_command(mut b, 0x8000_001c, [], d) }
+    for w in [0x1du32, 16, (l.size + t.size()).to_u32(), signature.to_u32()] { b.push_u32_le(w) }
+    count += 1
+    let out = std.bytes.Bytes.new()
+    // For ARM64, a program, whose names say which library they are from, and which can be anywhere in memory.
+    for w in [0xfeed_facfu32, 0x0100_000c, 0, 2, count, b.len().to_u32(), 0x20_0085, 0] { out.push_u32_le(w) }
+    out.push_bytes(b.view_of())
+    out.into_vec()
+}
+
+priv fn segment(mut b: std.bytes.Bytes, name: str, x: Extent, sections: u32, rights: u32, flags: u32) {
+    b.push_u32_le(0x19)
+    b.push_u32_le(72 + 80 * sections)
+    name16(mut b, name)
+    for n in [x.address, x.size, x.at, x.filled] { b.push_u64_le(n) }
+    for w in [rights, rights, sections, flags] { b.push_u32_le(w) }
+}
+
+priv fn name16(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(name)
+    b.resize(b.len() + 16 - name.len(), 0)
+}
+
+/// A command that ends in a text, padded with zeros. `more` stands between the text's place and the text.
+priv fn name_command(mut b: std.bytes.Bytes, kind: u32, more: Vec<u32>, name: str) -> u32 {
+    let size = round_up(12 + 4 * more.len() + name.len() + 1, 8)
+    let end = b.len() + size
+    for w in [kind, size.to_u32(), 12 + 4 * more.len().to_u32()] { b.push_u32_le(w) }
+    for w in more { b.push_u32_le(w) }
+    b.push_str(name)
+    b.resize(end, 0)
+    1
+}

@@ -1,0 +1,293 @@
+namespace fhc.link
+
+/// An object file.
+struct Object {
+    path: str
+    bytes: Vec<u8>
+    /// In the file's order. Symbols count them from 1.
+    sections: Vec<Section>
+    symbols: Vec<Symbol>
+    /// The symbols that a program exports, sorted by name.
+    exports: Vec<u32>
+    /// How many bytes of its name each of these shares with the one before it.
+    shared: Vec<u32>
+    hidden: Vec<u32>
+    needed: Vec<u32>
+    /// Pointers to places that are not right at a symbol: the symbol, and how far behind it.
+    far: Vec<(u32, u64)>
+    /// Why the file can't be linked, or nothing.
+    trouble: str
+}
+
+/// A piece of an object file that stays in one piece.
+struct Section {
+    /// The section of the program it goes to: `TEXT` and the others in `layout.blood`.
+    part: u64
+    /// Its address in the object file.
+    from: u64
+    size: u64
+    /// Where its bytes are in the file.
+    at: u64
+    align: u64
+    /// Where its relocations are in the file, how many, and whether the last ones come first.
+    relocations: u64
+    count: u64
+    falling: bool
+    /// Its address in the program.
+    to: u64
+}
+
+struct Symbol {
+    kind: Kind
+    /// How instructions use it: `CALLED`, `LOADED` and `DIRECT`.
+    uses: u8
+    /// Which section it is in, from 1. For `Common` its alignment, as a power of two.
+    section: u16
+    /// Where its name is in the file.
+    name: u32
+    len: u32
+    hash: u64
+    /// Its address in the object file. For `Common` its size, and once the program is laid out its address there.
+    value: u64
+}
+
+@derive(Copy, std.Eq)
+enum Kind {
+    /// For debuggers only.
+    None
+    /// Known in this file only.
+    Local
+    /// Known to the other object files, but not exported by the program.
+    Hidden
+    Global
+    /// A C variable without a value.
+    Common
+    /// Defined elsewhere.
+    Needed
+}
+
+/// Called or jumped to, so an import needs a stub.
+const CALLED: u8 = 1
+/// Its address is read from a slot.
+const LOADED: u8 = 2
+/// Its address is computed, which works only within the program.
+const DIRECT: u8 = 4
+
+const RELOC_POINTER: u32 = 0
+const RELOC_MINUS: u32 = 1
+const RELOC_CALL: u32 = 2
+const RELOC_PAGE: u32 = 3
+const RELOC_OFFSET: u32 = 4
+const RELOC_SLOT_PAGE: u32 = 5
+const RELOC_SLOT_OFFSET: u32 = 6
+const RELOC_ADDEND: u32 = 10
+
+/// How far behind a library's symbol a pointer can point without an entry of its own in the loader's list.
+const NEAR: u64 = 255
+
+/// The largest section and C variable, so that sums stay in range.
+const LARGEST: u64 = 0xffff_ffff
+
+/// One relocation: how to finish an instruction or a word when addresses are known.
+@derive(Copy)
+struct Relocation { at: u64, symbol: u64, kind: u32, len: u32, external: bool }
+
+@inline
+fn relocation(b: [u8], at: u64) -> Relocation {
+    let w = std.bytes.load_u32_le(b, at + 4)
+    Relocation { at: std.bytes.load_u32_le(b, at).to_u64(), symbol: (w & 0xff_ffff).to_u64(), kind: w >> 28, len: w >> 25 & 3, external: (w >> 27 & 1) == 1 }
+}
+
+@inline
+fn word(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+fn Object.open(path: str) -> Object needs { std.sys.Fs } {
+    read_object(path) catch { Unfit { why } => Object { path: path.clone(), bytes: [], sections: [], symbols: [], exports: [], shared: [], hidden: [], needed: [], far: [], trouble: "$path: $why" } }
+}
+
+fn Object.name(o: Object, symbol: u64) -> [u8] {
+    let s = o.symbols[symbol]
+    o.bytes.view_of()[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()]
+}
+
+priv fn read_object(path: str) -> Object needs { std.sys.Fs } fails { Unfit } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail Unfit { why: "it can't be read" } }
+    let sections: Vec<Section> = []
+    let symbols: Vec<Symbol> = []
+    let b = bytes.view_of()
+    if b.len() < 32 || word(b, 0) != 0xfeed_facf || word(b, 4) != 0x0100_000c || word(b, 12) != 1 { fail Unfit { why: "it isn't an object file for this machine" } }
+    let end = 32 + word(b, 20)
+    if end > b.len() { fail Unfit { why: "it is cut off" } }
+    loop (i: u64 = 0, at: u64 = 32) {
+        if i == word(b, 16) { break }
+        if at + 8 > end || word(b, at + 4) < 8 || at + word(b, at + 4) > end { fail Unfit { why: "its header is damaged" } }
+        match word(b, at) {
+            0x19 => {
+                if word(b, at + 4) < 72 || word(b, at + 4) < 72 + 80 * word(b, at + 64) { fail Unfit { why: "its header is damaged" } }
+                for k in 0..word(b, at + 64) { sections.push(read_section(b, at + 72 + 80 * k)?) }
+            }
+            0x02 => {
+                if word(b, at + 4) < 24 { fail Unfit { why: "its header is damaged" } }
+                symbols = read_symbols(b, word(b, at + 8), word(b, at + 12), word(b, at + 16), word(b, at + 20))?
+            }
+            // Version, sorted symbols, code and data, hints.
+            0x32 | 0x24 | 0x0b | 0x29 | 0x2e => {},
+            other => fail Unfit { why: "it has load command $other" },
+        }
+        continue(i + 1, at + word(b, at + 4))
+    }
+    for s in sections { if s.part != SKIPPED { sort_relocations(mut bytes, s) } }
+    let b = bytes.view_of()
+    let far: Vec<(u32, u64)> = []
+    for s in mut sections { if s.part != SKIPPED { check(b, mut s, mut symbols, mut far)? } }
+    let exports: Vec<u32> = []
+    let hidden: Vec<u32> = []
+    let needed: Vec<u32> = []
+    for i in 0..symbols.len() {
+        let s = symbols[i]
+        if s.kind is .Local | .Hidden | .Global {
+            if s.section == 0 || s.section.to_u64() > sections.len() { fail Unfit { why: "a symbol is in no section" } }
+            let x = sections[s.section.to_u64() - 1]
+            if s.value < x.from || s.value - x.from > x.size { fail Unfit { why: "a symbol is outside its section" } }
+        }
+        match s.kind {
+            .Global | .Common => exports.push(i.to_u32())
+            .Hidden => hidden.push(i.to_u32())
+            .Needed => needed.push(i.to_u32())
+            _ => {}
+        }
+    }
+    exports.sort_by({ x, y => std.bytes.cmp(name_in(b, symbols[x.to_u64()]), name_in(b, symbols[y.to_u64()])) })
+    let shared: Vec<u32> = Vec.with_capacity(exports.len())
+    for i in 0..exports.len() {
+        shared.push(if i == 0 { 0 } else { std.bytes.common_prefix_len(name_in(b, symbols[exports[i - 1].to_u64()]), name_in(b, symbols[exports[i].to_u64()])).to_u32() })
+    }
+    Object { path: path.clone(), bytes: move bytes, sections: move sections, symbols: move symbols, exports: move exports, shared: move shared, hidden: move hidden, needed: move needed, far: move far, trouble: "" }
+}
+
+priv fn name_in(b: [u8], s: Symbol) -> [u8] { b[s.name.to_u64()..s.name.to_u64() + s.len.to_u64()] }
+
+priv fn read_section(b: [u8], at: u64) -> Section fails { Unfit } {
+    let name = std.text.from_utf8_lossy(b[at..std.bytes.find_byte(b, at, at + 16, 0)])
+    let segment = std.text.from_utf8_lossy(b[at + 16..std.bytes.find_byte(b, at + 16, at + 32, 0)])
+    let size = std.bytes.load_u64_le(b, at + 40)
+    let part = match "$segment,$name" {
+        // The second has the functions that C runs before `main`.
+        "__TEXT,__text" | "__TEXT,__StaticInit" => TEXT,
+        "__TEXT,__const" | "__TEXT,__literal4" | "__TEXT,__literal8" | "__TEXT,__literal16" => CONST,
+        "__TEXT,__cstring" => STRINGS,
+        "__DATA,__const" => DATA_CONST,
+        "__DATA,__mod_init_func" => STARTERS,
+        "__DATA,__data" => DATA,
+        "__DATA,__bss" | "__DATA,__common" => ZEROS,
+        // How to unwind C's stack, which only C++ does.
+        "__LD,__compact_unwind" | "__TEXT,__eh_frame" => SKIPPED,
+        // Debuggers look for this through a list in the program that only `ld` writes.
+        _ => fail Unfit { why: if segment == "__DWARF" { "it has information for debuggers" } else { "it has a section $segment,$name" } },
+    }
+    let s = Section { part, from: std.bytes.load_u64_le(b, at + 32), size, at: word(b, at + 48), align: word(b, at + 52), relocations: word(b, at + 56), count: word(b, at + 60), falling: false, to: 0 }
+    if size > LARGEST { fail Unfit { why: "a section is too large" } }
+    if part != ZEROS && s.at + size > b.len() || s.relocations + 8 * s.count > b.len() { fail Unfit { why: "it is cut off" } }
+    if s.align > 14 { fail Unfit { why: "a section has too large an alignment" } }
+    s
+}
+
+priv fn read_symbols(b: [u8], at: u64, count: u64, names: u64, size: u64) -> Vec<Symbol> fails { Unfit } {
+    if at + 16 * count > b.len() || names + size > b.len() { fail Unfit { why: "it is cut off" } }
+    let out: Vec<Symbol> = Vec.with_capacity(count)
+    for i in 0..count {
+        let e = at + 16 * i
+        let kind = b[e + 4]
+        let more = std.bytes.load_u16_le(b, e + 6).to_u64()
+        let value = std.bytes.load_u64_le(b, e + 8)
+        let name = names + std.num.min(word(b, e), size)
+        let s = Symbol { kind: .None, uses: 0, section: 0, name: name.to_u32(), len: (std.bytes.find_byte(b, name, names + size, 0) - name).to_u32(), hash: 0, value }
+        let external = (kind & 1) == 1
+        if (kind & 0xe0) == 0 {
+            match kind & 0x0e {
+                0x0e => {
+                    if (more & 0x80) != 0 { fail Unfit { why: "it has a weak symbol" } }
+                    s.kind = if !external { .Local } else if (kind & 0x10) != 0 { .Hidden } else { .Global }
+                    s.section = b[e + 5].to_u16()
+                }
+                0x00 => {
+                    if (more & 0x40) != 0 { fail Unfit { why: "it has a weak reference" } }
+                    s.kind = if value == 0 { .Needed } else { .Common }
+                    if value != 0 { s.section = (more >> 8 & 15).to_u16() }
+                }
+                _ => fail Unfit { why: "it has a symbol of an unusual kind" },
+            }
+        }
+        if s.kind is .Common && value > LARGEST { fail Unfit { why: "a C variable is too large" } }
+        if external {
+            if s.len == 0 { fail Unfit { why: "a symbol has no name" } }
+            s.hash = std.hash.xxh64(name_in(b, s), 0)
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Sorts a section's relocations by place unless they rise or fall already. `ld -r`, which GHC uses for modules with
+/// some C code of their own, sorts them only within each symbol.
+priv fn sort_relocations(mut bytes: Vec<u8>, s: Section) {
+    if s.count < 2 { return }
+    let end = s.relocations + 8 * s.count
+    let b = bytes.view_of()
+    let falling = word(b, s.relocations) > word(b, end - 8)
+    let last = word(b, s.relocations)
+    let sorted = true
+    loop (at: u64 = s.relocations + 8) {
+        if at == end { break }
+        let place = word(b, at)
+        if if falling { place > last } else { place < last } {
+            sorted = false
+            break
+        }
+        last = place
+        continue(at + 8)
+    }
+    if sorted { return }
+    // Those at the same place belong together and stay as they are.
+    let order = Vec.from_fn(s.count, { i => word(b, s.relocations + 8 * i) << 32 | i })
+    order.sort()
+    let words = [ std.bytes.load_u64_le(b, s.relocations + 8 * (x & 0xffff_ffff)) for x in order ]
+    for i in 0..words.len() { std.bytes.store_u64_le_slice(mut bytes[..], s.relocations + 8 * i, words[i]) }
+}
+
+/// Looks at a section's relocations: whether all are of a known kind, and how they use symbols.
+priv fn check(b: [u8], mut s: Section, mut symbols: Vec<Symbol>, mut far: Vec<(u32, u64)>) fails { Unfit } {
+    if s.count == 0 { return }
+    let fixed = s.part < DATA_CONST
+    s.falling = relocation(b, s.relocations).at > relocation(b, s.relocations + 8 * (s.count - 1)).at
+    let last = relocation(b, s.relocations).at
+    let minus = false
+    for i in 0..s.count {
+        let r = relocation(b, s.relocations + 8 * i)
+        if (if s.falling { r.at > last } else { r.at < last }) { fail Unfit { why: "its relocations are in no order" } }
+        last = r.at
+        if r.at + (1u64 << r.len) > s.size { fail Unfit { why: "a relocation is outside its section" } }
+        if r.kind != RELOC_ADDEND && (if r.external { r.symbol >= symbols.len() } else { r.kind != RELOC_POINTER || r.len != 3 }) { fail Unfit { why: "a relocation names no symbol" } }
+        let use_: u8 = match r.kind {
+            RELOC_POINTER => {
+                if minus {
+                    if r.len < 2 || s.align < r.len.to_u64() || r.at % (1u64 << r.len) != 0 { fail Unfit { why: "it has a distance where none can be" } }
+                    DIRECT
+                } else {
+                    if r.len != 3 || fixed || s.align < 3 || r.at % 8 != 0 { fail Unfit { why: "it has an address where none can be" } }
+                    let distance = std.bytes.load_u64_le(b, s.at + r.at)
+                    if r.external && distance > NEAR { far.push((r.symbol.to_u32(), distance)) }
+                    0
+                }
+            }
+            RELOC_MINUS => DIRECT,
+            RELOC_CALL => CALLED,
+            RELOC_PAGE | RELOC_OFFSET => DIRECT,
+            RELOC_SLOT_PAGE | RELOC_SLOT_OFFSET => LOADED,
+            RELOC_ADDEND => 0,
+            other => fail Unfit { why: "it has a relocation of kind $other" },
+        }
+        minus = r.kind == RELOC_MINUS
+        if r.external && use_ != 0 { symbols[r.symbol].uses = symbols[r.symbol].uses | use_ }
+    }
+}

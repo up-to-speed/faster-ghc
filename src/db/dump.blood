@@ -1,0 +1,305 @@
+/// Developer tools for interface files.
+namespace fhc.dbdump
+
+const USAGE: str = "usage: dbdump index RAW OUT     add the lookup tables to the exporter's output
+       dbdump text DB OUT       write a line of text for everything in the file
+       dbdump info DB NAME..    print declarations; a name may have its module in front: Data.Map.insert
+       dbdump check DB          check that the lookup tables find everything
+       dbdump time DB           measure opening the file and looking things up
+       dbdump symbols DB OUT    write the object code name and calling convention of everything"
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, fhc.limit.Kernel } {
+        fhc.limit.memory(8)
+        let args = std.os.args()
+        let command = if args.len() > 0 { args[0].clone() } else { "" }
+        if command == "index" && args.len() == 3 {
+            let raw = std.sys.Fs.read(args[1])?
+            let out = fhc.db.build_index(fhc.db.Iface { bytes: raw.view_of() }, true)
+            std.sys.Fs.write_atomic(args[2], out)?
+        } else if command == "text" && args.len() == 3 {
+            let bytes = std.sys.Fs.read(args[1])?
+            std.sys.Fs.write_atomic(args[2], fhc.db.canonical_text(fhc.db.Iface { bytes: bytes.view_of() }))?
+        } else if command == "symbols" && args.len() == 3 {
+            let bytes = std.sys.Fs.read(args[1])?
+            std.sys.Fs.write_atomic(args[2], symbols(fhc.db.Iface { bytes: bytes.view_of() }))?
+        } else if command == "time" && args.len() == 2 {
+            let start = std.sys.Clock.now()
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+            defer { try { std.ReadMap.close(move map)? } catch { std.os.Errno { .. } => {} } }
+            let f = fhc.db.Iface { bytes: map.view_of() }
+            if !f.is_valid() {
+                std.sys.Stdio.eprintln("${args[1]} is not an interface file")
+                return 1
+            }
+            let opened = std.sys.Clock.now()
+            std.sys.Stdio.eprintln("open: ${(opened - start) / 1000} us")
+            measure(f)
+        } else if command == "check" && args.len() == 2 {
+            let bytes = std.sys.Fs.read(args[1])?
+            let wrong = check(fhc.db.Iface { bytes: bytes.view_of() })
+            std.sys.Stdio.eprintln(if wrong == 0 { "the lookup tables find everything" } else { "$wrong lookups failed" })
+            if wrong != 0 { return 1 }
+        } else if command == "info" && args.len() >= 3 {
+            let bytes = std.sys.Fs.read(args[1])?
+            let f = fhc.db.Iface { bytes: bytes.view_of() }
+            let p = fhc.db.Pretty.new()
+            for k in 2..args.len() { info(f, args[k], mut p) }
+            std.sys.Stdio.write_out(p.out)?
+        } else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        0
+    }
+}
+
+/// `id SYMBOL FLAVOUR REP REPS` for functions and `con SYMBOL TAG FLAGS REPS` for constructors that
+/// make objects, where REPS has one code per argument or per stored field.
+priv fn symbols(f: fhc.db.Iface) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 << 24)
+    for i in 1..f.count(fhc.db.ENTS) {
+        let e = f.ent(i)
+        if e.kind == fhc.db.ENT_ID {
+            let r = f.id(e.detail)
+            out.push_str("id ")
+            f.symbol(i, mut out)
+            put_codes(mut out, f, r.flavour, r.rep, r.reps, r.arity)
+        } else if e.kind == fhc.db.ENT_DATACON {
+            let r = f.datacon(e.detail)
+            // Nothing in memory stands for these.
+            let flavour = f.tycon(f.ent(r.tycon).detail).flavour
+            if (e.flags & fhc.db.DC_NEWTYPE) != 0 || flavour is fhc.db.TC_UNBOXED_TUPLE | fhc.db.TC_UNBOXED_SUM { continue }
+            out.push_str("con ")
+            f.symbol(i, mut out)
+            put_codes(mut out, f, r.tag, e.flags, r.reps, r.rep_count)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn put_codes(mut out: std.bytes.Bytes, f: fhc.db.Iface, a: u32, b: u32, list: u32, count: u32) {
+    out.push_byte(' ')
+    out.push_u64(a.to_u64())
+    out.push_byte(' ')
+    out.push_u64(b.to_u64())
+    out.push_byte(' ')
+    if count == 0 { out.push_byte('-') }
+    for i in 0..count {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(f.word(list + i).to_u64())
+    }
+    out.push_byte('\n')
+}
+
+/// Prints everything called `name`, from every module, or from one when `name` starts with it.
+priv fn info(f: fhc.db.Iface, name: str, mut p: fhc.db.Pretty) {
+    let split = module_length(name)
+    let bare = std.bytes.of_str(if split == 0 { name.clone() } else { name[split + 1..].clone() })
+    let id = f.find_str(fhc.lex.hash_name(bare), bare)
+    let found: u64 = 0
+    for i in 1..f.count(fhc.db.ENTS) {
+        let e = f.ent(i)
+        if e.name != id || id == 0 { continue }
+        if split != 0 && !std.bytes.eq(f.str_of(f.module_(e.module_).name), std.bytes.of_str(name[0..split].clone())) { continue }
+        if found > 0 { p.out.push_byte('\n') }
+        p.info(f, i)
+        found += 1
+    }
+    if found == 0 { p.out.push_str("nothing is called $name\n") }
+}
+
+/// How much of `Data.Map.insert` is the module's name; 0 when there is none.
+priv fn module_length(name: str) -> u64 {
+    let from: u64 = 0
+    let end: u64 = 0
+    loop {
+        if from >= name.len() || name.byte(from) < 'A' || name.byte(from) > 'Z' { return end }
+        let i = from
+        while i < name.len() && name.byte(i) != '.' { i += 1 }
+        if i + 1 >= name.len() { return end }
+        end = i
+        from = i + 1
+    }
+}
+
+/// Repeats the type checker's most common lookups over the whole file.
+priv fn measure(f: fhc.db.Iface) needs { std.sys.Clock, std.sys.Stdio } {
+    for round in 1..3u32 {
+        let start = std.sys.Clock.now()
+        let names: u64 = 0
+        let wrong: u64 = 0
+        for m in 1..f.count(fhc.db.MODULES) {
+            let r = f.module_(m)
+            for k in r.exports..r.exports + r.export_count {
+                let e = f.export(k)
+                let text = f.str_of(e.name)
+                let id = f.find_str(fhc.lex.hash_name(text), text)
+                let is_type = e.ns == fhc.db.NS_TYPE
+                let found = f.find_export(r, id, is_type, 0)
+                while found.index != k && found.index != 0 { found = f.find_export(r, id, is_type, found.next) }
+                if found.index != k { wrong += 1 }
+                names += 1
+            }
+        }
+        let named = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("round $round: $names exports found from their text, ${(named - start) / names} ns each, $wrong wrong")
+
+        let w = fhc.db.World.new(f, [], [], 0)
+        let queries: u64 = 0
+        let candidates: u64 = 0
+        let missed: u64 = 0
+        let heads: Vec<u32> = []
+        let ready = std.sys.Clock.now()
+        for i in 1..f.count(fhc.db.INSTS) {
+            let r = f.inst(i)
+            heads.clear()
+            for k in 0..r.head_count { heads.push(f.head_key(f.word(r.head + k))) }
+            let c = w.candidates(r.class_, heads)
+            let hit = false
+            loop {
+                let to = w.next(mut c, heads)
+                if to == 0 { break }
+                candidates += 1
+                if to == i { hit = true }
+            }
+            if !hit { missed += 1 }
+            queries += 1
+        }
+        let done = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("round $round: $queries instance queries, ${(done - ready) / queries} ns each, ${candidates * 100 / queries} candidates per 100, $missed missed")
+
+        let nodes: u64 = 0
+        let walked = std.sys.Clock.now()
+        for i in 1..f.count(fhc.db.IDS) { nodes += size_of_type(f, f.id(i).ty) }
+        let end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("round $round: $nodes type nodes read, ${(end - walked) * 10 / nodes} ns per 10")
+
+        let w2 = write_again(f)
+        let written = (w2.count(fhc.db.TYPES) + w2.count(fhc.db.STR_OFF)).to_u64()
+        std.sys.Stdio.eprintln("round $round: $written types and strings written, ${(std.sys.Clock.now() - end) / written} ns each")
+    }
+}
+
+priv fn size_of_type(f: fhc.db.Iface, id: u32) -> u64 {
+    let n = f.ty(id)
+    match n.tag {
+        fhc.db.TY_CON => {
+            let total: u64 = 1
+            for i in 0..n.c { total += size_of_type(f, f.word(n.b + i)) }
+            total
+        }
+        fhc.db.TY_APP | fhc.db.TY_FUN | fhc.db.TY_QUAL => 1 + size_of_type(f, n.a) + size_of_type(f, n.b)
+        fhc.db.TY_FORALL => 1 + size_of_type(f, n.c)
+        _ => 1
+    }
+}
+
+/// Counts one when something doesn't hold.
+priv fn unless(holds: bool) -> u64 { if holds { 0 } else { 1 } }
+
+/// Looks up everything in the file and counts what isn't found.
+priv fn check(f: fhc.db.Iface) -> u64 {
+    if !f.is_valid() { return 1 }
+    let wrong: u64 = 0
+    for s in 1..f.count(fhc.db.STR_OFF) - 1 {
+        let text = f.str_of(s)
+        wrong += unless(f.find_str(fhc.lex.hash_name(text), text) == s)
+    }
+    for e in 1..f.count(fhc.db.ENTS) {
+        let ent = f.ent(e)
+        let found = f.find_ent(ent.module_, ent.name, ent.ns == fhc.db.NS_TYPE)
+        let same = f.ent(found)
+        // Fields of different types may share a name.
+        wrong += unless(found == e || (found != 0 && same.name == ent.name && same.module_ == ent.module_ && ent.ns == fhc.db.NS_FIELD))
+    }
+    for u in 1..f.count(fhc.db.UNITS) {
+        let unit = f.unit(u)
+        wrong += unless(f.find_unit(f.str_of(unit.id)) == u)
+        let visible: Vec<bool> = Vec.filled(f.count(fhc.db.UNITS).to_u64(), false)
+        visible[u.to_u64()] = true
+        for k in 0..unit.module_count {
+            let found = f.find_module(f.word(unit.modules + k * 2), visible)
+            wrong += unless(found.module_ == f.word(unit.modules + k * 2 + 1) && found.unit == u && found.other == 0)
+        }
+    }
+    for m in 1..f.count(fhc.db.MODULES) {
+        let r = f.module_(m)
+        for k in r.exports..r.exports + r.export_count {
+            let e = f.export(k)
+            let is_type = e.ns == fhc.db.NS_TYPE
+            let found = f.find_export(r, e.name, is_type, 0)
+            while found.index != k && found.index != 0 { found = f.find_export(r, e.name, is_type, found.next) }
+            wrong += unless(found.index == k)
+        }
+    }
+    // Children come before parents, so that one pass can work a type out.
+    for t in 1..f.count(fhc.db.TYPES) {
+        let n = f.ty(t)
+        match n.tag {
+            fhc.db.TY_CON => { for i in 0..n.c { wrong += unless(f.word(n.b + i) < t) } }
+            fhc.db.TY_APP | fhc.db.TY_FUN | fhc.db.TY_QUAL => { wrong += unless(n.a < t && n.b < t && (n.tag != fhc.db.TY_FUN || n.c < t)) }
+            fhc.db.TY_FORALL => { wrong += unless(n.c < t) }
+            _ => {}
+        }
+    }
+    for n in 0..65u32 {
+        wrong += unless(is_tuple(f, fhc.db.unboxed_tuple(n), fhc.db.TC_UNBOXED_TUPLE, n))
+        if n == 1 { continue }
+        wrong += unless(is_tuple(f, fhc.db.boxed_tuple(n), fhc.db.TC_DATA, n))
+        wrong += unless(is_tuple(f, fhc.db.constraint_tuple(n), fhc.db.TC_CLASS, n))
+        if n >= 2 && n <= 8 {
+            let r = f.tycon(f.ent(fhc.db.unboxed_sum(n)).detail)
+            wrong += unless(r.flavour == fhc.db.TC_UNBOXED_SUM && r.con_count == n)
+        }
+    }
+    let w = write_again(f)
+    let again = w.view()
+    wrong += unless(again.count(fhc.db.TYPES) == f.count(fhc.db.TYPES))
+    for t in 1..again.count(fhc.db.TYPES) {
+        let x = f.ty(t)
+        let y = again.ty(t)
+        // Where a ForAll's binders are, and a Con's arguments, differs from file to file.
+        wrong += unless(x.tag == y.tag && x.flags == y.flags && x.c == y.c && (x.a == y.a || x.tag == fhc.db.TY_FORALL))
+    }
+    wrong
+}
+
+/// Every string and type of a file, put through a Writer. All of them are different, so they come
+/// out in the same places, with the flags that `build_index` worked out by itself.
+priv fn write_again(f: fhc.db.Iface) -> fhc.db.Writer {
+    let w = fhc.db.Writer.new()
+    for s in 1..f.count(fhc.db.STR_OFF) - 1 { let _ = w.str(f.str_of(s)) }
+    for t in 1..f.count(fhc.db.TYPES) {
+        let n = f.ty(t)
+        let _ = match n.tag {
+            fhc.db.TY_CON => {
+                let e = f.ent(n.a)
+                let reducible = e.kind == fhc.db.ENT_TYCON
+                    && f.tycon(e.detail).flavour is fhc.db.TC_SYNONYM | fhc.db.TC_OPEN_FAMILY | fhc.db.TC_CLOSED_FAMILY | fhc.db.TC_BUILTIN_FAMILY
+                let args: Vec<u32> = []
+                for i in 0..n.c { args.push(f.word(n.b + i)) }
+                w.ty_con(n.a, args, reducible)
+            }
+            fhc.db.TY_APP => w.ty_app(n.a, n.b)
+            fhc.db.TY_FUN => w.ty_fun(n.a, n.b, n.c)
+            fhc.db.TY_QUAL => w.ty_qual(n.a, n.b)
+            fhc.db.TY_FORALL => {
+                let binders: Vec<fhc.db.BinderRec> = []
+                for i in 0..n.b { binders.push(f.binder(n.a, i)) }
+                w.ty_forall(binders, n.c)
+            }
+            fhc.db.TY_PARAM => w.ty_param(n.a)
+            fhc.db.TY_BOUND => w.ty_bound(n.a, n.b)
+            fhc.db.TY_NUM => w.ty_num(n.a.to_u64() | (n.b.to_u64() << 32))
+            fhc.db.TY_STR => w.ty_str(n.a)
+            _ => w.ty_char(n.a)
+        }
+    }
+    w
+}
+
+priv fn is_tuple(f: fhc.db.Iface, to: u32, flavour: u32, n: u32) -> bool {
+    let r = f.tycon(f.ent(to).detail)
+    r.flavour == flavour && r.arity == n && r.con_count == 1 && f.datacon(f.ent(f.first_con(to)).detail).tycon == to
+}

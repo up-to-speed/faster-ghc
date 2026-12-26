@@ -1,0 +1,796 @@
+/// `deriving` clauses and `deriving instance` declarations.
+///
+/// The derived instances of a module may need one another, so all of them are filed before
+/// anything is solved. `derive` decides how each class asked for is to be derived and files an
+/// instance for it, with an empty context if it is to be worked out; then it works the contexts
+/// out. `derived_bodies`, once every type in the module is known, writes the methods as syntax and
+/// has them checked like those of any other instance.
+namespace fhc.tc
+
+/// Where the methods of a derived instance come from.
+@derive(Copy, Eq)
+pub enum Means {
+    /// They are written from the type's constructors.
+    Stock
+    /// They are those of what is inside the newtype.
+    Newtype
+    /// They are those of another type held the same way.
+    Via
+    /// They are the class's defaults.
+    Anyclass
+}
+
+/// The classes that can be derived from a type's constructors.
+@derive(Copy, Eq)
+pub enum Stock { None, Eq, Ord, Show, Read, Enum, Bounded, Ix, Functor, Foldable, Traversable, Generic, Generic1, Data, Lift }
+
+@derive(Copy)
+pub struct Derived {
+    pub inst: Instance
+    pub means: Means
+    pub stock: Stock
+    /// The type constructor that has the constructors, and all its arguments. The instance's type
+    /// leaves out the last `dropped` of them, which are variables: `Functor T` for `T a`. For a
+    /// data family this is the family's instance, not the family.
+    pub tycon: u32
+    pub args: Slice
+    pub dropped: u32
+    /// The type the instance is for.
+    pub type_: u32
+    /// What is inside the newtype, or the type after `via`.
+    pub other: u32 = 0
+    pub vars: Slice = Slice {}
+    /// Its place among the instances of the interface.
+    pub record: u32 = 0
+    /// The context is to be worked out.
+    pub infer: bool
+    /// From a declaration of its own rather than a clause.
+    pub alone: bool
+    /// A strategy was written.
+    pub strategy: fhc.ast.Strategy
+    /// The declaration it belongs to: a DeclId or, for a clause, an index of `Ast.datas`.
+    pub from: u32
+    /// An error about it has been reported, so it gets no methods.
+    pub failed: bool = false
+}
+
+pub struct Deriver {
+    pub list: Vec<Derived>
+    /// Where the syntax being made is said to stand.
+    pub at: fhc.ast.Span
+    /// By type constructor and parameter: how many arguments that parameter takes.
+    pub arrows: Map<u64, u32>
+}
+
+pub fn Deriver.new() -> Deriver { Deriver { list: [], at: fhc.ast.Span { start: 0, end: 0 }, arrows: Map.new() } }
+
+pub fn Tc.derive(mut tc: Tc, top: fhc.ast.List) {
+    for i in 0..top.len {
+        match tc.ast.decls[tc.item(top, i).to_u64()] {
+            .Data(d) => tc.derive_clauses(d)
+            .Instance(n) => {
+                let inner = tc.ast.instances[n.to_u64()].decls
+                for k in 0..inner.len { if tc.ast.decls[tc.item(inner, k).to_u64()] is .Data(d) { tc.derive_clauses(d) } }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..top.len { if tc.ast.decls[tc.item(top, i).to_u64()] is .Deriving { .. } { tc.derive_alone(tc.item(top, i)) } }
+    tc.infer_contexts()
+}
+
+// Clauses --------------------------------------------------------------------------------------
+
+priv fn Tc.derive_clauses(mut tc: Tc, d: u32) {
+    let data = tc.ast.datas[d.to_u64()]
+    let to = data.name.to
+    if data.deriving_.len == 0 || to == 0 || !tc.is_mine(to) { return }
+    let outer = tc.enter()
+    let vars = tc.tycon_params(to, data.binders)
+    for k in 0..data.deriving_.len {
+        let clause = tc.ast.derivs[tc.item(data.deriving_, k).to_u64()]
+        let via = if clause.via != 0 { tc.ty(clause.via) } else { 0 }
+        for i in 0..clause.types.len { tc.derive_clause(d, to, vars, clause.strategy, via, tc.item(clause.types, i)) }
+    }
+    tc.step_out(outer.scope)
+}
+
+/// New skolems for the parameters of type constructor `to`. The variables that its declaration
+/// binds stand for them from now on.
+priv fn Tc.tycon_params(mut tc: Tc, to: u32, binders: fhc.ast.List) -> Slice {
+    let t = tc.world.tycon(to)
+    let mark = tc.types.start()
+    for i in 0..t.arity {
+        let name = tc.world.iface_of(to).binder(t.binders, i).name
+        let sym = tc.name_in(to, name)
+        let v = tc.types.new_skolem(tc.level, sym, 0)
+        tc.types.push(v)
+    }
+    let vars = tc.types.finish(mark)
+    for i in 0..vars.len {
+        let v = tc.types.word(vars.from + i)
+        let kind = tc.world.iface_of(to).binder(t.binders, i).kind
+        if kind != 0 { tc.types.skolems[tc.types.get(v).a.to_u64()].kind = tc.import_type(to, kind, vars) }
+        if i < binders.len {
+            let b = tc.ast.binders[tc.item(binders, i).to_u64()].name.to
+            if b != 0 { tc.local_ty[fhc.rename.local_id(b)] = v }
+        }
+    }
+    vars
+}
+
+/// One class of a clause: `item` is the class with all its arguments but the last. Variables that
+/// neither the type nor `via` binds are the instance's own: the renamer wraps the class in a
+/// `forall` for them.
+priv fn Tc.derive_clause(mut tc: Tc, from: u32, tycon: u32, vars: Slice, strategy: fhc.ast.Strategy, via: u32, item: u32) {
+    let span = tc.ast.type_spans[item.to_u64()]
+    tc.deriver.at = span
+    let id = item
+    while true {
+        match tc.ast.types[id.to_u64()] {
+            .Paren(arg) => id = arg
+            .Forall { binders, body, .. } => {
+                let _ = tc.bind_vars(binders)
+                id = body
+            }
+            _ => break
+        }
+    }
+    let n = tc.types.get(tc.whnf(tc.ty(id)))
+    if n.tag() == META { return }
+    if n.tag() != CON || tc.world.ent(n.a).kind != fhc.db.ENT_TYCON || tc.world.tycon(n.a).class_ == 0 {
+        tc.shown.clear()
+        let shown = tc.show_type(tc.ty(id))
+        return tc.fail(span, 73993, "• Illegal deriving item ‘$shown’")
+    }
+    let class_ = n.a
+    // Every type has this one already.
+    if class_ == tc.known.typeable { return }
+    let arity = tc.world.tycon(class_).arity
+    if n.c + 1 != arity {
+        tc.shown.clear()
+        let shown = tc.show_type(tc.types.con(class_, Slice { from: n.b, len: n.c }, 0))
+        return tc.fail(span, 73993, "• Cannot derive well-kinded instance: ‘$shown’ is not a unary constraint, as expected by a deriving clause")
+    }
+
+    // The type as it is used: for an instance of a data family, the family's.
+    let t = tc.world.tycon(tycon)
+    let con = tycon
+    let whole: Vec<u32> = []
+    if t.flavour == fhc.db.TC_DATA_INSTANCE {
+        con = t.parent
+        for i in 0..t.arg_count { whole.push(tc.import_type(tycon, tc.world.iface_of(tycon).word(t.args + i), vars)) }
+    } else {
+        for i in 0..vars.len { whole.push(tc.types.word(vars.from + i)) }
+    }
+    let given: Vec<u32> = []
+    for i in 0..n.c { given.push(tc.types.word(n.b + i)) }
+    let drop = tc.param_arrows(class_, arity - 1)
+    let d = Derived {
+        inst: Instance { decl: 0, dfun: 0, class_, args: Slice {}, context: Slice {}, start: span.start, end: span.end }
+        means: .Stock, stock: tc.stock_class(class_), tycon, args: vars, dropped: drop, type_: 0, infer: true, alone: false, strategy, from
+    }
+    if drop.to_u64() > whole.len() || drop > vars.len || !tc.kinds_fit(class_, tycon, vars, drop) { return tc.not_well_kinded(d, given, con) }
+    let kept = whole.len() - drop.to_u64()
+    let list = tc.types.list(whole[0..kept])
+    d.type_ = tc.types.con(con, list, tc.reducible(con, list.len))
+    // What is left out must be variables that nothing else mentions.
+    let plain = true
+    for i in kept..whole.len() {
+        let v = tc.types.follow(whole[i])
+        if tc.types.get(v).tag() != SKOLEM || tc.contains_var(d.type_, v) || tc.contains_var(via, v) { plain = false }
+        for g in given { if tc.contains_var(g, v) { plain = false } }
+        for k in kept..i { if tc.types.follow(whole[k]) == v { plain = false } }
+    }
+    if !plain {
+        tc.shown.clear()
+        let all = tc.types.list(whole)
+        let shown = tc.pred_text(class_, given, tc.types.con(con, all, 0))
+        return tc.fail(span, 38996, "• Cannot eta-reduce to an instance of form\n    instance (...) => $shown\n• ${tc.declaration_of(d)}")
+    }
+    if via != 0 { d.other = via }
+    if tc.choose_means(mut d, given) { tc.file_derived(d, given, [], 0) }
+}
+
+/// `C x (T a)`
+priv fn Tc.pred_text(mut tc: Tc, class_: u32, given: Vec<u32>, type_: u32) -> str {
+    let all = given.clone()
+    all.push(type_)
+    let list = tc.types.list(all)
+    let pred = tc.types.con(class_, list, 0)
+    tc.show_type(pred)
+}
+
+priv fn Tc.not_well_kinded(mut tc: Tc, d: Derived, given: Vec<u32>, con: u32) {
+    let class_ = d.inst.class_
+    let list = tc.types.list(given)
+    tc.shown.clear()
+    let shown = tc.show_type(tc.types.con(class_, list, 0))
+    let kind = "Type"
+    for i in 0..d.dropped { kind = "* -> $kind" }
+    kind = kind.replace("Type", "*")
+    let span = tc.deriver.at
+    tc.fail(span, 62016, "• Cannot derive well-kinded instance of form ‘$shown (${tc.text_of(con)} ...)’\n    Class ‘${tc.text_of(class_)}’ expects an argument of kind ‘$kind’\n• ${tc.declaration_of(d)}")
+}
+
+/// Whether the last `drop` parameters of `tycon` are of the kinds that `class_` wants its types to
+/// be applied to, as far as that is known.
+priv fn Tc.kinds_fit(mut tc: Tc, class_: u32, tycon: u32, vars: Slice, drop: u32) -> bool {
+    if drop == 0 { return true }
+    let c = tc.world.tycon(class_)
+    let kind = tc.world.iface_of(class_).binder(c.binders, c.arity - 1).kind
+    if kind == 0 { return true }
+    let params = tc.fresh(c.binder_count)
+    let at = tc.import_type(class_, kind, params)
+    for i in 0..drop {
+        let k = tc.types.get(tc.whnf(at))
+        if k.tag() != FUN { return true }
+        let want = tc.types.get(tc.whnf(k.a))
+        // A class like `Generic1` takes a parameter of any kind.
+        if want.tag() == CON && tc.param_arrows(tycon, vars.len - drop + i) != 0 { return false }
+        at = k.b
+    }
+    true
+}
+
+// Declarations of their own --------------------------------------------------------------------
+
+/// `deriving instance ctx => C (T a)`
+priv fn Tc.derive_alone(mut tc: Tc, id: u32) {
+    let .Deriving { strategy, via, overlap, ty } = tc.ast.decls[id.to_u64()] else { return }
+    let span = tc.ast.decl_spans[id.to_u64()]
+    tc.deriver.at = span
+    let outer = tc.enter()
+    let preds: Vec<u32> = []
+    let infer = false
+    let at = ty
+    while true {
+        match tc.ast.types[at.to_u64()] {
+            .Paren(arg) => at = arg
+            .Forall { binders, body, .. } => {
+                let _ = tc.bind_vars(binders)
+                at = body
+            }
+            .Qual { context, body } => {
+                if context.len == 1 && tc.ast.types[tc.item(context, 0).to_u64()] is .Wildcard(_) { infer = true } else { tc.context(context, mut preds) }
+                at = body
+            }
+            _ => break
+        }
+    }
+    let n = tc.types.get(tc.whnf(tc.ty(at)))
+    let other = if via != 0 { tc.ty(via) } else { 0 }
+    if n.tag() == CON && tc.world.ent(n.a).kind == fhc.db.ENT_TYCON && tc.world.tycon(n.a).class_ != 0 && n.c == tc.world.tycon(n.a).arity && n.a != tc.known.typeable {
+        let given: Vec<u32> = []
+        for i in 0..n.c { given.push(tc.normalize(tc.types.word(n.b + i))) }
+        let d = Derived {
+            inst: Instance { decl: 0, dfun: 0, class_: n.a, args: Slice {}, context: Slice {}, start: span.start, end: span.end }
+            means: .Stock, stock: tc.stock_class(n.a), tycon: 0, args: Slice {}, dropped: 0, type_: 0, other, infer, alone: true, strategy, from: id
+        }
+        if n.c == 0 {
+            tc.cannot_derive(d, given, 4956, "Cannot derive instances for nullary classes")
+        } else {
+            d.type_ = given[given.len() - 1]
+            given.truncate(given.len() - 1)
+            tc.find_tycon(mut d)
+            let bits: u32 = match overlap {
+                .None => 0
+                .Overlappable => 1
+                .Overlapping => 2
+                .Overlaps => 3
+                .Incoherent => 4
+            }
+            if tc.choose_means(mut d, given) { tc.file_derived(d, given, preds, bits) }
+        }
+    }
+    tc.step_out(outer.scope)
+}
+
+/// Fill in the type constructor behind the instance's type and all its arguments, with new
+/// variables for those the type leaves out. `tycon` stays 0 when it isn't a data type.
+priv fn Tc.find_tycon(mut tc: Tc, mut d: Derived) {
+    let n = tc.types.get(tc.whnf(d.type_))
+    if n.tag() != CON || (n.flags() & REDUCIBLE) != 0 || tc.world.ent(n.a).kind != fhc.db.ENT_TYCON { return }
+    let t = tc.world.tycon(n.a)
+    if t.flavour == fhc.db.TC_DATA || t.flavour == fhc.db.TC_NEWTYPE {
+        if n.c > t.arity { return }
+        d.tycon = n.a
+        d.dropped = t.arity - n.c
+        d.args = tc.with_more(n, d.dropped)
+        return
+    }
+    if t.flavour != fhc.db.TC_DATA_FAMILY { return }
+    let heads: Vec<u32> = []
+    for i in 0..n.c { heads.push(tc.head_key(tc.types.word(n.b + i))) }
+    let walk = tc.world.candidates(n.a, heads)
+    while true {
+        let record = tc.world.next(mut walk, heads)
+        if record == 0 { return }
+        let r = tc.world.fam_inst(record)
+        if (r.flags & fhc.db.FAM_DATA) == 0 || r.lhs_count < n.c { continue }
+        let more = r.lhs_count - n.c
+        let args = tc.with_more(n, more)
+        let bound = tc.blanks(r.binder_count)
+        if tc.match_list(record, r.lhs, r.lhs_count, args.from, bound.from) != YES { continue }
+        let whole = tc.types.get(tc.import_type(record, r.rhs, bound))
+        if whole.tag() != CON { return }
+        d.tycon = whole.a
+        d.args = Slice { from: whole.b, len: whole.c }
+        d.dropped = more
+        return
+    }
+}
+
+/// A constructor's arguments followed by `count` new variables.
+priv fn Tc.with_more(mut tc: Tc, n: Node, count: u32) -> Slice {
+    let mark = tc.types.start()
+    for i in 0..n.c { tc.types.push(tc.types.word(n.b + i)) }
+    for i in 0..count {
+        let sym = tc.names.intern(b"a")
+        let v = tc.types.new_skolem(tc.level, sym, 0)
+        tc.types.push(v)
+    }
+    tc.types.finish(mark)
+}
+
+// Choosing how ---------------------------------------------------------------------------------
+
+pub fn Tc.stock_class(tc: Tc, class_: u32) -> Stock {
+    let k = tc.known
+    if class_ == k.eq_class { return .Eq }
+    if class_ == k.ord_class { return .Ord }
+    if class_ == k.show_class { return .Show }
+    if class_ == k.generic_class { return .Generic }
+    if class_ == k.functor_class { return .Functor }
+    if class_ == k.foldable_class { return .Foldable }
+    if class_ == k.traversable_class { return .Traversable }
+    if class_ == k.enum_class { return .Enum }
+    if class_ == k.bounded_class { return .Bounded }
+    if class_ == k.read_class { return .Read }
+    if class_ == k.ix_class { return .Ix }
+    if class_ == k.data_class { return .Data }
+    if class_ == k.lift_class { return .Lift }
+    if class_ == k.generic1_class { return .Generic1 }
+    .None
+}
+
+/// Decide what the instance's methods are made from, by the strategy written or else by GHC's
+/// rules for choosing one. Returns whether the class can be derived; if not, says why.
+priv fn Tc.choose_means(mut tc: Tc, mut d: Derived, given: Vec<u32>) -> bool {
+    let newtypes = tc.exts.has(.GeneralizedNewtypeDeriving)
+    let anyclass = tc.exts.has(.DeriveAnyClass)
+    match d.strategy {
+        .Via => {
+            d.means = .Via
+            return tc.coercible_class(d, given)
+        }
+        .Anyclass => {
+            d.means = .Anyclass
+            if !anyclass { tc.cannot_derive(d, given, 38178, "Try enabling DeriveAnyClass") }
+            return anyclass
+        }
+        _ => {}
+    }
+    if d.tycon == 0 {
+        let n = tc.types.get(tc.whnf(d.type_))
+        let is_con = n.tag() == CON || n.tag() == FUN
+        if !is_con && d.strategy is .Unspecified && anyclass {
+            d.means = .Anyclass
+            return true
+        }
+        tc.cannot_derive(d, given, 28323, "The last argument of the instance must be a data or newtype application")
+        return false
+    }
+    let is_newtype = tc.is_newtype(d.tycon)
+    let inside = if is_newtype { tc.inside_newtype(d) } else { 0 }
+    if d.strategy is .Newtype {
+        if !is_newtype {
+            tc.cannot_derive(d, given, 10333, "GeneralizedNewtypeDeriving cannot be used on non-newtypes")
+            return false
+        }
+        if inside == 0 || !newtypes {
+            tc.cannot_derive(d, given, 26557, if inside == 0 { "cannot eta-reduce the representation type enough" } else { "Try GeneralizedNewtypeDeriving for GHC's newtype-deriving extension" })
+            return false
+        }
+        d.means = .Newtype
+        d.other = inside
+        return tc.coercible_class(d, given)
+    }
+    // Reusing the inner type's instance would be wrong for these: they show or describe the type.
+    let own = d.stock is .Read | .Show | .Data | .Generic | .Generic1 | .Traversable | .Lift
+    let reusable = inside != 0 && !own && d.strategy is .Unspecified
+    if reusable && ((newtypes && !anyclass) || d.stock is .Eq | .Ord | .Ix | .Bounded) {
+        d.means = .Newtype
+        d.other = inside
+        return tc.coercible_class(d, given)
+    }
+    if !(d.stock is .None) {
+        let why = tc.stock_problem(d, given)
+        if why.code == 0 {
+            d.means = .Stock
+            return true
+        }
+        if reusable && newtypes {
+            d.means = .Newtype
+            d.other = inside
+            return tc.coercible_class(d, given)
+        }
+        tc.cannot_derive(d, given, why.code, why.text)
+        return false
+    }
+    if anyclass && !(d.strategy is .Stock) {
+        d.means = .Anyclass
+        if is_newtype && newtypes {
+            let span = tc.deriver.at
+            let name = tc.text_of(d.inst.class_)
+            let text = "• Both DeriveAnyClass and GeneralizedNewtypeDeriving are enabled\n  Defaulting to the DeriveAnyClass strategy for instantiating $name\n• ${tc.declaration_of(d)}"
+            tc.diags.push(fhc.diag.Diag { severity: .Warning, code: 20042, start: span.start, end: span.end, text })
+        }
+        return true
+    }
+    if is_newtype && d.strategy is .Unspecified && newtypes {
+        tc.cannot_derive(d, given, 26557, if inside == 0 { "cannot eta-reduce the representation type enough" } else { "" })
+        return false
+    }
+    let name = tc.text_of(d.inst.class_)
+    let why = "‘$name’ is not a stock derivable class (Eq, Show, etc.)"
+    tc.cannot_derive(d, given, if is_newtype { 82023 } else { 158 }, why)
+    false
+}
+
+pub fn Tc.is_newtype(tc: Tc, tycon: u32) -> bool {
+    let t = tc.world.tycon(tycon)
+    t.flavour == fhc.db.TC_NEWTYPE || (t.flags & fhc.db.TC_NEWTYPE_INSTANCE) != 0
+}
+
+/// The type inside a newtype, without its last `dropped` parameters: `Maybe` for
+/// `newtype M a = M (Maybe a)`. 0 when they can't be left out.
+priv fn Tc.inside_newtype(mut tc: Tc, d: Derived) -> u32 {
+    let t = tc.world.tycon(d.tycon)
+    if t.rhs == 0 { return 0 }
+    let ty = tc.import_type(d.tycon, t.rhs, d.args)
+    for i in 0..d.dropped {
+        let v = tc.types.follow(tc.types.word(d.args.from + d.args.len - 1 - i))
+        let (fun, arg) = tc.split(tc.whnf(ty))
+        if fun == 0 || tc.types.follow(arg) != v || tc.contains_var(fun, v) { return 0 }
+        ty = fun
+    }
+    ty
+}
+
+/// Whether instances of a class can be taken over from another type: not if an associated type
+/// would have to be made up.
+priv fn Tc.coercible_class(mut tc: Tc, d: Derived, given: Vec<u32>) -> bool {
+    let class_ = d.inst.class_
+    let c = tc.world.class_(class_)
+    let last = tc.world.tycon(class_).arity - 1
+    let why = ""
+    for i in 0..c.assoc_count {
+        let a = tc.world.iface_of(class_).assoc(c, i).to
+        if tc.world.tycon(a).flavour == fhc.db.TC_DATA_FAMILY {
+            why = "the class has associated data types"
+        } else if tc.param_of_family(a, class_, last) == 0 && why.len() == 0 {
+            why = "the associated type ‘${tc.text_of(a)}’ is not parameterized over the last type variable\n  of the class ‘${tc.text_of(class_)}’"
+        }
+    }
+    if why.len() == 0 { return true }
+    tc.cannot_derive(d, given, 34611, why)
+    false
+}
+
+/// Which parameter of an associated type is parameter `i` of its class, counted from 1; 0 if none.
+/// They have the same name.
+priv fn Tc.param_of_family(tc: Tc, family: u32, class_: u32, i: u32) -> u32 {
+    let c = tc.world.tycon(class_)
+    let name = tc.world.iface_of(class_).str_of(tc.world.iface_of(class_).binder(c.binders, i).name)
+    let f = tc.world.tycon(family)
+    for k in 0..f.arity {
+        if std.bytes.eq(name, tc.world.iface_of(family).str_of(tc.world.iface_of(family).binder(f.binders, k).name)) { return k + 1 }
+    }
+    0
+}
+
+/// `Can't make a derived instance of ..`, and why.
+pub fn Tc.cannot_derive(mut tc: Tc, d: Derived, given: Vec<u32>, code: u32, why: str) {
+    tc.shown.clear()
+    let subject = "‘${tc.pred_text(d.inst.class_, given, d.type_)}’"
+    let how = match d.strategy {
+        .Unspecified => ""
+        .Stock => " with the stock strategy"
+        .Newtype => " with the newtype strategy"
+        .Anyclass => " with the anyclass strategy"
+        .Via => " with the via strategy"
+    }
+    let line = "Can't make a derived instance of $subject$how"
+    if std.bytes.of_str(line).len() > 70 { line = "Can't make a derived instance of\n    $subject$how" }
+    if d.strategy is .Unspecified && tc.exts.has(.GeneralizedNewtypeDeriving) && d.tycon != 0 && tc.is_newtype(d.tycon) {
+        line = "$line\n    (even with cunning GeneralizedNewtypeDeriving)"
+    }
+    let reason = if why.len() == 0 { "" } else { "\n    ${why.replace("\n", "\n    ")}" }
+    let span = tc.deriver.at
+    tc.fail(span, code, "• $line:$reason\n• ${tc.declaration_of(d)}")
+}
+
+/// `In the data declaration for ‘T’`
+pub fn Tc.declaration_of(mut tc: Tc, d: Derived) -> str {
+    if d.alone {
+        let .Deriving { ty, .. } = tc.ast.decls[d.from.to_u64()] else { return "" }
+        let span = tc.ast.type_spans[ty.to_u64()]
+        let text = tc.source_text(Origin { reason: .Other, start: span.start, end: span.end })
+        return "In the stand-alone deriving instance for ‘$text’"
+    }
+    let data = tc.ast.datas[d.from.to_u64()]
+    let what = if data.is_newtype { "newtype" } else { "data" }
+    if data.is_instance {
+        let family = tc.text_of(tc.world.tycon(d.tycon).parent)
+        return "In the $what instance declaration for ‘$family’"
+    }
+    let name = tc.text_of(d.tycon)
+    "In the $what declaration for ‘$name’"
+}
+
+// Filing ---------------------------------------------------------------------------------------
+
+/// Add the instance to its class, with context `preds`, and define its associated types.
+priv fn Tc.file_derived(mut tc: Tc, move d: Derived, given: Vec<u32>, preds: Vec<u32>, overlap: u32) {
+    let class_ = d.inst.class_
+    let args = given.clone()
+    args.push(d.type_)
+    let vars: Vec<u32> = []
+    for a in args { tc.vars_in(a, mut vars) }
+    if d.means is .Via { tc.vars_in(d.other, mut vars) }
+    let made = tc.add_instance(class_, vars, args, preds, overlap)
+    let via: u32 = 0
+    if d.other != 0 && tc.world.class_(class_).method_count > 0 {
+        let all = given.clone()
+        all.push(d.other)
+        let list = tc.types.list(all)
+        via = tc.types.con(class_, list, 0)
+    }
+    d.vars = tc.types.list(vars)
+    d.record = tc.world.current.count(fhc.db.INSTS) - 1
+    d.inst = Instance { start: d.inst.start, end: d.inst.end, via, ..made }
+    match d.means {
+        .Newtype | .Via => tc.reuse_equations(d)
+        .Anyclass => tc.default_equations(d.inst, fhc.ast.List {}, vars)
+        .Stock => if d.stock is .Generic | .Generic1 { tc.rep_equation(d) }
+    }
+    tc.deriver.list.push(d)
+}
+
+/// The variables in a type, in the order they first occur.
+pub fn Tc.vars_in(tc: Tc, ty: u32, mut out: Vec<u32>) {
+    let at = tc.types.follow(ty)
+    let n = tc.types.get(at)
+    if (n.flags() & (HAS_SKOLEM | HAS_META)) == 0 { return }
+    match n.tag() {
+        SKOLEM => if !out.contains(at) { out.push(at) }
+        CON => for i in 0..n.c { tc.vars_in(tc.types.word(n.b + i), mut out) }
+        APP | FUN | QUAL => {
+            tc.vars_in(n.a, mut out)
+            tc.vars_in(n.b, mut out)
+        }
+        FORALL => tc.vars_in(n.c, mut out)
+        _ => {}
+    }
+}
+
+/// Associated types of an instance that takes over another type's: `F (T a) = F Inner`.
+priv fn Tc.reuse_equations(mut tc: Tc, d: Derived) {
+    let class_ = d.inst.class_
+    let c = tc.world.class_(class_)
+    let arity = tc.world.tycon(class_).arity
+    for i in 0..c.assoc_count {
+        let family = tc.world.iface_of(class_).assoc(c, i).to
+        let f = tc.world.tycon(family)
+        let left: Vec<u32> = Vec.filled(f.arity.to_u64(), 0u32)
+        let right: Vec<u32> = Vec.filled(f.arity.to_u64(), 0u32)
+        for k in 0..arity {
+            let at = tc.param_of_family(family, class_, k)
+            if at == 0 { continue }
+            left[at.to_u64() - 1] = tc.types.word(d.inst.args.from + k)
+            right[at.to_u64() - 1] = if k + 1 == arity { d.other } else { tc.types.word(d.inst.args.from + k) }
+        }
+        for k in 0..left.len() {
+            if left[k] != 0 { continue }
+            let name = tc.world.iface_of(family).binder(f.binders, k.to_u32()).name
+            let sym = tc.name_in(family, name)
+            left[k] = tc.types.new_skolem(tc.level, sym, 0)
+            right[k] = left[k]
+        }
+        let rhs = tc.con_app(family, right)
+        tc.add_equation(family, left, rhs)
+    }
+}
+
+/// `family args = rhs`, for every type its variables stand for.
+pub fn Tc.add_equation(mut tc: Tc, family: u32, args: Vec<u32>, rhs: u32) {
+    let vars: Vec<u32> = []
+    for a in args { tc.vars_in(a, mut vars) }
+    let telescope = tc.types.list(vars)
+    let binders = tc.out_binders(telescope, 1, [])
+    let lhs = tc.out_list(args, telescope)
+    let right = tc.out(rhs, telescope)
+    let _ = tc.world.add_fam_inst(fhc.db.FamInstRec {
+        family, binders, binder_count: telescope.len, lhs, lhs_count: args.len().to_u32(), rhs: right, kinds: 0, kind_count: 0, flags: 0, module_: 1, apart: 0
+    })
+}
+
+// Kinds ----------------------------------------------------------------------------------------
+
+/// Nothing says how many arguments it takes.
+priv const NO_ARROWS: u32 = 0xFFFF_FFFF
+
+/// How many arguments parameter `i` of `to` takes: 1 for the `f` of `newtype Fix f = Fix (f (Fix f))`.
+/// Kinds aren't worked out for this module's own declarations, so without a kind signature this
+/// looks at how the parameter is used.
+pub fn Tc.param_arrows(mut tc: Tc, to: u32, i: u32) -> u32 {
+    let t = tc.world.tycon(to)
+    if i >= t.binder_count { return 0 }
+    let kind = tc.world.iface_of(to).binder(t.binders, i).kind
+    if kind != 0 {
+        let params = tc.fresh(t.binder_count)
+        let k = tc.import_type(to, kind, params)
+        return tc.arrows_of(k)
+    }
+    if !fhc.db.is_home(to) { return 0 }
+    let key = (to.to_u64() << 32) | i.to_u64()
+    if tc.deriver.arrows.contains(key) { return tc.deriver.arrows.get(key) ?? 0 }
+    tc.deriver.arrows.insert(key, 0)
+    let mark = tc.types.start()
+    for k in 0..t.binder_count {
+        let v = tc.types.new_skolem(tc.level, 0, 0)
+        tc.types.push(v)
+    }
+    let vars = tc.types.finish(mark)
+    let v = tc.types.word(vars.from + i)
+    let found = NO_ARROWS
+    if t.class_ != 0 {
+        let c = tc.world.class_(to)
+        for k in 0..c.super_count {
+            if found == NO_ARROWS { found = tc.arrows_in(tc.import_type(to, tc.world.iface_of(to).word(c.supers + k), vars), 0, v) }
+        }
+        for k in 0..c.method_count {
+            if found != NO_ARROWS { break }
+            let m = tc.world.iface_of(to).method(c, k).to
+            // The type starts with the class itself, which says nothing.
+            let ty = tc.types.get(tc.import_type(m, tc.world.id(m).ty, vars))
+            found = tc.arrows_in(ty.b, 0, v)
+        }
+    } else if t.flavour == fhc.db.TC_SYNONYM {
+        if t.rhs != 0 { found = tc.arrows_in(tc.import_type(to, t.rhs, vars), 0, v) }
+    } else {
+        for k in 0..t.con_count {
+            let con = tc.world.iface_of(to).word(t.cons + k)
+            let c = tc.world.datacon(con)
+            let params = tc.con_params(c, vars)
+            for f in 0..c.field_count {
+                if found == NO_ARROWS { found = tc.arrows_in(tc.import_type(con, tc.world.iface_of(con).word(c.fields + f), params), 0, v) }
+            }
+        }
+    }
+    if found == NO_ARROWS { found = 0 }
+    tc.deriver.arrows.insert(key, found)
+    found
+}
+
+/// How many arguments a type of this kind takes.
+pub fn Tc.arrows_of(mut tc: Tc, kind: u32) -> u32 {
+    let count: u32 = 0
+    let at = kind
+    while at != 0 {
+        let k = tc.types.get(tc.whnf(at))
+        if k.tag() == FUN {
+            count += 1
+            at = k.b
+        } else if k.tag() == FORALL {
+            at = k.c
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// How many arguments variable `v` takes, judging by its first use in `ty`, a type that takes
+/// `outer` more arguments itself.
+priv fn Tc.arrows_in(mut tc: Tc, ty: u32, outer: u32, v: u32) -> u32 {
+    let at = tc.types.follow(ty)
+    if at == v { return outer }
+    let n = tc.types.get(at)
+    if (n.flags() & HAS_SKOLEM) == 0 { return NO_ARROWS }
+    match n.tag() {
+        CON => {
+            let is_tycon = tc.world.ent(n.a).kind == fhc.db.ENT_TYCON
+            for i in 0..n.c {
+                let takes = if is_tycon { tc.param_arrows(n.a, i) } else { 0 }
+                let found = tc.arrows_in(tc.types.word(n.b + i), takes, v)
+                if found != NO_ARROWS { return found }
+            }
+            NO_ARROWS
+        }
+        APP => {
+            let found = tc.arrows_in(n.a, outer + 1, v)
+            // Nothing says what the function wants when `v` alone is the argument.
+            if found != NO_ARROWS || tc.types.follow(n.b) == v { return found }
+            tc.arrows_in(n.b, 0, v)
+        }
+        FUN | QUAL => {
+            let found = tc.arrows_in(n.a, 0, v)
+            if found != NO_ARROWS { return found }
+            tc.arrows_in(n.b, 0, v)
+        }
+        FORALL => tc.arrows_in(n.c, 0, v)
+        _ => NO_ARROWS
+    }
+}
+
+// Constructors ---------------------------------------------------------------------------------
+
+/// What stands for a constructor's variables: the type's arguments, and new variables for those
+/// that are the constructor's own.
+pub fn Tc.con_params(mut tc: Tc, c: fhc.db.DataconRec, args: Slice) -> Slice {
+    if c.existentials == 0 { return args }
+    let mark = tc.types.start()
+    for i in 0..args.len { tc.types.push(tc.types.word(args.from + i)) }
+    for i in 0..c.existentials {
+        let name = tc.world.iface_of(c.to).binder(c.binders, args.len + i).name
+        let sym = tc.name_in(c.to, name)
+        let v = tc.types.new_skolem(tc.level, sym, 0)
+        tc.types.push(v)
+    }
+    tc.types.finish(mark)
+}
+
+/// The types of a constructor's fields in the type that the instance is for.
+pub fn Tc.fields_of(mut tc: Tc, d: Derived, con: u32) -> Vec<u32> {
+    let c = tc.world.datacon(con)
+    let params = tc.con_params(c, d.args)
+    let out: Vec<u32> = []
+    for i in 0..c.field_count { out.push(tc.import_type(con, tc.world.iface_of(con).word(c.fields + i), params)) }
+    out
+}
+
+pub fn Tc.all_cons(tc: Tc, tycon: u32) -> Vec<u32> {
+    let t = tc.world.tycon(tycon)
+    let out: Vec<u32> = []
+    for i in 0..t.con_count { out.push(tc.world.iface_of(tycon).word(t.cons + i)) }
+    out
+}
+
+/// The constructors that a value of the instance's type may have. Those of a GADT may belong to
+/// other types.
+pub fn Tc.possible_cons(mut tc: Tc, d: Derived) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for con in tc.all_cons(d.tycon) {
+        let c = tc.world.datacon(con)
+        let possible = true
+        if c.equality_count > 0 {
+            let params = tc.con_params(c, d.args)
+            for k in 0..c.equality_count {
+                let u = tc.world.iface_of(con).word(c.equalities + k * 2)
+                let ty = tc.import_type(con, tc.world.iface_of(con).word(c.equalities + k * 2 + 1), params)
+                if tc.compare(tc.types.word(params.from + u), ty) == NO { possible = false }
+            }
+        }
+        if possible { out.push(con) }
+    }
+    out
+}
+
+/// The type constructor of field `i` of `con` when its values are unlifted, like `Int#`; else 0.
+pub fn Tc.unlifted_field(mut tc: Tc, con: u32, i: u32) -> u32 {
+    let c = tc.world.datacon(con)
+    let ty = tc.world.iface_of(con).word(c.fields + i)
+    let n = tc.world.iface_of(con).ty(ty)
+    if n.tag != fhc.db.TY_CON || tc.world.ent(n.a).kind != fhc.db.ENT_TYCON { return 0 }
+    let to = n.a
+    if tc.world.tycon(to).flavour == fhc.db.TC_SYNONYM {
+        let params = tc.fresh(c.universals + c.existentials)
+        let m = tc.types.get(tc.whnf(tc.import_type(con, ty, params)))
+        if m.tag() != CON || tc.world.ent(m.a).kind != fhc.db.ENT_TYCON { return 0 }
+        to = m.a
+    }
+    let t = tc.world.tycon(to)
+    if t.rep != 0 || (t.flags & fhc.db.TC_UNLIFTED) != 0 || t.flavour == fhc.db.TC_UNBOXED_TUPLE { to } else { 0 }
+}

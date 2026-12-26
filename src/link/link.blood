@@ -1,0 +1,124 @@
+/// Links object files and shared libraries into a program for macOS on ARM64.
+///
+/// It knows what fhc, GHC and clang write for Haskell and C. When it meets anything else it says so and writes
+/// nothing; the caller then uses Apple's `ld`, which knows everything and takes several times as long.
+namespace fhc.link
+
+/// What to link.
+pub struct Order {
+    /// Object files.
+    pub objects: Vec<str>
+    /// Shared libraries, as files on the shelf, in the order of search. The last one is loaded even if nothing
+    /// comes from it; it must be the system's own, which every program has to load.
+    pub libraries: Vec<str>
+    /// Directories in which the program looks for its libraries.
+    pub paths: Vec<str>
+    /// Symbols that the program needs without naming them itself.
+    pub names: Vec<str>
+    /// Functions of a bundle that have to run before the program starts.
+    pub starters: Vec<str>
+    pub to: str
+}
+
+/// Why something can't be linked here.
+pub struct Unfit { pub why: str }
+
+/// How much of the file one thread fills at a time: whole pages.
+const STRETCH: u64 = 0x4_0000
+
+/// Links a program and writes it.
+pub fn Shelf.link(shelf: Shelf, order: Order) needs { std.sys.Fs, std.tasks.Tasks } fails { Unfit, std.sys.IoError } {
+    let opened = std.tasks.par_map_dynamic(order.objects.view_of(), 1, { p => Object.open(p) })
+    for o in opened { if o.trouble != "" { fail Unfit { why: o.trouble.clone() } } }
+    // First what a bundle has to do, because a library is ready before the program that uses it.
+    let objects: Vec<Object> = if order.starters.is_empty() { [] } else { [starters(order.starters)] }
+    objects.append_move(move opened)
+    objects.push(order.object())
+    let libraries: Vec<u64> = []
+    for l in order.libraries {
+        let .Some(i) = shelf.at.lookup(l) else { fail Unfit { why: "$l isn't on the shelf" } }
+        libraries.push(i)
+    }
+    let origins = resolve(objects, shelf, libraries)?
+    // The size of what comes first doesn't depend on addresses.
+    let blank = Layout { parts: Vec.filled(PARTS, Extent { address: 0, size: 1, at: 0, filled: 0, align: 0 }), segments: Vec.filled(3, Extent { address: 0, size: 1, at: 0, filled: 0, align: 0 }), pieces: [], size: 0 }
+    let before = commands(blank, shelf, origins, order.paths, Tail.empty(), 0, 0).len()
+    // Tools that change a program's libraries want some room.
+    let layout = lay_out(mut objects, origins.stubs.len(), origins.slots.len(), before + 32)?
+    let targets = addresses(objects, origins)
+    let p = Program { objects: move objects, origins: move origins, layout: move layout, targets: move targets }
+    let start = p.start()?
+    let tail = p.tail()
+    let name = std.path.file_name(order.to) ?? ""
+    let signed = p.layout.size + tail.size()
+    let signature = signature_size(signed, name)
+    let file: Vec<u8> = Vec.zeroed_u8(signed + signature)
+    let results = std.sync.Mutex.new(Filled { pages: [], last: NONE, trouble: "" })
+    std.tasks.par_for_chunks_mut(mut file[0..p.layout.size], STRETCH, { i, out =>
+        add(results, p.fill(i * STRETCH, mut out))
+    })
+    let filled = std.sync.Mutex.into_inner(move results)
+    if filled.trouble != "" { fail Unfit { why: move filled.trouble } }
+    tail.finish(p, filled.pages)
+    tail.write(mut file, p.layout.size)
+    let head = commands(p.layout, shelf, p.origins, order.paths, tail, start, signature)
+    file.copy_from_slice(0, head, 0, head.len())
+    sign(mut file, signed, name, p.layout.segments[0].filled, true)
+    let to = std.sys.AtomicFile.create(order.to, 0o755)?
+    try { to.write_all(file)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move to)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move to)?
+}
+
+priv fn add(all: std.sync.Mutex<Filled>, f: Filled) {
+    all.with({ mut a =>
+        a.pages.append_copy(f.pages)
+        if f.trouble != "" { a.trouble = f.trouble.clone() }
+    })
+}
+
+/// Where the program starts, counted from its beginning.
+priv fn Program.start(p: Program) -> u64 fails { Unfit } {
+    for o in p.objects { for k in o.exports { if std.bytes.eq(o.name(k.to_u64()), std.bytes.of_str("_main")) { return o.address(o.symbols[k.to_u64()]) - BASE } } }
+    fail Unfit { why: "it has no main" }
+}
+
+/// What a linker adds itself: names for the program's beginning, and what the order asks for.
+priv fn Order.object(o: Order) -> Object {
+    let x = Section { part: SKIPPED, from: 0, size: 0, at: 0, align: 0, relocations: 0, count: 0, falling: false, to: BASE }
+    let out = Object { path: "", bytes: [], sections: [x], symbols: [], exports: [0], shared: [0], hidden: [], needed: [], far: [], trouble: "" }
+    out.add("__mh_execute_header", .Global)
+    out.add("___dso_handle", .Hidden)
+    out.hidden.push(1)
+    for n in o.names {
+        out.needed.push(out.symbols.len().to_u32())
+        out.add(n, .Needed)
+    }
+    out
+}
+
+/// The addresses of functions that run before the program starts.
+priv fn starters(names: Vec<str>) -> Object {
+    let n = names.len()
+    let x = Section { part: STARTERS, from: 0, size: 8 * n, at: 0, align: 3, relocations: 8 * n, count: n, falling: false, to: 0 }
+    let out = Object { path: "", bytes: Vec.zeroed_u8(8 * n), sections: [x], symbols: [], exports: [], shared: [], hidden: [], needed: [], far: [], trouble: "" }
+    // Each is a pointer of eight bytes to a symbol by its number.
+    for i in 0..n {
+        out.bytes.push_u32_le((8 * i).to_u32())
+        out.bytes.push_u32_le(i.to_u32() | 3 << 25 | 1 << 27)
+    }
+    for name in names {
+        out.needed.push(out.symbols.len().to_u32())
+        out.add(name, .Needed)
+    }
+    out
+}
+
+priv fn Object.add(mut o: Object, name: str, move kind: Kind) {
+    o.symbols.push(Symbol { kind, uses: 0, section: 1, name: o.bytes.len().to_u32(), len: name.len().to_u32(), hash: std.hash.xxh64(std.bytes.of_str(name), 0), value: 0 })
+    o.bytes.push_str(name)
+}

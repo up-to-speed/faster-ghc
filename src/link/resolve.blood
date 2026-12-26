@@ -1,0 +1,187 @@
+namespace fhc.link
+
+const NONE: u64 = 0xffff_ffff_ffff_ffff
+/// Marks the number of an import where otherwise an address or an object file's symbol stands.
+const IMPORTED: u64 = 0x8000_0000_0000_0000
+
+/// A symbol that comes from a shared library.
+struct Import {
+    /// An object file that needs it, and its number there.
+    object: u64
+    symbol: u64
+    uses: u8
+    /// Which of the libraries that the program loads has it, from 1, and how far it is there from what the loader finds.
+    library: u64
+    place: u64
+    /// The numbers of its slot and its stub, if it has them.
+    slot: u64
+    stub: u64
+}
+
+/// Where the names in the object files come from.
+struct Origins {
+    imports: Vec<Import>
+    /// The imports with slots, and those with stubs.
+    slots: Vec<u64>
+    stubs: Vec<u64>
+    /// The libraries that the program loads, as indexes into the shelf.
+    libraries: Vec<u64>
+    /// Which of them is a bundle, from 1, or 0.
+    bundle: u64
+    /// For each object file and each symbol it needs: the object file (upper half) and symbol that define it, or
+    /// the import.
+    needed: Vec<Vec<u64>>
+    /// Places that are further than `NEAR` behind an import: the import (upper half) and how far, in order.
+    far: Vec<u64>
+}
+
+/// Numbers, found by the hashes of names.
+struct Names { hashes: Vec<u64>, numbers: Vec<u64>, mask: u64 }
+
+fn Names.sized(count: u64) -> Names {
+    let size: u64 = 64
+    while size < count * 2 { size *= 2 }
+    Names { hashes: Vec.filled(size, 0), numbers: Vec.filled(size, NONE), mask: size - 1 }
+}
+
+/// Puts a number under a hash. If there is one already, it stays and is the result.
+fn Names.put(mut n: Names, hash: u64, number: u64) -> u64 {
+    let at = hash & n.mask
+    while n.numbers[at] != NONE {
+        if n.hashes[at] == hash { return n.numbers[at] }
+        at = at + 1 & n.mask
+    }
+    n.hashes[at] = hash
+    n.numbers[at] = number
+    NONE
+}
+
+fn Names.find(n: Names, hash: u64) -> u64 {
+    let at = hash & n.mask
+    while n.numbers[at] != NONE && n.hashes[at] != hash { at = at + 1 & n.mask }
+    n.numbers[at]
+}
+
+/// Finds out where each name comes from. `order` lists the libraries on the shelf in the order of search; the last
+/// one is loaded even if nothing comes from it.
+fn resolve(objects: Vec<Object>, shelf: Shelf, order: Vec<u64>) -> Origins needs { std.tasks.Tasks } fails { Unfit } {
+    let count: u64 = 0
+    for o in objects { count += o.exports.len() + o.hidden.len() }
+    let defined = Names.sized(count)
+    for i in 0..objects.len() {
+        let o = objects[i]
+        for list in [o.exports.view_of(), o.hidden.view_of()] {
+            for k in list {
+                if defined.put(o.symbols[k.to_u64()].hash, i << 32 | k.to_u64()) != NONE { fail Unfit { why: "${readable(o, k.to_u64())} is defined twice" } }
+            }
+        }
+    }
+    let out = Origins { imports: [], slots: [], stubs: [], libraries: [], bundle: 0, needed: [], far: [] }
+    out.needed = std.tasks.par_map_dynamic(objects.view_of(), 1, { o =>
+        let found: Vec<u64> = Vec.with_capacity(o.needed.len())
+        for k in o.needed {
+            let at = defined.find(o.symbols[k.to_u64()].hash)
+            if at != NONE && !std.bytes.eq(o.name(k.to_u64()), objects[at >> 32].name(at & 0xffff_ffff)) { at = NONE }
+            found.push(at)
+        }
+        found
+    })
+    // What no object file has.
+    let known = Names.sized(std.num.max(count, 1024))
+    for i in 0..objects.len() {
+        let o = objects[i]
+        for n in 0..o.needed.len() {
+            if out.needed[i][n] != NONE { continue }
+            let k = o.needed[n].to_u64()
+            if out.imports.len() * 2 > known.mask { fail Unfit { why: "it needs too many names from libraries" } }
+            let number = known.put(o.symbols[k].hash, out.imports.len())
+            if number == NONE {
+                number = out.imports.len()
+                out.imports.push(Import { object: i, symbol: k, uses: 0, library: 0, place: 0, slot: NONE, stub: NONE })
+            } else if !std.bytes.eq(o.name(k), objects[out.imports[number].object].name(out.imports[number].symbol)) { fail Unfit { why: "two names have the same hash" } }
+            out.imports[number].uses = out.imports[number].uses | o.symbols[k].uses
+            out.needed[i][n] = IMPORTED | number
+        }
+    }
+    for i in 0..objects.len() {
+        for (symbol, distance) in objects[i].far {
+            let n = objects[i].needed.binary_search(symbol) catch { NotFound => { continue } }
+            let from = out.needed[i][n]
+            if from < IMPORTED { continue }
+            if distance.to_i64() != distance.to_u32().to_i32().to_i64() { fail Unfit { why: "a pointer is too far from ${readable(objects[i], symbol.to_u64())}" } }
+            out.far.push((from & 0xffff_ffff) << 32 | distance & 0xffff_ffff)
+        }
+    }
+    out.far.sort()
+    out.far.dedup()
+    // Exceptions of C++ find their way with tables that this linker leaves out.
+    for n in ["___cxa_throw", "___cxa_rethrow", "__Unwind_Resume", "__Unwind_RaiseException"] {
+        if known.find(std.hash.xxh64(std.bytes.of_str(n), 0)) != NONE { fail Unfit { why: "it throws exceptions" } }
+    }
+    out.find_libraries(objects, shelf, order)?
+    out
+}
+
+priv fn Origins.find_libraries(mut g: Origins, objects: Vec<Object>, shelf: Shelf, order: Vec<u64>) needs { std.tasks.Tasks } fails { Unfit } {
+    let count: u64 = 0
+    for i in order { count += shelf.libraries[i].units.len() }
+    let units = Names.sized(count)
+    // Some files describe the same library as one before them.
+    let first = Map.new<str, u64>()
+    let same: Vec<u64> = []
+    for i in 0..order.len() {
+        let l = shelf.libraries[order[i]]
+        if l.trouble != "" { fail Unfit { why: l.trouble.clone() } }
+        if !first.contains(l.install) { first.insert(l.install.clone(), i) }
+        same.push(first.lookup(l.install) ?? i)
+        for u in l.units { units.put(std.hash.xxh64(std.bytes.of_str(u), 0), i) }
+    }
+    let found = std.tasks.par_map_dynamic(g.imports.view_of(), 64, { x =>
+        let name = objects[x.object].name(x.symbol)
+        // The name of a Haskell symbol starts with its unit.
+        let unit = units.find(std.hash.xxh64(name[1..std.num.max(1, std.bytes.find_byte(name, std.num.min(1, name.len()), name.len(), '_'))], 0))
+        let place = if unit == NONE { NONE } else { shelf.libraries[order[unit]].place(name) }
+        if place == NONE {
+            for i in 0..order.len() {
+                place = shelf.libraries[order[i]].place(name)
+                if place != NONE {
+                    unit = i
+                    break
+                }
+            }
+        }
+        (unit, place)
+    })
+    let numbers: Vec<u64> = Vec.filled(order.len(), 0)
+    for i in 0..found.len() {
+        if found[i].1 == NONE { fail Unfit { why: "no library has ${readable(objects[g.imports[i].object], g.imports[i].symbol)}" } }
+        found[i].0 = same[found[i].0]
+        numbers[found[i].0] = 1
+    }
+    numbers[same[order.len() - 1]] = 1
+    for i in 0..order.len() {
+        if numbers[i] != 0 {
+            g.libraries.push(order[i])
+            numbers[i] = g.libraries.len()
+            if shelf.libraries[order[i]].is_bundle { g.bundle = numbers[i] }
+        }
+    }
+    // The loader's format has eight bits for the library, less a few values with other meanings.
+    if g.libraries.len() > 250 { fail Unfit { why: "it uses more than 250 libraries" } }
+    for i in 0..found.len() {
+        g.imports[i].library = numbers[found[i].0]
+        g.imports[i].place = found[i].1
+        let uses = g.imports[i].uses
+        if (uses & DIRECT) != 0 { fail Unfit { why: "the address of ${readable(objects[g.imports[i].object], g.imports[i].symbol)} is computed, but it is in a library" } }
+        if (uses & (CALLED | LOADED)) != 0 {
+            g.imports[i].slot = g.slots.len()
+            g.slots.push(i)
+        }
+        if (uses & CALLED) != 0 {
+            g.imports[i].stub = g.stubs.len()
+            g.stubs.push(i)
+        }
+    }
+}
+
+priv fn readable(o: Object, symbol: u64) -> str { std.text.from_utf8_lossy(o.name(symbol)) }

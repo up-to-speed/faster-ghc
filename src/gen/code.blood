@@ -1,0 +1,689 @@
+/// Compiles expressions.
+namespace fhc.gen
+
+// Positions. Before a function is compiled, its nodes are numbered in the order their code will
+// come, and every use of a variable is noted at its node's number. A variable is live if it has
+// a use between here and the end of the current branch.
+
+/// Numbers the code at `root`.
+fn Gen.number(mut g: Gen, m: fhc.stg.Module, root: u32) {
+    let e = root
+    while e != 0 {
+        let i = e.to_u64()
+        g.position += 1
+        g.at[i] = g.position
+        e = match m.codes[i] {
+            .Missing => 0
+            .Return { values } => {
+                g.note_atoms(m, values)
+                if values.len > 6 { g.has_frames = true }
+                0
+            }
+            .App { fun, args } => {
+                g.note_atom(m, fun)
+                g.note_atoms(m, args)
+                if g.may_push(m, fun, args.of(m.atoms)) { g.has_frames = true }
+                0
+            }
+            .Con { args, .. } | .Prim { args, .. } => {
+                g.note_atoms(m, args)
+                0
+            }
+            .CCall { args, .. } => {
+                g.note_atoms(m, args)
+                g.has_frames = true
+                0
+            }
+            .Jump { join, args } => {
+                g.note_atoms(m, args)
+                g.note_captures(m, join)
+                0
+            }
+            .Let { binds, body } => {
+                for b in binds.of(m.binds) {
+                    match b.rhs {
+                        .Con { args, .. } => g.note_atoms(m, args)
+                        _ => g.note_captures(m, b.var)
+                    }
+                }
+                body
+            }
+            .Join { params, rhs, body, .. } => {
+                g.has_frames = true
+                g.bound += params.len
+                g.number_branch(m, body)
+                rhs
+            }
+            .Case { scrut, alts } => {
+                g.number_branch(m, scrut)
+                if !g.f.inline[scrut.to_u64()] { g.has_frames = true }
+                match alts {
+                    .Bind { vars, body } => {
+                        g.bound += vars.len
+                        body
+                    }
+                    .Data { alts, default, .. } => {
+                        g.bound += 1
+                        let last = default
+                        for i in 0..alts.len {
+                            let a = m.data_alts[(alts.from + i).to_u64()]
+                            g.bound += a.fields.len
+                            if default == 0 && i + 1 == alts.len { last = a.body } else { g.number_branch(m, a.body) }
+                        }
+                        last
+                    }
+                    .Word { alts, default, .. } => {
+                        g.bound += 1
+                        let last = default
+                        for i in 0..alts.len {
+                            let a = m.word_alts[(alts.from + i).to_u64()]
+                            if default == 0 && i + 1 == alts.len { last = a.body } else { g.number_branch(m, a.body) }
+                        }
+                        last
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Numbers code that is followed by more, and notes where it ends.
+priv fn Gen.number_branch(mut g: Gen, m: fhc.stg.Module, e: u32) {
+    g.number(m, e)
+    g.end[e.to_u64()] = g.position
+}
+
+priv fn Gen.note(mut g: Gen, v: u32) {
+    let i = v.to_u64()
+    let this = g.uses.len().to_u32()
+    g.uses.push(Use { at: g.position, next: 0, var: v })
+    if g.vars[i].next_use == 0 { g.vars[i].next_use = this } else { g.uses[g.vars[i].last_use.to_u64()].next = this }
+    g.vars[i].last_use = this
+}
+
+priv fn Gen.note_atom(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom) {
+    if a is .Local(id) && !(m.locals[id.to_u64()].rep is .Void) { g.note(id) }
+}
+
+priv fn Gen.note_atoms(mut g: Gen, m: fhc.stg.Module, atoms: fhc.stg.List) {
+    for a in atoms.of(m.atoms) { g.note_atom(m, a) }
+}
+
+/// A closure's or join point's captured variables are used where it is allocated or jumped to.
+priv fn Gen.note_captures(mut g: Gen, m: fhc.stg.Module, v: u32) {
+    let c = g.f.captures[v.to_u64()]
+    for i in c.from..c.from + c.len { g.note(g.f.vars[i.to_u64()]) }
+    let _ = m
+}
+
+// Expressions
+
+/// Compiles the code at `root`, which ends by leaving the function or returning its results to
+/// `State.label`. Control never comes out at the end.
+fn Gen.tail(mut g: Gen, m: fhc.stg.Module, root: u32) {
+    let e = root
+    while e != 0 {
+        g.here = g.at[e.to_u64()]
+        g.locked = 0
+        e = match m.codes[e.to_u64()] {
+            .Missing => {
+                g.refuse("missing code")
+                0
+            }
+            .Return { values } => {
+                g.give(m, values.of(m.atoms))
+                0
+            }
+            .App { fun, args } => {
+                g.call(m, fun, args.of(m.atoms))
+                0
+            }
+            .CCall { call, args } if m.ccalls[call.to_u64()].safe => {
+                g.safe_call(m, m.ccalls[call.to_u64()], args.of(m.atoms))
+                0
+            }
+            .Con { .. } | .Prim { .. } | .CCall { .. } => {
+                let r = g.result(m, e, true)
+                g.give_register(r, result_rep(m, e))
+                0
+            }
+            .Jump { join, args } => {
+                g.jump(m, join, args.of(m.atoms))
+                0
+            }
+            .Let { binds, body } => {
+                g.allocate(m, binds)
+                body
+            }
+            .Join { join, params, rhs, body } => g.join(m, join, params.of(m.lists), rhs, body)
+            .Case { scrut, alts } => g.case_(m, e, scrut, alts)
+        }
+    }
+}
+
+/// The rep of the only result of a `Con`, `Prim` or `CCall`.
+priv fn result_rep(m: fhc.stg.Module, e: u32) -> fhc.stg.Rep {
+    match m.codes[e.to_u64()] {
+        .Prim { op, .. } => prim_result(op)
+        .CCall { call, .. } => m.ccalls[call.to_u64()].result
+        _ => .Ptr
+    }
+}
+
+/// Compiles a node that isn't a `Return`, `Let` or `Case` in place, and gives the register with
+/// its result, or `NONE` if there is none. `wanted` is false if nobody uses it.
+priv fn Gen.result(mut g: Gen, m: fhc.stg.Module, e: u32, wanted: bool) -> u32 {
+    match m.codes[e.to_u64()] {
+        .App { fun, .. } => if wanted { g.any_register(m, fun) } else { NONE }
+        .Con { con, args } => {
+            if !wanted { return NONE }
+            let words = g.f.heap[e.to_u64()]
+            if words == 0 {
+                let a = g.constant_con(m, con, args)
+                let r = g.grab(m, false)
+                g.load_address(r, a)
+                return r
+            }
+            let at = g.s.used + 8
+            g.s.used += words * 8
+            g.fill_con(m, con, args.of(m.atoms), at)
+            let r = g.grab(m, false)
+            g.heap_address(r, at + con_tag(m.cons[con.to_u64()].tag))
+            r
+        }
+        .Prim { op, args } => if wanted { g.prim(m, op, args.of(m.atoms)) } else { NONE }
+        .CCall { call, args } => g.unsafe_call(m, m.ccalls[call.to_u64()], args.of(m.atoms), wanted)
+        _ => {
+            g.refuse("this scrutinee")
+            NONE
+        }
+    }
+}
+
+/// A register with the value of an atom, reserved until the current node is done.
+priv fn Gen.any_register(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom) -> u32 {
+    if a is .Local(id) { return g.value(m, id) }
+    let r = g.grab(m, is_float(rep_of(m, a)))
+    g.load_atom(m, a, r)
+    r
+}
+
+/// Compiles an inline node (`Facts.inline`) and binds its results to `vars`.
+priv fn Gen.inline(mut g: Gen, m: fhc.stg.Module, root: u32, vars: [u32]) {
+    let e = root
+    while true {
+        g.here = g.at[e.to_u64()]
+        g.locked = 0
+        match m.codes[e.to_u64()] {
+            .Let { binds, body } => {
+                g.allocate(m, binds)
+                e = body
+            }
+            .Case { scrut, alts } => e = g.case_(m, e, scrut, alts)
+            .Return { values } => {
+                let list = values.of(m.atoms)
+                for i in 0..vars.len() {
+                    let v = vars[i]
+                    if v == 0 || !g.is_live_after(v) { continue }
+                    g.locked = 0
+                    let r = g.any_register(m, list[i])
+                    let again = false
+                    if list[i] is .Local(w) {
+                        for a in list[i + 1..] { if a is .Local(x) && x == w { again = true } }
+                    }
+                    g.bind(m, v, r, again)
+                }
+                return
+            }
+            _ => {
+                // It has one result, and `vars` may have `Void` parts as well.
+                let var: u32 = 0
+                for v in vars { if v != 0 && !(m.locals[v.to_u64()].rep is .Void) && g.is_live_after(v) { var = v } }
+                let r = g.result(m, e, var != 0)
+                if r != NONE && var != 0 { g.bind(m, var, r, false) }
+                return
+            }
+        }
+    }
+}
+
+/// Compiles an inline node with one result, and gives the register with it.
+priv fn Gen.inline_value(mut g: Gen, m: fhc.stg.Module, root: u32) -> u32 {
+    let e = root
+    while true {
+        g.here = g.at[e.to_u64()]
+        g.locked = 0
+        match m.codes[e.to_u64()] {
+            .Let { binds, body } => {
+                g.allocate(m, binds)
+                e = body
+            }
+            .Case { scrut, alts } => e = g.case_(m, e, scrut, alts)
+            .Return { values } => {
+                for a in values.of(m.atoms) { if !(a is .Void) { return g.any_register(m, a) } }
+                g.refuse("a choice between no values")
+                return TEMP
+            }
+            _ => return g.result(m, e, true)
+        }
+    }
+    TEMP
+}
+
+// Case
+
+/// Compiles a `Case` except for its last alternative, and returns that one's body for the caller
+/// to go on with.
+priv fn Gen.case_(mut g: Gen, m: fhc.stg.Module, e: u32, scrut: u32, alts: fhc.stg.Alts) -> u32 {
+    let last = g.end[scrut.to_u64()]
+    if g.f.inline[scrut.to_u64()] {
+        if alts is .Bind { vars, body } {
+            g.inline(m, scrut, vars.of(m.lists))
+            return body
+        }
+        if alts is .Word { binder, alts: list, default } {
+            if g.compare_and_branch(m, scrut, binder, list, default) is .Some(body) { return body }
+        }
+        let r = g.inline_value(m, scrut)
+        g.here = last
+        return g.choose(m, r, alts)
+    }
+
+    let again = g.push_frame(m, last + 1)
+    let saved = g.save()
+    g.s.base = g.s.depth
+    g.s.label = again
+    g.s.data = alts is .Data { .. }
+    g.s.end = last
+    g.tail(m, scrut)
+    g.restore(saved)
+    g.here = last
+
+    let reps: Vec<fhc.stg.Rep> = []
+    match alts {
+        .Bind { vars, .. } => for v in vars.of(m.lists) { reps.push(m.locals[v.to_u64()].rep) }
+        .Data { .. } => reps.push(.Ptr)
+        .Word { binder, .. } => reps.push(if binder != 0 { m.locals[binder.to_u64()].rep } else { .Word })
+    }
+    g.resume(m, again, reps, g.f.heap_after[e.to_u64()] * 8)
+    if alts is .Bind { vars, body } {
+        let spots = Spots.results()
+        let list = vars.of(m.lists)
+        for i in 0..list.len() { g.receive(m, list[i], spots.next(reps[i])) }
+        return body
+    }
+    g.extend(reps[0], R1, R1)
+    g.choose(m, R1, alts)
+}
+
+/// Before a call: stores what is used from position `after` on, and pushes a frame with it. The
+/// result is the label of the frame's info table and of the code that runs next.
+priv fn Gen.push_frame(mut g: Gen, m: fhc.stg.Module, after: u32) -> u32 {
+    let left = g.s.busy
+    while left != 0 {
+        let v = g.s.held[left.trailing_zeros()]
+        left &= left - 1
+        if v < SYMBOL && g.is_used(v, after, g.s.end) { g.keep(m, v) }
+    }
+    for i in g.s.fresh_from..g.fresh.len() {
+        let v = g.fresh[i]
+        if g.is_used(v, after, g.s.end) { g.keep(m, v) }
+    }
+    for i in g.s.floor..g.s.base {
+        let v = g.slots[i.to_u64()]
+        if v != 0 && v != RESERVED && g.is_used(v, after, g.s.end) { g.keep(m, v) }
+    }
+    let label = g.a.label()
+    let top = g.top()
+    g.put(top, RESERVED)
+    g.set_depth(top + 1)
+    g.a.label_address(TEMP, label)
+    g.a.store(TEMP, SP, 0)
+    label
+}
+
+/// Starts the code that runs after a call: the frame's info table, then a check for the heap that
+/// is needed up to the next call. `reps` are the results of the call.
+priv fn Gen.resume(mut g: Gen, m: fhc.stg.Module, label: u32, reps: [fhc.stg.Rep], heap: u32) {
+    let not_pointer: Vec<bool> = []
+    let i = g.s.depth - 1
+    while i > g.s.base {
+        i -= 1
+        let v = g.slots[i.to_u64()]
+        let live = v != 0 && v != RESERVED && g.is_live_after(v)
+        not_pointer.push(!(live && m.locals[v.to_u64()].rep is .Ptr))
+    }
+    g.return_info(not_pointer, label)
+    g.new_epoch()
+    // The info pointer has done its work.
+    g.put(g.s.depth - 1, 0)
+    let spots = Spots.results()
+    let in_registers: u32 = 0
+    let results: Vec<fhc.stg.Rep> = []
+    for r in reps {
+        if r is .Void { continue }
+        if spots.next(r) is .Reg(_) { in_registers += 1 }
+        results.push(r)
+    }
+    g.s.depth += spots.on_stack
+    if heap == 0 { return }
+    // `Gen.collect` may push a frame with the results that are in registers.
+    if g.s.depth + in_registers + 1 > g.deepest { g.deepest = g.s.depth + in_registers + 1 }
+    let fail = g.a.label()
+    g.check_heap(heap, fail)
+    g.stubs.push(Stub { label: fail, what: .Collect { bytes: heap, again: label, results } })
+}
+
+/// Compiles the alternatives of a `Data` or `Word` case, whose scrutinee is in register `r`,
+/// except for the last one's body, which it returns.
+priv fn Gen.choose(mut g: Gen, m: fhc.stg.Module, r: u32, alts: fhc.stg.Alts) -> u32 {
+    g.locked |= bit(r)
+    match alts {
+        .Data { binder, alts, default } => {
+            let x = g.name(m, binder, r)
+            g.choose_con(m, x, alts, default)
+        }
+        .Word { binder, alts, default } => {
+            let x = g.name(m, binder, r)
+            g.choose_word(m, x, alts, default)
+        }
+        .Bind { body, .. } => body
+    }
+}
+
+/// Binds `v`, if it is used, to the value in `r`, and gives the register to read it from.
+priv fn Gen.name(mut g: Gen, m: fhc.stg.Module, v: u32, r: u32) -> u32 {
+    if v == 0 || !g.is_live_after(v) { return r }
+    g.bind(m, v, r, false)
+    g.value(m, v)
+}
+
+priv fn Gen.choose_con(mut g: Gen, m: fhc.stg.Module, r: u32, alts: fhc.stg.List, default: u32) -> u32 {
+    if alts.len == 0 { return default }
+    let first = m.data_alts[alts.from.to_u64()]
+    if alts.len == 1 && default == 0 {
+        g.take_fields(m, r, first)
+        return first.body
+    }
+    let siblings = m.cons[first.con.to_u64()].siblings
+    let highest: u32 = 0
+    for a in alts.of(m.data_alts) { highest = std.num.max(highest, m.cons[a.con.to_u64()].tag) }
+    // The constructor's number, from 1. For a type with more than seven, a pointer tag of 7
+    // means that the info table has it.
+    g.a.tag_of(TEMP, r)
+    if siblings > MAX_TAG && highest >= MAX_TAG {
+        let known = g.a.label()
+        g.a.compare_constant(TEMP, MAX_TAG.to_u64(), TEMP2)
+        g.a.jump_if(NE, known)
+        g.a.load(TEMP, r, 0 - MAX_TAG.to_i64())
+        g.a.access(LOAD_U32, TEMP, TEMP, -4)
+        g.a.add(TEMP, TEMP, 1)
+        g.a.place(known)
+    }
+    let labels: Vec<u32> = []
+    let use_table = alts.len > 4 && siblings <= alts.len * 8
+    if use_table {
+        let otherwise = g.a.label()
+        let targets: Vec<u32> = Vec.filled((siblings + 1).to_u64(), otherwise)
+        for i in 0..alts.len {
+            let label = if default == 0 && i + 1 == alts.len { otherwise } else { g.a.label() }
+            labels.push(label)
+            targets[m.cons[m.data_alts[(alts.from + i).to_u64()].con.to_u64()].tag.to_u64()] = label
+        }
+        labels.push(otherwise)
+        g.jump_table(targets)
+    }
+    let saved = g.save()
+    for i in 0..alts.len {
+        let a = m.data_alts[(alts.from + i).to_u64()]
+        let last = default == 0 && i + 1 == alts.len
+        let next: u32 = 0
+        if use_table { g.a.place(labels[i.to_u64()]) } else if !last {
+            next = g.a.label()
+            g.a.compare_constant(TEMP, m.cons[a.con.to_u64()].tag.to_u64(), TEMP2)
+            g.a.jump_if(NE, next)
+        }
+        g.locked = bit(r)
+        if last {
+            g.take_fields(m, r, a)
+            return a.body
+        }
+        g.s.end = g.end[a.body.to_u64()]
+        g.take_fields(m, r, a)
+        g.tail(m, a.body)
+        g.restore(saved)
+        if !use_table { g.a.place(next) }
+    }
+    if use_table { g.a.place(labels[alts.len.to_u64()]) }
+    default
+}
+
+/// Loads the fields that an alternative uses from the constructor in `r`.
+priv fn Gen.take_fields(mut g: Gen, m: fhc.stg.Module, r: u32, a: fhc.stg.DataAlt) {
+    let tag = con_tag(m.cons[a.con.to_u64()].tag).to_i64()
+    let from = g.f.fields[a.con.to_u64()].from.to_u64()
+    let vars = a.fields.of(m.lists)
+    for i in 0..vars.len() {
+        let v = vars[i]
+        if v == 0 || !g.is_live_after(v) { continue }
+        let rep = m.locals[v.to_u64()].rep
+        let x = g.grab(m, is_float(rep))
+        g.a.access(load_of(rep), x & 31, r, g.f.offsets[from + i].to_i64() - tag)
+        g.hold(v, x)
+        // There can be more fields than registers, so let this one go to the stack.
+        g.locked &= ~bit(x)
+    }
+}
+
+@overflow(wrap)
+priv fn Gen.choose_word(mut g: Gen, m: fhc.stg.Module, r: u32, alts: fhc.stg.List, default: u32) -> u32 {
+    if alts.len == 0 { return default }
+    let first = m.word_alts[alts.from.to_u64()]
+    if alts.len == 1 && default == 0 { return first.body }
+    let low = first.bits
+    let high = first.bits
+    for a in alts.of(m.word_alts) {
+        if a.bits < low { low = a.bits }
+        if a.bits > high { high = a.bits }
+    }
+    let labels: Vec<u32> = []
+    let use_table = alts.len > 4 && high - low < alts.len.to_u64() * 4
+    if use_table {
+        let otherwise = g.a.label()
+        let targets: Vec<u32> = Vec.filled(high - low + 1, otherwise)
+        for i in 0..alts.len {
+            let label = if default == 0 && i + 1 == alts.len { otherwise } else { g.a.label() }
+            labels.push(label)
+            targets[m.word_alts[(alts.from + i).to_u64()].bits - low] = label
+        }
+        labels.push(otherwise)
+        g.a.constant(TEMP, low)
+        g.a.op3(SUB, TEMP, r, TEMP)
+        if default != 0 {
+            g.a.compare_constant(TEMP, high - low, TEMP2)
+            g.a.jump_if(HI, otherwise)
+        }
+        g.jump_table(targets)
+    }
+    let saved = g.save()
+    for i in 0..alts.len {
+        let a = m.word_alts[(alts.from + i).to_u64()]
+        let last = default == 0 && i + 1 == alts.len
+        let next: u32 = 0
+        if use_table { g.a.place(labels[i.to_u64()]) } else if !last {
+            next = g.a.label()
+            g.a.compare_constant(r, a.bits, TEMP)
+            g.a.jump_if(NE, next)
+        }
+        if last { return a.body }
+        g.s.end = g.end[a.body.to_u64()]
+        g.tail(m, a.body)
+        g.restore(saved)
+        if !use_table { g.a.place(next) }
+    }
+    if use_table { g.a.place(labels[alts.len.to_u64()]) }
+    default
+}
+
+/// Jumps to the label with the number in x16.
+priv fn Gen.jump_table(mut g: Gen, targets: [u32]) {
+    let table = g.a.label()
+    g.a.label_address(TEMP2, table)
+    g.a.access_indexed(LOAD_I32, TEMP, TEMP2, TEMP)
+    g.a.op3(ADD, TEMP, TEMP2, TEMP)
+    g.a.jump_reg(TEMP)
+    g.a.place(table)
+    for t in targets { g.a.distance(t, table) }
+}
+
+/// Compiles `case a < b of { 1 -> ..; _ -> .. }` without making the 0 or 1. Gives the body of the
+/// last alternative, or `.None` if the code doesn't have this form.
+priv fn Gen.compare_and_branch(mut g: Gen, m: fhc.stg.Module, scrut: u32, binder: u32, alts: fhc.stg.List, default: u32) -> Option<u32> {
+    let .Prim { op, args } = m.codes[scrut.to_u64()] else { return .None }
+    let c = condition(op)
+    if c == NONE || alternatives(.Word { binder, alts, default }) != 2 { return .None }
+    let first = m.word_alts[alts.from.to_u64()]
+    if first.bits > 1 { return .None }
+    g.here = g.at[scrut.to_u64()]
+    g.locked = 0
+    if binder != 0 && g.is_live_after(binder) { return .None }
+    g.compare(m, op, args.of(m.atoms))
+    let next = g.a.label()
+    g.a.jump_if(if first.bits == 1 { c ^ 1 } else { c }, next)
+    let saved = g.save()
+    g.s.end = g.end[first.body.to_u64()]
+    g.tail(m, first.body)
+    g.restore(saved)
+    g.a.place(next)
+    .Some(if default != 0 { default } else { m.word_alts[(alts.from + 1).to_u64()].body })
+}
+
+// Allocation
+
+/// `r` = the address `at` bytes past the old heap pointer.
+fn Gen.heap_address(mut g: Gen, r: u32, at: u32) {
+    if at >= g.s.reserve { g.a.add(r, HP, at - g.s.reserve) } else { g.a.sub(r, HP, g.s.reserve - at) }
+}
+
+/// Allocates the closures of a `Let`.
+priv fn Gen.allocate(mut g: Gen, m: fhc.stg.Module, binds: fhc.stg.List) {
+    // Their addresses come first, since they can refer to each other.
+    for i in binds.from..binds.from + binds.len {
+        let b = m.binds[i.to_u64()]
+        let v = b.var.to_u64()
+        let tag = match b.rhs {
+            .Con { con, .. } => con_tag(m.cons[con.to_u64()].tag)
+            .Fun { params, .. } => fun_tag(params.len)
+            .Thunk { .. } => 0
+        }
+        if !(b.rhs is .Con { .. }) && g.f.standard[v] == 0 {
+            g.vars[v].label = g.a.label()
+            g.queue.push(i)
+        }
+        if g.f.is_static[v] {
+            match b.rhs {
+                .Con { con, args } => {
+                    let a = g.constant_con(m, con, args)
+                    g.vars[v].home = .Static { symbol: a.symbol, at: a.at }
+                }
+                _ => {
+                    let word = g.a.data.len().to_u32()
+                    g.a.data.push(0)
+                    g.a.point_to_label(word, g.text_start, g.vars[v].label)
+                    let a = g.data_address(word, tag)
+                    g.vars[v].home = .Static { symbol: a.symbol, at: a.at }
+                }
+            }
+            continue
+        }
+        g.settle(b.var, .Heap { at: g.s.used + 8 + tag })
+        g.s.used += g.f.words[v] * 8
+    }
+    for b in binds.of(m.binds) {
+        let v = b.var.to_u64()
+        let .Heap { at } = g.vars[v].home else { continue }
+        match b.rhs {
+            .Con { con, args } => g.fill_con(m, con, args.of(m.atoms), at - con_tag(m.cons[con.to_u64()].tag))
+            .Fun { params, .. } => g.fill_closure(m, v, at - fun_tag(params.len), 8)
+            .Thunk { .. } => g.fill_closure(m, v, at, 16)
+        }
+    }
+}
+
+/// Writes a constructor `at` bytes past the old heap pointer.
+priv fn Gen.fill_con(mut g: Gen, m: fhc.stg.Module, con: u32, args: [fhc.stg.Atom], at: u32) {
+    let start = at.to_i64() - g.s.reserve.to_i64()
+    g.locked = 0
+    let symbol = g.con_info_symbol(m, con)
+    let info = g.symbol_register(m, symbol)
+    g.a.store(info, HP, start)
+    let from = g.f.fields[con.to_u64()].from.to_u64()
+    for i in 0..args.len() {
+        let rep = rep_of(m, args[i])
+        if rep is .Void { continue }
+        g.locked = 0
+        let r = g.operand(m, args[i], TEMP)
+        g.a.access(store_of(rep), r & 31, HP, start + g.f.offsets[from + i].to_i64())
+    }
+}
+
+/// Writes the function or thunk bound to `v` `at` bytes past the old heap pointer.
+priv fn Gen.fill_closure(mut g: Gen, m: fhc.stg.Module, v: u64, at: u32, header: u32) {
+    let start = at.to_i64() - g.s.reserve.to_i64()
+    g.locked = 0
+    if g.f.standard[v] != 0 {
+        let symbol = g.rts_symbol(g.f.standard[v] - 1)
+        let info = g.symbol_register(m, symbol)
+        g.a.store(info, HP, start)
+    } else {
+        g.a.label_address(TEMP, g.vars[v].label)
+        g.a.store(TEMP, HP, start)
+    }
+    let c = g.f.captures[v]
+    let offsets: Vec<u32> = []
+    closure_layout(m, c.of(g.f.vars), header, mut offsets)
+    for i in 0..offsets.len() {
+        let w = g.f.vars[c.from.to_u64() + i]
+        g.locked = 0
+        let r = g.operand(m, .Local(w), TEMP)
+        g.a.access(store_of(m.locals[w.to_u64()].rep), r & 31, HP, start + offsets[i].to_i64())
+    }
+}
+
+// Join points
+
+/// Compiles `body`, which can jump to `join`, and then starts on `join` itself: the caller goes on
+/// with `rhs`, which it returns.
+priv fn Gen.join(mut g: Gen, m: fhc.stg.Module, join: u32, params: [u32], rhs: u32, body: u32) -> u32 {
+    // Its captured variables go to the stack now. They stay in the same slots until every jump
+    // has been compiled, because each jump uses them.
+    let c = g.f.captures[join.to_u64()]
+    for i in c.from..c.from + c.len { g.keep(m, g.f.vars[i.to_u64()]) }
+    let spots = Spots.results()
+    for p in params { let _ = spots.next(m.locals[p.to_u64()].rep) }
+    let label = g.a.label()
+    let depth = g.top() + spots.on_stack
+    g.vars[join.to_u64()].label = label
+    g.vars[join.to_u64()].depth = depth
+
+    let saved = g.save()
+    g.s.end = g.end[body.to_u64()]
+    g.tail(m, body)
+    g.restore(saved)
+
+    g.here = g.end[body.to_u64()]
+    g.a.place(label)
+    g.new_epoch()
+    g.s.depth = depth
+    g.s.reserve = g.f.heap[rhs.to_u64()] * 8
+    let given = Spots.results()
+    for p in params {
+        let rep = m.locals[p.to_u64()].rep
+        match given.next(rep) {
+            .Reg { reg } => if g.is_live_after(p) { g.hold(p, reg) }
+            .Stack { word } => g.put(depth - 1 - word, p)
+            .Nowhere => {}
+        }
+    }
+    rhs
+}

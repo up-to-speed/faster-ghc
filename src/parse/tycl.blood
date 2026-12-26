@@ -1,0 +1,757 @@
+/// Declarations of types and classes: `data`, `newtype`, `type`, `class`, `instance`,
+/// `deriving` and `foreign`.
+namespace fhc.parse
+
+/// The head of a type or class declaration: its name and parameters.
+@derive(Copy)
+priv struct Head {
+    name: fhc.ast.Name
+    binders: fhc.ast.List
+    /// What's wrong with it: a place in `Parser.held` plus 1, for `release`.
+    fault: u32 = 0
+}
+
+/// `T a (b :: k)`, `a + b`, `(a + b) c`, `(+) a b`. For error messages, `what` says what's being declared and `form`
+/// how such a declaration goes on.
+priv fn head(mut p: Parser, what: str, form: str) -> Head {
+    let before = spot(p)
+    let base = mark(p)
+    let name = head_name(mut p, base)
+    while starts_binder(p) {
+        let b = head_binder(mut p)
+        keep(mut p, b)
+    }
+    if p.dead || !(p.kind is .Equal | .DColon | .Where | .Deriving | .Bar | .Semi | .VSemi | .VClose | .RBrace | .CloseQuote | .Eof) {
+        return odd_head(mut p, before, what, form)
+    }
+    Head { name, binders: list_since(mut p, base) }
+}
+
+@inline
+priv fn starts_binder(p: Parser) -> bool { p.kind is .VarId | .LParen | .PrefixAt }
+
+/// A parameter of a declared type; `@k` names an invisible one.
+priv fn head_binder(mut p: Parser) -> u32 {
+    let vis: fhc.ast.Visibility = if eat(mut p, .PrefixAt) { .Specified } else { .Required }
+    if p.kind is .Underscore || p.kind is .LParen && ahead(p, 1) is .Underscore { syntax_error(mut p) }
+    binder(mut p, vis)
+}
+
+/// The declared name, keeping the parameters that come with it.
+priv fn head_name(mut p: Parser, base: u64) -> fhc.ast.Name {
+    if p.kind is .ConId { return take_name(mut p) }
+    if paren_operator(p, 0) { return take_paren_operator(mut p) }
+    if p.kind is .LParen && !(ahead(p, 1) is .VarId && ahead(p, 2) is .DColon) {
+        if ahead(p, 1) is .RParen {
+            advance(mut p)
+            advance(mut p)
+            return plain(fhc.lex.N_UNIT)
+        }
+        if ahead(p, 1) is .Comma {
+            advance(mut p)
+            return plain(tuple_name(mut p, .RParen))
+        }
+        if ahead(p, 1) is .RArrow && ahead(p, 2) is .RParen { return arrow_name(mut p) }
+        if ahead(p, 1) is .VarId && ahead(p, 2) is .Comma { return tuple_head(mut p) }
+        advance(mut p)
+        let name = head_name(mut p, base)
+        while starts_binder(p) {
+            let b = head_binder(mut p)
+            keep(mut p, b)
+        }
+        expect(mut p, .RParen)
+        return name
+    }
+    if p.kind is .LBracket && ahead(p, 1) is .RBracket {
+        advance(mut p)
+        advance(mut p)
+        return plain(fhc.lex.N_NIL)
+    }
+    let left = head_binder(mut p)
+    keep(mut p, left)
+    let name = fhc.ast.Name {}
+    if eat(mut p, .Backquote) {
+        if !(p.kind is .ConId) { syntax_error(mut p) }
+        name = take_name(mut p)
+        expect(mut p, .Backquote)
+    } else if symbol_token(p.kind) {
+        name = take_name(mut p)
+    } else {
+        syntax_error(mut p)
+        return name
+    }
+    let right = head_binder(mut p)
+    keep(mut p, right)
+    name
+}
+
+/// `(a, b)` as the head of a declaration, which only `GHC.Classes` may write: `class (a, b) => (a, b)`
+priv fn tuple_head(mut p: Parser) -> fhc.ast.Name {
+    let commas: u64 = 0
+    advance(mut p)
+    loop {
+        let b = head_binder(mut p)
+        keep(mut p, b)
+        if !eat(mut p, .Comma) { break }
+        commas += 1
+    }
+    expect(mut p, .RParen)
+    plain(tuple_symbol(mut p, commas, true))
+}
+
+/// Whether a `=>` comes before this head ends, so a context stands first.
+priv fn context_ahead(p: Parser) -> bool {
+    let i = p.at
+    loop {
+        let t = p.toks[i]
+        if i != p.at && t.col <= p.indent && (t.flags & fhc.lex.FIRST_ON_LINE) != 0 { return false }
+        match t.kind {
+            .DArrow => return true
+            .Equal | .Bar | .DColon | .Where | .Deriving | .Eof | .Semi | .RParen | .RArrow => return false
+            .LParen | .LBracket | .LUnboxed | .LBrace => {
+                if t.name == 0 { return false }
+                i = t.name.to_u64() + 1
+            }
+            _ => i += 1
+        }
+    }
+    false
+}
+
+/// `ctx =>`, when there is one.
+priv fn optional_context(mut p: Parser) -> fhc.ast.List {
+    if !context_ahead(p) { return fhc.ast.List {} }
+    let ty = operator_type(mut p)
+    let context = context_of(mut p, ty)
+    expect(mut p, .DArrow)
+    context
+}
+
+/// `forall a b.`, when there is one. GHC's parser doesn't check the extension for constructors.
+priv fn optional_forall(mut p: Parser, checked: bool) -> fhc.ast.List {
+    if !at_forall(p) { return fhc.ast.List {} }
+    let binders = forall_binders(mut p, checked)
+    forall_dot(mut p)
+    binders
+}
+
+// Data types
+
+/// `data` and `newtype`, their instances, and `data family`.
+priv fn data_decl(mut p: Parser, place: Place, from: u32) -> u32 {
+    let is_newtype = p.kind is .Newtype
+    advance(mut p)
+    if !is_newtype && is_word(p, fhc.lex.N_FAMILY) && place is .Top | .InClass {
+        advance(mut p)
+        let end = p.end
+        let id = data_family(mut p, from)
+        // GHC's span for this declaration leaves out the name when no kind follows.
+        if place is .Top && p.ast.families[p.ast.families.len() - 1].kind == 0 { p.ast.decl_spans[id.to_u64()].end = end }
+        return id
+    }
+    if place is .InClass { return data_family(mut p, from) }
+    let is_instance = eat(mut p, .Instance) || place is .InInstance
+    data_body(mut p, is_newtype, is_instance, false, from)
+}
+
+priv fn data_family(mut p: Parser, from: u32) -> u32 {
+    let h = head(mut p, "data family", "")
+    let kind = if eat(mut p, .DColon) { type_(mut p) } else { 0 }
+    release(mut p, h.fault)
+    let family = fhc.ast.FamilyDecl { name: h.name, binders: h.binders, is_data: true, closed: false, kind, result: fhc.ast.Name {}, injective: fhc.ast.List {}, equations: fhc.ast.List {} }
+    add_family(mut p, family, from)
+}
+
+priv fn add_family(mut p: Parser, family: fhc.ast.FamilyDecl, from: u32) -> u32 {
+    let id = p.ast.families.len().to_u32()
+    p.ast.families.push(family)
+    add_decl(mut p, .Family { family: id }, from)
+}
+
+/// A `data` or `newtype` declaration from its context on.
+priv fn data_body(mut p: Parser, is_newtype: bool, is_instance: bool, type_only: bool, from: u32) -> u32 {
+    let binders = if is_instance { optional_forall(mut p, true) } else { fhc.ast.List {} }
+    let context = optional_context(mut p)
+    let name = fhc.ast.Name {}
+    let instance_: u32 = 0
+    let fault: u32 = 0
+    if is_instance {
+        instance_ = operator_type(mut p)
+    } else {
+        let h = head(mut p, if is_newtype { "newtype" } else { "data" }, " = ...")
+        name = h.name
+        binders = h.binders
+        fault = h.fault
+    }
+    let head_end = p.end
+    let kind = if eat(mut p, .DColon) { type_(mut p) } else { 0 }
+    let kind_end = p.end
+    let cons = fhc.ast.List {}
+    if kind == 0 && eat(mut p, .Equal) {
+        cons = constructors(mut p)
+    } else if eat(mut p, .Where) {
+        cons = gadt_constructors(mut p)
+    }
+    let deriving_ = deriving_clauses(mut p)
+    // GHC's span for `data T :: K` leaves out the kind when nothing follows it.
+    if p.end == kind_end { p.end = head_end }
+    let id = p.ast.datas.len().to_u32()
+    let data = fhc.ast.DataDecl { name, is_newtype, type_only, instance_, is_instance, context, binders, kind, cons, deriving_ }
+    p.ast.datas.push(data)
+    let decl = add_decl(mut p, .Data { data: id }, from)
+    if is_instance { check_family_head(mut p, instance_) }
+    check_data(mut p, fault, data, from)
+    decl
+}
+
+/// `A Int | b :+ c | D { x :: t }`
+priv fn constructors(mut p: Parser) -> fhc.ast.List {
+    let base = mark(p)
+    loop {
+        let con = constructor(mut p)
+        keep(mut p, con)
+        if !eat(mut p, .Bar) { break }
+    }
+    list_since(mut p, base)
+}
+
+priv fn constructor(mut p: Parser) -> u32 {
+    let from = start(p)
+    let binders = optional_forall(mut p, false)
+    let context = optional_context(mut p)
+    let before = spot(p)
+    let con = constructor_body(mut p, binders, context, from)
+    if p.dead || !(p.kind is .Bar | .Deriving | .Semi | .VSemi | .VClose | .RBrace | .CloseQuote | .Eof) { odd_constructor(mut p, before) }
+    con
+}
+
+/// A constructor from its name or left operand on.
+priv fn constructor_body(mut p: Parser, binders: fhc.ast.List, context: fhc.ast.List, from: u32) -> u32 {
+    let base = mark(p)
+    let at = start(p)
+    let name = con_head(mut p)
+    if name.sym == 0 && p.kind is .LBracket && ahead(p, 1) is .RBracket {
+        // `data List a = [] | a : List a` in `GHC.Types`
+        advance(mut p)
+        advance(mut p)
+        name = plain(fhc.lex.N_NIL)
+    }
+    if name.sym == 0 && p.kind is .LParen && ahead(p, 1) is .RParen {
+        advance(mut p)
+        advance(mut p)
+        name = plain(fhc.lex.N_UNIT)
+    }
+    if name.sym != 0 && p.kind is .LBrace {
+        let names = one_name(mut p, name, at)
+        let fields = record_fields(mut p)
+        return add_con(mut p, fhc.ast.ConDecl { names, binders, context, args: fhc.ast.List {}, fields, is_record: true, span: span_from(p, from) })
+    }
+    let name_end = p.end
+    if name.sym != 0 {
+        while starts_type_atom(p) {
+            let arg = type_atom(mut p)
+            keep(mut p, arg)
+        }
+        if !at_con_operator(p) {
+            let args = list_since(mut p, base)
+            let id = add_name(mut p, name, at)
+            p.ast.name_spans[id.to_u64()] = fhc.ast.Span { start: at, end: name_end }
+            keep(mut p, id)
+            let names = list_since(mut p, base)
+            return add_con(mut p, fhc.ast.ConDecl { names, binders, context, args, fields: fhc.ast.List {}, span: span_from(p, from) })
+        }
+        // `Maybe a :| b`: what looked like a constructor is the left operand's type.
+        let left = add_type(mut p, .Con { name, promoted: false }, at)
+        p.ast.type_spans[left.to_u64()].end = name_end
+        for i in base..p.work.len() {
+            let arg = p.work[i]
+            left = add_type(mut p, .App { fun: left, arg }, at)
+            p.ast.type_spans[left.to_u64()].end = p.ast.type_spans[arg.to_u64()].end
+        }
+        p.work.truncate(base)
+        return infix_constructor(mut p, binders, context, left, from)
+    }
+    let left = applied_type(mut p)
+    if p.ast.types[left.to_u64()] is .Tuple { boxed, items } && !at_con_operator(p) {
+        // `data Tuple2 a b = (a, b)` in `GHC.Tuple.Prim`
+        let sym = if items.len > 0 { tuple_symbol(mut p, items.len.to_u64() - 1, boxed) } else { fhc.lex.N_UNBOXED_UNIT }
+        let names = one_name(mut p, plain(sym), at)
+        return add_con(mut p, fhc.ast.ConDecl { names, binders, context, args: items, fields: fhc.ast.List {}, span: span_from(p, from) })
+    }
+    infix_constructor(mut p, binders, context, left, from)
+}
+
+/// `left :+ right`, from the operator on.
+priv fn infix_constructor(mut p: Parser, binders: fhc.ast.List, context: fhc.ast.List, left: u32, from: u32) -> u32 {
+    let at = start(p)
+    let name = fhc.ast.Name {}
+    if eat(mut p, .Backquote) {
+        name = take_name(mut p)
+        expect(mut p, .Backquote)
+    } else if p.kind is .ConSym | .Colon {
+        name = take_name(mut p)
+    } else {
+        syntax_error(mut p)
+    }
+    let names = one_name(mut p, name, at)
+    let right = applied_type(mut p)
+    let base = mark(p)
+    keep(mut p, left)
+    keep(mut p, right)
+    let args = list_since(mut p, base)
+    add_con(mut p, fhc.ast.ConDecl { names, binders, context, args, fields: fhc.ast.List {}, infix: true, span: span_from(p, from) })
+}
+
+priv fn one_name(mut p: Parser, name: fhc.ast.Name, from: u32) -> fhc.ast.List {
+    let id = add_name(mut p, name, from)
+    let base = mark(p)
+    keep(mut p, id)
+    list_since(mut p, base)
+}
+
+priv fn add_con(mut p: Parser, con: fhc.ast.ConDecl) -> u32 {
+    let id = p.ast.cons.len().to_u32()
+    p.ast.cons.push(con)
+    id
+}
+
+/// `{ x, y :: t, z :: u }`
+priv fn record_fields(mut p: Parser) -> fhc.ast.List {
+    push_block(mut p, 0, false)
+    expect(mut p, .LBrace)
+    let base = mark(p)
+    while !(p.kind is .RBrace | .Eof) {
+        let from = start(p)
+        let names = binding_names(mut p)
+        if p.kind is .PrefixPercent {
+            // A field's multiplicity: `x %1 :: t`
+            advance(mut p)
+            let _ = type_atom(mut p)
+        }
+        expect(mut p, .DColon)
+        let ty = type_(mut p)
+        let id = p.ast.con_fields.len().to_u32()
+        p.ast.con_fields.push(fhc.ast.ConField { names, ty, span: span_from(p, from) })
+        keep(mut p, id)
+        if !eat(mut p, .Comma) { break }
+    }
+    let fields = list_since(mut p, base)
+    pop_block(mut p)
+    expect(mut p, .RBrace)
+    fields
+}
+
+/// The block after `where`: `A, B :: forall a. ctx => t -> T a` or `C :: { x :: t } -> T a`.
+priv fn gadt_constructors(mut p: Parser) -> fhc.ast.List {
+    let end = p.end
+    let block = open_block(mut p, false)
+    let base = mark(p)
+    let first = true
+    while block_next(mut p, block, first) {
+        first = false
+        if !(p.kind is .ConId | .LParen) {
+            block_stop(mut p, block)
+            break
+        }
+        let from = start(p)
+        let names = con_names(mut p)
+        expect(mut p, .DColon)
+        let binders = optional_forall(mut p, true)
+        let context = optional_context(mut p)
+        if p.kind is .LBrace {
+            let fields = record_fields(mut p)
+            if p.kind is .PrefixPercent {
+                advance(mut p)
+                let _ = type_atom(mut p)
+            }
+            expect(mut p, .RArrow)
+            let result = type_(mut p)
+            let con = add_con(mut p, fhc.ast.ConDecl { names, binders, context, args: fhc.ast.List {}, fields, is_record: true, result, span: span_from(p, from) })
+            keep(mut p, con)
+            continue
+        }
+        let inner = mark(p)
+        let result: u32 = 0
+        loop {
+            let ty = if at_forall(p) { type_(mut p) } else { operator_type(mut p) }
+            if p.kind is .PrefixPercent {
+                advance(mut p)
+                let _ = type_atom(mut p)
+                expect(mut p, .RArrow)
+                keep(mut p, ty)
+            } else if p.kind is .RArrow || lolly(p) {
+                advance(mut p)
+                keep(mut p, ty)
+            } else {
+                result = ty
+                break
+            }
+        }
+        // GHC looks through parentheses here, so `C :: a -> (b -> T)` has two arguments.
+        loop {
+            match p.ast.types[result.to_u64()] {
+                .Paren { arg } => result = arg
+                .Fun { arg, res, .. } => {
+                    keep(mut p, arg)
+                    result = res
+                }
+                _ => break
+            }
+        }
+        let args = list_since(mut p, inner)
+        let con = add_con(mut p, fhc.ast.ConDecl { names, binders, context, args, fields: fhc.ast.List {}, result, span: span_from(p, from) })
+        keep(mut p, con)
+    }
+    // GHC leaves a closing brace out of the declaration's span.
+    let n = p.work.len()
+    p.end = if n > base { p.ast.cons[p.work[n - 1].to_u64()].span.end } else { end }
+    list_since(mut p, base)
+}
+
+/// Any number of `deriving` clauses.
+priv fn deriving_clauses(mut p: Parser) -> fhc.ast.List {
+    let base = mark(p)
+    while p.kind is .Deriving {
+        let from = start(p)
+        advance(mut p)
+        let strategy = deriving_strategy(mut p)
+        let inner = mark(p)
+        if p.kind is .LParen {
+            advance(mut p)
+            while !(p.kind is .RParen | .Eof) {
+                let ty = type_kinded(mut p)
+                keep(mut p, ty)
+                if !eat(mut p, .Comma) { break }
+            }
+            expect(mut p, .RParen)
+        } else {
+            let at = start(p)
+            if !(p.kind is .ConId | .QConId) { syntax_error(mut p) }
+            let name = take_name(mut p)
+            let ty = add_type(mut p, .Con { name, promoted: false }, at)
+            keep(mut p, ty)
+        }
+        let types = list_since(mut p, inner)
+        let via: u32 = 0
+        if is_word(p, fhc.lex.N_VIA) {
+            advance(mut p)
+            via = type_kinded(mut p)
+            strategy = .Via
+        }
+        let id = p.ast.derivs.len().to_u32()
+        p.ast.derivs.push(fhc.ast.DerivClause { strategy, via, types, span: span_from(p, from) })
+        keep(mut p, id)
+    }
+    list_since(mut p, base)
+}
+
+priv fn deriving_strategy(mut p: Parser) -> fhc.ast.Strategy {
+    if eat(mut p, .Newtype) { return .Newtype }
+    if is_word(p, fhc.lex.N_STOCK) {
+        advance(mut p)
+        return .Stock
+    }
+    if is_word(p, fhc.lex.N_ANYCLASS) {
+        advance(mut p)
+        return .Anyclass
+    }
+    .Unspecified
+}
+
+/// `deriving stock instance ctx => C t`
+priv fn deriving_decl(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let strategy = deriving_strategy(mut p)
+    let via: u32 = 0
+    if is_word(p, fhc.lex.N_VIA) {
+        advance(mut p)
+        via = type_kinded(mut p)
+        strategy = .Via
+    }
+    expect(mut p, .Instance)
+    let overlap = overlap_pragma(mut p)
+    let ty = type_(mut p)
+    add_decl(mut p, .Deriving { strategy, via, overlap, ty }, from)
+}
+
+priv fn overlap_pragma(mut p: Parser) -> fhc.ast.Overlap {
+    let overlap: fhc.ast.Overlap = match p.kind {
+        .PragmaOverlappable => .Overlappable
+        .PragmaOverlapping => .Overlapping
+        .PragmaOverlaps => .Overlaps
+        .PragmaIncoherent => .Incoherent
+        _ => return .None
+    }
+    advance(mut p)
+    expect(mut p, .PragmaClose)
+    overlap
+}
+
+// `type`
+
+priv fn type_decl(mut p: Parser, place: Place, from: u32) -> u32 {
+    advance(mut p)
+    if p.kind is .Instance {
+        advance(mut p)
+        return equation_decl(mut p, from, place is .InClass)
+    }
+    if is_word(p, fhc.lex.N_FAMILY) && (p.on.type_families || ahead(p, 1) is .ConId | .VarId | .LParen) {
+        advance(mut p)
+        return type_family(mut p, place, from)
+    }
+    if place is .InInstance { return equation_decl(mut p, from, false) }
+    if place is .InClass {
+        // `type F a`, or a default: `type F a = t`
+        if at_forall(p) || class_default(p) { return equation_decl(mut p, from, true) }
+        return type_family(mut p, place, from)
+    }
+    if p.kind is .Data {
+        advance(mut p)
+        return data_body(mut p, false, false, true, from)
+    }
+    if is_word(p, fhc.lex.N_ROLE) && ahead(p, 1) is .ConId | .LParen && !(ahead(p, 2) is .Equal) { return role_decl(mut p, from) }
+    // `type T, (+) :: k`
+    let after: u64 = if p.kind is .ConId { 1 } else if paren_operator(p, 0) { 3 } else { 0 }
+    if after > 0 && ahead(p, after) is .DColon | .Comma {
+        let base = mark(p)
+        loop {
+            let at = start(p)
+            let name = type_name(mut p)
+            let id = add_name(mut p, name, at)
+            keep(mut p, id)
+            if !eat(mut p, .Comma) { break }
+        }
+        let names = list_since(mut p, base)
+        expect(mut p, .DColon)
+        let kind = type_kinded(mut p)
+        return add_decl(mut p, .KindSig { names, kind }, from)
+    }
+    let h = head(mut p, "type", " = ...")
+    expect(mut p, .Equal)
+    let rhs = type_kinded(mut p)
+    release(mut p, h.fault)
+    add_decl(mut p, .Synonym { name: h.name, binders: h.binders, rhs }, from)
+}
+
+/// A type constructor's name: `T`, `M.T`, `(+)`.
+priv fn type_name(mut p: Parser) -> fhc.ast.Name {
+    if p.kind is .ConId | .QConId { return take_name(mut p) }
+    if paren_operator(p, 0) { return take_paren_operator(mut p) }
+    if p.kind is .LParen && ahead(p, 1) is .RParen {
+        advance(mut p)
+        advance(mut p)
+        return plain(fhc.lex.N_UNIT)
+    }
+    if p.kind is .LParen && ahead(p, 1) is .Comma {
+        advance(mut p)
+        return plain(tuple_name(mut p, .RParen))
+    }
+    if p.kind is .LBracket && ahead(p, 1) is .RBracket {
+        advance(mut p)
+        advance(mut p)
+        return plain(fhc.lex.N_NIL)
+    }
+    if p.kind is .LParen && ahead(p, 1) is .RArrow && ahead(p, 2) is .RParen { return arrow_name(mut p) }
+    syntax_error(mut p)
+    fhc.ast.Name {}
+}
+
+/// `(->)`
+priv fn arrow_name(mut p: Parser) -> fhc.ast.Name {
+    for _ in 0..3 { advance(mut p) }
+    plain(fhc.lex.N_ARROW)
+}
+
+/// Whether the associated type here, after `type`, is given a default: it has an `=`, and not
+/// the kind that names the result, `= r | r -> a`.
+priv fn class_default(p: Parser) -> bool {
+    let i = p.at
+    loop {
+        let t = p.toks[i]
+        if i != p.at && t.col <= p.indent && (t.flags & fhc.lex.FIRST_ON_LINE) != 0 { return false }
+        match t.kind {
+            .Equal => break
+            .Eof | .Semi | .DColon | .RBrace | .Bar => return false
+            .LParen | .LBracket | .LUnboxed | .LBrace => {
+                if t.name == 0 { return false }
+                i = t.name.to_u64() + 1
+            }
+            _ => i += 1
+        }
+    }
+    // Look for the bar of an injectivity annotation after the result's binder.
+    i += 1
+    let k = p.toks[i].kind
+    if k is .LParen && p.toks[i].name != 0 { i = p.toks[i].name.to_u64() + 1 } else if k is .VarId { i += 1 } else { return true }
+    !(p.toks[i].kind is .Bar)
+}
+
+/// `type family F a = r | r -> a where ..`, after `family`.
+priv fn type_family(mut p: Parser, place: Place, from: u32) -> u32 {
+    let h = head(mut p, "type family", "")
+    let kind: u32 = 0
+    let result = fhc.ast.Name {}
+    let injective = fhc.ast.List {}
+    if eat(mut p, .DColon) {
+        kind = type_(mut p)
+    } else if eat(mut p, .Equal) {
+        let b = binder(mut p, .Specified)
+        result = p.ast.binders[b.to_u64()].name
+        kind = p.ast.binders[b.to_u64()].kind
+        if eat(mut p, .Bar) {
+            let _ = type_variable(mut p)
+            expect(mut p, .RArrow)
+            injective = variable_names(mut p)
+        }
+    }
+    let closed = false
+    let equations = fhc.ast.List {}
+    if place is .Top && eat(mut p, .Where) {
+        closed = true
+        equations = family_equations(mut p)
+        if h.fault != 0 {
+            let text = "${p.held[h.fault.to_u64() - 1].text} where ..."
+            p.held[h.fault.to_u64() - 1].text = text
+        }
+    }
+    release(mut p, h.fault)
+    add_family(mut p, fhc.ast.FamilyDecl { name: h.name, binders: h.binders, is_data: false, closed, kind, result, injective, equations }, from)
+}
+
+/// Type variables one after another, as `Ast.names`.
+priv fn variable_names(mut p: Parser) -> fhc.ast.List {
+    let base = mark(p)
+    while p.kind is .VarId {
+        let at = start(p)
+        let name = take_name(mut p)
+        let id = add_name(mut p, name, at)
+        keep(mut p, id)
+    }
+    list_since(mut p, base)
+}
+
+/// The block of a closed family's equations. `where ..` with two dots stands for an abstract
+/// family in an hs-boot file.
+priv fn family_equations(mut p: Parser) -> fhc.ast.List {
+    let block = open_block(mut p, false)
+    let base = mark(p)
+    let first = true
+    while block_next(mut p, block, first) {
+        first = false
+        if eat(mut p, .DotDot) { continue }
+        if !(starts_type_atom(p) || at_forall(p)) {
+            block_stop(mut p, block)
+            break
+        }
+        let from = start(p)
+        let id = equation_decl(mut p, from, false)
+        keep(mut p, id)
+    }
+    list_since(mut p, base)
+}
+
+/// `forall a. F a = t`
+priv fn equation_decl(mut p: Parser, from: u32, is_default: bool) -> u32 {
+    let binders = optional_forall(mut p, true)
+    let lhs = operator_type(mut p)
+    expect(mut p, .Equal)
+    let rhs = type_kinded(mut p)
+    check_family_head(mut p, lhs)
+    add_decl(mut p, .Equation { binders, lhs, rhs, is_default }, from)
+}
+
+/// `type role T nominal _ phantom`
+priv fn role_decl(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let name = type_name(mut p)
+    let base = mark(p)
+    while p.kind is .VarId | .Underscore {
+        let at = start(p)
+        let role = if p.kind is .VarId { take_name(mut p) } else {
+            advance(mut p)
+            fhc.ast.Name {}
+        }
+        let id = add_name(mut p, role, at)
+        keep(mut p, id)
+    }
+    let roles = list_since(mut p, base)
+    add_decl(mut p, .Role { name, roles }, from)
+}
+
+// Classes and instances
+
+priv fn class_decl(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let context = optional_context(mut p)
+    let h = head(mut p, "class", " where ...")
+    let base = mark(p)
+    if eat(mut p, .Bar) {
+        loop {
+            let left = variable_names(mut p)
+            expect(mut p, .RArrow)
+            let right = variable_names(mut p)
+            let id = p.ast.fundeps.len().to_u32()
+            p.ast.fundeps.push(fhc.ast.FunDep { from: left, to: right })
+            keep(mut p, id)
+            if !eat(mut p, .Comma) { break }
+        }
+    }
+    let fundeps = list_since(mut p, base)
+    let body = if eat(mut p, .Where) { decls(mut p, .InClass) } else { fhc.ast.List {} }
+    release(mut p, h.fault)
+    let id = p.ast.classes.len().to_u32()
+    p.ast.classes.push(fhc.ast.ClassDecl { context, name: h.name, binders: h.binders, fundeps, decls: body })
+    add_decl(mut p, .Class { class_: id }, from)
+}
+
+priv fn instance_decl(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let overlap = overlap_pragma(mut p)
+    let ty = type_(mut p)
+    let body = if eat(mut p, .Where) { decls(mut p, .InInstance) } else { fhc.ast.List {} }
+    let id = p.ast.instances.len().to_u32()
+    p.ast.instances.push(fhc.ast.InstanceDecl { overlap, ty, decls: body })
+    add_decl(mut p, .Instance { instance_: id }, from)
+}
+
+// Foreign functions
+
+/// `foreign import ccall unsafe "math.h sin" c_sin :: Double -> Double`
+priv fn foreign_decl(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let is_export = false
+    if p.kind is .Import {
+        advance(mut p)
+    } else if is_word(p, fhc.lex.N_EXPORT) {
+        is_export = true
+        advance(mut p)
+    } else {
+        syntax_error(mut p)
+    }
+    let conv: fhc.ast.CallConv = .CCall
+    if p.kind is .VarId {
+        let w = word(p)
+        if w == fhc.lex.N_CAPI { conv = .CApi } else if w == fhc.lex.N_PRIM { conv = .Prim } else if w == fhc.lex.N_STDCALL { conv = .StdCall } else if w == fhc.lex.N_JAVASCRIPT { conv = .JavaScript } else if w != fhc.lex.N_CCALL { syntax_error(mut p) }
+        advance(mut p)
+    } else {
+        syntax_error(mut p)
+    }
+    let safety: u32 = 0
+    if p.kind is .VarId && !(ahead(p, 1) is .DColon) {
+        let w = word(p)
+        if w == fhc.lex.N_UNSAFE || w == fhc.lex.N_SAFE || w == fhc.lex.N_INTERRUPTIBLE {
+            safety = if w == fhc.lex.N_UNSAFE { 1 } else if w == fhc.lex.N_SAFE { 0 } else { 2 }
+            advance(mut p)
+        }
+    }
+    let entity: u32 = if p.kind is .String { literal(mut p) } else { 0 }
+    let name: fhc.ast.Name = if p.kind is .VarId { take_name(mut p) } else if paren_operator(p, 0) { take_paren_operator(mut p) } else {
+        syntax_error(mut p)
+        fhc.ast.Name {}
+    }
+    expect(mut p, .DColon)
+    let ty = type_(mut p)
+    let id = p.ast.foreigns.len().to_u32()
+    p.ast.foreigns.push(fhc.ast.ForeignDecl { is_export, conv, safety, entity, name, ty })
+    add_decl(mut p, .Foreign { foreign_: id }, from)
+}

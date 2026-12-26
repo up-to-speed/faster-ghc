@@ -1,0 +1,606 @@
+/// What GHC says when a construct isn't what it should be.
+///
+/// GHC reads the left side of an equation, the pattern of a statement or alternative and the head of a type
+/// declaration with the grammar of expressions and types, and checks afterwards that they are what they should be.
+/// We read them directly, which is faster but stops elsewhere when they're wrong. So when one goes wrong, the
+/// functions here go back and read it GHC's way, to report what GHC would. Files without errors never get here.
+namespace fhc.parse
+
+/// A place in the file to go back to.
+@derive(Copy)
+priv struct Spot {
+    at: u64
+    kind: fhc.lex.Tok
+    end: u32
+    indent: u32
+    quiet: bool
+    dead: bool
+    work: u64
+    diags: u64
+    later: u64
+}
+
+@inline
+priv fn spot(p: Parser) -> Spot {
+    Spot { at: p.at, kind: p.kind, end: p.end, indent: p.indent, quiet: p.quiet, dead: p.dead, work: p.work.len(), diags: p.diags.len(), later: p.later.len() }
+}
+
+priv fn go_back(mut p: Parser, to: Spot) {
+    p.at = to.at
+    p.kind = to.kind
+    p.end = to.end
+    p.indent = to.indent
+    p.quiet = to.quiet
+    p.dead = to.dead
+    p.work.truncate(to.work)
+    p.diags.truncate(to.diags)
+    p.later.truncate(to.later)
+}
+
+/// Syntax that only patterns have (`x@p`, `!p`, `~p`, `e -> p`), met in an expression that may turn out to be one.
+/// The expression is a `Missing`, and `arg` the pattern inside it.
+@derive(Copy)
+priv struct Odd { expr: u32, arg: u32 }
+
+priv fn add_odd(mut p: Parser, arg: u32, from: u32) -> u32 {
+    let id = add_expr(mut p, .Missing, from)
+    p.odd.push(Odd { expr: id, arg })
+    id
+}
+
+priv fn nth(p: Parser, items: fhc.ast.List, i: u32) -> u32 { p.ast.lists[(items.from + i).to_u64()] }
+
+priv fn expr_text(p: Parser, e: u32) -> str {
+    let at = p.ast.expr_spans[e.to_u64()]
+    source(p, at.start, at.end)
+}
+
+priv fn type_text(p: Parser, ty: u32) -> str {
+    let at = p.ast.type_spans[ty.to_u64()]
+    source(p, at.start, at.end)
+}
+
+// Second readings
+
+/// For a lambda or alternative whose patterns aren't followed by what should come next. `many` reads any number of
+/// arguments, as after a backslash; otherwise there's one pattern.
+@cold
+priv fn odd_patterns(mut p: Parser, before: Spot, many: bool) {
+    if before.dead { return }
+    go_back(mut p, before)
+    let was = p.either
+    p.either = true
+    loop {
+        if many && !(starts_argument(p.kind) || starts_block(p.kind)) { break }
+        let e = if many { aexp(mut p) } else { expr(mut p) }
+        if p.dead || misfit(mut p, e) { break }
+        if !many { break }
+    }
+    p.either = was
+    // The patterns are fine, and what follows isn't.
+    syntax_error(mut p)
+}
+
+/// For a statement whose pattern isn't followed by `<-`, or that has one where we saw no pattern. Gives the pattern
+/// if there is one after all.
+@cold
+priv fn odd_bind(mut p: Parser, before: Spot) -> u32 {
+    if before.dead { return 0 }
+    go_back(mut p, before)
+    let was = p.either
+    p.either = true
+    let e = expr(mut p)
+    p.either = was
+    if p.dead { return 0 }
+    if !(p.kind is .LArrow) {
+        syntax_error(mut p)
+        return 0
+    }
+    if misfit(mut p, e) { return 0 }
+    go_back(mut p, before)
+    pattern(mut p)
+}
+
+/// For a declaration that starts like an equation and isn't one.
+@cold
+priv fn odd_equation(mut p: Parser, before: Spot) -> u32 {
+    if before.dead { return 0 }
+    go_back(mut p, before)
+    let was = p.either
+    p.either = true
+    let e = operators(mut p)
+    p.either = was
+    let typed = eat(mut p, .DColon)
+    if typed { let _ = type_(mut p) }
+    if p.kind is .Equal | .Bar {
+        // GHC looks at the left side once it has the right side.
+        let _ = right_side(mut p, .Equal)
+        if p.dead { return 0 }
+        let bad = if typed { misfit(mut p, e) } else { equation_misfit(mut p, e) }
+        if bad { return 0 }
+    } else if typed {
+        return invalid_signature(mut p, e)
+    }
+    syntax_error(mut p)
+    0
+}
+
+/// `f x :: t`: what stands before the colons isn't a name.
+@cold
+priv fn invalid_signature(mut p: Parser, e: u32) -> u32 {
+    let at = p.ast.expr_spans[e.to_u64()]
+    let text = "Invalid type signature: ${source(p, at.start, at.end)} :: ...\nSuggested fix: A type signature should be of form <variables> :: <type>"
+    error_at(mut p, 94426, at.start, at.end, text)
+    0
+}
+
+// Expressions that should be patterns
+
+@cold
+priv fn blame(mut p: Parser, e: u32, code: u32, text: str) -> bool {
+    let at = p.ast.expr_spans[e.to_u64()]
+    error_at(mut p, code, at.start, at.end, text)
+    true
+}
+
+/// Reports why the expression `e` can't be a pattern, if it can't.
+priv fn misfit(mut p: Parser, e: u32) -> bool { bad_syntax(mut p, e) || bad_shape(mut p, e) }
+
+/// Like `misfit`, for the whole left side of an equation. The arguments of the function it defines are patterns.
+priv fn equation_misfit(mut p: Parser, e: u32) -> bool {
+    if bad_syntax(mut p, e) { return true }
+    let args: Vec<u32> = []
+    let head = e
+    loop {
+        match p.ast.exprs[head.to_u64()] {
+            .Var { .. } => break
+            .App { fun, arg } => {
+                args.push(arg)
+                head = fun
+            }
+            .Paren { arg } if args.len() > 0 => head = arg
+            .Infix { items } => {
+                let i = variable_operator(p, items)
+                if i == 0 { return bad_shape(mut p, e) }
+                if !bad_chain(mut p, items, 0, i) && !bad_chain(mut p, items, i + 1, items.len) { return false }
+                let last = p.diags.len() - 1
+                if p.diags[last].code == 7626 {
+                    let text = "${p.diags[last].text}\nIn a function binding for the ‘${expr_text(p, nth(p, items, i))}’ operator."
+                    p.diags[last].text = text
+                }
+                return true
+            }
+            _ => return bad_shape(mut p, e)
+        }
+    }
+    let n = args.len()
+    while n > 0 {
+        n -= 1
+        if bad_shape(mut p, args[n]) { return true }
+    }
+    false
+}
+
+/// The place of the last operator in `items` that isn't a constructor, or 0.
+priv fn variable_operator(p: Parser, items: fhc.ast.List) -> u32 {
+    let at: u32 = 0
+    let i: u32 = 0
+    loop {
+        if p.ast.exprs[nth(p, items, i).to_u64()] is .Minus { i += 1 }
+        i += 1
+        if i >= items.len { return at }
+        if !(p.ast.exprs[nth(p, items, i).to_u64()] is .Con { .. }) { at = i }
+        i += 1
+    }
+    at
+}
+
+/// GHC's first check: every part of `e` has the syntax of a pattern.
+priv fn bad_syntax(mut p: Parser, e: u32) -> bool {
+    match p.ast.exprs[e.to_u64()] {
+        .Var { .. } | .Con { .. } | .Hole { .. } | .QuasiQuote { .. } | .Splice { typed: false, .. } => false
+        .Missing => {
+            for odd in p.odd.clone() {
+                if odd.expr == e { return misfit(mut p, odd.arg) }
+            }
+            false
+        }
+        .App { fun, arg } => bad_syntax(mut p, fun) || bad_syntax(mut p, arg)
+        .TypeApp { fun, .. } => bad_syntax(mut p, fun)
+        .Paren { arg } => bad_syntax(mut p, arg)
+        .Sig { arg, .. } | .Sum { arg, .. } => misfit(mut p, arg)
+        .Lit { lit } => match p.ast.lits[lit.to_u64()] {
+            .PrimStr { .. } => blame_text(mut p, e, 69925, "Illegal unboxed string literal in pattern:\n")
+            .PrimDouble { .. } | .PrimFloat { .. } => blame_text(mut p, e, 76595, "Illegal unboxed floating point literal in pattern:\n")
+            _ => false
+        }
+        .Infix { items } => bad_operands(mut p, items)
+        .Negate { arg } => bad_syntax(mut p, arg) || !is_number(p, arg) && blame_text(mut p, e, 7626, "Parse error in pattern: ")
+        .List { items } | .Tuple { items, .. } => {
+            for i in 0..items.len { if nth(p, items, i) != 0 && bad_syntax(mut p, nth(p, items, i)) { return true } }
+            for i in 0..items.len {
+                if nth(p, items, i) == 0 { return blame(mut p, e, 9646, "Tuple section in pattern context") }
+                if bad_shape(mut p, nth(p, items, i)) { return true }
+            }
+            false
+        }
+        .RecordCon { fields, .. } => {
+            if bad_fields(mut p, e, fields) { return true }
+            for i in 0..fields.len {
+                let arg = p.ast.fields[nth(p, fields, i).to_u64()].arg
+                if arg != 0 && bad_shape(mut p, arg) { return true }
+            }
+            false
+        }
+        .RecordUpdate { arg, fields } => bad_syntax(mut p, arg) || bad_fields(mut p, e, fields) || blame_text(mut p, arg, 8195, "Not a record constructor: ")
+        .SectionR { op, arg } => {
+            if bad_syntax(mut p, arg) { return true }
+            let from = expr_start(p, op)
+            let to = p.ast.expr_spans[arg.to_u64()].end
+            let text = "Parse error in pattern: ${source(p, from, to)}"
+            error_at(mut p, 72516, from, to, text)
+            true
+        }
+        .SectionL { arg, op } => {
+            let from = expr_start(p, arg)
+            let to = p.ast.expr_spans[op.to_u64()].end
+            let text = "Expression syntax in pattern: ${source(p, from, to)}"
+            error_at(mut p, 4584, from, to, text)
+            true
+        }
+        // These are read whole before GHC objects to them, so mistakes in their bodies come first.
+        .Lam { match_ } => bad_body(mut p, match_) || blame(mut p, e, 482, "Lambda-syntax in pattern.\nPattern matching on functions is not possible.")
+        .LamCase { matches } => bad_bodies(mut p, matches) || blame(mut p, e, 7636, "\\case ...-syntax in pattern")
+        .LamCases { matches } => bad_bodies(mut p, matches) || blame(mut p, e, 7636, "\\cases ...-syntax in pattern")
+        .Case { matches, .. } => bad_bodies(mut p, matches) || blame(mut p, e, 53786, "(case ... of ...)-syntax in pattern")
+        .Let { body, .. } => bad_syntax(mut p, body) || blame(mut p, e, 78892, "(let ... in ...)-syntax in pattern")
+        .If { then_, else_, .. } => bad_syntax(mut p, then_) || bad_syntax(mut p, else_) || blame(mut p, e, 45696, "(if ... then ... else ...)-syntax in pattern")
+        .Do { kind: .Do, stmts, .. } => {
+            for i in 0..stmts.len {
+                if p.ast.stmts[nth(p, stmts, i).to_u64()] is .Body { arg } && bad_syntax(mut p, arg) { return true }
+            }
+            blame(mut p, e, 6446, "do-notation in pattern")
+        }
+        _ => blame_text(mut p, e, 4584, "Expression syntax in pattern: ")
+    }
+}
+
+@cold
+priv fn blame_text(mut p: Parser, e: u32, code: u32, text: str) -> bool {
+    let at = p.ast.expr_spans[e.to_u64()]
+    let full = "$text${source(p, at.start, at.end)}"
+    blame(mut p, e, code, full)
+}
+
+priv fn bad_operands(mut p: Parser, items: fhc.ast.List) -> bool {
+    let i: u32 = 0
+    while i < items.len {
+        let e = nth(p, items, i)
+        if p.ast.exprs[e.to_u64()] is .Minus {
+            let arg = nth(p, items, i + 1)
+            if bad_syntax(mut p, arg) { return true }
+            if !is_number(p, arg) {
+                let from = expr_start(p, e)
+                let to = p.ast.expr_spans[arg.to_u64()].end
+                let text = "Parse error in pattern: ${source(p, from, to)}"
+                error_at(mut p, 7626, from, to, text)
+                return true
+            }
+            i += 1
+        } else if bad_syntax(mut p, e) {
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+priv fn is_number(p: Parser, e: u32) -> bool {
+    p.ast.exprs[e.to_u64()] is .Lit { lit } && p.ast.lits[lit.to_u64()] is .Int { .. } | .BigInt { .. } | .Frac { .. }
+}
+
+priv fn bad_fields(mut p: Parser, e: u32, fields: fhc.ast.List) -> bool {
+    for i in 0..fields.len {
+        let arg = p.ast.fields[nth(p, fields, i).to_u64()].arg
+        if arg != 0 && bad_syntax(mut p, arg) { return true }
+    }
+    for i in 0..fields.len {
+        if p.ast.fields[nth(p, fields, i).to_u64()].path.len > 0 { return blame(mut p, e, 26832, DOT_INVALID) }
+    }
+    false
+}
+
+const DOT_INVALID: str = "Use of OverloadedRecordDot '.' not valid ('.' isn't allowed when constructing records or in record patterns)"
+
+priv fn bad_bodies(mut p: Parser, matches: fhc.ast.List) -> bool {
+    for i in 0..matches.len { if bad_body(mut p, nth(p, matches, i)) { return true } }
+    false
+}
+
+priv fn bad_body(mut p: Parser, match_: u32) -> bool {
+    let alts = p.ast.rhss[p.ast.matches[match_.to_u64()].rhs.to_u64()].alts
+    for i in 0..alts.len { if bad_syntax(mut p, p.ast.alts[nth(p, alts, i).to_u64()].body) { return true } }
+    false
+}
+
+/// GHC's second check: `e` is built like a pattern. Arguments stand only after a constructor, and operators are
+/// constructors.
+priv fn bad_shape(mut p: Parser, e: u32) -> bool {
+    let head = e
+    let args = false
+    let types = false
+    loop {
+        match p.ast.exprs[head.to_u64()] {
+            .App { fun, arg } if !types => {
+                if bad_shape(mut p, arg) { return true }
+                args = true
+                head = fun
+            }
+            .TypeApp { fun, .. } => {
+                types = true
+                head = fun
+            }
+            _ => break
+        }
+    }
+    match p.ast.exprs[head.to_u64()] {
+        .Con { .. } => false
+        .Var { .. } if types => blame_text(mut p, head, 7626, "Parse error in pattern: ")
+        _ if args || types => {
+            let at = p.ast.expr_spans[head.to_u64()]
+            let text = "Parse error in pattern: ${source(p, at.start, at.end)}"
+            blame(mut p, e, 7626, text)
+        }
+        .Infix { items } => bad_chain(mut p, items, 0, items.len)
+        .Paren { arg } => bad_shape(mut p, arg)
+        _ => false
+    }
+}
+
+/// `bad_shape` for the operands and operators `from..to` of a chain. GHC starts with the last operator.
+priv fn bad_chain(mut p: Parser, items: fhc.ast.List, from: u32, to: u32) -> bool {
+    let last = to - 1
+    let first = nth(p, items, from)
+    let signed_ = last > from && p.ast.exprs[nth(p, items, last - 1).to_u64()] is .Minus
+    let before = if signed_ { last - 1 } else { last }
+    if before > from {
+        let op = nth(p, items, before - 1)
+        if !(p.ast.exprs[op.to_u64()] is .Con { .. }) {
+            let start = expr_start(p, first)
+            let end = p.ast.expr_spans[nth(p, items, last).to_u64()].end
+            if p.ast.exprs[op.to_u64()] is .Var { name } && name.sym == fhc.lex.N_AT {
+                return blame(mut p, op, 8382, "Found a binding for the ‘@’ operator in a pattern position.\nPerhaps you meant an as-pattern, which must not be surrounded by whitespace")
+            }
+            let text = "Parse error in pattern: ${source(p, start, end)}"
+            error_at(mut p, 7626, start, end, text)
+            return true
+        }
+        if bad_chain(mut p, items, from, before - 1) { return true }
+    }
+    // A minus sign has its number: `bad_syntax` saw to that.
+    !signed_ && bad_shape(mut p, nth(p, items, last))
+}
+
+// Heads of type declarations
+
+/// For a type or class whose head we couldn't read. `what` and `form` go into the message: `newtype T a = ...`. The
+/// fault stays in `Parser.held` until the whole declaration has been read.
+@cold
+priv fn odd_head(mut p: Parser, before: Spot, what: str, form: str) -> Head {
+    let none = Head { name: fhc.ast.Name {}, binders: fhc.ast.List {}, fault: 0 }
+    if before.dead { return none }
+    go_back(mut p, before)
+    let from = start(p)
+    let left = operator_type(mut p)
+    let ty = after_type(mut p, from, left)
+    if p.dead { return none }
+    if head_fault(mut p, ty, what, form) is .Some(fault) {
+        p.held.push(move fault)
+        return Head { fault: p.held.len().to_u32(), ..none }
+    }
+    syntax_error(mut p)
+    none
+}
+
+/// Reports what was wrong with a declaration's head, now that the rest of it has been read.
+@inline
+priv fn release(mut p: Parser, fault: u32) { if fault != 0 { release_held(mut p, fault) } }
+
+@cold
+priv fn release_held(mut p: Parser, fault: u32) {
+    let d = fault.to_u64() - 1
+    let (code, from, to) = (p.held[d].code, p.held[d].start, p.held[d].end)
+    let text = p.held[d].text.clone()
+    error_at(mut p, code, from, to, text)
+}
+
+priv fn fault_at(p: Parser, ty: u32, code: u32, text: str) -> Option<fhc.diag.Diag> {
+    let at = p.ast.type_spans[ty.to_u64()]
+    .Some(fhc.diag.Diag { severity: .Error, code, start: at.start, end: at.end, text: text.clone() })
+}
+
+/// What's wrong with `ty` as the head of a declaration: a name applied to type variables.
+priv fn head_fault(mut p: Parser, ty: u32, what: str, form: str) -> Option<fhc.diag.Diag> {
+    let args: Vec<u32> = []
+    let (name, rest) = type_head(mut p, ty, mut args)
+    if name == 0 { return fault_at(p, rest, 47568, "Malformed head of type or class declaration: ${type_text(p, ty)}") }
+    let n = args.len()
+    while n > 0 {
+        n -= 1
+        let arg = args[n]
+        while p.ast.types[arg.to_u64()] is .Paren { arg: inner } { arg = inner }
+        let fine = match p.ast.types[arg.to_u64()] {
+            .Var { .. } => true
+            .Sig { arg: inner, .. } => p.ast.types[inner.to_u64()] is .Var { .. }
+            _ => false
+        }
+        if fine { continue }
+        let example = type_text(p, name)
+        let letter: u32 = 'a'
+        for _ in 0..args.len() {
+            example = "$example ${std.text.from_scalar(letter)}"
+            letter += 1
+        }
+        return fault_at(p, arg, 77878, "Unexpected type ‘${type_text(p, arg)}’\nIn the $what declaration for ‘${type_text(p, name)}’\nA $what declaration should have form\n  $what $example$form")
+    }
+    .None
+}
+
+/// The type constructor that `ty` applies, and in `args` what to, last first. Without one, the first id is 0 and the
+/// second is the type that stands in its place.
+priv fn type_head(mut p: Parser, ty: u32, mut args: Vec<u32>) -> (u32, u32) {
+    let head = ty
+    loop {
+        match p.ast.types[head.to_u64()] {
+            .App { fun, arg } => {
+                args.push(arg)
+                head = fun
+            }
+            .KindApp { fun, kind } => {
+                args.push(kind)
+                head = fun
+            }
+            .Paren { arg } => head = arg
+            .Con { .. } => return (head, head)
+            .Infix { items } if p.ast.types[nth(p, items, 1).to_u64()] is .Con { .. } => {
+                let right = nth(p, items, 2)
+                if items.len > 3 {
+                    // Before it knows fixities, GHC takes `a + b + c` for `a + (b + c)`.
+                    let from = p.ast.type_spans[right.to_u64()].start
+                    let to = p.ast.type_spans[nth(p, items, items.len - 1).to_u64()].end
+                    right = add_type(mut p, .Infix { items: fhc.ast.List { from: items.from + 2, len: items.len - 2 } }, from)
+                    p.ast.type_spans[right.to_u64()].end = to
+                }
+                args.push(right)
+                args.push(nth(p, items, 0))
+                return (nth(p, items, 1), head)
+            }
+            .Tuple { boxed: true, items } if args.len() == 0 => {
+                for i in 0..items.len { args.push(nth(p, items, items.len - 1 - i)) }
+                return (head, head)
+            }
+            _ => return (0, head)
+        }
+    }
+    (0, head)
+}
+
+/// Checks the left side of a type family's equation, or of an instance's `data`.
+@inline
+priv fn check_family_head(mut p: Parser, ty: u32) {
+    let head = ty
+    loop {
+        match p.ast.types[head.to_u64()] {
+            .App { fun, .. } | .KindApp { fun, .. } => head = fun
+            .Con { .. } => return
+            _ => break
+        }
+    }
+    odd_family_head(mut p, ty)
+}
+
+@cold
+priv fn odd_family_head(mut p: Parser, ty: u32) {
+    if p.dead { return }
+    let args: Vec<u32> = []
+    let (name, rest) = type_head(mut p, ty, mut args)
+    if name != 0 { return }
+    let at = p.ast.type_spans[rest.to_u64()]
+    let text = "Malformed head of type or class declaration: ${type_text(p, ty)}"
+    error_at(mut p, 47568, at.start, at.end, text)
+}
+
+/// For a data constructor we couldn't read, or that something strange follows.
+@cold
+priv fn odd_constructor(mut p: Parser, before: Spot) {
+    if before.dead { return }
+    go_back(mut p, before)
+    let ty = operator_type(mut p)
+    if p.dead { return }
+    let at = p.ast.type_spans[ty.to_u64()]
+    if p.ast.types[ty.to_u64()] is .Infix { items } {
+        if items.len > 3 { return infix_constructors(mut p, at) }
+        return not_a_constructor(mut p, nth(p, items, 1))
+    }
+    let head = ty
+    let kind: u32 = 0
+    loop {
+        match p.ast.types[head.to_u64()] {
+            .App { fun, .. } => head = fun
+            .KindApp { fun, kind: k } => {
+                kind = k
+                head = fun
+            }
+            _ => break
+        }
+    }
+    match p.ast.types[head.to_u64()] {
+        .Var { .. } | .Con { .. } => not_a_constructor(mut p, head)
+        .Tuple { boxed: true, .. } => {}
+        _ => {
+            let bad = p.ast.type_spans[head.to_u64()]
+            let text = "Cannot parse data constructor in a data/newtype declaration: ${type_text(p, head)}"
+            error_at(mut p, 46574, bad.start, bad.end, text)
+        }
+    }
+    if kind != 0 {
+        let to = p.ast.type_spans[kind.to_u64()]
+        let text = "Unexpected kind application in a data/newtype declaration:\n  ${type_text(p, head)} @${type_text(p, kind)}"
+        error_at(mut p, 83653, to.start - 1, to.start, text)
+    }
+    syntax_error(mut p)
+}
+
+/// Checks what can be told once a `data` or `newtype` has been read.
+@inline
+priv fn check_data(mut p: Parser, fault: u32, data: fhc.ast.DataDecl, from: u32) {
+    if fault != 0 { release_held(mut p, fault) }
+    if data.is_newtype && data.cons.len != 1 && data.instance_ == 0 { wrong_newtype(mut p, data, from) }
+    if data.context.len > 0 && !p.on.datatype_contexts { datatype_context(mut p, data.context) }
+}
+
+@cold
+priv fn wrong_newtype(mut p: Parser, data: fhc.ast.DataDecl, from: u32) {
+    let words = ["none", "", "two", "three", "four", "five", "six"]
+    let n = data.cons.len.to_u64()
+    let count = if n < 7 { words[n].clone() } else { "$n" }
+    let name = p.names.str_of(data.name.sym)
+    let text = "A newtype must have exactly one constructor,\nbut ‘$name’ has $count\nIn the newtype declaration for ‘$name’"
+    error_at(mut p, 5380, from, p.end, text)
+}
+
+@cold
+priv fn datatype_context(mut p: Parser, context: fhc.ast.List) {
+    let from = p.ast.type_spans[nth(p, context, 0).to_u64()].start
+    let to = p.ast.type_spans[nth(p, context, context.len - 1).to_u64()].end
+    // The parentheses around several constraints belong to it.
+    if from > 0 && context.len > 1 {
+        while from > 0 && p.src[from.to_u64()] != '(' { from -= 1 }
+        while to.to_u64() < p.src.len() && p.src[to.to_u64() - 1] != ')' { to += 1 }
+    }
+    let text = "Illegal datatype context: ${source(p, from, to)} =>\nSuggested fix: Perhaps you intended to use DatatypeContexts"
+    error_at(mut p, 87429, from, to, text)
+}
+
+/// `a :+ b :+ c` as a constructor
+@cold
+priv fn infix_constructors(mut p: Parser, at: fhc.ast.Span) {
+    let text = "Cannot parse an infix data constructor in a data/newtype declaration:\n  ${source(p, at.start, at.end)}"
+    error_at(mut p, 30670, at.start, at.end, text)
+}
+
+/// Reports `name`, a type operator or a type's head, unless a constructor can have such a name.
+priv fn not_a_constructor(mut p: Parser, name: u32) {
+    let at = p.ast.type_spans[name.to_u64()]
+    let text = source(p, at.start, at.end)
+    if p.ast.types[name.to_u64()] is .Con { name: n, promoted } {
+        if promoted {
+            let message = "Illegal promotion quote mark in the declaration of\ndata/newtype constructor ${text[1..]}"
+            return error_at(mut p, 80236, at.start, at.end, message)
+        }
+        let b = p.names.get(n.sym)[0]
+        if b == ':' || b >= 'A' && b <= 'Z' || b >= 0x80 || b == '(' || b == '[' { return }
+    }
+    let message = "Not a data constructor: ‘$text’"
+    error_at(mut p, 25742, at.start, at.end, message)
+}

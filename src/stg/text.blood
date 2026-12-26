@@ -1,0 +1,1007 @@
+/// A readable form of `fhc.stg`, for `--dump-stg` and for tests. `parse` reads what `print`
+/// writes.
+///
+///     module Main
+///     con Cons = ghczmprim_GHCziTypes_ZC 2/2 (p p)
+///     con Main_Pair 1/1 (p w) "main:Main.Pair"
+///     global putStrLn = base_SystemziIO_putStrLn fun (p)
+///     global base_GHCziBase_map fun (p p)
+///     ccall sin unsafe (d) -> d
+///     top ZCMain_main export = thunk app $putStrLn $Main_text
+///     top Main_twice = fun (f x:w)
+///       case app f x of (y:w) ->
+///       let t = thunk app f y; c = con Cons t c in
+///       return c
+///
+/// `NAME = SYMBOL` gives a symbol a shorter name in the file; `con` with a label is defined
+/// here. A name on its own is a local, `$name` a global. A rep follows a colon: `p` (the
+/// default), `w`, `i8`, `i16`, `i32`, `u8`, `u16`, `u32`, `d`, `f`, `v`.
+///
+///     RHS  = fun (VAR*) EXPR | thunk EXPR | con NAME ATOM*
+///     EXPR = return ATOM* | app ATOM ATOM* | con NAME ATOM* | prim OP ATOM* | ccall NAME ATOM*
+///          | case EXPR of (VAR*) -> EXPR
+///          | case EXPR of data [VAR] { NAME VAR* -> EXPR; ... _ -> EXPR }
+///          | case EXPR of word [VAR] { NUMBER -> EXPR; ... _ -> EXPR }
+///          | let VAR = RHS; ... in EXPR
+///          | join NAME (VAR*) = EXPR in EXPR | jump NAME ATOM* | ( EXPR )
+///     ATOM = NAME | $NAME | 12 | 12:i8 | 1.5 | 1.5:f | "text" | &symbol | void
+namespace fhc.stg
+
+@derive(Show)
+pub struct TextError { pub line: u64, pub text: str }
+
+const REP_NAMES: [str; 11] = ["p", "w", "i8", "i16", "i32", "u8", "u16", "u32", "d", "f", "v"]
+
+const PLAIN_PRIMS: [Prim; 57] = [
+    .Add, .Sub, .Mul, .Neg, .QuotS, .RemS, .QuotU, .RemU, .And, .Or, .Xor, .Not, .Shl, .ShrS, .ShrU
+    .Eq, .Ne, .LtS, .LeS, .GtS, .GeS, .LtU, .LeU, .GtU, .GeU
+    .DAdd, .DSub, .DMul, .DDiv, .DNeg, .DEq, .DNe, .DLt, .DLe, .DGt, .DGe, .IntToDouble, .DoubleToInt
+    .FAdd, .FSub, .FMul, .FDiv, .FNeg, .FEq, .FNe, .FLt, .FLe, .FGt, .FGe, .IntToFloat, .FloatToInt
+    .FloatToDouble, .DoubleToFloat, .Widen, .DataToTag, .SamePtr, .ReadMutVar
+]
+
+// Parsing
+
+@derive(Copy, Eq)
+priv enum Tok { End, Name, Number, Text, Punct }
+
+priv struct Parser {
+    src: Vec<u8>
+    at: u64
+    line: u64
+    /// The current token and where its text is.
+    tok: Tok
+    from: u64
+    to: u64
+    /// What the current string token stands for.
+    text: std.bytes.Bytes
+    m: Module
+    symbols: Map<str, u32>
+    globals: Map<str, u32>
+    cons: Map<str, u32>
+    ccalls: Map<str, u32>
+    /// Locals in scope. Later entries hide earlier ones.
+    scope: Vec<Scoped>
+    /// Whether each global has been declared or defined.
+    known: Vec<bool>
+}
+
+priv struct Scoped { name: str, id: u32 }
+
+pub fn parse(text: str) -> Module fails { TextError } {
+    let p = Parser {
+        src: std.bytes.of_str(text), at: 0, line: 1, tok: .End, from: 0, to: 0, text: std.bytes.Bytes.new()
+        m: Module.new(""), symbols: Map.new(), globals: Map.new(), cons: Map.new(), ccalls: Map.new(), scope: [], known: [true]
+    }
+    p.next()?
+    while p.tok != .End { p.declaration()? }
+    for i in 0..p.known.len() {
+        if !p.known[i] { p.bad("undeclared global ${p.m.symbols[p.m.globals[i].symbol.to_u64()]}")? }
+    }
+    let Parser { m, .. } = move p
+    m
+}
+
+priv fn Parser.bad(p: Parser, text: str) fails { TextError } {
+    fail TextError { line: p.line, text: text.clone() }
+}
+
+priv fn name_byte(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '\'' || b == '.'
+}
+
+priv fn Parser.next(mut p: Parser) fails { TextError } {
+    let n = p.src.len()
+    while p.at < n {
+        let b = p.src[p.at]
+        if b == '\n' { p.line += 1 }
+        if b == '-' && p.at + 1 < n && p.src[p.at + 1] == '-' {
+            while p.at < n && p.src[p.at] != '\n' { p.at += 1 }
+            continue
+        }
+        if b > ' ' { break }
+        p.at += 1
+    }
+    p.from = p.at
+    if p.at >= n {
+        p.tok = .End
+        p.to = p.at
+        return
+    }
+    let b = p.src[p.at]
+    let digit_next = p.at + 1 < n && p.src[p.at + 1] >= '0' && p.src[p.at + 1] <= '9'
+    p.at += 1
+    if b >= '0' && b <= '9' || b == '-' && digit_next {
+        while p.at < n && (name_byte(p.src[p.at]) || (p.src[p.at] is '-' | '+') && p.src[p.at - 1] == 'e' && p.src[p.from] != '0') { p.at += 1 }
+        p.tok = .Number
+    } else if name_byte(b) {
+        while p.at < n && name_byte(p.src[p.at]) { p.at += 1 }
+        p.tok = .Name
+    } else if b == '"' {
+        p.string()?
+        p.tok = .Text
+    } else {
+        if b == '-' && p.at < n && p.src[p.at] == '>' { p.at += 1 }
+        p.tok = .Punct
+    }
+    p.to = p.at
+}
+
+priv fn hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 0 }
+}
+
+priv fn Parser.string(mut p: Parser) fails { TextError } {
+    p.text.clear()
+    while true {
+        if p.at + 2 >= p.src.len() && !(p.at < p.src.len() && p.src[p.at] == '"') { p.bad("unterminated string")? }
+        let b = p.src[p.at]
+        p.at += 1
+        if b == '"' { return }
+        if b != '\\' {
+            p.text.push_byte(b)
+            continue
+        }
+        let e = p.src[p.at]
+        p.at += 1
+        match e {
+            'n' => p.text.push_byte('\n')
+            'x' => {
+                p.text.push_byte(hex_digit(p.src[p.at]) * 16 + hex_digit(p.src[p.at + 1]))
+                p.at += 2
+            }
+            _ => p.text.push_byte(e)
+        }
+    }
+}
+
+priv fn Parser.is_word(p: Parser, s: str) -> bool {
+    let w: [u8] = s
+    p.tok is .Name | .Punct && std.bytes.eq(p.src[p.from..p.to], w)
+}
+
+/// Skips the token `s` if it is next.
+priv fn Parser.eat(mut p: Parser, s: str) -> bool fails { TextError } {
+    if !p.is_word(s) { return false }
+    p.next()?
+    true
+}
+
+/// Tells `global x con 1` from a `global x` that a declaration of a constructor follows.
+priv fn Parser.number_follows(p: Parser) -> bool {
+    let i = p.to
+    while i < p.src.len() && (p.src[i] == ' ' || p.src[i] == '\n') { i += 1 }
+    i < p.src.len() && p.src[i] >= '0' && p.src[i] <= '9'
+}
+
+priv fn Parser.expect(mut p: Parser, s: str) fails { TextError } {
+    if !p.eat(s)? { p.bad("expected '$s' before '${p.here()}'")? }
+}
+
+priv fn Parser.here(p: Parser) -> str { std.text.from_utf8_lossy(p.src[p.from..p.to]) }
+
+priv fn Parser.name(mut p: Parser) -> str fails { TextError } {
+    if p.tok != .Name { p.bad("expected a name before '${p.here()}'")? }
+    let s = p.here()
+    p.next()?
+    s
+}
+
+priv fn Parser.symbol(mut p: Parser, name: str) -> u32 {
+    if p.symbols.lookup_str(name) is .Some(id) { return id }
+    let id = p.m.symbols.len().to_u32()
+    p.m.symbols.push(name.clone())
+    p.symbols.insert(name.clone(), id)
+    id
+}
+
+/// `NAME` or `NAME = SYMBOL`: the name used in this file, and the symbol.
+priv struct Named { name: str, symbol: u32 }
+
+priv fn Parser.named(mut p: Parser) -> Named fails { TextError } {
+    let name = p.name()?
+    if p.eat("=")? {
+        let real = p.name()?
+        return Named { name, symbol: p.symbol(real) }
+    }
+    let symbol = p.symbol(name)
+    Named { name, symbol }
+}
+
+priv fn Parser.declaration(mut p: Parser) fails { TextError } {
+    if p.eat("module")? {
+        p.m.name = p.name()?
+    } else if p.eat("con")? {
+        let n = p.named()?
+        let tag = p.number()?.to_u32()
+        p.expect("/")?
+        let siblings = p.number()?.to_u32()
+        let fields = p.reps()?
+        let here = p.tok == .Text
+        let label: u32 = if here { p.symbol(p.text.to_str() ?? "") } else { 0 }
+        if here { p.next()? }
+        let id = p.m.cons.len().to_u32()
+        p.m.cons.push(Con { symbol: n.symbol, tag, siblings, fields, here, label })
+        p.cons.insert(move n.name, id)
+    } else if p.eat("global")? {
+        let n = p.named()?
+        let shape = if p.eat("fun")? {
+            let reps = p.reps()?
+            Shape.Fun { arity: reps.len, reps: reps.from }
+        } else if p.is_word("con") && p.number_follows() {
+            p.next()?
+            Shape.Con(p.number()?.to_u32())
+        } else { Shape.Unknown }
+        let _ = p.declare(move n, shape, false)?
+    } else if p.eat("ccall")? {
+        let n = p.named()?
+        let safe = p.eat("safe")?
+        if !safe { p.expect("unsafe")? }
+        p.expect("(")?
+        let args: Vec<u32> = []
+        while !p.eat(")")? {
+            let w = p.name()?
+            match w {
+                "bytes" => args.push(PAYLOAD_BYTES)
+                "array" => args.push(PAYLOAD_ARRAY)
+                "smallarray" => args.push(PAYLOAD_SMALL_ARRAY)
+                _ => args.push(p.rep_named(w)?.code())
+            }
+        }
+        p.expect("->")?
+        let result = p.rep()?
+        let fixed: u32 = if p.eat("fixed")? { p.number()?.to_u32() } else { 0 }
+        let list = p.m.add_list(args)
+        let dynamic = p.m.symbols[n.symbol.to_u64()] == "dynamic"
+        let id = p.m.ccalls.len().to_u32()
+        p.m.ccalls.push(CCall { symbol: n.symbol, dynamic, safe, args: list, result, fixed })
+        p.ccalls.insert(move n.name, id)
+    } else {
+        p.expect("top")?
+        let name = p.name()?
+        let exported = p.eat("export")?
+        p.expect("=")?
+        let symbol = p.symbol(name)
+        let rhs = p.rhs()?
+        let shape = match rhs {
+            .Fun { params, .. } => {
+                let codes: Vec<u32> = []
+                for x in params.of(p.m.lists) { codes.push(p.m.locals[x.to_u64()].rep.code()) }
+                let list = p.m.add_list(codes)
+                Shape.Fun { arity: list.len, reps: list.from }
+            }
+            .Con { con, .. } => Shape.Con(p.m.cons[con.to_u64()].tag)
+            .Thunk { .. } => Shape.Unknown
+        }
+        let global = p.declare(Named { name, symbol }, shape, true)?
+        p.m.tops.push(Top { global, rhs, exported })
+    }
+}
+
+priv fn Parser.global(mut p: Parser, name: str) -> u32 {
+    if p.globals.lookup_str(name) is .Some(id) { return id }
+    let symbol = p.symbol(name)
+    let id = p.m.globals.len().to_u32()
+    p.m.globals.push(Global { symbol, shape: .Unknown })
+    p.known.push(false)
+    p.globals.insert(name.clone(), id)
+    id
+}
+
+priv fn Parser.declare(mut p: Parser, move n: Named, shape: Shape, here: bool) -> u32 fails { TextError } {
+    let id = p.global(n.name)
+    if p.known[id.to_u64()] { p.bad("${n.name} is declared twice")? }
+    p.known[id.to_u64()] = true
+    p.m.globals[id.to_u64()] = Global { symbol: n.symbol, shape, here }
+    id
+}
+
+/// An integer, as its two's complement bits.
+priv fn Parser.number(mut p: Parser) -> u64 fails { TextError } {
+    if p.tok != .Number { p.bad("expected a number before '${p.here()}'")? }
+    let v = integer(p.src[p.from..p.to])
+    p.next()?
+    v
+}
+
+@overflow(wrap)
+priv fn integer(s: [u8]) -> u64 {
+    let negative = s[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    let hex = s.len() > i + 2 && s[i] == '0' && s[i + 1] == 'x'
+    let v: u64 = 0
+    if hex {
+        for b in s[i + 2..] { v = v * 16 + hex_digit(b).to_u64() }
+    } else {
+        for b in s[i..] { v = v * 10 + (b - '0').to_u64() }
+    }
+    if negative { 0 - v } else { v }
+}
+
+priv fn Parser.rep_named(p: Parser, name: str) -> Rep fails { TextError } {
+    for i in 0..REP_NAMES.len() {
+        if REP_NAMES[i] == name { return Rep.of_code(i.to_u32()) }
+    }
+    p.bad("'$name' is not a rep")?
+    .Ptr
+}
+
+priv fn Parser.rep(mut p: Parser) -> Rep fails { TextError } {
+    let name = p.name()?
+    p.rep_named(name)?
+}
+
+/// `(p w)`, as a list of codes.
+priv fn Parser.reps(mut p: Parser) -> List fails { TextError } {
+    p.expect("(")?
+    let codes: Vec<u32> = []
+    while !p.eat(")")? { codes.push(p.rep()?.code()) }
+    p.m.add_list(codes)
+}
+
+/// A variable being bound, `x` or `x:w`; `_` gives 0.
+priv fn Parser.binder(mut p: Parser) -> u32 fails { TextError } {
+    let name = p.name()?
+    let rep = if p.eat(":")? { p.rep()? } else { Rep.Ptr }
+    if name == "_" { return 0 }
+    p.bind(move name, rep)
+}
+
+priv fn Parser.bind(mut p: Parser, move name: str, rep: Rep) -> u32 {
+    let symbol = p.symbol(name)
+    let id = p.m.add_local(rep, symbol)
+    p.scope.push(Scoped { name, id })
+    id
+}
+
+/// `(x y:w)`. An unused one still needs its rep, so `_:w` makes a variable.
+priv fn Parser.binders(mut p: Parser) -> List fails { TextError } {
+    p.expect("(")?
+    let ids: Vec<u32> = []
+    while !p.eat(")")? {
+        let name = p.name()?
+        let rep = if p.eat(":")? { p.rep()? } else { Rep.Ptr }
+        ids.push(p.bind(move name, rep))
+    }
+    p.m.add_list(ids)
+}
+
+priv fn Parser.local(mut p: Parser) -> u32 fails { TextError } {
+    let name = p.name()?
+    let i = p.scope.len()
+    while i > 0 {
+        i -= 1
+        if p.scope[i].name == name { return p.scope[i].id }
+    }
+    p.bad("'$name' is not in scope")?
+    0
+}
+
+priv fn Parser.starts_atom(p: Parser) -> bool {
+    match p.tok {
+        .Number | .Text => true
+        .Name => !p.is_word("in") && !p.is_word("of") && !p.is_word("top") && !p.is_word("con") && !p.is_word("global") && !p.is_word("ccall")
+        .Punct => p.is_word("$") || p.is_word("&")
+        .End => false
+    }
+}
+
+priv fn Parser.atom(mut p: Parser) -> Atom fails { TextError } {
+    if p.tok == .Text {
+        let id = p.m.strings.len().to_u32()
+        p.m.strings.push(p.text.view_of().to_vec())
+        p.next()?
+        return .Str(id)
+    }
+    if p.tok == .Number {
+        let s = p.src[p.from..p.to].to_vec()
+        p.next()?
+        let hex = s.len() > 2 && s[1] == 'x'
+        let fraction = !hex && (s.contains('.') || s.contains('e'))
+        let rep = if p.eat(":")? { p.rep()? } else if fraction { Rep.Double } else { Rep.Word }
+        if rep is .Double | .Float {
+            // Bits are written in hex.
+            if hex {
+                return if rep is .Double { .Double(integer(s)) } else { .Float(integer(s).to_u32()) }
+            }
+            let v = std.num.parse_f64_bytes(s) catch { std.Malformed { .. } => 0.0 }
+            return if rep is .Double { .Double(v.to_bits()) } else { .Float(v.to_f32().to_bits()) }
+        }
+        return .Word { rep, bits: integer(s) }
+    }
+    if p.eat("$")? {
+        let name = p.name()?
+        return .Global(p.global(name))
+    }
+    if p.eat("&")? {
+        let name = p.name()?
+        return .Label(p.symbol(name))
+    }
+    if p.eat("void")? { return .Void }
+    .Local(p.local()?)
+}
+
+priv fn Parser.atoms(mut p: Parser) -> List fails { TextError } {
+    let xs: Vec<Atom> = []
+    while p.starts_atom() { xs.push(p.atom()?) }
+    p.m.add_atoms(xs)
+}
+
+priv fn Parser.con(mut p: Parser) -> u32 fails { TextError } {
+    let name = p.name()?
+    if p.cons.lookup_str(name) is .Some(id) { return id }
+    p.bad("unknown constructor '$name'")?
+    0
+}
+
+priv fn Parser.rhs(mut p: Parser) -> Rhs fails { TextError } {
+    let depth = p.scope.len()
+    if p.eat("fun")? {
+        let params = p.binders()?
+        let body = p.expr()?
+        p.scope.truncate(depth)
+        return .Fun { params, body }
+    }
+    if p.eat("thunk")? { return .Thunk(p.expr()?) }
+    p.expect("con")?
+    let con = p.con()?
+    .Con { con, args: p.atoms()? }
+}
+
+priv fn Parser.expr(mut p: Parser) -> u32 fails { TextError } {
+    let depth = p.scope.len()
+    let e = p.open_expr()?
+    p.scope.truncate(depth)
+    e
+}
+
+/// Leaves what it binds in scope; `expr` cleans up. Long chains of cases and lets are read in a
+/// loop, so they need no stack.
+priv fn Parser.open_expr(mut p: Parser) -> u32 fails { TextError } {
+    let first: u32 = 0
+    let last: u32 = 0
+    while true {
+        let (e, more) = p.link()?
+        if last == 0 { first = e } else { p.set_body(last, e) }
+        if !more { break }
+        last = e
+    }
+    first
+}
+
+/// Makes `body` what runs last in the code `e`.
+priv fn Parser.set_body(mut p: Parser, e: u32, body: u32) {
+    p.m.codes[e.to_u64()] = match p.m.codes[e.to_u64()] {
+        .Join { join, params, rhs, .. } => .Join { join, params, rhs, body }
+        .Let { binds, .. } => .Let { binds, body }
+        .Case { scrut, alts: .Bind { vars, .. } } => .Case { scrut, alts: .Bind { vars, body } }
+        other => other
+    }
+}
+
+/// Reads an expression. True means that its body is still missing and comes next.
+priv fn Parser.link(mut p: Parser) -> (u32, bool) fails { TextError } {
+    if p.eat("(")? {
+        let e = p.expr()?
+        p.expect(")")?
+        return (e, false)
+    }
+    if p.eat("return")? {
+        let values = p.atoms()?
+        return (p.m.add(.Return(values)), false)
+    }
+    if p.eat("app")? {
+        let fun = p.atom()?
+        let args = p.atoms()?
+        return (p.m.add(.App { fun, args }), false)
+    }
+    if p.eat("con")? {
+        let con = p.con()?
+        let args = p.atoms()?
+        return (p.m.add(.Con { con, args }), false)
+    }
+    if p.eat("prim")? {
+        let op = p.prim()?
+        let args = p.atoms()?
+        return (p.m.add(.Prim { op, args }), false)
+    }
+    if p.eat("ccall")? {
+        let name = p.name()?
+        let .Some(call) = p.ccalls.lookup_str(name) else { return (p.missing("unknown C call '$name'")?, false) }
+        let args = p.atoms()?
+        return (p.m.add(.CCall { call, args }), false)
+    }
+    if p.eat("jump")? {
+        let join = p.local()?
+        let args = p.atoms()?
+        return (p.m.add(.Jump { join, args }), false)
+    }
+    if p.eat("join")? {
+        let name = p.name()?
+        let depth = p.scope.len()
+        let params = p.binders()?
+        p.expect("=")?
+        let rhs = p.expr()?
+        p.scope.truncate(depth)
+        p.expect("in")?
+        let join = p.bind(move name, .Void)
+        return (p.m.add(.Join { join, params, rhs, body: 0 }), true)
+    }
+    if p.eat("let")? {
+        let binds = p.binds()?
+        return (p.m.add(.Let { binds, body: 0 }), true)
+    }
+    if p.eat("case")? {
+        let scrut = p.expr()?
+        p.expect("of")?
+        if p.is_word("(") {
+            let vars = p.binders()?
+            p.expect("->")?
+            return (p.m.add(.Case { scrut, alts: .Bind { vars, body: 0 } }), true)
+        }
+        let alts = p.alts()?
+        return (p.m.add(.Case { scrut, alts }), false)
+    }
+    (p.missing("expected an expression before '${p.here()}'")?, false)
+}
+
+priv fn Parser.missing(p: Parser, text: str) -> u32 fails { TextError } {
+    p.bad(text)?
+    0
+}
+
+/// The bindings of a `let`, up to and including `in`. They can refer to each other, so their names
+/// have to be known before their right-hand sides are read: skip ahead to find them, then come
+/// back.
+priv fn Parser.binds(mut p: Parser) -> List fails { TextError } {
+    let (at, line, from, to, tok) = (p.at, p.line, p.from, p.to, p.tok)
+    let vars: Vec<u32> = []
+    let nested: u64 = 0
+    let expect_name = true
+    while true {
+        if p.tok == .End { p.bad("'let' without 'in'")? }
+        if expect_name {
+            vars.push(p.bind(p.name()?, .Ptr))
+            expect_name = false
+            continue
+        }
+        if p.is_word("let") || p.is_word("join") || p.is_word("(") || p.is_word("{") { nested += 1 }
+        if p.is_word(")") || p.is_word("}") { nested -= 1 }
+        if p.is_word("in") {
+            if nested == 0 { break }
+            nested -= 1
+        }
+        if p.is_word(";") && nested == 0 { expect_name = true }
+        p.next()?
+    }
+    p.at = at
+    p.line = line
+    p.from = from
+    p.to = to
+    p.tok = tok
+    let binds: Vec<Bind> = []
+    for var in vars {
+        if binds.len() > 0 { p.expect(";")? }
+        p.name()?
+        p.expect("=")?
+        binds.push(Bind { var, rhs: p.rhs()? })
+    }
+    p.expect("in")?
+    let list = List { from: p.m.binds.len().to_u32(), len: binds.len().to_u32() }
+    for b in binds { p.m.binds.push(b) }
+    list
+}
+
+/// The alternatives of a `Data` or `Word` case.
+priv fn Parser.alts(mut p: Parser) -> Alts fails { TextError } {
+    let data = p.eat("data")?
+    if !data { p.expect("word")? }
+    let binder = if p.is_word("{") { 0 } else { p.binder()? }
+    p.expect("{")?
+    let data_alts: Vec<DataAlt> = []
+    let word_alts: Vec<WordAlt> = []
+    let default: u32 = 0
+    while !p.eat("}")? {
+        let depth = p.scope.len()
+        if p.eat("_")? {
+            p.expect("->")?
+            default = p.expr()?
+        } else if data {
+            let con = p.con()?
+            let reps = p.m.cons[con.to_u64()].fields
+            let ids: Vec<u32> = []
+            for i in 0..reps.len {
+                let name = p.name()?
+                let rep = Rep.of_code(p.m.lists[(reps.from + i).to_u64()])
+                ids.push(if name == "_" { 0 } else { p.bind(move name, rep) })
+            }
+            let fields = p.m.add_list(ids)
+            p.expect("->")?
+            data_alts.push(DataAlt { con, fields, body: p.expr()? })
+        } else {
+            let bits = p.number()?
+            p.expect("->")?
+            word_alts.push(WordAlt { bits, body: p.expr()? })
+        }
+        p.scope.truncate(depth)
+        p.eat(";")?
+    }
+    if data {
+        let alts = List { from: p.m.data_alts.len().to_u32(), len: data_alts.len().to_u32() }
+        for a in data_alts { p.m.data_alts.push(a) }
+        return .Data { binder, alts, default }
+    }
+    let alts = List { from: p.m.word_alts.len().to_u32(), len: word_alts.len().to_u32() }
+    for a in word_alts { p.m.word_alts.push(a) }
+    .Word { binder, alts, default }
+}
+
+/// `Prim.Add` as `Add`.
+priv fn prim_name(op: Prim) -> str {
+    match op {
+        .Narrow { to } => "Narrow:${REP_NAMES[to.code().to_u64()]}"
+        .IndexAddr { rep } => "IndexAddr:${REP_NAMES[rep.code().to_u64()]}"
+        _ => std.text.show(op).replace("Prim.", "")
+    }
+}
+
+priv fn Parser.prim(mut p: Parser) -> Prim fails { TextError } {
+    let name = p.name()?
+    if p.eat(":")? {
+        let rep = p.rep()?
+        return if name == "Narrow" { .Narrow(rep) } else { .IndexAddr(rep) }
+    }
+    for op in PLAIN_PRIMS {
+        if prim_name(op) == name { return op }
+    }
+    p.bad("unknown operation '$name'")?
+    .Add
+}
+
+// Printing
+
+priv struct Printer { out: std.bytes.Bytes, indent: u64 }
+
+/// The module as text that `parse` reads back.
+pub fn print(m: Module) -> str {
+    let p = Printer { out: std.bytes.Bytes.new(), indent: 0 }
+    if m.name != "" { p.out.push_str("module ${m.name}\n") }
+    for i in 1..m.cons.len() {
+        let c = m.cons[i]
+        p.out.push_str("con ${m.symbols[c.symbol.to_u64()]} ${c.tag}/${c.siblings} (")
+        p.reps(c.fields.of(m.lists))
+        p.out.push_byte(')')
+        if c.here { p.out.push_str(" \"${m.symbols[c.label.to_u64()]}\"") }
+        p.out.push_byte('\n')
+    }
+    for i in 1..m.globals.len() {
+        let g = m.globals[i]
+        if g.here { continue }
+        p.out.push_str("global ${m.symbols[g.symbol.to_u64()]}")
+        match g.shape {
+            .Unknown => {}
+            .Fun { arity, reps } => {
+                p.out.push_str(" fun (")
+                p.reps((List { from: reps, len: arity }).of(m.lists))
+                p.out.push_byte(')')
+            }
+            .Con { tag } => p.out.push_str(" con $tag")
+        }
+        p.out.push_byte('\n')
+    }
+    for i in 0..m.ccalls.len() {
+        let c = m.ccalls[i]
+        p.out.push_str("ccall c$i = ${m.symbols[c.symbol.to_u64()]} ${if c.safe { "safe" } else { "unsafe" }} (")
+        let first = true
+        for code in c.args.of(m.lists) {
+            if !first { p.out.push_byte(' ') }
+            first = false
+            p.out.push_str(match code {
+                PAYLOAD_BYTES => "bytes"
+                PAYLOAD_ARRAY => "array"
+                PAYLOAD_SMALL_ARRAY => "smallarray"
+                _ => REP_NAMES[code.to_u64()]
+            })
+        }
+        p.out.push_str(") -> ${REP_NAMES[c.result.code().to_u64()]}")
+        if c.fixed != 0 { p.out.push_str(" fixed ${c.fixed}") }
+        p.out.push_byte('\n')
+    }
+    for t in m.tops {
+        p.out.push_str("top ${m.symbols[m.globals[t.global.to_u64()].symbol.to_u64()]}")
+        if t.exported { p.out.push_str(" export") }
+        p.out.push_str(" = ")
+        p.indent = 1
+        p.rhs(m, t.rhs)
+        p.out.push_byte('\n')
+    }
+    p.out.to_str() ?? "the module's names are not UTF-8\n"
+}
+
+priv fn Printer.reps(mut p: Printer, codes: [u32]) {
+    for i in 0..codes.len() {
+        if i > 0 { p.out.push_byte(' ') }
+        p.out.push_str(REP_NAMES[codes[i].to_u64()])
+    }
+}
+
+priv fn Printer.line(mut p: Printer) {
+    p.out.push_byte('\n')
+    for _i in 0..p.indent { p.out.push_str("  ") }
+}
+
+/// A variable's name: the letters its own name starts with, then its number.
+priv fn Printer.var(mut p: Printer, m: Module, id: u32) {
+    if id == 0 {
+        p.out.push_byte('_')
+        return
+    }
+    let name: [u8] = m.symbols[m.locals[id.to_u64()].name.to_u64()]
+    let letters: u64 = 0
+    while letters < name.len() && (name[letters] >= 'a' && name[letters] <= 'z' || name[letters] >= 'A' && name[letters] <= 'Z') { letters += 1 }
+    if letters == 0 { p.out.push_byte('x') } else { p.out.push_bytes(name[..letters]) }
+    p.out.push_byte('_')
+    p.out.push_u64(id.to_u64())
+}
+
+priv fn Printer.binder(mut p: Printer, m: Module, id: u32) {
+    p.var(m, id)
+    let rep = m.locals[id.to_u64()].rep
+    if id != 0 && !(rep is .Ptr) { p.out.push_str(":${REP_NAMES[rep.code().to_u64()]}") }
+}
+
+priv fn Printer.binders(mut p: Printer, m: Module, ids: [u32]) {
+    p.out.push_byte('(')
+    for i in 0..ids.len() {
+        if i > 0 { p.out.push_byte(' ') }
+        if ids[i] == 0 { p.out.push_str("_") } else { p.binder(m, ids[i]) }
+    }
+    p.out.push_byte(')')
+}
+
+priv fn Printer.atoms(mut p: Printer, m: Module, atoms: [Atom]) {
+    for a in atoms {
+        p.out.push_byte(' ')
+        p.atom(m, a)
+    }
+}
+
+@overflow(wrap)
+priv fn Printer.atom(mut p: Printer, m: Module, a: Atom) {
+    match a {
+        .Local { id } => p.var(m, id)
+        .Global { id } => p.out.push_str("$$${m.symbols[m.globals[id.to_u64()].symbol.to_u64()]}")
+        .Word { rep, bits } => {
+            if bits >> 63 == 1 {
+                p.out.push_byte('-')
+                p.out.push_u64(0 - bits)
+            } else { p.out.push_u64(bits) }
+            if !(rep is .Word) { p.out.push_str(":${REP_NAMES[rep.code().to_u64()]}") }
+        }
+        .Double { bits } => {
+            p.out.push_str("0x")
+            p.hex(bits, 16)
+            p.out.push_str(":d")
+        }
+        .Float { bits } => {
+            p.out.push_str("0x")
+            p.hex(bits.to_u64(), 8)
+            p.out.push_str(":f")
+        }
+        .Str { id } => {
+            p.out.push_byte('"')
+            for b in m.strings[id.to_u64()] {
+                if b == '"' || b == '\\' {
+                    p.out.push_byte('\\')
+                    p.out.push_byte(b)
+                } else if b >= ' ' && b < 127 { p.out.push_byte(b) } else {
+                    p.out.push_str("\\x")
+                    p.hex(b.to_u64(), 2)
+                }
+            }
+            p.out.push_byte('"')
+        }
+        .Label { symbol } => p.out.push_str("&${m.symbols[symbol.to_u64()]}")
+        .Void => p.out.push_str("void")
+    }
+}
+
+priv fn Printer.hex(mut p: Printer, v: u64, digits: u64) {
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let d = (v >> (i * 4)).to_u8() & 15
+        p.out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+}
+
+priv fn Printer.rhs(mut p: Printer, m: Module, r: Rhs) {
+    match r {
+        .Fun { params, body } => {
+            p.out.push_str("fun ")
+            p.binders(m, params.of(m.lists))
+            p.nested(m, body)
+        }
+        .Thunk { body } => {
+            p.out.push_str("thunk")
+            p.nested(m, body)
+        }
+        .Con { con, args } => p.con(m, con, args)
+    }
+}
+
+priv fn Printer.con(mut p: Printer, m: Module, con: u32, args: List) {
+    p.out.push_str("con ${m.symbols[m.cons[con.to_u64()].symbol.to_u64()]}")
+    p.atoms(m, args.of(m.atoms))
+}
+
+priv fn Printer.nested(mut p: Printer, m: Module, e: u32) {
+    p.indent += 1
+    p.line()
+    p.expr(m, e)
+    p.indent -= 1
+}
+
+priv fn Printer.expr(mut p: Printer, m: Module, root: u32) {
+    let e = root
+    while p.link(m, e) is .Some(body) {
+        p.line()
+        e = body
+    }
+}
+
+/// Prints an expression up to its body, if that comes last.
+priv fn Printer.link(mut p: Printer, m: Module, e: u32) -> Option<u32> {
+    match m.codes[e.to_u64()] {
+        .Missing => p.out.push_str("missing")
+        .Return { values } => {
+            p.out.push_str("return")
+            p.atoms(m, values.of(m.atoms))
+        }
+        .App { fun, args } => {
+            p.out.push_str("app ")
+            p.atom(m, fun)
+            p.atoms(m, args.of(m.atoms))
+        }
+        .Con { con, args } => p.con(m, con, args)
+        .Prim { op, args } => {
+            p.out.push_str("prim ${prim_name(op)}")
+            p.atoms(m, args.of(m.atoms))
+        }
+        .CCall { call, args } => {
+            p.out.push_str("ccall c$call")
+            p.atoms(m, args.of(m.atoms))
+        }
+        .Jump { join, args } => {
+            p.out.push_str("jump ")
+            p.var(m, join)
+            p.atoms(m, args.of(m.atoms))
+        }
+        .Join { join, params, rhs, body } => {
+            p.out.push_str("join ")
+            p.var(m, join)
+            p.out.push_byte(' ')
+            p.binders(m, params.of(m.lists))
+            p.out.push_str(" =")
+            p.nested(m, rhs)
+            p.out.push_str(" in")
+            return .Some(body)
+        }
+        .Let { binds, body } => {
+            p.out.push_str("let ")
+            for i in 0..binds.len {
+                if i > 0 {
+                    p.out.push_str(";")
+                    p.line()
+                    p.out.push_str("    ")
+                }
+                let b = m.binds[(binds.from + i).to_u64()]
+                p.var(m, b.var)
+                p.out.push_str(" = ")
+                p.indent += 1
+                p.rhs(m, b.rhs)
+                p.indent -= 1
+            }
+            p.out.push_str(" in")
+            return .Some(body)
+        }
+        .Case { scrut, alts } => {
+            p.out.push_str("case ")
+            if m.codes[scrut.to_u64()] is .Case { .. } | .Let { .. } | .Join { .. } {
+                p.out.push_byte('(')
+                p.nested(m, scrut)
+                p.out.push_byte(')')
+            } else { p.expr(m, scrut) }
+            p.out.push_str(" of ")
+            if alts is .Bind { vars, body } {
+                p.binders(m, vars.of(m.lists))
+                p.out.push_str(" ->")
+                return .Some(body)
+            }
+            p.alts(m, alts)
+        }
+    }
+    .None
+}
+
+priv fn Printer.alts(mut p: Printer, m: Module, alts: Alts) {
+    match alts {
+        .Bind { .. } => {}
+        .Data { binder, alts, default } => {
+            p.out.push_str("data ")
+            if binder != 0 {
+                p.binder(m, binder)
+                p.out.push_byte(' ')
+            }
+            p.out.push_str("{")
+            p.indent += 1
+            for a in alts.of(m.data_alts) {
+                p.line()
+                p.out.push_str(m.symbols[m.cons[a.con.to_u64()].symbol.to_u64()])
+                for f in a.fields.of(m.lists) {
+                    p.out.push_byte(' ')
+                    p.var(m, f)
+                }
+                p.alt(m, a.body)
+            }
+            p.default(m, default)
+        }
+        .Word { binder, alts, default } => {
+            p.out.push_str("word ")
+            if binder != 0 {
+                p.binder(m, binder)
+                p.out.push_byte(' ')
+            }
+            p.out.push_str("{")
+            p.indent += 1
+            for a in alts.of(m.word_alts) {
+                p.line()
+                p.atom(m, .Word { rep: .Word, bits: a.bits })
+                p.alt(m, a.body)
+            }
+            p.default(m, default)
+        }
+    }
+}
+
+priv fn Printer.alt(mut p: Printer, m: Module, body: u32) {
+    p.out.push_str(" ->")
+    p.nested(m, body)
+    p.out.push_str(";")
+}
+
+priv fn Printer.default(mut p: Printer, m: Module, default: u32) {
+    if default != 0 {
+        p.line()
+        p.out.push_str("_")
+        p.alt(m, default)
+    }
+    p.indent -= 1
+    p.line()
+    p.out.push_byte('}')
+}
+
+test "text survives a round trip" {
+    let source = "module Main
+        con Nil = ghczmprim_GHCziTypes_ZMZN 1/2 ()
+        con Cons = ghczmprim_GHCziTypes_ZC 2/2 (p p)
+        con Main_Pair 1/1 (p w i8) \"main:Main.Pair\"
+        global putStrLn = base_SystemziIO_putStrLn fun (p)
+        global unpack = ghczmprim_GHCziCString_unpackCStringzh fun (w)
+        global base_GHCziBase_id
+        ccall printf unsafe (w d) -> i32 fixed 1
+        top ZCMain_main export = thunk app $$putStrLn $$Main_text
+        top Main_text = thunk app $$unpack \"a \\\"quoted\\\" line\\n\"
+        top Main_go = fun (f n:w d:d s:v)
+          join done (r:w) = return r -1:i8 1.5 -2.5:f void in
+          case prim LtS n 10 of word {
+            1 -> case (let a = thunk app f b; b = con Cons a $$Main_text in app f a b) of data c {
+                   Nil -> jump done 1;
+                   Cons x _ -> case app x of (y) -> jump done n };
+            _ -> case ccall printf \"%f\" d of (k:i32) ->
+                 case prim Widen k of word w:w { 3 -> jump done w; _ -> case prim Narrow:i8 n of (z:i8) -> con Main_Pair c z } }"
+    let bad = try { parse(source)?; "" } catch { TextError { line, text } => "$line: $text" }
+    assert bad == "18: 'c' is not in scope"
+    let once = print(parse(source.replace("con Main_Pair c z", "con Main_Pair f n z"))?)
+    assert print(parse(once)?) == once
+}

@@ -1,0 +1,650 @@
+/// Pattern matching. Rows of patterns become single cases: the first column that the first row
+/// tests is tested for that row and those after it that test the same column, and what doesn't
+/// match goes on with the rows that remain. Every row's body is lowered once.
+namespace fhc.lower
+
+/// A value being matched. An unboxed tuple is held in several parts.
+struct Occ { atoms: Vec<fhc.stg.Atom>, is_tuple: bool }
+
+/// What a row does once all its patterns match.
+@derive(Copy)
+enum Body {
+    Expr { id: u32 }
+    /// Return a variable: used to take one out of a lazy pattern.
+    Local { id: u32 }
+}
+
+/// Patterns, one per value, 0 for those that match anything.
+struct Row { pats: Vec<u32>, body: Body }
+
+@inline
+fn Lower.pat(w: Lower, id: u32) -> fhc.core.Pat { w.core.pats[id.to_u64()] }
+
+fn Lower.word(w: Lower, list: fhc.core.List, i: u32) -> u32 { w.core.words[(list.from + i).to_u64()] }
+
+fn Lower.occ_of(w: Lower, id: u32) -> Occ { Occ { atoms: w.held(id), is_tuple: w.core.locals[id.to_u64()].is_tuple } }
+
+/// Let variable `id` stand for a value.
+priv fn Lower.name(mut w: Lower, id: u32, occ: Occ) {
+    if occ.is_tuple { w.tuples.insert(id, occ.atoms.clone()) } else { w.env[id.to_u64()] = occ.atoms[0] }
+}
+
+/// The reps of the parts of a value that `pat` matches. Returns whether it is an unboxed tuple.
+priv fn Lower.pattern_reps(w: Lower, pat: u32, mut out: Vec<fhc.stg.Rep>) -> bool {
+    match w.pat(pat) {
+        .Var(local) | .As { local, .. } => {
+            let l = w.core.locals[local.to_u64()]
+            if !l.is_tuple {
+                out.push(l.rep)
+                return false
+            }
+            for i in 0..l.parts.len { out.push(fhc.stg.Rep.of_code(w.word(l.parts, i))) }
+            true
+        }
+        .Unboxed(items) => {
+            for i in 0..items.len { let _ = w.pattern_reps(w.word(items, i), mut out) }
+            true
+        }
+        .Bang(arg) => w.pattern_reps(arg, mut out)
+        .Lazy { arg, .. } => w.pattern_reps(arg, mut out)
+        .Con { con, args, .. } if w.is_newtype_con(con) => w.pattern_reps(w.word(args, 0), mut out)
+        .Lit(lit) => {
+            out.push(match w.core.lits[lit.to_u64()] {
+                .DoubleP(_) => .Double
+                .FloatP(_) => .Float
+                _ => .Word
+            })
+            false
+        }
+        _ => {
+            out.push(.Ptr)
+            false
+        }
+    }
+}
+
+/// New variables for a result that `pat` is matched with, added to `vars`.
+fn Lower.occ_for(mut w: Lower, pat: u32, mut vars: Vec<u32>) -> Occ {
+    let reps: Vec<fhc.stg.Rep> = []
+    let is_tuple = w.pattern_reps(pat, mut reps)
+    let atoms: Vec<fhc.stg.Atom> = []
+    for rep in reps {
+        let v = w.local(rep)
+        vars.push(v)
+        atoms.push(atom_of(v, rep))
+    }
+    if is_tuple && reps.len() == 1 { vars.push(w.local(.Void)) }
+    Occ { atoms: move atoms, is_tuple }
+}
+
+/// Whether matching `pat` evaluates the value.
+fn Lower.is_strict(w: Lower, pat: u32) -> bool {
+    match w.pat(pat) {
+        .Con { con, args, .. } => if w.is_newtype_con(con) { w.is_strict(w.word(args, 0)) } else { true }
+        .Lit(_) | .Bang(_) | .Unboxed(_) => true
+        .As { arg, .. } => w.is_strict(arg)
+        _ => false
+    }
+}
+
+// Lazy patterns --------------------------------------------------------------------------------
+
+/// The variables a pattern binds, as core locals.
+priv fn Lower.pattern_vars(w: Lower, pat: u32, mut out: Vec<u32>) {
+    match w.pat(pat) {
+        .Var(local) => out.push(local)
+        .As { local, arg } => {
+            out.push(local)
+            w.pattern_vars(arg, mut out)
+        }
+        .Con { args, .. } | .Synonym { args, .. } => for i in 0..args.len { w.pattern_vars(w.word(args, i), mut out) }
+        .Unboxed(items) => for i in 0..items.len { w.pattern_vars(w.word(items, i), mut out) }
+        .Lazy { arg, .. } | .Bang(arg) => w.pattern_vars(arg, mut out)
+        .View { arg, .. } => w.pattern_vars(arg, mut out)
+        .Wild | .Lit(_) | .Test(_) => {}
+    }
+}
+
+/// New variables for everything a lazy pattern binds.
+fn Lower.bind_pattern(mut w: Lower, pat: u32, mut vars: Vec<u32>) {
+    let its: Vec<u32> = []
+    w.pattern_vars(pat, mut its)
+    for v in its { w.bind(v, true, mut vars) }
+}
+
+/// A thunk for each variable of `pat` that matches `whole` and takes the variable out. `vars[at..]`
+/// are the variables that `bind_pattern` made. Returns where the next pattern's start.
+fn Lower.projections(mut w: Lower, whole: u32, pat: u32, crash: u32, vars: Vec<u32>, at: u64, mut binds: Vec<fhc.stg.Bind>) -> u64 {
+    let its: Vec<u32> = []
+    w.pattern_vars(pat, mut its)
+    let next = at
+    let was = w.at_top
+    w.at_top = false
+    for v in its {
+        let own = w.env[v.to_u64()]
+        let j = w.join()
+        let code = w.rows([Occ { atoms: [.Local(whole)], is_tuple: false }], [Row { pats: [pat], body: .Local(v) }], j)
+        if w.is_used(j) {
+            let rest = if crash == 0 { w.nothing() } else { w.tail(crash, 0) }
+            code = w.joined(j, code, rest)
+        }
+        binds.push(fhc.stg.Bind { var: vars[next], rhs: .Thunk(code) })
+        next += 1
+        // Matching made it stand for something inside the thunk.
+        w.env[v.to_u64()] = own
+    }
+    // The others may have been given another meaning on the way.
+    for i in 0..its.len() { w.env[its[i].to_u64()] = .Local(vars[at + i]) }
+    w.at_top = was
+    next
+}
+
+// Rows -----------------------------------------------------------------------------------------
+
+/// Try rows in order. When none matches, go on at join point `k`.
+fn Lower.rows(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, k: u32) -> u32 {
+    if rows.len() == 0 { return w.fail(k) }
+    let c: u64 = 0
+    while c < occs.len() {
+        let p = rows[0].pats[c]
+        match w.pat(p) {
+            .Wild => c += 1
+            .Var(local) => {
+                w.name(local, occs[c])
+                rows[0].pats[c] = 0
+                c += 1
+            }
+            .As { local, arg } => {
+                w.name(local, occs[c])
+                rows[0].pats[c] = arg
+            }
+            .Lazy { arg, crash } => {
+                rows[0].pats[c] = 0
+                let vars: Vec<u32> = []
+                let binds: Vec<fhc.stg.Bind> = []
+                w.bind_pattern(arg, mut vars)
+                let .Local(whole) = occs[c].atoms[0] else { return w.lazy_global(move occs, move rows, c, arg, crash, k) }
+                let _ = w.projections(whole, arg, crash, vars, 0, mut binds)
+                let code = w.rows(move occs, move rows, k)
+                return w.allocate(binds, code)
+            }
+            .Bang(arg) => {
+                rows[0].pats[c] = arg
+                if occs[c].is_tuple || !w.is_pointer(occs[c].atoms[0]) { continue }
+                let scrut = w.code_app(occs[c].atoms[0], [])
+                let v = w.pointer()
+                occs[c] = Occ { atoms: [.Local(v)], is_tuple: false }
+                let code = w.rows(move occs, move rows, k)
+                return w.then(scrut, [v], code)
+            }
+            .Unboxed(items) => return w.split(move occs, move rows, c, items, k)
+            .Con { con, args, .. } => {
+                if w.is_newtype_con(con) {
+                    rows[0].pats[c] = w.word(args, 0)
+                    continue
+                }
+                return w.by_constructor(move occs, move rows, c, k)
+            }
+            .Lit(_) => return w.by_literal(move occs, move rows, c, k)
+            .View { .. } | .Test(_) | .Synonym { .. } => return w.alone(move occs, move rows, c, k)
+        }
+    }
+    // Nothing is left to test in the first row.
+    let last = rows.len() == 1
+    let j = if last { k } else { w.join() }
+    let code = match rows[0].body {
+        .Expr(id) => w.tail(id, j)
+        .Local(id) => w.enter(id)
+    }
+    if last || !w.is_used(j) { return code }
+    let rest = w.rows(move occs, rows_from(move rows, 1), k)
+    w.joined(j, code, rest)
+}
+
+priv fn rows_from(move rows: Vec<Row>, from: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let i: u64 = 0
+    for r in move rows {
+        if i >= from { out.push(r) }
+        i += 1
+    }
+    out
+}
+
+priv fn Lower.is_pointer(w: Lower, a: fhc.stg.Atom) -> bool {
+    match a {
+        .Local(v) => w.m.locals[v.to_u64()].rep is .Ptr
+        .Global(_) => true
+        _ => false
+    }
+}
+
+/// A lazy pattern on a constant: that needs a variable first.
+priv fn Lower.lazy_global(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, c: u64, pat: u32, crash: u32, k: u32) -> u32 {
+    let v = w.pointer()
+    let binds: Vec<fhc.stg.Bind> = []
+    let again = w.code_app(occs[c].atoms[0], [])
+    binds.push(fhc.stg.Bind { var: v, rhs: .Thunk(again) })
+    let vars: Vec<u32> = []
+    w.bind_pattern(pat, mut vars)
+    let _ = w.projections(v, pat, crash, vars, 0, mut binds)
+    let code = w.rows(move occs, move rows, k)
+    w.allocate(binds, code)
+}
+
+/// An unboxed tuple in column `c` becomes a column for each of its parts.
+priv fn Lower.split(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, c: u64, items: fhc.core.List, k: u32) -> u32 {
+    // How many atoms each part has.
+    let parts: Vec<Occ> = []
+    let at: u64 = 0
+    let whole = occs[c].atoms.clone()
+    for i in 0..items.len {
+        let reps: Vec<fhc.stg.Rep> = []
+        let is_tuple = w.pattern_reps(w.word(items, i), mut reps)
+        let atoms: Vec<fhc.stg.Atom> = []
+        for n in 0..reps.len() { if at + n < whole.len() { atoms.push(whole[at + n]) } }
+        at += reps.len()
+        parts.push(Occ { atoms: move atoms, is_tuple })
+    }
+    for r in 0..rows.len() {
+        let p = rows[r].pats[c]
+        let new: Vec<u32> = []
+        let more = true
+        while more {
+            more = false
+            match w.pat(p) {
+                .Unboxed(own) => for i in 0..own.len { new.push(w.word(own, i)) }
+                .Var(local) => {
+                    w.name(local, occs[c])
+                    for i in 0..items.len { new.push(0) }
+                }
+                .As { local, arg } => {
+                    w.name(local, occs[c])
+                    p = arg
+                    more = true
+                }
+                .Bang(arg) | .Lazy { arg, .. } => {
+                    p = arg
+                    more = true
+                }
+                _ => for i in 0..items.len { new.push(0) }
+            }
+        }
+        rows[r].pats = splice(rows[r].pats, c, new)
+    }
+    let all: Vec<Occ> = []
+    for i in 0..occs.len() {
+        if i != c {
+            all.push(Occ { atoms: occs[i].atoms.clone(), is_tuple: occs[i].is_tuple })
+            continue
+        }
+        for p in parts { all.push(Occ { atoms: p.atoms.clone(), is_tuple: p.is_tuple }) }
+    }
+    w.rows(move all, move rows, k)
+}
+
+/// `pats` with column `c` replaced by `new`.
+priv fn splice(pats: Vec<u32>, c: u64, new: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..pats.len() { if i == c { for n in new { out.push(n) } } else { out.push(pats[i]) } }
+    out
+}
+
+priv fn splice_occs(occs: Vec<Occ>, c: u64, new: Vec<fhc.stg.Atom>) -> Vec<Occ> {
+    let out: Vec<Occ> = []
+    for i in 0..occs.len() {
+        if i == c {
+            for a in new { out.push(Occ { atoms: [a], is_tuple: false }) }
+        } else {
+            out.push(Occ { atoms: occs[i].atoms.clone(), is_tuple: occs[i].is_tuple })
+        }
+    }
+    out
+}
+
+/// What the pattern `p` of a later row tests about a value that is being evaluated anyway: names
+/// it gives to the value are bound now.
+priv fn Lower.peel(mut w: Lower, p: u32, occ: Occ) -> u32 {
+    let at = p
+    while true {
+        match w.pat(at) {
+            .As { local, arg } => {
+                w.name(local, occ)
+                at = arg
+            }
+            .Bang(arg) => at = arg
+            .Con { con, args, .. } if w.is_newtype_con(con) => at = w.word(args, 0)
+            _ => break
+        }
+    }
+    at
+}
+
+/// The rows that test for the same thing: `keys` says what each tests for. Keys and rows stay in the order
+/// they come in.
+priv struct Groups {
+    keys: Vec<u64>
+    /// The first row of each key.
+    first: Vec<u64>
+    /// The next row with the same key, by row; the number of rows after the last.
+    next: Vec<u64>
+}
+
+/// Generated code has functions with thousands of rows, so this looks at each row once.
+priv fn group(keys: Vec<u64>) -> Groups {
+    let g = Groups { keys: [], first: [], next: Vec.filled(keys.len(), keys.len()) }
+    let last: Vec<u64> = []
+    let many = keys.len() > 32
+    let at: Map<u64, u64> = Map.new()
+    for r in 0..keys.len() {
+        let n = g.keys.len()
+        let i = n
+        if many { i = at.get(keys[r]) ?? n } else { for k in 0..n { if g.keys[k] == keys[r] { i = k } } }
+        if i < n {
+            g.next[last[i]] = r
+            last[i] = r
+            continue
+        }
+        if many { at.insert(keys[r], n) }
+        g.keys.push(keys[r])
+        g.first.push(r)
+        last.push(r)
+    }
+    g
+}
+
+test "rows are grouped in the order they come in" {
+    let few = group([7, 3, 7, 7, 3])
+    assert few.keys == [7, 3] && few.first == [0, 1] && few.next == [2, 4, 3, 5, 5]
+    let many = group([r.to_u64() % 20 for r in 0..60u32])
+    assert many.keys.len() == 20 && many.first[19] == 19 && many.next[19] == 39 && many.next[39] == 59 && many.next[59] == 60
+}
+
+/// Column `c` of the first row has a constructor: choose by constructor for it and for the rows
+/// after it that have one there too.
+priv fn Lower.by_constructor(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, c: u64, k: u32) -> u32 {
+    let count: u64 = 1
+    while count < rows.len() {
+        let p = w.peel(rows[count].pats[c], occs[c])
+        if !(w.pat(p) is .Con { .. }) { break }
+        rows[count].pats[c] = p
+        count += 1
+    }
+    let j = if count == rows.len() { k } else { w.join() }
+    let scrut = w.code_app(occs[c].atoms[0], [])
+    let siblings: u32 = 0
+    let groups = group([if w.pat(rows[r].pats[c]) is .Con { con, .. } { con.to_u64() } else { 0 } for r in 0..count])
+    let alts: Vec<fhc.stg.DataAlt> = []
+    for g in 0..groups.keys.len() {
+        let con = groups.keys[g].to_u32()
+        let id = w.con(con)
+        siblings = w.m.cons[id.to_u64()].siblings
+        let d = w.world.datacon(con)
+        let fields: Vec<u32> = []
+        let stored: Vec<fhc.stg.Atom> = []
+        for i in 0..d.rep_count {
+            let rep = fhc.stg.Rep.of_code(w.world.iface_of(con).word(d.reps + i))
+            let v = w.local(rep)
+            fields.push(v)
+            stored.push(atom_of(v, rep))
+        }
+        let binds: Vec<fhc.stg.Bind> = []
+        let given = d.context_count.to_u64()
+        let parts = w.rebuilt(con, d, stored, given, mut binds)
+        let mine: Vec<Row> = []
+        loop (r: u64 = groups.first[g]) {
+            if r == count { break }
+            let .Con { dicts, args, scope, .. } = w.pat(rows[r].pats[c]) else { break }
+            for i in 0..dicts.len { w.env[w.word(dicts, i).to_u64()] = stored[i.to_u64()] }
+            if scope != 0 { w.place(scope, mut binds) }
+            let new: Vec<u32> = []
+            for i in 0..args.len { new.push(w.word(args, i)) }
+            while new.len() < parts.len() { new.push(0) }
+            mine.push(Row { pats: splice(rows[r].pats, c, new), body: rows[r].body })
+            continue(groups.next[r])
+        }
+        let inner = w.rows(splice_occs(occs, c, parts), move mine, j)
+        let list = w.m.add_list(fields)
+        alts.push(fhc.stg.DataAlt { con: id, fields: list, body: w.allocate(binds, inner) })
+    }
+    let default = if alts.len() < siblings.to_u64() { w.fail(j) } else { 0 }
+    let from = w.m.data_alts.len().to_u32()
+    for a in alts { w.m.data_alts.push(a) }
+    let code = w.m.add(.Case { scrut, alts: .Data { binder: 0, alts: fhc.stg.List { from, len: alts.len().to_u32() }, default } })
+    if count == rows.len() || !w.is_used(j) { return code }
+    let rest = w.rows(move occs, rows_from(move rows, count), k)
+    w.joined(j, code, rest)
+}
+
+/// The fields of a constructor as the source has them. GHC stores some of them unpacked.
+priv fn Lower.rebuilt(mut w: Lower, con: u32, d: fhc.db.DataconRec, stored: Vec<fhc.stg.Atom>, first: u64, mut binds: Vec<fhc.stg.Bind>) -> Vec<fhc.stg.Atom> {
+    let out: Vec<fhc.stg.Atom> = []
+    let at = first
+    if d.rebuild == 0 {
+        while at < stored.len() {
+            out.push(stored[at])
+            at += 1
+        }
+        return out
+    }
+    let code = d.rebuild
+    for i in 0..d.field_count { out.push(w.rebuild(con, stored, mut code, mut at, mut binds)) }
+    out
+}
+
+/// One field, following the instructions at `code` in the constructor's file.
+priv fn Lower.rebuild(mut w: Lower, con: u32, stored: Vec<fhc.stg.Atom>, mut code: u32, mut at: u64, mut binds: Vec<fhc.stg.Bind>) -> fhc.stg.Atom {
+    let what = w.world.iface_of(con).word(code)
+    code += 1
+    if what == 0 {
+        at += 1
+        return stored[at - 1]
+    }
+    if what != 1 {
+        w.unsupported("a field unpacked from a type with several constructors")
+        return .Void
+    }
+    let inner = w.world.iface_of(con).word(code)
+    code += 1
+    let d = w.world.datacon(inner)
+    let parts: Vec<fhc.stg.Atom> = []
+    for i in 0..d.field_count {
+        let part = w.rebuild(con, stored, mut code, mut at, mut binds)
+        parts.push(part)
+    }
+    // A newtype around an unpacked field is nothing.
+    if w.is_newtype_con(inner) { return parts[0] }
+    let v = w.pointer()
+    let args = w.m.add_atoms(parts)
+    let id = w.con(inner)
+    binds.push(fhc.stg.Bind { var: v, rhs: .Con { con: id, args } })
+    .Local(v)
+}
+
+/// Column `c` of the first row has a primitive literal.
+priv fn Lower.by_literal(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, c: u64, k: u32) -> u32 {
+    let .Lit(first) = w.pat(rows[0].pats[c]) else { return w.fail(k) }
+    let is_float = w.core.lits[first.to_u64()] is .DoubleP(_) | .FloatP(_)
+    let count: u64 = 1
+    while count < rows.len() && !is_float {
+        let p = w.peel(rows[count].pats[c], occs[c])
+        if !(w.pat(p) is .Lit(_)) { break }
+        rows[count].pats[c] = p
+        count += 1
+    }
+    let j = if count == rows.len() { k } else { w.join() }
+    let groups = group([w.literal_bits(w.pat(rows[r].pats[c])) for r in 0..count])
+    let alts: Vec<fhc.stg.WordAlt> = []
+    for g in 0..groups.keys.len() {
+        let mine: Vec<Row> = []
+        let r = groups.first[g]
+        while r < count {
+            mine.push(Row { pats: splice(rows[r].pats, c, [0]), body: rows[r].body })
+            r = groups.next[r]
+        }
+        let body = w.rows(splice_occs(occs, c, occs[c].atoms), move mine, j)
+        alts.push(fhc.stg.WordAlt { bits: if is_float { 1 } else { groups.keys[g] }, body })
+    }
+    let default = w.fail(j)
+    let from = w.m.word_alts.len().to_u32()
+    for a in alts { w.m.word_alts.push(a) }
+    let scrut: u32 = 0
+    if is_float {
+        let lit = w.primitive(first)
+        let args = w.m.add_atoms([occs[c].atoms[0], lit])
+        scrut = w.m.add(.Prim { op: if w.core.lits[first.to_u64()] is .DoubleP(_) { .DEq } else { .FEq }, args })
+    } else {
+        let args = w.m.add_atoms([occs[c].atoms[0]])
+        scrut = w.m.add(.Return { values: args })
+    }
+    let code = w.m.add(.Case { scrut, alts: .Word { binder: 0, alts: fhc.stg.List { from, len: alts.len().to_u32() }, default } })
+    if count == rows.len() || !w.is_used(j) { return code }
+    let rest = w.rows(move occs, rows_from(move rows, count), k)
+    w.joined(j, code, rest)
+}
+
+priv fn Lower.literal_bits(w: Lower, p: fhc.core.Pat) -> u64 {
+    let .Lit(lit) = p else { return 0 }
+    match w.core.lits[lit.to_u64()] {
+        .Int(bits) | .Word(bits) => bits
+        .CharP(value) => value.to_u64()
+        _ => 0
+    }
+}
+
+/// Column `c` of the first row calls something: a view function, a comparison, a matcher.
+priv fn Lower.alone(mut w: Lower, move occs: Vec<Occ>, move rows: Vec<Row>, c: u64, k: u32) -> u32 {
+    let j = if rows.len() == 1 { k } else { w.join() }
+    let p = w.pat(rows[0].pats[c])
+    let args: Vec<Arg> = []
+    for a in occs[c].atoms { args.push(.Atom(a)) }
+    let code: u32 = 0
+    match p {
+        .Test(check) => {
+            let scrut = w.apply_arg(.Expr(check), args)
+            let one: Vec<Row> = [Row { pats: splice(rows[0].pats, c, [0]), body: rows[0].body }]
+            let yes = w.rows(copy_occs(occs), move one, j)
+            let no = w.fail(j)
+            code = w.choose(scrut, yes, no)
+        }
+        .View { fun, arg } => {
+            let vars: Vec<u32> = []
+            let result = w.occ_for(arg, mut vars)
+            let next = copy_occs(occs)
+            next[c] = move result
+            let one: Vec<Row> = [Row { pats: splice(rows[0].pats, c, [arg]), body: rows[0].body }]
+            if vars.len() == 1 && w.m.locals[vars[0].to_u64()].rep is .Ptr && !w.is_strict(arg) {
+                // The result may never be looked at.
+                let made = w.apply_arg(.Expr(fun), args)
+                let inner = w.rows(move next, move one, j)
+                code = w.allocate([fhc.stg.Bind { var: vars[0], rhs: .Thunk(made) }], inner)
+            } else {
+                let scrut = w.apply_arg(.Expr(fun), args)
+                let inner = w.rows(move next, move one, j)
+                code = w.then(scrut, vars, inner)
+            }
+        }
+        .Synonym { con, matcher, dicts, args: pats, scope, void_ } => {
+            code = w.synonym(occs, rows[0], c, con, matcher, dicts, pats, scope, void_, j)
+        }
+        _ => code = w.fail(j)
+    }
+    if rows.len() == 1 || !w.is_used(j) { return code }
+    let rest = w.rows(move occs, rows_from(move rows, 1), k)
+    w.joined(j, code, rest)
+}
+
+priv fn copy_occs(occs: Vec<Occ>) -> Vec<Occ> { [Occ { atoms: o.atoms.clone(), is_tuple: o.is_tuple } for o in occs] }
+
+/// A pattern synonym's matcher takes what to do with the parts and what to do otherwise. Both
+/// just return here, in a tuple that starts with 1 or 0, so that the match goes on as usual.
+priv fn Lower.synonym(mut w: Lower, occs: Vec<Occ>, row: Row, c: u64, con: u32, matcher: u32, dicts: fhc.core.List, pats: fhc.core.List, scope: u32, void_: bool, k: u32) -> u32 {
+    let reps: Vec<fhc.stg.Rep> = []
+    for i in 0..dicts.len { reps.push(.Ptr) }
+    let p = w.world.patsyn(con)
+    for i in 0..p.arg_count { reps.push(w.type_rep(con, w.world.iface_of(con).word(p.args + i))) }
+    let (yes, no) = w.continuations(reps, void_)
+    let args: Vec<Arg> = []
+    for a in occs[c].atoms { args.push(.Atom(a)) }
+    args.push(.Atom(yes))
+    args.push(.Atom(no))
+    let scrut = w.apply_arg(.Expr(matcher), args)
+    let hit = w.local(.Word)
+    let vars: Vec<u32> = [hit]
+    let parts: Vec<fhc.stg.Atom> = []
+    for rep in reps {
+        let v = w.local(rep)
+        vars.push(v)
+        parts.push(atom_of(v, rep))
+    }
+    if vars.len() == 1 { vars.push(w.local(.Void)) }
+    let binds: Vec<fhc.stg.Bind> = []
+    for i in 0..dicts.len { w.env[w.word(dicts, i).to_u64()] = parts[i.to_u64()] }
+    if scope != 0 { w.place(scope, mut binds) }
+    let fields: Vec<fhc.stg.Atom> = []
+    for i in dicts.len..dicts.len + p.arg_count { fields.push(parts[i.to_u64()]) }
+    let new: Vec<u32> = []
+    for i in 0..pats.len { new.push(w.word(pats, i)) }
+    while new.len() < fields.len() { new.push(0) }
+    let one: Vec<Row> = [Row { pats: splice(row.pats, c, new), body: row.body }]
+    let inner = w.rows(splice_occs(occs, c, fields), move one, k)
+    let matched = w.allocate(binds, inner)
+    let failed = w.fail(k)
+    let from = w.m.word_alts.len().to_u32()
+    w.m.word_alts.push(fhc.stg.WordAlt { bits: 1, body: matched })
+    let asked = w.m.add_atoms([.Local(hit)])
+    let again = w.m.add(.Return { values: asked })
+    let chosen = w.m.add(.Case { scrut: again, alts: .Word { binder: 0, alts: fhc.stg.List { from, len: 1 }, default: failed } })
+    w.then(scrut, vars, chosen)
+}
+
+/// The two functions a matcher is given, for parts with these reps.
+priv fn Lower.continuations(mut w: Lower, reps: Vec<fhc.stg.Rep>, void_: bool) -> (fhc.stg.Atom, fhc.stg.Atom) {
+    let letters = ""
+    for rep in reps { letters = "$letters${rep.code()}_" }
+    let yes_name = "${w.prefix}zdlyes${if void_ { "v" } else { "" }}$letters"
+    let no_name = "${w.prefix}zdlno$letters"
+    let known = w.named.get(yes_name) ?? 0
+    let other = w.named.get(no_name) ?? 0
+    if known != 0 && other != 0 { return (.Global(known), .Global(other)) }
+
+    let params: Vec<u32> = []
+    let atoms: Vec<fhc.stg.Atom> = [.Word { rep: .Word, bits: 1 }]
+    let codes: Vec<u32> = []
+    for rep in reps {
+        let v = w.local(rep)
+        params.push(v)
+        atoms.push(atom_of(v, rep))
+        codes.push(rep.code())
+    }
+    if params.len() == 0 {
+        params.push(w.local(.Void))
+        codes.push(fhc.db.REP_VOID)
+    }
+    let code_list = w.m.add_list(codes)
+    if known == 0 {
+        known = w.symbol_global(yes_name, .Fun { arity: codes.len().to_u32(), reps: code_list.from }, true)
+        let body = w.give(atoms)
+        let list = w.m.add_list(params)
+        w.m.tops.push(fhc.stg.Top { global: known, rhs: .Fun { params: list, body }, exported: false })
+    }
+    if other == 0 {
+        let void_code = w.m.add_list([fhc.db.REP_VOID])
+        other = w.symbol_global(no_name, .Fun { arity: 1, reps: void_code.from }, true)
+        // Placeholders for the parts that aren't there.
+        let none: Vec<fhc.stg.Atom> = [.Word { rep: .Word, bits: 0 }]
+        for rep in reps {
+            none.push(match rep {
+                .Ptr => w.global_atom(w.known.unit_con)
+                .Void => .Void
+                .Double => .Double(0)
+                .Float => .Float(0)
+                _ => .Word { rep, bits: 0 }
+            })
+        }
+        let body = w.give(none)
+        let list = w.m.add_list([w.local(.Void)])
+        w.m.tops.push(fhc.stg.Top { global: other, rhs: .Fun { params: list, body }, exported: false })
+    }
+    (.Global(known), .Global(other))
+}

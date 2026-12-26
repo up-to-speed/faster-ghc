@@ -1,0 +1,454 @@
+/// Where values are while a function runs: registers, stack slots, fields of the running closure
+/// and objects just allocated.
+namespace fhc.gen
+
+const NONE: u32 = 0xFFFF_FFFF
+
+/// Registers that may hold variables: x0 to x15, x22 to x27 (R1 to R6), d0 to d30.
+const INTS: u64 = 0x0FC0_FFFF
+const FLOATS: u64 = 0x7FFF_FFFF << 32
+/// The ones to use first, because calls pass arguments and results in the others.
+const PLAIN: u64 = 0xFF00 | 0x7FFF_0000 << 32
+/// The ones a C function may change.
+const C_CHANGES: u64 = 0xFFFF | 0xFFFF_00FF << 32
+/// For values needed only by the next instruction. x17 is also used to reach far addresses, so
+/// `grab` can change it.
+const TEMP: u32 = 16
+const TEMP2: u32 = 17
+const FTEMP: u32 = FP + 31
+
+/// In `State.held`: added to an `Asm` symbol whose address a register holds.
+const SYMBOL: u32 = 0x8000_0000
+/// In `Gen.slots`: a word of the frame that isn't a variable.
+const RESERVED: u32 = 0xFFFF_FFFF
+
+/// How to get a variable that is in neither a register nor a stack slot.
+@derive(Copy)
+enum Home {
+    Nowhere
+    /// `at` bytes from the running closure, in R1.
+    Field { at: i32 }
+    /// An object allocated since the last heap check: `at` bytes past the old heap pointer.
+    Heap { at: u32 }
+    /// `at` bytes past a symbol of this file. Unlike the others, this is good everywhere.
+    Static { symbol: u32, at: u32 }
+}
+
+/// What the generator knows about a local variable.
+@derive(Copy)
+struct Var {
+    /// Its register, if that still holds it.
+    reg: u32 = 0
+    /// Its stack slot, if that still holds it.
+    slot: u32 = NONE
+    home: Home = .Nowhere
+    /// The epoch `home` belongs to.
+    epoch: u32 = 0
+    /// Its next use, and the last one, in `Gen.uses`.
+    next_use: u32 = 0
+    last_use: u32 = 0
+    /// For a function, thunk or join point: where its code starts.
+    label: u32 = 0
+    /// For a join point: how many words of stack are in use when it is jumped to.
+    depth: u32 = 0
+}
+
+/// What is true at one point of the code. It is copied where control splits, and copied back to
+/// generate the other branch.
+@derive(Copy)
+struct State {
+    /// What each register holds: a variable, `SYMBOL` + a symbol, or 0.
+    held: [u32; 64]
+    /// The registers that hold something.
+    busy: u64
+    /// Registers that have to keep their value: R1 while captured variables are read through it.
+    pinned: u64
+    /// Control has passed through no call since this number was last changed.
+    epoch: u32
+    /// Bytes of heap this epoch has checked for, and how many of them are allocated.
+    reserve: u32
+    used: u32
+    /// Words on the stack since the function was entered, up to where Sp points now.
+    depth: u32
+    /// The same up to where results are returned to, whose info pointer is on top.
+    base: u32
+    /// The lowest slot that can be read. After a call only the newest frame is certain to be in
+    /// this stack chunk.
+    floor: u32
+    /// The continuation that gets the results, or 0 for this function's caller.
+    label: u32
+    /// The results are a value of a data type.
+    data: bool
+    /// The last position in the code that runs before results are returned.
+    end: u32
+    /// Lengths of `Gen.trail` and `Gen.fresh`, and where this epoch's part of `fresh` starts.
+    trail: u64
+    fresh: u64
+    fresh_from: u64
+}
+
+/// Undoes one change to `Gen.slots`.
+@derive(Copy)
+struct Change { slot: u32, held: u32, var: u32, was: u32 }
+
+@derive(Copy)
+struct Use { at: u32, next: u32, var: u32 }
+
+@inline
+fn bit(reg: u32) -> u64 { 1u64 << reg }
+
+// Uses
+
+/// Whether `v` is used from position `from` to position `to`, neither before the current one.
+fn Gen.is_used(mut g: Gen, v: u32, from: u32, to: u32) -> bool {
+    let i = g.vars[v.to_u64()].next_use
+    while i != 0 && g.uses[i.to_u64()].at < g.here { i = g.uses[i.to_u64()].next }
+    g.vars[v.to_u64()].next_use = i
+    while i != 0 && g.uses[i.to_u64()].at < from { i = g.uses[i.to_u64()].next }
+    i != 0 && g.uses[i.to_u64()].at <= to
+}
+
+/// Whether `v` is still needed, counting the node being compiled.
+fn Gen.is_live(mut g: Gen, v: u32) -> bool { g.is_used(v, g.here, g.s.end) }
+
+/// Whether `v` is needed after the node being compiled.
+fn Gen.is_live_after(mut g: Gen, v: u32) -> bool { g.is_used(v, g.here + 1, g.s.end) }
+
+// Registers
+
+/// The register that holds `v`, or `NONE`.
+@inline
+fn Gen.find(g: Gen, v: u32) -> u32 {
+    let r = g.vars[v.to_u64()].reg
+    if g.s.held[r.to_u64()] == v { r } else { NONE }
+}
+
+/// Records that register `r` holds `what`, a variable or `SYMBOL` + a symbol.
+fn Gen.hold(mut g: Gen, what: u32, r: u32) {
+    g.s.held[r.to_u64()] = what
+    g.s.busy |= bit(r)
+    if what < SYMBOL { g.vars[what.to_u64()].reg = r }
+}
+
+fn Gen.release(mut g: Gen, r: u32) {
+    g.s.held[r.to_u64()] = 0
+    g.s.busy &= ~bit(r)
+}
+
+/// A register to put something in. It stays reserved until the current node is done.
+fn Gen.grab(mut g: Gen, m: fhc.stg.Module, float: bool) -> u32 {
+    let class = if float { FLOATS } else { INTS }
+    let free = class & ~(g.s.busy | g.locked | g.s.pinned)
+    if free == 0 { free = g.reclaim(m, class) }
+    let plain = free & PLAIN
+    let r = (if plain != 0 { plain } else { free }).trailing_zeros().to_u32()
+    g.locked |= bit(r)
+    r
+}
+
+/// Empties at least one register: those that hold nothing of value, or else one whose value can
+/// be read again, or else one whose value goes to the stack.
+@cold
+fn Gen.reclaim(mut g: Gen, m: fhc.stg.Module, class: u64) -> u64 {
+    let all = class & g.s.busy & ~(g.locked | g.s.pinned)
+    let freed: u64 = 0
+    let left = all
+    while left != 0 {
+        let r = left.trailing_zeros().to_u32()
+        left &= left - 1
+        let v = g.s.held[r.to_u64()]
+        if v >= SYMBOL || !g.is_live(v) {
+            g.release(r)
+            freed |= bit(r)
+        }
+    }
+    if freed != 0 { return freed }
+    left = all
+    while left != 0 {
+        let r = left.trailing_zeros().to_u32()
+        left &= left - 1
+        if g.is_kept(g.s.held[r.to_u64()]) {
+            g.release(r)
+            return bit(r)
+        }
+    }
+    if all == 0 {
+        g.refuse("an expression that needs too many registers")
+        return class & PLAIN
+    }
+    let r = all.trailing_zeros().to_u32()
+    g.keep(m, g.s.held[r.to_u64()])
+    g.release(r)
+    bit(r)
+}
+
+/// Whether `v` can be read again without its register.
+fn Gen.is_kept(g: Gen, v: u32) -> bool {
+    if g.has_slot(v) { return true }
+    let x = g.vars[v.to_u64()]
+    match x.home {
+        .Nowhere => false
+        .Static { .. } => true
+        _ => x.epoch == g.s.epoch
+    }
+}
+
+// Stack slots. Slot 0 is the word below the one Sp points to when nothing of ours is on the
+// stack, and higher slots have lower addresses.
+
+/// Whether `v` is in a slot that can be read now.
+fn Gen.has_slot(g: Gen, v: u32) -> bool {
+    let i = g.vars[v.to_u64()].slot
+    i >= g.s.floor && i.to_u64() < g.slots.len() && g.slots[i.to_u64()] == v
+}
+
+/// The address of slot `i`, in bytes from Sp.
+@inline
+fn Gen.offset(g: Gen, i: u32) -> i64 { (g.s.depth.to_i64() - 1 - i.to_i64()) * 8 }
+
+/// Makes `v` the owner of slot `i`: a variable, `RESERVED` or 0.
+fn Gen.put(mut g: Gen, i: u32, v: u32) {
+    while g.slots.len() <= i.to_u64() { g.slots.push(0) }
+    g.trail.push(Change { slot: i, held: g.slots[i.to_u64()], var: v, was: if v < RESERVED { g.vars[v.to_u64()].slot } else { NONE } })
+    g.slots[i.to_u64()] = v
+    if v < RESERVED { g.vars[v.to_u64()].slot = i }
+    if i + 1 > g.deepest { g.deepest = i + 1 }
+}
+
+/// Whether slot `i` holds something still needed.
+fn Gen.in_use(mut g: Gen, i: u32) -> bool {
+    let v = g.slots[i.to_u64()]
+    v != 0 && (v == RESERVED || g.is_live(v))
+}
+
+/// Stores `v` in the current frame, unless it is there already or needs no storing.
+fn Gen.keep(mut g: Gen, m: fhc.stg.Module, v: u32) {
+    if g.vars[v.to_u64()].home is .Static { .. } { return }
+    if g.has_slot(v) && g.vars[v.to_u64()].slot >= g.s.base { return }
+    let rep = m.locals[v.to_u64()].rep
+    let r = g.find(v)
+    if r == NONE {
+        r = if is_float(rep) { FTEMP } else { TEMP }
+        g.fetch(m, v, r)
+    }
+    let i = g.s.base
+    while i.to_u64() < g.slots.len() && g.in_use(i) { i += 1 }
+    g.a.access(slot_store(rep), r & 31, SP, g.offset(i))
+    g.put(i, v)
+}
+
+/// One more than the highest slot in use.
+fn Gen.top(mut g: Gen) -> u32 {
+    let i = g.slots.len().to_u32()
+    while i > g.s.base && !g.in_use(i - 1) { i -= 1 }
+    if i < g.s.base { g.s.base } else { i }
+}
+
+/// Moves Sp so that `depth` words are on the stack.
+fn Gen.set_depth(mut g: Gen, depth: u32) {
+    if depth > g.s.depth { g.a.sub(SP, SP, (depth - g.s.depth) * 8) }
+    if depth < g.s.depth { g.a.add(SP, SP, (g.s.depth - depth) * 8) }
+    g.s.depth = depth
+    if depth > g.deepest { g.deepest = depth }
+}
+
+// Values
+
+/// Loads `v`, which is in no register, into register `r`.
+fn Gen.fetch(mut g: Gen, m: fhc.stg.Module, v: u32, r: u32) {
+    let rep = m.locals[v.to_u64()].rep
+    let x = g.vars[v.to_u64()]
+    if g.has_slot(v) {
+        g.a.access(slot_load(rep), r & 31, SP, g.offset(x.slot))
+        return
+    }
+    match x.home {
+        .Static { symbol, at } => g.load_address(r, Address { symbol, at })
+        .Field { at } if x.epoch == g.s.epoch => g.a.access(load_of(rep), r & 31, R1, at.to_i64())
+        .Heap { at } if x.epoch == g.s.epoch => g.heap_address(r, at)
+        _ => g.refuse("a variable that is used where it has no value")
+    }
+}
+
+/// The register that holds `v`, after loading it if necessary. The register stays reserved until
+/// the current node is done.
+fn Gen.value(mut g: Gen, m: fhc.stg.Module, v: u32) -> u32 {
+    let r = g.find(v)
+    if r == NONE {
+        r = g.grab(m, is_float(m.locals[v.to_u64()].rep))
+        g.fetch(m, v, r)
+        g.hold(v, r)
+    }
+    g.locked |= bit(r)
+    r
+}
+
+/// Makes `v` the name of the value in register `r`. `again` means that the current node still
+/// has to read the variable that is in it now.
+fn Gen.bind(mut g: Gen, m: fhc.stg.Module, v: u32, r: u32, again: bool) {
+    let owner = g.s.held[r.to_u64()]
+    if owner == 0 || owner >= SYMBOL || !again && !g.is_live_after(owner) {
+        g.hold(v, r)
+        return
+    }
+    let float = r >= FP
+    let to = g.grab(m, float)
+    if float { g.a.fmov(to & 31, r & 31, true) } else { g.a.mov(to, r) }
+    g.hold(v, to)
+}
+
+/// The rep of an atom.
+fn rep_of(m: fhc.stg.Module, a: fhc.stg.Atom) -> fhc.stg.Rep {
+    match a {
+        .Local { id } => m.locals[id.to_u64()].rep
+        .Global { .. } => .Ptr
+        .Word { rep, .. } => rep
+        .Str { .. } | .Label { .. } => .Word
+        .Double { .. } => .Double
+        .Float { .. } => .Float
+        .Void => .Void
+    }
+}
+
+/// An integer constant as registers hold it: extended from its own width to 64 bits.
+fn extended(rep: fhc.stg.Rep, bits: u64) -> u64 {
+    match rep {
+        .I8 => bits.to_i8().to_u64()
+        .I16 => bits.to_i16().to_u64()
+        .I32 => bits.to_i32().to_u64()
+        .U8 => bits & 0xFF
+        .U16 => bits & 0xFFFF
+        .U32 => bits & 0xFFFF_FFFF
+        _ => bits
+    }
+}
+
+/// Puts an atom that isn't in a register into `r`.
+fn Gen.load_atom(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom, r: u32) {
+    match a {
+        .Local { id } => g.fetch(m, id, r)
+        .Global { id } => {
+            let a = g.global_address(m, id)
+            g.load_address(r, a)
+        }
+        .Word { rep, bits } => g.a.constant(r, extended(rep, bits))
+        .Double { bits } => {
+            if bits != 0 { g.a.constant(TEMP2, bits) }
+            g.a.fmov_from_int(r & 31, if bits != 0 { TEMP2 } else { ZERO }, true)
+        }
+        .Float { bits } => {
+            if bits != 0 { g.a.constant(TEMP2, bits.to_u64()) }
+            g.a.fmov_from_int(r & 31, if bits != 0 { TEMP2 } else { ZERO }, false)
+        }
+        .Str { id } => g.a.label_address(r, g.string_label(id))
+        .Label { symbol } => {
+            let s = g.c_symbol(symbol)
+            g.load_address(r, Address { symbol: s, at: 0 })
+        }
+        .Void => {}
+    }
+}
+
+fn Gen.load_address(mut g: Gen, r: u32, a: Address) {
+    if g.a.symbols[a.symbol.to_u64()].place is .Undefined {
+        g.a.got_address(r, a.symbol)
+        if a.at != 0 { g.a.add(r, r, a.at) }
+    } else { g.a.address(r, a.symbol, a.at) }
+}
+
+/// The register with an atom's value, for the next instruction to read. That is `temp` (or
+/// `FTEMP`) when keeping the value in a register of its own would be pointless.
+fn Gen.operand(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom, temp: u32) -> u32 {
+    match a {
+        .Local { id } => {
+            let x = g.vars[id.to_u64()]
+            let computed = x.home is .Static { .. } || x.home is .Heap { .. } && x.epoch == g.s.epoch
+            if !computed || g.find(id) != NONE { return g.value(m, id) }
+        }
+        .Word { bits: 0, .. } => return ZERO
+        _ => {}
+    }
+    let r = if is_float(rep_of(m, a)) { FTEMP } else { temp }
+    g.load_atom(m, a, r)
+    r
+}
+
+/// Like `operand`, but takes no register from another variable: for use while arguments are
+/// being put in place.
+fn Gen.quick_operand(mut g: Gen, m: fhc.stg.Module, a: fhc.stg.Atom) -> u32 {
+    if a is .Local(id) {
+        let r = g.find(id)
+        if r != NONE { return r }
+    }
+    if a is .Word { bits: 0, .. } { return ZERO }
+    let r = if is_float(rep_of(m, a)) { FTEMP } else { TEMP }
+    g.load_atom(m, a, r)
+    r
+}
+
+/// A register with the address of a symbol that is likely to be needed again soon.
+fn Gen.symbol_register(mut g: Gen, m: fhc.stg.Module, symbol: u32) -> u32 {
+    let left = g.s.busy & INTS
+    while left != 0 {
+        let r = left.trailing_zeros().to_u32()
+        left &= left - 1
+        if g.s.held[r.to_u64()] == SYMBOL + symbol {
+            g.locked |= bit(r)
+            return r
+        }
+    }
+    let r = g.grab(m, false)
+    g.load_address(r, Address { symbol, at: 0 })
+    g.hold(SYMBOL + symbol, r)
+    r
+}
+
+// States
+
+/// Goes back to `saved`, to generate another branch.
+fn Gen.restore(mut g: Gen, saved: State) {
+    while g.trail.len() > saved.trail {
+        let c = g.trail[g.trail.len() - 1]
+        g.trail.truncate(g.trail.len() - 1)
+        g.slots[c.slot.to_u64()] = c.held
+        if c.var < RESERVED { g.vars[c.var.to_u64()].slot = c.was }
+    }
+    g.fresh.truncate(saved.fresh)
+    g.s = saved
+    g.locked = 0
+    let left = saved.busy
+    while left != 0 {
+        let r = left.trailing_zeros()
+        left &= left - 1
+        let v = saved.held[r]
+        if v < SYMBOL { g.vars[v.to_u64()].reg = r.to_u32() }
+    }
+}
+
+/// The state now, to `restore` later.
+fn Gen.save(mut g: Gen) -> State {
+    g.s.trail = g.trail.len()
+    g.s.fresh = g.fresh.len()
+    g.s
+}
+
+/// Forgets everything that a call destroys.
+fn Gen.new_epoch(mut g: Gen) {
+    g.epochs += 1
+    g.s.epoch = g.epochs
+    g.s.held = [0; 64]
+    g.s.busy = 0
+    g.s.pinned = 0
+    g.locked = 0
+    g.s.floor = g.s.base
+    g.s.reserve = 0
+    g.s.used = 0
+    g.s.fresh_from = g.fresh.len()
+}
+
+/// Gives `v` a home that lasts until the next call.
+fn Gen.settle(mut g: Gen, v: u32, home: Home) {
+    g.vars[v.to_u64()].home = home
+    g.vars[v.to_u64()].epoch = g.s.epoch
+    g.fresh.push(v)
+}

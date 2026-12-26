@@ -1,0 +1,366 @@
+/// The renamer: decides what every name in a module refers to.
+///
+/// It fills in `Name.to` throughout the syntax tree, turns operator chains into trees using the
+/// operators' fixities, writes out what record wildcards and implicit `forall`s stand for, and
+/// orders bindings so that each comes after the ones it uses.
+namespace fhc.rename
+
+@derive(Copy, Eq)
+pub enum LocalKind {
+    /// Bound by a pattern.
+    Match
+    /// Bound by `let` or `where`.
+    Let
+    /// Bound by a record wildcard, so not using it is fine.
+    Wildcard
+    TyVar
+}
+
+@derive(Copy)
+pub struct Local {
+    pub name: u32
+    pub kind: LocalKind
+    /// The declaration that binds it, for `Let`.
+    pub decl: u32 = 0
+    /// Its type signature (a TypeId), or 0.
+    pub sig: u32 = 0
+    pub uses: u32 = 0
+    pub start: u32 = 0
+    pub end: u32 = 0
+}
+
+@derive(Copy)
+pub struct Slice { pub from: u32 = 0, pub len: u32 = 0 }
+
+/// A top-level entity this module declares. Its position is its number in the module's
+/// interface.
+@derive(Copy)
+pub struct Top {
+    pub name: u32 = 0
+    /// `fhc.db.ENT_*` and `fhc.db.NS_*`.
+    pub kind: u32 = 0
+    pub ns: u32 = 0
+    /// The Ref of the type or class it belongs to.
+    pub parent: u32 = 0
+    /// As in ENTS: 0, or `precedence + 1 | direction << 8`.
+    pub fixity: u32 = 0
+    pub decl: u32 = 0
+    pub sig: u32 = 0
+    pub uses: u32 = 0
+    pub start: u32 = 0
+    pub end: u32 = 0
+    /// A constructor's field selectors in `Renamer.words`, one Ref per field.
+    pub fields: Slice = Slice {}
+}
+
+@derive(Copy)
+struct Undo { sym: u32, old: u32, is_type: bool }
+
+pub struct Renamer {
+    pub world: view fhc.db.World
+    pub known: view fhc.known.Known
+    pub ast: fhc.ast.Ast
+    pub names: fhc.lex.Names
+    pub scope: Scope
+    pub exts: fhc.ext.Exts
+    /// This module's number among the home modules.
+    pub module_: u32
+    pub locals: Vec<Local>
+    pub tops: Vec<Top>
+    pub words: Vec<u32>
+    /// By declaration: which recursive group its binding belongs to, times two, plus one if the
+    /// group is recursive. `inner` splits a group further where signatures break the recursion.
+    pub groups: Vec<u32>
+    pub inner: Vec<u32>
+    /// By declaration: how many locals there were when its right side was begun. What it uses from
+    /// outside has a lower id.
+    pub starts: Vec<u32>
+    pub diags: Vec<fhc.diag.Diag>
+    /// By name: the innermost variable in scope, 0 when there is none.
+    values: Vec<u32>
+    tyvars: Vec<u32>
+    undo: Vec<Undo>
+    /// Every use of a `let`-bound or top-level name of this module, in order.
+    refs: Vec<u32>
+    /// Fixities declared for local operators.
+    local_fixities: Map<u32, u32>
+    group_count: u32
+    /// Names bound so far in the pattern being renamed, to catch duplicates.
+    pattern: Vec<u32>
+    pub splices: Splices
+    /// By the symbol of a name that `newName` made: the name it was made from.
+    pub made_from: Map<u32, u32>
+}
+
+pub fn Renamer.new(world: view fhc.db.World, known: view fhc.known.Known, move ast: fhc.ast.Ast, move names: fhc.lex.Names, exts: fhc.ext.Exts, module_: u32) -> Renamer {
+    let size = names.len() + 64
+    let decls = ast.decls.len()
+    let scope = Scope.new(ast.module_, names.len())
+    let r = Renamer {
+        world, known, ast, names, scope, exts, module_
+        locals: [], tops: [], words: [0], groups: Vec.filled(decls, 0u32), inner: Vec.filled(decls, 0u32), starts: Vec.filled(decls, 0u32)
+        diags: [], values: Vec.filled(size, 0u32), tyvars: Vec.filled(size, 0u32), undo: [], refs: []
+        local_fixities: Map.new(), group_count: 0, pattern: [], splices: Splices.new(), made_from: Map.new()
+    }
+    r.locals.push(Local { name: 0, kind: .Match })
+    r.tops.push(Top {})
+    r
+}
+
+/// Make room for names and declarations added since the start, by Template Haskell or deriving.
+pub fn Renamer.grow(mut r: Renamer) {
+    while r.values.len() < r.names.len() {
+        r.values.push(0)
+        r.tyvars.push(0)
+    }
+    while r.groups.len() < r.ast.decls.len() {
+        r.groups.push(0)
+        r.inner.push(0)
+        r.starts.push(0)
+    }
+    r.scope.grow(r.names.len())
+}
+
+pub fn Renamer.fail(mut r: Renamer, span: fhc.ast.Span, code: u32, move text: str) {
+    r.diags.push(fhc.diag.Diag { severity: .Error, code, start: span.start, end: span.end, text })
+}
+
+/// A name between quotes, qualified as written.
+pub fn Renamer.quoted(r: Renamer, name: fhc.ast.Name) -> str {
+    let text = r.names.str_of(name.sym)
+    if name.qual == 0 { return "‘$text’" }
+    "‘${r.names.str_of(name.qual)}.$text’"
+}
+
+pub fn Renamer.new_local(mut r: Renamer, move l: Local) -> u32 {
+    let id = r.locals.len().to_u32()
+    r.locals.push(l)
+    fhc.db.LOCAL_BIT | id
+}
+
+@inline
+pub fn local_id(to: u32) -> u64 { (to & 0x3FFF_FFFF).to_u64() }
+
+// Scopes ---------------------------------------------------------------------------------------
+
+/// Everything entered after `mark = r.enter()` is forgotten by `r.leave(mark)`.
+pub fn Renamer.enter(r: Renamer) -> u64 { r.undo.len() }
+
+pub fn Renamer.leave(mut r: Renamer, mark: u64) {
+    while r.undo.len() > mark {
+        let u = r.undo[r.undo.len() - 1]
+        let sym = u.sym.to_u64()
+        let old = u.old
+        if u.is_type { r.tyvars[sym] = old } else { r.values[sym] = old }
+        r.undo.truncate(r.undo.len() - 1)
+    }
+}
+
+/// Put variable `to` in scope under its name.
+pub fn Renamer.show(mut r: Renamer, to: u32) {
+    let l = r.locals[local_id(to)]
+    if l.name == 0 { return }
+    if r.made_from.len() > 0 { r.show_plain(l.name, to, l.kind is .TyVar) }
+    let sym = l.name.to_u64()
+    if l.kind is .TyVar {
+        r.undo.push(Undo { sym: l.name, old: r.tyvars[sym], is_type: true })
+        r.tyvars[sym] = to
+    } else {
+        r.undo.push(Undo { sym: l.name, old: r.values[sym], is_type: false })
+        r.values[sym] = to
+    }
+}
+
+// Names ----------------------------------------------------------------------------------------
+
+/// Record a use of something this module binds, for ordering bindings.
+pub fn Renamer.note(mut r: Renamer, to: u32) {
+    if fhc.db.is_local(to) {
+        r.locals[local_id(to)].uses += 1
+        r.refs.push(to)
+    } else if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ {
+        r.tops[fhc.db.local_index(to).to_u64()].uses += 1
+        r.refs.push(to)
+    }
+}
+
+/// What a variable or constructor in an expression means; 0 when nothing in scope has the name,
+/// which the type checker reports because the message includes its type.
+pub fn Renamer.value(mut r: Renamer, name: fhc.ast.Name, span: fhc.ast.Span) -> u32 {
+    if name.to != 0 {
+        r.note(name.to)
+        return name.to
+    }
+    if name.qual == 0 {
+        let local = r.values[name.sym.to_u64()]
+        if local != 0 {
+            r.note(local)
+            return local
+        }
+    }
+    match r.meaning(name) {
+        .One(to) => {
+            r.note(to)
+            to
+        }
+        .Many { first, second } => {
+            r.ambiguous(name, first, second, span)
+            first
+        }
+        .Nothing => 0
+    }
+}
+
+/// What a global name means where a field only counts if it is a function too.
+pub fn Renamer.meaning(mut r: Renamer, name: fhc.ast.Name) -> Found {
+    let found = r.scope.find(name.sym, name.qual, false, r.names, r.world)
+    let doubtful = match found { .One(to) => r.lacks_selector(to), .Many { .. } => true, .Nothing => false }
+    if doubtful { r.without_fields(name) } else { found }
+}
+
+/// Whether an entity is a record field whose module has `NoFieldSelectors`, so there is no function of that name.
+fn Renamer.lacks_selector(r: Renamer, to: u32) -> bool {
+    if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ { return r.tops[fhc.db.local_index(to).to_u64()].ns == fhc.db.NS_FIELD && !r.exts.has(.FieldSelectors) }
+    let e = r.world.ent(to)
+    e.ns == fhc.db.NS_FIELD && (e.flags & fhc.db.FIELD_NO_SELECTOR) != 0
+}
+
+/// What a global name means apart from fields that aren't functions.
+fn Renamer.without_fields(mut r: Renamer, name: fhc.ast.Name) -> Found {
+    let all: Vec<u32> = []
+    if name.qual == 0 || name.qual == r.scope.module_name {
+        all.push(r.scope.top_values[name.sym.to_u64()])
+        for m in r.scope.more { if m.key == name.sym.to_u64() { all.push(m.second) } }
+    }
+    let imported: Vec<Exported> = []
+    r.scope.meanings(name.sym, name.qual, r.names, r.world, mut imported)
+    for e in imported { all.push(e.to) }
+    let first: u32 = 0
+    for to in all {
+        if to == 0 || to == first || r.lacks_selector(to) { continue }
+        if first != 0 { return .Many { first, second: to } }
+        first = to
+    }
+    if first == 0 { .Nothing } else { .One(first) }
+}
+
+pub fn Renamer.ambiguous(mut r: Renamer, name: fhc.ast.Name, first: u32, second: u32, span: fhc.ast.Span) {
+    let quoted = r.quoted(name)
+    let a = r.origin(name, first)
+    let b = r.origin(name, second)
+    r.fail(span, 87543, "Ambiguous occurrence $quoted\nIt could refer to\n   either $a\n       or $b")
+}
+
+/// Where a meaning of an ambiguous name comes from.
+pub fn Renamer.origin(r: Renamer, name: fhc.ast.Name, to: u32) -> str {
+    let text = r.names.str_of(name.sym)
+    if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ {
+        return "‘${r.names.str_of(r.scope.module_name)}.$text’, defined in this module"
+    }
+    let face = r.world.iface_of(to)
+    let module_ = face.text_of(r.world.module_of(to).name)
+    "‘$module_.$text’, imported from ‘$module_’"
+}
+
+/// What a type constructor or class name means, reporting an error when it means nothing.
+pub fn Renamer.type_name(mut r: Renamer, name: fhc.ast.Name, promoted: bool, span: fhc.ast.Span) -> u32 {
+    if name.to != 0 {
+        r.note(name.to)
+        return name.to
+    }
+    if !promoted {
+        match r.scope.find(name.sym, name.qual, true, r.names, r.world) {
+            .One(to) => {
+                r.note(to)
+                return to
+            }
+            .Many { first, second } => {
+                r.ambiguous(name, first, second, span)
+                return first
+            }
+            .Nothing => {}
+        }
+    }
+    // A data constructor used as a type.
+    if r.exts.has(.DataKinds) || promoted {
+        if r.scope.find(name.sym, name.qual, false, r.names, r.world) is .One(to) {
+            r.note(to)
+            return to
+        }
+    }
+    let quoted = r.quoted(name)
+    r.fail(span, 76037, "Not in scope: type constructor or class $quoted")
+    0
+}
+
+/// The fixity of an operator as ENTS stores it, or the default `infixl 9`.
+pub fn Renamer.fixity(r: Renamer, to: u32) -> u32 {
+    let stored: u32 = if to == 0 {
+        0
+    } else if fhc.db.is_local(to) {
+        r.local_fixities.get(to) ?? 0
+    } else if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ {
+        r.tops[fhc.db.local_index(to).to_u64()].fixity
+    } else {
+        r.world.ent(to).fixity
+    }
+    if stored == 0 { 10 } else { stored }
+}
+
+/// The constructors' selectors, by constructor: how a field name is found in `C { f = .. }`.
+/// Returns 0 when the constructor has no such field.
+pub fn Renamer.field_of(r: Renamer, con: u32, sym: u32) -> u32 {
+    let n = r.field_count(con)
+    for i in 0..n {
+        let to = r.field_at(con, i)
+        if to != 0 && r.has_name(to, sym) { return to }
+    }
+    0
+}
+
+pub fn Renamer.field_count(r: Renamer, con: u32) -> u32 {
+    if con == 0 { return 0 }
+    if fhc.db.is_home(con) && fhc.db.home_module(con) == r.module_ {
+        return r.tops[fhc.db.local_index(con).to_u64()].fields.len
+    }
+    let face = r.world.iface_of(con)
+    let e = r.world.ent(con)
+    if e.kind == fhc.db.ENT_PATSYN {
+        let p = face.patsyn(e.detail)
+        return if p.labels == 0 { 0 } else { p.arg_count }
+    }
+    let d = face.datacon(e.detail)
+    if d.labels == 0 { 0 } else { d.field_count }
+}
+
+pub fn Renamer.field_at(r: Renamer, con: u32, i: u32) -> u32 {
+    if fhc.db.is_home(con) && fhc.db.home_module(con) == r.module_ {
+        let fields = r.tops[fhc.db.local_index(con).to_u64()].fields
+        return r.words[(fields.from + i).to_u64()]
+    }
+    let face = r.world.iface_of(con)
+    let e = r.world.ent(con)
+    let labels = if e.kind == fhc.db.ENT_PATSYN { face.patsyn(e.detail).labels } else { face.datacon(e.detail).labels }
+    face.word(labels + i)
+}
+
+/// Whether the entity `to` is called `sym`.
+pub fn Renamer.has_name(r: Renamer, to: u32, sym: u32) -> bool {
+    if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ {
+        return r.is_called(fhc.db.local_index(to).to_u64(), sym)
+    }
+    let e = r.world.ent(to)
+    std.bytes.eq(r.world.iface_of(to).str_of(e.name), r.names.get(sym))
+}
+
+/// An entity's name as an id in this module's table.
+pub fn Renamer.name_of(mut r: Renamer, to: u32) -> u32 {
+    if fhc.db.is_local(to) { return r.locals[local_id(to)].name }
+    if fhc.db.is_home(to) && fhc.db.home_module(to) == r.module_ {
+        return r.tops[fhc.db.local_index(to).to_u64()].name
+    }
+    let text = r.world.name(to).to_vec()
+    let sym = r.names.intern(text)
+    r.grow()
+    sym
+}

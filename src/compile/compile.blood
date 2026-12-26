@@ -1,0 +1,133 @@
+/// Takes one module from its source file to an interface and an object file.
+namespace fhc.compile
+
+/// A module that has been read and parsed.
+pub struct Module {
+    /// The file, as messages and the source locations in programs name it.
+    pub file: str
+    pub text: Vec<u8>
+    pub exts: fhc.ext.Exts
+    pub parsed: fhc.parse.Parsed
+    /// Files that CPP read.
+    pub includes: Vec<str>
+    /// What CPP reported.
+    pub messages: Vec<str>
+    pub failed: bool
+}
+
+/// What a module is compiled against. A home module is one that isn't in the database of packages. It has a
+/// number, which stands for it in the interfaces of others.
+pub struct Place {
+    pub deps: fhc.db.Iface
+    pub known: view fhc.known.Known
+    /// The interfaces of home modules by number; `fhc.db.NO_IFACE` where there is none.
+    pub homes: [fhc.db.Iface]
+    /// The home modules it imports, directly or not. Their instances count.
+    pub visible: [u32]
+    pub me: u32
+    /// What its imports mean, in their order.
+    pub modules: [u32]
+    /// The Prelude if it's imported without being named, or 0.
+    pub prelude: u32
+    /// The unit's name in symbols.
+    pub unit: str
+}
+
+pub struct Product {
+    /// What the module needs that fhc can't do, or nothing.
+    pub lacks: str
+    /// Errors and warnings, as GHC prints them.
+    pub messages: Vec<str>
+    pub ok: bool
+    pub iface: Vec<u8>
+    pub object: Vec<u8>
+    /// What splices printed, the files they read, and the object files of home modules whose code they needed.
+    pub printed: str
+    pub files: Vec<str>
+    pub ran: Vec<str>
+    /// Nanoseconds for names and splices, types, and code.
+    pub laps: [u64; 3]
+    /// What a developer asked to see.
+    pub listing: Vec<str>
+}
+
+/// Read a module at `path`, compiled with GHC's options `flags`.
+pub fn read(path: str, file: str, flags: Vec<str>) -> Module needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let ready = fhc.parse.prepare(path, move bytes, flags)
+    let failed = ready.failed()
+    let messages = [ "${p.path}:${p.line}:${p.col}: ${if p.error { "error" } else { "warning" }}: ${p.text}" for p in ready.cpp_problems ]
+    let fhc.parse.Source { text, exts, includes, .. } = move ready
+    let parsed = fhc.parse.parse(text[0..if failed { 0 } else { text.len() }], exts)
+    Module { file: file.clone(), failed: failed || parsed.failed, text: move text, exts, parsed: move parsed, includes: move includes, messages: move messages }
+}
+
+/// Whether the Prelude is imported without being named.
+pub fn Module.wants_prelude(m: Module) -> bool {
+    if !m.exts.has(.ImplicitPrelude) { return false }
+    for d in m.parsed.ast.imports { if m.parsed.names.str_of(d.module_) == "Prelude" { return false } }
+    true
+}
+
+/// Compile a module. `site` is where its splices run. `show` may have `-types` and `-instances`, for a listing. `early` gets the module once its interface is
+/// there, before its code is made.
+pub fn Module.compile(move m: Module, p: Place, site: fhc.th.Site, show: [str], early: |Product| -> ()) -> Product needs { std.sys.Fs, std.sys.Unix, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let Module { file, text, exts, parsed, messages, failed, .. } = move m
+    let out = Product { lacks: "", messages: move messages, ok: !failed, iface: [], object: [], printed: "", files: [], ran: [], laps: [0, 0, 0], listing: [] }
+    let fhc.parse.Parsed { ast, names, lines, marks, files, diags, .. } = move parsed
+    out.note(file, text, lines, marks, diags)
+    if failed { return out }
+    let setting = fhc.th.Setting { deps: p.deps, homes: p.homes, visible: p.visible, me: p.me, known: p.known, exts, modules: p.modules, prelude: p.prelude }
+    let source = fhc.tc.Source { text, file: file.clone(), unit: p.unit.clone(), lines: move lines, marks: move marks, files: move files }
+    let fhc.th.Renamed { tc, exports, ok, printed, files: read, ran } = setting.rename(site, source, move ast, move names)
+    out.printed = move printed
+    out.files = move read
+    out.ran = move ran
+    out.take(mut tc, text)
+    let t1 = std.sys.Clock.now()
+    out.laps[0] = t1 - t0
+    if !ok { out.ok = false }
+    if !out.ok { return out }
+    tc.check_module(exports)
+    out.take(mut tc, text)
+    for w in show {
+        if w == "-types" { types(mut tc, mut out.listing) }
+        if w == "-instances" { instances(mut tc, mut out.listing) }
+    }
+    let t2 = std.sys.Clock.now()
+    out.laps[1] = t2 - t1
+    if !out.ok { return out }
+    out.iface = tc.world.current.finish()
+    early(out)
+    let low = fhc.lower.module(tc.core, tc.world, tc.known, p.unit.clone())
+    out.note(file, text, tc.source.lines, tc.source.marks, low.diags)
+    if !out.ok { return out }
+    let trouble: Vec<fhc.diag.Diag> = []
+    out.object = fhc.gen.object(low.module_, mut trouble)
+    out.note(file, text, tc.source.lines, tc.source.marks, trouble)
+    out.laps[2] = std.sys.Clock.now() - t2
+    out
+}
+
+/// Move the checker's messages here.
+priv fn Product.take(mut out: Product, mut tc: fhc.tc.Tc, text: [u8]) {
+    let diags = std.mem.take(mut tc.diags)
+    out.note(tc.source.file, text, tc.source.lines, tc.source.marks, diags)
+}
+
+priv fn Product.note(mut out: Product, file: str, text: [u8], lines: Vec<u32>, marks: Vec<fhc.lex.Mark>, diags: Vec<fhc.diag.Diag>) {
+    for d in diags {
+        if d.severity is .Error { out.ok = false }
+        if d.code == fhc.diag.UNSUPPORTED && out.lacks == "" { out.lacks = d.text.clone() }
+        let at = fhc.lex.place(text, lines, marks, d.start)
+        let code = if d.code == 0 { "" } else { " [GHC-${pad5(d.code)}]" }
+        out.messages.push("$file:${at.line}:${at.col}: ${if d.severity is .Error { "error" } else { "warning" }}:$code\n    ${d.text.replace("\n", "\n    ")}")
+    }
+}
+
+/// GHC writes its codes with five digits.
+priv fn pad5(code: u32) -> str {
+    let digits = "$code"
+    "${"00000"[0..5 - std.num.min(digits.len(), 5)]}$digits"
+}

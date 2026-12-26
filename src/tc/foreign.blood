@@ -1,0 +1,146 @@
+/// Foreign declarations: which C function they call, and how each value gets there and back.
+namespace fhc.tc
+
+/// The types of imported C functions, which the rest of the module uses like any signature.
+pub fn Tc.foreign_types(mut tc: Tc, decls: fhc.ast.List) {
+    for i in 0..decls.len {
+        let .Foreign(f) = tc.ast.decls[tc.item(decls, i).to_u64()] else { continue }
+        let d = tc.ast.foreigns[f.to_u64()]
+        if d.is_export || d.name.to == 0 { continue }
+        let sigma = tc.ty(d.ty)
+        tc.set_type(d.name.to, sigma)
+    }
+}
+
+pub fn Tc.foreign_decls(mut tc: Tc, decls: fhc.ast.List) {
+    for i in 0..decls.len {
+        let id = tc.item(decls, i)
+        let .Foreign(f) = tc.ast.decls[id.to_u64()] else { continue }
+        let d = tc.ast.foreigns[f.to_u64()]
+        let span = tc.ast.decl_spans[id.to_u64()]
+        if d.is_export { tc.unsupported(span, "foreign exports") }
+        else if d.conv != .CCall { tc.unsupported(span, "this calling convention") }
+        else if d.name.to != 0 { tc.foreign_import(d, span) }
+    }
+}
+
+/// What the entity string of an import says: `static math.h &sin`, `dynamic`, or nothing, which
+/// means the function's own name.
+priv fn Tc.entity(tc: Tc, d: fhc.ast.ForeignDecl) -> (fhc.core.ForeignKind, Vec<u8>) {
+    let words: Vec<u8> = []
+    if tc.ast.lits[d.entity.to_u64()] is .Str { from, len } { words = tc.ast.text[from.to_u64()..(from + len).to_u64()].to_vec() }
+    let kind: fhc.core.ForeignKind = .Call
+    let name: Vec<u8> = []
+    let i: u64 = 0
+    while i < words.len() {
+        while i < words.len() && words[i] == ' ' { i += 1 }
+        let from = i
+        while i < words.len() && words[i] != ' ' { i += 1 }
+        let word = words[from..i].to_vec()
+        if word.len() == 0 { continue }
+        if word[0] == '&' {
+            kind = .Address
+            word = word[1..].to_vec()
+        }
+        if std.bytes.eq(word, b"static") || (word.len() > 2 && word[word.len() - 2] == '.' && word[word.len() - 1] == 'h') { continue }
+        if std.bytes.eq(word, b"dynamic") { return (.Dynamic, []) }
+        if std.bytes.eq(word, b"wrapper") { return (.Wrapper, []) }
+        if word.len() > 0 { name = move word }
+    }
+    if name.len() == 0 { name = tc.names.get(d.name.sym).to_vec() }
+    (kind, name)
+}
+
+priv fn Tc.foreign_import(mut tc: Tc, d: fhc.ast.ForeignDecl, span: fhc.ast.Span) {
+    let (kind, name) = tc.entity(d)
+    if kind == .Wrapper { return tc.unsupported(span, "foreign import \"wrapper\"") }
+    let ty = tc.top_ty[tc.index_of(d.name.to)]
+    while tc.types.get(tc.whnf(ty)).tag() == FORALL { ty = tc.types.get(tc.whnf(ty)).c }
+    let words: Vec<u32> = []
+    let reps: Vec<u32> = []
+    let ok = true
+    let io = false
+    if kind != .Address {
+        while true {
+            let n = tc.types.get(tc.unwrapped(ty))
+            if n.tag() != FUN { break }
+            let code = tc.marshal(n.a, mut words)
+            if code == fhc.db.REP_OTHER { ok = false }
+            // Boxed values arrive as pointers, primitive ones as they are.
+            reps.push(if words[words.len() - 2] != 0 { 0 } else { tc.rep_code(n.a) })
+            ty = n.b
+        }
+        let n = tc.types.get(tc.whnf(ty))
+        if n.tag() == CON && n.a == tc.known.io && n.c == 1 {
+            io = true
+            ty = tc.types.word(n.b)
+            reps.push(fhc.db.REP_VOID)
+        }
+        if tc.marshal(ty, mut words) == fhc.db.REP_OTHER { ok = false }
+    }
+    if !ok { return tc.unsupported(span, "a type in this foreign import") }
+    let count = reps.len().to_u32() - (if io { 1 } else { 0 })
+    let list = tc.core.add_list(words)
+    let args = fhc.core.List { from: list.from, len: count * 2 }
+    let result = if kind == .Address { 0 } else { list.from + count * 2 }
+    let symbol = tc.core.add_text(name)
+    tc.core.foreigns.push(fhc.core.Foreign { to: d.name.to, conv: d.conv, safe: d.safety != 1, kind, symbol, args, result, io })
+    let binders = tc.world.id(d.name.to)
+    let rep_list = if reps.len() == 0 { 0 } else { tc.world.current.list(reps) }
+    tc.world.current.set_id(tc.world.ent(d.name.to).detail, fhc.db.IdRec {
+        flavour: fhc.db.ID_FOREIGN, arity: reps.len().to_u32(), reps: rep_list, ..binders
+    })
+}
+
+/// `ty` without the newtypes around it.
+priv fn Tc.unwrapped(mut tc: Tc, ty: u32) -> u32 {
+    let at = tc.whnf(ty)
+    for i in 0..100 {
+        let n = tc.types.get(at)
+        if n.tag() == CON && n.a == tc.known.io { return at }
+        let inner = tc.unwrap(n)
+        if inner == 0 { return at }
+        at = tc.whnf(inner)
+    }
+    at
+}
+
+/// How a value of type `ty` is passed to C: adds the constructor around it, or 0, and the rep
+/// code of what is inside. `Bool` and `()` are marked by their type constructors. Returns
+/// `REP_OTHER` for a type that can't be passed.
+priv fn Tc.marshal(mut tc: Tc, ty: u32, mut out: Vec<u32>) -> u32 {
+    let n = tc.types.get(tc.unwrapped(ty))
+    let con: u32 = 0
+    let code = fhc.db.REP_OTHER
+    if n.tag() == CON && (n.flags() & REDUCIBLE) == 0 && tc.world.ent(n.a).kind == fhc.db.ENT_TYCON {
+        let t = tc.world.tycon(n.a)
+        if n.a == tc.known.bool_ {
+            con = n.a
+            code = fhc.stg.Rep.code(.U8)
+        } else if n.a == tc.known.unit {
+            con = n.a
+            code = fhc.db.REP_VOID
+        } else if t.rep != 0 {
+            code = t.rep
+        } else if t.flavour == fhc.db.TC_PRIMITIVE {
+            let name = tc.world.name(n.a)
+            code = if std.bytes.eq(name, b"ByteArray#") || std.bytes.eq(name, b"MutableByteArray#") { fhc.stg.PAYLOAD_BYTES }
+                else if std.bytes.eq(name, b"Array#") || std.bytes.eq(name, b"MutableArray#") { fhc.stg.PAYLOAD_ARRAY }
+                else if std.bytes.eq(name, b"SmallArray#") || std.bytes.eq(name, b"SmallMutableArray#") { fhc.stg.PAYLOAD_SMALL_ARRAY }
+                else if (t.flags & fhc.db.TC_UNLIFTED) != 0 { fhc.stg.Rep.code(.Ptr) }
+                else { fhc.db.REP_OTHER }
+        } else if t.con_count == 1 {
+            let d = tc.world.datacon(tc.world.iface_of(n.a).word(t.cons))
+            if d.rep_count == 1 && d.context_count == 0 {
+                let inner = tc.world.iface_of(d.to).word(d.reps)
+                if inner != 0 {
+                    con = d.to
+                    code = inner
+                }
+            }
+        }
+    }
+    out.push(con)
+    out.push(code)
+    code
+}

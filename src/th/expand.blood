@@ -1,0 +1,304 @@
+/// Runs the splices of a module and puts their results in its syntax tree.
+namespace fhc.th
+
+/// What a module is compiled against, as `fhc.tc.Tc.new` and `fhc.rename.rename` take it.
+pub struct Setting {
+    pub deps: fhc.db.Iface
+    pub homes: [fhc.db.Iface]
+    pub visible: [u32]
+    pub me: u32
+    pub known: view fhc.known.Known
+    pub exts: fhc.ext.Exts
+    pub modules: [u32]
+    pub prelude: u32
+}
+
+/// A module whose names have been looked up.
+pub struct Renamed {
+    /// Has the module, and what is wrong with it so far.
+    pub tc: fhc.tc.Tc
+    pub exports: Vec<fhc.rename.Export>
+    /// Whether to go on and check it.
+    pub ok: bool
+    /// What splices printed, the files they read, and the object files of home modules whose code they needed.
+    pub printed: str
+    pub files: Vec<str>
+    pub ran: Vec<str>
+}
+
+/// The first number that `newName` uses in a module, which looks like one of GHC's.
+priv const FIRST_UNIQUE: u64 = 6989586621679000000
+
+/// Rename a module and, if it has splices, run them on the way.
+///
+/// The top-level splices divide the declarations into groups. GHC finishes a group, runs the splice
+/// after it, and goes on with the result in front of the rest. Here every round starts over with a
+/// fresh copy of the syntax tree and only the declarations up to the splice, so nothing has to be
+/// undone or continued. A round runs all splices whose turn has come and puts their results in the
+/// tree that the copies are made of.
+pub fn Setting.rename(s: Setting, site: Site, source: fhc.tc.Source, move ast: fhc.ast.Ast, move names: fhc.lex.Names) -> Renamed needs { std.sys.Fs, std.sys.Unix, std.sys.Clock } {
+    if !((s.exts.has(.TemplateHaskell) || s.exts.has(.QuasiQuotes)) && has_splices(ast)) {
+        let tc = s.checker(source)
+        let r = fhc.rename.rename(tc.world, s.known, move ast, move names, s.exts, s.me, s.modules, s.prelude)
+        let done = r.done()
+        let exports = std.mem.take(mut done.exports)
+        tc.take(move done)
+        let ok = !has_errors(tc.diags)
+        return Renamed { tc: move tc, exports: move exports, ok, printed: "", files: [], ran: [] }
+    }
+    let x = Expander { ast: move ast, names: move names, made_from: Map.new(), top: [], from: 0, printed: "", files: [], ran: [] }
+    for i in 0..x.ast.top.len { x.top.push(x.ast.lists[(x.ast.top.from + i).to_u64()]) }
+    s.rounds(site, source, move x)
+}
+
+/// The module between rounds.
+priv struct Expander {
+    /// As parsed, with the results of the splices that ran.
+    ast: fhc.ast.Ast
+    names: fhc.lex.Names
+    /// Which names `newName` made: see `fhc.rename.Renamer.made_from`.
+    made_from: Map<u32, u32>
+    /// The top-level declarations. No splice stands in front of number `from`.
+    top: Vec<u32>
+    from: u64
+    printed: str
+    files: Vec<str>
+    ran: Vec<str>
+}
+
+priv fn Setting.rounds(s: Setting, site: Site, source: fhc.tc.Source, move x: Expander) -> Renamed needs { std.sys.Fs, std.sys.Unix, std.sys.Clock } {
+    let client: Option<Client> = .None
+    let tc = s.checker(source)
+    let exports: Vec<fhc.rename.Export> = []
+    let ok = false
+    loop {
+        // Up to the next splice among the declarations.
+        let end = x.from
+        while end < x.top.len() && !(x.ast.decls[x.top[end].to_u64()] is .Splice { .. }) { end += 1 }
+        let part = x.ast.clone()
+        part.top = add_top(mut part, x.top[0..if end < x.top.len() { end + 1 } else { end }])
+        let names = std.mem.replace(mut x.names, fhc.lex.Names.empty())
+        let r = fhc.rename.rename_part(tc.world, s.known, move part, move names, s.exts, s.me, s.modules, s.prelude, std.mem.take(mut x.made_from))
+        if end == x.top.len() && r.splices.holes.len() == 0 && r.splices.diags.len() == 0 {
+            let done = r.done()
+            exports = std.mem.take(mut done.exports)
+            tc.take(move done)
+            ok = !has_errors(tc.diags)
+            break
+        }
+        // The splice at the end waits for those in the declarations before it.
+        let count = r.splices.holes.len()
+        let inner = count > 1 || (count == 1 && end == x.top.len())
+        if inner && end < x.top.len() && r.splices.holes[count - 1].kind is .Decs { r.splices.holes.truncate(count - 1) }
+        // Each splice becomes the value of a variable that the module doesn't have.
+        let serial = std.sys.Clock.now()
+        let tops: Vec<u32> = []
+        let coded = false
+        for i in 0..r.splices.holes.len() {
+            let h = r.splices.holes[i]
+            if h.body == 0 {
+                tops.push(0)
+                continue
+            }
+            let sym = r.names.intern(std.bytes.of_str("fhcSplice${serial}x$i"))
+            r.grow()
+            tops.push(r.declare(sym, fhc.db.ENT_ID, fhc.db.NS_VAR, 0, 0, h.span))
+            coded = true
+        }
+        let (done, rest) = r.pause()
+        // Other errors may come from what the splices will replace.
+        let early = inner || rest.splices.diags.len() > 0
+        if early { done.diags.clear() }
+        for d in rest.splices.diags { done.diags.push(d.clone()) }
+        let bad = has_errors(done.diags)
+        tc.take(move done)
+        if bad { break }
+        let object = ""
+        if coded {
+            tc.declarations()
+            if early { tc.diags.clear() }
+            if !has_errors(tc.diags) { tc.splices(rest.splices.holes, tops) }
+            if !has_errors(tc.diags) {
+                object = "${site.work}/splice$serial.o"
+                compile(mut tc, source.unit, object)
+            }
+            if has_errors(tc.diags) { break }
+        }
+        let splices: Vec<Splice> = []
+        for i in 0..tops.len() {
+            let h = rest.splices.holes[i]
+            if h.body != 0 {
+                splices.push(Splice { kind: h.kind, place: place_of(source, tc.ast.expr_spans[h.body.to_u64()]), symbol: closure(tc.world, tops[i]), is_quasi: false, text: [] })
+                continue
+            }
+            let q = tc.ast.quasis[h.quasi.to_u64()]
+            // Where the text starts: `[name|` stands in front of it.
+            let start = h.span.start
+            while start < h.span.end && source.text[start.to_u64()] != '|' { start += 1 }
+            splices.push(Splice {
+                kind: h.kind, place: place_of(source, fhc.ast.Span { start: start + 1, end: h.span.end }), symbol: closure(tc.world, q.quoter.to), is_quasi: true
+                text: tc.ast.text[q.from.to_u64()..(q.from + q.len).to_u64()].to_vec()
+            })
+        }
+        let asker = Asker { tc: move tc, running: rest.splices.holes.clone(), rest: move rest, declared: coded, last_var: FIRST_VAR }
+        let answer = s.run(site, source, mut client, object, splices, mut asker)
+        if object != "" { std.sys.Fs.remove(object) catch { _ => {} } }
+        let Asker { tc: back, rest, .. } = move asker
+        tc = move back
+        match move answer {
+            .Some(i) => s.fill(source, mut x, mut tc, move rest, move i, end)
+            .None => tc.diags.push(fhc.diag.Diag { severity: .Error, code: fhc.diag.UNSUPPORTED, start: 0, end: 0, text: "fhc can't run this module's splices: the server that runs them stopped" })
+        }
+        if has_errors(tc.diags) { break }
+        tc = s.checker(source)
+    }
+    match move client {
+        .Some(c) => c.close()
+        .None => {}
+    }
+    Renamed { tc: move tc, exports: move exports, ok, printed: std.mem.take(mut x.printed), files: std.mem.take(mut x.files), ran: std.mem.take(mut x.ran) }
+}
+
+/// Have the server run a round's splices. None if there is no server.
+priv fn Setting.run(s: Setting, site: Site, source: fhc.tc.Source, mut client: Option<Client>, object: str, splices: Vec<Splice>, mut asker: Asker) -> Option<In> needs { std.sys.Fs, std.sys.Unix } {
+    let c = match std.mem.replace(mut client, .None) {
+        .Some(c) => c
+        .None => {
+            let name = asker.tc.names.str_of(asker.tc.ast.module_)
+            Client.open(site, source.unit, name, source.file, s.exts.names(), FIRST_UNIQUE) catch { _ => return .None }
+        }
+    }
+    let answer: Option<In> = try { .Some(c.run(site, object, splices, mut asker)?) } catch { Gone { .. } => .None }
+    match std.mem.replace(mut client, .Some(move c)) {
+        .Some(old) => old.close()
+        .None => {}
+    }
+    answer
+}
+
+/// Put the results in the tree. `end` is the place among the declarations of the splice that ended
+/// the round. Everything that went wrong goes to `tc`.
+priv fn Setting.fill(s: Setting, source: fhc.tc.Source, mut x: Expander, mut tc: fhc.tc.Tc, move rest: fhc.rename.Rest, move answer: In, end: u64) {
+    let tree = std.mem.replace(mut x.ast, fhc.ast.Ast.empty())
+    let names = std.mem.replace(mut tc.names, fhc.lex.Names.empty())
+    let r = fhc.rename.Renamer.new(tc.world, s.known, move tree, move names, s.exts, s.me)
+    let fhc.rename.Rest { splices, made_from, .. } = move rest
+    r.made_from = move made_from
+    let d = Decoder.new(move answer, source.unit)
+    let count = d.wire.count()
+    let added: Vec<u32> = []
+    let ended = false
+    for i in 0..count {
+        if d.wire.byte() != 0 || i >= splices.holes.len() { continue }
+        let h = splices.holes[i]
+        d.span = h.span
+        let at = h.node.to_u64()
+        match h.kind {
+            .Exp => {
+                let arg = d.exp(mut r)
+                r.ast.exprs[at] = .Paren { arg }
+            }
+            .Pat => {
+                let arg = d.pat(mut r)
+                r.ast.pats[at] = .Paren { arg }
+            }
+            .Type => {
+                let arg = d.type_(mut r)
+                r.ast.types[at] = .Paren { arg }
+            }
+            .Decs => {
+                let made = d.decs(mut r, .Top)
+                for k in 0..made.len { added.push(r.ast.lists[(made.from + k).to_u64()]) }
+                ended = true
+            }
+        }
+    }
+    let diags: Vec<fhc.diag.Diag> = []
+    for _ in 0..d.wire.count() {
+        let n = d.wire.note()
+        let (start, end) = span_of(source, n.place)
+        diags.push(fhc.diag.Diag { severity: if n.is_error { .Error } else { .Warning }, code: if n.text.starts_with("Exception when trying") { 87897 } else { 39584 }, start, end, text: n.text.clone() })
+    }
+    // Declarations from `addTopDecls` belong to the group before the splice.
+    let more = d.decs(mut r, .Top)
+    let top: Vec<u32> = []
+    for i in 0..end { top.push(x.top[i]) }
+    for k in 0..more.len { top.push(r.ast.lists[(more.from + k).to_u64()]) }
+    for id in added { top.push(id) }
+    if ended { x.from = top.len() }
+    for i in (if ended { end + 1 } else { end })..x.top.len() { top.push(x.top[i]) }
+    x.top = move top
+    for f in d.wire.texts() { x.files.push(f.clone()) }
+    let lacking = d.wire.texts()
+    for f in d.wire.texts() { if !x.ran.contains(f) { x.ran.push(f.clone()) } }
+    x.printed = "${x.printed}${d.wire.text()}"
+    let trouble = if d.wire.short { "a broken message from the server that runs splices" } else if lacking.len() > 0 { "a splice that uses ${lacking[0]}" } else { d.trouble }
+    if trouble != "" { diags.push(fhc.diag.Diag { severity: .Error, code: fhc.diag.UNSUPPORTED, start: 0, end: 0, text: "fhc does not support $trouble" }) }
+    let (tree, names, made_from) = r.into_tree()
+    x.ast = move tree
+    x.names = move names
+    x.made_from = move made_from
+    for d in diags { tc.diags.push(d.clone()) }
+}
+
+/// Write the object file for the variables that hold a round's splices.
+priv fn compile(mut tc: fhc.tc.Tc, unit: str, object: str) needs { std.sys.Fs } {
+    let low = fhc.lower.module(tc.core, tc.world, tc.known, unit.clone())
+    for d in low.diags { tc.diags.push(d.clone()) }
+    if has_errors(low.diags) { return }
+    let diags: Vec<fhc.diag.Diag> = []
+    let bytes = fhc.gen.object(low.module_, mut diags)
+    for d in diags { tc.diags.push(d.clone()) }
+    // `Fs.write` would wait until the disk has it.
+    std.sys.Fs.write_atomic(object, bytes) catch { _ => tc.diags.push(fhc.diag.Diag { severity: .Error, code: fhc.diag.UNSUPPORTED, start: 0, end: 0, text: "fhc can't write $object" }) }
+}
+
+priv fn closure(world: fhc.db.World, to: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    world.symbol(to, mut out)
+    out.push_str("_closure")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Lines and columns, as Template Haskell's `location` gives them.
+priv fn place_of(source: fhc.tc.Source, span: fhc.ast.Span) -> [u32; 4] {
+    let a = fhc.lex.place(source.text, source.lines, source.marks, span.start)
+    let b = fhc.lex.place(source.text, source.lines, source.marks, span.end)
+    [a.line, a.col, b.line, b.col]
+}
+
+/// The bytes at a place that a message gives, if no `#line` pragma has moved the line numbers.
+priv fn span_of(source: fhc.tc.Source, place: [u32; 4]) -> (u32, u32) {
+    (byte_at(source, place[0], place[1]), byte_at(source, place[2], place[3]))
+}
+
+priv fn byte_at(source: fhc.tc.Source, line: u32, col: u32) -> u32 {
+    if line == 0 || line.to_u64() > source.lines.len() { return 0 }
+    let at = source.lines[line.to_u64() - 1]
+    while at.to_u64() < source.text.len() && source.text[at.to_u64()] != '\n' && fhc.lex.place(source.text, source.lines, source.marks, at).col < col { at += 1 }
+    at
+}
+
+priv fn add_top(mut ast: fhc.ast.Ast, items: [u32]) -> fhc.ast.List {
+    let from = ast.lists.len().to_u32()
+    for i in items { ast.lists.push(i) }
+    fhc.ast.List { from, len: items.len().to_u32() }
+}
+
+fn Setting.checker(s: Setting, source: fhc.tc.Source) -> fhc.tc.Tc {
+    fhc.tc.Tc.new(s.deps, s.homes, s.visible, s.me, s.known, source.text, source.file, source.unit, source.lines.clone(), source.marks.clone(), source.files.clone())
+}
+
+fn has_errors(diags: Vec<fhc.diag.Diag>) -> bool {
+    for d in diags { if d.severity is .Error { return true } }
+    false
+}
+
+/// Whether anything in the module has to be run.
+priv fn has_splices(ast: fhc.ast.Ast) -> bool {
+    for e in ast.exprs { if e is .Splice { .. } | .QuasiQuote { .. } { return true } }
+    for p in ast.pats { if p is .Splice { .. } | .QuasiQuote { .. } { return true } }
+    for t in ast.types { if t is .Splice { .. } | .QuasiQuote { .. } { return true } }
+    for d in ast.decls { if d is .Splice { .. } { return true } }
+    false
+}

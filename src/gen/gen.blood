@@ -1,0 +1,330 @@
+/// Turns `fhc.stg` into an object file for arm64 macOS, compatible with GHC 9.8.4.
+///
+/// Each function is compiled in one pass and not optimized. Values stay in registers until a
+/// call, which first stores those needed later in a stack frame. `analyze` has worked out what
+/// closures capture and how much heap is needed, so each entry point checks for heap once.
+///
+///     gen.blood        modules and static data
+///     closures.blood   info tables, entry code, calls to the garbage collector
+///     code.blood       expressions
+///     calls.blood      calls, returns and C calls
+///     prims.blood      operations compiled in place
+///     regs.blood       where values are
+///     layout.blood     GHC's rules for closures and arguments
+///     macho.blood      the object file
+namespace fhc.gen
+
+struct Gen {
+    a: Asm
+    f: Facts
+    s: State
+    /// Per local variable.
+    vars: Vec<Var>
+    /// What each word of the stack holds: a variable, `RESERVED` or 0.
+    slots: Vec<u32>
+    trail: Vec<Change>
+    /// Variables with a `Field` or `Heap` home, which calls take away.
+    fresh: Vec<u32>
+    /// Registers the current node uses.
+    locked: u64
+    /// The position of the current node. It never goes back while a function is compiled.
+    here: u32
+    /// The most words the function has on the stack at any time.
+    deepest: u32
+    epochs: u32
+
+    /// Per node: its position in the order code is generated, and the last one inside it.
+    at: Vec<u32>
+    end: Vec<u32>
+    position: u32
+    uses: Vec<Use>
+    /// How many variables the function binds, and whether it can need stack.
+    bound: u32
+    has_frames: bool
+
+    moves: Vec<Move>
+    pending: Vec<RegMove>
+    stubs: Vec<Stub>
+    /// Closures whose code is still to be written, as indexes in `Module.binds`.
+    queue: Vec<u32>
+    /// Labels of strings, and the strings used since the last ones were written.
+    strings: Vec<u32>
+    new_strings: Vec<u32>
+
+    /// Per global defined here: the label of its code, and the word of `__data` with its closure.
+    codes: Vec<u32>
+    data: Vec<u32>
+    /// Per constructor without fields: the same word, if its closure is defined here.
+    con_data: Vec<u32>
+    /// `Asm` symbols by what they are for, or `NONE` where there isn't one yet.
+    closures: Vec<u32>
+    infos: Vec<u32>
+    con_infos: Vec<u32>
+    con_closures: Vec<u32>
+    c_names: Vec<u32>
+    rts: Vec<u32>
+    text_start: u32
+    /// Symbols in `__data`, `DATA_STEP` words apart.
+    data_starts: Vec<u32>
+
+    diags: Vec<fhc.diag.Diag>
+}
+
+/// The object file for a module. Anything that can't be compiled is reported in `diags`, and the
+/// result is then useless.
+pub fn object(m: fhc.stg.Module, mut diags: Vec<fhc.diag.Diag>) -> Vec<u8> { compile(m, false, mut diags) }
+
+/// Like `object`. With `far`, every jump and address in the code can reach 16 MB, which takes more
+/// instructions. Without it that happens only if one declaration has over a megabyte of code.
+pub fn compile(m: fhc.stg.Module, far: bool, mut diags: Vec<fhc.diag.Diag>) -> Vec<u8> {
+    let g = Gen.new(m, analyze(m), far)
+    g.module(m)
+    if g.a.too_far && !far {
+        let Gen { f, .. } = move g
+        g = Gen.new(m, move f, true)
+        g.module(m)
+    }
+    if g.a.too_far { g.refuse("a module this large") }
+    let Gen { a, diags: found, .. } = move g
+    for d in move found { diags.push(d) }
+    object_file(a, m.symbols)
+}
+
+priv fn Gen.new(m: fhc.stg.Module, move f: Facts, far: bool) -> Gen {
+    let globals = m.globals.len()
+    let g = Gen {
+        a: Asm.new(m.codes.len() * 12 + 256, far)
+        f
+        s: State {
+            held: [0; 64], busy: 0, pinned: 0, epoch: 0, reserve: 0, used: 0, depth: 0, base: 0, floor: 0
+            label: 0, data: false, end: 0, trail: 0, fresh: 0, fresh_from: 0
+        }
+        vars: Vec.filled(m.locals.len(), Var {}), slots: [], trail: [], fresh: []
+        locked: 0, here: 0, deepest: 0, epochs: 0
+        at: Vec.filled(m.codes.len(), 0), end: Vec.filled(m.codes.len(), 0), position: 0, uses: [], bound: 0, has_frames: false
+        moves: [], pending: [], stubs: [], queue: [], strings: Vec.filled(m.strings.len(), 0), new_strings: []
+        codes: Vec.filled(globals, 0), data: Vec.filled(globals, 0), con_data: Vec.filled(m.cons.len(), NONE)
+        closures: Vec.filled(globals, NONE), infos: Vec.filled(globals, NONE)
+        con_infos: Vec.filled(m.cons.len(), NONE), con_closures: Vec.filled(m.cons.len(), NONE)
+        c_names: Vec.filled(m.symbols.len(), NONE), rts: Vec.filled(SELECT.to_u64() + 16, NONE)
+        text_start: 0, data_starts: [], diags: []
+    }
+    // Label 0 and use 0 stand for "none".
+    let start = g.a.label()
+    g.a.place(start)
+    g.uses.push(Use { at: 0, next: 0, var: 0 })
+    g.text_start = g.a.symbol(Symbol { name: 0, suffix: .None, external: false, place: .Text(start) })
+    g
+}
+
+priv fn Gen.module(mut g: Gen, m: fhc.stg.Module) {
+    g.declare(m)
+    for i in 1..m.cons.len() { if m.cons[i].here { g.con_info(m, i.to_u32()) } }
+    for t in m.tops {
+        g.top_level(m, t)
+        while g.queue.len() > 0 {
+            let i = g.queue[g.queue.len() - 1]
+            g.queue.truncate(g.queue.len() - 1)
+            g.closure(m, i)
+        }
+        // Strings stay near the code that uses them, whose instructions reach a megabyte.
+        for id in std.mem.take(mut g.new_strings) {
+            g.a.place(g.strings[id.to_u64()])
+            g.a.text(m.strings[id.to_u64()])
+        }
+    }
+    g.a.resolve()
+}
+
+/// Reports that the module needs something this generator can't do.
+@cold
+fn Gen.refuse(mut g: Gen, what: str) {
+    if g.diags.len() > 0 { return }
+    g.diags.push(fhc.diag.Diag { severity: .Error, code: fhc.diag.UNSUPPORTED, start: 0, end: 0, text: "The code generator doesn't support $what." })
+}
+
+/// In instructions, less than what one can reach.
+const STRING_REACH: u32 = 0x3_0000
+
+// Symbols and static data
+
+/// How many words of `__data` are addressed from the same symbol.
+const DATA_STEP: u32 = MOST_ADDEND / 16
+
+/// The address of a word of `__data`, with a tag.
+fn Gen.data_address(mut g: Gen, word: u32, tag: u32) -> Address {
+    let i = word / DATA_STEP
+    while g.data_starts.len() <= i.to_u64() {
+        let start = g.data_starts.len().to_u32() * DATA_STEP
+        g.data_starts.push(g.a.symbol(Symbol { name: 0, suffix: .None, external: false, place: .Data(start) }))
+    }
+    Address { symbol: g.data_starts[i.to_u64()], at: word % DATA_STEP * 8 + tag }
+}
+
+/// Names everything the module defines and lays out its static closures.
+priv fn Gen.declare(mut g: Gen, m: fhc.stg.Module) {
+    for i in 1..m.cons.len() {
+        if m.cons[i].here {
+            let label = g.a.label()
+            g.con_infos[i] = g.a.symbol(Symbol { name: m.cons[i].symbol, suffix: .ConInfo, place: .Text(label) })
+        }
+    }
+    let names: Map<u32, u32> = Map.new()
+    for t in m.tops {
+        let i = t.global.to_u64()
+        let name = m.globals[i].symbol
+        g.data[i] = g.a.data.len().to_u32()
+        if t.rhs is .Con { .. } { names.insert(name, g.data[i]) }
+        if t.exported { g.a.symbol(Symbol { name, suffix: .Closure, place: .Data(g.data[i]) }) }
+        if !(t.rhs is .Con { .. }) {
+            g.codes[i] = g.a.label()
+            if t.exported { g.a.symbol(Symbol { name, suffix: .Info, place: .Text(g.codes[i]) }) }
+        }
+        let words: u64 = match t.rhs {
+            .Fun { .. } => 1
+            .Thunk { .. } => 4
+            .Con { con, .. } => static_words(g.f.extents[con.to_u64()])
+        }
+        for _i in 0..words { g.a.data.push(0) }
+    }
+    for i in 1..m.cons.len() {
+        // A constructor without fields has a closure with its own name.
+        if m.cons[i].here && g.f.extents[i].words == 0 { g.con_data[i] = names.get(m.cons[i].symbol) ?? NONE }
+    }
+    for t in m.tops {
+        let i = t.global.to_u64()
+        match t.rhs {
+            .Con { con, args } => g.fill_static(m, con, args.of(m.atoms), g.data[i])
+            _ => g.a.point_to_label(g.data[i], g.text_start, g.codes[i])
+        }
+    }
+}
+
+/// The size of a static constructor: its info pointer, its fields, and if any of them is a pointer
+/// a word for the garbage collector.
+priv fn static_words(e: Extent) -> u64 { 1 + e.words.to_u64() + (if e.pointers > 0 { 1 } else { 0 }) }
+
+/// Fills in the static constructor at `word`. Its arguments are constants.
+priv fn Gen.fill_static(mut g: Gen, m: fhc.stg.Module, con: u32, args: [fhc.stg.Atom], word: u32) {
+    let extent = g.f.extents[con.to_u64()]
+    let info = g.con_info_symbol(m, con)
+    g.a.point(word, info, 0)
+    // 3 tells the garbage collector that nothing in here can lead to a CAF, so it doesn't look.
+    // That is safe because the runtime system keeps every CAF alive (`keep_cafs`).
+    if extent.pointers > 0 { g.a.data[(word + 1 + extent.words).to_u64()] = 3 }
+    let first = g.f.fields[con.to_u64()].from.to_u64()
+    for i in 0..args.len() {
+        let at = g.f.offsets[first + i]
+        let to = word + at / 8
+        let shift = at % 8 * 8
+        match args[i] {
+            .Global { id } => {
+                let a = g.global_address(m, id)
+                g.a.point(to, a.symbol, a.at)
+            }
+            .Local { id } => if g.vars[id.to_u64()].home is .Static { symbol, at: offset } { g.a.point(to, symbol, offset) }
+            .Str { id } => {
+                let label = g.string_label(id)
+                g.a.point_to_label(to, g.text_start, label)
+            }
+            .Label { symbol } => {
+                let s = g.c_symbol(symbol)
+                g.a.point(to, s, 0)
+            }
+            .Word { rep, bits } => {
+                let size = bytes_of(rep)
+                let mask: u64 = if size == 8 { 0xFFFF_FFFF_FFFF_FFFF } else { (1u64 << (size * 8)) - 1 }
+                g.a.data[to.to_u64()] |= (bits & mask) << shift
+            }
+            .Double { bits } => g.a.data[to.to_u64()] = bits
+            .Float { bits } => g.a.data[to.to_u64()] |= bits.to_u64() << shift
+            .Void => {}
+        }
+    }
+}
+
+/// A constructor whose arguments are all constants, as static data: its address, tagged.
+fn Gen.constant_con(mut g: Gen, m: fhc.stg.Module, con: u32, args: fhc.stg.List) -> Address {
+    let extent = g.f.extents[con.to_u64()]
+    let tag = con_tag(m.cons[con.to_u64()].tag)
+    if extent.words == 0 {
+        let a = g.con_closure(m, con)
+        return Address { symbol: a.symbol, at: a.at + tag }
+    }
+    let word = g.a.data.len().to_u32()
+    for _i in 0..static_words(extent) { g.a.data.push(0) }
+    g.fill_static(m, con, args.of(m.atoms), word)
+    g.data_address(word, tag)
+}
+
+/// `at` bytes past an `Asm` symbol.
+@derive(Copy)
+struct Address { symbol: u32, at: u32 }
+
+/// The tag on a pointer to a global.
+fn shape_tag(shape: fhc.stg.Shape) -> u32 {
+    match shape {
+        .Unknown => 0
+        .Fun { arity, .. } => fun_tag(arity)
+        .Con { tag } => con_tag(tag)
+    }
+}
+
+fn con_tag(tag: u32) -> u32 { if tag < MAX_TAG { tag } else { MAX_TAG } }
+
+fn fun_tag(arity: u32) -> u32 { if arity <= MAX_TAG { arity } else { 0 } }
+
+/// The tagged address of a global's closure.
+fn Gen.global_address(mut g: Gen, m: fhc.stg.Module, id: u32) -> Address {
+    let i = id.to_u64()
+    let tag = shape_tag(m.globals[i].shape)
+    if m.globals[i].here { return g.data_address(g.data[i], tag) }
+    if g.closures[i] == NONE { g.closures[i] = g.a.symbol(Symbol { name: m.globals[i].symbol, suffix: .Closure }) }
+    Address { symbol: g.closures[i], at: tag }
+}
+
+/// The entry code of a function in another module.
+fn Gen.info_symbol(mut g: Gen, m: fhc.stg.Module, id: u32) -> u32 {
+    let i = id.to_u64()
+    if g.infos[i] == NONE { g.infos[i] = g.a.symbol(Symbol { name: m.globals[i].symbol, suffix: .Info }) }
+    g.infos[i]
+}
+
+fn Gen.con_info_symbol(mut g: Gen, m: fhc.stg.Module, con: u32) -> u32 {
+    let i = con.to_u64()
+    if g.con_infos[i] == NONE { g.con_infos[i] = g.a.symbol(Symbol { name: m.cons[i].symbol, suffix: .ConInfo }) }
+    g.con_infos[i]
+}
+
+/// The closure of a constructor without fields, untagged.
+priv fn Gen.con_closure(mut g: Gen, m: fhc.stg.Module, con: u32) -> Address {
+    let i = con.to_u64()
+    if g.con_data[i] != NONE { return g.data_address(g.con_data[i], 0) }
+    if g.con_closures[i] == NONE { g.con_closures[i] = g.a.symbol(Symbol { name: m.cons[i].symbol, suffix: .Closure }) }
+    Address { symbol: g.con_closures[i], at: 0 }
+}
+
+fn Gen.c_symbol(mut g: Gen, name: u32) -> u32 {
+    let i = name.to_u64()
+    if g.c_names[i] == NONE { g.c_names[i] = g.a.symbol(Symbol { name, suffix: .None }) }
+    g.c_names[i]
+}
+
+/// The symbol of the runtime system with this number in `RTS_NAMES`.
+fn Gen.rts_symbol(mut g: Gen, number: u32) -> u32 {
+    let i = number.to_u64()
+    if g.rts[i] == NONE { g.rts[i] = g.a.symbol(Symbol { name: number, suffix: .None, rts: true }) }
+    g.rts[i]
+}
+
+/// The label of a string, which is written after the current top-level binding. If that already
+/// happened far from here, it is written again.
+fn Gen.string_label(mut g: Gen, id: u32) -> u32 {
+    let i = id.to_u64()
+    let old = g.strings[i]
+    if old == 0 || g.a.is_placed(old) && g.a.at() - g.a.label_at(old) > STRING_REACH {
+        g.strings[i] = g.a.label()
+        g.new_strings.push(id)
+    }
+    g.strings[i]
+}

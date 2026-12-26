@@ -1,0 +1,492 @@
+/// Proving constraints.
+namespace fhc.tc
+
+/// Ask for a proof of `pred` and return its evidence.
+pub fn Tc.want(mut tc: Tc, pred: u32, origin: u32) -> u32 {
+    let evidence = tc.new_evidence(.Unsolved)
+    tc.wanted.push(Wanted { pred, evidence, scope: tc.scope, origin })
+    evidence
+}
+
+/// Prove what has been asked for since `from`, as far as possible. What remains stays in
+/// `wanted`.
+pub fn Tc.solve(mut tc: Tc, from: u64) {
+    if tc.wanted.len() == from { return }
+    let blame = tc.blame
+    while true {
+        tc.progress = false
+        let trail = tc.types.trail.len()
+        let end = tc.wanted.len()
+        let keep = from
+        for i in from..end {
+            let w = tc.wanted[i]
+            if !tc.attempt(w) {
+                tc.wanted[keep] = w
+                keep += 1
+            }
+        }
+        // New ones were added at the end; close the gap.
+        for i in end..tc.wanted.len() {
+            let w = tc.wanted[i]
+            tc.wanted[keep] = w
+            keep += 1
+        }
+        tc.wanted.truncate(keep)
+        if keep == from { break }
+        if !tc.progress && tc.types.trail.len() == trail {
+            tc.improve_pairs(from)
+            if tc.types.trail.len() == trail { break }
+        }
+    }
+    tc.blame = blame
+    tc.blame_id = 0
+}
+
+/// Try to prove one constraint in its own scope. Returns whether it is done with, which includes
+/// having been replaced by others.
+priv fn Tc.attempt(mut tc: Tc, w: Wanted) -> bool {
+    let back = tc.scope
+    if w.scope != back { tc.step_in(w.scope) }
+    tc.blame = tc.origins[w.origin.to_u64()]
+    tc.blame_id = w.origin
+    let done = if w.other != 0 {
+        if !tc.unify(w.pred, w.other) && !tc.assumes(ABSURD) { tc.report_mismatch(tc.blame) }
+        true
+    } else {
+        let done = tc.attempt_pred(w)
+        if done { tc.progress = true }
+        done
+    }
+    tc.blame_id = 0
+    if w.scope != back { tc.step_out(back) }
+    done
+}
+
+/// The evidence already found for a predicate, if it holds here; else 0.
+priv fn Tc.known_proof(tc: Tc, hash: u32, pred: u32) -> u32 {
+    if tc.closed.get_view(hash) is .Some(old) {
+        for i in 0..old.len() {
+            if tc.types.same(old[i].pred, pred) && (old[i].scope == TOP || tc.within(tc.scope, old[i].scope)) { return old[i].evidence }
+        }
+    }
+    0
+}
+
+pub fn Tc.prove(mut tc: Tc, w: Wanted, e: fhc.core.Evidence) -> bool {
+    tc.core.evidence[w.evidence.to_u64()] = e
+    true
+}
+
+priv fn Tc.attempt_pred(mut tc: Tc, w: Wanted) -> bool {
+    let p = tc.whnf(w.pred)
+    let n = tc.types.get(p)
+    if n.tag() == FORALL || n.tag() == QUAL { return tc.attempt_quantified(w, p) }
+    if n.tag() != CON || (n.flags() & REDUCIBLE) != 0 {
+        let g = tc.find_given(p, n)
+        return g.evidence != 0 && tc.prove(w, .Alias(g.evidence))
+    }
+    if n.a == tc.known.equal || n.a == tc.known.hequal || n.a == tc.known.eq_prim {
+        let a = tc.types.word(n.b + n.c - 2)
+        let b = tc.types.word(n.b + n.c - 1)
+        let back = tc.blame
+        tc.blame.reason = .Mismatch
+        tc.blame.a = a
+        tc.blame.b = b
+        tc.blame_id = 0
+        if !tc.unify(a, b) && !tc.assumes(ABSURD) { tc.report_mismatch(tc.blame) }
+        tc.blame = back
+        return tc.prove(w, .Trivial(if n.a == tc.known.hequal { tc.known.hequal_con } else { tc.known.equal_con }))
+    }
+    if n.a == tc.known.coercible || n.a == tc.known.eq_repr_prim {
+        let r = tc.coerces(tc.types.word(n.b + n.c - 2), tc.types.word(n.b + n.c - 1), 0)
+        return r == YES && tc.prove(w, .Trivial(tc.known.coercible_con))
+    }
+    if n.a == tc.known.ip_class { return tc.attempt_ip(w, n) }
+    let g = tc.find_given(p, n)
+    if g.evidence != 0 { return tc.prove(w, .Alias(g.evidence)) }
+    if g.maybe && !tc.force { return false }
+
+    // Proving something once is enough: for the whole module when it has no type variables, unless
+    // the proof may depend on something like that being assumed.
+    let whole = tc.normalize(p)
+    let hash: u32 = 0
+    if (tc.types.flags(whole) & (HAS_META | HAS_POLY)) == 0 {
+        hash = tc.types.hash(whole)
+        let old = tc.known_proof(hash, whole)
+        if old == w.evidence { return false }
+        if old != 0 { return tc.prove(w, .Alias(old)) }
+    }
+    let done = tc.attempt_builtin(w, n) || tc.attempt_instances(w, n)
+    if done && hash != 0 {
+        let scope = if (tc.types.flags(whole) & HAS_SKOLEM) == 0 && !tc.assumes(SAYS_CLOSED) { TOP } else { tc.scope }
+        tc.evidence_scope[w.evidence.to_u64()] = scope
+        let entry = Proof { pred: whole, evidence: w.evidence, scope }
+        let old = tc.closed.get_cloned(hash) ?? []
+        old.push(entry)
+        tc.closed.insert(hash, move old)
+    }
+    done
+}
+
+// Assumptions ----------------------------------------------------------------------------------
+
+/// `evidence` is 0 when nothing in scope proves the constraint; `maybe` says that something
+/// might once more types are known.
+@derive(Copy)
+pub struct FoundGiven { pub evidence: u32, pub maybe: bool }
+
+priv fn Tc.find_given(mut tc: Tc, p: u32, n: Node) -> FoundGiven {
+    let maybe = false
+    let at = tc.scope
+    while at != 0 {
+        let range = tc.scopes[at.to_u64()].givens
+        for i in range.from..range.from + range.len {
+            let g = tc.givens[i.to_u64()]
+            let m = tc.types.get(g.pred)
+            if m.tag() == CON && n.tag() == CON && (m.flags() & REDUCIBLE) == 0 {
+                if m.a != n.a || m.c != n.c { continue }
+                let r = tc.compare_lists(m.b, n.b, n.c)
+                if r == YES { return FoundGiven { evidence: g.evidence, maybe: false } }
+                if r != NO && tc.improve(n.a, n.b, m.b) {
+                    if tc.compare_lists(m.b, n.b, n.c) == YES { return FoundGiven { evidence: g.evidence, maybe: false } }
+                }
+                if r == STUCK { maybe = true }
+            } else if m.tag() == FORALL || m.tag() == QUAL {
+                let e = tc.use_quantified(g, p)
+                if e != 0 { return FoundGiven { evidence: e, maybe: false } }
+            } else if tc.compare(g.pred, p) == YES {
+                return FoundGiven { evidence: g.evidence, maybe: false }
+            }
+        }
+        at = tc.scopes[at.to_u64()].parent
+    }
+    FoundGiven { evidence: 0, maybe }
+}
+
+/// Use an assumption like `forall a. Show a => Show (f a)` to prove `p`. Returns the evidence,
+/// or 0 when it doesn't fit.
+priv fn Tc.use_quantified(mut tc: Tc, g: Given, p: u32) -> u32 {
+    let ty = g.pred
+    let n = tc.types.get(ty)
+    if n.tag() == FORALL { ty = n.c }
+    let head = ty
+    while tc.types.get(head).tag() == QUAL { head = tc.types.get(head).b }
+    let h = tc.types.get(head)
+    let m = tc.types.get(p)
+    if h.tag() == CON && m.tag() == CON && h.a != m.a { return 0 }
+    let params = if n.tag() == FORALL { tc.blanks(n.b) } else { Slice {} }
+    if tc.match_bound(head, p, params) != YES { return 0 }
+    for i in 0..params.len {
+        if tc.types.word(params.from + i) == 0 { tc.types.words[(params.from + i).to_u64()] = tc.meta() }
+    }
+    let args: Vec<u32> = []
+    let at = ty
+    while tc.types.get(at).tag() == QUAL {
+        let q = tc.types.get(at)
+        let need = if params.len > 0 { tc.types.open(q.a, params.from) } else { q.a }
+        args.push(tc.want(need, tc.blame_id))
+        at = q.b
+    }
+    tc.quantified_proof(g, args)
+}
+
+/// Match a type under a `forall`, whose variables are `Bound(0, i)`, against `ty`.
+priv fn Tc.match_bound(mut tc: Tc, pat: u32, ty: u32, params: Slice) -> u32 {
+    let n = tc.types.get(tc.types.resolve(pat))
+    if n.tag() == BOUND {
+        if n.a != 0 { return NO }
+        let old = tc.types.word(params.from + n.b)
+        if old != 0 { return tc.compare(old, ty) }
+        tc.types.words[(params.from + n.b).to_u64()] = ty
+        return YES
+    }
+    if (n.flags() & HAS_BOUND) == 0 { return tc.compare(pat, ty) }
+    let y = tc.whnf(ty)
+    let m = tc.types.get(y)
+    if m.tag() == META { return STUCK }
+    match n.tag() {
+        CON => {
+            if m.tag() != CON || m.a != n.a || m.c != n.c { return NO }
+            let all = YES
+            for i in 0..n.c {
+                let one = tc.match_bound(tc.types.word(n.b + i), tc.types.word(m.b + i), params)
+                if one == NO { return NO }
+                all = std.num.min(all, one)
+            }
+            all
+        }
+        APP => {
+            let (f, x) = tc.split(y)
+            if f == 0 { return NO }
+            let first = tc.match_bound(n.a, f, params)
+            if first == NO { return NO }
+            std.num.min(first, tc.match_bound(n.b, x, params))
+        }
+        FUN => {
+            if m.tag() != FUN { return NO }
+            let first = tc.match_bound(n.a, m.a, params)
+            if first == NO { return NO }
+            std.num.min(first, tc.match_bound(n.b, m.b, params))
+        }
+        _ => NO
+    }
+}
+
+/// Prove `forall a. C a => D (f a)`: assume the context in a new scope and prove the rest there.
+priv fn Tc.attempt_quantified(mut tc: Tc, w: Wanted, p: u32) -> bool {
+    let g = tc.find_given(p, tc.types.get(p))
+    if g.evidence != 0 { return tc.prove(w, .Alias(g.evidence)) }
+    let outer = tc.enter()
+    let params: Vec<u32> = []
+    let body = tc.assume_context(tc.skolemize(p), mut params)
+    let e = tc.want(body, w.origin)
+    let list = tc.core.add_list(params)
+    let scope = tc.scope
+    tc.step_out(outer.scope)
+    tc.prove(w, .Lambda { params: list, scope, body: e })
+}
+
+/// The body of a `forall` with new skolems for its variables; other types are left alone.
+pub fn Tc.skolemize(mut tc: Tc, ty: u32) -> u32 {
+    let at = tc.types.resolve(ty)
+    let n = tc.types.get(at)
+    if n.tag() != FORALL { return at }
+    let mark = tc.types.start()
+    for i in 0..n.b {
+        let s = tc.types.new_skolem(tc.level, tc.types.word(n.a + i * 3), tc.types.word(n.a + i * 3 + 1))
+        tc.types.push(s)
+    }
+    let vars = tc.types.finish(mark)
+    tc.types.open(n.c, vars.from)
+}
+
+/// Assume each predicate of `p1 => p2 => t`, adding a variable for its proof to `params`.
+/// Returns `t`.
+pub fn Tc.assume_context(mut tc: Tc, ty: u32, mut params: Vec<u32>) -> u32 {
+    let at = tc.types.resolve(ty)
+    while tc.types.get(at).tag() == QUAL {
+        let n = tc.types.get(at)
+        let v = tc.new_local(0, 0)
+        params.push(v)
+        let e = tc.new_evidence(.Local(v))
+        tc.assume(n.a, e)
+        at = tc.types.resolve(n.b)
+    }
+    at
+}
+
+// Instances ------------------------------------------------------------------------------------
+
+priv fn Tc.attempt_instances(mut tc: Tc, w: Wanted, n: Node) -> bool {
+    if tc.world.tycon(n.a).class_ == 0 { return false }
+    let heads: Vec<u32> = []
+    for i in 0..n.c { heads.push(tc.head_key(tc.types.word(n.b + i))) }
+    let best: u32 = 0
+    let params = Slice {}
+    let doubt = false
+    let walk = tc.may_match(n, heads)
+    let c = tc.world.candidates(n.a, heads)
+    while walk {
+        let record = tc.world.next(mut c, heads)
+        if record == 0 { break }
+        let r = tc.world.inst(record)
+        let bound = tc.blanks(r.binder_count)
+        let m = tc.match_instance(record, r, n, bound)
+        if m == STUCK && r.overlap != 4 { doubt = true }
+        if m != YES { continue }
+        if best == 0 || tc.more_specific(record, best) {
+            best = record
+            params = bound
+        }
+    }
+    if best == 0 {
+        tc.improve_by_instances(n, heads)
+        tc.improve_by_supers(n, 0)
+        return false
+    }
+    if doubt && !tc.force { return false }
+    tc.use_instance(w, best, params)
+}
+
+priv fn Tc.match_instance(mut tc: Tc, record: u32, r: fhc.db.InstRec, n: Node, params: Slice) -> u32 {
+    let m = tc.match_kinds(record, r.kinds, r.kind_count, n, params)
+    if m == NO { return NO }
+    std.num.min(m, tc.match_list(record, r.head, r.head_count, n.b, params.from))
+}
+
+/// Whether some instance matches now. An argument that isn't known yet matches only instances with a variable
+/// there, and few classes have one, so this spares a walk over all instances of `Num` for every number.
+priv fn Tc.may_match(mut tc: Tc, n: Node, heads: Vec<u32>) -> bool {
+    if !heads.contains(fhc.db.HEAD_VAR) { return true }
+    let open = [if h == fhc.db.HEAD_VAR { fhc.db.RIGID } else { h } for h in heads]
+    let c = tc.world.candidates(n.a, open)
+    while true {
+        let record = tc.world.next(mut c, open)
+        if record == 0 { break }
+        let r = tc.world.inst(record)
+        let params = tc.blanks(r.binder_count)
+        if tc.match_instance(record, r, n, params) == YES { return true }
+    }
+    false
+}
+
+/// Whether instance `a` is a special case of instance `b`.
+priv fn Tc.more_specific(mut tc: Tc, a: u32, b: u32) -> bool {
+    let r = tc.world.inst(a)
+    let s = tc.world.inst(b)
+    let vars = tc.blanks(r.binder_count)
+    for i in 0..r.binder_count { tc.types.words[(vars.from + i).to_u64()] = tc.types.new_skolem(tc.level, 0, 0) }
+    let mark = tc.types.start()
+    for i in 0..r.head_count {
+        let x = tc.import_type(a, tc.world.iface_of(a).word(r.head + i), vars)
+        tc.types.push(x)
+    }
+    let args = tc.types.finish(mark)
+    let bound = tc.blanks(s.binder_count)
+    tc.match_list(b, s.head, s.head_count, args.from, bound.from) == YES
+}
+
+/// Prove `w` with an instance: ask for its context and apply its dictionary function.
+pub fn Tc.use_instance(mut tc: Tc, w: Wanted, record: u32, params: Slice) -> bool {
+    let r = tc.world.inst(record)
+    for i in 0..params.len {
+        if tc.types.word(params.from + i) == 0 { tc.types.words[(params.from + i).to_u64()] = tc.meta() }
+    }
+    let from = tc.core.words.len().to_u32()
+    // Nothing else is added to `core.words` in between.
+    for i in 0..r.context_count {
+        let of = tc.world.iface_of(record).word(r.context + i)
+        let pred = tc.import_type(record, of, params)
+        let e = tc.want(pred, w.origin)
+        tc.core.words.push(e)
+    }
+    tc.prove(w, .Instance { fun: r.dfun, args: fhc.core.List { from, len: r.context_count } })
+}
+
+// Functional dependencies ----------------------------------------------------------------------
+
+/// The arguments at `a` and `b` belong to two constraints of the same class. When they agree on
+/// what a functional dependency goes from, make them agree on what it determines. Returns
+/// whether some dependency applied.
+priv fn Tc.improve(mut tc: Tc, class_: u32, a: u32, b: u32) -> bool {
+    let c = tc.world.class_(class_)
+    let at = c.fundeps
+    let any = false
+    for d in 0..c.fundep_count {
+        let face = tc.world.iface_of(class_)
+        let from = face.word(at)
+        let to = face.word(at + from + 1)
+        let agree = true
+        for i in 0..from {
+            let k = tc.world.iface_of(class_).word(at + 1 + i)
+            if agree && tc.compare(tc.types.word(a + k), tc.types.word(b + k)) != YES { agree = false }
+        }
+        if agree {
+            any = true
+            for i in 0..to {
+                let k = tc.world.iface_of(class_).word(at + from + 2 + i)
+                tc.unify(tc.types.word(a + k), tc.types.word(b + k))
+            }
+        }
+        at += from + to + 2
+    }
+    any
+}
+
+/// The same, between a constraint and the instances of its class.
+priv fn Tc.improve_by_instances(mut tc: Tc, n: Node, heads: Vec<u32>) {
+    let c = tc.world.class_(n.a)
+    let at = c.fundeps
+    for d in 0..c.fundep_count {
+        let from = tc.world.iface_of(n.a).word(at)
+        let to = tc.world.iface_of(n.a).word(at + from + 1)
+        // Look at instances that differ from what is asked only in what the dependency determines.
+        let open = heads.clone()
+        for i in 0..to { open[tc.world.iface_of(n.a).word(at + from + 2 + i).to_u64()] = fhc.db.HEAD_VAR }
+        let walk = tc.world.candidates(n.a, open)
+        while true {
+            let record = tc.world.next(mut walk, open)
+            if record == 0 { break }
+            let r = tc.world.inst(record)
+            let params = tc.blanks(r.binder_count)
+            let agree = true
+            for i in 0..from {
+                if !agree { continue }
+                let k = tc.world.iface_of(n.a).word(at + 1 + i)
+                let pat = tc.world.iface_of(record).word(r.head + k)
+                if tc.match_type(record, pat, tc.types.word(n.b + k), params.from) != YES { agree = false }
+            }
+            if !agree { continue }
+            for i in 0..params.len {
+                if tc.types.word(params.from + i) == 0 { tc.types.words[(params.from + i).to_u64()] = tc.meta() }
+            }
+            for i in 0..to {
+                let k = tc.world.iface_of(n.a).word(at + from + 2 + i)
+                let ty = tc.import_type(record, tc.world.iface_of(record).word(r.head + k), params)
+                tc.unify(tc.types.word(n.b + k), ty)
+            }
+            break
+        }
+        at += from + to + 2
+    }
+}
+
+/// A constraint that can't be solved yet still needs its superclasses to hold: an equality among
+/// them says what types are, and so may a functional dependency.
+priv fn Tc.improve_by_supers(mut tc: Tc, n: Node, depth: u32) {
+    let c = tc.world.class_(n.a)
+    for i in 0..c.super_count {
+        let of = tc.world.iface_of(n.a).word(c.supers + i)
+        let m = tc.types.get(tc.whnf(tc.import_type(n.a, of, Slice { from: n.b, len: n.c })))
+        if m.tag() != CON || (m.flags() & REDUCIBLE) != 0 { continue }
+        if m.a == tc.known.equal || m.a == tc.known.hequal {
+            tc.unify(tc.types.word(m.b + m.c - 2), tc.types.word(m.b + m.c - 1))
+            continue
+        }
+        if tc.world.tycon(m.a).class_ == 0 { continue }
+        if tc.world.class_(m.a).fundep_count > 0 {
+            let heads: Vec<u32> = []
+            for k in 0..m.c { heads.push(tc.head_key(tc.types.word(m.b + k))) }
+            tc.improve_by_instances(m, heads)
+        }
+        if depth < 10 { tc.improve_by_supers(m, depth + 1) }
+    }
+}
+
+/// The same, among the constraints that are left.
+priv fn Tc.improve_pairs(mut tc: Tc, from: u64) {
+    for i in from..tc.wanted.len() {
+        let v = tc.wanted[i]
+        if v.other != 0 { continue }
+        let n = tc.types.get(tc.types.resolve(v.pred))
+        if n.tag() != CON || (n.flags() & REDUCIBLE) != 0 || tc.world.tycon(n.a).class_ == 0 { continue }
+        if tc.world.class_(n.a).fundep_count == 0 { continue }
+        for k in i + 1..tc.wanted.len() {
+            let w = tc.wanted[k]
+            if w.other != 0 { continue }
+            let m = tc.types.get(tc.types.resolve(w.pred))
+            if m.tag() != CON || m.a != n.a || m.c != n.c { continue }
+            let back = tc.scope
+            let inner = if tc.within(v.scope, w.scope) { v.scope } else { w.scope }
+            if inner != back { tc.step_in(inner) }
+            tc.blame = tc.origins[w.origin.to_u64()]
+            tc.improve(n.a, n.b, m.b)
+            if inner != back { tc.step_out(back) }
+        }
+    }
+}
+
+/// A hash of a closed type's structure.
+pub fn Types.hash(t: Types, ty: u32) -> u32 {
+    let n = t.get(ty)
+    let h = fhc.db.mix(n.tag(), n.a)
+    match n.tag() {
+        CON => {
+            h = fhc.db.mix(h, n.c)
+            for i in 0..n.c { h = fhc.db.mix(h, t.hash(t.word(n.b + i))) }
+            h
+        }
+        APP | FUN => fhc.db.mix(t.hash(n.a), fhc.db.mix(t.hash(n.b), n.tag()))
+        _ => fhc.db.mix(h, n.b)
+    }
+}

@@ -1,0 +1,281 @@
+/// Whole modules: the header, imports and exports, and the way in for the rest of fhc.
+namespace fhc.parse
+
+/// One module, parsed.
+pub struct Parsed {
+    pub ast: fhc.ast.Ast
+    pub names: fhc.lex.Names
+    /// Where each line starts, and the line markers (`# 12 "File.hs"`) with the files they name.
+    /// `Parsed.place` puts them together.
+    pub lines: Vec<u32>
+    pub marks: Vec<fhc.lex.Mark>
+    pub files: Vec<str>
+    /// In the order of their places in the file.
+    pub diags: Vec<fhc.diag.Diag>
+    /// GHC's parser rejects the file, so it would report `diags` and stop. When this is false,
+    /// `diags` holds only what GHC reports together with the renamer's errors.
+    pub failed: bool
+}
+
+/// The file, line and column of byte `at` of `src`, the text that was parsed. File 0 is the source
+/// itself, and `Parsed.files` names the others.
+pub fn Parsed.place(p: Parsed, src: [u8], at: u32) -> fhc.lex.Place { fhc.lex.place(src, p.lines, p.marks, at) }
+
+/// Parses a module. On a syntax error the tree holds what came before it, and `diags` says what
+/// GHC would.
+pub fn parse(src: [u8], exts: fhc.ext.Exts) -> Parsed {
+    let lexed = fhc.lex.lex(src, fhc.lex.LexOptions.of(exts))
+    let fhc.lex.Lexed { tokens, names, lines, marks, files, errors, .. } = move lexed
+    let p = Parser.new(src, exts, move tokens, move names)
+    module_(mut p)
+    lexical_errors(mut p, errors)
+    let Parser { ast, names: table, diags, later, .. } = move p
+    let failed = diags.len() > 0
+    let all = if failed { move diags } else { move later }
+    all.sort_by_key({ d => d.start })
+    Parsed { ast: move ast, names: move table, lines: move lines, marks: move marks, files: move files, diags: move all, failed }
+}
+
+/// Adds the lexer's errors. GHC's lexer runs as its parser asks for tokens, so a syntax error hides
+/// lexical errors after it, and a lexical error hides whatever the parser made of the missing rest.
+priv fn lexical_errors(mut p: Parser, errors: Vec<fhc.lex.LexError>) {
+    for e in errors {
+        let n = p.diags.len()
+        if p.dead {
+            if p.diags[n - 1].start < e.start { return }
+            p.diags.truncate(n - 1)
+            p.dead = false
+        }
+        let invalid = false
+        let stuck = stuck_at(p.src, e.end.to_u64(), mut invalid)
+        let (code, text) = match e.what {
+            .Stray => (21231u32, "lexical error $stuck")
+            .LinePragma => (21231u32, "lexical error in pragma $stuck")
+            .Comment => (21231u32, "unterminated `{-' $stuck")
+            .QuasiQuote => (21231u32, "unterminated quasiquotation $stuck")
+            .Literal => (21231u32, "lexical error in string/character literal $stuck")
+            .LiteralEnd => (21231u32, "unexpected end-of-file in string/character literal $stuck")
+            .EscapeRange => (21231u32, "numeric escape sequence out of range $stuck")
+            .CurlyQuote => (31623u32, curly_quote(p.src, e.end.to_u64()))
+            .SuffixAt => (33856u32, "Suffix occurrence of @. For an as-pattern, remove the leading whitespace.")
+            .Underscore => (62330u32, "Illegal underscores in integer literals\nSuggested fix: Perhaps you intended to use NumericUnderscores")
+            .FloatUnderscore => (62330u32, "Illegal underscores in floating literals\nSuggested fix: Perhaps you intended to use NumericUnderscores")
+        }
+        report(mut p, code, if invalid { e.end } else { e.start }, e.end, text)
+    }
+}
+
+/// What GHC says about the place where its lexer got stuck. `invalid` is set when that isn't UTF-8.
+priv fn stuck_at(src: [u8], i: u64, mut invalid: bool) -> str {
+    if i >= src.len() { return "at end of input" }
+    let _ = std.bytes.decode_utf8_at(src, i) catch {
+        _ => {
+            invalid = true
+            return "(UTF-8 decoding error)"
+        }
+    }
+    "at character ${character_text(src, i)}"
+}
+
+priv fn curly_quote(src: [u8], i: u64) -> str {
+    let bad = std.text.from_utf8_lossy(src[i..i + 3])
+    // `‘ ’` end in 98 and 99, `“ ”` in 9C and 9D.
+    let good = if src[i + 2] < 0x9C { "''' (Single Quote)" } else { "'\"' (Quotation Mark)" }
+    "Unicode character '$bad' (${character_text(src, i)}) looks like $good, but it is not"
+}
+
+const CONTROL: [str; 32] = [
+    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "a", "b", "t", "n", "v", "f", "r", "SO", "SI", "DLE", "DC1", "DC2"
+    "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US",
+]
+
+/// The character at `i` as Haskell's `show` writes it.
+priv fn character_text(src: [u8], i: u64) -> str {
+    let b = src[i]
+    if b < 32 { return "'\\${CONTROL[b.to_u64()]}'" }
+    if b == 127 { return "'\\DEL'" }
+    if b == '\'' || b == '\\' { return "'\\${std.text.from_scalar(b.to_u32())}'" }
+    if b < 0x80 { return "'${std.text.from_scalar(b.to_u32())}'" }
+    let d = std.bytes.decode_utf8_at(src, i) catch { _ => return "'\\0'" }
+    let c: u32 = d.c
+    "'\\$c'"
+}
+
+priv fn module_(mut p: Parser) {
+    if p.kind is .Module {
+        header_(mut p)
+    } else {
+        p.ast.module_ = p.names.intern(b"Main")
+    }
+    body(mut p)
+    if !(p.kind is .Eof) { syntax_error(mut p) }
+}
+
+/// `module M {-# DEPRECATED .. #-} (exports) where`
+priv fn header_(mut p: Parser) {
+    advance(mut p)
+    p.ast.has_header = true
+    p.ast.module_ = module_name(mut p)
+    whole_warning(mut p)
+    if p.kind is .LParen {
+        p.ast.has_exports = true
+        p.ast.exports = item_list(mut p, true)
+    }
+    expect(mut p, .Where)
+}
+
+/// `A` or `A.B`, as the name id of its full text.
+priv fn module_name(mut p: Parser) -> u32 {
+    if !(p.kind is .ConId | .QConId) {
+        syntax_error(mut p)
+        return 0
+    }
+    let t = tok(p)
+    advance(mut p)
+    if t.qual == 0 { return t.name }
+    intern_text(mut p.names, p.src, t.start, t.end)
+}
+
+priv fn intern_text(mut names: fhc.lex.Names, src: [u8], from: u32, to: u32) -> u32 {
+    names.intern(src[from.to_u64()..to.to_u64()])
+}
+
+/// The imports and declarations.
+priv fn body(mut p: Parser) {
+    // Without a header the block starts at the first token, whatever its column.
+    let block = open_block(mut p, false)
+    let base = mark(p)
+    let run = Run { from: p.runs.len() }
+    let first = true
+    let importing = true
+    while block_next(mut p, block, first) {
+        first = false
+        if p.kind is .Import && importing {
+            import_(mut p)
+            continue
+        }
+        importing = false
+        if !starts_decl(p) {
+            syntax_error(mut p)
+            break
+        }
+        next_decl(mut p, .Top, mut run)
+    }
+    close_run(mut p, mut run)
+    p.ast.top = list_since(mut p, base)
+}
+
+/// `import safe qualified "pkg" M as N hiding (..)`
+priv fn import_(mut p: Parser) {
+    let from = start(p)
+    advance(mut p)
+    let source = false
+    if eat(mut p, .PragmaSource) {
+        source = true
+        expect(mut p, .PragmaClose)
+    }
+    if is_word(p, fhc.lex.N_SAFE) { advance(mut p) }
+    let qualified = false
+    if is_word(p, fhc.lex.N_QUALIFIED) {
+        qualified = true
+        advance(mut p)
+    }
+    let package: u32 = if p.kind is .String { literal(mut p) } else { 0 }
+    let name = module_name(mut p)
+    if is_word(p, fhc.lex.N_QUALIFIED) {
+        if qualified { error_at(mut p, 5661, start(p), p.toks[p.at].end, "Multiple occurrences of 'qualified'") }
+        qualified = true
+        advance(mut p)
+    }
+    let as_: u32 = 0
+    if is_word(p, fhc.lex.N_AS) {
+        advance(mut p)
+        as_ = module_name(mut p)
+    }
+    let mode: u32 = 0
+    let items = fhc.ast.List {}
+    if is_word(p, fhc.lex.N_HIDING) {
+        advance(mut p)
+        mode = 2
+        items = item_list(mut p, false)
+    } else if p.kind is .LParen {
+        mode = 1
+        items = item_list(mut p, false)
+    }
+    p.ast.imports.push(fhc.ast.Import { module_: name, qualified, as_, source, mode, items, package, span: span_from(p, from) })
+}
+
+/// A parenthesized import or export list.
+priv fn item_list(mut p: Parser, exporting: bool) -> fhc.ast.List {
+    expect(mut p, .LParen)
+    let base = mark(p)
+    // GHC allows one comma after the last item, and one alone.
+    if !eat(mut p, .Comma) {
+        while !(p.kind is .RParen) {
+            if exporting { whole_warning(mut p) }
+            let id = item(mut p)
+            keep(mut p, id)
+            if !eat(mut p, .Comma) { break }
+        }
+    }
+    let items = list_since(mut p, base)
+    expect(mut p, .RParen)
+    items
+}
+
+priv fn item(mut p: Parser) -> u32 {
+    let from = start(p)
+    let kind: fhc.ast.ItemKind = .Value
+    let name = fhc.ast.Name {}
+    if p.kind is .Module {
+        advance(mut p)
+        name = plain(module_name(mut p))
+        return add_item(mut p, fhc.ast.Item { kind: .Module, name, subs: fhc.ast.List {}, span: span_from(p, from) })
+    }
+    if is_word(p, fhc.lex.N_PATTERN) && ahead(p, 1) is .ConId | .QConId | .LParen {
+        advance(mut p)
+        name = con_head(mut p)
+        if name.sym == 0 { syntax_error(mut p) }
+        return add_item(mut p, fhc.ast.Item { kind: .Pattern, name, subs: fhc.ast.List {}, span: span_from(p, from) })
+    }
+    if eat(mut p, .Type) {
+        kind = .Type
+        name = type_name(mut p)
+    } else if p.kind is .ConId | .QConId || p.kind is .LParen && ahead(p, 1) is .ConSym | .QConSym | .Colon {
+        kind = .Type
+        name = type_name(mut p)
+    } else {
+        name = any_name(mut p)
+    }
+    let all = false
+    let has_subs = false
+    let subs = fhc.ast.List {}
+    if p.kind is .LParen {
+        advance(mut p)
+        has_subs = true
+        let base = mark(p)
+        if !(p.kind is .RParen) {
+            loop {
+                if eat(mut p, .DotDot) {
+                    all = true
+                } else {
+                    let at = start(p)
+                    if p.kind is .Type { advance(mut p) }
+                    let sub = any_name(mut p)
+                    let id = add_name(mut p, sub, at)
+                    keep(mut p, id)
+                }
+                if !eat(mut p, .Comma) { break }
+            }
+        }
+        subs = list_since(mut p, base)
+        expect(mut p, .RParen)
+    }
+    add_item(mut p, fhc.ast.Item { kind, name, all, subs, has_subs, span: span_from(p, from) })
+}
+
+priv fn add_item(mut p: Parser, item: fhc.ast.Item) -> u32 {
+    let id = p.ast.items.len().to_u32()
+    p.ast.items.push(item)
+    id
+}

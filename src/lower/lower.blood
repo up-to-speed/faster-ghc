@@ -1,0 +1,351 @@
+/// Turns a checked program (`fhc.core`) into the code generator's input (`fhc.stg`).
+///
+/// Core still has nested patterns, arguments that are any expression, and classes spelled out as
+/// evidence. Here each pattern becomes a series of single cases, each argument something allocated,
+/// and each piece of evidence a dictionary that is built where all it needs is at hand.
+///
+/// Core may use one node in several places and bind the same local in each. STG binds every
+/// variable once, so each time a binding is lowered its variable gets a new STG local, and `env`
+/// says which one stands for it now.
+namespace fhc.lower
+
+pub struct Lower {
+    core: view fhc.core.Module
+    world: view fhc.db.World
+    known: view fhc.known.Known
+    /// The name of the package being compiled inside GHC.
+    unit: str
+    module_name: str
+    /// What the module's symbols start with.
+    prefix: str
+    m: fhc.stg.Module
+
+    /// By Ref: what already has an entry in `m`.
+    globals: Map<u32, u32>
+    cons: Map<u32, u32>
+    /// Other things with a closure, by symbol.
+    named: Map<str, u32>
+    strings: Map<u64, u32>
+    prims: Map<u32, Operation>
+    /// How many closures without a name of their own there are so far.
+    count: u32
+
+    /// By core local: what stands for it now.
+    env: Vec<fhc.stg.Atom>
+    /// The parts of those that hold unboxed tuples.
+    tuples: Map<u32, Vec<fhc.stg.Atom>>
+    /// By evidence id: where the dictionary is, once it has been placed.
+    proofs: Vec<fhc.stg.Atom>
+    placed: Vec<bool>
+    joins: Vec<JoinPoint>
+    /// By STG local: which join point it is.
+    join_of: Map<u32, u32>
+    /// Allocate statically: what is being lowered is outside any function.
+    at_top: bool
+    pub diags: Vec<fhc.diag.Diag>
+}
+
+/// Where a match goes on when it fails.
+@derive(Copy)
+struct JoinPoint { local: u32, uses: u32, site: u32 }
+
+/// An argument: an expression of core, or something already lowered.
+@derive(Copy)
+enum Arg { Expr { id: u32 }, Atom { atom: fhc.stg.Atom } }
+
+/// The whole module. The checker must not have reported errors. Its interface has to be complete,
+/// because that is where callers learn how to call each function.
+pub fn module(core: fhc.core.Module, world: fhc.db.World, known: fhc.known.Known, move unit: str) -> Lowered {
+    let face = world.current.view()
+    let record = face.module_(1)
+    let name = face.text_of(record.name)
+    let w = Lower {
+        core, known, unit, module_name: name.clone(), prefix: face.text_of(record.prefix), m: fhc.stg.Module.new(name)
+        world, globals: Map.new(), cons: Map.new(), named: Map.new(), strings: Map.new(), prims: Map.new(), count: 0
+        env: Vec.filled(core.locals.len(), .Void), tuples: Map.new()
+        proofs: Vec.filled(core.evidence.len(), .Void), placed: Vec.filled(core.evidence.len(), false)
+        joins: [JoinPoint { local: 0, uses: 0, site: 0 }], join_of: Map.new(), at_top: true, diags: []
+    }
+    w.top_proofs()
+    for t in core.tops { w.top(t.to, t.rhs) }
+    for to in core.declared { w.declared(to) }
+    for f in core.foreigns { w.foreign_import(f) }
+    if core.main != 0 { w.main(core.main) }
+    let Lower { m, diags, .. } = move w
+    Lowered { module_: move m, diags: move diags }
+}
+
+pub struct Lowered { pub module_: fhc.stg.Module, pub diags: Vec<fhc.diag.Diag> }
+
+fn Lower.unsupported(mut w: Lower, what: str) {
+    w.diags.push(fhc.diag.Diag { severity: .Error, code: fhc.diag.UNSUPPORTED, start: 0, end: 0, text: "fhc does not support $what" })
+}
+
+// Top level ------------------------------------------------------------------------------------
+
+/// The definition of entity `to`.
+priv fn Lower.top(mut w: Lower, to: u32, rhs: u32) {
+    let global = w.global(to)
+    w.define(global, rhs, true)
+}
+
+/// `:Main.main`, which the program's C entry point runs.
+priv fn Lower.main(mut w: Lower, action: u32) {
+    let global = w.symbol_global("ZCMain_main", .Unknown, true)
+    let none: Vec<fhc.stg.Bind> = []
+    let arg = w.atom(action, mut none)
+    let run = w.global_atom(w.known.run_main_io)
+    w.at_top = false
+    let body = w.code_app(run, [arg])
+    w.at_top = true
+    w.m.tops.push(fhc.stg.Top { global, rhs: .Thunk(body), exported: true })
+}
+
+/// Make `global` the value of an expression without free variables.
+fn Lower.define(mut w: Lower, global: u32, rhs: u32, exported: bool) {
+    let none: Vec<fhc.stg.Bind> = []
+    w.at_top = true
+    let made = w.closure(rhs, mut none)
+    w.m.tops.push(fhc.stg.Top { global, rhs: made, exported })
+}
+
+/// A new static closure for `rhs`, which nothing outside the module refers to.
+fn Lower.static_closure(mut w: Lower, rhs: fhc.stg.Rhs) -> fhc.stg.Atom {
+    w.count += 1
+    // Users can't write names with a `$`, which GHC spells `zd`.
+    let shape: fhc.stg.Shape = match rhs {
+        .Con { con, .. } => .Con { tag: w.m.cons[con.to_u64()].tag }
+        _ => .Unknown
+    }
+    let symbol = "${w.prefix}zdl${w.count}"
+    let global = w.symbol_global(symbol, shape, true)
+    w.m.tops.push(fhc.stg.Top { global, rhs, exported: false })
+    .Global(global)
+}
+
+// Symbols --------------------------------------------------------------------------------------
+
+fn Lower.symbol(mut w: Lower, text: str) -> u32 {
+    w.m.symbols.push(text.clone())
+    (w.m.symbols.len() - 1).to_u32()
+}
+
+/// Something with a closure that the interface has no entity for, by its symbol.
+fn Lower.symbol_global(mut w: Lower, symbol: str, shape: fhc.stg.Shape, here: bool) -> u32 {
+    let old = w.named.get(symbol) ?? 0
+    if old != 0 { return old }
+    let s = w.symbol(symbol)
+    w.m.globals.push(fhc.stg.Global { symbol: s, shape, here })
+    let id = (w.m.globals.len() - 1).to_u32()
+    w.named.insert(symbol.clone(), id)
+    id
+}
+
+fn Lower.symbol_of(w: Lower, to: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    w.world.symbol(to, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+@inline
+fn Lower.is_mine(w: Lower, to: u32) -> bool { fhc.db.is_home(to) && fhc.db.home_module(to) == w.world.me }
+
+/// The closure of a function, value or constructor: its number in `m.globals`.
+fn Lower.global(mut w: Lower, to: u32) -> u32 {
+    let old = w.globals.get(to) ?? 0
+    if old != 0 { return old }
+    let e = w.world.ent(to)
+    let shape: fhc.stg.Shape = .Unknown
+    if e.kind == fhc.db.ENT_DATACON {
+        let d = w.world.datacon(to)
+        shape = if d.rep_count == 0 { .Con { tag: d.tag } } else { .Fun { arity: d.rep_count, reps: w.codes(to, d.reps, d.rep_count) } }
+    } else if e.kind == fhc.db.ENT_ID {
+        let r = w.world.id(to)
+        if r.arity > 0 { shape = .Fun { arity: r.arity, reps: w.codes(to, r.reps, r.arity) } }
+    }
+    let symbol = w.symbol(w.symbol_of(to))
+    w.m.globals.push(fhc.stg.Global { symbol, shape, here: w.is_mine(to) })
+    let id = (w.m.globals.len() - 1).to_u32()
+    w.globals.insert(to, id)
+    id
+}
+
+@inline
+fn Lower.global_atom(mut w: Lower, to: u32) -> fhc.stg.Atom { .Global(w.global(to)) }
+
+/// Copy a list of rep codes out of the file that has `to`.
+fn Lower.codes(mut w: Lower, to: u32, list: u32, count: u32) -> u32 {
+    let from = w.m.lists.len().to_u32()
+    for i in 0..count {
+        let code = w.world.iface_of(to).word(list + i)
+        if code == fhc.db.REP_OTHER { w.unsupported("vectors and unboxed sums") }
+        w.m.lists.push(code)
+    }
+    from
+}
+
+/// The closure of the wrapper function of a constructor with strict or unpacked fields.
+fn Lower.wrapper(mut w: Lower, con: u32) -> u32 {
+    let symbol = w.symbol_beside(con, "$$W${std.text.from_utf8_lossy(w.world.name(con))}")
+    let old = w.named.get(symbol) ?? 0
+    if old != 0 { return old }
+    let shape: fhc.stg.Shape = .Unknown
+    if w.is_mine(con) {
+        let d = w.world.datacon(con)
+        shape = .Fun { arity: d.rep_count, reps: w.codes(con, d.reps, d.rep_count) }
+    }
+    w.symbol_global(symbol, shape, w.is_mine(con))
+}
+
+/// The symbol of something called `name` in the module that declares `to`.
+fn Lower.symbol_beside(w: Lower, to: u32, name: str) -> str {
+    let face = w.world.iface_of(to)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(face.str_of(w.world.module_of(to).prefix))
+    fhc.db.zencode(std.bytes.of_str(name), mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// A data constructor's number in `m.cons`.
+fn Lower.con(mut w: Lower, to: u32) -> u32 {
+    let old = w.cons.get(to) ?? 0
+    if old != 0 { return old }
+    let d = w.world.datacon(to)
+    let siblings = w.world.tycon(d.tycon).con_count
+    let from = w.codes(to, d.reps, d.rep_count)
+    let here = w.is_mine(to)
+    let symbol = w.symbol(w.symbol_of(to))
+    let label: u32 = 0
+    if here {
+        let text = "${w.unit}:${w.module_name}.${std.text.from_utf8_lossy(w.world.name(to))}"
+        label = w.symbol(text)
+    }
+    w.m.cons.push(fhc.stg.Con { symbol, tag: d.tag, siblings, fields: fhc.stg.List { from, len: d.rep_count }, here, label })
+    let id = (w.m.cons.len() - 1).to_u32()
+    w.cons.insert(to, id)
+    id
+}
+
+/// How a value of a type is held. The type is in the file that has `owner`.
+fn Lower.type_rep(w: Lower, owner: u32, ty: u32) -> fhc.stg.Rep {
+    let n = w.world.iface_of(owner).ty(ty)
+    if n.tag != fhc.db.TY_CON || w.world.ent(n.a).kind != fhc.db.ENT_TYCON { return .Ptr }
+    let t = w.world.tycon(n.a)
+    if t.flavour == fhc.db.TC_SYNONYM && t.rhs != 0 { return w.type_rep(n.a, t.rhs) }
+    fhc.stg.Rep.of_code(t.rep)
+}
+
+// Variables ------------------------------------------------------------------------------------
+
+/// A new variable for a pointer.
+@inline
+fn Lower.pointer(mut w: Lower) -> u32 { w.m.add_local(.Ptr, 0) }
+
+@inline
+fn Lower.local(mut w: Lower, rep: fhc.stg.Rep) -> u32 { w.m.add_local(rep, 0) }
+
+fn atom_of(v: u32, rep: fhc.stg.Rep) -> fhc.stg.Atom { if rep is .Void { .Void } else { .Local(v) } }
+
+/// Give core local `id` new variables and add them to `out`: the parameters of a function when
+/// `param`, else what receives a result.
+fn Lower.bind(mut w: Lower, id: u32, param: bool, mut out: Vec<u32>) {
+    let l = w.core.locals[id.to_u64()]
+    if !l.is_tuple {
+        let v = w.m.add_local(l.rep, 0)
+        out.push(v)
+        w.env[id.to_u64()] = atom_of(v, l.rep)
+        return
+    }
+    let atoms: Vec<fhc.stg.Atom> = []
+    for i in 0..l.parts.len {
+        let rep = fhc.stg.Rep.of_code(w.core.words[(l.parts.from + i).to_u64()])
+        let v = w.local(rep)
+        out.push(v)
+        atoms.push(atom_of(v, rep))
+    }
+    // A function always takes something, and a pointer returned alone would mean a value.
+    if (param && l.parts.len == 0) || (!param && l.parts.len == 1) { out.push(w.local(.Void)) }
+    w.tuples.insert(id, atoms)
+}
+
+/// The STG values that core local `id` stands for: several for an unboxed tuple.
+fn Lower.held(w: Lower, id: u32) -> Vec<fhc.stg.Atom> {
+    if !w.core.locals[id.to_u64()].is_tuple { return [w.env[id.to_u64()]] }
+    w.tuples.lookup(id) ?? []
+}
+
+// Code -----------------------------------------------------------------------------------------
+
+fn Lower.add(mut w: Lower, code: fhc.stg.Code) -> u32 { w.m.add(code) }
+
+fn Lower.code_app(mut w: Lower, fun: fhc.stg.Atom, args: [fhc.stg.Atom]) -> u32 {
+    let list = w.m.add_atoms(args)
+    w.m.add(.App { fun, args: list })
+}
+
+/// Evaluate `scrut`, bind the results to `vars`, then `body`.
+fn Lower.then(mut w: Lower, scrut: u32, vars: [u32], body: u32) -> u32 {
+    let list = w.m.add_list(vars)
+    w.m.add(.Case { scrut, alts: .Bind { vars: list, body } })
+}
+
+/// Return values, the way the caller of a function with an unboxed tuple as its result expects.
+fn Lower.give(mut w: Lower, parts: Vec<fhc.stg.Atom>) -> u32 {
+    let all = parts.clone()
+    if all.len() == 1 { all.push(.Void) }
+    let values = w.m.add_atoms(all)
+    w.m.add(.Return { values })
+}
+
+/// `body` with `binds` allocated first.
+fn Lower.allocate(mut w: Lower, binds: Vec<fhc.stg.Bind>, body: u32) -> u32 {
+    if binds.len() == 0 { return body }
+    let from = w.m.binds.len().to_u32()
+    for b in binds { w.m.binds.push(b) }
+    w.m.add(.Let { binds: fhc.stg.List { from, len: binds.len().to_u32() }, body })
+}
+
+/// What stands where no value can be.
+fn Lower.nothing(mut w: Lower) -> u32 {
+    let f = w.global_atom(w.known.pat_error)
+    let text = w.address(b"fhc|a place that is never reached")
+    w.code_app(f, [text])
+}
+
+// Failure --------------------------------------------------------------------------------------
+
+fn Lower.join(mut w: Lower) -> u32 {
+    let local = w.pointer()
+    w.joins.push(JoinPoint { local, uses: 0, site: 0 })
+    let k = (w.joins.len() - 1).to_u32()
+    w.join_of.insert(local, k)
+    k
+}
+
+/// Give up on the current row: go on at join point `k`.
+fn Lower.fail(mut w: Lower, k: u32) -> u32 {
+    if k == 0 { return w.nothing() }
+    let j = w.joins[k.to_u64()]
+    let site = w.m.add(.Jump { join: j.local, args: fhc.stg.List {} })
+    w.joins[k.to_u64()] = JoinPoint { uses: j.uses + 1, site, ..j }
+    site
+}
+
+@inline
+fn Lower.is_used(w: Lower, k: u32) -> bool { w.joins[k.to_u64()].uses > 0 }
+
+/// `code`, with `rest` as what happens at join point `k`. When there is one jump, `rest` goes there.
+fn Lower.joined(mut w: Lower, k: u32, code: u32, rest: u32) -> u32 {
+    let j = w.joins[k.to_u64()]
+    if j.uses == 1 {
+        let moved = w.m.codes[rest.to_u64()]
+        w.m.codes[j.site.to_u64()] = moved
+        // When what moves is itself a jump, that is now somewhere else.
+        if moved is .Jump { join, .. } {
+            let to = (w.join_of.get(join) ?? 0).to_u64()
+            if w.joins[to].site == rest { w.joins[to].site = j.site }
+        }
+        return code
+    }
+    w.m.add(.Join { join: j.local, params: fhc.stg.List {}, rhs: rest, body: code })
+}

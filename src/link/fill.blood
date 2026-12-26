@@ -1,0 +1,205 @@
+namespace fhc.link
+
+/// A program about to be written.
+struct Program {
+    objects: Vec<Object>
+    origins: Origins
+    layout: Layout
+    /// For each object file and each symbol: its address, or `IMPORTED` and the import's number.
+    targets: Vec<Vec<u64>>
+}
+
+/// What came out of filling a stretch of the file.
+struct Filled {
+    /// The place in the file of the first pointer of each page.
+    pages: Vec<u64>
+    /// The last pointer, counted from the stretch's start.
+    last: u64
+    trouble: str
+}
+
+fn Object.address(o: Object, s: Symbol) -> u64 {
+    match s.kind {
+        .Local | .Hidden | .Global => {
+            let x = o.sections[s.section.to_u64() - 1]
+            s.value - x.from + x.to
+        }
+        .Common => s.value
+        _ => 0
+    }
+}
+
+fn addresses(objects: Vec<Object>, origins: Origins) -> Vec<Vec<u64>> needs { std.tasks.Tasks } {
+    let all = Vec.from_fn(objects.len(), { i => i })
+    std.tasks.par_map_dynamic(all.view_of(), 1, { i =>
+        let o = objects[i]
+        let out: Vec<u64> = Vec.with_capacity(o.symbols.len())
+        for s in o.symbols { out.push(o.address(s)) }
+        for n in 0..o.needed.len() {
+            let from = origins.needed[i][n]
+            out[o.needed[n].to_u64()] = if from >= IMPORTED { from } else { objects[from >> 32].address(objects[from >> 32].symbols[from & 0xffff_ffff]) }
+        }
+        out
+    })
+}
+
+/// Fills a stretch of the file from `start`, whole pages, with what the object files have there.
+fn Program.fill(p: Program, start: u64, mut out: [u8]) -> Filled {
+    let f = Filled { pages: [], last: NONE, trouble: "" }
+    let end = start + out.len
+    let pieces = p.layout.pieces.view_of()
+    let i: u64 = 0
+    let to = pieces.len
+    while i < to {
+        let middle = (i + to) / 2
+        if pieces[middle].at + pieces[middle].size > start { to = middle } else { i = middle + 1 }
+    }
+    while i < pieces.len && pieces[i].at < end {
+        let x = pieces[i]
+        let first = std.num.max(x.at, start)
+        let last = std.num.min(x.at + x.size, end)
+        if x.object == NONE { p.fill_own(x, start, first, last, mut out, mut f) } else {
+            let o = p.objects[x.object]
+            let s = o.sections[x.section]
+            std.slice.copy_from(mut out[first - start..last - start], o.bytes.view_of()[s.at + first - x.at..s.at + last - x.at])
+            if s.count > 0 { p.relocate(x, start, first, last, mut out, mut f) }
+        }
+        i += 1
+    }
+    f
+}
+
+/// Writes stubs or slots.
+fn Program.fill_own(p: Program, x: Piece, start: u64, first: u64, last: u64, mut out: [u8], mut f: Filled) {
+    let g = p.origins
+    if x.section == SLOTS {
+        for i in (first - x.at) / 8..(last - x.at) / 8 {
+            let at = x.at + 8 * i - start
+            std.bytes.store_u64_le_slice(mut out, at, 1u64 << 63 | g.slots[i])
+            f.chain(start, at, mut out)
+        }
+        return
+    }
+    let slots = p.layout.parts[SLOTS].address
+    // A stub can lie across the end of the stretch, an instruction can't.
+    for i in (first - x.at) / 4..(last - x.at) / 4 {
+        let slot = slots + 8 * g.imports[g.stubs[i / 3]].slot
+        let word = match i % 3 {
+            0 => to_page(0x9000_0010, slot, x.address + 4 * i),
+            1 => 0xf940_0210 | (slot & 0xfff).to_u32() >> 3 << 10,
+            _ => 0xd61f_0200,
+        }
+        std.bytes.store_u32_le_slice(mut out, x.at + 4 * i - start, word)
+    }
+}
+
+/// Puts the page's distance into an `adrp` instruction.
+@inline
+fn to_page(word: u32, target: u64, place: u64) -> u32 {
+    let pages = ((target >> 12).to_i64() - (place >> 12).to_i64()).to_u64()
+    word & 0x9f00_001f | ((pages & 3) << 29 | (pages >> 2 & 0x7_ffff) << 5).to_u32()
+}
+
+/// Adds a pointer to its page's chain, which tells the loader where the pointers are: each one says how far away
+/// the next is.
+@inline
+fn Filled.chain(mut f: Filled, start: u64, at: u64, mut out: [u8]) {
+    if f.last != NONE && f.last / PAGE == at / PAGE {
+        std.bytes.store_u64_le_slice(mut out, f.last, std.bytes.load_u64_le(out, f.last) | (at - f.last) / 4 << 51)
+    } else { f.pages.push(start + at) }
+    f.last = at
+}
+
+/// Finishes the instructions and pointers of a section between two places in the file.
+@overflow(wrap)
+fn Program.relocate(p: Program, x: Piece, start: u64, first: u64, last: u64, mut out: [u8], mut f: Filled) {
+    let o = p.objects[x.object]
+    let s = o.sections[x.section]
+    let b = o.bytes.view_of()
+    let targets = p.targets[x.object].view_of()
+    let g = p.origins
+    let slots = p.layout.parts[SLOTS].address
+    let stubs = p.layout.parts[STUBS].address
+    let from = first - x.at
+    let to = last - x.at
+    // The first relocation of the stretch, counted in rising order.
+    let i: u64 = 0
+    let above = s.count
+    while i < above {
+        let middle = (i + above) / 2
+        if relocation(b, s.nth(middle)).at >= from { above = middle } else { i = middle + 1 }
+    }
+    while i < s.count {
+        let place = s.nth(i)
+        let r = relocation(b, place)
+        if r.at >= to { return }
+        i += 1
+        if r.kind == RELOC_MINUS || r.kind == RELOC_ADDEND { continue }
+        // Its place in the file has the one that belongs to it in front, whichever way they are sorted.
+        let extra: i64 = 0
+        let minus = NONE
+        if place > s.relocations {
+            let before = relocation(b, place - 8)
+            if before.kind == RELOC_ADDEND { extra = (before.symbol << 40).to_i64() >> 40 } else if before.kind == RELOC_MINUS { minus = targets[before.symbol] }
+        }
+        let at = x.at + r.at - start
+        let here = x.address + r.at
+        if r.kind == RELOC_POINTER {
+            let value = if r.len == 3 { std.bytes.load_u64_le(out, at) } else { std.bytes.load_i32_le(out, at).to_i64().to_u64() }
+            if minus != NONE {
+                let distance = (targets[r.symbol].to_i64() - minus.to_i64()) + value.to_i64()
+                if r.len == 3 { std.bytes.store_u64_le_slice(mut out, at, distance.to_u64()) } else {
+                    if distance > 0x7fff_ffff || distance < -0x8000_0000 { f.trouble = "${o.path}: a distance is too large" }
+                    std.bytes.store_u32_le_slice(mut out, at, distance.to_u32())
+                }
+                continue
+            }
+            let word: u64 = 0
+            if r.external {
+                let target = targets[r.symbol]
+                if target >= IMPORTED {
+                    let import = target & 0xffff_ffff
+                    word = 1u64 << 63 | (if value <= NEAR { import | value << 24 } else { g.imports.len() + (g.far.binary_search(import << 32 | value & 0xffff_ffff) ?? 0) })
+                } else { word = target + value - BASE }
+            } else {
+                if r.symbol == 0 || r.symbol > o.sections.len() { f.trouble = "${o.path}: a relocation names no section" } else {
+                    let y = o.sections[r.symbol - 1]
+                    word = value - y.from + y.to - BASE
+                }
+            }
+            if (word >> 36 & 0x7ff_ffff) != 0 { f.trouble = "${o.path}: an address is outside the program" }
+            std.bytes.store_u64_le_slice(mut out, at, word)
+            f.chain(start, at, mut out)
+            continue
+        }
+        let target = targets[r.symbol]
+        let word = std.bytes.load_u32_le(out, at)
+        let fixed = match r.kind {
+            RELOC_CALL => {
+                if target >= IMPORTED { target = stubs + STUB_SIZE * g.imports[target & 0xffff_ffff].stub }
+                word & 0xfc00_0000 | (((target.to_i64() + extra - here.to_i64()) >> 2).to_u64() & 0x3ff_ffff).to_u32()
+            }
+            RELOC_PAGE => to_page(word, (target.to_i64() + extra).to_u64(), here),
+            RELOC_OFFSET => {
+                let low = (target.to_i64() + extra).to_u64() & 0xfff
+                // Loads and stores count in units of their size.
+                let scale = if (word & 0x3b00_0000) != 0x3900_0000 { 0 } else if (word >> 30) == 0 && (word & 0x480_0000) == 0x480_0000 { 4 } else { word >> 30 }
+                if low % (1u64 << scale) != 0 { f.trouble = "${o.path}: a load isn't aligned" }
+                word & 0xffc0_03ff | (low >> scale << 10).to_u32()
+            }
+            RELOC_SLOT_PAGE => to_page(word, if target >= IMPORTED { slots + 8 * g.imports[target & 0xffff_ffff].slot } else { target }, here),
+            _ => {
+                if (word & 0xffc0_0000) != 0xf940_0000 { f.trouble = "${o.path}: a slot isn't read as usual" }
+                if target >= IMPORTED { word & 0xffc0_03ff | ((slots + 8 * g.imports[target & 0xffff_ffff].slot & 0xfff) >> 3 << 10).to_u32() } else {
+                    // The address is known, so it needs no slot: the load becomes an addition.
+                    0x9100_0000 | word & 0x3ff | ((target & 0xfff) << 10).to_u32()
+                }
+            }
+        }
+        std.bytes.store_u32_le_slice(mut out, at, fixed)
+    }
+}
+
+/// Where the relocation is that comes at position `i` in the order of places.
+@inline
+fn Section.nth(s: Section, i: u64) -> u64 { s.relocations + 8 * (if s.falling { s.count - 1 - i } else { i }) }

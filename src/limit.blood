@@ -1,0 +1,110 @@
+/// Keeps our programs from taking the machine down. A compiler that runs without end fills the memory, then the disk with what is swapped
+/// out, and then macOS freezes. With this the kernel stops the program long before.
+namespace fhc.limit
+
+@repr(C)
+priv struct Limit { now: u64, most: u64 }
+
+/// What this needs of macOS.
+pub shareable extern service fhc.limit.Kernel {
+    priv fn getpid() -> i32 = "getpid";
+    priv fn sysconf(what: i32) -> i64 = "sysconf";
+    priv fn proc_pid_rusage(pid: i32, version: i32, @ptr mut to: [u64]) -> i32 = "proc_pid_rusage";
+    priv fn exit(status: i32) = "_exit";
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn setrlimit(which: i32, to: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+    priv fn relieve(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief";
+    priv fn attrs(mut a: std.sys.SpawnAttrs) -> i32 = "posix_spawnattr_init";
+    priv fn flags(mut a: std.sys.SpawnAttrs, flags: i16) -> i32 = "posix_spawnattr_setflags";
+    priv fn jetsam(mut a: std.sys.SpawnAttrs, flags: i16, priority: i32, active: i32, inactive: i32) -> i32 = "posix_spawnattr_setjetsam_ext";
+    priv fn spawn(mut pid: std.sys.SpawnPid, path: std.ffi.CStr, actions: Option<std.sys.SpawnActions>, attrs: Option<std.sys.SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "posix_spawn";
+}
+
+/// `POSIX_SPAWN_SETEXEC`: the new program takes this one's place.
+const IN_PLACE: i16 = 0x40
+/// `POSIX_SPAWN_JETSAM_MEMLIMIT_{ACTIVE,INACTIVE}_FATAL`, and the priority that programs have if nobody says otherwise.
+const FATAL: i16 = 0xc
+const USUAL: i32 = 180
+const STACK: i32 = 3
+/// Says in the environment which process has its limit.
+const DONE: str = "FHC_LIMITED"
+
+/// Lets this process have at most `gib` GB of memory. When it takes more, macOS kills it. Programs it starts have no limit. Does nothing
+/// on other systems.
+pub fn memory(gib: u64) needs { Kernel, std.sys.Env, std.sys.Process } { confine(gib * 1024, false) }
+
+/// The same for `mib` MB, and with `deep` the process gets the largest stack that macOS allows. macOS takes such limits for a program that
+/// is being started, so this one starts once more, in the same process: call this first, before anything has been read or written.
+pub fn confine(mib: u64, deep: bool) needs { Kernel, std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .MacOs) || std.sys.Env.var(DONE) == .Some("${Kernel.getpid()}") { return }
+    let me = std.sys.Process.self_path() catch { _ => return }
+    if deep {
+        let most: u64 = 65520 * 1024
+        let _ = Kernel.setrlimit(STACK, Limit { now: most, most }) catch { std.os.Errno { .. } => 0 }
+    }
+    let a = std.sys.SpawnAttrs { words: [0; 48] }
+    let limit = std.num.min(mib, 1 << 30).to_i32()
+    if Kernel.attrs(mut a) != 0 || Kernel.flags(mut a, IN_PLACE) != 0 || Kernel.jetsam(mut a, FATAL, USUAL, limit, limit) != 0 { return }
+    let words = [me.clone()].to_vec()
+    words.append_move(std.os.args())
+    let environment = [ "$name=$value" for (name, value) in environment() ]
+    environment.push("$DONE=${Kernel.getpid()}")
+    let pid = std.sys.SpawnPid { value: 0 }
+    // This only returns if it fails.
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(me) catch { _ => return }
+        let _ = Kernel.spawn(mut pid, path, .None, .Some(a), c_list(words)?, c_list(environment)?) catch { _ => 0 }
+    }
+}
+
+/// This process's variables without the one that says it has its limit, which is different in each process.
+pub fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
+    [ (name.clone(), value.clone()) for (name, value) in std.sys.Env.vars() if name != DONE ]
+}
+
+/// The addresses of texts, as C has them in `argv`.
+priv fn c_list(words: Vec<str>) -> Vec<u64> needs { std.mem.Arena } fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for w in words { out.push(std.ffi.CStr.from_str(w)?.as_ptr()) }
+    out.push(0)
+    out
+}
+
+/// Ends this process with `words` on standard error when it takes more than `mib` MB. Looks ten times a second until `over` is set. This
+/// is for a program that starts too often to start twice, as `confine` does. Does nothing on other systems.
+pub fn watch(mib: u64, over: std.sync.WaitFlag, words: str) needs { Kernel, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) { return }
+    let me = Kernel.getpid().to_u32()
+    while !over.wait_timeout(100_000_000) {
+        if taken_by(me) > mib {
+            std.sys.Stdio.eprintln(words)
+            Kernel.exit(1)
+        }
+    }
+}
+
+/// How much memory a process takes, in MB, as macOS counts it. 0 if that can't be known.
+pub fn taken_by(pid: u32) -> u64 needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    // The tenth word is what macOS counts when it looks for programs that take too much.
+    let used = Vec.filled(12, 0u64)
+    if Kernel.proc_pid_rusage(pid.to_i32(), 0, mut used) == 0 { used[9] >> 20 } else { 0 }
+}
+
+/// Gives freed memory back to macOS if this process takes more than `mib` MB. Its allocator keeps large pieces for later, and they count.
+pub fn give_back(mib: u64) needs { Kernel } {
+    if std.os.target() is .MacOs && taken_by(Kernel.getpid().to_u32()) > mib { let _ = Kernel.relieve(0, 0) }
+}
+
+/// Ends a process of ours at once.
+pub fn end(pid: u32) needs { Kernel } { let _ = Kernel.kill(pid.to_i32(), 9) }
+
+/// How many bytes of memory the machine has.
+pub fn machine() -> u64 needs { Kernel } {
+    // `_SC_PHYS_PAGES` and `_SC_PAGESIZE`
+    let (pages, size) = if std.os.target() is .MacOs { (Kernel.sysconf(200), Kernel.sysconf(29)) } else { (Kernel.sysconf(85), Kernel.sysconf(30)) }
+    if pages <= 0 || size <= 0 { return 8 << 30 }
+    pages.to_u64() * size.to_u64()
+}
+
+test "the machine has memory" { provide { Kernel } { assert machine() >= 1 << 30 } }

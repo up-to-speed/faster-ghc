@@ -1,0 +1,360 @@
+/// The code generator's input: one module's code, in the style of GHC's STG.
+///
+/// Everything here is untyped apart from how each value is held (`Rep`). Arguments are atoms,
+/// every allocation is a `Let` or `Con`, and every evaluation is a `Case`, so each node maps to
+/// a fixed pattern of machine code. The result follows GHC's calling convention and heap layout
+/// exactly: code compiled by GHC can call it, and it can call theirs.
+///
+/// Code is a tree: every node has one parent, and every variable is bound once. The `body` of a
+/// `Let` and the last alternative of a `Case` (its `default` if it has one) can go on in chains of
+/// any length. Other nesting takes stack while compiling: 8 MB is enough for 3,600 levels.
+namespace fhc.stg
+
+/// How a value is held at run time.
+@derive(Copy, Eq, Show)
+pub enum Rep {
+    /// A pointer the garbage collector follows: any lifted value, and boxed unlifted ones such
+    /// as `Array#` and `MutVar#`.
+    Ptr
+    /// 64 bits that aren't a pointer: `Int#`, `Word#`, `Char#`, `Addr#`.
+    Word
+    I8
+    I16
+    I32
+    U8
+    U16
+    U32
+    Double
+    Float
+    /// Nothing at run time: `State# s`, coercions. It takes no register or field, but as a
+    /// function's parameter it counts towards the arity, as in GHC.
+    Void
+}
+
+/// The codes interface files use (`docs/interfaces.md`).
+pub fn Rep.code(rep: Rep) -> u32 {
+    match rep {
+        .Ptr => 0
+        .Word => 1
+        .I8 => 2
+        .I16 => 3
+        .I32 => 4
+        .U8 => 5
+        .U16 => 6
+        .U32 => 7
+        .Double => 8
+        .Float => 9
+        .Void => 10
+    }
+}
+
+pub fn Rep.of_code(code: u32) -> Rep {
+    match code {
+        1 => .Word
+        2 => .I8
+        3 => .I16
+        4 => .I32
+        5 => .U8
+        6 => .U16
+        7 => .U32
+        8 => .Double
+        9 => .Float
+        10 => .Void
+        _ => .Ptr
+    }
+}
+
+@derive(Copy)
+pub struct List { pub from: u32 = 0, pub len: u32 = 0 }
+
+/// A value that needs no work to produce.
+@derive(Copy)
+pub enum Atom {
+    Local { id: u32 }
+    /// The closure of a top-level binding here or elsewhere: `Module.globals[id]`.
+    Global { id: u32 }
+    /// An integer, character or address constant of type `rep`, as its bits.
+    Word { rep: Rep, bits: u64 }
+    Double { bits: u64 }
+    Float { bits: u32 }
+    /// The address of `Module.strings[id]`, NUL-terminated.
+    Str { id: u32 }
+    /// The address of a C symbol: `foreign import "&name"`.
+    Label { symbol: u32 }
+    Void
+}
+
+/// What an expression does. Everything is in tail position except the scrutinee of a `Case`.
+@derive(Copy)
+pub enum Code {
+    Missing
+    /// Return values that are ready: one unlifted value, or the parts of an unboxed tuple, whose
+    /// `Void` parts take no register. To return a lifted variable use `App` without arguments,
+    /// which evaluates it.
+    Return { values: List }
+    /// Call `fun`, or with no arguments evaluate it. `Void` arguments are listed: they count
+    /// towards the arity and choose between `stg_ap_p_fast` and `stg_ap_pv_fast`.
+    App { fun: Atom, args: List }
+    /// Allocate a constructor and return it. See `Con.fields` about strict fields.
+    Con { con: u32, args: List }
+    /// Run `scrut`, then continue with its result.
+    Case { scrut: u32, alts: Alts }
+    /// Allocate closures that may refer to each other (`rec`), then run `body`.
+    Let { binds: List, body: u32 }
+    /// `join j params = rhs in body`: `rhs` runs only through `Jump`, always in tail position
+    /// of `body`, so it needs no closure. `rhs` can't jump to `j` itself. `join` is a local.
+    Join { join: u32, params: List, rhs: u32, body: u32 }
+    Jump { join: u32, args: List }
+    /// An operation compiled in place, which returns its results as `Return` would.
+    Prim { op: Prim, args: List }
+    /// A C call: `Module.ccalls[call]`.
+    CCall { call: u32, args: List }
+}
+
+/// What to do with the result of a `Case`. A variable nobody uses may be 0.
+@derive(Copy)
+pub enum Alts {
+    /// Bind the results: one local, or one per part of an unboxed tuple. A pointer on its own is
+    /// an evaluated value, so an unboxed tuple with one part needs a `Void` part as well.
+    Bind { vars: List, body: u32 }
+    /// Choose by constructor. The scrutinee's type is a data type, so evaluating it can enter
+    /// it without asking whether it is a function. `binder` is the evaluated value: use it in the
+    /// alternatives instead of the variable in the scrutinee, which would be evaluated again.
+    /// `default` is 0 when the alternatives cover everything.
+    Data { binder: u32, alts: List, default: u32 }
+    /// Choose by an integer or character. `default` is 0 when the alternatives cover everything.
+    Word { binder: u32, alts: List, default: u32 }
+}
+
+/// `fields` has a local for each of the constructor's fields.
+@derive(Copy)
+pub struct DataAlt { pub con: u32, pub fields: List, pub body: u32 }
+
+/// `bits` is the value extended to 64 bits, by its sign if the rep is signed.
+@derive(Copy)
+pub struct WordAlt { pub bits: u64, pub body: u32 }
+
+/// A closure allocated by `Let`. The generator works out free variables itself.
+@derive(Copy)
+pub struct Bind { pub var: u32, pub rhs: Rhs }
+
+@derive(Copy)
+pub enum Rhs {
+    Fun { params: List, body: u32 }
+    /// Evaluated at most once: the result replaces it.
+    Thunk { body: u32 }
+    Con { con: u32, args: List }
+}
+
+/// A local variable or parameter.
+@derive(Copy)
+pub struct Local { pub rep: Rep, pub name: u32 = 0 }
+
+/// Something with a closure symbol.
+@derive(Copy)
+pub struct Global {
+    /// Its symbol without a suffix, z-encoded: `base_GHCziBase_map`. An id in `Module.symbols`.
+    pub symbol: u32
+    pub shape: Shape
+    /// Defined in this module, so its address needs no indirection.
+    pub here: bool = false
+}
+
+/// What is known about a global, for calling it directly and tagging its address.
+@derive(Copy, Eq)
+pub enum Shape {
+    Unknown
+    /// A function whose code takes exactly this many arguments, counting void ones. `reps` is
+    /// where their `Rep` codes start in `Module.lists`. A call with at least that many goes
+    /// straight to `symbol_info`. A wrong arity crashes the program, so when in doubt say
+    /// `Unknown`.
+    Fun { arity: u32, reps: u32 }
+    /// A constructor with no fields, or a static constructor closure, with its 1-based tag.
+    Con { tag: u32 }
+}
+
+/// A data constructor, defined here or elsewhere.
+@derive(Copy)
+pub struct Con {
+    /// As in `Global.symbol`: `ghczmprim_GHCziTypes_ZC` for `(:)`.
+    pub symbol: u32
+    /// 1-based position among its type's constructors.
+    pub tag: u32
+    /// How many constructors the type has: pointer tags depend on it.
+    pub siblings: u32
+    /// The rep of each field in order, as `Rep` codes in `Module.lists`. Void fields are listed.
+    /// In the heap object pointers come first, then the rest, each group in this order.
+    ///
+    /// Code that GHC optimized doesn't evaluate what it reads from a strict field. So a `Con`
+    /// must get an evaluated value there, such as the `binder` of a `Case`.
+    pub fields: List
+    /// Set when this module must emit its info table; `label` is then `unit:Module.Con`. The
+    /// closure with the same symbol is an ordinary `Top`: the function that makes a value or, if
+    /// there are no fields, the value.
+    pub here: bool = false
+    pub label: u32 = 0
+}
+
+@derive(Copy)
+pub struct Top { pub global: u32, pub rhs: Rhs, pub exported: bool }
+
+@derive(Copy)
+pub struct CCall {
+    pub symbol: u32
+    /// Call the address in the first argument instead of `symbol`.
+    pub dynamic: bool
+    /// A safe call may run Haskell code or block, so it releases the capability around the call.
+    pub safe: bool
+    /// The rep of each argument, as `Rep` codes or the `PAYLOAD` codes below. `dynamic`'s
+    /// address is the first of them.
+    pub args: List
+    pub result: Rep
+    /// Fixed argument count of a variadic C function, or 0 when it isn't variadic. Apple's
+    /// arm64 ABI passes variadic arguments on the stack.
+    pub fixed: u32 = 0
+}
+
+/// Codes for C arguments that are heap objects: C gets the address of the first element. Only
+/// an unsafe call can take them, unless the array is pinned.
+pub const PAYLOAD_BYTES: u32 = 16
+pub const PAYLOAD_ARRAY: u32 = 17
+pub const PAYLOAD_SMALL_ARRAY: u32 = 18
+
+/// Operations compiled in place. Any other primitive is a call to its wrapper function in
+/// `GHC.PrimopWrappers`, which has the ordinary calling convention.
+@derive(Copy, Eq, Show)
+pub enum Prim {
+    // Int# and Word#
+    Add
+    Sub
+    Mul
+    Neg
+    /// `quotInt#`, `remInt#`: truncating.
+    QuotS
+    RemS
+    QuotU
+    RemU
+    And
+    Or
+    Xor
+    Not
+    Shl
+    ShrS
+    ShrU
+    // Comparisons, giving 0 or 1
+    Eq
+    Ne
+    LtS
+    LeS
+    GtS
+    GeS
+    LtU
+    LeU
+    GtU
+    GeU
+    // Double#
+    DAdd
+    DSub
+    DMul
+    DDiv
+    DNeg
+    DEq
+    DNe
+    DLt
+    DLe
+    DGt
+    DGe
+    IntToDouble
+    DoubleToInt
+    // Float#
+    FAdd
+    FSub
+    FMul
+    FDiv
+    FNeg
+    FEq
+    FNe
+    FLt
+    FLe
+    FGt
+    FGe
+    IntToFloat
+    FloatToInt
+    FloatToDouble
+    DoubleToFloat
+    /// Sign- or zero-extend from the argument's narrow rep to a word, and back.
+    Widen
+    Narrow { to: Rep }
+    /// `dataToTag#` of a value that is already evaluated: its 0-based constructor number.
+    DataToTag
+    /// `reallyUnsafePtrEquality#`
+    SamePtr
+    /// `readMutVar#`: from the variable and a `Void` to a `Void` and the contents, which may be
+    /// unevaluated.
+    ReadMutVar
+    /// `indexIntOffAddr#` and so on: from an address and an index, which counts elements.
+    IndexAddr { rep: Rep }
+}
+
+/// Ids are indexes. Entry 0 of `symbols`, `globals`, `cons`, `locals` and `codes` stands for none.
+pub struct Module {
+    /// `Main`, `Data.Term`: for labels only.
+    pub name: str
+    pub symbols: Vec<str>
+    pub globals: Vec<Global>
+    pub cons: Vec<Con>
+    pub locals: Vec<Local>
+    pub codes: Vec<Code>
+    pub atoms: Vec<Atom>
+    pub binds: Vec<Bind>
+    pub data_alts: Vec<DataAlt>
+    pub word_alts: Vec<WordAlt>
+    pub ccalls: Vec<CCall>
+    pub strings: Vec<Vec<u8>>
+    /// Lists of locals, `Rep` codes and so on. Lists of atoms, binds and alternatives index
+    /// their own arrays directly.
+    pub lists: Vec<u32>
+    pub tops: Vec<Top>
+}
+
+pub fn Module.new(name: str) -> Module {
+    let m = Module {
+        name: name.clone(), symbols: [], globals: [], cons: [], locals: [], codes: [], atoms: [], binds: []
+        data_alts: [], word_alts: [], ccalls: [], strings: [], lists: [], tops: []
+    }
+    m.symbols.push("")
+    m.globals.push(Global { symbol: 0, shape: .Unknown })
+    m.cons.push(Con { symbol: 0, tag: 0, siblings: 0, fields: List {} })
+    m.locals.push(Local { rep: .Void })
+    m.codes.push(.Missing)
+    m
+}
+
+pub fn Module.add(mut m: Module, code: Code) -> u32 {
+    m.codes.push(code)
+    (m.codes.len() - 1).to_u32()
+}
+
+pub fn Module.add_local(mut m: Module, rep: Rep, name: u32) -> u32 {
+    m.locals.push(Local { rep, name })
+    (m.locals.len() - 1).to_u32()
+}
+
+pub fn Module.add_atoms(mut m: Module, atoms: [Atom]) -> List {
+    let from = m.atoms.len().to_u32()
+    for a in atoms { m.atoms.push(a) }
+    List { from, len: atoms.len().to_u32() }
+}
+
+/// Adds a list of locals or `Rep` codes.
+pub fn Module.add_list(mut m: Module, ids: [u32]) -> List {
+    let from = m.lists.len().to_u32()
+    for id in ids { m.lists.push(id) }
+    List { from, len: ids.len().to_u32() }
+}
+
+/// The part of an array that a list names.
+@inline
+pub fn List.of<T>(l: List, items: [T]) -> [T] from { items } {
+    items[l.from.to_u64()..(l.from + l.len).to_u64()]
+}

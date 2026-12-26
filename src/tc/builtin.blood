@@ -1,0 +1,486 @@
+/// Constraints that GHC proves itself instead of by instances, `Coercible`, and the type families
+/// built into the compiler.
+namespace fhc.tc
+
+/// Prove a class constraint that has no instance declarations, if it is one of those.
+pub fn Tc.attempt_builtin(mut tc: Tc, w: Wanted, n: Node) -> bool {
+    let name = tc.world.name(n.a)
+    if name.len() > 1 && name[0] == '(' && name[1] == '%' { return tc.join_constraints(w, n) }
+    if n.a == tc.known.typeable { return tc.attempt_typeable(w, tc.whnf(tc.types.word(n.b + n.c - 1))) }
+    if n.a == tc.known.has_field { return tc.attempt_field(w, n) }
+    if n.a == tc.known.known_nat || n.a == tc.known.known_symbol || n.a == tc.known.known_char {
+        let m = tc.types.get(tc.whnf(tc.types.word(n.b)))
+        let expr: u32 = 0
+        if m.tag() == NUM {
+            expr = tc.natural((m.b.to_u64() << 32) | m.a.to_u64())
+        } else if m.tag() == STR {
+            let text = tc.names.get(m.a).to_vec()
+            expr = tc.string(text)
+        } else if m.tag() == CHR {
+            expr = tc.core.add_lit(.Char(m.a))
+        }
+        return expr != 0 && tc.prove(w, .Value(expr))
+    }
+    false
+}
+
+pub fn Tc.natural(mut tc: Tc, value: u64) -> u32 {
+    let from = tc.core.limbs.len().to_u32()
+    tc.core.limbs.push(value)
+    tc.core.add_lit(.Natural { from, len: 1 })
+}
+
+/// A `String` literal.
+pub fn Tc.string(mut tc: Tc, text: [u8]) -> u32 {
+    let at = tc.core.add_text(text)
+    tc.core.add_lit(.Str { from: at.from, len: at.len })
+}
+
+/// `(A, B)` as one constraint: a dictionary holding the others.
+priv fn Tc.join_constraints(mut tc: Tc, w: Wanted, n: Node) -> bool {
+    let args: Vec<u32> = []
+    for i in 0..n.c { args.push(tc.want(tc.types.word(n.b + i), w.origin)) }
+    let list = tc.core.add_list(args)
+    let con = tc.world.class_(n.a).dict
+    tc.prove(w, .Build { con, args: list })
+}
+
+// Call stacks and implicit parameters ----------------------------------------------------------
+
+/// `?x::t`: the nearest binding of `?x`. `?callStack::CallStack` also grows by one entry at each
+/// call, and starts out empty where nothing binds it.
+pub fn Tc.attempt_ip(mut tc: Tc, w: Wanted, n: Node) -> bool {
+    let name = tc.whnf(tc.types.word(n.b))
+    let ty = tc.types.word(n.b + 1)
+    let found: u32 = 0
+    let at = tc.scope
+    while at != 0 && found == 0 {
+        let range = tc.scopes[at.to_u64()].givens
+        for i in range.from..range.from + range.len {
+            let g = tc.givens[i.to_u64()]
+            let m = tc.types.get(g.pred)
+            if m.tag() != CON || m.a != tc.known.ip_class || found != 0 { continue }
+            if tc.compare(tc.types.word(m.b), name) != YES { continue }
+            if !tc.unify(tc.types.word(m.b + 1), ty) { tc.report_mismatch(tc.blame) }
+            found = g.evidence
+        }
+        at = tc.scopes[at.to_u64()].parent
+    }
+    let is_stack = std.bytes.eq(tc.names.get(tc.types.get(name).a), b"callStack") && tc.types.get(tc.whnf(ty)).a == tc.known.call_stack
+    if !is_stack { return found != 0 && tc.prove(w, .Alias(found)) }
+    let o = tc.origins[w.origin.to_u64()]
+    let outer = if found != 0 { tc.core.add(.Evidence(found)) } else { tc.core.add(.Global(tc.known.empty_call_stack)) }
+    if o.reason != .Use { return tc.prove(w, .Value(outer)) }
+    let function = tc.string(tc.names.get(o.a).to_vec())
+    let unit = tc.string(std.bytes.of_str(tc.source.unit))
+    let module_ = tc.string(tc.names.get(tc.ast.module_).to_vec())
+    let file = tc.string(std.bytes.of_str(tc.source.file))
+    let (line, col) = tc.place(o.start)
+    let (end_line, end_col) = tc.place(o.end)
+    let parts = [unit, module_, file, 0, 0, 0, 0]
+    let numbers = [line, col, end_line, end_col]
+    for i in 0..4 { parts[3 + i] = tc.core.add_lit(.BoxedInt(numbers[i])) }
+    let loc = tc.core.add(.Global(tc.known.src_loc))
+    let at_loc = tc.core.app(loc, parts)
+    let pair = tc.core.add(.Global(tc.known.tuple2_con))
+    let entry = tc.core.app(pair, [function, at_loc])
+    let push = tc.core.add(.Global(tc.known.push_call_stack))
+    let stack = tc.core.app(push, [entry, outer])
+    tc.prove(w, .Value(stack))
+}
+
+// Fields ---------------------------------------------------------------------------------------
+
+/// `HasField "x" T a`: the selector of T's field x, whose type decides `a`.
+priv fn Tc.attempt_field(mut tc: Tc, w: Wanted, n: Node) -> bool {
+    let label = tc.types.get(tc.whnf(tc.types.word(n.b + n.c - 3)))
+    let record = tc.types.get(tc.whnf(tc.types.word(n.b + n.c - 2)))
+    if label.tag() != STR || record.tag() != CON || (record.flags() & REDUCIBLE) != 0 { return false }
+    let field = tc.field_named(record.a, label.a)
+    if field == 0 { return false }
+    let ty = tc.field_type(field, record)
+    if ty == 0 { return false }
+    let back = tc.blame
+    tc.blame = Origin { reason: .Mismatch, a: tc.types.word(n.b + n.c - 1), b: ty, start: back.start, end: back.end }
+    tc.blame_id = 0
+    if !tc.unify(tc.types.word(n.b + n.c - 1), ty) { tc.report_mismatch(tc.blame) }
+    let value = tc.core.add(.Global(field))
+    tc.prove(w, .Value(value))
+}
+
+/// The selector of the field called `sym` of type constructor `tycon`, or 0.
+pub fn Tc.field_named(mut tc: Tc, tycon: u32, sym: u32) -> u32 {
+    if tc.world.ent(tycon).kind != fhc.db.ENT_TYCON { return 0 }
+    let t = tc.world.tycon(tycon)
+    if t.flavour != fhc.db.TC_DATA && t.flavour != fhc.db.TC_NEWTYPE { return 0 }
+    for i in 0..t.con_count {
+        let con = tc.world.iface_of(tycon).word(t.cons + i)
+        let d = tc.world.datacon(con)
+        if d.labels == 0 { continue }
+        for k in 0..d.field_count {
+            let field = tc.world.iface_of(con).word(d.labels + k)
+            if std.bytes.eq(tc.world.name(field), tc.names.get(sym)) { return field }
+        }
+    }
+    0
+}
+
+/// What selecting `field` from a record of type `record` gives, or 0 when its type is
+/// polymorphic or the selector can't be a function.
+pub fn Tc.field_type(mut tc: Tc, field: u32, record: Node) -> u32 {
+    if (tc.world.ent(field).flags & fhc.db.FIELD_NAUGHTY) != 0 { return 0 }
+    let id = tc.world.id(field)
+    let params = tc.blanks(id.binder_count)
+    for i in 0..params.len { tc.types.words[(params.from + i).to_u64()] = tc.meta() }
+    let ty = tc.types.get(tc.import_type(field, id.ty, params))
+    if ty.tag() != FUN { return 0 }
+    let whole = tc.types.con(record.a, Slice { from: record.b, len: record.c }, 0)
+    if !tc.unify(ty.a, whole) { return 0 }
+    let result = tc.types.get(tc.types.resolve(ty.b))
+    if result.tag() == FORALL || result.tag() == QUAL { 0 } else { ty.b }
+}
+
+// Typeable -------------------------------------------------------------------------------------
+
+/// Build the run-time description of a type, from its constructor's and those of its arguments.
+priv fn Tc.attempt_typeable(mut tc: Tc, w: Wanted, ty: u32) -> bool {
+    let n = tc.types.get(ty)
+    match n.tag() {
+        CON => {
+            if (n.flags() & REDUCIBLE) != 0 { return false }
+            let rep = tc.con_rep(n, w.origin)
+            for i in 0..n.c { rep = tc.rep_app(rep, tc.types.word(n.b + i), w.origin) }
+            tc.prove(w, .Value(rep))
+        }
+        APP => {
+            let f = tc.rep_of(n.a, w.origin)
+            let rep = tc.rep_app(f, n.b, w.origin)
+            tc.prove(w, .Value(rep))
+        }
+        FUN => {
+            let many = tc.rep_of(tc.con0(tc.known.many), w.origin)
+            let a = tc.rep_of(n.a, w.origin)
+            let b = tc.rep_of(n.b, w.origin)
+            let make = tc.core.add(.Global(tc.known.mk_tr_fun))
+            let rep = tc.core.app(make, [many, a, b])
+            tc.prove(w, .Value(rep))
+        }
+        NUM | STR | CHR => {
+            let (class_, make) = if n.tag() == NUM {
+                (tc.known.known_nat, tc.known.type_nat_rep)
+            } else if n.tag() == STR {
+                (tc.known.known_symbol, tc.known.type_symbol_rep)
+            } else {
+                (tc.known.known_char, tc.known.type_char_rep)
+            }
+            let pred = tc.con1(class_, ty)
+            let e = tc.want(pred, w.origin)
+            let dict = tc.core.add(.Evidence(e))
+            let f = tc.core.add(.Global(make))
+            let rep = tc.core.app(f, [dict])
+            tc.prove(w, .Value(rep))
+        }
+        _ => false
+    }
+}
+
+/// The description of `ty`, as evidence still to be found.
+priv fn Tc.rep_of(mut tc: Tc, ty: u32, origin: u32) -> u32 {
+    let pred = tc.con1(tc.known.typeable, ty)
+    let e = tc.want(pred, origin)
+    tc.core.add(.Evidence(e))
+}
+
+priv fn Tc.rep_app(mut tc: Tc, fun: u32, arg: u32, origin: u32) -> u32 {
+    let x = tc.rep_of(arg, origin)
+    let make = tc.core.add(.Global(tc.known.mk_tr_app))
+    tc.core.app(make, [fun, x])
+}
+
+/// `mkTrCon $tcT [kinds]`. The kinds are those that T's kind variables stand for here.
+priv fn Tc.con_rep(mut tc: Tc, n: Node, origin: u32) -> u32 {
+    let kinds: Vec<u32> = []
+    if n.a == tc.known.fun {
+        // `(->)` is `FUN` at ordinary functions between lifted types.
+        let lifted = tc.con_app(tc.known.lifted_rep, [])
+        kinds = [tc.con0(tc.known.many), lifted, lifted]
+    } else if tc.world.ent(n.a).kind == fhc.db.ENT_TYCON {
+        let t = tc.world.tycon(n.a)
+        for k in t.arity..t.binder_count {
+            let kind: u32 = 0
+            for i in 0..std.num.min(n.c, t.arity) {
+                if kind != 0 { continue }
+                let face = tc.world.iface_of(n.a)
+                let node = face.ty(face.binder(t.binders, i).kind)
+                if node.tag == fhc.db.TY_PARAM && node.a == k { kind = tc.kind_of(tc.types.word(n.b + i)) }
+            }
+            kinds.push(if kind != 0 { kind } else { tc.con0(tc.known.type_) })
+        }
+    }
+    let list = tc.core.add(.Global(tc.known.nil))
+    let i = kinds.len()
+    while i > 0 {
+        i -= 1
+        let rep = tc.rep_of(kinds[i], origin)
+        let some = tc.core.add(.Global(tc.known.some_type_rep))
+        let item = tc.core.app(some, [rep])
+        let cons = tc.core.add(.Global(tc.known.cons))
+        list = tc.core.app(cons, [item, list])
+    }
+    let con = tc.core.add(.TyCon(n.a))
+    let make = tc.core.add(.Global(tc.known.mk_tr_con))
+    tc.core.app(make, [con, list])
+}
+
+// Coercible ------------------------------------------------------------------------------------
+
+/// Whether two types have the same representation: `YES`, `NO`, or `STUCK` when it depends on
+/// types not known yet. Sets metas where the answer can only be yes one way.
+pub fn Tc.coerces(mut tc: Tc, a: u32, b: u32, depth: u32) -> u32 {
+    let x = tc.whnf(a)
+    let y = tc.whnf(b)
+    if x == y || tc.types.same(x, y) { return YES }
+    if depth > 200 { return NO }
+    if tc.assumed_coercible(x, y) { return YES }
+    let n = tc.types.get(x)
+    let m = tc.types.get(y)
+    let both = n.tag() == CON && m.tag() == CON && n.a == m.a && n.c == m.c && (n.flags() & REDUCIBLE) == 0
+    let mine = tc.unwrap(n)
+    let other = tc.unwrap(m)
+    if both && mine == 0 { return tc.coerce_args(n, m, depth) }
+    if both {
+        // Newtypes: the arguments may already do, without looking inside.
+        let mark = tc.types.trail.len()
+        let count = tc.wanted.len()
+        let r = tc.coerce_args(n, m, depth + 1)
+        if r != NO { return r }
+        tc.types.undo(mark)
+        tc.wanted.truncate(count)
+    }
+    if n.tag() == META || m.tag() == META { return STUCK }
+    if mine != 0 { return tc.coerces(mine, y, depth + 1) }
+    if other != 0 { return tc.coerces(x, other, depth + 1) }
+    if ((n.flags() | m.flags()) & REDUCIBLE) != 0 { return STUCK }
+    if n.tag() == FUN && m.tag() == FUN {
+        let first = tc.coerces(n.a, m.a, depth + 1)
+        if first == NO { return NO }
+        return std.num.min(first, tc.coerces(n.b, m.b, depth + 1))
+    }
+    if n.tag() == FORALL && m.tag() == FORALL && n.b == m.b {
+        let mark = tc.types.start()
+        for i in 0..n.b {
+            let s = tc.types.new_skolem(tc.level + 1, tc.types.word(n.a + i * 3), 0)
+            tc.types.push(s)
+        }
+        let vars = tc.types.finish(mark)
+        let p = tc.types.open(n.c, vars.from)
+        let q = tc.types.open(m.c, vars.from)
+        return tc.coerces(p, q, depth + 1)
+    }
+    if n.tag() == QUAL && m.tag() == QUAL {
+        if !tc.unify(n.a, m.a) { return NO }
+        return tc.coerces(n.b, m.b, depth + 1)
+    }
+    if n.tag() == APP || m.tag() == APP {
+        let (f, p) = tc.split(x)
+        let (g, q) = tc.split(y)
+        if f == 0 || g == 0 { return NO }
+        let first = tc.coerces(f, g, depth + 1)
+        if first == NO || !tc.unify(p, q) { return NO }
+        return first
+    }
+    NO
+}
+
+/// Coerce the arguments of two applications of the same constructor, each by its role.
+priv fn Tc.coerce_args(mut tc: Tc, n: Node, m: Node, depth: u32) -> u32 {
+    let is_tycon = tc.world.ent(n.a).kind == fhc.db.ENT_TYCON
+    let all = YES
+    for i in 0..n.c {
+        let p = tc.types.word(n.b + i)
+        let q = tc.types.word(m.b + i)
+        let role: u32 = 1
+        if is_tycon {
+            let t = tc.world.tycon(n.a)
+            if i < t.arity { role = tc.world.iface_of(n.a).binder(t.binders, i).role }
+        }
+        if role == 3 { continue }
+        if role == 2 {
+            let one = tc.coerces(p, q, depth + 1)
+            if one == NO { return NO }
+            all = std.num.min(all, one)
+        } else {
+            if tc.compare(p, q) == NO || !tc.unify(p, q) { return NO }
+        }
+    }
+    all
+}
+
+/// What is inside a newtype, or 0 when the type isn't one or lacks arguments.
+pub fn Tc.unwrap(mut tc: Tc, n: Node) -> u32 {
+    if n.tag() != CON || (n.flags() & REDUCIBLE) != 0 || tc.world.ent(n.a).kind != fhc.db.ENT_TYCON { return 0 }
+    let t = tc.world.tycon(n.a)
+    if t.flavour == fhc.db.TC_DATA_FAMILY {
+        let made = tc.instance_type(n)
+        return if made == 0 { 0 } else { tc.unwrap(tc.types.get(made)) }
+    }
+    if !tc.is_newtype(n.a) || t.rhs == 0 || n.c < t.arity { return 0 }
+    let inner = tc.import_type(n.a, t.rhs, Slice { from: n.b, len: t.arity })
+    for i in t.arity..n.c { inner = tc.types.apply(inner, tc.types.word(n.b + i)) }
+    inner
+}
+
+/// A data family's application as the instance's own type constructor with its arguments, or 0
+/// when no instance is known to fit.
+priv fn Tc.instance_type(mut tc: Tc, n: Node) -> u32 {
+    let heads: Vec<u32> = []
+    for i in 0..n.c { heads.push(tc.head_key(tc.types.word(n.b + i))) }
+    let walk = tc.world.candidates(n.a, heads)
+    while true {
+        let record = tc.world.next(mut walk, heads)
+        if record == 0 { return 0 }
+        let r = tc.world.fam_inst(record)
+        if (r.flags & fhc.db.FAM_DATA) == 0 || r.lhs_count > n.c { continue }
+        let bound = tc.blanks(r.binder_count)
+        if tc.match_list(record, r.lhs, r.lhs_count, n.b, bound.from) != YES { continue }
+        let made = tc.import_type(record, r.rhs, bound)
+        for i in r.lhs_count..n.c { made = tc.types.apply(made, tc.types.word(n.b + i)) }
+        return made
+    }
+    0
+}
+
+priv fn Tc.assumed_coercible(mut tc: Tc, x: u32, y: u32) -> bool {
+    let at = tc.scope
+    while at != 0 {
+        let range = tc.scopes[at.to_u64()].givens
+        for i in range.from..range.from + range.len {
+            let m = tc.types.get(tc.givens[i.to_u64()].pred)
+            if m.tag() != CON || (m.a != tc.known.coercible && m.a != tc.known.eq_repr_prim) { continue }
+            let a = tc.types.word(m.b + m.c - 2)
+            let b = tc.types.word(m.b + m.c - 1)
+            if tc.compare(a, x) == YES && tc.compare(b, y) == YES { return true }
+            if tc.compare(a, y) == YES && tc.compare(b, x) == YES { return true }
+        }
+        at = tc.scopes[at.to_u64()].parent
+    }
+    false
+}
+
+// Built-in type families -----------------------------------------------------------------------
+
+pub fn Tc.number(mut tc: Tc, value: u64) -> u32 { tc.types.add(Node { head: NUM, a: value.to_u32(), b: (value >> 32).to_u32() }) }
+
+priv fn Tc.symbol(mut tc: Tc, text: [u8]) -> u32 {
+    let id = tc.names.intern(text)
+    tc.types.add(Node { head: STR, a: id })
+}
+
+@inline
+priv fn value_of(n: Node) -> u64 { (n.b.to_u64() << 32) | n.a.to_u64() }
+
+/// Arithmetic and comparison of literals; 0 when the arguments don't decide the result, or it
+/// doesn't fit 64 bits.
+pub fn Tc.reduce_builtin(mut tc: Tc, n: Node) -> u32 {
+    let a = if n.c > 0 { tc.whnf(tc.types.word(n.b)) } else { 0 }
+    let b = if n.c > 1 { tc.whnf(tc.types.word(n.b + 1)) } else { 0 }
+    let x = tc.types.get(a)
+    let y = tc.types.get(b)
+    let f = n.a
+    let numbers = x.tag() == NUM && y.tag() == NUM
+    let p = value_of(x)
+    let q = value_of(y)
+    let left_is = x.tag() == NUM && x.b == 0
+    let right_is = y.tag() == NUM && y.b == 0
+    if f == tc.known.nat_add {
+        if left_is && p == 0 { return b }
+        if right_is && q == 0 { return a }
+        return if numbers && p <= std.u64.MAX - q { tc.number(p + q) } else { 0 }
+    }
+    if f == tc.known.nat_sub {
+        if right_is && q == 0 { return a }
+        return if numbers && p >= q { tc.number(p - q) } else { 0 }
+    }
+    if f == tc.known.nat_mul {
+        if left_is && p == 1 { return b }
+        if right_is && q == 1 { return a }
+        if (left_is && p == 0) || (right_is && q == 0) { return tc.number(0) }
+        return if numbers && p <= std.u64.MAX / q { tc.number(p * q) } else { 0 }
+    }
+    if f == tc.known.nat_pow {
+        if right_is && q == 0 { return tc.number(1) }
+        if right_is && q == 1 { return a }
+        if !numbers { return 0 }
+        if p < 2 { return a }
+        let r: u64 = 1
+        for i in 0..q {
+            if r > std.u64.MAX / p { return 0 }
+            r = r * p
+        }
+        return tc.number(r)
+    }
+    if f == tc.known.nat_div { return if numbers && q != 0 { tc.number(p / q) } else { 0 } }
+    if f == tc.known.nat_mod { return if numbers && q != 0 { tc.number(p % q) } else { 0 } }
+    if f == tc.known.nat_log2 {
+        if x.tag() != NUM || p == 0 { return 0 }
+        let r: u64 = 0
+        while p > 1 {
+            p = p >> 1
+            r += 1
+        }
+        return tc.number(r)
+    }
+    if f == tc.known.cmp_nat || f == tc.known.cmp_char || f == tc.known.cmp_symbol {
+        if a == b || tc.types.same(a, b) { return tc.con0(tc.known.eq) }
+        if x.tag() != y.tag() || (x.tag() != NUM && x.tag() != CHR && x.tag() != STR) { return 0 }
+        let less = if x.tag() == STR { std.bytes.cmp(tc.names.get(x.a), tc.names.get(y.a)) is .Less } else { p < q }
+        return tc.con0(if less { tc.known.lt } else { tc.known.gt })
+    }
+    if f == tc.known.append_symbol {
+        if x.tag() == STR && tc.names.get(x.a).len() == 0 { return b }
+        if y.tag() == STR && tc.names.get(y.a).len() == 0 { return a }
+        if x.tag() != STR || y.tag() != STR { return 0 }
+        let text = tc.names.get(x.a).to_vec()
+        text.push_bytes(tc.names.get(y.a))
+        return tc.symbol(text)
+    }
+    if f == tc.known.cons_symbol {
+        if x.tag() != CHR || y.tag() != STR { return 0 }
+        let text: Vec<u8> = []
+        push_utf8(mut text, x.a)
+        text.push_bytes(tc.names.get(y.a))
+        return tc.symbol(text)
+    }
+    if f == tc.known.uncons_symbol {
+        if x.tag() != STR { return 0 }
+        let text = tc.names.get(x.a).to_vec()
+        if text.len() == 0 { return tc.con0(tc.known.nothing) }
+        let first = std.bytes.decode_utf8_at(text, 0) catch { _ => return 0 }
+        let size: u64 = if first.c < 0x80 { 1 } else if first.c < 0x800 { 2 } else if first.c < 0x1_0000 { 3 } else { 4 }
+        let c = tc.types.add(Node { head: CHR, a: first.c })
+        let rest = tc.symbol(text[size..])
+        let pair = tc.con2(tc.known.tuple2_con, c, rest)
+        return tc.con1(tc.known.just, pair)
+    }
+    if f == tc.known.char_to_nat { return if x.tag() == CHR { tc.number(x.a.to_u64()) } else { 0 } }
+    if f == tc.known.nat_to_char { return if x.tag() == NUM && p < 0x11_0000 { tc.types.add(Node { head: CHR, a: x.a }) } else { 0 } }
+    0
+}
+
+pub fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xC0 | c >> 6).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x1_0000 {
+        out.push((0xE0 | c >> 12).to_u8())
+        out.push((0x80 | (c >> 6 & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xF0 | c >> 18).to_u8())
+        out.push((0x80 | (c >> 12 & 63)).to_u8())
+        out.push((0x80 | (c >> 6 & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}

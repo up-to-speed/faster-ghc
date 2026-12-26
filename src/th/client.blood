@@ -1,0 +1,233 @@
+/// The connection to the server that runs splices, `helper/Splice.hs`. There is one for each module
+/// with splices, for as long as the module is being compiled.
+namespace fhc.th
+
+/// Where the splices of a module run and what they may use. The modules of a component differ only
+/// in `homes`.
+pub struct Site {
+    /// Where the server listens.
+    pub socket: str
+    /// The package's directory: the current one for splices.
+    pub dir: str
+    pub environment: Vec<(str, str)>
+    pub libraries: Vec<Code>
+    /// Tells this list of libraries from others, because the server keeps it.
+    pub list: u64
+    /// The object files of the home modules compiled before this one.
+    pub homes: Vec<Code>
+    /// A directory for the code of splices.
+    pub work: str
+}
+
+/// A file with code. The names of its symbols start with `prefix`: `containerszm0zi6zi8_` for a
+/// library, `main_Foo_` for a module.
+pub struct Code { pub prefix: str, pub path: str, pub version: u64 = 0 }
+
+/// The server is gone, or doesn't speak this version of the language.
+@derive(std.Eq, std.Show)
+pub struct Gone { pub why: str }
+
+pub struct Client { fd: std.os.Fd, unread: std.bytes.Bytes }
+
+// The messages fhc sends.
+priv const OPEN: u8 = 1
+priv const BATCH: u8 = 2
+priv const FINISH: u8 = 3
+priv const OPEN_EXACTLY: u8 = 5
+
+/// The first byte of a question.
+priv const ASKS: u8 = 2
+
+/// The question in which the server asks for the list of libraries. Splices don't ask it.
+priv const LIBRARIES: u8 = 9
+
+/// Open a connection for a module, `file`. `first` is the first number for `newName` to use.
+pub fn Client.open(site: Site, unit: str, module_: str, file: str, exts: [str], first: u64) -> Client needs { std.sys.Fs, std.sys.Unix } fails { Gone } {
+    let fd = std.sys.Unix.connect(site.socket) catch { _ => fail Gone { why: "nobody listens at ${site.socket}" } }
+    let o = Out.new()
+    o.byte(OPEN)
+    o.site_start(site)
+    o.string(unit)
+    o.string(module_)
+    o.string(file)
+    o.number(exts.len())
+    for e in exts { o.string(e) }
+    o.number(first)
+    o.site_code(site)
+    let c = Client { fd: move fd, unread: std.bytes.Bytes.new() }
+    c.send(mut o) catch { e => {
+        c.close()
+        fail e
+    } }
+    c
+}
+
+/// Opens a connection for a module of the exact compiler, which sends one splice at a time (`ask`). `exts` are the module's extensions, by their places in GHC's
+/// `Extension`.
+pub fn Client.open_exactly(site: Site, unit: str, module_: str, file: str, exts: [u32]) -> Client needs { std.sys.Fs, std.sys.Unix } fails { Gone } {
+    let fd = std.sys.Unix.connect(site.socket) catch { _ => fail Gone { why: "nobody listens at ${site.socket}" } }
+    let o = Out.new()
+    o.byte(OPEN_EXACTLY)
+    o.site_start(site)
+    o.string(unit)
+    o.string(module_)
+    o.string(file)
+    o.number(exts.len())
+    for e in exts { o.number(e.to_u64()) }
+    // Every splice says what the first number for new names is.
+    o.number(0)
+    o.site_code(site)
+    let c = Client { fd: move fd, unread: std.bytes.Bytes.new() }
+    c.send(mut o) catch { e => {
+        c.close()
+        fail e
+    } }
+    c
+}
+
+/// Sends a message, which has its length in front, and waits for the next one. Asks for the list of libraries are answered here.
+pub fn Client.ask(mut c: Client, site: Site, message: [u8]) -> In needs { std.sys.Fs } fails { Gone } {
+    std.sys.Fs.write_all(c.fd, message) catch { _ => fail Gone { why: "the splice server stopped" } }
+    loop {
+        let i = c.receive()?
+        if i.peek() != ASKS || i.data.view_of()[1] != LIBRARIES { return i }
+        let _ = (i.byte(), i.byte())
+        let o = Out.new()
+        let _ = o.fixed(i.fixed())
+        o.libraries(site)
+        c.send(mut o)?
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Fs } {
+    let Client { fd, .. } = move c
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn Client.send(mut c: Client, mut o: Out) needs { std.sys.Fs } fails { Gone } {
+    std.sys.Fs.write_all(c.fd, o.finish()) catch { _ => fail Gone { why: "the splice server stopped" } }
+}
+
+/// The next message.
+fn Client.receive(mut c: Client) -> In needs { std.sys.Fs } fails { Gone } {
+    c.wait(4)?
+    let len = std.bytes.load_u32_le(c.unread.view_of(), 0).to_u64()
+    c.wait(4 + len)?
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(c.unread.view_of()[4..4 + len])
+    c.unread.consume(4 + len)
+    In.new(move data)
+}
+
+/// Read until there are `len` bytes.
+priv fn Client.wait(mut c: Client, len: u64) needs { std.sys.Fs } fails { Gone } {
+    while c.unread.len() < len {
+        let got = std.sys.Fs.read_some(c.fd, mut c.unread) catch { _ => 0 }
+        if got == 0 { fail Gone { why: "the splice server stopped" } }
+    }
+}
+
+/// A splice for the server to run.
+pub struct Splice {
+    pub kind: fhc.rename.HoleKind
+    /// First line and column, last line and column.
+    pub place: [u32; 4]
+    /// The closure to run, or a quasi-quoter.
+    pub symbol: str
+    pub is_quasi: bool
+    /// The quasi-quoter's text.
+    pub text: Vec<u8>
+}
+
+/// Run splices whose code is in `object`, which may be "". The answer is ready to decode.
+pub fn Client.run(mut c: Client, site: Site, object: str, splices: Vec<Splice>, mut asker: Asker) -> In needs { std.sys.Fs } fails { Gone } {
+    let o = Out.new()
+    o.byte(BATCH)
+    o.string(object)
+    o.number(splices.len())
+    for s in splices {
+        o.byte(match s.kind {
+            .Exp => 0
+            .Pat => 1
+            .Type => 2
+            .Decs => 3
+        })
+        for n in s.place { o.number(n.to_u64()) }
+        o.flag(s.is_quasi)
+        o.string(s.symbol)
+        if s.is_quasi { o.text(s.text) }
+    }
+    c.send(mut o)?
+    c.finish(site, mut asker)?
+}
+
+/// Run what splices left for the end of the module.
+pub fn Client.run_rest(mut c: Client, site: Site, mut asker: Asker) -> In needs { std.sys.Fs } fails { Gone } {
+    let o = Out.new()
+    o.byte(FINISH)
+    c.send(mut o)?
+    c.finish(site, mut asker)?
+}
+
+/// Answer the server's questions until it has results.
+priv fn Client.finish(mut c: Client, site: Site, mut asker: Asker) -> In needs { std.sys.Fs } fails { Gone } {
+    loop {
+        let i = c.receive()?
+        if i.byte() == 1 { return i }
+        let what = i.byte()
+        let o = if what == LIBRARIES { list_libraries(site) } else { asker.answer(what, mut i) }
+        c.send(mut o)?
+    }
+}
+
+priv fn list_libraries(site: Site) -> Out {
+    let o = Out.new()
+    o.libraries(site)
+    o
+}
+
+priv fn Out.libraries(mut o: Out, site: Site) {
+    o.byte(0)
+    o.number(site.libraries.len())
+    for l in site.libraries {
+        o.string(l.prefix)
+        o.string(l.path)
+    }
+}
+
+/// The part of the first message that says where splices run.
+priv fn Out.site_start(mut o: Out, site: Site) {
+    o.string(site.dir)
+    o.number(site.environment.len())
+    for v in site.environment {
+        o.string(v.0)
+        o.string(v.1)
+    }
+}
+
+/// The part of the first message that says what code splices can use.
+priv fn Out.site_code(mut o: Out, site: Site) {
+    o.number(site.list)
+    o.number(site.homes.len())
+    for h in site.homes {
+        o.string(h.prefix)
+        o.string(h.path)
+        o.number(h.version)
+    }
+}
+
+/// An error or warning from a splice, and where: first line and column, last line and column.
+pub struct Note { pub is_error: bool, pub place: [u32; 4], pub text: str }
+
+pub fn In.note(mut i: In) -> Note {
+    let is_error = i.flag()
+    let place: [u32; 4] = [1, 1, 1, 1]
+    if i.flag() {
+        let _ = i.text()
+        for k in 0..4 { place[k] = i.small() }
+    }
+    Note { is_error, place, text: i.text() }
+}
+
+/// The next list of texts.
+pub fn In.texts(mut i: In) -> Vec<str> { [i.text() for _ in 0..i.count()] }

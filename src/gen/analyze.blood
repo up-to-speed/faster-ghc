@@ -1,0 +1,415 @@
+/// Reads a whole module before any code is written, to find out what each closure captures and
+/// how much heap each piece of code needs.
+namespace fhc.gen
+
+/// Per local variable or per node of code; index 0 is unused, as in `fhc.stg`.
+pub struct Facts {
+    /// For a closure or join point (by its variable): what it uses from outside itself, pointers
+    /// first, as a list in `vars`. A closure that refers to itself doesn't capture itself, and
+    /// nothing captures what is in `is_static`.
+    pub captures: Vec<fhc.stg.List>
+    pub vars: Vec<u32>
+    /// For a variable bound by `Let`: one more than the index of its `Bind`.
+    pub bound_by: Vec<u32>
+    /// For a join point: its right-hand side.
+    pub join_rhs: Vec<u32>
+    /// For a variable bound by `Let`: the size of its heap object in words, with the header.
+    pub words: Vec<u32>
+    /// Bound by `Let` to a function that captures nothing or a constructor whose arguments are
+    /// constants. One static closure does for every time the `Let` runs.
+    pub is_static: Vec<bool>
+    /// Known to hold an evaluated value, so evaluating it again is a no-op.
+    pub evaluated: Vec<bool>
+    /// For a thunk whose code the runtime system already has: one more than its number in
+    /// `RTS_NAMES`.
+    pub standard: Vec<u32>
+
+    /// The most heap, in words, a node allocates before control leaves for code that does its
+    /// own heap check.
+    pub heap: Vec<u32>
+    /// For a `Case`: the same for its alternatives.
+    pub heap_after: Vec<u32>
+    /// The node runs without a stack frame of its own and gives its results in place, so a
+    /// `Case` on it needs no continuation.
+    pub inline: Vec<bool>
+
+    /// Per constructor: where its fields are, as `fields[con].from` in `offsets`, and its size.
+    pub fields: Vec<fhc.stg.List>
+    pub offsets: Vec<u32>
+    pub extents: Vec<Extent>
+}
+
+priv struct Walk {
+    f: Facts
+    /// The closure or join point being read, and the variable it is bound to.
+    here: u32
+    self_: u32
+    count: u32
+    /// Per local: which closure or join point binds it.
+    home: Vec<u32>
+    /// Per local: the innermost closure or join point being read that has it in its list.
+    mark: Vec<u32>
+    /// What the closures being read have captured so far; the innermost one's is last.
+    seen: Vec<Seen>
+    /// Nodes whose last part is being read.
+    chain: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Seen { var: u32, before: u32 }
+
+@derive(Copy)
+priv struct Outer { here: u32, self_: u32, seen: u64 }
+
+pub fn analyze(m: fhc.stg.Module) -> Facts {
+    let locals = m.locals.len()
+    let codes = m.codes.len()
+    let w = Walk {
+        f: Facts {
+            captures: Vec.filled(locals, fhc.stg.List {}), vars: Vec.with_capacity(locals)
+            bound_by: Vec.filled(locals, 0), join_rhs: Vec.filled(locals, 0), words: Vec.filled(locals, 0)
+            is_static: Vec.filled(locals, false), evaluated: Vec.filled(locals, false), standard: Vec.filled(locals, 0)
+            heap: Vec.filled(codes, 0), heap_after: Vec.filled(codes, 0), inline: Vec.filled(codes, false)
+            fields: Vec.with_capacity(m.cons.len()), offsets: [], extents: Vec.with_capacity(m.cons.len())
+        }
+        here: 0, self_: 0, count: 0
+        home: Vec.filled(locals, 0), mark: Vec.filled(locals, 0), seen: [], chain: []
+    }
+    for c in m.cons {
+        let from = w.f.offsets.len().to_u32()
+        w.f.extents.push(lay_out(c.fields.of(m.lists), 8, mut w.f.offsets))
+        w.f.fields.push(fhc.stg.List { from, len: c.fields.len })
+    }
+    for t in m.tops {
+        match t.rhs {
+            .Fun { params, body } => {
+                let outer = w.enter(0)
+                w.bind(params.of(m.lists))
+                w.code(m, body)
+                w.leave(m, outer)
+            }
+            .Thunk { body } => {
+                let outer = w.enter(0)
+                w.code(m, body)
+                w.leave(m, outer)
+            }
+            .Con { .. } => {}
+        }
+    }
+    let Walk { f, .. } = move w
+    f
+}
+
+priv fn Walk.bind(mut w: Walk, vars: [u32]) {
+    for v in vars { w.home[v.to_u64()] = w.here }
+}
+
+priv fn Walk.enter(mut w: Walk, self_: u32) -> Outer {
+    let outer = Outer { here: w.here, self_: w.self_, seen: w.seen.len() }
+    w.count += 1
+    w.here = w.count
+    w.self_ = self_
+    outer
+}
+
+/// Ends the closure or join point being read, and gives the list of what it captures. All of
+/// that is used by the code around it as well.
+priv fn Walk.leave(mut w: Walk, m: fhc.stg.Module, outer: Outer) -> fhc.stg.List {
+    let from = w.f.vars.len()
+    for i in outer.seen..w.seen.len() {
+        let v = w.seen[i].var
+        if m.locals[v.to_u64()].rep is .Ptr { w.f.vars.push(v) }
+    }
+    for i in outer.seen..w.seen.len() {
+        let v = w.seen[i].var
+        w.mark[v.to_u64()] = w.seen[i].before
+        if !(m.locals[v.to_u64()].rep is .Ptr) { w.f.vars.push(v) }
+    }
+    w.seen.truncate(outer.seen)
+    w.here = outer.here
+    w.self_ = outer.self_
+    let to = w.f.vars.len()
+    for i in from..to { w.var(m, w.f.vars[i]) }
+    fhc.stg.List { from: from.to_u32(), len: (to - from).to_u32() }
+}
+
+/// Notes a use of `v`.
+priv fn Walk.var(mut w: Walk, m: fhc.stg.Module, v: u32) {
+    let i = v.to_u64()
+    if w.home[i] == w.here || w.mark[i] == w.here || v == w.self_ || w.f.is_static[i] { return }
+    if m.locals[i].rep is .Void { return }
+    w.seen.push(Seen { var: v, before: w.mark[i] })
+    w.mark[i] = w.here
+}
+
+priv fn Walk.atom(mut w: Walk, m: fhc.stg.Module, a: fhc.stg.Atom) {
+    if a is .Local(id) { w.var(m, id) }
+}
+
+priv fn Walk.atoms(mut w: Walk, m: fhc.stg.Module, atoms: fhc.stg.List) {
+    for a in atoms.of(m.atoms) { w.atom(m, a) }
+}
+
+/// Reads the code at `root` and returns its heap use. Long chains of bindings are one loop.
+priv fn Walk.code(mut w: Walk, m: fhc.stg.Module, root: u32) -> u32 {
+    let start = w.chain.len()
+    let e = root
+    while e != 0 {
+        w.chain.push(e)
+        e = w.node(m, e)
+    }
+    let heap: u32 = 0
+    let inline = false
+    while w.chain.len() > start {
+        let e = w.chain[w.chain.len() - 1].to_u64()
+        w.chain.truncate(w.chain.len() - 1)
+        match m.codes[e] {
+            .Missing => {}
+            .Return { .. } | .Prim { .. } => inline = true
+            .App { fun, args } => inline = args.len == 0 && w.is_value(m, fun)
+            .Con { con, args } => {
+                heap = w.con_words(m, con, args)
+                inline = true
+            }
+            .CCall { call, .. } => inline = !m.ccalls[call.to_u64()].safe
+            .Jump { join, .. } => heap = w.f.heap[w.f.join_rhs[join.to_u64()].to_u64()]
+            .Let { binds, .. } => for b in binds.of(m.binds) { heap += w.f.words[b.var.to_u64()] }
+            .Join { .. } => inline = false
+            .Case { scrut, alts } => {
+                let s = scrut.to_u64()
+                heap = std.num.max(heap, w.f.heap_after[e])
+                w.f.heap_after[e] = heap
+                if w.f.inline[s] {
+                    heap += w.f.heap[s]
+                    if alternatives(alts) != 1 { inline = false }
+                } else {
+                    heap = w.f.heap[s]
+                    inline = false
+                }
+            }
+        }
+        w.f.heap[e] = heap
+        w.f.inline[e] = inline
+    }
+    heap
+}
+
+pub fn alternatives(alts: fhc.stg.Alts) -> u32 {
+    match alts {
+        .Bind { .. } => 1
+        .Data { alts, default, .. } | .Word { alts, default, .. } => alts.len + (if default != 0 { 1 } else { 0 })
+    }
+}
+
+/// Whether evaluating `a` would do nothing.
+priv fn Walk.is_value(w: Walk, m: fhc.stg.Module, a: fhc.stg.Atom) -> bool {
+    match a {
+        .Local { id } => w.f.evaluated[id.to_u64()]
+        .Global { id } => !(m.globals[id.to_u64()].shape is .Unknown)
+        _ => true
+    }
+}
+
+/// The size of a constructor's heap object, or 0 if it can be static data: when it has no fields
+/// or all of them are constants.
+priv fn Walk.con_words(w: Walk, m: fhc.stg.Module, con: u32, args: fhc.stg.List) -> u32 {
+    for a in args.of(m.atoms) {
+        if a is .Local(id) && !w.f.is_static[id.to_u64()] && !(m.locals[id.to_u64()].rep is .Void) {
+            return w.f.extents[con.to_u64()].words + 1
+        }
+    }
+    0
+}
+
+/// Reads one node except for its last part, which it returns: 0 if there is none.
+priv fn Walk.node(mut w: Walk, m: fhc.stg.Module, e: u32) -> u32 {
+    match m.codes[e.to_u64()] {
+        .Missing => 0
+        .Return { values } => {
+            w.atoms(m, values)
+            0
+        }
+        .App { fun, args } => {
+            w.atom(m, fun)
+            w.atoms(m, args)
+            0
+        }
+        .Con { args, .. } | .Prim { args, .. } | .CCall { args, .. } => {
+            w.atoms(m, args)
+            0
+        }
+        .Jump { join, args } => {
+            w.atoms(m, args)
+            let c = w.f.captures[join.to_u64()]
+            for i in c.from..c.from + c.len { w.var(m, w.f.vars[i.to_u64()]) }
+            0
+        }
+        .Join { join, params, rhs, body } => {
+            let outer = w.enter(0)
+            w.bind(params.of(m.lists))
+            w.code(m, rhs)
+            w.f.captures[join.to_u64()] = w.leave(m, outer)
+            w.f.join_rhs[join.to_u64()] = rhs
+            body
+        }
+        .Let { binds, body } => {
+            for i in binds.from..binds.from + binds.len {
+                let v = m.binds[i.to_u64()].var.to_u64()
+                w.home[v] = w.here
+                w.f.bound_by[v] = i + 1
+                w.f.evaluated[v] = !(m.binds[i.to_u64()].rhs is .Thunk { .. })
+            }
+            for b in binds.of(m.binds) { w.closure(m, b) }
+            body
+        }
+        .Case { scrut, alts } => {
+            w.code(m, scrut)
+            w.alternatives(m, e, alts)
+        }
+    }
+}
+
+priv fn Walk.closure(mut w: Walk, m: fhc.stg.Module, b: fhc.stg.Bind) {
+    let v = b.var.to_u64()
+    match b.rhs {
+        .Con { con, args } => {
+            w.atoms(m, args)
+            w.f.words[v] = w.con_words(m, con, args)
+            w.f.is_static[v] = w.f.words[v] == 0
+        }
+        .Fun { params, body } => {
+            let outer = w.enter(b.var)
+            w.bind(params.of(m.lists))
+            w.code(m, body)
+            w.captured(m, v, w.leave(m, outer), 1)
+            if w.f.captures[v].len == 0 {
+                w.f.is_static[v] = true
+                w.f.words[v] = 0
+            }
+        }
+        .Thunk { body } => {
+            let outer = w.enter(b.var)
+            w.code(m, body)
+            let list = w.leave(m, outer)
+            w.captured(m, v, list, 2)
+            w.f.standard[v] = w.standard(m, body, list)
+        }
+    }
+}
+
+priv fn Walk.captured(mut w: Walk, m: fhc.stg.Module, v: u64, list: fhc.stg.List, header: u32) {
+    w.f.captures[v] = list
+    let offsets: Vec<u32> = []
+    w.f.words[v] = header + closure_layout(m, list.of(w.f.vars), header * 8, mut offsets).words
+}
+
+/// Lays out a closure that captures `vars`.
+pub fn closure_layout(m: fhc.stg.Module, vars: [u32], header: u32, mut offsets: Vec<u32>) -> Extent {
+    let reps: Vec<u32> = Vec.with_capacity(vars.len())
+    for v in vars { reps.push(m.locals[v.to_u64()].rep.code()) }
+    lay_out(reps, header, mut offsets)
+}
+
+/// Recognizes the thunks GHC's runtime has code for, as `mkRhsClosure` does. A function applied
+/// to variables saves space; `case x of C .. y .. -> y` also lets the garbage collector do the
+/// selection, without which programs leak memory.
+priv fn Walk.standard(w: Walk, m: fhc.stg.Module, body: u32, captures: fhc.stg.List) -> u32 {
+    match m.codes[body.to_u64()] {
+        .App { fun, args } => {
+            if args.len == 0 || args.len > 5 || args.len + 1 != captures.len { return 0 }
+            // The captured variables are in order of use, so if they are all pointers and there
+            // are as many as arguments, they are the function and its arguments in order.
+            if !(fun is .Local(_)) { return 0 }
+            for a in args.of(m.atoms) { if !(a is .Local(_)) { return 0 } }
+            for v in captures.of(w.f.vars) { if !(m.locals[v.to_u64()].rep is .Ptr) { return 0 } }
+            AP_THUNK + args.len - 1 + 1
+        }
+        .Case { scrut, alts: .Data { alts, default, .. } } => {
+            let .App { fun, args } = m.codes[scrut.to_u64()] else { return 0 }
+            if args.len != 0 || captures.len != 1 || alts.len != 1 || default != 0 { return 0 }
+            let .Local(from) = fun else { return 0 }
+            if w.f.vars[captures.from.to_u64()] != from { return 0 }
+            let alt = m.data_alts[alts.from.to_u64()]
+            let .App { fun: result, args: none } = m.codes[alt.body.to_u64()] else { return 0 }
+            let .Local(field) = result else { return 0 }
+            if none.len != 0 { return 0 }
+            let offsets = w.f.fields[alt.con.to_u64()].of(w.f.offsets)
+            let vars = alt.fields.of(m.lists)
+            for i in 0..vars.len() {
+                if vars[i] == field && m.locals[field.to_u64()].rep is .Ptr && offsets[i] / 8 <= 16 {
+                    return SELECT + offsets[i] / 8 - 1 + 1
+                }
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+/// Reads all alternatives but the last, which it returns.
+priv fn Walk.alternatives(mut w: Walk, m: fhc.stg.Module, e: u32, alts: fhc.stg.Alts) -> u32 {
+    let worst: u32 = 0
+    let last: u32 = 0
+    match alts {
+        .Bind { vars, body } => {
+            w.bind(vars.of(m.lists))
+            if vars.len == 1 { w.f.evaluated[m.lists[vars.from.to_u64()].to_u64()] = true }
+            last = body
+        }
+        .Data { binder, alts, default } => {
+            w.home[binder.to_u64()] = w.here
+            w.f.evaluated[binder.to_u64()] = true
+            last = default
+            for a in alts.of(m.data_alts) {
+                w.bind(a.fields.of(m.lists))
+                if default != 0 { worst = std.num.max(worst, w.code(m, a.body)) } else {
+                    if last != 0 { worst = std.num.max(worst, w.code(m, last)) }
+                    last = a.body
+                }
+            }
+        }
+        .Word { binder, alts, default } => {
+            w.home[binder.to_u64()] = w.here
+            last = default
+            for a in alts.of(m.word_alts) {
+                if default != 0 { worst = std.num.max(worst, w.code(m, a.body)) } else {
+                    if last != 0 { worst = std.num.max(worst, w.code(m, last)) }
+                    last = a.body
+                }
+            }
+        }
+    }
+    w.f.heap_after[e.to_u64()] = worst
+    last
+}
+
+priv fn named(m: fhc.stg.Module, name: str) -> u64 {
+    for i in 1..m.locals.len() { if m.symbols[m.locals[i].name.to_u64()] == name { return i } }
+    0
+}
+
+test "captures, heap and inline nodes" {
+    let m = fhc.stg.parse("
+        con Cons = ghczmprim_GHCziTypes_ZC 2/2 (p p)
+        con Nil = ghczmprim_GHCziTypes_ZMZN 1/2 ()
+        con Pair = ghczmprim_GHCziTupleziPrim_Z2T 1/1 (p p)
+        top f = fun (x n:w)
+          let id = fun (a) app a;
+              t = thunk app x id n;
+              ap = thunk app x t;
+              sel = thunk case app x of data { Pair _ b -> app b };
+              loop = fun (y) let c = con Cons y x in app loop c in
+          case prim Add n 1 of (k:w) ->
+          case app loop t of data r { Nil -> return k; _ -> con Cons r ap }")?
+    let f = analyze(m)
+    assert f.is_static[named(m, "id")]
+    assert f.captures[named(m, "t")].of(f.vars) == [named(m, "x").to_u32(), named(m, "n").to_u32()]
+    assert f.words[named(m, "t")] == 4
+    assert f.standard[named(m, "t")] == 0
+    assert f.standard[named(m, "ap")] == AP_THUNK + 1
+    assert f.standard[named(m, "sel")] == SELECT + 1 + 1
+    assert f.captures[named(m, "loop")].of(f.vars) == [named(m, "x").to_u32()]
+    // t, ap, sel and loop are allocated together; the pair after the call has its own check.
+    let body = match m.tops[0].rhs { .Fun { body, .. } => body.to_u64(), _ => 0 }
+    assert f.heap[body] == 4 + 4 + 3 + 2
+}

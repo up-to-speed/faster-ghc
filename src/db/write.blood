@@ -1,0 +1,449 @@
+namespace fhc.db
+
+/// Builds an interface file in memory.
+///
+/// The bytes are a valid file at every moment, only with spare room after each section, so
+/// `w.view()` reads the module being compiled with the same accessors as any other module. What a
+/// growing file lacks is the lookup tables; `finish` adds them. Equal strings, lists and types are
+/// stored once, so equal types have equal ids within one file.
+pub struct Writer {
+    pub bytes: Vec<u8>
+    /// Open addressing over string ids, with each string's hash beside it.
+    strs: Vec<u32>
+    str_hashes: Vec<u32>
+    /// Open addressing over type ids.
+    types: Vec<u32>
+    /// Open addressing over lists in WORDS: pairs of start and length.
+    lists: Vec<u32>
+    list_count: u64
+}
+
+/// First guesses at the bytes each section needs; sections double when they fill up.
+priv const FIRST_ROOM: [u64; 22] = [
+    2048, 8192, 16384, 16384, 48, 96, 1536, 8192, 4608, 4096, 5120, 1664, 1536, 1408, 960, 192,
+    0, 0, 0, 0, 0, 0,
+]
+
+/// An empty image with room for each section's given number of bytes.
+priv fn blank(room: [u64]) -> Vec<u8> {
+    let total = HEADER_BYTES
+    for r in room { total += round8(r) }
+    let bytes: Vec<u8> = Vec.filled(total, 0u8)
+    bytes.put_u32_le(0, MAGIC)
+    bytes.put_u32_le(4, VERSION)
+    bytes.put_u32_le(8, SECTIONS.to_u32())
+    let from = HEADER_BYTES
+    for s in 0..SECTIONS {
+        bytes.put_u32_le(12 + s * 8, from.to_u32())
+        from += round8(room[s])
+    }
+    bytes
+}
+
+priv fn round8(n: u64) -> u64 { (n + 7) & ~7u64 }
+
+pub fn Writer.new() -> Writer {
+    let w = Writer {
+        bytes: blank(FIRST_ROOM)
+        strs: Vec.filled(1024, 0u32)
+        str_hashes: Vec.with_capacity(512)
+        types: Vec.filled(2048, 0u32)
+        lists: Vec.filled(1024, 0u32)
+        list_count: 0
+    }
+    // Record 0 of every table is a dummy. String 0 is empty, and word 0 stays unused.
+    for s in [WORDS, TYPES, UNITS, MODULES, EXPORTS, ENTS, IDS, TYCONS, DATACONS, CLASSES, INSTS, FAM_INSTS, PATSYNS, COMPLETES] {
+        w.set_count(s, 1)
+    }
+    w.set_count(STR_OFF, 2)
+    w.str_hashes.push(0)
+    w
+}
+
+/// The file as it stands. Look at it again after adding anything.
+@inline
+pub fn Writer.view(w: Writer) -> Iface { Iface { bytes: w.bytes.view_of() } }
+
+@inline
+priv fn Writer.set_count(mut w: Writer, section: u64, n: u32) { w.bytes.put_u32_le(16 + section * 8, n) }
+
+@inline
+pub fn Writer.count(w: Writer, section: u64) -> u32 { w.view().count(section) }
+
+/// Makes room for `more` bytes at the end of a section and returns where they go.
+@inline
+priv fn Writer.reserve(mut w: Writer, section: u64, more: u64) -> u64 {
+    let from = w.view().start(section)
+    let used = w.count(section).to_u64() * RECORD_BYTES[section]
+    let end = if section + 1 < SECTIONS { w.view().start(section + 1) } else { w.bytes.len() }
+    if from + used + more <= end { return from + used }
+    w.grow(section, used + more)
+    w.view().start(section) + used
+}
+
+@inline(never)
+priv fn Writer.grow(mut w: Writer, section: u64, needed: u64) {
+    let room: Vec<u64> = []
+    for s in 0..SECTIONS {
+        let from = w.view().start(s)
+        let end = if s + 1 < SECTIONS { w.view().start(s + 1) } else { w.bytes.len() }
+        room.push(end - from)
+    }
+    room[section] = std.num.max(room[section] * 2, needed * 2)
+    let next = blank(room)
+    for s in 0..SECTIONS {
+        let from = w.view().start(s)
+        let n = w.count(s)
+        next.put_u32_le(16 + s * 8, n)
+        let to = Iface { bytes: next.view_of() }.start(s)
+        next.copy_from_slice(to, w.bytes.view_of(), from, n.to_u64() * RECORD_BYTES[s])
+    }
+    w.bytes = move next
+}
+
+/// Appends a record given as words and returns its index.
+priv fn Writer.append(mut w: Writer, section: u64, words: [u32]) -> u32 {
+    let at = w.reserve(section, words.len() * 4)
+    for i in 0..words.len() { w.bytes.put_u32_le(at + i * 4, words[i]) }
+    let n = w.count(section)
+    w.set_count(section, n + 1)
+    n
+}
+
+priv fn Writer.replace(mut w: Writer, section: u64, i: u32, words: [u32]) {
+    let at = w.view().start(section) + i.to_u64() * RECORD_BYTES[section]
+    for k in 0..words.len() { w.bytes.put_u32_le(at + k * 4, words[k]) }
+}
+
+// ---- Strings and lists ----
+
+pub fn Writer.str(mut w: Writer, text: [u8]) -> u32 { w.str_hashed(fhc.lex.hash_name(text), text) }
+
+/// The id of a string whose `fhc.lex.hash_name` is known, adding it when it's new.
+pub fn Writer.str_hashed(mut w: Writer, hash: u32, text: [u8]) -> u32 {
+    if text.len() == 0 { return 0 }
+    let mask = w.strs.len() - 1
+    let i = hash.to_u64() & mask
+    loop {
+        let id = w.strs[i]
+        if id == 0 { break }
+        if w.str_hashes[id.to_u64()] == hash && std.bytes.eq(w.view().str_of(id), text) { return id }
+        i = (i + 1) & mask
+    }
+    let id = w.str_hashes.len().to_u32()
+    let at = w.reserve(STR, text.len())
+    w.bytes.copy_from_slice(at, text, 0, text.len())
+    let end = w.count(STR) + text.len().to_u32()
+    w.set_count(STR, end)
+    let _ = w.append(STR_OFF, [end])
+    w.str_hashes.push(hash)
+    w.strs[i] = id
+    if w.str_hashes.len() * 2 > w.strs.len() {
+        let size = w.strs.len() * 2
+        w.strs = Vec.filled(size, 0u32)
+        for k in 1..w.str_hashes.len() {
+            let at = w.str_hashes[k].to_u64() & (size - 1)
+            while w.strs[at] != 0 { at = (at + 1) & (size - 1) }
+            w.strs[at] = k.to_u32()
+        }
+    }
+    id
+}
+
+/// The id of a string, or 0 when this file doesn't have it.
+pub fn Writer.find_str(w: Writer, hash: u32, text: [u8]) -> u32 {
+    let mask = w.strs.len() - 1
+    let i = hash.to_u64() & mask
+    loop {
+        let id = w.strs[i]
+        if id == 0 { return 0 }
+        if w.str_hashes[id.to_u64()] == hash && std.bytes.eq(w.view().str_of(id), text) { return id }
+        i = (i + 1) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn hash_words(words: [u32]) -> u32 {
+    let h: u64 = 0x9E37_79B9_7F4A_7C15
+    for x in words { h = ((h ^ x.to_u64()) * 0xFF51_AFD7_ED55_8CCD).rotate_left(29) }
+    (h ^ (h >> 32)).to_u32()
+}
+
+/// Stores a list of words and returns where it starts; 0 for an empty one.
+pub fn Writer.list(mut w: Writer, items: [u32]) -> u32 {
+    if items.len() == 0 { return 0 }
+    let n = items.len().to_u32()
+    let mask = w.lists.len() / 2 - 1
+    let i = hash_words(items).to_u64() & mask
+    loop {
+        let from = w.lists[i * 2]
+        if from == 0 { break }
+        if w.lists[i * 2 + 1] == n && w.same_words(from, items) { return from }
+        i = (i + 1) & mask
+    }
+    let at = w.reserve(WORDS, items.len() * 4)
+    for k in 0..items.len() { w.bytes.put_u32_le(at + k * 4, items[k]) }
+    let from = w.count(WORDS)
+    w.set_count(WORDS, from + n)
+    w.lists[i * 2] = from
+    w.lists[i * 2 + 1] = n
+    w.list_count += 1
+    if w.list_count * 4 > w.lists.len() { w.grow_lists() }
+    from
+}
+
+priv fn Writer.same_words(w: Writer, from: u32, items: [u32]) -> bool {
+    let f = w.view()
+    for k in 0..items.len() {
+        if f.word(from + k.to_u32()) != items[k] { return false }
+    }
+    true
+}
+
+priv fn Writer.grow_lists(mut w: Writer) {
+    let size = w.lists.len() * 2
+    let next: Vec<u32> = Vec.filled(size, 0u32)
+    let mask = size / 2 - 1
+    for k in 0..w.lists.len() / 2 {
+        let from = w.lists[k * 2]
+        if from == 0 { continue }
+        let n = w.lists[k * 2 + 1]
+        let words: Vec<u32> = []
+        for j in 0..n { words.push(w.view().word(from + j)) }
+        let i = hash_words(words).to_u64() & mask
+        while next[i * 2] != 0 { i = (i + 1) & mask }
+        next[i * 2] = from
+        next[i * 2 + 1] = n
+    }
+    w.lists = move next
+}
+
+/// Stores a telescope and returns where it starts.
+pub fn Writer.binders(mut w: Writer, items: [BinderRec]) -> u32 {
+    let words: Vec<u32> = Vec.with_capacity(items.len() * 3)
+    for b in items {
+        words.push(b.name)
+        words.push(b.kind)
+        words.push(b.vis | (b.role << 4))
+    }
+    w.list(words)
+}
+
+pub fn Writer.methods(mut w: Writer, items: [MethodRec]) -> u32 {
+    let words: Vec<u32> = Vec.with_capacity(items.len() * 3)
+    for m in items {
+        words.push(m.to)
+        words.push(m.default_kind)
+        words.push(m.default_)
+    }
+    w.list(words)
+}
+
+pub fn Writer.assocs(mut w: Writer, items: [AssocRec]) -> u32 {
+    let words: Vec<u32> = Vec.with_capacity(items.len() * 2)
+    for a in items {
+        words.push(a.to)
+        words.push(a.default_)
+    }
+    w.list(words)
+}
+
+// ---- Types ----
+
+/// The flags of a node as they pass to its parent: everything but how deep its Bounds reach.
+priv const PASS_UP: u32 = 13
+
+/// How many enclosing ForAlls a node's Bounds reach out of it, kept above the low flags.
+@inline
+pub fn TyNode.reach(n: TyNode) -> u32 { n.flags >> 4 }
+
+@inline
+priv fn with_reach(flags: u32, reach: u32) -> u32 {
+    (flags & PASS_UP) | (if reach != 0 { HAS_BOUND } else { 0 }) | (reach << 4)
+}
+
+priv fn Writer.node(mut w: Writer, tag: u32, flags: u32, a: u32, b: u32, c: u32) -> u32 {
+    let first = tag | (flags << 8)
+    let mask = w.types.len() - 1
+    let i = (mix(first ^ (c << 7), a) ^ mix(b, c)).to_u64() & mask
+    loop {
+        let id = w.types[i]
+        if id == 0 { break }
+        let n = w.view().ty(id)
+        if n.tag == tag && n.a == a && n.b == b && n.c == c && n.flags == flags { return id }
+        i = (i + 1) & mask
+    }
+    let id = w.append(TYPES, [first, a, b, c])
+    w.types[i] = id
+    if id.to_u64() * 2 > w.types.len() { w.grow_types() }
+    id
+}
+
+priv fn Writer.grow_types(mut w: Writer) {
+    let size = w.types.len() * 2
+    let next: Vec<u32> = Vec.filled(size, 0u32)
+    let mask = size - 1
+    for id in 1..w.count(TYPES) {
+        let n = w.view().ty(id)
+        let i = (mix((n.tag | (n.flags << 8)) ^ (n.c << 7), n.a) ^ mix(n.b, n.c)).to_u64() & mask
+        while next[i] != 0 { i = (i + 1) & mask }
+        next[i] = id
+    }
+    w.types = move next
+}
+
+/// `to` applied to `args`. `reducible` says that `to` is a synonym or type family.
+pub fn Writer.ty_con(mut w: Writer, to: u32, args: [u32], reducible: bool) -> u32 {
+    let flags: u32 = if reducible { HAS_REDUCIBLE } else { 0 }
+    let reach: u32 = 0
+    for a in args {
+        let n = w.view().ty(a)
+        flags = flags | n.flags
+        reach = std.num.max(reach, n.reach())
+    }
+    let list = w.list(args)
+    w.node(TY_CON, with_reach(flags, reach), to, list, args.len().to_u32())
+}
+
+priv fn Writer.pair(mut w: Writer, tag: u32, extra: u32, a: u32, b: u32, c: u32) -> u32 {
+    let x = w.view().ty(a)
+    let y = w.view().ty(b)
+    let flags = x.flags | y.flags | extra
+    let reach = std.num.max(x.reach(), y.reach())
+    if c != 0 {
+        let z = w.view().ty(c)
+        flags = flags | z.flags
+        reach = std.num.max(reach, z.reach())
+    }
+    w.node(tag, with_reach(flags, reach), a, b, c)
+}
+
+pub fn Writer.ty_app(mut w: Writer, fun: u32, arg: u32) -> u32 { w.pair(TY_APP, 0, fun, arg, 0) }
+
+/// `mult` is 0 for an ordinary arrow.
+pub fn Writer.ty_fun(mut w: Writer, arg: u32, res: u32, mult: u32) -> u32 { w.pair(TY_FUN, 0, arg, res, mult) }
+
+pub fn Writer.ty_qual(mut w: Writer, pred: u32, body: u32) -> u32 { w.pair(TY_QUAL, HAS_FORALL, pred, body, 0) }
+
+pub fn Writer.ty_forall(mut w: Writer, binders: [BinderRec], body: u32) -> u32 {
+    let n = w.view().ty(body)
+    let flags = n.flags | HAS_FORALL
+    let reach = n.reach()
+    for b in binders {
+        let k = w.view().ty(b.kind)
+        flags = flags | k.flags
+        reach = std.num.max(reach, k.reach())
+    }
+    let list = w.binders(binders)
+    w.node(TY_FORALL, with_reach(flags, if reach > 0 { reach - 1 } else { 0 }), list, binders.len().to_u32(), body)
+}
+
+pub fn Writer.ty_param(mut w: Writer, i: u32) -> u32 { w.node(TY_PARAM, HAS_PARAM, i, 0, 0) }
+
+pub fn Writer.ty_bound(mut w: Writer, depth: u32, i: u32) -> u32 {
+    w.node(TY_BOUND, with_reach(0, depth + 1), depth, i, 0)
+}
+
+pub fn Writer.ty_num(mut w: Writer, value: u64) -> u32 {
+    w.node(TY_NUM, 0, value.to_u32(), (value >> 32).to_u32(), 0)
+}
+
+/// A type-level string: `text` is a string id.
+pub fn Writer.ty_str(mut w: Writer, text: u32) -> u32 { w.node(TY_STR, 0, text, 0, 0) }
+
+pub fn Writer.ty_char(mut w: Writer, code: u32) -> u32 { w.node(TY_CHAR, 0, code, 0, 0) }
+
+// ---- Records ----
+// `add_x` returns the new record's index; `set_x` overwrites one, so an entity can be named
+// before what it stands for is known.
+
+priv fn ent_words(e: Ent) -> [u32; 8] {
+    [e.name, e.kind | (e.ns << 8) | (e.flags << 16), e.module_, e.detail, e.parent, e.fixity, e.warning, e.symbol]
+}
+
+pub fn Writer.add_ent(mut w: Writer, e: Ent) -> u32 { w.append(ENTS, ent_words(e)) }
+
+pub fn Writer.set_ent(mut w: Writer, i: u32, e: Ent) { w.replace(ENTS, i, ent_words(e)) }
+
+priv fn unit_words(u: UnitRec) -> [u32; 6] { [u.id, u.name, u.version, u.modules, u.module_count, u.wired] }
+
+pub fn Writer.add_unit(mut w: Writer, u: UnitRec) -> u32 { w.append(UNITS, unit_words(u)) }
+
+priv fn module_words(m: ModuleRec) -> [u32; 12] {
+    [m.name, m.unit, m.prefix, m.flags, m.exports, m.export_count, m.orphans, m.orphan_count, m.warning, 0, m.slots, m.slot_mask]
+}
+
+pub fn Writer.add_module(mut w: Writer, m: ModuleRec) -> u32 { w.append(MODULES, module_words(m)) }
+
+pub fn Writer.set_module(mut w: Writer, i: u32, m: ModuleRec) { w.replace(MODULES, i, module_words(m)) }
+
+pub fn Writer.add_export(mut w: Writer, e: ExportRec) -> u32 { w.append(EXPORTS, [e.name, e.to, e.parent, e.ns]) }
+
+priv fn id_words(r: IdRec) -> [u32; 9] {
+    [r.to, r.binders, r.binder_count, r.ty, r.flavour, r.data, r.arity, r.reps, r.rep]
+}
+
+pub fn Writer.add_id(mut w: Writer, r: IdRec) -> u32 { w.append(IDS, id_words(r)) }
+
+pub fn Writer.set_id(mut w: Writer, i: u32, r: IdRec) { w.replace(IDS, i, id_words(r)) }
+
+priv fn tycon_words(r: TyconRec) -> [u32; 16] {
+    [r.to, r.flavour, r.binders, r.binder_count, r.arity, r.kind, r.cons, r.con_count, r.rhs, r.flags, r.rep, r.class_, r.parent, r.args, r.arg_count, r.equations]
+}
+
+pub fn Writer.add_tycon(mut w: Writer, r: TyconRec) -> u32 { w.append(TYCONS, tycon_words(r)) }
+
+pub fn Writer.set_tycon(mut w: Writer, i: u32, r: TyconRec) { w.replace(TYCONS, i, tycon_words(r)) }
+
+priv fn datacon_words(r: DataconRec) -> [u32; 20] {
+    [
+        r.to, r.tycon, r.tag, r.binders, r.universals, r.existentials, r.equalities, r.equality_count,
+        r.context, r.context_count, r.fields, r.field_count, r.labels, r.strict, r.reps, r.rep_count,
+        r.rebuild, r.user_binders, r.user_binder_count, r.user_ty,
+    ]
+}
+
+pub fn Writer.add_datacon(mut w: Writer, r: DataconRec) -> u32 { w.append(DATACONS, datacon_words(r)) }
+
+pub fn Writer.set_datacon(mut w: Writer, i: u32, r: DataconRec) { w.replace(DATACONS, i, datacon_words(r)) }
+
+priv fn class_words(r: ClassRec) -> [u32; 13] {
+    [r.to, r.supers, r.super_count, r.methods, r.method_count, r.fundeps, r.fundep_count, r.assocs, r.assoc_count, r.dict, r.minimal, r.minimal_len, r.flags]
+}
+
+pub fn Writer.add_class(mut w: Writer, r: ClassRec) -> u32 { w.append(CLASSES, class_words(r)) }
+
+pub fn Writer.set_class(mut w: Writer, i: u32, r: ClassRec) { w.replace(CLASSES, i, class_words(r)) }
+
+priv fn inst_words(r: InstRec) -> [u32; 12] {
+    let mode = r.overlap | (if r.orphan { 16 } else { 0 })
+    [r.class_, r.dfun, r.binders, r.binder_count, r.head, r.head_count, r.context, r.context_count, mode, r.module_, r.kinds, r.kind_count]
+}
+
+/// Adds an instance. In a module being compiled use `World.add_inst`, which also files it for
+/// lookup.
+pub fn Writer.add_inst(mut w: Writer, r: InstRec) -> u32 { w.append(INSTS, inst_words(r)) }
+
+pub fn Writer.set_inst(mut w: Writer, i: u32, r: InstRec) { w.replace(INSTS, i, inst_words(r)) }
+
+priv fn fam_inst_words(r: FamInstRec) -> [u32; 11] {
+    [r.family, r.binders, r.binder_count, r.lhs, r.lhs_count, r.rhs, r.kinds, r.kind_count, r.flags, r.module_, r.apart]
+}
+
+/// Adds a type family equation. In a module being compiled use `World.add_fam_inst`.
+pub fn Writer.add_fam_inst(mut w: Writer, r: FamInstRec) -> u32 { w.append(FAM_INSTS, fam_inst_words(r)) }
+
+pub fn Writer.set_fam_inst(mut w: Writer, i: u32, r: FamInstRec) { w.replace(FAM_INSTS, i, fam_inst_words(r)) }
+
+priv fn patsyn_words(r: PatSynRec) -> [u32; 15] {
+    [r.to, r.binders, r.universals, r.existentials, r.required, r.required_count, r.provided, r.provided_count, r.args, r.arg_count, r.result, r.labels, r.matcher, r.builder, r.flags]
+}
+
+pub fn Writer.add_patsyn(mut w: Writer, r: PatSynRec) -> u32 { w.append(PATSYNS, patsyn_words(r)) }
+
+pub fn Writer.set_patsyn(mut w: Writer, i: u32, r: PatSynRec) { w.replace(PATSYNS, i, patsyn_words(r)) }
+
+pub fn Writer.add_complete(mut w: Writer, r: CompleteRec) -> u32 { w.append(COMPLETES, [r.cons, r.con_count, r.tycon]) }
+
+/// The finished file: no spare room, and with its lookup tables.
+pub fn Writer.finish(w: Writer) -> Vec<u8> { build_index(w.view(), false) }

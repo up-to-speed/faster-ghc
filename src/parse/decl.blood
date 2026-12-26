@@ -1,0 +1,663 @@
+/// Declarations: at top level, in `let` and `where`, and inside classes and instances.
+namespace fhc.parse
+
+/// Where a declaration stands, which decides what may appear.
+@derive(Copy, Eq)
+priv enum Place { Top, Local, InClass, InInstance }
+
+/// A block of local declarations, after `let` or `where`.
+priv fn decl_block(mut p: Parser) -> fhc.ast.List { decls(mut p, .Local) }
+
+/// The block after `[d|`: top-level declarations.
+priv fn top_block(mut p: Parser) -> fhc.ast.List { decls(mut p, .Top) }
+
+/// The equation read last, while further equations may still join it.
+@derive(Copy)
+priv struct Run {
+    /// The function's name id, or 0 when nothing is open.
+    sym: u32 = 0
+    decl: u32 = 0
+    /// Where its matches start in `Parser.runs`.
+    from: u64 = 0
+}
+
+/// A block of declarations.
+priv fn decls(mut p: Parser, place: Place) -> fhc.ast.List {
+    let block = open_block(mut p, false)
+    let base = mark(p)
+    let run = Run { from: p.runs.len() }
+    let first = true
+    while block_next(mut p, block, first) {
+        first = false
+        if !starts_decl(p) {
+            block_stop(mut p, block)
+            break
+        }
+        next_decl(mut p, place, mut run)
+    }
+    close_run(mut p, mut run)
+    list_since(mut p, base)
+}
+
+/// False for the tokens that end an implicit block when they turn up in place of a declaration.
+@inline
+priv fn starts_decl(p: Parser) -> bool {
+    !(p.kind is .RParen | .RBracket | .RBrace | .RUnboxed | .Comma | .Then | .Else | .Of | .In | .Where | .CloseQuote | .CloseTQuote | .Bar | .Equal | .RArrow | .DArrow | .DotDot | .DColon | .Eof | .VarSym | .ConSym | .Colon | .Backquote) || is_minus(p)
+}
+
+/// Reads one declaration into the list under construction, adding an equation to the function
+/// before it when the names agree.
+priv fn next_decl(mut p: Parser, place: Place, mut run: Run) {
+    let id = declaration(mut p, place)
+    if id == 0 { return close_run(mut p, mut run) }
+    if p.ast.decls[id.to_u64()] is .Fun { name, matches } {
+        let m = p.ast.lists[matches.from.to_u64()]
+        if run.sym == name.sym && run.sym != 0 {
+            p.runs.push(m)
+            // The equation's own `Decl` and one-element list came last: take them back.
+            p.ast.decl_spans[run.decl.to_u64()].end = p.ast.decl_spans[id.to_u64()].end
+            p.ast.decls.truncate(id.to_u64())
+            p.ast.decl_spans.truncate(id.to_u64())
+            p.ast.lists.truncate(matches.from.to_u64())
+            return
+        }
+        close_run(mut p, mut run)
+        // GHC gathers equations only when the first has arguments.
+        if p.ast.matches[m.to_u64()].pats.len > 0 {
+            run.sym = name.sym
+            run.decl = id
+            p.runs.push(m)
+        }
+    } else {
+        close_run(mut p, mut run)
+    }
+    keep(mut p, id)
+}
+
+/// Gives a function with several equations its list of matches.
+priv fn close_run(mut p: Parser, mut run: Run) {
+    let n = p.runs.len()
+    if n > run.from + 1 {
+        let at = p.ast.lists.len().to_u32()
+        for i in run.from..n { p.ast.lists.push(p.runs[i]) }
+        if p.ast.decls[run.decl.to_u64()] is .Fun { name, .. } {
+            p.ast.decls[run.decl.to_u64()] = .Fun { name, matches: fhc.ast.List { from: at, len: (n - run.from).to_u32() } }
+        }
+    }
+    p.runs.truncate(run.from)
+    run.sym = 0
+}
+
+/// One declaration; 0 for a pragma that the tree leaves out (`RULES`, `ANN`, `SPECIALISE instance`). Like any
+/// declaration, it stands between the equations around it.
+priv fn declaration(mut p: Parser, place: Place) -> u32 {
+    let from = start(p)
+    match p.kind {
+        .VarId => {
+            let w = word(p)
+            if w == fhc.lex.N_PATTERN && p.on.pattern_synonyms && !(ahead(p, 1) is .Equal | .DColon | .Comma) { return pattern_synonym(mut p, from) }
+            equation(mut p, place, from)
+        }
+        .Infix | .Infixl | .Infixr => fixity(mut p, from)
+        .Data | .Newtype => {
+            if place is .Local { syntax_error(mut p) }
+            data_decl(mut p, place, from)
+        }
+        .Type => {
+            if place is .Local { syntax_error(mut p) }
+            type_decl(mut p, place, from)
+        }
+        .Class if place is .Top => class_decl(mut p, from)
+        .Instance if place is .Top => instance_decl(mut p, from)
+        .Deriving if place is .Top => deriving_decl(mut p, from)
+        .Foreign if place is .Top => foreign_decl(mut p, from)
+        .Default => {
+            if place is .InClass {
+                advance(mut p)
+                let names = binding_names(mut p)
+                expect(mut p, .DColon)
+                let ty = type_(mut p)
+                return add_decl(mut p, .DefaultSig { names, ty }, from)
+            }
+            if !(place is .Top) { syntax_error(mut p) }
+            advance(mut p)
+            expect(mut p, .LParen)
+            let base = mark(p)
+            while !(p.kind is .RParen | .Eof) {
+                let ty = type_kinded(mut p)
+                keep(mut p, ty)
+                if !eat(mut p, .Comma) { break }
+            }
+            let types = list_since(mut p, base)
+            expect(mut p, .RParen)
+            add_decl(mut p, .Default { types }, from)
+        }
+        .PragmaMinimal | .PragmaComplete => pragma_decl(mut p, from)
+        .PragmaDeprecated | .PragmaWarning if place is .Top => pragma_decl(mut p, from)
+        .PragmaInline | .PragmaOpaque | .PragmaSpecialize | .PragmaScc => function_pragma(mut p, from)
+        .PragmaRules if place is .Top => {
+            advance(mut p)
+            0
+        }
+        .ImplicitParam => {
+            let sym = word(p)
+            advance(mut p)
+            expect(mut p, .Equal)
+            let arg = expr(mut p)
+            add_decl(mut p, .ImplicitParam { sym, arg }, from)
+        }
+        _ => equation(mut p, place, from)
+    }
+}
+
+// Equations, bindings and signatures
+
+/// `f :: t`, `f p q = e`, `p = e`, or at top level a bare splice.
+priv fn equation(mut p: Parser, place: Place, from: u32) -> u32 {
+    // Signatures and simple bindings start with a name.
+    let after: u64 = if p.kind is .VarId { 1 } else if paren_operator(p, 0) && ahead(p, 1) is .VarSym | .PrefixBang | .PrefixTilde | .PrefixMinus | .PrefixDollar | .PrefixDot | .PrefixPercent | .PrefixAt | .At | .TightDot { 3 } else { 0 }
+    if after > 0 && ahead(p, after) is .DColon | .Comma {
+        let names = binding_names(mut p)
+        expect(mut p, .DColon)
+        let ty = type_(mut p)
+        if names.len == 1 && p.kind is .Equal | .Bar { return signature_binding(mut p, names, ty, from) }
+        return add_decl(mut p, .Sig { names, ty }, from)
+    }
+    let before = spot(p)
+    if place is .Top && bare_splice(p) || !(place is .Top) && p.kind is .PrefixDollar | .PrefixDollarDollar {
+        let arg = operators(mut p)
+        if !(p.kind is .DColon | .Equal | .Bar) {
+            if place is .Top && !p.on.template_haskell {
+                complain_later(mut p, 25277, from, p.end, "Parse error: module header, import declaration\nor top-level declaration expected.")
+            }
+            return add_decl(mut p, .Splice { arg }, from)
+        }
+        go_back(mut p, before)
+    }
+    let base = mark(p)
+    let left = left_side(mut p, from)
+    let pat = left.pat
+    if pat != 0 && eat(mut p, .DColon) {
+        let ty = type_(mut p)
+        pat = add_pat(mut p, .Sig { arg: pat, ty }, from)
+    }
+    if !(p.kind is .Equal | .Bar) { return odd_equation(mut p, before) }
+    if pat == 0 {
+        let pats = list_since(mut p, base)
+        return function(mut p, left.name, pats, left.infix, from)
+    }
+    let rhs = right_side(mut p, .Equal)
+    add_decl(mut p, .PatBind { pat, rhs }, from)
+}
+
+/// `x :: t = e`, a binding with a signature in its pattern
+priv fn signature_binding(mut p: Parser, names: fhc.ast.List, ty: u32, from: u32) -> u32 {
+    let id = p.ast.lists[names.from.to_u64()].to_u64()
+    let name = p.ast.names[id]
+    let at = p.ast.name_spans[id]
+    let var = add_pat(mut p, .Var { name }, from)
+    p.ast.pat_spans[var.to_u64()] = at
+    let pat = add_pat(mut p, .Sig { arg: var, ty }, from)
+    let rhs = right_side(mut p, .Equal)
+    add_decl(mut p, .PatBind { pat, rhs }, from)
+}
+
+/// `f, g, (+)`
+priv fn binding_names(mut p: Parser) -> fhc.ast.List {
+    let base = mark(p)
+    loop {
+        let from = start(p)
+        let name: fhc.ast.Name = if p.kind is .VarId { take_name(mut p) } else if paren_operator(p, 0) { take_paren_operator(mut p) } else {
+            syntax_error(mut p)
+            fhc.ast.Name {}
+        }
+        let id = add_name(mut p, name, from)
+        keep(mut p, id)
+        if !eat(mut p, .Comma) { break }
+    }
+    list_since(mut p, base)
+}
+
+/// Whether the top-level declaration here is an expression to splice rather than an equation:
+/// no `=` or `|` comes before it ends.
+priv fn bare_splice(p: Parser) -> bool {
+    let i = p.at
+    loop {
+        let t = p.toks[i]
+        if i != p.at && t.col <= p.indent && (t.flags & fhc.lex.FIRST_ON_LINE) != 0 { return true }
+        match t.kind {
+            .Equal | .Bar => return false
+            // Only an expression can hold these outside brackets.
+            .Backslash | .Let | .If | .Case | .Do | .Mdo | .Eof | .Semi | .CloseQuote => return true
+            .LParen | .LBracket | .LUnboxed | .LBrace | .QuoteExp | .QuoteTExp | .QuotePat | .QuoteDec | .QuoteType => {
+                if t.name == 0 { return false }
+                i = t.name.to_u64() + 1
+            }
+            _ => i += 1
+        }
+    }
+    false
+}
+
+/// What the left side of an equation defines: the function `name`, or with an empty name what `pat` binds.
+@derive(Copy)
+priv struct Left { name: fhc.ast.Name = fhc.ast.Name {}, infix: bool = false, pat: u32 = 0 }
+
+/// Reads the left side of an equation. The patterns of a function's arguments stay in `Parser.work`.
+///
+/// `a op b` defines `op` when that is a variable. The last such operator is the one defined;
+/// constructor operators around it belong to its argument patterns.
+priv fn left_side(mut p: Parser, from: u32) -> Left {
+    let base = mark(p)
+    // A name, possibly with arguments: `f p q`
+    if p.kind is .VarId | .QVarId && !(ahead(p, 1) is .At) || paren_operator(p, 0) && !(ahead(p, 1) is .ConSym | .QConSym | .Colon) {
+        let name = if p.kind is .LParen { take_paren_operator(mut p) } else { binding_name(mut p) }
+        argument_patterns(mut p)
+        if p.work.len() > base || !(at_operator(p) || p.kind is .PrefixBang | .PrefixTilde | .PrefixDollar | .PrefixDollarDollar | .PrefixDot | .PrefixAt) { return Left { name } }
+        let left = add_pat(mut p, .Var { name }, from)
+        return infix_side(mut p, left, from)
+    }
+    if p.kind is .LParen && function_in_parens(p) {
+        advance(mut p)
+        let left = left_side(mut p, start(p))
+        if left.name.sym == 0 { syntax_error(mut p) }
+        expect(mut p, .RParen)
+        argument_patterns(mut p)
+        return left
+    }
+    let left = applied_pattern(mut p)
+    infix_side(mut p, left, from)
+}
+
+/// Whether the parentheses here hold a function's left side, `(f x) y = ..` or `(x + y) z = ..`:
+/// arguments follow them, which no pattern in parentheses can take.
+priv fn function_in_parens(p: Parser) -> bool {
+    let close = p.toks[p.at].name.to_u64()
+    if close == 0 || close + 1 >= p.toks.len() { return false }
+    p.toks[close + 1].kind is .VarId | .ConId | .QConId | .Underscore | .LParen | .LBracket | .PrefixBang | .PrefixTilde | .Integer | .Rational | .Char | .String | .PrimInteger | .PrimChar | .PrimString
+}
+
+@inline
+priv fn argument_patterns(mut p: Parser) {
+    while starts_pattern(p) {
+        let arg = pattern_atom(mut p)
+        keep(mut p, arg)
+    }
+}
+
+/// The rest of a left side whose first operand is `left`. It's split at the last operator that isn't a constructor;
+/// without one, the whole is a pattern.
+priv fn infix_side(mut p: Parser, left: u32, from: u32) -> Left {
+    let op = fhc.ast.Name {}
+    let base = mark(p)
+    keep(mut p, left)
+    let at = from
+    let whole: u32 = 0
+    loop {
+        if at_con_operator(p) {
+            let con = con_operator(mut p)
+            keep(mut p, con)
+            let next = applied_pattern(mut p)
+            keep(mut p, next)
+            continue
+        }
+        // `x ! y` and friends, however they are spaced
+        let symbol = p.kind is .VarSym | .QVarSym | .PrefixBang | .PrefixTilde | .PrefixDollar | .PrefixDollarDollar | .PrefixDot | .TightDot | .PrefixAt | .PrefixPercent | .PrefixMinus
+        if !symbol && !(p.kind is .Backquote && ahead(p, 1) is .VarId | .QVarId) { break }
+        whole = finish_patterns(mut p, base, at)
+        if eat(mut p, .Backquote) {
+            op = binding_name(mut p)
+            expect(mut p, .Backquote)
+        } else {
+            op = binding_name(mut p)
+        }
+        at = start(p)
+        let next = applied_pattern(mut p)
+        keep(mut p, next)
+    }
+    let last = finish_patterns(mut p, base, at)
+    if op.sym == 0 { return Left { pat: last } }
+    keep(mut p, whole)
+    keep(mut p, last)
+    Left { name: op, infix: true }
+}
+
+/// One pattern from the operands and operators kept since `base`.
+priv fn finish_patterns(mut p: Parser, base: u64, from: u32) -> u32 {
+    if p.work.len() == base + 1 {
+        let only = p.work[base]
+        p.work.truncate(base)
+        return only
+    }
+    let items = list_since(mut p, base)
+    add_pat(mut p, .Infix { items }, from)
+}
+
+/// An equation from its `=` or guards on.
+priv fn function(mut p: Parser, name: fhc.ast.Name, pats: fhc.ast.List, infix: bool, from: u32) -> u32 {
+    let rhs = right_side(mut p, .Equal)
+    let m = add_match(mut p, pats, rhs, infix, from)
+    // `next_decl` relies on this list and the declaration being the last things added.
+    let base = mark(p)
+    keep(mut p, m)
+    let matches = list_since(mut p, base)
+    add_decl(mut p, .Fun { name, matches }, from)
+}
+
+/// `infixl 6 +, `op``
+priv fn fixity(mut p: Parser, from: u32) -> u32 {
+    let assoc: fhc.ast.Assoc = match p.kind {
+        .Infixl => .Left
+        .Infixr => .Right
+        _ => .None
+    }
+    advance(mut p)
+    let prec: u32 = 9
+    if p.kind is .Integer {
+        let t = tok(p)
+        prec = 10
+        // `GHC.Types` gives the arrow -1.
+        if ahead(p, 1) is .RArrow { prec = 0 }
+        else if integer(p.src, t.start.to_u64(), t.end.to_u64()) is .Some(.Int(v)) && v < 10 { prec = v.to_u32() }
+        if prec > 9 {
+            let text = "Precedence out of range: ${token_text(p)}"
+            error_at(mut p, 25078, t.start, t.end, text)
+        }
+        advance(mut p)
+    }
+    let base = mark(p)
+    loop {
+        let at = start(p)
+        let name = fhc.ast.Name {}
+        if eat(mut p, .Backquote) {
+            if !(p.kind is .VarId | .ConId) { syntax_error(mut p) }
+            name = take_name(mut p)
+            expect(mut p, .Backquote)
+        } else if symbol_token(p.kind) {
+            name = take_name(mut p)
+        } else if p.kind is .RArrow {
+            advance(mut p)
+            name = plain(fhc.lex.N_ARROW)
+        } else {
+            syntax_error(mut p)
+        }
+        let id = add_name(mut p, name, at)
+        keep(mut p, id)
+        if !eat(mut p, .Comma) { break }
+    }
+    let names = list_since(mut p, base)
+    add_decl(mut p, .Fixity { assoc, prec, names }, from)
+}
+
+// Pragmas that are declarations
+
+/// `{-# INLINE [2] f #-}`, `{-# SPECIALISE f :: t, u #-}`, `{-# SCC f "name" #-}`
+priv fn function_pragma(mut p: Parser, from: u32) -> u32 {
+    let kind = p.kind
+    let pragma = word(p)
+    advance(mut p)
+    if kind is .PragmaSpecialize && eat(mut p, .Instance) {
+        let _ = type_(mut p)
+        expect(mut p, .PragmaClose)
+        return 0
+    }
+    if kind is .PragmaInline | .PragmaSpecialize && eat(mut p, .LBracket) {
+        if p.kind is .PrefixTilde || is_symbol(p, fhc.lex.N_TILDE) { advance(mut p) }
+        expect(mut p, .Integer)
+        expect(mut p, .RBracket)
+    }
+    if !(kind is .PragmaInline) && (p.kind is .ConId | .QConId || p.kind is .LParen && ahead(p, 1) is .ConSym | .QConSym | .Colon) { syntax_error(mut p) }
+    let name = any_name(mut p)
+    if kind is .PragmaSpecialize {
+        expect(mut p, .DColon)
+        loop {
+            let _ = type_(mut p)
+            if !eat(mut p, .Comma) { break }
+        }
+    }
+    if kind is .PragmaScc && p.kind is .String { advance(mut p) }
+    expect(mut p, .PragmaClose)
+    add_decl(mut p, .Pragma { pragma, name }, from)
+}
+
+priv fn pragma_decl(mut p: Parser, from: u32) -> u32 {
+    let kind = p.kind
+    advance(mut p)
+    if kind is .PragmaMinimal {
+        if !(p.kind is .PragmaClose) { formula(mut p) }
+        expect(mut p, .PragmaClose)
+        return add_decl(mut p, .Minimal, from)
+    }
+    if kind is .PragmaComplete {
+        let names = con_names(mut p)
+        let ty = fhc.ast.Name {}
+        if eat(mut p, .DColon) { ty = type_name(mut p) }
+        expect(mut p, .PragmaClose)
+        return add_decl(mut p, .Complete { names, ty }, from)
+    }
+    // `DEPRECATED f, T "why"; g ["a", "b"]`: the first group is the declaration, and more groups
+    // become declarations of their own.
+    let id: u32 = 0
+    loop {
+        while p.kind is .Semi | .VSemi { semicolon(mut p) }
+        if p.kind is .PragmaClose | .Eof { break }
+        if id != 0 { keep(mut p, id) }
+        let group = start(p)
+        warning_category(mut p)
+        let base = mark(p)
+        loop {
+            let at = start(p)
+            let name = any_name(mut p)
+            let n = add_name(mut p, name, at)
+            keep(mut p, n)
+            if !eat(mut p, .Comma) { break }
+        }
+        let names = list_since(mut p, base)
+        let message = strings(mut p)
+        id = add_decl(mut p, .Deprecated { names, message }, group)
+    }
+    expect(mut p, .PragmaClose)
+    id
+}
+
+/// The methods that a class needs: `(==) | (/=), (a, b | c)`
+priv fn formula(mut p: Parser) {
+    loop {
+        if p.kind is .LParen && !paren_operator(p, 0) {
+            advance(mut p)
+            formula(mut p)
+            expect(mut p, .RParen)
+        } else {
+            let _ = any_name(mut p)
+        }
+        if !(eat(mut p, .Comma) || eat(mut p, .Bar)) { break }
+    }
+}
+
+/// `in "x-partial"`, after `WARNING`
+priv fn warning_category(mut p: Parser) {
+    if eat(mut p, .In) { expect(mut p, .String) }
+}
+
+/// A warning for a module or an export: `{-# DEPRECATED "why" #-}`
+priv fn whole_warning(mut p: Parser) {
+    if !(p.kind is .PragmaDeprecated | .PragmaWarning) { return }
+    advance(mut p)
+    warning_category(mut p)
+    let _ = strings(mut p)
+    expect(mut p, .PragmaClose)
+}
+
+/// `"text"` or `["line", "line"]`, as one literal with the lines joined.
+priv fn strings(mut p: Parser) -> u32 {
+    if p.kind is .String { return literal(mut p) }
+    expect(mut p, .LBracket)
+    let at = p.ast.text.len()
+    let text: Vec<u8> = []
+    while p.kind is .String {
+        let t = tok(p)
+        if text.len() > 0 { text.push('\n') }
+        unescape(p.src, t.start.to_u64() + 1, t.end.to_u64() - 1, false, mut text)
+        advance(mut p)
+        if !eat(mut p, .Comma) { break }
+    }
+    expect(mut p, .RBracket)
+    p.ast.text.push_bytes(text)
+    let id = p.ast.lits.len().to_u32()
+    p.ast.lits.push(.Str { from: at.to_u32(), len: text.len().to_u32() })
+    id
+}
+
+/// A variable, constructor or operator in parentheses.
+priv fn any_name(mut p: Parser) -> fhc.ast.Name {
+    if p.kind is .VarId | .ConId | .QVarId | .QConId { return take_name(mut p) }
+    if paren_operator(p, 0) { return take_paren_operator(mut p) }
+    syntax_error(mut p)
+    fhc.ast.Name {}
+}
+
+/// `A, (:+), B`
+priv fn con_names(mut p: Parser) -> fhc.ast.List {
+    let base = mark(p)
+    loop {
+        let from = start(p)
+        let name = con_head(mut p)
+        if name.sym == 0 { syntax_error(mut p) }
+        let id = add_name(mut p, name, from)
+        keep(mut p, id)
+        if !eat(mut p, .Comma) { break }
+    }
+    list_since(mut p, base)
+}
+
+// Pattern synonyms
+
+priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
+    advance(mut p)
+    let base = mark(p)
+    let name = fhc.ast.Name {}
+    let args = fhc.ast.List {}
+    let infix = false
+    let is_record = false
+    if p.kind is .VarId {
+        // `x :> y`
+        infix = true
+        let left_at = start(p)
+        let left = take_name(mut p)
+        let l = add_name(mut p, left, left_at)
+        if eat(mut p, .Backquote) {
+            name = take_name(mut p)
+            expect(mut p, .Backquote)
+        } else if p.kind is .ConSym | .Colon {
+            name = take_name(mut p)
+        } else {
+            syntax_error(mut p)
+        }
+        let right_at = start(p)
+        let right = type_variable(mut p)
+        let r = add_name(mut p, right, right_at)
+        keep(mut p, l)
+        keep(mut p, r)
+        args = list_since(mut p, base)
+    } else {
+        let at = start(p)
+        name = con_head(mut p)
+        if name.sym == 0 { syntax_error(mut p) }
+        if p.kind is .DColon | .Comma {
+            let id = add_name(mut p, name, at)
+            keep(mut p, id)
+            while eat(mut p, .Comma) {
+                let next_at = start(p)
+                let next = con_head(mut p)
+                if next.sym == 0 { syntax_error(mut p) }
+                let n = add_name(mut p, next, next_at)
+                keep(mut p, n)
+            }
+            let names = list_since(mut p, base)
+            expect(mut p, .DColon)
+            let ty = type_(mut p)
+            return add_decl(mut p, .PatSynSig { names, ty }, from)
+        }
+        if p.kind is .LBrace {
+            is_record = true
+            push_block(mut p, 0, false)
+            advance(mut p)
+            while !(p.kind is .RBrace) {
+                let field_at = start(p)
+                let field = field_name(mut p)
+                let id = add_name(mut p, field, field_at)
+                keep(mut p, id)
+                if !eat(mut p, .Comma) { break }
+            }
+            pop_block(mut p)
+            expect(mut p, .RBrace)
+        } else {
+            while p.kind is .VarId {
+                let arg_at = start(p)
+                let arg = take_name(mut p)
+                let id = add_name(mut p, arg, arg_at)
+                keep(mut p, id)
+            }
+        }
+        args = list_since(mut p, base)
+    }
+    let dir: fhc.ast.PatSynDir = .One
+    let matches = fhc.ast.List {}
+    let pat: u32 = 0
+    if eat(mut p, .Equal) {
+        dir = .Both
+        pat = pattern_synonym_body(mut p)
+    } else {
+        expect(mut p, .LArrow)
+        pat = pattern_synonym_body(mut p)
+        if eat(mut p, .Where) {
+            dir = .Explicit
+            matches = builder_equations(mut p, name)
+        }
+    }
+    let id = p.ast.patsyns.len().to_u32()
+    p.ast.patsyns.push(fhc.ast.PatSynDecl { name, args, is_record, infix, dir, pat, matches })
+    add_decl(mut p, .PatSyn { patsyn: id }, from)
+}
+
+/// GHC reads the right side as an expression, so a view pattern needs no parentheses there.
+priv fn pattern_synonym_body(mut p: Parser) -> u32 { pattern(mut p) }
+
+/// The equations after `where`, which define the constructor `name` as a function.
+priv fn builder_equations(mut p: Parser, name: fhc.ast.Name) -> fhc.ast.List {
+    let block = open_block(mut p, false)
+    let base = mark(p)
+    let first = true
+    while block_next(mut p, block, first) {
+        first = false
+        if !starts_decl(p) {
+            block_stop(mut p, block)
+            break
+        }
+        let from = start(p)
+        let inner = mark(p)
+        let infix = false
+        let head = con_head(mut p)
+        if head.sym == name.sym {
+            while starts_pattern(p) {
+                let arg = pattern_atom(mut p)
+                keep(mut p, arg)
+            }
+        }
+        if head.sym != name.sym || p.work.len() == inner && at_con_operator(p) {
+            // `x :> y = ..`
+            infix = true
+            let left = if head.sym == 0 { applied_pattern(mut p) } else { con_arguments(mut p, head, from) }
+            keep(mut p, left)
+            if !at_con_operator(p) { syntax_error(mut p) }
+            let _ = con_operator(mut p)
+            let right = applied_pattern(mut p)
+            keep(mut p, right)
+        }
+        let pats = list_since(mut p, inner)
+        let rhs = right_side(mut p, .Equal)
+        let m = add_match(mut p, pats, rhs, infix, from)
+        keep(mut p, m)
+    }
+    list_since(mut p, base)
+}
