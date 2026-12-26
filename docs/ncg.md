@@ -15,8 +15,7 @@ let object = asm.finish()?
 ```
 
 `external_dynamic_refs` is GHC's `-fexternal-dynamic-refs`, which `-dynamic` turns on. `group` fails with `Refused` where
-GHC would stop as well, and in one case it doesn't: procedures with more than 262,142 instructions, whose jumps may not
-reach their targets (`makeFarBranches`). `finish` fails when an instruction doesn't exist. GHC's code generator can ask for
+GHC would stop as well. `finish` fails when an instruction doesn't exist. GHC's code generator can ask for
 such instructions; clang refuses them then.
 
 ## The steps
@@ -29,7 +28,7 @@ such instructions; clang refuses them then.
 | `liveness.blood` | finds each register's last use, orders the blocks | `Reg/Liveness.hs` |
 | `graph.blood` | strongly connected components in GHC's order | `Data/Graph/Directed.hs` |
 | `linear.blood` | assigns machine registers in one pass, spills, moves values at jumps | `Reg/Linear.hs` and below |
-| `layout.blood` | puts the blocks in their final order, drops jumps to the next block | `BlockLayout.hs` |
+| `layout.blood` | puts the blocks in their final order, drops jumps to the next block, helps branches over more than a megabyte (`makeFarBranches`) | `BlockLayout.hs`, `AArch64/CodeGen.hs` |
 | `emit.blood` | prints into the assembler | `AArch64/Ppr.hs` |
 
 Constant folding is shared with the Cmm passes: `fhc.exact.cmm.Group.fold` in `src/exact/cmm/opt.blood` (`GHC.Cmm.Opt`).
