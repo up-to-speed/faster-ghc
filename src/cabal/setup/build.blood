@@ -1,0 +1,108 @@
+// Builds a component once everything about it is known. Port of Distribution.Simple.Build and of
+// Distribution.Simple.Program.HcPkg (Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// Builds components that are configured, each after those it needs.
+pub fn build_all(builds: Vec<ComponentBuild>, p: Plan) needs { Programs } fails { StepFailed } {
+    if builds.is_empty() { return }
+    let first = builds[0]
+    first.voice.info("Component build order: ${std.text.join([component_title(b.component.kind, b.component.name) for b in builds], ", ")}")
+    first.make_internal_database()?
+    std.sys.Fs.remove(first.at("${first.out}/build-info.json")) catch { _ => () }
+    for b in builds { b.build(p)? }
+}
+
+/// Makes the database for the package's own libraries anew.
+fn ComponentBuild.make_internal_database(b: ComponentBuild) needs { Programs } fails { StepFailed } {
+    let database = b.at(b.internal_database())
+    std.sys.Fs.remove_tree(database) catch { _ => () }
+    b.make_database(database)?
+}
+
+fn io_failed(e: std.sys.IoError) -> StepFailed { StepFailed { text: "${e}" } }
+
+/// Makes an empty package database.
+pub fn ComponentBuild.make_database(b: ComponentBuild, path: str) needs { Programs } fails { StepFailed } {
+    let args: Vec<str> = ["init", path.clone()]
+    args.append_move(database_level(b.voice.say))
+    // Unlike other programs, this one isn't told to run in the package's directory.
+    let c = b.command(b.tool("ghc-pkg")?, args)
+    c.cwd = b.here.clone()
+    b.voice.run_ghc_pkg(c)?
+}
+
+/// How much ghc-pkg says.
+fn database_level(say: Say) -> Vec<str> { if say.level >= 3 { ["-v2"] } else if say.level == 0 { ["-v0"] } else { [] } }
+
+/// Refuses tests and benchmarks of types that cabal doesn't know.
+fn ComponentBuild.check_interface(b: ComponentBuild) fails { StepFailed } {
+    let .Unsupported { name, version } = b.component.interface else { return }
+    let shown = "${haskell_string(name)} (mkVersion ${version_digits(version)})"
+    if b.component.kind == .Test { fail StepFailed { code: 4106, text: "No support for building test suite type TestTypeUnknown $shown" } }
+    fail StepFailed { code: 5320, text: "No support for building benchmark type BenchmarkTypeUnknown $shown" }
+}
+
+fn ComponentBuild.build(b: ComponentBuild, p: Plan) needs { Programs } fails { StepFailed } {
+    b.check_interface()?
+    std.sys.Fs.make_dir_all(b.at(b.dir())) catch { e => fail io_failed(e) }
+    b.write_generated()?
+    b.preprocess(p)?
+    let made = b.made_sources()
+    if b.component.is_detailed() { return b.build_detailed(made)? }
+    b.announce("Building")
+    let full = b.with_made_sources(made).with_generated()?
+    std.sys.Fs.make_dir_all(b.at(b.object_dir())) catch { e => fail io_failed(e) }
+    full.build_from_sources()?
+    if b.whole && b.is_library() { full.register_in(b.internal_database(), full.registration(true, "inplace"))? }
+}
+
+/// Compiles and links a component whose sources are all there.
+fn ComponentBuild.build_from_sources(b: ComponentBuild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let inputs = b.inputs()?
+    b.compile_modules(inputs)?
+    b.compile_sources(inputs)?
+    b.link(inputs)?
+}
+
+/// The component with the C files that preprocessors made for it.
+fn ComponentBuild.with_made_sources(b: ComponentBuild, made: Vec<str>) -> ComponentBuild {
+    let out = b.clone()
+    if made.is_empty() { return out }
+    let kinds: Vec<Item> = if b.is_library() { [.AsmSources, .CmmSources, .CxxSources, .CSources] } else if b.component.kind == .ForeignLibrary { [] } else { [.CSources] }
+    for item in kinds {
+        let all = made.clone()
+        all.append_move(b.items(item))
+        drop_repeats(mut all)
+        out.component.build.items[item.at()] = all
+    }
+    out
+}
+
+/// Writes the modules and the header that cabal makes for each component, unless they are there with
+/// the same text.
+pub fn ComponentBuild.write_generated(b: ComponentBuild) needs { std.sys.Fs } fails { StepFailed } {
+    let dir = b.at(b.autogen_dir())
+    std.sys.Fs.make_dir_all(dir) catch { e => fail io_failed(e) }
+    let name = mangled(b.package.name)
+    let packages = [(b.package.name.clone(), b.package.version.clone())].to_vec()
+    let seen = Set.new<str>()
+    for i in b.includes { if seen.insert(i.unit.clone()) { packages.push((i.package.clone(), i.version.clone())) } }
+    let tools: Vec<(str, Version)> = []
+    for t in b.tools.all { if t.version is .Some(v) { tools.push((t.name.clone(), v.clone())) } }
+    write_if_new("$dir/Paths_$name.hs", paths_module(b.package, b.dirs, b.options.relocatable))?
+    write_if_new("$dir/PackageInfo_$name.hs", package_info_module(b.package))?
+    write_if_new("$dir/cabal_macros.h", macros_header(packages, tools, if b.is_library() { b.unit.clone() } else { "" }, b.unit, b.package.version))?
+}
+
+fn write_if_new(path: str, text: str) needs { std.sys.Fs } fails { StepFailed } { if !is_file(path) || text_of(path) != text { write_file(path, text)? } }
+
+/// Registers a library in a database. The package's own libraries can be there more than once.
+fn ComponentBuild.register_in(b: ComponentBuild, database: str, fields: Vec<ConfField>) needs { Programs } fails { StepFailed } {
+    write_file(b.at("$database/${b.unit}.conf"), conf_text(fields))?
+    let args: Vec<str> = ["recache", "--package-db=$database"]
+    args.append_move(database_level(b.voice.say))
+    let c = b.command(b.tool("ghc-pkg")?, args)
+    // For a session the program isn't told either to run in the package's directory.
+    if b.for_session { c.cwd = b.here.clone() }
+    b.voice.run_ghc_pkg(c)?
+}

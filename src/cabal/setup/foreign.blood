@@ -1,0 +1,294 @@
+// What the parts of a package that aren't Haskell need before it can be built: `./configure` is
+// run, the settings it found are read, and the C headers and libraries are tried out. Port of
+// Distribution.Simple.ConfigureScript, of the hooks for `build-type: Configure` in
+// Distribution.Simple and of checkForeignDeps in Distribution.Simple.Configure (Cabal 3.14.1.0),
+// and of parseHookedBuildInfo in Distribution.PackageDescription.Parsec (Cabal-syntax 3.14.1.0),
+// all BSD-3-Clause.
+namespace fhc.cabal
+
+/// Characters that make `./configure` fail in a directory with them in its name, and what they are
+/// called.
+const BAD_IN_PATHS: [(u8, str); 21] = [
+    (' ', "space"), ('\t', "tab"), ('\n', "newline"), (0, "null"), ('"', "double quote"), ('#', "hash"), ('$', "dollar sign"), ('&', "ampersand"),
+    ('\'', "single quote"), ('(', "left bracket"), (')', "right bracket"), ('*', "star"), (';', "semicolon"), ('<', "less-than sign"), ('=', "equals sign"),
+    ('>', "greater-than sign"), ('?', "question mark"), ('[', "left square bracket"), ('\\', "backslash"), ('`', "backtick"), ('|', "pipe"),
+]
+
+/// Runs the package's `./configure` in the build directory. `flags` are the package's flags.
+fn ComponentBuild.run_configure_script(b: ComponentBuild, flags: Vec<(str, bool)>, extra_path: Vec<str>, options: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let script = in_dir(real_path(b.source), "configure")
+    if !is_file(script) { fail StepFailed { code: 4567, text: "configure script not found at ${b.at("configure")}." } }
+    for (c, name) in BAD_IN_PATHS {
+        let there = false
+        for i in 0..script.len() { if script.byte(i) == c { there = true } }
+        if !there { continue }
+        let shown = if c >= ' ' { std.text.from_utf8_lossy([c]) } else { "" }
+        b.voice.warn("The path to the './configure' script, '$script', contains the character '$shown' ($name). This may cause the script to fail with an obscure error, or for building the package to fail later.")
+    }
+    let gcc = b.tool("gcc")?
+    let cc_flags = gcc.first.clone()
+    cc_flags.append_cloned(gcc.last)
+    let env = b.env.clone()
+    let old = variable(env, "CFLAGS")
+    set_variable(mut env, "CFLAGS", "${if old is .Some(o) { "$o " } else { "" }}${std.text.join(cc_flags, " ")}")
+    if !extra_path.is_empty() { set_variable(mut env, "PATH", "${std.text.join(extra_path, ":")}:${variable(env, "PATH") ?? ""}") }
+    for i in 0..flags.len() {
+        let name = flag_variable(flags[i].0)
+        let same: Vec<str> = ["'${f}'" for (f, _) in flags if flag_variable(f) == name]
+        if same[0] != "'${flags[i].0}'" { continue }
+        if same.len() > 1 { b.voice.warn("Flags ${std.text.join(same, ", ")} all map to the same environment variable '$name' causing a collision. The value first flag ${same[0]} will be used.") }
+        set_variable(mut env, name, if flags[i].1 { "1" } else { "0" })
+    }
+    set_variable(mut env, "CABAL_FLAGS", flags_text(flags))
+
+    let args: Vec<str> = [
+        script, "--with-compiler=ghc", "--prefix=${b.dirs.prefix}", "--bindir=${b.dirs.bin}", "--libdir=${b.dirs.lib}", "--libexecdir=${b.dirs.libexec}",
+        "--datadir=${b.dirs.data}", "--sysconfdir=${b.dirs.sysconf}",
+    ]
+    args.append_cloned(options)
+    args.push("CC=${gcc.path}")
+    let .Some(sh) = find_program("sh", [d.clone() for d in (variable(env, "PATH") ?? "").split(":")]) else {
+        fail StepFailed { code: 8011, text: "The package has a './configure' script. If you are on Windows, This requires a Unix compatibility toolchain such as MinGW+MSYS or Cygwin. If you are not on Windows, ensure that an 'sh' command is discoverable in your path." }
+    }
+    let there = b.clone()
+    there.env = env
+    there.source = b.at("${b.out}/build")
+    std.sys.Fs.make_dir_all(there.source) catch { e => fail io_failed(e) }
+    there.run(Tool { name: "sh", path: sh, version: .None, first: [], last: [] }, args)?
+}
+
+/// The value of a variable in a list of `NAME=VALUE`.
+fn variable(env: Vec<str>, name: str) -> Option<str> {
+    for e in env { if e.starts_with("$name=") { return .Some(e[name.len() + 1..e.len()].clone()) } }
+    .None
+}
+
+/// The variable that tells `./configure` about a flag.
+fn flag_variable(flag: str) -> str {
+    let out = "CABAL_FLAG_"
+    let i: u64 = 0
+    while i < flag.len() {
+        let d = std.text.decode_char(flag, i)
+        if is_alnum(d.c) { std.text.push_scalar(mut out, d.c) } else { out.push("_") }
+        i += d.len
+    }
+    out
+}
+
+// ---- Settings found by the script ----
+
+/// What a `.buildinfo` file says about the main library and about programs.
+pub struct MoreInfo { pub library: Option<BuildInfo> = .None, pub programs: Vec<(str, BuildInfo)> = [] }
+
+/// Reads a `.buildinfo` file. Fields after a line `executable: NAME` are for that program.
+fn parse_more_info(source: [u8]) -> MoreInfo fails { SyntaxError } {
+    let got = outline(std.bytes.of_str(std.text.from_utf8_lossy(source)))?
+    let p = Parser { spec: Spec.of(3, 14), warnings: [], common: [] }
+    let out = MoreInfo {}
+    let c = Component.new(.Library, "")
+    let nothing: Option<(str, Version)> = .None
+    let program = ""
+    let empty = true
+    for f in got.fields {
+        if f.is_section { continue }
+        if f.name == "executable" {
+            if program != "" { out.programs.push((program, c.build.clone())) } else if !empty { out.library = .Some(c.build.clone()) }
+            c = Component.new(.Library, "")
+            program = p.one_word(f)?
+            continue
+        }
+        empty = false
+        p.component_field(f, mut c, mut nothing, false)?
+    }
+    if program != "" { out.programs.push((program, c.build.clone())) } else if !empty { out.library = .Some(c.build.clone()) }
+    out
+}
+
+/// Reads the settings that `./configure` left in the build directory and adds them to the
+/// components.
+fn add_more_info(mut builds: Vec<ComponentBuild>) needs { std.sys.Fs, std.sys.Stdio } fails { StepFailed } {
+    let b = builds[0].clone()
+    let dir = "${b.out}/build"
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list(b.at(dir)) catch { _ => [] } { if extension(e.name) == ".buildinfo" && without_extension(e.name) != "" && is_file(b.at("$dir/${e.name}")) { files.push(e.name.clone()) } }
+    if files.is_empty() { return }
+    if files.len() > 1 { fail StepFailed { code: 3333, text: "Multiple files with extension .buildinfo" } }
+    let file = "$dir/${files[0]}"
+    b.voice.info("Reading parameters from $file")
+    let text = std.sys.Fs.read(b.at(file)) catch { e => fail io_failed(e) }
+    let more = parse_more_info(text) catch { e => fail StepFailed { text: "$file:${e.row}:${e.col}: ${e.text}" } }
+    let has_library = false
+    for c in b.package.components { if c.kind == .Library { has_library = true } }
+    if more.library.is_some() && !has_library { fail StepFailed { code: 8004, text: "The buildinfo contains info for a library, but the package does not have a library." } }
+    for (name, _) in more.programs {
+        let known = false
+        for c in b.package.components { if c.kind == .Executable && c.name == name { known = true } }
+        if !known { fail StepFailed { code: 6007, text: "The buildinfo contains info for an executable called '$name' but the package does not have an executable with that name." } }
+    }
+    for i in 0..builds.len() {
+        let c = builds[i].component
+        let found: Option<BuildInfo> = .None
+        if c.kind == .Library { found = more.library.clone() }
+        if c.kind == .Executable { for (name, info) in more.programs { if name == c.name { found = .Some(info.clone()) } } }
+        // What the file says comes first.
+        if found is .Some(info) {
+            let all = info.clone()
+            all.merge(c.build)
+            builds[i].component.build = all
+        }
+    }
+}
+
+// ---- Headers and libraries ----
+
+/// Tries out C headers and libraries by compiling small programs.
+struct ForeignCheck {
+    /// Runs the compiler, and knows what the package depends on.
+    b: ComponentBuild
+    gcc: Tool
+    headers: Vec<str>
+    libraries: Vec<str>
+    preprocess: Vec<str>
+    compile: Vec<str>
+    link: Vec<str>
+}
+
+/// Fails if a header or library that the components ask for can't be used.
+fn check_foreign_code(builds: Vec<ComponentBuild>, p: Plan) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let all = BuildInfo.new()
+    for b in builds { for i in 0..ITEMS.len() { all.items[i].append_cloned(b.component.build.items[i]) } }
+    let b = builds[0].clone()
+    let whole = b.options.static_exe
+    remove_repeated_headers(b, all.of(.IncludeDirs).to_vec())
+    let headers = all.of(.Includes).to_vec()
+    let libraries = all.of(if whole { .ExtraLibsStatic } else { .ExtraLibs }).to_vec()
+    if headers.is_empty() && libraries.is_empty() { return }
+    let .Some(gcc) = b.tools.get("gcc") else { fail StepFailed { code: 1088, text: "No working gcc\nThis package depends on a foreign library but we cannot find a working C compiler. If you have it in a non-standard location you can use the --with-gcc flag to specify it.\n" } }
+
+    // One part of a package can hide what is missing for another, because all are tried together.
+    b.includes = []
+    for x in builds { for i in x.includes { if !b.includes.contains(i) { b.includes.push(i.clone()) } } }
+    let used = p.used_entries(b)
+    let dirs = all.of(.IncludeDirs).to_vec()
+    drop_repeats(mut dirs)
+    let theirs: Vec<str> = []
+    let their_libs: Vec<str> = []
+    let their_options: Vec<str> = []
+    for k in used {
+        theirs.append_move(k.paths("include-dirs"))
+        their_libs.append_move(k.paths(if whole { "library-dirs-static" } else { "library-dirs" }))
+        their_options.append_move(k.words("cc-options"))
+    }
+    drop_repeats(mut theirs)
+    drop_repeats(mut their_libs)
+    let preprocess = b.compiler.defines()
+    preprocess.push("-I${b.at("${b.out}/build/autogen")}")
+    preprocess.append_move(["-I${b.at(in_dir("${b.out}/build", d))}" for d in dirs if !is_absolute(d)])
+    preprocess.append_move(["-I${b.at(d)}" for d in dirs if !is_absolute(d)])
+    preprocess.append_move(["-I$d" for d in dirs if is_absolute(d)])
+    preprocess.push("-I${b.source}")
+    preprocess.append_cloned(all.of(.CppOptions).to_vec())
+    preprocess.append_cloned(all.of(.CcOptions).to_vec())
+    preprocess.append_move(["-I$d" for d in theirs])
+    preprocess.append_cloned(their_options)
+    let compile = preprocess.clone()
+    compile.append_cloned(all.of(.CcOptions).to_vec())
+    compile.append_cloned(their_options)
+    let own_dirs = all.of(if whole { .ExtraLibDirsStatic } else { .ExtraLibDirs }).to_vec()
+    drop_repeats(mut own_dirs)
+    let link: Vec<str> = ["-L$d" for d in own_dirs]
+    link.append_cloned(all.of(.LdOptions).to_vec())
+    link.append_move(["-L$d" for d in their_libs])
+
+    let c = ForeignCheck { b, gcc, headers, libraries, preprocess, compile, link }
+    if c.works(c.headers, "", c.libraries, true) { return }
+    let missing: Vec<str> = if c.works([], "", c.libraries, false) { [] } else { [l.clone() for l in c.libraries if !c.works([], "", [l.clone()], false)] }
+    c.explain(c.bad_header(), missing)?
+}
+
+/// Takes headers out of the source directory that `./configure` made a new version of in the build
+/// directory, since C compilers would find the old ones first.
+fn remove_repeated_headers(b: ComponentBuild, dirs: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    for d in dirs {
+        if is_absolute(d) { continue }
+        let made = in_dir("${b.out}/build", d)
+        for e in std.sys.Fs.list(b.at(made)) catch { _ => [] } {
+            let old = b.at(in_dir(d, e.name))
+            if !e.name.ends_with(".h") || !is_file(old) { continue }
+            // Even warnings about this are only shown with `-v`.
+            if b.voice.say.level >= 2 { b.voice.warn("Duplicate header found in ${in_dir(made, e.name)} and $old; removing $old") }
+            std.sys.Fs.remove(old) catch { _ => () }
+        }
+    }
+}
+
+/// Whether a program that includes headers can be compiled. `only` is `-E` or `-c` to stop early.
+fn ForeignCheck.works(c: ForeignCheck, headers: Vec<str>, only: str, libraries: Vec<str>, compile: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = variable(c.b.env, "TMPDIR") ?? "/tmp"
+    let n = std.sys.Process.pid().to_u64() * 1000
+    while std.sys.Fs.exists("$dir/$n.c") ?? false { n += 1 }
+    let source = "$dir/$n.c"
+    let made = "$dir/$n.out"
+    let text = std.text.join(["#include \"$h\"\n" for h in headers], "")
+    write_file(source, "${text}int main(int argc, char** argv) { return 0; }\n\n") catch { _ => return false }
+    let args: Vec<str> = [source.clone(), "-o", made.clone()]
+    if only != "" { args.push(only.clone()) }
+    if only == "-E" { args.append_cloned(c.preprocess) } else {
+        if compile || only == "-c" { args.append_cloned(c.compile) }
+        if only == "" {
+            args.append_move(["-l$l" for l in libraries])
+            args.append_cloned(c.link)
+        }
+    }
+    let command = c.b.command(c.gcc, args)
+    command.stdout = .Null
+    command.stderr = .Null
+    let done = try std.sys.Process.run_status(command)
+    std.sys.Fs.remove(source) catch { _ => () }
+    std.sys.Fs.remove(made) catch { _ => () }
+    if done is .Ok(out) { out.status is .Code { code: 0 } } else { false }
+}
+
+/// The first header with which compiling fails, and whether already the preprocessor fails.
+fn ForeignCheck.bad_header(c: ForeignCheck) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if c.works(c.headers, "-c", [], true) { return .None }
+    for i in 0..c.headers.len() {
+        let some = c.headers[0..i + 1].to_vec()
+        if !c.works(some, "-E", [], true) { return .Some((c.headers[i].clone(), true)) }
+        if !c.works(some, "-c", [], true) { return .Some((c.headers[i].clone(), false)) }
+    }
+    .None
+}
+
+/// Fails with what is wrong, if anything is.
+fn ForeignCheck.explain(c: ForeignCheck, header: Option<(str, bool)>, libraries: Vec<str>) fails { StepFailed } {
+    if header.is_none() && libraries.is_empty() { return }
+    let several = libraries.len() >= 2
+    let absent = if header is .Some(h) { h.1 } else { false }
+    let missing = !libraries.is_empty() || absent
+    let again = "In this case you can re-run 'Setup configure' with the verbosity flag -v3 to see the error messages."
+    let text = ""
+    if missing { text.push(if several { "Missing dependencies on foreign libraries:\n" } else { "Missing dependency on a foreign library:\n" }) }
+    if header is .Some((name, true)) { text.push("* Missing (or bad) header file: $name\n") }
+    if several { text.push("* Missing (or bad) C libraries: ${std.text.join(libraries, ", ")}\n") } else if libraries.len() == 1 { text.push("* Missing (or bad) C library: ${libraries[0]}\n") }
+    // Cabal gives this advice only if several libraries are missing.
+    if several {
+        text.push("This problem can usually be solved by installing the system packages that provide these libraries (you may need the \"-dev\" versions). If the libraries are")
+        text.push(" already installed but in a non-standard location then you can use the flags --extra-include-dirs= and --extra-lib-dirs= to specify where they are.")
+        text.push("If the library files do exist, it may contain errors that are caught by the C compiler at the preprocessing stage. $again\n")
+    }
+    if header is .Some((name, already)) {
+        if already { text.push("If the header file does exist, it may contain errors that are caught by the C compiler at the preprocessing stage. $again\n") } else {
+            text.push("${if missing { "* " } else { "" }}Bad header file: $name\nThe header file contains a compile error. You can re-run 'Setup configure' with the verbosity flag -v3 to see the error messages from the C compiler.\n")
+        }
+    }
+    fail StepFailed { code: 4345, text }
+}
+
+test "settings from a configure script" {
+    let m = parse_more_info(std.bytes.of_str("ghc-options: -DA\nextra-libraries: z\nexecutable: foo\ncc-options: -O3\nexecutable: bar\nbuildable: False\n"))?
+    let .Some(l) = m.library else { return }
+    assert l.of(.GhcOptions).to_vec() == ["-DA"] && l.of(.ExtraLibs).to_vec() == ["z"]
+    assert [p.0.clone() for p in m.programs] == ["foo", "bar"] && m.programs[0].1.of(.CcOptions).to_vec() == ["-O3"] && !m.programs[1].1.buildable
+    assert flag_variable("use-ipv6.2") == "CABAL_FLAG_use_ipv6_2"
+}

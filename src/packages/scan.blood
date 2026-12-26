@@ -1,0 +1,157 @@
+// What the modules of a component import, found out before any of them is compiled.
+namespace fhc.cabal
+
+/// A Haskell source file, and what its compilation waits for.
+struct ModuleFile {
+    /// The module's name.
+    name: str
+    /// The file as GHC names it, seen from the package's directory.
+    file: str
+    /// Whether it's an `.hs-boot` file.
+    boot: bool
+    size: u64
+    imports: Vec<fhc.drive.Import>
+    /// Whether GHC runs code while it compiles the module.
+    runs: bool
+    /// The package's description doesn't mention the module, but it is there and others import it.
+    unlisted: bool
+}
+
+/// Finds the source files of a component's modules and reads their imports. `headers` are the directories with the C headers of
+/// the packages it uses. A module that can't be found is left out.
+fn Making.scan(m: Making, headers: Vec<str>) -> Vec<ModuleFile> needs { std.sys.Fs } {
+    let b = m.build
+    let options = m.arguments()
+    let cpp = fhc.cpp.Options.of_flags("", options)
+    cpp.dirs.append_cloned(headers)
+    cpp.dirs = [b.at(d) for d in cpp.dirs]
+    cpp.quote_dirs = [b.at(d) for d in cpp.quote_dirs]
+    cpp.headers = [b.at(h) for h in cpp.headers]
+    let s = Scanner { build: b.clone(), options, dirs: b.haskell_options(b.object_dir()).source_path, macros: fhc.cpp.prepare(cpp), finder: Finder.new(), known: Set.new(), found: [] }
+    if m.inputs.haskell_main != "" { s.read(main_module(b.items(.GhcOptions)), m.inputs.haskell_main, false, false) }
+    for name in m.inputs.modules { s.look_for(name, false) }
+    // Files that only imports lead to.
+    let next: u64 = 0
+    while next < s.found.len() {
+        let imports = s.found[next].imports.clone()
+        next += 1
+        for i in imports { if i.package == "" || i.package == "this" || i.package == b.package.name { if i.boot { s.look_for_boot(i.module_name) } else { s.look_for(i.module_name, true) } } }
+    }
+    move s.found
+}
+
+struct Scanner {
+    build: ComponentBuild
+    /// GHC's arguments for the component.
+    options: Vec<str>
+    /// Where GHC looks for modules.
+    dirs: Vec<str>
+    macros: fhc.cpp.Prepared
+    finder: Finder
+    known: Set<str>
+    found: Vec<ModuleFile>
+}
+
+/// A module's file in one of the directories in which GHC looks.
+fn Scanner.file_of(mut s: Scanner, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = module_path(name)
+    let .Some((dir, ending)) = s.finder.first(s.build.source, s.dirs, path, ["hs", "lhs"]) else { return .None }
+    // As GHC would write it, with `./` too: the name of the file is in messages, and so in the module's code.
+    .Some("$dir${if dir == "" || dir.ends_with("/") { "" } else { "/" }}$path.$ending")
+}
+
+fn Scanner.look_for(mut s: Scanner, name: str, unlisted: bool) needs { std.sys.Fs } {
+    if s.known.contains(name) { return }
+    if s.file_of(name) is .Some(file) { s.read(name, file, false, unlisted) }
+}
+
+fn Scanner.look_for_boot(mut s: Scanner, name: str) needs { std.sys.Fs } {
+    if s.known.contains("$name-boot") { return }
+    if s.file_of(name) is .Some(file) { if is_file(s.build.at("$file-boot")) { s.read(name, "$file-boot", true, true) } }
+}
+
+/// Reads a source file's header.
+fn Scanner.read(mut s: Scanner, name: str, file: str, boot: bool, unlisted: bool) needs { std.sys.Fs } {
+    if !s.known.insert(if boot { "$name-boot" } else { name.clone() }) { return }
+    let path = s.build.at(file)
+    let raw = std.sys.Fs.read(path) catch { _ => return }
+    let size = raw.len()
+    let text = if file.contains(".lhs") { fhc.drive.unlit(raw) } else { move raw }
+    let head = fhc.drive.header(text)
+    if is_on("CPP", false, s.options, head) {
+        let made = s.macros.run(text, path)
+        // If the C preprocessor would say something else, the imports in all branches count.
+        if !made.unsure && made.problems.is_empty() {
+            text = made.text
+            head = fhc.drive.header(text)
+        }
+    }
+    let imports = head.imports.clone()
+    if name != "Prelude" && is_on("ImplicitPrelude", true, s.options, head) && !is_on("RebindableSyntax", false, s.options, head) { imports.push(fhc.drive.Import { module_name: "Prelude", boot: false, package: "" }) }
+    let runs = is_on("TemplateHaskell", false, s.options, head) || is_on("QuasiQuotes", false, s.options, head) || fhc.drive.has_annotation(text)
+    for list in [s.options.view_of(), head.options.view_of()] { for o in list { runs = runs || o.starts_with("-fplugin") } }
+    s.found.push(ModuleFile { name: name.clone(), file: file.clone(), boot, size, imports, runs: runs && !boot, unlisted })
+}
+
+/// Whether a file is compiled with an extension. `usual` counts if neither the options nor the file mention it.
+fn is_on(name: str, usual: bool, options: Vec<str>, head: fhc.drive.Header) -> bool {
+    let on = usual
+    for list in [options.view_of(), head.options.view_of()] { for o in list { if o == "-X$name" || name == "CPP" && o == "-cpp" { on = true } else if o == "-XNo$name" { on = false } } }
+    for e in head.extensions { if e == name { on = true } else if e == "No$name" { on = false } }
+    on
+}
+
+/// Which modules are in a loop of imports together: a number for each, the same for those that are. `uses` has the modules that
+/// each one imports.
+fn loops_among(uses: Vec<Vec<u32>>) -> Vec<u32> {
+    let count = uses.len()
+    let users: Vec<Vec<u32>> = [[] for _ in uses]
+    for i in 0..count { for u in uses[i] { users[u.to_u64()].push(i.to_u32()) } }
+    // The modules in the order in which all they reach is done.
+    let order: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let way: Vec<(u32, u32)> = []
+    for start in 0..count {
+        if seen[start] { continue }
+        seen[start] = true
+        way.push((start.to_u32(), 0))
+        while !way.is_empty() {
+            let last = way.len() - 1
+            let (at, i) = way[last]
+            if i.to_u64() == uses[at.to_u64()].len() {
+                order.push(at)
+                let _ = way.try_pop()
+                continue
+            }
+            way[last].1 += 1
+            let u = uses[at.to_u64()][i.to_u64()]
+            if seen[u.to_u64()] { continue }
+            seen[u.to_u64()] = true
+            way.push((u, 0))
+        }
+    }
+    let group: Vec<u32> = Vec.filled(count, std.u32.MAX)
+    order.reverse()
+    for first in order {
+        let next: Vec<u32> = [first]
+        while next.try_pop() is .Some(at) {
+            if group[at.to_u64()] == std.u32.MAX {
+                group[at.to_u64()] = first
+                for u in users[at.to_u64()] { if group[u.to_u64()] == std.u32.MAX { next.push(u) } }
+            }
+            continue()
+        }
+    }
+    group
+}
+
+test "loops of imports" {
+    let g = loops_among([[1], [2], [1, 3], [], [0, 5], [4]])
+    assert g[1] == g[2] && g[4] == g[5] && g[0] != g[1] && g[3] != g[1] && g[0] != g[4] && g[3] != g[0]
+}
+
+test "extensions, by options and by the file" {
+    let h = fhc.drive.header("{-# LANGUAGE NoCPP, TemplateHaskell #-}\nmodule A where\n")
+    assert !is_on("CPP", false, ["-XCPP"], h) && is_on("TemplateHaskell", false, [], h) && is_on("ImplicitPrelude", true, [], h)
+    assert !is_on("ImplicitPrelude", true, ["-XNoImplicitPrelude"], h)
+}

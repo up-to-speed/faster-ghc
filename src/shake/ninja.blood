@@ -1,0 +1,511 @@
+/// Reads Ninja files. Statements take effect in order, so expressions are evaluated while they are read; only those of rules
+/// wait until a command is run. Port of Development.Ninja.{Lexer,Parse,Env,Type} (shake 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// A piece of `Ninja.text`.
+@derive(Copy)
+pub struct Span {
+    pub from: u32 = 0
+    pub len: u32 = 0
+}
+
+/// A variable that a rule or a build statement sets. The value of a rule's variable is an expression that nobody has evaluated yet.
+@derive(Copy)
+pub struct Bind { pub name: u32, pub value: Span }
+
+/// A statement `rule`: its variables are `Ninja.binds[from..to]`.
+@derive(Copy)
+pub struct Rule { pub name: u32, pub from: u32, pub to: u32 }
+
+/// A statement `build`.
+@derive(Copy)
+pub struct Edge {
+    pub rule: u32
+    /// The scope of the file that it is in.
+    pub scope: u32
+    /// Its files are in `Ninja.files`, one kind after the other. The four numbers say where each kind ends.
+    pub from: u32
+    pub outputs: u32
+    pub inputs: u32
+    pub implicit: u32
+    pub order_only: u32
+    /// Its variables: `Ninja.binds[binds_from..binds_to]`.
+    pub binds_from: u32
+    pub binds_to: u32
+}
+
+/// A statement `pool`.
+@derive(Copy)
+pub struct NinjaPool { pub name: u32, pub depth: i64 }
+
+/// What a Ninja file and those that it includes say. Files, variables and rules are numbers in `names`.
+pub struct Ninja {
+    /// The files as they are, and values that had to be put together.
+    pub text: Vec<u8> = []
+    pub names: fhc.lex.Names = fhc.lex.Names.empty()
+    /// The Ninja files in the order they were opened.
+    pub sources: Vec<Vec<u8>> = []
+    pub edges: Vec<Edge> = []
+    pub files: Vec<u32> = []
+    pub binds: Vec<Bind> = []
+    pub rules: Vec<Rule> = []
+    pub pools: Vec<NinjaPool> = []
+    /// The files named by each statement `default`, and where these lists end.
+    pub defaults: Vec<u32> = []
+    pub default_ends: Vec<u32> = []
+    /// For each scope the one around it. Scope 0 is the first file's.
+    pub scopes: Vec<u32> = [0]
+    /// The value of a variable in a scope: the key is `scope << 32 | name`.
+    pub vars: Map<u64, Span> = Map.new()
+}
+
+/// The name that cabal gives the original program while it is compiled. Haskell shows it with the place of an error.
+const HOME_UNIT: str = "shake-0.19.8-inplace-shake"
+
+/// Names that every table of names begins with.
+const FIRST_NAMES: [str; 12] = ["in", "out", "in_newline", "command", "depfile", "deps", "description", "pool", "rspfile", "rspfile_content", "msvc_deps_prefix", "phony"]
+pub const IN: u32 = 1
+pub const OUT: u32 = 2
+pub const IN_NEWLINE: u32 = 3
+pub const COMMAND: u32 = 4
+pub const DEPFILE: u32 = 5
+pub const DEPS: u32 = 6
+pub const DESCRIPTION: u32 = 7
+pub const POOL: u32 = 8
+pub const RSPFILE: u32 = 9
+pub const RSPFILE_CONTENT: u32 = 10
+pub const MSVC_DEPS_PREFIX: u32 = 11
+const PHONY: u32 = 12
+
+/// What stops an expression besides `$` and the end of the line.
+@derive(Copy)
+struct Stops { colon: bool, space: bool }
+
+const LINE: Stops = Stops { colon: false, space: false }
+
+/// A step through an expression.
+@derive(Copy)
+enum Part {
+    /// This text
+    Text { of: Span }
+    /// The value of this variable
+    Var { name: Span }
+    /// The expression ends here.
+    End
+}
+
+pub fn Ninja.new() -> Ninja {
+    let n = Ninja {}
+    for name in FIRST_NAMES { let _ = n.names.intern(std.bytes.of_str(name)) }
+    n
+}
+
+pub fn Ninja.of(n: Ninja, s: Span) -> [u8] { n.text.view_of()[s.from.to_u64()..(s.from + s.len).to_u64()] }
+
+/// The outputs of a build statement.
+pub fn Ninja.outputs(n: Ninja, e: Edge) -> [u32] { n.files.view_of()[e.from.to_u64()..e.outputs.to_u64()] }
+pub fn Ninja.inputs(n: Ninja, e: Edge) -> [u32] { n.files.view_of()[e.outputs.to_u64()..e.inputs.to_u64()] }
+pub fn Ninja.implicit(n: Ninja, e: Edge) -> [u32] { n.files.view_of()[e.inputs.to_u64()..e.implicit.to_u64()] }
+pub fn Ninja.order_only(n: Ninja, e: Edge) -> [u32] { n.files.view_of()[e.implicit.to_u64()..e.order_only.to_u64()] }
+
+fn is_letter_or_digit(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+fn is_var(c: u8) -> bool { is_letter_or_digit(c) || c == '-' || c == '_' }
+fn is_var_dot(c: u8) -> bool { is_var(c) || c == '.' }
+
+fn span(from: u64, to: u64) -> Span { Span { from: from.to_u32(), len: (to - from).to_u32() } }
+
+fn skip_spaces(t: [u8], at: u64) -> u64 {
+    let i = at
+    while t[i] == ' ' { i += 1 }
+    i
+}
+
+/// Behind a line that ends in `$` (`jumpCont`).
+fn skip_line_end(t: [u8], at: u64) -> u64 {
+    if t[at] != '$' { return at }
+    if t[at + 1] == '\n' { return skip_spaces(t, at + 2) }
+    if t[at + 1] == '\r' { return skip_spaces(t, if t[at + 2] == '\n' { at + 3 } else { at + 2 }) }
+    at
+}
+
+fn name_end(t: [u8], at: u64) -> u64 {
+    let i = at
+    while is_var_dot(t[i]) { i += 1 }
+    i
+}
+
+fn line_end(t: [u8], at: u64) -> u64 {
+    let i = at
+    while t[i] != 0 && t[i] != '\n' { i += 1 }
+    i
+}
+
+/// The next part of the expression at `at`, and where it ends (`lexxExpr`).
+fn next_part(t: [u8], at: u64, stops: Stops) -> (Part, u64) fails { Raised } {
+    let from = at
+    loop {
+        let i = from
+        loop {
+            let c = t[i]
+            if c <= ':' && (c == '$' || c == '\n' || c == '\r' || c == 0 || (c == ' ' && stops.space) || (c == ':' && stops.colon)) { break }
+            i += 1
+        }
+        if i > from { return (.Text { of: span(from, i) }, i) }
+        if t[i] != '$' { return (.End, i) }
+        let c = t[i + 1]
+        if c == '$' || c == ' ' || c == ':' { return (.Text { of: span(i + 1, i + 2) }, i + 2) }
+        if c == '\n' || c == '\r' {
+            from = skip_line_end(t, i)
+            continue()
+        }
+        if c == '{' {
+            let end = name_end(t, i + 2)
+            if end > i + 2 && t[end] == '}' { return (.Var { name: span(i + 2, end) }, end + 1) }
+        }
+        let end = i + 1
+        while is_var(t[end]) { end += 1 }
+        if end == i + 1 { fail lexer_error("Ninja parsing, unexpect $$ followed by unexpected stuff", 221, 18) }
+        return (.Var { name: span(i + 1, end) }, end)
+    }
+}
+
+/// An exception raised by `error` in the original's lexer.
+fn lexer_error(text: str, line: u32, column: u32) -> Raised { raised_at(std.bytes.of_str(text), "Lexer", line, column) }
+
+fn raised_at(text: [u8], module: str, line: u32, column: u32) -> Raised {
+    Raised { text: text.to_vec(), calls: [called("error", "Development/Ninja/$module", line, column)] }
+}
+
+/// The number of a name that somebody has used before.
+fn Ninja.number_of(n: Ninja, name: Span) -> Option<u32> {
+    let known = n.names.find(n.of(name))
+    // 0 also stands for a name that isn't there.
+    if known == 0 && !n.of(name).is_empty() { .None } else { .Some(known) }
+}
+
+/// The value of a variable in a scope or in those around it.
+pub fn Ninja.lookup(n: Ninja, scope: u32, name: u32) -> Option<Span> {
+    let s = scope
+    loop {
+        if n.vars.get_view(s.to_u64() << 32 | name.to_u64()) is .Some(v) { return .Some(v.to_owned()) }
+        if s == 0 { return .None }
+        s = n.scopes[s.to_u64()]
+    }
+}
+
+/// Reads an expression and evaluates it. Gives its value, where it ends, and whether it has any parts.
+fn Ninja.value(mut n: Ninja, from: u64, stops: Stops, scope: u32) -> (Span, u64, bool) fails { Raised } {
+    let at = from
+    let parts: u32 = 0
+    let value = Span {}
+    loop {
+        let (part, end) = next_part(n.text, at, stops)?
+        at = end
+        let piece = match part {
+            .End => break,
+            .Text { of } => of,
+            .Var { name } => {
+                let value: Option<Span> = if n.number_of(name) is .Some(v) { n.lookup(scope, v) } else { .None }
+                value ?? Span {}
+            }
+        }
+        if parts == 0 {
+            value = piece
+        } else {
+            // From the second part on, the value is the last text.
+            if parts == 1 { value = n.append_copy_of(value) }
+            let _ = n.append_copy_of(piece)
+            value = span(value.from.to_u64(), n.text.len())
+        }
+        parts += 1
+    }
+    (value, at, parts > 0)
+}
+
+/// Adds a copy of a text at the end.
+fn Ninja.append_copy_of(mut n: Ninja, s: Span) -> Span {
+    let start = n.text.len()
+    let copy = n.of(s).to_vec()
+    n.text.push_bytes(copy)
+    span(start, n.text.len())
+}
+
+/// Reads file names up to the end of the line, or with `colon` up to a colon, and adds them to `files` (`lexxExprs`).
+fn Ninja.file_names(mut n: Ninja, from: u64, colon: bool, scope: u32) -> u64 fails { Raised } {
+    let at = from
+    loop {
+        let (value, end, some) = n.value(at, Stops { colon, space: true }, scope)?
+        if some {
+            let name = n.name_of(value)
+            n.files.push(name)
+        }
+        let c = n.text[end]
+        if c == ' ' {
+            at = skip_spaces(n.text, end + 1)
+            continue()
+        }
+        if colon {
+            if c != ':' { fail lexer_error("Ninja parsing, expected a colon", 185, 26) }
+            return end + 1
+        }
+        if c == '\r' { return if n.text[end + 1] == '\n' { end + 2 } else { end + 1 } }
+        if c == '\n' { return end + 1 }
+        return end
+    }
+}
+
+/// The number of a name. The empty name is 0.
+pub fn Ninja.name_of(mut n: Ninja, s: Span) -> u32 {
+    let from = s.from.to_u64()
+    n.names.intern(n.text.view_of()[from..from + s.len.to_u64()])
+}
+
+/// The rest of the line as it is, lines that end in `$` being continued (`splitLineCont`).
+fn Ninja.rest_of_line(n: Ninja, from: u64) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let at = from
+    loop {
+        let end = line_end(n.text, at)
+        let next = if n.text[end] == '\n' { end + 1 } else { end }
+        if end > at && n.text[end - 1] == '\r' { end -= 1 }
+        if end > at && n.text[end - 1] == '$' {
+            out.push_bytes(n.text.view_of()[at..end - 1])
+            at = skip_spaces(n.text, next)
+            continue()
+        }
+        out.push_bytes(n.text.view_of()[at..end])
+        return (out, next)
+    }
+}
+
+/// What a line that begins with a name says up to the value: the name and where the value begins (`lexxBind`).
+fn Ninja.bind_head(mut n: Ninja, from: u64) -> (u32, u64) fails { Raised } {
+    let end = name_end(n.text, from)
+    let at = skip_line_end(n.text, skip_spaces(n.text, end))
+    if n.text[at] != '=' {
+        let text: Vec<u8> = std.bytes.of_str("Ninja parse failed when parsing binding, ")
+        let to = from
+        while to < from + 100 && n.text[to] != 0 { to += 1 }
+        push_show_bytes(mut text, n.text.view_of()[from..to])
+        fail raised_at(text, "Lexer", 167, 16)
+    }
+    let name = n.name_of(span(from, end))
+    (name, skip_line_end(n.text, skip_spaces(n.text, at + 1)))
+}
+
+/// Moves to the next variable that belongs to the statement before `at`: gives where it is, or where the next statement begins.
+fn next_bind(t: [u8], from: u64) -> (bool, u64) {
+    let at = from
+    loop {
+        let c = t[at]
+        if c == '\r' || c == '\n' {
+            at += 1
+        } else if c == '#' {
+            at = line_end(t, at + 1)
+        } else if c == ' ' {
+            let i = skip_spaces(t, at + 1)
+            let d = t[i]
+            if d == '\r' || d == '\n' {
+                at = i + 1
+            } else if d == '#' {
+                at = line_end(t, i + 1)
+            } else {
+                return (d != 0, i)
+            }
+        } else {
+            return (false, at)
+        }
+    }
+}
+
+/// The end of an expression that isn't evaluated.
+fn expression_end(t: [u8], from: u64) -> u64 fails { Raised } {
+    let at = from
+    loop {
+        let (part, end) = next_part(t, at, LINE)?
+        if part is .End { return end }
+        at = end
+    }
+}
+
+/// Reads the variables that belong to the last statement and nobody asks for.
+fn Ninja.skip_binds(mut n: Ninja, from: u64) -> u64 fails { Raised } {
+    let at = from
+    loop {
+        let (more, i) = next_bind(n.text, at)
+        if !more { return i }
+        let (_, value) = n.bind_head(i)?
+        at = expression_end(n.text, value)?
+    }
+}
+
+/// Reads a file and everything that it includes. `-` is the standard input.
+pub fn Ninja.read(mut n: Ninja, file: Vec<u8>, scope: u32) needs { std.sys.Fs, std.sys.Stdio } fails { Raised } {
+    n.sources.push(file.clone())
+    let at = n.text.len()
+    n.text.append_move(if file == b"-" { standard_input() } else { read_file(file)? })
+    n.text.push_bytes(b"\n\n\0")
+    loop {
+        let (more, i) = next_bind(n.text, at)
+        at = i
+        if more {
+            // No statement comes before this variable.
+            let (name, value) = n.bind_head(i)?
+            let _ = value
+            let text: Vec<u8> = std.bytes.of_str("Ninja parsing, unexpected binding defining ")
+            text.push_bytes(n.names.get(name))
+            fail raised_at(text, "Parse", 62, 9)
+        }
+        let c = n.text[at]
+        if c == 0 { return }
+        at = if c == 'b' && n.follows(at, b"build ") { n.build(skip_spaces(n.text, at + 6), scope)? }
+        else if c == 'r' && n.follows(at, b"rule ") { n.rule(skip_spaces(n.text, at + 5))? }
+        else if c == 'd' && n.follows(at, b"default ") { n.default(skip_spaces(n.text, at + 8), scope)? }
+        else if c == 'p' && n.follows(at, b"pool ") { n.pool(skip_spaces(n.text, at + 5), scope)? }
+        else if c == 'i' && n.follows(at, b"include ") { n.include(skip_spaces(n.text, at + 8), scope, false)? }
+        else if c == 's' && n.follows(at, b"subninja ") { n.include(skip_spaces(n.text, at + 9), scope, true)? }
+        else { n.define(at, scope)? }
+    }
+}
+
+fn Ninja.follows(n: Ninja, at: u64, word: [u8]) -> bool { at + word.len() <= n.text.len() && std.bytes.eq(n.text.view_of()[at..at + word.len()], word) }
+
+fn Ninja.define(mut n: Ninja, from: u64, scope: u32) -> u64 fails { Raised } {
+    let (name, at) = n.bind_head(from)?
+    let (value, end, _) = n.value(at, LINE, scope)?
+    let _ = n.vars.insert(scope.to_u64() << 32 | name.to_u64(), value)
+    n.skip_binds(end)?
+}
+
+fn Ninja.include(mut n: Ninja, from: u64, scope: u32, inner: bool) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Raised } {
+    let (value, end, _) = n.value(from, LINE, scope)?
+    // The original takes each byte for a character.
+    let file = utf8_of_latin1(n.of(value))
+    let inside = scope
+    if inner {
+        inside = n.scopes.len().to_u32()
+        n.scopes.push(scope)
+    }
+    n.read(file, inside)?
+    n.skip_binds(end)?
+}
+
+fn Ninja.default(mut n: Ninja, from: u64, scope: u32) -> u64 fails { Raised } {
+    let start = n.files.len()
+    let end = n.file_names(from, false, scope)?
+    for i in start..n.files.len() { n.defaults.push(n.files[i]) }
+    n.files.truncate(start)
+    n.default_ends.push(n.defaults.len().to_u32())
+    n.skip_binds(end)?
+}
+
+fn Ninja.rule(mut n: Ninja, from: u64) -> u64 fails { Raised } {
+    let (text, end) = n.rest_of_line(from)
+    let name = n.names.intern(text)
+    let binds = n.binds.len().to_u32()
+    let at = end
+    loop {
+        let (more, i) = next_bind(n.text, at)
+        at = i
+        if !more { break }
+        let (bind, value) = n.bind_head(i)?
+        at = expression_end(n.text, value)?
+        n.binds.push(Bind { name: bind, value: span(value, at) })
+    }
+    n.rules.push(Rule { name, from: binds, to: n.binds.len().to_u32() })
+    at
+}
+
+fn Ninja.pool(mut n: Ninja, from: u64, scope: u32) -> u64 fails { Raised } {
+    let (text, end) = n.rest_of_line(from)
+    let name = n.names.intern(text)
+    let depth: Option<i64> = .None
+    let at = end
+    loop {
+        let (more, i) = next_bind(n.text, at)
+        at = i
+        if !more { break }
+        let (bind, value) = n.bind_head(i)?
+        if depth == .None && std.bytes.eq(n.names.get(bind), b"depth") {
+            let (v, stop, _) = n.value(value, LINE, scope)?
+            at = stop
+            depth = read_int(n.of(v))
+            if depth == .None {
+                let text: Vec<u8> = std.bytes.of_str("Ninja parsing, could not parse depth field in pool, got: ")
+                text.push_bytes(n.of(v))
+                fail raised_at(text, "Parse", 80, 18)
+            }
+        } else {
+            at = expression_end(n.text, value)?
+        }
+    }
+    n.pools.push(NinjaPool { name, depth: depth ?? 1 })
+    at
+}
+
+fn Ninja.build(mut n: Ninja, from: u64, scope: u32) -> u64 fails { Raised } {
+    let first = n.files.len().to_u32()
+    let at = n.file_names(from, true, scope)?
+    let outputs = n.files.len().to_u32()
+    at = skip_line_end(n.text, skip_spaces(n.text, at))
+    let end = name_end(n.text, at)
+    let rule = n.name_of(span(at, end))
+    at = n.file_names(skip_spaces(n.text, end), false, scope)?
+    let (inputs, implicit) = n.sort_inputs(outputs.to_u64())
+    let binds_from = n.binds.len().to_u32()
+    loop {
+        let (more, i) = next_bind(n.text, at)
+        at = i
+        if !more { break }
+        let (name, value) = n.bind_head(i)?
+        let (v, stop, _) = n.value(value, LINE, scope)?
+        n.binds.push(Bind { name, value: v })
+        at = stop
+    }
+    n.edges.push(Edge { rule, scope, from: first, outputs, inputs, implicit, order_only: n.files.len().to_u32(), binds_from, binds_to: n.binds.len().to_u32() })
+    at
+}
+
+/// Puts the inputs of a build statement in the order normal, implicit, order-only, and drops the bars between them (`splitDeps`).
+/// Gives where the first two kinds end.
+fn Ninja.sort_inputs(mut n: Ninja, from: u64) -> (u32, u32) {
+    let len = n.files.len()
+    let bar = n.names.find(b"|")
+    let bars = n.names.find(b"||")
+    let first = from
+    while first < len && (n.files[first] == 0 || (n.files[first] != bar && n.files[first] != bars)) { first += 1 }
+    if first == len { return (len.to_u32(), len.to_u32()) }
+    let implicit: Vec<u32> = []
+    let order_only: Vec<u32> = []
+    let later = false
+    for i in first..len {
+        let f = n.files[i]
+        if f != 0 && (f == bar || f == bars) {
+            later = f == bars
+        } else if later {
+            order_only.push(f)
+        } else {
+            implicit.push(f)
+        }
+    }
+    n.files.truncate(first)
+    n.files.append_copy(implicit)
+    let middle = n.files.len().to_u32()
+    n.files.append_copy(order_only)
+    (first.to_u32(), middle)
+}
+
+/// Reads a number as ByteString's `readInt` does. Nothing if more follows it or it doesn't fit.
+fn read_int(t: [u8]) -> Option<i64> {
+    let sign = !t.is_empty() && (t[0] == '-' || t[0] == '+')
+    let i: u64 = if sign { 1 } else { 0 }
+    if i == t.len() { return .None }
+    let value: u64 = 0
+    while i < t.len() {
+        if t[i] < '0' || t[i] > '9' || value > 922337203685477580 { return .None }
+        value = value * 10 + (t[i] - '0').to_u64()
+        i += 1
+    }
+    if value <= 9223372036854775807 { return .Some(if t[0] == '-' { 0 - value.to_i64() } else { value.to_i64() }) }
+    if t[0] == '-' && value == 9223372036854775808 { .Some(-9223372036854775807 - 1) } else { .None }
+}

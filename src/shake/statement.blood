@@ -1,0 +1,506 @@
+/// Running a build statement: its inputs, its command, and the files that the command says it used. Port of `build` and `needDeps` in
+/// Development.Ninja.All, General.Makefile, and `commandExplicitIO` in Development.Shake.Command (shake 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// The directory of a file.
+fn directory_of(path: [u8]) -> Vec<u8> {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    if end == 0 { b".".to_vec() } else { path[0..end].to_vec() }
+}
+
+/// Makes a directory with those above it (`createDirectoryIfMissing True`).
+fn make_directory(path: Vec<u8>) needs { std.sys.Fs } fails { Raised } {
+    if is_directory(path) { return () }
+    let dir = std.text.from_utf8_lossy(path)
+    let made = try std.sys.Fs.create_dir_mode(dir, 0o777)
+    let above = directory_of(path)
+    if made is .Err(e) && e.kind is .NotFound && above.len() < path.len() {
+        make_directory(above)?
+        made = try std.sys.Fs.create_dir_mode(dir, 0o777)
+    }
+    if made is .Err(e) { if !is_directory(path) { fail Raised { text: fhc.haskell.io_message(path, "createDirectory", e.kind) } } }
+}
+
+/// The outputs of a statement as an error message lists them.
+fn Engine.made_text(e: Engine, t: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in e.tasks[t.to_u64()].made {
+        if !out.is_empty() { out.push(' ') }
+        out.push_bytes(utf8_of_latin1(e.n.names.get(m)))
+    }
+    out
+}
+
+/// Makes the directories for the outputs and asks for the inputs.
+fn Engine.start_statement(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let last: Vec<u8> = []
+    for m in e.tasks[t.to_u64()].made {
+        let dir = directory_of(e.n.names.get(m))
+        if dir != last && dir != b"." { make_directory(dir)? }
+        last = move dir
+    }
+    let edge = e.n.edges[e.tasks[t.to_u64()].edge.to_u64()]
+    let names = e.n.inputs(edge).to_vec()
+    names.append_copy(e.n.implicit(edge).to_vec())
+    let ids = e.keys_of(names)?
+    e.needs(t, ids, .Inputs, true, .Inputs)?
+}
+
+fn Engine.inputs_there(mut e: Engine, t: u32) -> Next needs { std.sys.Clock } fails { Raised, Fallen } {
+    let edge = e.n.edges[e.tasks[t.to_u64()].edge.to_u64()]
+    let ids = e.keys_of(e.n.order_only(edge).to_vec())?
+    e.needs(t, ids, .OrderOnly, false, .OrderOnly)?
+}
+
+/// Puts the command together and waits for its turn.
+fn Engine.order_only_there(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised } {
+    let i = t.to_u64()
+    let edge = e.n.edges[e.tasks[i].edge.to_u64()]
+    let at = get_at(e.rules.rule, edge.rule)
+    if at == 0 {
+        let text = std.bytes.of_str("Ninja rule named ")
+        text.push_bytes(utf8_of_latin1(e.n.names.get(edge.rule)))
+        text.push_str(" is missing, required to build ")
+        text.push_bytes(e.made_text(t))
+        fail Raised { text, calls: [called("errorIO", "Development/Ninja/All", 112, 29)] }
+    }
+    let l = e.n.local(edge, e.n.rules[at.to_u64() - 1], e.tasks[i].made)
+    let none: Vec<u8> = []
+    let rspfile = utf8_of_latin1(e.n.var(l, RSPFILE) ?? none)
+    if !rspfile.is_empty() {
+        e.files.still = false
+        e.tasks[i].rspfile = rspfile.clone()
+        write_file(rspfile, e.n.var(l, RSPFILE_CONTENT) ?? none)?
+    }
+    e.tasks[i].command = utf8_of_latin1(e.n.var(l, COMMAND) ?? none)
+    e.tasks[i].depfile = utf8_of_latin1(e.n.var(l, DEPFILE) ?? none)
+    let deps = e.n.var(l, DEPS) ?? none
+    e.tasks[i].deps = if deps == b"msvc" { .Msvc } else if deps == b"gcc" { .Gcc } else { .File }
+    if deps == b"msvc" { e.tasks[i].prefix = e.n.var(l, MSVC_DEPS_PREFIX) ?? b"Note: including file: ".to_vec() }
+    let description = e.n.var(l, DESCRIPTION) ?? none
+    let pool = e.n.var(l, POOL) ?? none
+    if !description.is_empty() { e.voice.tell(.Info, utf8_of_latin1(description)) }
+    if pool.is_empty() { return .Go { to: .Turn } }
+    let p = get_at(e.rules.pool, e.n.names.find(pool))
+    if p == 0 {
+        let text = std.bytes.of_str("Ninja pool named ")
+        text.push_bytes(utf8_of_latin1(pool))
+        text.push_str(" not found, required to build ")
+        text.push_bytes(e.made_text(t))
+        fail Raised { text, calls: [called("errorIO", "Development/Ninja/All", 132, 45)] }
+    }
+    let k = p.to_u64() - 1
+    if e.pools[k].depth < 1 {
+        let text = std.bytes.of_str("You cannot acquire more than ${e.pools[k].depth} of Resource ")
+        text.push_bytes(utf8_of_latin1(pool))
+        text.push_str(", requested 1")
+        fail Raised { text, calls: [called("errorIO", "Development/Shake/Internal/Resource", 114, 27)] }
+    }
+    e.tasks[i].pool = p
+    if e.pools[k].free > 0 {
+        e.pools[k].free -= 1
+        return .Go { to: .Turn }
+    }
+    e.pools[k].waiting.push(t)
+    e.tasks[i].step = .Turn
+    e.tasks[i].since = e.now()
+    .Wait
+}
+
+/// Gives a pool back what a command had of it, or passes it on to the next task.
+fn Engine.release(mut e: Engine, t: u32) {
+    let p = e.tasks[t.to_u64()].pool
+    if p == 0 { return }
+    e.tasks[t.to_u64()].pool = 0
+    let k = p.to_u64() - 1
+    if e.pools[k].waiting.take() is .Some(next) { e.resuming.push(next) } else { e.pools[k].free += 1 }
+}
+
+/// What the original calls a command: its first word without the directory and the extension.
+fn title_of(line: [u8]) -> Vec<u8> {
+    let i: u64 = 0
+    while i < line.len() && is_space(line, i) { i += 1 }
+    let from = i
+    let dot: Option<u64> = .None
+    while i < line.len() && !is_space(line, i) {
+        if line[i] == '/' {
+            from = i + 1
+            dot = .None
+        } else if line[i] == '.' { dot = .Some(i) }
+        i += 1
+    }
+    line[from..dot ?? i].to_vec()
+}
+
+/// Whether there is a space at `i` in UTF-8. The space that doesn't break lines counts, and so does its first byte.
+fn is_space(t: [u8], i: u64) -> bool {
+    let c = t[i]
+    if c < 0x80 { return is_space_byte(c) }
+    (c == 0xC2 && i + 1 < t.len() && t[i + 1] == 0xA0) || (c == 0xA0 && i > 0 && t[i - 1] == 0xC2)
+}
+
+/// Says which command runs, and hands it over.
+fn Engine.run_command(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let i = t.to_u64()
+    let grab = e.tasks[i].deps == .Msvc
+    if !grab && !e.o.run_commands { return e.after_command(t)? }
+    let line = e.tasks[i].command.clone()
+    e.tasks[i].since = e.now()
+    if e.voice.tells(.Verbose) { e.voice.tell(.Verbose, shell_word(line)) } else if e.voice.tells(.Info) {
+        let title = title_of(line)
+        if !title.is_empty() {
+            let text = b"# ".to_vec()
+            text.push_bytes(title)
+            text.push_str(" (for ")
+            text.push_bytes(e.shown_key(e.tasks[i].id))
+            text.push(')')
+            e.voice.tell(.Info, text)
+        }
+    }
+    e.files.still = false
+    e.tasks[i].step = .Ended
+    e.wanted = .Some(Job { task: t, line, grab })
+    .Wait
+}
+
+/// Adds the time that a command took to a list of such times.
+fn push_trace(mut out: Vec<u8>, title: [u8], from: u64, to: u64) {
+    out.push_u32_le((8 + title.len()).to_u32())
+    out.push_u32_le(std.f32.to_bits(seconds(from)))
+    out.push_u32_le(std.f32.to_bits(seconds(to)))
+    out.push_bytes(title)
+}
+
+fn seconds(ns: u64) -> f32 { (ns.to_f64() / 1000000000.0).to_f32() }
+
+/// A command has ended. Perhaps it said which files it used.
+fn Engine.command_ended(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let i = t.to_u64()
+    e.release(t)
+    let .Some(end) = std.mem.replace(mut e.tasks[i].ended, .None) else { return .Wait }
+    if end.status != 0 { fail failed_command(e.tasks[i].command, end, e.tasks[i].deps == .Msvc) }
+    let title = title_of(e.tasks[i].command)
+    if !title.is_empty() { push_trace(mut e.tasks[i].traces, latin1_of_utf8(title), e.tasks[i].since, e.now()) }
+    if e.tasks[i].deps != .Msvc { return e.after_command(t)? }
+    let names = shown_includes(e.tasks[i].prefix, end.output)
+    e.needs_late(t, names, .Showed)?
+}
+
+/// The words of the original for a command that failed.
+fn failed_command(line: Vec<u8>, end: JobEnd, grab: bool) -> Raised {
+    let name = if grab { "command" } else { "command_" }
+    let text = std.bytes.of_str("Development.Shake.$name, system command failed\nCommand line: /bin/sh -c ")
+    text.push_bytes(shell_word(line))
+    text.push_str("\nOriginal command line: ")
+    text.push_bytes(line)
+    text.push_str("\nExit code: ${end.status}\n")
+    let from: u64 = 0
+    while from < end.errors.len() && end.errors[from] == '\n' { from += 1 }
+    text.push_str("Stderr:\n")
+    text.push_bytes(end.errors.view_of()[from..end.errors.len()])
+    if from < end.errors.len() && end.errors[end.errors.len() - 1] != '\n' { text.push('\n') }
+    Raised { text, calls: [called(name, "Development/Ninja/All", if grab { 138 } else { 143 }, if grab { 49 } else { 32 })] }
+}
+
+/// A word as a shell would need it (`showCommandForUser2`).
+fn shell_word(word: Vec<u8>) -> Vec<u8> {
+    let plain = !word.is_empty()
+    for b in word { if is_space_byte(b) && b < 0x80 || b == '\\' || b == '\'' || b == '"' { plain = false } }
+    if plain { return word.clone() }
+    let out: Vec<u8> = ['\'']
+    for b in word { if b == '\'' { out.push_bytes(b"'\\''") } else { out.push(b) } }
+    out.push('\'')
+    out
+}
+
+/// The files that a compiler of Microsoft says it includes, without those that come with it (`parseShowIncludes`).
+fn shown_includes(prefix: Vec<u8>, output: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < output.len() {
+        let end = from
+        while end < output.len() && output[end] != '\n' { end += 1 }
+        if end - from >= prefix.len() && std.bytes.eq(output.view_of()[from..from + prefix.len()], prefix) {
+            let at = from + prefix.len()
+            while at < end && is_space_byte(output[at]) { at += 1 }
+            let name = output.view_of()[at..end].to_vec()
+            let upper = [ if c >= 97 { c - 32 } else { c } for c in name ]
+            if !contains(upper, b"PROGRAM FILES") && !contains(upper, b"MICROSOFT VISUAL STUDIO") { out.push(name) }
+        }
+        from = end + 1
+    }
+    out
+}
+
+fn contains(text: Vec<u8>, part: [u8]) -> bool {
+    let i: u64 = 0
+    while i + part.len() <= text.len() {
+        if std.bytes.eq(text.view_of()[i..i + part.len()], part) { return true }
+        i += 1
+    }
+    false
+}
+
+/// The command has run, or `--skip-commands` keeps it from running: now the file with more dependencies is needed, if there is one.
+fn Engine.after_command(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let i = t.to_u64()
+    if e.tasks[i].depfile.is_empty() { return .Go { to: .Includes } }
+    if e.tasks[i].deps == .Gcc { return .Go { to: .Depfile } }
+    let name = e.n.names.intern(e.tasks[i].depfile)
+    let id = e.file_key(e.normal_of(name))
+    e.needs(t, [id], .Depfile, true, .Depfile)?
+}
+
+fn Engine.depfile_there(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let text = read_file(e.tasks[t.to_u64()].depfile)?
+    e.needs_late(t, makefile_inputs(text), .Includes)?
+}
+
+/// Asks for files that a command has used already. With `--lint` they must not change because of that.
+fn Engine.needs_late(mut e: Engine, t: u32, names: Vec<Vec<u8>>, then: Step) -> Next needs { Hands } fails { Raised, Fallen } {
+    let files: Vec<u32> = Vec.with_capacity(names.len())
+    let ids: Vec<u32> = Vec.with_capacity(names.len())
+    for name in names {
+        let n = e.n.names.intern(name)
+        files.push(n)
+        let normal = e.normal_of(n)
+        ids.push(e.file_key(normal))
+    }
+    if e.o.lint is .None { return e.needs(t, ids, .Includes, true, then)? }
+    let before: Vec<Option<FileValue>> = []
+    for id in ids { before.push(e.whole_value(e.nodes[id.to_u64()].name, e.o.change)?) }
+    e.tasks[t.to_u64()].before = before
+    e.tasks[t.to_u64()].late = files
+    e.tasks[t.to_u64()].then = then
+    e.needs(t, ids, .Checked, true, .Checked)?
+}
+
+/// Whatever the output is now is the result.
+fn Engine.finish_statement(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised } {
+    e.drop_rspfile(t)
+    let id = e.tasks[t.to_u64()].id
+    let node = e.nodes[id.to_u64()]
+    let change: Change = if e.o.change == .ModtimeAndDigestInput { .Modtime } else { e.o.change }
+    if node.kind == FILE {
+        let .Some(v) = e.whole_value(node.name, change)? else { return .Done { outcome: Outcome { changed: .Different } } }
+        return e.answered(e.old_answer(id), .Direct { value: v })
+    }
+    let files = e.tasks[t.to_u64()].made.clone()
+    let now = e.values_of(files, change)? ?? []
+    let changed = Changed.Different
+    if e.old_values(id) is .Some(old) { if e.o.change.all_same(old, now) != .No { changed = .Same } }
+    .Done { outcome: Outcome { changed, result: list_bytes(now), checked: !now.is_empty() } }
+}
+
+fn Engine.drop_rspfile(mut e: Engine, t: u32) needs { std.sys.Fs } {
+    let i = t.to_u64()
+    if e.tasks[i].rspfile.is_empty() { return }
+    std.sys.Fs.remove(std.text.from_utf8_lossy(e.tasks[i].rspfile)) catch { _ => () }
+    e.tasks[i].rspfile = []
+}
+
+/// The dependencies of a rule without those that come a second time (`flattenDepends`).
+fn Engine.flat_depends(mut e: Engine, depends: Vec<u8>) -> Vec<u8> {
+    e.search += 1
+    if e.seen.len() < e.nodes.len() { grow(mut e.seen, e.nodes.len() + e.nodes.len() / 2, 0) }
+    let out: Vec<u8> = Vec.with_capacity(depends.len())
+    let at: u64 = 0
+    while at < depends.len() {
+        let end = at + 4 + word_at(depends, at).to_u64()
+        let start = out.len()
+        out.push_u32_le(0)
+        let i = at + 4
+        while i < end {
+            let id = word_at(depends, i)
+            i += 4
+            if e.seen[id.to_u64()] == e.search { continue }
+            e.seen[id.to_u64()] = e.search
+            out.push_u32_le(id)
+        }
+        let len = (out.len() - start - 4).to_u32()
+        if len == 0 { out.truncate(start) } else { for k in 0u64..4 { out[start + k] = (len >> (8 * k.to_u32()) & 0xFF).to_u8() } }
+        at = end
+    }
+    out
+}
+
+/// A rule has a result: it goes into the database, and to those who wait for it.
+fn Engine.done(mut e: Engine, t: u32, outcome: Outcome) needs { Hands } {
+    let i = t.to_u64()
+    let id = e.tasks[i].id
+    let k = id.to_u64()
+    let node = e.nodes[k]
+    if outcome.changed is .Nothing | .Stored && node.record != 0 {
+        if outcome.changed == .Stored {
+            let r = e.store.record(node.record)
+            let depends = e.store.bytes.view_of()[r.depends..r.depends_end].to_vec()
+            let traces = e.store.bytes.view_of()[r.traces..r.traces_end].to_vec()
+            e.write(id, outcome.result, Written { built: r.built, changed: r.changed, execution: std.f32.from_bits(r.execution), depends, traces })
+        }
+    } else {
+        let depends = e.flat_depends(std.mem.take(mut e.tasks[i].depends))
+        let traces = std.mem.take(mut e.tasks[i].traces)
+        let took = e.now() - e.tasks[i].began - e.tasks[i].waited
+        e.write(id, outcome.result, Written { built: e.step, changed: if outcome.changed == .Same { node.changed } else { e.step }, execution: seconds(took), depends, traces })
+    }
+    e.nodes[k].checked = outcome.checked
+    e.nodes[k].hidden = outcome.hidden
+    e.free_task(t)
+    e.settled(id, .Ready)
+}
+
+fn Engine.free_task(mut e: Engine, t: u32) {
+    e.tasks[t.to_u64()] = Task { id: 0, stack: 0, step: .Inputs }
+    e.free_tasks.push(t)
+}
+
+/// A rule raised an exception.
+fn Engine.fell(mut e: Engine, t: u32, r: Raised) needs { Hands } {
+    let text = e.shown_failure(e.tasks[t.to_u64()].stack, [], r)
+    if e.o.staunch {
+        let said = text.clone()
+        said.push_str("Continuing due to staunch mode")
+        e.voice.tell(.Error, said)
+    }
+    e.failures.push(Failure { text })
+    e.failed(t, (e.failures.len() - 1).to_u32())
+}
+
+/// A rule ends with a failure, its own or that of a key it needs.
+fn Engine.failed(mut e: Engine, t: u32, failure: u32) needs { Hands } {
+    let id = e.tasks[t.to_u64()].id
+    e.release(t)
+    e.drop_rspfile(t)
+    e.free_task(t)
+    if id == 0 {
+        if e.first_failure == 0 { e.first_failure = failure }
+        if !e.o.staunch { e.stopped = true }
+        return
+    }
+    e.nodes[id.to_u64()].failure = failure
+    e.settled(id, .Failed)
+}
+
+/// `--lint`: the files that a command used must not have changed since, and those that a statement makes must be among its inputs.
+fn Engine.check_late(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised } {
+    let i = t.to_u64()
+    let files = std.mem.take(mut e.tasks[i].late)
+    let before = std.mem.take(mut e.tasks[i].before)
+    for k in 0..files.len() {
+        let id = e.file_key(e.normal_of(files[k]))
+        let now = match e.old_answer(id) { .Some(.Direct { value }) => value, .Some(.Forward { value }) => value, _ => continue }
+        if before[k] is .Some(b) && e.o.change.same(b, now) != .No { continue }
+        fail late_change(e.shown_key(id), before[k].is_some())
+    }
+    e.set_up_written()
+    let made: Vec<u32> = []
+    for f in files { if get_at(e.rules.written, f) != 0 && !made.contains(f) { made.push(f) } }
+    let bad = e.not_before(e.tasks[i].edge, made)
+    sort_as_map(mut bad, e.n.names)
+    if !bad.is_empty() {
+        let list: Vec<(str, Vec<u8>)> = []
+        for b in bad { list.push(("File", utf8_of_latin1(e.n.names.get(b)))) }
+        fail Raised { text: structured("Lint checking error - ${if bad.len() == 1 { "file in deps is" } else { "files in deps are" }} generated and not a pre-dependency", list, "") }
+    }
+    .Go { to: e.tasks[i].then }
+}
+
+fn late_change(move file: Vec<u8>, there: bool) -> Raised {
+    Raised { text: structured("Lint checking error - 'needed' file required rebuilding", [("File", file), ("Error", std.bytes.of_str(if there { "File change" } else { "File created" }))], "") }
+}
+
+/// Those of some files that aren't among the inputs of a build statement, nor among what these are made from. The original compares the
+/// files as they are written with normalised inputs, so that `./a` isn't found there.
+fn Engine.not_before(mut e: Engine, edge: u32, files: Vec<u32>) -> Vec<u32> {
+    let left = files.clone()
+    let seen: Set<u32> = Set.new()
+    let edges: Vec<u32> = [edge]
+    let at: u64 = 0
+    while !left.is_empty() && at < edges.len() {
+        let x = e.n.edges[edges[at].to_u64()]
+        at += 1
+        let names: Vec<u32> = []
+        for i in x.outputs..x.order_only { e.resolve(e.n.files[i.to_u64()], 100, mut [], mut names) catch { _ => () } }
+        for raw in names {
+            let n = e.normal_of(raw)
+            if seen.contains(n) { continue }
+            let _ = seen.insert(n)
+            left.retain({ f => f != n })
+            let maker = get_at(e.rules.written, n)
+            if maker != 0 { edges.push(maker - 1) }
+        }
+    }
+    left
+}
+
+/// The files that the rules in a makefile depend on (`parseMakefile`).
+fn makefile_inputs(text: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    // Lines end with a carriage return, too, if the first one does.
+    let crlf = false
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            crlf = i > 0 && text[i - 1] == '\r'
+            break
+        }
+        if i + 1 == text.len() { crlf = text[i] == '\r' }
+    }
+    let line: Vec<u8> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = from
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let stop = end
+        if crlf && stop > from && text[stop - 1] == '\r' { stop -= 1 }
+        let goes_on = stop > from && text[stop - 1] == '\\'
+        line.push_bytes(text.view_of()[from..if goes_on { stop - 1 } else { stop }])
+        from = end + 1
+        if goes_on && from < text.len() {
+            line.push(' ')
+            continue
+        }
+        rule_inputs(line, mut out)
+        line.clear()
+    }
+    out
+}
+
+/// The files behind the colon in a line, once for each file before it.
+fn rule_inputs(line: Vec<u8>, mut out: Vec<Vec<u8>>) {
+    let end: u64 = 0
+    while end < line.len() && line[end] != '#' { end += 1 }
+    let colon: u64 = 0
+    while colon < end && line[colon] != ':' { colon += 1 }
+    let targets = makefile_words(line.view_of()[0..colon])
+    if targets.is_empty() || colon == end { return }
+    let inputs = makefile_words(line.view_of()[colon + 1..end])
+    for _ in targets { out.append_cloned(inputs) }
+}
+
+/// Words with spaces between them. A backslash before a space makes it part of the word.
+fn makefile_words(text: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && !is_space_byte(text[i]) { continue }
+        parts.push(text[from..i].to_vec())
+        from = i + 1
+    }
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let word = parts[i].clone()
+        i += 1
+        if word.is_empty() { continue }
+        while i < parts.len() && word[word.len() - 1] == '\\' {
+            let _ = word.try_pop()
+            word.push(' ')
+            word.push_bytes(parts[i])
+            i += 1
+        }
+        out.push(move word)
+    }
+    out
+}

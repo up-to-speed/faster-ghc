@@ -1,0 +1,260 @@
+/// Reads what the generated program would print out of its compiled form, LLVM's intermediate code as text (`clang -S -emit-llvm`).
+/// The compiler has worked out sizes, offsets and constants by then, so a program for a usual `.hsc` file is a row of calls whose
+/// arguments are all known. Where anything else is in it, the program has to run after all.
+namespace fhc.hsc2hs
+
+/// How many steps a program may take before we stop following it.
+const MOST_STEPS: u64 = 10_000_000
+
+/// A module of intermediate code.
+priv struct Compiled {
+    lines: Vec<(u64, u64)>
+    /// The strings, by name, as places in the code
+    strings: Map<str, (u64, u64)>
+    /// The lines of the function `main`
+    from: u64
+    end: u64
+    /// Where in `main` each label is
+    labels: Map<str, u64>
+}
+
+/// What the program prints. The statements `hsc_text_ (N)` stand for `texts[N]`.
+pub fn printed(code: [u8], texts: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let .Some(c) = compiled(code) else { return .None }
+    let out: Vec<u8> = []
+    let at = c.from
+    let steps: u64 = 0
+    while at < c.end {
+        steps += 1
+        if steps > MOST_STEPS { return .None }
+        let (a, b) = c.lines[at]
+        at += 1
+        let line = trimmed(code[a..b])
+        if line.is_empty() || line[0] == ';' { continue }
+        if std.bytes.starts_with(line, "ret ") { return if std.bytes.starts_with(line, "ret i32 0") { .Some(out) } else { .None } }
+        if std.bytes.starts_with(line, "br label %") {
+            let .Some(to) = c.labels.get_view(word_at(line, 10)) else { return .None }
+            at = to.to_owned()
+            continue
+        }
+        for w in ["br ", "switch ", "unreachable", "invoke ", "indirectbr ", "callbr ", "resume "] { if std.bytes.starts_with(line, w) { return .None } }
+        if call_in(line) is .Some(call) { if !c.follow(code, call, texts, mut out) { return .None } }
+    }
+    .None
+}
+
+/// Finds the parts of a module. Nothing if the program needs something that only the linker finds: whether it does is then for the
+/// linker to say.
+priv fn compiled(code: [u8]) -> Option<Compiled> {
+    let c = Compiled { lines: [], strings: Map.new(), from: 0, end: 0, labels: Map.new() }
+    let at: u64 = 0
+    while at < code.len() {
+        let end = at
+        while end < code.len() && code[end] != '\n' { end += 1 }
+        c.lines.push((at, end))
+        at = end + 1
+    }
+    let i: u64 = 0
+    while i < c.lines.len() {
+        let (a, b) = c.lines[i]
+        i += 1
+        if a == b { continue }
+        let line = code[a..b]
+        if line[0] == '@' {
+            let name = word_at(line, 1)
+            let rest = line[1 + name.len()..line.len()]
+            if std.bytes.starts_with(rest, " = external ") || std.bytes.starts_with(rest, " = extern_weak ") { return .None }
+            if find(rest, " c\"") is .Some(q) {
+                let from = a + 1 + name.len() + q + 3
+                let to = from
+                while to < b && code[to] != '"' { to += 1 }
+                c.strings.insert(name, (from, to))
+            } else if find(rest, " x i8] zeroinitializer").is_some() { c.strings.insert(name, (a, a)) }
+        } else if std.bytes.starts_with(line, "declare ") {
+            let name = if find(line, " @") is .Some(q) { word_at(line, q + 2) } else { "" }
+            if !name.starts_with("llvm.") && !name.starts_with("hsc_") { return .None }
+        } else if std.bytes.starts_with(line, "define ") && find(line, " @main(").is_some() {
+            c.from = i
+            while i < c.lines.len() {
+                let (p, q) = c.lines[i]
+                if q > p && code[p] == '}' { break }
+                if q > p && code[p] != ' ' && code[p] != ';' { c.labels.insert(word_at(code[p..q], 0), i + 1) }
+                i += 1
+            }
+            c.end = i
+        }
+    }
+    if c.end == 0 { return .None }
+    .Some(move c)
+}
+
+priv struct Call { name: str, args: Vec<Vec<u8>> }
+
+/// The call that a line makes.
+priv fn call_in(line: [u8]) -> Option<Call> {
+    let at = if std.bytes.starts_with(line, "call ") { 0u64 } else if find(line, " call ") is .Some(i) { i } else { return .None }
+    let .Some(q) = find(line[at..line.len()], " @") else { return .Some(Call { name: "?", args: [] }) }
+    let name = word_at(line, at + q + 2)
+    let i = at + q + 2 + name.len()
+    if i >= line.len() || line[i] != '(' { return .Some(Call { name: "?", args: [] }) }
+    let args: Vec<Vec<u8>> = []
+    let depth: u64 = 0
+    let from = i + 1
+    while i < line.len() {
+        let b = line[i]
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if depth == 0 || depth == 1 && b == ',' {
+            let arg = trimmed(line[from..i])
+            if !arg.is_empty() { args.push(arg.to_vec()) }
+            from = i + 1
+            if depth == 0 { break }
+        }
+        i += 1
+    }
+    .Some(Call { name, args })
+}
+
+/// Does what a call does. False if that isn't known.
+priv fn Compiled.follow(c: Compiled, code: [u8], call: Call, texts: Vec<Vec<u8>>, mut out: Vec<u8>) -> bool {
+    if call.name.starts_with("llvm.") || call.name == "hsc_stdout" { return true }
+    if call.args.is_empty() { return false }
+    let args = [c.argument(code, a) for a in call.args]
+    match call.name {
+        "hsc_text_" => {
+            let .Number { value, .. } = args[0] else { return false }
+            out.push_bytes(texts[value.to_u64()])
+        }
+        "hsc_printf" => {
+            let .Text { bytes } = args[0] else { return false }
+            let .Some(text) = print_formatted(bytes, args.view_of()[1..args.len()]) else { return false }
+            out.push_bytes(text)
+        }
+        "hsc_const_str_" => {
+            let .Text { bytes } = args[0] else { return false }
+            push_haskell_string(mut out, bytes)
+        }
+        "hsc_haskellize_" => {
+            let .Text { bytes } = args[0] else { return false }
+            push_haskell_name(mut out, bytes)
+        }
+        "hsc_fputs" => {
+            let .Text { bytes } = args[0] else { return false }
+            out.push_bytes(bytes)
+        }
+        "hsc_putchar" => {
+            let .Number { value, .. } = args[0] else { return false }
+            out.push((value & 0xFF).to_u8())
+        }
+        _ => { return false }
+    }
+    true
+}
+
+/// An argument such as `i64 noundef 42` or `ptr noundef @.str.1`.
+priv fn Compiled.argument(c: Compiled, code: [u8], arg: Vec<u8>) -> Argument {
+    let type_end = arg.len()
+    for i in 0..arg.len() { if arg[i] == ' ' && i < type_end { type_end = i } }
+    let from = arg.len()
+    while from > 0 && arg[from - 1] != ' ' { from -= 1 }
+    let value = arg.view_of()[from..arg.len()]
+    let kind = arg.view_of()[0..type_end]
+    if kind.len() > 1 && kind[0] == 'i' && kind[kind.len() - 1] != '*' {
+        let bits = std.num.parse_u32(std.text.from_utf8_lossy(kind[1..kind.len()])) catch { _ => return .Unknown }
+        if bits > 64 { return .Unknown }
+        let text = std.text.from_utf8_lossy(value)
+        if text == "true" || text == "false" { return .Number { bits, value: if text == "true" { 1 } else { 0 } } }
+        return .Number { bits, value: std.num.parse_i64(text) catch { _ => return .Unknown } }
+    }
+    // Older compilers write a pointer to a string as `i8* getelementptr inbounds ([5 x i8], [5 x i8]* @.str, i64 0, i64 0)`.
+    let name = if value.len() > 1 && value[0] == '@' { word_at(value, 1) } else if std.bytes.ends_with(arg, ", i64 0, i64 0)") {
+        if find(arg, "* @") is .Some(q) { word_at(arg, q + 3) } else { "" }
+    } else { "" }
+    if name == "" { return .Unknown }
+    let .Some(place) = c.strings.get_view(name) else { return .Unknown }
+    let (a, b) = place.to_owned()
+    let bytes: Vec<u8> = []
+    let i = a
+    while i < b {
+        let byte = code[i]
+        i += 1
+        if byte == '\\' && i < b {
+            if code[i] == '\\' { i += 1 } else if i + 1 < b {
+                byte = hex(code[i]) * 16 + hex(code[i + 1])
+                i += 2
+            }
+        }
+        if byte == 0 { break }
+        bytes.push(byte)
+    }
+    .Text { bytes }
+}
+
+priv fn hex(b: u8) -> u8 { if b >= 'a' { b - 'a' + 10 } else if b >= 'A' { b - 'A' + 10 } else { b - '0' } }
+
+/// The name of a value or a label that starts at `at`, without the quotes that odd names have.
+priv fn word_at(line: [u8], at: u64) -> str {
+    let end = at
+    while end < line.len() && (is_alnum(line[end]) || line[end] == '.' || line[end] == '_' || line[end] == '$' || line[end] == '-' || line[end] == '\\') { end += 1 }
+    std.text.from_utf8_lossy(line[at..end])
+}
+
+/// The first place of `what` in `line`.
+priv fn find(line: [u8], what: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + what.len() <= line.len() {
+        if line[i] == what[0] && std.bytes.eq(line[i..i + what.len()], what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn trimmed(line: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = line.len()
+    while a < b && line[a] == ' ' { a += 1 }
+    while b > a && line[b - 1] == ' ' { b -= 1 }
+    line[a..b]
+}
+
+/// What the macro `hsc_const_str` prints: a Haskell string.
+priv fn push_haskell_string(mut out: Vec<u8>, text: [u8]) {
+    out.push('"')
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '"' || b == '\\' {
+            out.push('\\')
+            out.push(b)
+        } else if b >= 0x20 && b <= 0x7E { out.push(b) } else {
+            out.push('\\')
+            out.push_u64(b.to_u64())
+            if i + 1 < text.len() && is_digit(text[i + 1]) { out.push_str("\\&") }
+        }
+    }
+    out.push('"')
+}
+
+/// What the macro `hsc_haskellize` prints: `FOO_BAR` as `fooBar`.
+priv fn push_haskell_name(mut out: Vec<u8>, text: [u8]) {
+    let up = false
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '_' && i > 0 {
+            up = true
+            continue
+        }
+        let small = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push(if up && small >= 'a' && small <= 'z' { small - 32 } else { small })
+        up = false
+    }
+}
+
+priv const SAMPLE: str = "@.str = private unnamed_addr constant [5 x i8] c\"%llu\\00\", align 1\n@.str.1 = private unnamed_addr constant [8 x i8] c\"FOO_BAR\\00\", align 1\n\ndefine i32 @main() #0 {\n  %1 = alloca i32, align 4\n  store i32 0, ptr %1, align 4\n  call void @hsc_text_(i32 noundef 1)\n  br label %2\n\n2:                                                ; preds = %0\n  %3 = call i32 (ptr, ...) @hsc_printf(ptr noundef @.str, i64 noundef 42)\n  call void @hsc_haskellize_(ptr noundef @.str.1)\n  ret i32 0\n}\n\ndeclare i32 @hsc_printf(ptr noundef, ...) #1\n"
+
+test "a program that is a row of calls" {
+    let texts: Vec<Vec<u8>> = [std.bytes.of_str("a"), std.bytes.of_str("b ")]
+    let told = if printed(std.bytes.of_str(SAMPLE), texts) is .Some(b) { std.text.from_utf8_lossy(b) } else { "?" }
+    assert told == "b 42fooBar"
+    assert printed(std.bytes.of_str("$SAMPLE\ndeclare i32 @puts(ptr)\n"), texts).is_none()
+    assert printed(std.bytes.of_str(SAMPLE.replace("i64 noundef 42", "i64 noundef %5")), texts).is_none()
+}

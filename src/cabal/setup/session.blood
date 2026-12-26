@@ -1,0 +1,176 @@
+// Opens a component in GHC's interactive mode. Port of repl_setupHooks and replComponent in
+// Distribution.Simple.Build, and of runReplOrWriteFlags in Distribution.Simple.GHC.Build.Link
+// (Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// How an interactive session is started.
+pub struct SessionOptions {
+    /// Leaves the component's own modules out.
+    pub no_load: bool = false
+    /// More arguments for GHC.
+    pub flags: Vec<str> = []
+    /// Writes the arguments for GHC into this directory instead of starting it.
+    pub into: str = ""
+}
+
+/// Builds what a component needs of the same package, and opens the component itself, which is the
+/// last of `builds`.
+pub fn open_session(builds: Vec<ComponentBuild>, p: Plan, s: SessionOptions) needs { Programs } fails { StepFailed } {
+    if builds.is_empty() { return }
+    let main = builds[builds.len() - 1]
+    main.make_internal_database()?
+    for b in builds[0..builds.len() - 1] { ComponentBuild { for_session: true, ..b.clone() }.build(p)? }
+    main.open(p, s)?
+}
+
+fn ComponentBuild.open(b: ComponentBuild, p: Plan, s: SessionOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    b.check_interface()?
+    std.sys.Fs.make_dir_all(b.at(b.dir())) catch { e => fail io_failed(e) }
+    b.write_generated()?
+    b.preprocess(p)?
+    let made = b.made_sources()
+    let full = if b.component.is_detailed() { b.suite_library() } else { b.clone() }
+    if b.component.kind != .ForeignLibrary { full.component.build.items[Item.CSources.at()].append_move(made) }
+    // GHC interprets the modules, so the other sources are only needed for that.
+    if full.is_library() { full.options = BuildOptions { vanilla: true, shared: false, static_: false, profiled: false, profiled_shared: false, ..full.options.clone() } }
+    std.sys.Fs.make_dir_all(b.at(full.object_dir())) catch { e => fail io_failed(e) }
+    let inputs = full.inputs()?
+    full.compile_sources(inputs)?
+    if full.is_library() && inputs.modules.is_empty() { b.voice.warn("No exposed modules") }
+    let o = full.session_options(inputs, s)
+    if s.into != "" { return full.write_session(o, in_dir(b.here, s.into))? }
+    let c = full.with_path(o.extra_path).command(full.tool("ghc")?, o.arguments(full.compiler))
+    b.voice.converse(c)?
+}
+
+/// Runs a program that talks with the user.
+pub fn Voice.converse(v: Voice, c: std.sys.Command) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let exit = on_terminal(c) catch { e => fail not_started(c, e) }
+    v.ended(c.program, exit)
+    if exit_number(exit) != 0 { fail StepFailed { status: exit_number(exit) } }
+}
+
+/// The options for the modules and for linking at once, as there is only this call of GHC.
+fn ComponentBuild.session_options(b: ComponentBuild, inputs: Inputs, s: SessionOptions) -> GhcOptions needs { std.sys.Fs } {
+    let o = b.with_linking(inputs, .Static)
+    o.mode = .Some(.Interactive)
+    o.link_mode = .None
+    o.optimization = .Some(0)
+    o.hpc_dir = ""
+    o.extra.retain { x: str => !x.starts_with("-O") && !is_among(["-debug", "-threaded", "-ticky", "-eventlog", "-prof", "-unreg"], x) }
+    o.extra.append_cloned(s.flags)
+    if s.no_load {
+        o.input_modules = []
+        o.input_files = []
+    }
+    o
+}
+
+/// Writes the arguments for a session with several components: a file named after the unit, and one
+/// in `paths` that says how GHC is called.
+fn ComponentBuild.write_session(b: ComponentBuild, o: GhcOptions, into: str) needs { std.sys.Fs } fails { StepFailed } {
+    std.sys.Fs.make_dir_all("$into/paths") catch { e => fail io_failed(e) }
+    let ghc = b.tool("ghc")?
+    std.sys.Fs.write_atomic("$into/paths/${b.unit}", ghc.encoded(variable(b.env, "PATH") ?? "")) catch { e => fail io_failed(e) }
+    let args: Vec<str> = ["-this-package-name", b.package.name.clone(), "-working-dir", b.source.clone()]
+    for r in b.component.reexports {
+        args.push("-reexported-module")
+        args.push(r.name.clone())
+    }
+    for m in b.items(.OtherModules) {
+        args.push("-hidden-module")
+        args.push(m.clone())
+    }
+    args.append_move(GhcOptions { mode: .None, ..o.clone() }.arguments(b.compiler))
+    args.append_cloned(ghc.last)
+    write_file("$into/${b.unit}", response_file(args))?
+}
+
+// ---- How GHC is called ----
+
+/// A program with its search path in the format of Haskell's `binary`, as a `ConfiguredProgram`.
+/// Only what is needed to run it is filled in.
+fn Tool.encoded(t: Tool, path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_text(mut out, t.name)
+    out.push_byte(0)
+    push_count(mut out, 0)
+    push_count(mut out, t.last.len())
+    for a in t.last { push_text(mut out, a) }
+    push_count(mut out, 1)
+    push_text(mut out, "PATH")
+    out.push_byte(1)
+    push_text(mut out, path)
+    push_count(mut out, 0)
+    out.push_byte(1)
+    push_text(mut out, t.path)
+    push_count(mut out, 0)
+    out.view_of().to_vec()
+}
+
+fn push_count(mut out: std.bytes.Bytes, n: u64) { for i in 0..8 { out.push_byte((n >> (56 - 8 * i)).to_u8()) } }
+
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    let n: u64 = 0
+    for i in 0..text.len() { if !is_inside(text.byte(i)) { n += 1 } }
+    push_count(mut out, n)
+    out.push_str(text)
+}
+
+/// Reads what `encoded` or a package's own `Setup` wrote.
+struct Decoder { data: Vec<u8>, at: u64 }
+
+fn Decoder.byte(mut d: Decoder) -> u8 {
+    d.at += 1
+    if d.at <= d.data.len() { d.data[d.at - 1] } else { 0 }
+}
+
+fn Decoder.count(mut d: Decoder) -> u64 {
+    let n: u64 = 0
+    for _ in 0..8 { n = n << 8 | d.byte().to_u64() }
+    // A list has no more items than there are bytes left.
+    std.num.min(n, d.data.len())
+}
+
+/// A list of characters, each in UTF-8.
+fn Decoder.text(mut d: Decoder) -> str {
+    let n = d.count()
+    let from = d.at
+    for _ in 0..n {
+        d.at += 1
+        while d.at < d.data.len() && is_inside(d.data[d.at]) { d.at += 1 }
+    }
+    let end = std.num.min(d.at, d.data.len())
+    if from >= end { "" } else { std.text.from_utf8_lossy(d.data[from..end]) }
+}
+
+/// Whether a byte continues a character that began before it.
+fn is_inside(c: u8) -> bool { c >= 128 && c < 192 }
+
+/// The search path in a file with a program.
+pub fn program_search_path(data: [u8]) -> Option<str> {
+    let d = Decoder { data: data.to_vec(), at: 0 }
+    let _ = d.text()
+    if d.byte() == 1 { if d.byte() == 0 { let _ = d.count() } else { for _ in 0..d.count_after(8) { let _ = d.count() } } }
+    for _ in 0..2 { for _ in 0..d.count() { let _ = d.text() } }
+    for _ in 0..d.count() {
+        let name = d.text()
+        if d.byte() == 0 { continue }
+        let value = d.text()
+        if name == "PATH" { return .Some(value) }
+    }
+    .None
+}
+
+/// Skips some bytes and reads a count.
+fn Decoder.count_after(mut d: Decoder, skipped: u64) -> u64 {
+    d.at += skipped
+    d.count()
+}
+
+test "a program for a session" {
+    let t = Tool { name: "ghc", path: "/bin/ghc", version: .None, first: [], last: ["-O1", "ä b"].to_vec() }
+    assert program_search_path(t.encoded("/usr/bin:/ö")) == .Some("/usr/bin:/ö")
+    // One with a version of five numbers and none of the variables.
+    assert program_search_path([0, 0, 0, 0, 0, 0, 0, 1, 'x', 1, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4]) == .None
+}

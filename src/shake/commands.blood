@@ -1,0 +1,170 @@
+/// Running the commands of build statements next to the rules: one thread for each that may run at once. Port of General.{Pool,Process}
+/// (shake 0.19.8, BSD-3-Clause) as far as commands of Ninja files need it.
+namespace fhc.shake
+
+/// How a command ended.
+pub struct JobEnd {
+    task: u32 = 0
+    /// Its exit code, or minus the number of the signal that ended it
+    status: i64 = 0
+    /// What it wrote to the standard error, and to the standard output if somebody wants to know
+    errors: Vec<u8> = []
+    output: Vec<u8> = []
+}
+
+/// The processes that run now, each with its task.
+struct Children { list: Vec<(u32, u32)> = [] }
+
+/// What threads that run commands need.
+pub bundle Runners = { std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+/// Runs commands until there are no more.
+fn serve(jobs: std.sync.Channel<Job>, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) needs { Runners } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let _ = ends.send(run_job(job, children))
+        continue()
+    }
+}
+
+fn run_job(job: Job, children: std.sync.Mutex<Children>) -> JobEnd needs { Runners } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", std.text.from_utf8_lossy(job.line)]
+    let end = JobEnd { task: job.task }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: if job.grab { .Capture } else { .Inherit }, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, options) catch { e => {
+        end.status = 127
+        end.errors = std.bytes.of_str("/bin/sh: ${e}\n")
+        return end
+    } }
+    let pid = child.pid()
+    let _: () = children.with({ c => c.list.push((job.task, pid)) })
+    child.close_stdin()
+    if job.grab {
+        // This reads both streams at once, or the command could wait for ever until somebody reads the other one.
+        let out = child.close() catch { _ => return end }
+        end.output = std.bytes.of_str(out.stdout)
+        end.errors = std.bytes.of_str(out.stderr)
+        std.sys.Stdio.write_err_bytes(end.errors) catch { _ => () }
+        end.status = status_of(out.status)
+    } else {
+        loop {
+            let some = std.bytes.Bytes.with_capacity(65536)
+            let n = child.read_stderr_some(mut some) catch { _ => 0 }
+            if n == 0 { break }
+            std.sys.Stdio.write_err_bytes(some.view_of()) catch { _ => () }
+            end.errors.push_bytes(some.view_of())
+        }
+        let exit = child.wait() catch { _ => return end }
+        end.status = status_of(exit)
+    }
+    let _: () = children.with({ c => c.list.retain({ x => x.0 != job.task }) })
+    end
+}
+
+fn status_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0 - number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+/// Runs rules as long as something can be done without waiting for a command. Gives the first command that has to run.
+fn Engine.next_job(mut e: Engine) -> Option<Job> needs { Hands } {
+    while !e.stopped {
+        if e.failing.take() is .Some(t) { e.resume(t) }
+        else if e.resuming.take() is .Some(t) { e.resume(t) }
+        else if e.starting.take() is .Some(x) { e.begin(x / 2, x % 2 == 1) }
+        else { return .None }
+        if e.wanted.is_some() { return std.mem.replace(mut e.wanted, .None) }
+    }
+    .None
+}
+
+/// Runs rules and commands until nothing is left to do or something fails. True if the user has pressed Ctrl-C.
+fn Engine.work(mut e: Engine) -> bool needs { Hands, Runners, Kernel, std.sys.Signals } fails { StoreFailed } {
+    // Often there is nothing to run, and then this needs no threads.
+    let first = e.next_job()
+    if first is .None { return false }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let ends: std.sync.Channel<JobEnd> = std.sync.Channel.unbounded()
+    let children = std.sync.Mutex.new(Children {})
+    let lanes = std.num.min(e.threads, e.n.edges.len() + 1)
+    let result: Result<bool, StoreFailed> = .Ok(false)
+    scope {
+        let servers = fork { let _ = std.tasks.run_workers(lanes, { _ => serve(jobs, ends, children) }) }
+        result = try e.drive(first, jobs, ends, children)
+        jobs.close()
+        servers.join_ok()
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move ends)
+    let _ = std.sync.Mutex.into_inner(move children)
+    match result { .Ok(b) => b, .Err(x) => fail StoreFailed { text: x.text.clone() } }
+}
+
+/// Hands out commands and goes on with rules when they end.
+fn Engine.drive(mut e: Engine, first: Option<Job>, jobs: std.sync.Channel<Job>, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) -> bool needs { Hands, Kernel, std.sys.Process, std.sys.Signals } fails { StoreFailed } {
+    let watcher = std.sys.Signals.open([.Int]) catch { _ => return false }
+    let interrupted = false
+    let result: Result<(), StoreFailed> = .Ok(())
+    let job = first.clone()
+    let saved = e.now()
+    loop {
+        // As many commands as may run at once.
+        loop {
+            if job is .None { break }
+            if job is .Some(j) { let _ = jobs.send(j.clone()) }
+            e.busy += 1
+            job = if e.busy < e.threads { e.next_job() } else { .None }
+        }
+        if e.stopped || e.busy == 0 { break }
+        if e.now() - saved > 1_000_000_000 {
+            saved = e.now()
+            let r = try e.store.save()
+            if r is .Err(_) {
+                result = move r
+                break
+            }
+        }
+        match ends.recv_timeout(100_000_000) {
+            .Ok(end) => {
+                e.busy -= 1
+                let t = end.task
+                e.tasks[t.to_u64()].ended = .Some(end)
+                // The thread that ran the command goes on with its rule before any other.
+                e.resume(t)
+                job = if e.wanted.is_some() { std.mem.replace(mut e.wanted, .None) } else { e.next_job() }
+            }
+            .Err(_) => {
+                let signal = std.sys.Signals.try_recv(watcher) catch { _ => .None }
+                if signal.is_some() {
+                    interrupted = true
+                    break
+                }
+            }
+        }
+    }
+    if e.busy > 0 { e.end_commands(ends, children) }
+    watcher.close() catch { _ => () }
+    if result is .Err(x) { fail StoreFailed { text: x.text.clone() } }
+    interrupted
+}
+
+/// Ends the commands that run, as if somebody had pressed Ctrl-C, and more firmly after three seconds.
+fn Engine.end_commands(mut e: Engine, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) needs { std.sys.Process, Kernel } {
+    let running: Vec<(u32, u32)> = children.with({ c => c.list.clone() })
+    for (_, pid) in running { signal_group(pid, SIGNAL_INTERRUPT) }
+    let firm = false
+    while e.busy > 0 {
+        match ends.recv_timeout(3_000_000_000) {
+            .Ok(_) => e.busy -= 1,
+            .Err(_) => {
+                if firm { return }
+                firm = true
+                for (_, pid) in running { signal_group(pid, SIGNAL_TERMINATE) }
+            }
+        }
+    }
+}

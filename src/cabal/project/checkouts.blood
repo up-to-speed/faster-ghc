@@ -1,0 +1,289 @@
+// The packages that a project takes from repositories of version control. Port of syncAndReadSourcePackagesRemoteRepos
+// (Distribution.Client.ProjectConfig) and of the driver for git in Distribution.Client.VCS (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// Where checkouts of git repositories come from.
+pub struct Checkouts {
+    /// Another build directory's sources. A checkout there is used as it is if it's at the wanted commit.
+    pub others: str = ""
+    /// A directory where all projects keep what planning needs of their checkouts: the descriptions and the packed
+    /// packages, 1 MB where a repository with its history can take 100. Nothing is kept if it's empty.
+    pub kept: str = ""
+    /// Whether git may be asked for what's missing. Otherwise that is an error.
+    pub fetch: bool = true
+    /// Whether git is told to say less.
+    pub quiet: bool = false
+}
+
+/// The kinds of version control in the order cabal has them, and their names in Haskell.
+const CHECKOUT_KINDS: [(str, str); 9] = [
+    ("darcs", "Darcs"), ("git", "Git"), ("svn", "SVN"), ("cvs", "CVS"), ("mercurial", "Mercurial"), ("gnuarch", "GnuArch"), ("bazaar", "Bazaar"),
+    ("monotone", "Monotone"), ("pijul", "Pijul"),
+]
+
+fn kind_rank(kind: str) -> u64 {
+    for i in 0..CHECKOUT_KINDS.len() { if CHECKOUT_KINDS[i].0 == kind { return i } }
+    CHECKOUT_KINDS.len()
+}
+
+/// The directory's name for checkouts of a place: a short name and a hash.
+fn checkout_name(c: Checkout) -> str {
+    let name = short_name(without_extension(file_name(without_slash(c.location))))
+    let kind = kind_rank(c.kind)
+    let shown = if kind < CHECKOUT_KINDS.len() { "KnownRepoType ${CHECKOUT_KINDS[kind].1}" } else { "OtherRepoType ${haskell_string(c.kind)}" }
+    "$name-${hash_text("${c.location}$shown")}"
+}
+
+/// The same place, revision and command; only the subdirectory may differ.
+fn same_checkout(a: Checkout, b: Checkout) -> bool { a.kind == b.kind && a.location == b.location && a.tag == b.tag && a.branch == b.branch && a.command == b.command }
+
+fn compare_options(a: Option<str>, b: Option<str>) -> Ordering {
+    if a is .Some(x) { if b is .Some(y) { x.cmp(y) } else { .Greater } } else if b.is_some() { .Less } else { .Equal }
+}
+
+/// One checkout, and the directories in it that have packages. An empty list stands for its root.
+struct CheckoutPlace { from: Checkout, dir: str, subdirs: Vec<Vec<str>> }
+
+/// The checkouts that sections ask for, those of one repository together, in cabal's order.
+fn checkout_groups(sections: Vec<Checkout>, sources: str) -> Vec<Vec<CheckoutPlace>> {
+    let all = sections.clone()
+    all.reverse()
+    all.sort_by({ (a: Checkout, b: Checkout) -> Ordering => kind_rank(a.kind).cmp(kind_rank(b.kind)).then(a.location.cmp(b.location)).then(compare_options(a.tag, b.tag)).then(compare_options(a.branch, b.branch)) })
+    let out: Vec<Vec<CheckoutPlace>> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let first = all[at].clone()
+        if at == 0 || all[at - 1].kind != first.kind || all[at - 1].location != first.location { out.push([]) }
+        let subdirs: Vec<Vec<str>> = []
+        while at < all.len() && same_checkout(all[at], first) {
+            if all[at].subdirs.is_empty() { subdirs.push([]) }
+            for s in all[at].subdirs { subdirs.push([s.clone()]) }
+            at += 1
+        }
+        subdirs.reverse()
+        let group = out.len() - 1
+        let dir = "$sources/${checkout_name(first)}"
+        if !out[group].is_empty() { dir.push("-${out[group].len() + 1}") }
+        out[group].push(CheckoutPlace { from: first, dir, subdirs })
+    }
+    out
+}
+
+/// What must stay the same for the checkouts of a repository to be good: what the project says about them, and the
+/// descriptions of their packages. Empty if there are none yet.
+fn state_of(group: Vec<CheckoutPlace>) -> str needs { std.sys.Fs } {
+    let text = ""
+    for p in group {
+        if !is_dir(p.dir) { return "" }
+        text.push("${p.from.location}\n${p.from.wanted()}\n${std.text.join(p.from.command, "\n")}\n")
+        for s in p.subdirs {
+            let dir = if s.is_empty() { p.dir.clone() } else { in_dir(p.dir, s[0]) }
+            for f in descriptions_in(dir) { text.push("$dir/$f\n${text_of("$dir/$f")}\n") }
+        }
+    }
+    hash_text(text)
+}
+
+/// Fetches what `source-repository-package` sections name and reads the packages.
+fn ProjectPackages.checkouts(mut out: ProjectPackages, dist: DistLayout, settings: ProjectSettings, how: Checkouts, mut warnings: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    if settings.checkouts.is_empty() { return }
+    // The state in which each repository's checkouts were left.
+    let notes = dist.cache("fhc-checkouts")
+    let old = text_of(notes)
+    let known = Map<str, str>.new()
+    for line in std.text.lines(old) {
+        let part = split_all(line, " ")
+        if part.len() == 2 { known.insert(part[0].clone(), part[1].clone()) }
+    }
+    let offline = settings.options.switch_(.Offline) == .Some(true)
+    let new = ""
+    for group in checkout_groups(settings.checkouts, dist.sources()) {
+        let first = group[0].from.clone()
+        let name = checkout_name(first)
+        if first.kind != "git" { fail Failure { code: 0, text: "source repositories of type '${first.kind}' are not supported yet." } }
+        let noted = if known.get_view(name) is .Some(n) { n.to_owned() } else { "" }
+        let places = group.clone()
+        let fresh = false
+        if noted == "" || noted != state_of(group) {
+            // They may be there although we didn't fetch them.
+            let missing = false
+            for i in 0..places.len() {
+                let there = places[i].at_hand(how)
+                if there == "" { missing = true } else { places[i].dir = there }
+            }
+            if missing || how.fetch && (noted != "" || offline) {
+                if !how.fetch { fail Failure { code: 0, text: "${first.location}: not fetched yet." } }
+                places = group.clone()
+                fresh = true
+                if offline {
+                    warnings.push("--offline was specified, skipping sync of repositories:")
+                    for p in places { warnings.push(p.from.location.clone()) }
+                } else { sync(places, search_path(settings.options.words(.ExtraProgPath)), how.quiet)? }
+                for p in places { if !p.from.command.is_empty() { run_in(p.dir, p.from.command[0], [w.clone() for w in p.from.command[1..]])? } }
+            }
+        }
+        for p in places { out.read_checkout(p, fresh, how)? }
+        if places[0].dir == group[0].dir { new.push("$name ${state_of(group)}\n") }
+    }
+    if new != old {
+        std.sys.Fs.make_dir_all(dir_of(notes)) catch { _ => () }
+        std.sys.Fs.write_atomic(notes, new) catch { _ => () }
+    }
+}
+
+/// Where a repository's checkout is kept for all projects. Nowhere if a command may have changed its files.
+fn CheckoutPlace.kept(p: CheckoutPlace, how: Checkouts) -> str {
+    if how.kept == "" || p.from.wanted().len() != 40 || !p.from.command.is_empty() { "" } else { "${how.kept}/${p.from.wanted()}/${file_name(p.dir)}" }
+}
+
+/// Where a checkout of the wanted commit is: in its place, in another build directory, or where all projects keep theirs.
+fn CheckoutPlace.at_hand(p: CheckoutPlace, how: Checkouts) -> str needs { std.sys.Fs } {
+    if p.from.is_at(p.dir) { return p.dir.clone() }
+    if how.others != "" {
+        let other = "${how.others}/${file_name(p.dir)}"
+        if p.from.is_at(other) { return other }
+    }
+    let kept = p.kept(how)
+    if kept != "" && p.from.is_at(kept) && p.subdirs.all({ s => !descriptions_in(if s.is_empty() { kept.clone() } else { in_dir(kept, s[0]) }).is_empty() }) { return kept }
+    ""
+}
+
+/// Reads the packages of a checkout, and packs them if it's a fresh one.
+fn ProjectPackages.read_checkout(mut out: ProjectPackages, p: CheckoutPlace, fresh: bool, how: Checkouts) needs { std.sys.Fs } fails { Failure } {
+    let kept = p.kept(how)
+    out.inputs.push("${p.dir}/.git/HEAD")
+    for s in p.subdirs {
+        let dir = if s.is_empty() { p.dir.clone() } else { in_dir(p.dir, s[0]) }
+        if !is_dir(dir) { fail io_failure(dir, "getDirectoryContents:openDirStream", .NotFound) }
+        let files = descriptions_in(dir)
+        if files.len() != 1 { fail Failure { code: BARE, text: if files.is_empty() { "NoCabalFileFound ${haskell_string(dir)}" } else { "MultipleCabalFilesFound ${haskell_string(dir)}" } } }
+        let path = in_dir(dir, files[0])
+        out.inputs.push(path.clone())
+        let description = read_description(path, path)?
+        let archive = "${p.dir}-${description.package.id()}.tar.gz"
+        if fresh || !is_file(archive) {
+            let bytes = pack(description, dir, files[0])?
+            std.sys.Fs.write_atomic(archive, bytes) catch { e => fail Failure { code: 0, text: "${e}" } }
+        }
+        if kept != "" && p.dir != kept {
+            // The description comes last: with it, the package is there.
+            keep_copy(archive, "$kept-${description.package.id()}.tar.gz")
+            keep_copy(path, in_dir(if s.is_empty() { kept.clone() } else { in_dir(kept, s[0]) }, files[0]))
+        }
+        out.all.push(ProjectPackage { description, place: .Checkout { from: Checkout { subdirs: s.clone(), ..p.from.clone() }, archive }, file: path })
+    }
+    if kept != "" && p.dir != kept && !p.from.is_at(kept) {
+        std.sys.Fs.make_dir_all("$kept/.git") catch { _ => () }
+        std.sys.Fs.write_atomic("$kept/.git/HEAD", p.from.wanted()) catch { _ => () }
+    }
+}
+
+/// The names of the `.cabal` files in a directory.
+fn descriptions_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    [ e.name.clone() for e in std.sys.Fs.list(dir) catch { _ => [] } if extension(e.name) == ".cabal" ]
+}
+
+/// Copies a small file unless it's there. If that fails, a later build finds nothing and fetches again.
+fn keep_copy(from: str, to: str) needs { std.sys.Fs } {
+    if is_file(to) { return }
+    let bytes = std.sys.Fs.read(from) catch { _ => { return } }
+    std.sys.Fs.make_dir_all(dir_of(to)) catch { _ => () }
+    std.sys.Fs.write_atomic(to, bytes) catch { _ => () }
+}
+
+/// The branch, tag or commit a checkout is to have.
+fn Checkout.wanted(c: Checkout) -> str { if c.branch is .Some(b) { b.clone() } else if c.tag is .Some(t) { t.clone() } else { "HEAD" } }
+
+/// Whether `dir` is a checkout of the wanted commit. Of a branch or a tag nobody knows without asking.
+fn Checkout.is_at(c: Checkout, dir: str) -> bool needs { std.sys.Fs } {
+    let wanted = c.wanted()
+    if wanted.len() != 40 || !is_dir(dir) { return false }
+    let head = text_of("$dir/.git/HEAD")
+    if head.trim() == wanted { return true }
+    // A branch's commit is in a file of its own.
+    head.starts_with("ref: ") && text_of("$dir/.git/${head[5..head.len()].trim()}").trim() == wanted
+}
+
+/// Brings the checkouts of a repository to the wanted commits. The first one lends its objects to the others.
+fn sync(places: Vec<CheckoutPlace>, dirs: Vec<str>, quiet: bool) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let .Some(git) = find_program("git", dirs) else { fail Failure { code: 6666, text: "The program 'git' is required but it could not be found." } }
+    let less: Vec<str> = if quiet { ["--quiet"] } else { [] }
+    for i in 0..places.len() {
+        let dir = places[i].dir.clone()
+        if is_dir(dir) { run_in(dir, git, ["fetch"])? } else {
+            std.sys.Fs.make_dir_all(dir_of(dir)) catch { e => fail Failure { code: 0, text: "${e}" } }
+            let words: Vec<str> = ["clone", "--no-checkout", places[i].from.location.clone(), dir.clone()]
+            if i > 0 { words.append_move(["--reference", places[0].dir.clone()].to_vec()) }
+            run_in(dir_of(dir), git, and_all(words, less))?
+        }
+        run_in(dir, git, ["submodule", "deinit", "--force", "--all"])?
+        if is_dir("$dir/.git/modules") { std.sys.Fs.remove_tree("$dir/.git/modules") catch { e => fail Failure { code: 0, text: "${e}" } } }
+        run_in(dir, git, and_all(and_all(["reset"], less), ["--hard", places[i].from.wanted(), "--"]))?
+        run_in(dir, git, and_all(["submodule", "sync", "--recursive"], less))?
+        run_in(dir, git, and_all(["submodule", "update", "--force", "--init", "--recursive"], less))?
+        run_in(dir, git, and_all(and_all(["submodule", "foreach", "--recursive"], less), ["git clean -ffxdq"]))?
+        run_in(dir, git, ["clean", "-ffxdq"])?
+    }
+}
+
+fn and_all(move first: Vec<str>, more: Vec<str>) -> Vec<str> {
+    first.append_cloned(more)
+    first
+}
+
+/// A file's text, or nothing if it can't be read.
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+
+/// Runs a program whose output is ours. If it fails, that ends cabal too, with the same status.
+fn run_in(dir: str, program: str, args: Vec<str>) needs { std.sys.Process } fails { Failure } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = dir.clone()
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let out = std.sys.Process.run_status(c) catch { e => fail io_failure(program, "createProcess: execvp", e.kind) }
+    match out.status {
+        .Code { code } => if code != 0 { fail Failure { code: 0, text: "", status: code } },
+        .Signal { number } => fail Failure { code: 0, text: "", status: (256 - number.to_u64()).to_u8() },
+        .Unknown { .. } => fail Failure { code: 0, text: "" },
+    }
+}
+
+test "names of checkouts" {
+    let c = Checkout { kind: "git", location: "https://github.com/cubix-framework/cubix.git" }
+    assert checkout_name(c) == "cubix-7400b59e15d35dfea146eeac9c199e94b50e93ecf3aeea78e549b69fce9d977d"
+    let d = Checkout { kind: "git", location: "https://github.com/wenkokke/hs-tree-sitter.git" }
+    assert checkout_name(d) == "hs-tree-s_-fa7638f16d59f21f524a3aa3ace6e964af47d9a7b7d2f4c3cc814b5779cf24f4"
+}
+
+test "what planning needs of a checkout is kept for other projects" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty } {
+        let commit = "0123456789abcdef0123456789abcdef01234567"
+        let c = Checkout { kind: "git", location: "https://example.org/tools.git", tag: .Some(commit.clone()), subdirs: ["one", "two"] }
+        let there = "/first/${checkout_name(c)}"
+        for s in ["one", "two"] {
+            std.sys.Fs.make_dir_all("$there/$s")?
+            std.sys.Fs.write_atomic("$there/$s/$s.cabal", "cabal-version: 2.4\nname: $s\nversion: 1\n\nlibrary\n  default-language: Haskell2010\n")?
+            std.sys.Fs.write_atomic("$there-$s-1.tar.gz", "packed $s")?
+        }
+        std.sys.Fs.make_dir_all("$there/.git")?
+        std.sys.Fs.write_atomic("$there/.git/HEAD", commit)?
+        let settings = ProjectSettings.new()
+        settings.checkouts = [c]
+        let warnings: Vec<str> = []
+        for others in ["/first", "/second"] {
+            let p = ProjectPackages { all: [], inputs: [] }
+            let said = try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: others.clone(), kept: "/kept", fetch: false }, mut warnings)?; "" } catch { f => f.text }
+            assert said == ""
+            assert p.all.len() == 2
+            for x in p.all {
+                assert x.file.starts_with(if others == "/first" { others } else { "/kept/$commit" }) && is_file(x.file)
+                assert x.place is .Checkout { archive, .. } && std.sys.Fs.read_text(archive)? == "packed ${x.description.package.name}"
+            }
+        }
+        // Of another commit nothing is known, and of another directory of this one neither.
+        settings.checkouts[0].subdirs = ["one", "three"]
+        let p = ProjectPackages { all: [], inputs: [] }
+        assert try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: "/second", kept: "/kept", fetch: false }, mut warnings)?; "" } catch { f => f.text } == "https://example.org/tools.git: not fetched yet."
+    }
+}

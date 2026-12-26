@@ -1,0 +1,383 @@
+// Makes Haskell modules out of files for alex, happy, hsc2hs, c2hs, greencard and cpphs. Port of
+// Distribution.Simple.PreProcess (Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The endings of files that a program turns into modules, the most important first.
+const PROCESSED: [str; 7] = ["gc", "chs", "hsc", "x", "y", "ly", "cpphs"]
+/// The endings of files that the compiler takes as they are.
+const PLAIN: [str; 19] = ["hs", "lhs", "hsig", "lhsig", "c", "i", "ii", "m", "mi", "mm", "M", "mii", "cc", "cp", "cxx", "cpp", "CPP", "c++", "C"]
+
+/// Finds files, and lists each directory only once.
+pub struct Finder { folders: Map<str, Set<str>> }
+
+pub fn Finder.new() -> Finder { Finder { folders: Map.new() } }
+
+/// Whether there is a file at a path.
+pub fn Finder.has(mut f: Finder, path: str) -> bool needs { std.sys.Fs } {
+    let dir = dir_of(path)
+    if f.folders.index_of_str_opt(dir).is_none() {
+        let names = Set.new<str>()
+        for e in std.sys.Fs.list(if dir == "" { "." } else { dir }) ?? [] { names.insert(std.text.ascii_lower_str(e.name)) }
+        f.folders.insert(dir.clone(), move names)
+    }
+    let .Some(at) = f.folders.index_of_str_opt(dir) else { return false }
+    // Whether capitals count depends on the disk, so only the names that nearly fit are tried.
+    f.folders.values_view()[at].contains(std.text.ascii_lower_str(file_name(path))) && is_file(path)
+}
+
+/// The first file `DIR/NAME.ENDING` that is there: its directory and its ending. `root` is where
+/// relative directories start.
+pub fn Finder.first(mut f: Finder, root: str, dirs: Vec<str>, name: str, endings: [str]) -> Option<(str, str)> needs { std.sys.Fs } {
+    for d in dirs {
+        let start = in_dir(in_dir(root, d), name)
+        for e in endings { if f.has("$start.$e") { return .Some((d.clone(), e.clone())) } }
+    }
+    .None
+}
+
+/// A module, and the file that a program makes it from: its directory and its ending.
+struct Origin {
+    /// Its path without an ending
+    name: str
+    /// Where its file may be
+    dirs: Vec<str>
+    found: Option<(str, str)>
+}
+
+fn Finder.origin(mut f: Finder, root: str, dirs: Vec<str>, name: str) -> Origin needs { std.sys.Fs } {
+    Origin { name: name.clone(), dirs: dirs.clone(), found: f.first(root, dirs, name, PROCESSED) }
+}
+
+/// Runs the programs whose results are missing or older than the files they come from. `p` is the
+/// plan the component belongs to.
+pub fn ComponentBuild.preprocess(b: ComponentBuild, p: Plan) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    if b.is_script() { return }
+    b.announce("Preprocessing")
+    let detailed = b.component.is_detailed()
+    let to = if detailed { b.stub_dir() } else { b.object_dir() }
+    if detailed { b.write_stub()? }
+    let all = b.items(.SourceDirs)
+    all.push(b.autogen_dir())
+    all.push(b.global_autogen_dir())
+    drop_repeats(mut all)
+    let f = Finder.new()
+    let program = b.component.kind != .ForeignLibrary && !b.is_library()
+    let modules = if program { b.items(.OtherModules) } else { b.modules() }
+    if detailed { modules.insert(0, b.component.test_module.clone()) catch { _ => () } }
+    let test_ = b.component.kind == .Test || b.component.kind == .Benchmark
+    let origins = [f.origin(b.source, all, module_path(m)) for m in modules]
+    if program {
+        let dirs = b.items(.SourceDirs)
+        if test_ { dirs.insert(0, to.clone()) catch { _ => () } }
+        origins.push(f.origin(b.source, dirs, if detailed { stub_name(b.component.name) } else { without_endings(b.component.main_is) }))
+    }
+    let h = Hsc { ready: Map.new() }
+    b.convert_ahead(p, origins, to, mut h)
+    for o in origins { b.make_module(p, mut f, o, to, !test_, mut h)? }
+}
+
+/// A path without all its endings.
+fn without_endings(path: str) -> str {
+    let out = path.clone()
+    while extension(out) != "" { out = without_extension(out) }
+    out
+}
+
+/// Whether a module is there already, and newer than the file that it is made from.
+fn ComponentBuild.is_made(b: ComponentBuild, to: str, name: str, from: str) -> bool needs { std.sys.Fs } {
+    for e in PLAIN {
+        let made = b.at(in_dir(to, "$name.$e"))
+        if is_file(made) { return !is_newer(b.at(from), made) }
+    }
+    false
+}
+
+/// Makes one module in the directory `to`, if it has to be made. `name` is its path without an ending.
+fn ComponentBuild.preprocess_file(b: ComponentBuild, p: Plan, mut f: Finder, dirs: Vec<str>, to: str, name: str, needed: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let h = Hsc { ready: Map.new() }
+    let origin = f.origin(b.source, dirs, name)
+    b.make_module(p, mut f, origin, to, needed, mut h)?
+}
+
+fn ComponentBuild.make_module(b: ComponentBuild, p: Plan, mut f: Finder, o: Origin, to: str, needed: bool, mut h: Hsc) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let name = o.name
+    let .Some((dir, ending)) = o.found else {
+        if !needed { return }
+        let places = [to.clone()].to_vec()
+        places.append_cloned(o.dirs)
+        if f.first(b.source, places, name, PLAIN).is_none() { fail StepFailed { code: 7554, text: "can't find source for $name in ${std.text.join(o.dirs, ", ")}" } }
+        return
+    }
+    let from = normalise(in_dir(dir, "$name.$ending"))
+    if b.is_made(to, name, from) { return }
+    let into = normalise(in_dir(to, "$name.hs"))
+    std.sys.Fs.make_dir_all(b.at(dir_of(into))) catch { e => fail StepFailed { text: "${e}" } }
+    match ending {
+        "gc" => b.run(b.converter("greencard")?, ["-tffi", "-o$into", from.clone()])?,
+        "chs" => b.run_c2hs(p, dir, to, name)?,
+        "hsc" => b.run_hsc2hs(p, from, into, mut h)?,
+        "x" => b.run(b.converter("alex")?, ["-g", "-o", into.clone(), from.clone()])?,
+        "y" | "ly" => b.run(b.converter("happy")?, ["-agc", "-o", into.clone(), from.clone()])?,
+        _ => {
+            let args: Vec<str> = ["-E", "-cpp", "-x", "hs", "-optP-include", "-optP${b.autogen_dir()}/cabal_macros.h", "-o", into.clone(), from.clone()]
+            args.append_move(b.cpp_arguments())
+            b.run(b.tool("ghc")?, args)?
+        }
+    }
+    let boot = b.at("${without_extension(from)}.hs-boot")
+    if is_file(boot) { let _ = std.sys.Fs.copy_file(boot, b.at("${without_extension(into)}.hs-boot")) catch { e => fail StepFailed { text: "${e}" } } }
+}
+
+/// A program that turns a file into a module.
+fn ComponentBuild.converter(b: ComponentBuild, name: str) -> Tool fails { StepFailed } {
+    let .Some(t) = b.tools.get(name) else { fail StepFailed { code: 4123, text: "The program '$name' is required but it could not be found" } }
+    t
+}
+
+/// A program that must have a version, of which `oldest` is the first that will do.
+fn ComponentBuild.versioned(b: ComponentBuild, name: str, oldest: Option<Version>) -> Tool fails { StepFailed } {
+    let wanted = if oldest is .Some(v) { "'$name' version >=${v.text()} is required" } else { "'$name' is required" }
+    let .Some(t) = b.tools.get(name) else { fail StepFailed { code: 7620, text: "The program $wanted but it could not be found." } }
+    let .Some(v) = t.version else { fail StepFailed { code: 1008, text: "The program $wanted but the version of ${t.path} could not be determined." } }
+    if oldest is .Some(o) { if v < o { fail StepFailed { code: 8038, text: "The program $wanted but the version found at ${t.path} is version ${v.text()}" } } }
+    t
+}
+
+/// C files that preprocessors made beside the modules.
+pub fn ComponentBuild.made_sources(b: ComponentBuild) -> Vec<str> needs { std.sys.Fs } {
+    // cabal looks for those of a library in the directory for the package's main library.
+    let dir = if b.is_library() { "${b.out}/build" } else if b.component.is_detailed() { b.stub_dir() } else { b.object_dir() }
+    let files: Vec<str> = []
+    files_below(b.at(dir), "", mut files)
+    let out: Vec<str> = []
+    for ending in [".chs.c", "_hsc.c"] {
+        for f in files {
+            let ours = if ending == ".chs.c" { extensions_of(f) == ending } else { f.ends_with(ending) }
+            for c in b.package.components { if c.kind != .Library && c.kind != .ForeignLibrary && f.starts_with(c.name) { ours = false } }
+            if ours { out.push(in_dir(dir, f)) }
+        }
+    }
+    out
+}
+
+/// All the endings of a file's name.
+fn extensions_of(path: str) -> str {
+    let name = file_name(path)
+    let at = name.find(".") catch { _ => return "" }
+    name[at..name.len()].clone()
+}
+
+/// Every file below a directory, as a path from there. Files come before those of directories.
+pub fn files_below(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for e in std.sys.Fs.list(if dir == "" { root } else { "$root/$dir" }) ?? [] {
+        let path = if dir == "" { e.name.clone() } else { "$dir/${e.name}" }
+        if is_dir("$root/$path") { dirs.push(path) } else { out.push(path) }
+    }
+    for d in dirs { files_below(root, d, mut out) }
+}
+
+// ---- Arguments ----
+
+/// The macros that say what a package is built for. Building for another system than this one isn't
+/// supported, so `BUILD` and `HOST` are the same.
+fn Compiler.defines(c: Compiler) -> Vec<str> {
+    let v = c.version.parts
+    let number = if v.is_empty() { "1" } else if v.len() == 1 { "${v[0]}" } else if v[1] < 10 { "${v[0]}0${v[1]}" } else { "${v[0]}${v[1]}" }
+    let os = c_os(c.target.os)
+    let arch = c_arch(c.target.arch)
+    ["-D__GLASGOW_HASKELL__=$number", "-D${os}_BUILD_OS=1", "-D${arch}_BUILD_ARCH=1", "-D${os}_HOST_OS=1", "-D${arch}_HOST_ARCH=1"]
+}
+
+fn c_os(os: str) -> str { match os { "osx" => "darwin", "windows" => "mingw32", "solaris" => "solaris2", _ => os.clone() } }
+fn c_arch(arch: str) -> str { match arch { "ppc" => "powerpc", "ppc64" => "powerpc64", "ppc64le" => "powerpc64le", _ => arch.clone() } }
+
+/// The options in a list that define or undefine macros or name directories of headers.
+fn header_options(options: Vec<str>) -> Vec<str> { [o.clone() for o in options if o.starts_with("-D") || o.starts_with("-I") || o.starts_with("-U")] }
+
+/// The options for running the C preprocessor on a file for Haskell.
+fn ComponentBuild.cpp_arguments(b: ComponentBuild) -> Vec<str> {
+    let out = b.compiler.defines()
+    out.append_move(b.items(.CppOptions))
+    for d in b.items(.IncludeDirs) { out.push("-I$d") }
+    out.append_move(header_options(b.items(.CcOptions)))
+    out.append_move(header_options(b.items(.CxxOptions)))
+    out
+}
+
+/// Runs c2hs.
+fn ComponentBuild.run_c2hs(b: ComponentBuild, p: Plan, dir: str, to: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let c2hs = b.versioned("c2hs", .Some(Version.of([0, 15])))?
+    let args: Vec<str> = ["--cpp=${b.tool("gcc")?.path}", "--cppopts=-E"]
+    for o in b.cpp_arguments() { args.push("--cppopts=$o") }
+    args.push("--cppopts=-include${b.autogen_dir()}/cabal_macros.h")
+    args.push("--include=$to")
+    for k in p.used_entries(b) {
+        for d in k.paths("include-dirs") { args.push("--cppopts=-I$d") }
+        for o in header_options(k.words("cc-options")) { args.push("--cppopts=$o") }
+    }
+    args.push("--output-dir=$to")
+    args.push("--output=$name.hs")
+    args.push(in_dir(dir, "$name.chs"))
+    b.run(c2hs, args)?
+}
+
+/// How the `.hsc` files of a component are converted.
+struct Hsc {
+    /// The arguments for every file, once there is one
+    shared: Option<Vec<str>> = .None
+    /// The results of files that were converted ahead, by the names of those files
+    ready: Map<str, Vec<fhc.hsc2hs.NewFile>>
+}
+
+/// Converts the `.hsc` files that need it at the same time, if there are several. Stops at a file that has
+/// more results than the module, or that takes hsc2hs itself: files after it may include what it makes.
+fn ComponentBuild.convert_ahead(b: ComponentBuild, p: Plan, origins: Vec<Origin>, to: str, mut h: Hsc) needs { std.sys.Fs, std.sys.Process } {
+    let files: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for o in origins {
+        let .Some((dir, ending)) = o.found else { continue }
+        let from = normalise(in_dir(dir, "${o.name}.$ending"))
+        if !(ending is "hsc" | "chs" | "gc") || b.is_made(to, o.name, from) { continue }
+        // The programs for the others write headers too.
+        if ending != "hsc" { break }
+        if seen.insert(from.clone()) { files.push((from, normalise(in_dir(to, "${o.name}.hs")))) }
+    }
+    if files.len() < 2 { return }
+    let hsc2hs = b.versioned("hsc2hs", .None) catch { _ => return }
+    let commands: Vec<std.sys.Command> = []
+    for (from, into) in files {
+        std.sys.Fs.make_dir_all(b.at(dir_of(into))) catch { _ => return }
+        commands.push(b.command_for(hsc2hs, b.hsc2hs_arguments(p, hsc2hs.version, from, into, mut h) catch { _ => return }))
+    }
+    let results = hsc2hs_inside(commands)
+    for i in 0..results.len() {
+        let .Some(made) = results[i] else { return }
+        if made.len() > 1 { return }
+        h.ready.insert(files[i].0.clone(), made.clone())
+    }
+}
+
+/// Runs hsc2hs, in this program if it is GHC's own.
+fn ComponentBuild.run_hsc2hs(b: ComponentBuild, p: Plan, from: str, into: str, mut h: Hsc) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let _ = b.tool("gcc")?
+    let hsc2hs = b.versioned("hsc2hs", .None)?
+    let args = b.hsc2hs_arguments(p, hsc2hs.version, from, into, mut h)?
+    let command = b.command_for(hsc2hs, args)
+    let made: Option<Vec<fhc.hsc2hs.NewFile>> = if h.ready.index_of_str_opt(from) is .Some(at) { .Some(h.ready.values_view()[at].clone()) } else { hsc2hs_inside([command.clone()])[0].clone() }
+    if made is .Some(files) {
+        b.voice.running(command)
+        if b.wrote(files) { return }
+    }
+    if hsc2hs.version is .Some(v) {
+        if v >= Version.of([0, 68, 4]) {
+            // Several of a directory's files may be made at the same time.
+            let file = "${dir_of(into)}/hsc2hs-response${std.sys.Process.pid()}-${std.hash.xxh64(std.bytes.of_str(into), 0) % 100000}.txt"
+            write_file(b.at(file), response_file(args))?
+            let done = try b.run(hsc2hs, ["@$file"])
+            std.sys.Fs.remove(b.at(file)) catch { _ => () }
+            if done is .Err(e) { fail e.clone() }
+            return
+        }
+    }
+    b.run(hsc2hs, args)?
+}
+
+/// Whether all these files could be written.
+fn ComponentBuild.wrote(b: ComponentBuild, files: Vec<fhc.hsc2hs.NewFile>) -> bool needs { std.sys.Fs } {
+    for f in files { std.sys.Fs.write_atomic(b.at(f.path), f.bytes) catch { _ => return false } }
+    true
+}
+
+/// Arguments for hsc2hs that pass others on to the C compiler or to the linker.
+struct HscArguments { list: Vec<str> }
+fn HscArguments.compiler(mut a: HscArguments, words: Vec<str>) { for w in words { a.list.push("--cflag=$w") } }
+fn HscArguments.linker(mut a: HscArguments, words: Vec<str>) { for w in words { a.list.push("--lflag=$w") } }
+
+/// The arguments for one file.
+fn ComponentBuild.hsc2hs_arguments(b: ComponentBuild, p: Plan, version: Option<Version>, from: str, into: str, mut h: Hsc) -> Vec<str> needs { std.sys.Fs } fails { StepFailed } {
+    if h.shared.is_none() { h.shared = .Some(b.shared_arguments(p, version, b.tool("gcc")?)) }
+    let out = h.shared.clone() ?? []
+    out.append_move(["-o", into.clone(), from.clone()].to_vec())
+    out
+}
+
+/// The arguments that hsc2hs gets for each file of a component.
+fn ComponentBuild.shared_arguments(b: ComponentBuild, p: Plan, version: Option<Version>, gcc: Tool) -> Vec<str> needs { std.sys.Fs } {
+    let a = HscArguments { list: [] }
+    let used = p.used_entries(b)
+    let mac = b.compiler.target.os == "osx"
+    let always = gcc.first.clone()
+    always.append_cloned(gcc.last)
+    a.compiler(always)
+    a.linker(always)
+    if mac {
+        let dirs: Vec<str> = []
+        for k in used { dirs.append_move(k.paths("framework-dirs")) }
+        drop_repeats(mut dirs)
+        for d in dirs {
+            a.list.push("--cflag=-F$d")
+            a.list.push("--lflag=-F$d")
+        }
+        let names = b.items(.Frameworks)
+        for k in used { names.append_move(k.words("frameworks")) }
+        for n in names { a.linker(["-framework", n.clone()]) }
+    }
+    a.compiler(b.compiler.defines())
+    let includes = b.items(.IncludeDirs)
+    a.compiler(["-I$d" for d in includes])
+    a.compiler(["-I${in_dir("${b.out}/build", d)}" for d in includes if !is_absolute(d)])
+    a.compiler(b.items(.CcOptions))
+    a.compiler(b.items(.CppOptions))
+    a.compiler(["-I${b.autogen_dir()}", "-I${b.global_autogen_dir()}", "-include", "${b.autogen_dir()}/cabal_macros.h"])
+    let whole = b.options.static_exe
+    let dirs = b.items(if whole { .ExtraLibDirsStatic } else { .ExtraLibDirs })
+    a.linker(["-L$d" for d in dirs])
+    if !mac { a.linker(["-Wl,-R,$d" for d in dirs]) }
+    a.linker(["-l$l" for l in b.items(.ExtraLibs)])
+    a.linker(b.items(.LdOptions))
+    for k in used {
+        a.compiler(["-I$d" for d in k.paths("include-dirs")])
+        a.compiler(k.words("cc-options"))
+    }
+    for k in used {
+        let dirs = k.paths("library-dirs")
+        a.linker(["-L$d" for d in dirs])
+        if !mac { a.linker(["-Wl,-R,$d" for d in dirs]) }
+        a.linker(["-l$l" for l in k.words(if whole { "extra-libraries-static" } else { "extra-libraries" })])
+        // The linker can't satisfy the options of the runtime system without the Haskell libraries.
+        if k.package != "rts" { a.linker(k.words("ld-options")) }
+    }
+    let programs: Vec<str> = ["--cc=${gcc.path}", "--ld=${gcc.path}"]
+    let new = if version is .Some(v) { v >= Version.of([0, 68, 8]) } else { false }
+    if new { a.list.append_cloned(programs) }
+    a.list.append_move(b.items(.Hsc2hsOptions))
+    if !new { a.list.append_cloned(programs) }
+    move a.list
+}
+
+/// What the databases say about all that a component needs, users before what they use.
+fn Plan.used_entries(p: Plan, b: ComponentBuild) -> Vec<InstalledPackage> needs { std.sys.Fs } {
+    let all: Vec<InstalledPackage> = []
+    for at in p.closure([i.unit.clone() for i in b.includes]) { if p.entry(at, b.databases) is .Some(e) { all.push(e) } }
+    all.sort_by({ (x: InstalledPackage, y: InstalledPackage) -> Ordering => x.package.cmp(y.package).then(x.version.cmp(y.version)) })
+    let places = Map.new<str, u64>()
+    for i in 0..all.len() { places.insert(all[i].unit.clone(), i) }
+    let seen: Vec<bool> = Vec.filled(all.len(), false)
+    let done: Vec<u64> = []
+    for i in 0..all.len() { visit_entry(all, places, i, mut seen, mut done) }
+    done.reverse()
+    [all[i].clone() for i in done]
+}
+
+fn visit_entry(all: Vec<InstalledPackage>, places: Map<str, u64>, at: u64, mut seen: Vec<bool>, mut done: Vec<u64>) {
+    if seen[at] { return }
+    seen[at] = true
+    for d in all[at].depends { if places.index_of_str_opt(d) is .Some(to) { visit_entry(all, places, places.values_view()[to], mut seen, mut done) } }
+    done.push(at)
+}
+
+test "endings of files" {
+    assert without_endings("a/Main.foo.hs") == "a/Main" && extensions_of("x/A.chs.c") == ".chs.c" && extensions_of("x/A") == ""
+    assert header_options(["-O", "-DX", "-Iinc", "-Uy", "-"]) == ["-DX", "-Iinc", "-Uy"]
+}

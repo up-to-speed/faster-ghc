@@ -1,0 +1,198 @@
+// Reads package databases. Port of `readParseDatabase` and of what it uses in ghc-pkg's Main.hs, and
+// of the locks in GHC.Unit.Database (GHC 9.8.4, BSD-3-Clause).
+namespace fhc.ghc_pkg
+
+const CACHE: str = "package.cache"
+
+fn Database.any(d: Database, wanted: Wanted) -> bool {
+    for u in d.units { if wanted.fits(u) { return true } }
+    false
+}
+
+/// Reads a database that isn't to be changed.
+fn Run.open(mut r: Run, place: str, user: Option<UserDatabase>, cached: bool) -> Database needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    r.read_database(place, user, false, cached) catch {
+        Unusable { text } => fail r.crash(text),
+        Ended { code } => fail Ended { code },
+    }
+}
+
+/// Locks and reads a database that may be the one to change. `found` becomes true if it is.
+fn Run.open_to_change(mut r: Run, place: str, user: Option<UserDatabase>, cached: bool, how: Use, mut found: bool) -> Database needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    let why = ""
+    let db = r.read_database(place, user, true, cached) catch {
+        Unusable { text } => {
+            // That is only bad if the wanted units are in it.
+            if !(how is .ChangeWith { .. }) { fail r.die("Couldn't open database $place for modification: $text") }
+            why = text
+            r.unlock()
+            r.open(place, user, cached)?
+        }
+        Ended { code } => fail Ended { code },
+    }
+    if how is .ChangeWith { wanted } && !db.any(wanted) {
+        r.unlock()
+        return db
+    }
+    if why != "" { fail r.die("Couldn't open database $place for modification: $why") }
+    found = true
+    db
+}
+
+/// Makes sure that nobody else changes a database until `unlock` is called.
+fn Run.take_lock(mut r: Run, cache: str) needs { std.sys.Fs } fails { Unusable } {
+    let file = "$cache.lock"
+    let path = r.at(file)
+    // Some file systems only lock files that are open for writing.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666) catch { e => {
+        if !(e.kind is .Denied) && !(e.kind is .Other { code } && code == std.os.EROFS) { fail unusable(file, "openBinaryFile", e.kind) }
+        std.sys.Fs.open(path, .Read) catch { f => fail unusable(file, "openBinaryFile", f.kind) }
+    } }
+    // Without locks, it is only less safe.
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => () }
+    r.unlock()
+    r.lock = .Some(std.os.into_raw(move fd))
+}
+
+fn Run.unlock(mut r: Run) needs { std.sys.Fs } {
+    if r.lock is .Some(raw) { std.sys.Fs.close(std.os.from_raw(raw)) catch { _ => () } }
+    r.lock = .None
+}
+
+/// Reads a database. If it is to be changed, it is locked and stays so.
+fn Run.read_database(mut r: Run, place: str, user: Option<UserDatabase>, change: bool, cached: bool) -> Database needs { std.sys.Fs, std.os.Libc } fails { Unusable, Ended } {
+    let db = Database { place: place.clone(), absolute: r.absolute(place) }
+    let cache = fhc.cabal.in_dir(place, CACHE)
+    let is_users = user is .Some(u) && u.place == place
+    if is_users && user is .Some(u) && !u.there {
+        if change {
+            std.sys.Fs.make_dir_all(r.at(place)) catch { e => fail unusable(place, "createDirectory", e.kind) }
+            r.take_lock(cache)?
+        }
+        return db
+    }
+    let entries = std.os.list_dir(r.at(place)) catch { std.os.Errno { code } => {
+        let e = std.sys.io_of(code, place)
+        if !(e.kind is .NotDir) { fail unusable(place, "getDirectoryContents:openDirStream", e.kind) }
+        return r.read_beside_file(move db, user, change, cached)?
+    } }
+    let files = [fhc.cabal.in_dir(place, e.name) for e in entries if e.name.ends_with(".conf")]
+    // Commands that change a database usually put its cache right.
+    let tell = r.verbosity > NORMAL || (r.verbosity == NORMAL && !change)
+    let made: Option<i64> = .None
+    if cached {
+        let advice = "Use 'ghc-pkg recache${if is_users { " --user" } else { "" }}' to fix."
+        if fhc.cabal.stat_of(r.at(cache)) is .Some(s) {
+            made = .Some(s.modified.ns)
+            if r.verbosity >= VERBOSE { r.warn("Timestamp ${utc_time(s.modified.ns)} for $cache") }
+            let old = false
+            for f in files { if !old && s.modified.ns < r.changed_at(f)? { old = true } }
+            if !old {
+                if r.verbosity > NORMAL { r.out_line("using cache: $cache") }
+                if change { r.take_lock(cache)? }
+                if r.memory.get(r.at(cache), s) is .Some(units) {
+                    db.units = units
+                    return db
+                }
+                let bytes = std.sys.Fs.read(r.at(cache)) catch { e => fail unusable(cache, "withBinaryFile", e.kind) }
+                db.units = read_cache(bytes) catch { BadCache { text } => {
+                    if change { r.unlock() }
+                    fail Unusable { text: "$cache: withBinaryFile: inappropriate type ($text)" }
+                } }
+                r.memory.keep(r.at(cache), s, db.units)
+                return db
+            }
+            if tell {
+                r.warn("WARNING: cache is out of date: $cache")
+                r.warn("ghc will see an old view of this package db. $advice")
+            }
+        } else if tell && !files.is_empty() {
+            r.warn("WARNING: cache does not exist: $cache")
+            r.warn("ghc will fail to read this package db. $advice")
+        }
+    }
+    if change { r.take_lock(cache)? }
+    for f in files {
+        if made is .Some(then) && r.verbosity >= VERBOSE {
+            let time = r.changed_at(f)?
+            r.warn("Timestamp ${utc_time(time)} for $f (${if then < time { "NEWER than" } else if then > time { "older than" } else { "same as" }} cache)")
+        }
+        db.units.push(r.read_unit_file(f)?)
+    }
+    db
+}
+
+fn Run.changed_at(r: Run, file: str) -> i64 needs { std.sys.Fs } fails { Unusable } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.at(file))) catch { e => fail unusable(file, "getModificationTime:getFileStatus", e.kind) }
+    s.modified.ns
+}
+
+fn Run.read_unit_file(mut r: Run, file: str) -> Unit needs { std.sys.Fs } fails { Unusable, Ended } {
+    if r.verbosity > NORMAL { r.out_line("reading package config: $file") }
+    let seen = fhc.cabal.stat_of(r.at(file))
+    if seen is .Some(s) && r.memory.get(r.at(file), s) is .Some(units) { return units[0].clone() }
+    let bytes = std.sys.Fs.read(r.at(file)) catch { e => fail unusable(file, "withBinaryFile", e.kind) }
+    let (unit, _) = read_unit(bytes) catch { BadUnit { errors } => fail r.die(lines_of(errors)) }
+    if seen is .Some(s) { r.memory.keep(r.at(file), s, [unit.clone()]) }
+    unit
+}
+
+/// Each of the texts with a line break after it.
+fn lines_of(texts: Vec<str>) -> str { std.text.join(["$t\n" for t in texts], "") }
+
+/// Databases were single files once. Cabal went on making empty ones for a while; then the real
+/// database is a directory beside the file.
+fn Run.read_beside_file(mut r: Run, move db: Database, user: Option<UserDatabase>, change: bool, cached: bool) -> Database needs { std.sys.Fs, std.os.Libc } fails { Unusable, Ended } {
+    if !r.is_empty_file(db.place) { fail r.no_longer(db.place) }
+    let dir = "${db.place}.d"
+    r.warn("Warning: ignoring old file-style db and trying $dir")
+    if fhc.cabal.is_dir(r.at(dir)) { db.units = r.read_database(dir, user, change, cached)?.units } else if change {
+        std.sys.Fs.make_dir_all(r.at(dir)) catch { e => fail unusable(dir, "createDirectory", e.kind) }
+        r.take_lock(fhc.cabal.in_dir(dir, CACHE))?
+    }
+    db
+}
+
+/// Whether a file is an old database with nothing in it.
+fn Run.is_empty_file(r: Run, place: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(r.at(place)) catch { _ => [] }
+    std.bytes.starts_with(bytes, "[]")
+}
+
+fn Run.no_longer(mut r: Run, place: str) -> Ended {
+    r.die("ghc no longer supports single-file style package databases ($place) use 'ghc-pkg init'to create the database with the correct format.")
+}
+
+/// `2026-01-31 08:05:09.25 UTC` for nanoseconds since 1970.
+fn utc_time(ns: i64) -> str {
+    let billion: i64 = 1000000000
+    let rest = ((ns % billion) + billion) % billion
+    let seconds = (ns - rest) / billion
+    let of_day = ((seconds % 86400) + 86400) % 86400
+    let days = (seconds - of_day) / 86400
+    // The calendar repeats after 400 years. Years begin in March here, so that a leap day is the last one.
+    let shifted = days + 719468
+    let era = (if shifted >= 0 { shifted } else { shifted - 146096 }) / 146097
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let m = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * m + 2) / 5 + 1
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 }
+    let fraction = if rest == 0 { "" } else {
+        let digits = "${rest + billion}"
+        while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+        ".${digits[1..digits.len()]}"
+    }
+    "$year-${two(month)}-${two(day)} ${two(of_day / 3600)}:${two(of_day / 60 % 60)}:${two(of_day % 60)}$fraction UTC"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "times" {
+    assert utc_time(0) == "1970-01-01 00:00:00 UTC"
+    assert utc_time(1772236799250000000) == "2026-02-27 23:59:59.25 UTC"
+    assert utc_time(1709164800000000001) == "2024-02-29 00:00:00.000000001 UTC"
+    assert utc_time(-1000000000) == "1969-12-31 23:59:59 UTC"
+}

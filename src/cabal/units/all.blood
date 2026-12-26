@@ -1,0 +1,312 @@
+// Builds the units of a plan, each after those it needs, and several at once. Port of
+// rebuildTargets in Distribution.Client.ProjectBuilding, of execute in
+// Distribution.Client.InstallPlan and of dieOnBuildFailures in
+// Distribution.Client.ProjectOrchestration (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// What became of a unit.
+pub enum Outcome {
+    Built,
+    Failed { why: UnitFailed },
+    /// It wasn't tried, because one that it needs failed.
+    Held,
+}
+
+/// How far the build of a plan is.
+struct Progress {
+    turns: Turns
+    outcomes: Vec<Option<Outcome>>
+    /// Units that all others they need are built for, in the order in which that happened.
+    line: Vec<u32>
+    /// Units whose archives are still to come, and why the archives of others couldn't be fetched.
+    coming: Set<u32>
+    lost: Map<u32, str>
+    /// How many units can be built at once, and how many are being built. If it is only one, the order
+    /// of `line` counts.
+    jobs: u64
+    busy: u64
+    /// Units that are being built or wait for it, and archives that are still to come.
+    left: u64
+    /// No more units are started, because one failed. Those in `started` still are.
+    stopped: bool
+    started: Set<u32>
+    /// Nothing is built: a unit is done when its archive is there.
+    only_download: bool
+}
+
+/// How units are built.
+pub struct Pace {
+    /// How many at once.
+    pub jobs: u64
+    /// Go on after a failure.
+    pub keep_going: bool
+    /// Fetch archives, and do nothing else.
+    pub only_download: bool = false
+}
+
+/// Builds all units that need it. The result has one outcome for each unit that was tried.
+pub fn Workplace.build_units(w: Workplace, o: Overview, work: Work, statuses: Vec<Status>, pace: Pace) -> Vec<Option<Outcome>> needs { Programs, std.sys.Clock, std.tasks.Tasks } {
+    w.say.info(if pace.jobs == 1 { "Executing install plan serially." } else { "Executing install plan in parallel using ${pace.jobs} threads." })
+    let fetches = w.fetches(o, work, statuses)
+    let turns = work.turns(o)
+    let first = turns.first.clone()
+    if first.is_empty() { return [.None for _ in o.units] }
+    let coming: Set<u32> = Set.new()
+    for f in fetches { for u in f.units { coming.insert(u) } }
+    let p = Progress { turns: move turns, outcomes: [.None for _ in o.units], line: [], coming, lost: Map.new(), jobs: pace.jobs, busy: 0, left: fetches.len(), stopped: false, started: Set.new(), only_download: pace.only_download }
+    let queue: std.sync.Channel<u32> = std.sync.Channel.unbounded()
+    p.hand_out(first, queue)
+    let state = std.sync.Mutex.new(move p)
+    let curl: Option<str> = if fetches.is_empty() { .None } else { w.find("curl") }
+    let lanes = if pace.only_download { 0 } else { std.num.min(pace.jobs, o.units.len()) }
+    let _ = std.tasks.run_workers(if fetches.is_empty() { lanes } else { lanes + 1 }, { i => if i == lanes { w.fetch_all(curl, fetches, queue, state) } else { w.lane(o, work, statuses, pace, queue, state) } })
+    std.sync.Channel.release(move queue)
+    let done = std.sync.Mutex.into_inner(move state)
+    move done.outcomes
+}
+
+/// With `--offline`, nothing is built if anything that has to be built comes from the network, even
+/// if it is at hand. The result is empty if there is no such thing.
+pub fn Plan.refused(p: Plan, work: Work) -> Vec<Option<Outcome>> {
+    let out: Vec<Option<Outcome>> = [.None for _ in p.units]
+    let any = false
+    for i in 0..p.units.len() {
+        if !work.jobs[i].used || work.jobs[i].ready { continue }
+        let .Some(at) = p.package_of(p.units[i]) else { continue }
+        let k = p.packages[at.to_u64()]
+        if k.place is .Directory { path: _ } | .Archive { path: _ } { continue }
+        out[i] = .Some(.Failed { why: UnitFailed { phase: .Refused, why: StepFailed { text: "--offline was specified, hence refusing to download the package: ${k.package.name} version ${k.package.version.text()}" } } })
+        any = true
+    }
+    if any { out } else { [] }
+}
+
+/// Builds one unit after another until there are no more.
+fn Workplace.lane(w: Workplace, o: Overview, work: Work, statuses: Vec<Status>, pace: Pace, queue: std.sync.Channel<u32>, state: std.sync.Mutex<Progress>) needs { Programs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let at = queue.recv() catch { _ => break }
+        let stopped: bool = state.with({ p => p.take(at) })
+        let lost: Option<str> = state.with({ p => p.lost_archive(at) })
+        let outcome: Option<Outcome> = if stopped { .None } else if lost is .Some(text) { .Some(download_failed(text)) } else {
+            let r = try w.build_unit(o, at, work, statuses[at.to_u64()])
+            match r { .Ok(_) => .Some(.Built), .Err(e) => .Some(.Failed { why: e.clone() }) }
+        }
+        let _: () = state.with({ p => p.note(at, outcome.clone(), pace, queue) })
+        continue()
+    }
+}
+
+/// Why a unit's archive couldn't be fetched.
+fn Progress.lost_archive(p: Progress, at: u32) -> Option<str> { if p.lost.index_of_opt(at) is .Some(i) { .Some(p.lost.values_view()[i].clone()) } else { .None } }
+
+fn download_failed(why: str) -> Outcome { .Failed { why: UnitFailed { phase: .Download, why: StepFailed { text: why.clone() } } } }
+
+/// Puts units that can be built into the queue as soon as their archives are there.
+fn Progress.hand_out(mut p: Progress, units: Vec<u32>, queue: std.sync.Channel<u32>) {
+    if p.only_download { return p.pass(units) }
+    p.left += units.len()
+    p.line.append_cloned(units)
+    let still: Vec<u32> = []
+    for u in p.line { if p.coming.contains(u) || p.jobs == 1 && !still.is_empty() { still.push(u) } else { let _ = queue.send(u) } }
+    p.line = move still
+}
+
+/// Notes that an archive is there, or why it isn't, and hands out the units that waited for it.
+/// True if nothing waits for other archives any more.
+fn Progress.arrived(mut p: Progress, units: Vec<u32>, why: str, queue: std.sync.Channel<u32>) -> bool {
+    for u in units {
+        p.coming.remove(u)
+        if why != "" { p.lost.insert(u, why.clone()) }
+    }
+    p.hand_out([], queue)
+    p.left -= 1
+    if p.left == 0 { queue.close() }
+    p.only_download && p.stopped
+}
+
+/// Goes through units as if they were built, but only waits for their archives. As many wait at once
+/// as could be built at once. The first one that waits in vain ends everything, also with
+/// `--keep-going`.
+fn Progress.pass(mut p: Progress, units: Vec<u32>) {
+    p.line.append_cloned(units)
+    let i: u64 = 0
+    while i < p.line.len() && i < p.jobs && !p.stopped {
+        let u = p.line[i]
+        if p.coming.contains(u) {
+            i += 1
+            continue
+        }
+        if p.lost_archive(u) is .Some(why) {
+            p.outcomes[u.to_u64()] = .Some(download_failed(why))
+            p.stopped = true
+        } else {
+            let _ = p.line.remove(i) catch { _ => u }
+            p.outcomes[u.to_u64()] = .Some(.Built)
+            p.line.append_move(p.turns.done(u))
+        }
+    }
+}
+
+/// Lets no more units be built than cabal would have started by now. There, those that wait for their
+/// archives count as started.
+fn Progress.stop(mut p: Progress) {
+    if p.stopped { return }
+    p.stopped = true
+    let kept = std.num.min(p.jobs - p.busy, p.line.len())
+    p.left -= p.line.len() - kept
+    p.line.truncate(kept)
+    for u in p.line { p.started.insert(u) }
+}
+
+/// Notes that a unit's turn has come. True if it isn't to be built any more.
+fn Progress.take(mut p: Progress, at: u32) -> bool {
+    p.busy += 1
+    p.stopped && !p.started.contains(at)
+}
+
+/// Notes what became of a unit and hands out those that waited for it.
+fn Progress.note(mut p: Progress, at: u32, move outcome: Option<Outcome>, pace: Pace, queue: std.sync.Channel<u32>) {
+    match outcome {
+        .Some(.Built) => {
+            let next = p.turns.done(at)
+            if !p.stopped { p.hand_out(next, queue) }
+        }
+        .Some(.Failed { why: _ }) => {
+            for u in p.turns.waiting(at) { if p.outcomes[u.to_u64()].is_none() { p.outcomes[u.to_u64()] = .Some(.Held) } }
+            if !pace.keep_going { p.stop() }
+        }
+        _ => (),
+    }
+    if outcome.is_some() { p.outcomes[at.to_u64()] = move outcome }
+    p.busy -= 1
+    p.left -= 1
+    if p.left == 0 { queue.close() }
+}
+
+/// Builds one unit from where its status says.
+fn Workplace.build_unit(w: Workplace, o: Overview, at: u32, work: Work, status: Status) needs { Programs, std.sys.Clock, std.tasks.Tasks } fails { UnitFailed } {
+    match status {
+        .Rebuild { why: _, start } => w.build_inplace(o, at, work, start)?,
+        .Unpack | .Download => {
+            let k = o.packages[o.units[at.to_u64()].package.to_u64()]
+            if !k.inplace { w.build_stored(k.archive, at, work.jobs[at.to_u64()], work.purpose)? } else {
+                w.unpack_inplace(k.archive, at) catch { e => fail UnitFailed { phase: .Unpack, why: StepFailed { text: e.text } } }
+                w.build_inplace(o, at, work, Start { configure: true })?
+            }
+        }
+        .Ready | .UpToDate => (),
+    }
+}
+
+// ---- Failures ----
+
+/// Tells about the units that failed. False if there are none, or if only documentation is missing that the
+/// command isn't about. `shows_all` is for commands that always say which package failed, even if its
+/// messages were just printed.
+pub fn Overview.report_failures(o: Overview, work: Work, outcomes: Vec<Option<Outcome>>, shows_all: bool, say: Say) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let failed: Vec<u32> = [at for at in o.sorted if outcomes[at.to_u64()] is .Some(.Failed { why: _ }) || outcomes[at.to_u64()] is .Some(.Held)]
+    if failed.is_empty() { return false }
+    let r = Failures { o: o.clone(), work: Work { jobs: work.jobs.clone(), purpose: work.purpose }, say }
+    if !shows_all && failed.len() == 1 && r.roots() == failed {
+        if outcomes[failed[0].to_u64()] is .Some(.Failed { why }) { if (why.phase is .Build | .Configure) && why.why.exit_code() == 1 { return true } }
+    }
+    let text = ""
+    let only_documents = true
+    for at in failed {
+        let .Some(.Failed { why }) = outcomes[at.to_u64()] else {
+            // Only `-v` mentions those that weren't tried.
+            if say.level >= 2 {
+                text.push("Failed to build ${r.package_id(at)} because it depends on ${r.package_id(at)} which itself failed to build.\n")
+                only_documents = false
+            }
+            continue
+        }
+        if why.phase != .Document { only_documents = false }
+        if why.phase == .Refused {
+            text.push("${why.why.text}.\n")
+            continue
+        }
+        let detail = r.detail(at, why)
+        if why.log != "" && why.why.exit_code() == 1 {
+            say.notice("\n${r.summary(at, why.phase, false)}$detail\nBuild log ( ${why.log} ):")
+            say.plain(text_of(why.log))
+            text.push(if say.level >= 2 { "${r.summary(at, why.phase, false)}$detail\n" } else { "${r.summary(at, why.phase, true)}. See the build log above for details.\n" })
+        } else { text.push("${r.summary(at, why.phase, say.level < 2)}$detail\n") }
+    }
+    if only_documents && work.purpose != .Document {
+        say.warn(text)
+        return false
+    }
+    std.sys.Stdio.write_err_bytes(Failure { code: 7125, text }.shown()) catch { _ => () }
+    true
+}
+
+/// How the process that builds a unit ends for cabal: with a status, or minus the number of a signal.
+pub fn StepFailed.exit_code(e: StepFailed) -> i32 { if e.outside { 0 } else if e.text != "" { 1 } else { e.status } }
+
+struct Failures { o: Overview, work: Work, say: Say }
+
+/// The units to be built that no other needs.
+fn Failures.roots(r: Failures) -> Vec<u32> { [at for at in r.o.sorted if r.work.jobs[at.to_u64()].used && !r.work.jobs[at.to_u64()].ready && r.users(at).is_empty()] }
+
+/// The units that need a unit themselves.
+fn Failures.users(r: Failures, at: u32) -> Vec<u32> { [u for u in r.o.sorted if r.work.jobs[u.to_u64()].used && r.work.needs(r.o, u).contains(at)] }
+
+fn Failures.package_id(r: Failures, at: u32) -> str { r.o.packages[r.o.units[at.to_u64()].package.to_u64()].id() }
+
+/// A unit as messages name it.
+fn Failures.name(r: Failures, at: u32) -> str {
+    let u = r.o.units[at.to_u64()]
+    if r.say.level >= 2 { return u.id.clone() }
+    if r.o.component(u) is .Some(c) { if c.0 != .Library { return "${component_text(c.0, c.1)} from ${r.package_id(at)}" } }
+    r.package_id(at)
+}
+
+/// Which units at the end need a unit that failed.
+fn Failures.needed_by(r: Failures, at: u32) -> str {
+    let next: Vec<u32> = [at]
+    let seen: Vec<u32> = []
+    let last: Vec<u32> = []
+    while next.try_pop() is .Some(u) {
+        if !seen.contains(u) {
+            seen.push(u)
+            let users = r.users(u)
+            if users.is_empty() && u != at { last.push(u) }
+            next.append_move(users)
+        }
+        continue()
+    }
+    match last.len() {
+        0 => "", 1 => " (which is required by ${r.name(last[0])})", 2 => " (which is required by ${r.name(last[0])} and ${r.name(last[1])})",
+        _ => " (which is required by ${r.name(last[0])}, ${r.name(last[1])} and others)",
+    }
+}
+
+fn Failures.summary(r: Failures, at: u32, phase: Phase, with_users: bool) -> str {
+    let what = match phase {
+        .Download => "Failed to download", .Unpack => "Failed to unpack", .Repl => "repl failed for", .Document => "Failed to build documentation for",
+        .Test => "Tests failed for", .Bench => "Benchmarks failed for", _ => "Failed to build",
+    }
+    "$what ${r.name(at)}${if with_users { r.needed_by(at) } else { "" }}"
+}
+
+/// What a message about a failure says after its first sentence.
+fn Failures.detail(r: Failures, at: u32, why: UnitFailed) -> str {
+    let out = match why.phase { .Configure => ". The failure occurred during the configure step.", .Install => ". The failure occurred during the final install step.", _ => "." }
+    if why.why.outside {
+        let shown = Failure { code: why.why.code, text: why.why.text.clone() }.shown()
+        return "$out The exception was:\n  ${if why.why.code == 0 { why.why.text.clone() } else { shown[0..shown.len() - 1].clone() }}"
+    }
+    if why.why.text != "" && (why.phase is .Download | .Unpack) { return "$out The exception was:\n  ${why.why.text}" }
+    let code = why.why.exit_code()
+    if code == 1 { return out }
+    let memory = "The typical reason for this is that there is not enough memory available (e.g. the OS killed a process using lots of memory)."
+    match code {
+        -11 => out.push(" The build process segfaulted (i.e. SIGSEGV)."),
+        -9 => out.push(" The build process was killed (i.e. SIGKILL). $memory"),
+        11 => out.push(" The build process terminated with exit code 11 which may be because some part of it segfaulted. (i.e. SIGSEGV)."),
+        9 => out.push(" The build process terminated with exit code 9 which may be because some part of it was killed (i.e. SIGKILL). $memory"),
+        _ => out.push(" The build process terminated with exit code $code"),
+    }
+    out
+}

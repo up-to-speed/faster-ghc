@@ -1,0 +1,262 @@
+// Runs the test suites and benchmarks of a package. Port of Distribution.Simple.{Test,Bench,Hpc} and
+// Distribution.Simple.Test.ExeV10 (Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The names of the logs for people and for programs, unless the settings say otherwise.
+pub const TEST_LOG: str = "$$pkgid-$$test-suite.log"
+pub const MACHINE_LOG: str = "$$pkgid.log"
+
+/// The tests and benchmarks of a unit that is built.
+pub struct Trials {
+    pub package: Package
+    pub compiler: Compiler
+    pub options: BuildOptions
+    /// What the user wants of tests and benchmarks.
+    pub settings: Options
+    /// The package's directory, and the one for the results as seen from there.
+    pub source: str
+    pub out: str
+    /// The directory in which the programs run. Empty for the one cabal runs in.
+    pub cwd: str
+    /// `NAME=VALUE`
+    pub env: Vec<str>
+    /// Directories of programs that the settings name.
+    pub program_dirs: Vec<str>
+    /// The variables that logs and arguments can name.
+    pub values: Vec<(str, str)>
+    /// The programs of the package itself that a component needs when it runs.
+    pub own_tools: Map<str, Vec<str>>
+    /// The directories with shared libraries, for programs that need them.
+    pub library_dirs: Map<str, Vec<str>>
+    /// The libraries whose use by the tests is counted.
+    pub covered: Vec<Covered>
+    /// The program for reports about that, and the environment for it.
+    pub hpc: Option<Tool>
+    pub tool_env: Vec<str>
+    pub voice: Voice
+}
+
+/// A library that was built to count which parts of it are used.
+pub struct Covered { pub dir: str, pub modules: Vec<str> }
+
+fn Trials.at(t: Trials, path: str) -> str { in_dir(t.source, in_dir(t.out, path)) }
+
+/// The value of a setting, or the usual one.
+fn Trials.setting(t: Trials, opt: Opt, usual: str) -> str { t.settings.text(opt) ?? usual }
+
+/// The variables for a component.
+fn Trials.values_for(t: Trials, kind: str, name: str) -> Vec<(str, str)> {
+    let out = t.values.clone()
+    out.push((kind.clone(), name.clone()))
+    out
+}
+
+/// The command for a program of the package. `component` is the one that it belongs to.
+fn Trials.command(t: Trials, component: str, program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(t.at("build/$program/$program"))
+    c.args = args.clone()
+    c.cwd = t.cwd.clone()
+    // What cabal sets for the program comes first, but what was there before still follows. Shells
+    // take the last value of a variable, other programs the first.
+    let set = t.env.clone()
+    let path: Vec<str> = if t.own_tools.index_of_str_opt(component) is .Some(i) { t.own_tools.values_view()[i].clone() } else { [] }
+    path.append_cloned(t.program_dirs)
+    path.push(variable(set, "PATH") ?? "")
+    set_variable(mut set, "PATH", std.text.join(path, ":"))
+    set_variable(mut set, "${mangled(t.package.name)}_datadir", in_dir(t.source, if t.package.data_dir == "" { "." } else { t.package.data_dir }))
+    if t.options.dynamic_exe { if t.library_dirs.index_of_str_opt(component) is .Some(i) { add_library_dirs(mut set, t.compiler.target.os, t.library_dirs.values_view()[i]) } }
+    set.sort()
+    set.append_cloned(t.env)
+    c.env = .Some(set)
+    c
+}
+
+/// Lets a program find shared libraries.
+fn add_library_dirs(mut env: Vec<str>, os: str, dirs: Vec<str>) {
+    let name = if os == "osx" { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" }
+    let all: Vec<str> = []
+    if variable(env, name) is .Some(old) { if old != "" { all.push(old) } }
+    all.append_cloned(dirs)
+    set_variable(mut env, name, std.text.join(all, ":"))
+}
+
+// ---- Test suites ----
+
+/// Runs test suites and writes their logs. It fails unless all pass.
+pub fn Trials.test(t: Trials, names: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let logs = t.at("test")
+    std.sys.Fs.make_dir_all(logs) catch { e => fail io_failed(e) }
+    for e in std.sys.Fs.list(logs) catch { e => fail io_failed(e) } { if is_file("$logs/${e.name}") { std.sys.Fs.remove("$logs/${e.name}") catch { e => fail io_failed(e) } } }
+    t.voice.notice("Running ${names.len()} test suites...")
+    let suites: Vec<SuiteLog> = []
+    for n in names { suites.push(t.run_suite(n)?) }
+    let all = Counts {}
+    let good: u64 = 0
+    for s in suites {
+        let c = s.logs.counts()
+        all = all.add(c)
+        if c.all_passed() { good += 1 }
+    }
+    t.voice.notice("$good of ${suites.len()} test suites (${all.passed} of ${all.passed + all.failed + all.errors} test cases) passed.")
+    write_file("$logs/${fill_path(t.setting(.TestMachineLog, MACHINE_LOG), t.values)}", package_log(t.package, t.compiler, suites))?
+    if t.options.coverage { t.report_coverage(names)? }
+    if good != suites.len() { fail StepFailed {} }
+}
+
+fn Trials.run_suite(t: Trials, name: str) -> SuiteLog needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let details = t.setting(.TestShowDetails, "direct")
+    let values = t.values_for("test-suite", name)
+    let detailed = t.package.components.any({ c: Component => c.kind == .Test && c.name == name && c.is_detailed() })
+    let c = t.command(name, if detailed { stub_name(name) } else { name }, [fill_path(o, values) for o in t.settings.words(.TestOptions)])
+    if !is_file(c.program) { fail StepFailed { code: if detailed { 9012 } else { 5678 }, text: "Could not find test program \"${c.program}\". Did you build the package first?" } }
+    let counts = t.at(t.coverage_dir("tix"))
+    if t.settings.switch_(.TestKeepTix) != .Some(true) { std.sys.Fs.remove_tree(counts) catch { _ => () } }
+    std.sys.Fs.make_dir_all(counts) catch { e => fail io_failed(e) }
+    t.voice.notice(suite_start(name))
+    if t.options.coverage { if c.env is .Some(env) { c.env = .Some(and_more("HPCTIXFILE=$counts/$name.tix", env)) } }
+    if t.settings.text(.TestWrapper) is .Some(wrapper) {
+        c.args.insert(0, c.program.clone()) catch { _ => () }
+        c.program = wrapper
+    }
+    t.voice.running(c)
+    let (log, text) = if detailed { t.run_detailed(c, name)? } else { t.run_program(c, name, details)? }
+    let all = log.logs.counts()
+    values.push(("result", all.word()))
+    log.file = t.at("test/${fill_path(t.setting(.TestLog, TEST_LOG), values)}")
+    add_to_file(log.file, std.bytes.of_str(suite_start(name)))?
+    add_to_file(log.file, text.view_of())?
+    add_to_file(log.file, std.bytes.of_str(log.finish()))?
+    let failure_shown = if detailed { details != "never" } else { details == "failures" }
+    if t.voice.say.level >= 1 && (details == "always" || failure_shown && !all.all_passed()) {
+        std.sys.Stdio.write_out(text.view_of()) catch { _ => () }
+        std.sys.Stdio.write_out("\n") catch { _ => () }
+    }
+    t.voice.notice(log.finish())
+    if t.options.coverage {
+        if t.covered.is_empty() { fail StepFailed { code: 7890, text: "Test coverage is only supported for packages with a library component." } }
+        t.report_coverage([name.clone()])?
+    }
+    log
+}
+
+/// Runs a suite that is a program. What it printed is only known if it wasn't shown directly.
+fn Trials.run_program(t: Trials, c: std.sys.Command, name: str, details: str) -> (SuiteLog, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let text = std.bytes.Bytes.new()
+    let exit: std.sys.Exit = .Code { code: 0 }
+    if details == "direct" { exit = on_terminal(c) catch { e => fail io_failed(e) } } else {
+        let (ended, printed) = recorded(c, details == "streaming") catch { e => fail io_failed(e) }
+        exit = ended
+        text = move printed
+    }
+    t.voice.ended(c.program, exit)
+    let verdict: Verdict = match exit { .Code { code: 0 } => .Pass, _ => .Fail { why: "exit code: ${exit_number(exit)}" } }
+    (SuiteLog { name: name.clone(), logs: .One { name: name.clone(), options: [], verdict }, file: "" }, move text)
+}
+
+/// Runs a `detailed` suite. Its program is told on its input where to write what came out.
+fn Trials.run_detailed(t: Trials, c: std.sys.Command, name: str) -> (SuiteLog, std.bytes.Bytes) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let file = t.at("test/cabal-test-${std.sys.Process.pid()}-0.log")
+    write_file(file, "")?
+    let c = c.clone()
+    c.stdout = .Capture
+    c.stderr = .MergeStdout
+    let out = tell(c, "(${haskell_string(file)},UnqualComponentName ${haskell_string(name)})") catch { e => {
+        std.sys.Fs.remove(file) catch { _ => () }
+        fail e
+    } }
+    let written = text_of(file)
+    std.sys.Fs.remove(file) catch { _ => () }
+    let .Some(log) = read_suite_log(written) else { fail StepFailed { text: "panic! read @TestSuiteLog ${haskell_string(written)}" } }
+    let text = std.bytes.Bytes.new()
+    text.push_str(out)
+    (log, move text)
+}
+
+/// Adds bytes to the end of a file, which is made if it isn't there.
+fn add_to_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StepFailed } {
+    let f = std.sys.Fs.open(path, .Append) catch { e => fail io_failed(e) }
+    let done = try std.sys.Fs.write_all(f, bytes)
+    std.sys.Fs.close(move f) catch { _ => () }
+    if done is .Err(e) { fail io_failed(e) }
+}
+
+/// The number that Haskell gives the end of a program: its status, or minus the number of a signal.
+pub fn exit_number(e: std.sys.Exit) -> i32 { match e { .Code { code } => code.to_i32(), .Signal { number } => 0 - number.to_i32(), _ => 1 } }
+
+fn Voice.ended(v: Voice, program: str, e: std.sys.Exit) needs { std.sys.Fs, std.sys.Stdio } {
+    if v.say.level >= 3 && exit_number(e) != 0 { v.info("$program returned ExitFailure ${if exit_number(e) < 0 { "(${exit_number(e)})" } else { "${exit_number(e)}" }}") }
+}
+
+// ---- Coverage ----
+
+/// A directory for what programs count: `tix` for the counts, `html` for reports.
+fn Trials.coverage_dir(t: Trials, what: str) -> str { "hpc/${if t.options.profiled_exe { "prof" } else if t.options.dynamic_exe { "dyn" } else { "vanilla" }}/$what" }
+
+/// Shows which parts of the libraries some tests have used.
+fn Trials.report_coverage(t: Trials, names: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let counts = in_dir(t.out, t.coverage_dir("tix"))
+    for n in names { if !is_file(in_dir(t.source, "$counts/$n.tix")) { return } }
+    let .Some(hpc) = t.hpc else { fail StepFailed { code: 6666, text: "The program 'hpc' is required but it could not be found." } }
+    let file = "$counts/${names[0]}.tix"
+    if names.len() != 1 {
+        file = "$counts/${t.package.id()}.tix"
+        let args: Vec<str> = ["sum", "--union"]
+        for n in names { args.push("$counts/$n.tix") }
+        args.push("--output=$file")
+        for c in t.package.components { if c.kind == .Test && names.contains(c.name) { for m in and_more_modules(c) { args.push("--exclude=$m") } } }
+        args.push("--exclude=Main")
+        t.run_tool(hpc, args)?
+    }
+    let html = in_dir(t.out, t.coverage_dir("html"))
+    let args: Vec<str> = ["markup", file, "--destdir=$html"]
+    let mix = t.coverage_dir("mix")
+    for c in t.covered { args.push("--hpcdir=${relative_to(t.source, "${c.dir}/extra-compilation-artifacts/$mix")}") }
+    for c in t.covered { for m in c.modules { args.push("--include=$m") } }
+    t.run_tool(hpc, args)?
+    t.voice.notice("Package coverage report written to ${in_dir(t.source, html)}/hpc_index.html")
+}
+
+/// The modules of a test suite that aren't its main one.
+fn and_more_modules(c: Component) -> Vec<str> {
+    let out: Vec<str> = if c.is_detailed() { [c.test_module.clone()] } else { [] }
+    out.append_cloned(c.build.of(.OtherModules).to_vec())
+    out
+}
+
+/// A path as seen from a directory above it.
+fn relative_to(dir: str, path: str) -> str {
+    let root = "${without_slash(normalise(dir))}/"
+    if path.starts_with(root) { path[root.len()..path.len()].clone() } else { path.clone() }
+}
+
+fn Trials.run_tool(t: Trials, tool: Tool, args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let c = std.sys.command(tool.path)
+    c.args = tool.first.clone()
+    c.args.append_cloned(args)
+    c.args.append_cloned(tool.last)
+    c.cwd = t.source.clone()
+    c.env = .Some(t.tool_env.clone())
+    t.voice.running(c)
+    t.voice.run(c)?
+}
+
+// ---- Benchmarks ----
+
+/// Runs benchmarks. It fails unless all of them end well.
+pub fn Trials.bench(t: Trials, names: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    t.voice.notice("Running ${names.len()} benchmarks...")
+    let good = true
+    for name in names {
+        let values = t.values_for("benchmark", name)
+        let c = t.command(name, name, [fill_path(o, values) for o in t.settings.words(.BenchmarkOptions)])
+        c.cwd = t.source.clone()
+        if !is_file(c.program) { fail StepFailed { code: 1678, text: "Could not find benchmark program \"${c.program}\". Did you build the package first?" } }
+        t.voice.notice("Benchmark $name: RUNNING...\n")
+        t.voice.running(c)
+        let exit = on_terminal(c) catch { e => fail io_failed(e) }
+        t.voice.ended(c.program, exit)
+        t.voice.notice("Benchmark $name: ${if exit_number(exit) == 0 { "FINISH" } else { "ERROR" }}")
+        if exit_number(exit) != 0 { good = false }
+    }
+    if !good { fail StepFailed {} }
+}

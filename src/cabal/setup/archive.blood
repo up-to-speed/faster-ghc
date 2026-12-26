@@ -1,0 +1,188 @@
+// Static libraries and joined object files. Port of Distribution.Simple.Program.{Ar,Ld,ResponseFile}
+// and of multiStageProgramInvocation in Distribution.Simple.Program.Run (Cabal 3.14.1.0,
+// BSD-3-Clause).
+namespace fhc.cabal
+
+/// Makes a static library from object files. An equal library stays as it is.
+pub fn ComponentBuild.archive(b: ComponentBuild, target: str, objects: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let ar = b.tool("ar")?
+    let pid = std.sys.Process.pid()
+    let dir = "${dir_of(target)}/objs-$pid"
+    while std.sys.Fs.exists(b.at(dir)) ?? false {
+        pid += 1
+        dir = "${dir_of(target)}/objs-$pid"
+    }
+    std.sys.Fs.create_dir_mode(b.at(dir), 0o700) catch { e => fail StepFailed { text: "${e}" } }
+    let done = try b.archive_in(ar, dir, "$dir/${file_name(target)}", objects)
+    if done.is_ok() {
+        let made = b.at("$dir/${file_name(target)}")
+        done = try b.keep_archive(made, b.at(target))
+    }
+    std.sys.Fs.remove_tree(b.at(dir)) catch { _ => () }
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Runs `ar`.
+fn ComponentBuild.archive_in(b: ComponentBuild, ar: Tool, dir: str, made: str, objects: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let mac = b.compiler.target.os == "osx"
+    let long = b.compiler.can("ar supports -L")
+    let first: Vec<str> = if mac { ["-r", "-s"] } else if long { ["-qL"] } else { ["-r"] }
+    let more: Vec<str> = []
+    if b.voice.say.level < 2 { more.push("-c") } else if b.voice.say.level >= 3 { more.push("-v") }
+    more.push(made.clone())
+    let simple = first.clone()
+    simple.append_cloned(more)
+    if b.compiler.can("ar supports at file") {
+        let file = "$dir/ar${std.sys.Process.pid()}-0.rsp"
+        write_file(b.at(file), response_file(objects))?
+        simple.push("@$file")
+        b.run(ar, simple)?
+        return
+    }
+    let initial: Vec<str> = ["-q"]
+    initial.append_cloned(more)
+    let last: Vec<str> = if mac { ["-q", "-s"] } else if long { ["-qL"] } else { ["-q"] }
+    last.append_cloned(more)
+    for args in staged(ar.path, simple, initial, initial, last, objects) { b.run(ar, args)? }
+}
+
+/// Puts a new library in its place, without times and owners, unless it's the same as the old one.
+fn ComponentBuild.keep_archive(b: ComponentBuild, made: str, target: str) needs { std.sys.Fs } fails { StepFailed } {
+    let bytes = std.sys.Fs.read(made) catch { e => fail StepFailed { text: "${e}" } }
+    if b.compiler.target.arch != "arm" { clean_archive(mut bytes) catch { e => fail StepFailed { text: "$made: Distribution.Simple.Program.Ar.wipeMetadata: ${e.text}" } } }
+    if (std.sys.Fs.read(target) ?? []) == bytes { return }
+    std.sys.Fs.write_atomic(target, bytes) catch { e => fail StepFailed { text: "${e}" } }
+}
+
+/// An archive isn't as `ar` should have made it.
+pub struct BadArchive { pub text: str }
+
+/// What each member's header says about its file in place of time, owner, group and mode.
+const NO_METADATA: str = "0           0     0     0644    "
+
+/// Takes times, owners and modes out of an archive, so that the same objects make the same file.
+pub fn clean_archive(mut bytes: Vec<u8>) fails { BadArchive } {
+    let head = "!<arch>\n"
+    if bytes.len() < head.len() { fail BadArchive { text: "Bad global header" } }
+    for i in 0..head.len() { if bytes[i] != head.byte(i) { fail BadArchive { text: "Bad global header" } } }
+    let at = head.len()
+    while at != bytes.len() {
+        if at > bytes.len() { fail BadArchive { text: "Archive truncated at offset $at" } }
+        if at + 60 > bytes.len() { fail BadArchive { text: "Short header at offset $at" } }
+        if bytes[at + 58] != 0x60 || bytes[at + 59] != 0x0a { fail BadArchive { text: "Bad magic in header at offset $at" } }
+        let size: u64 = 0
+        let i = at + 48
+        while i < at + 58 && bytes[i] >= '0' && bytes[i] <= '9' {
+            size = size * 10 + (bytes[i] - '0').to_u64()
+            i += 1
+        }
+        if i == at + 48 { fail BadArchive { text: "Bad file size in header at offset $at" } }
+        for k in 0..NO_METADATA.len() { bytes[at + 16 + k] = NO_METADATA.byte(k) }
+        at += 60 + size + size % 2
+    }
+}
+
+/// Joins object files into one, for GHCi.
+fn ComponentBuild.join_objects(b: ComponentBuild, target: str, objects: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let ld = b.tool("ld")?
+    let first: Vec<str> = if b.removes_local_symbols(ld)? { ["-x"] } else { [] }
+    first.append_move(b.compiler.ld_arguments())
+    ld.first = first
+    let simple: Vec<str> = ["-r", "-o", target.clone()]
+    if b.compiler.can("ar supports at file") {
+        let file = "${dir_of(target)}/ld${std.sys.Process.pid()}-0.rsp"
+        write_file(b.at(file), response_file(objects))?
+        simple.push("@$file")
+        let done = try b.run(ld, simple)
+        std.sys.Fs.remove(b.at(file)) catch { _ => () }
+        if done is .Err(e) { fail e.clone() }
+        return
+    }
+    let half = simple.clone()
+    half.push("$target.tmp")
+    let stages = staged(ld.path, simple, simple, half, half, objects)
+    for i in 0..stages.len() {
+        b.run(ld, stages[i])?
+        if i + 1 < stages.len() { std.sys.Fs.rename(b.at(target), b.at("$target.tmp")) catch { e => fail StepFailed { text: "${e}" } } }
+    }
+}
+
+/// Whether the linker knows `-x`, which takes local symbols out.
+fn ComponentBuild.removes_local_symbols(b: ComponentBuild, ld: Tool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let dir = "${b.out}/ld-test-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(b.at(dir)) catch { e => fail StepFailed { text: "${e}" } }
+    write_file(b.at("$dir/test.c"), "int foo() { return 0; }")?
+    let compiled = try b.run(b.tool("ghc")?, ["-hide-all-packages", "-c", "$dir/test.c", "-o", "$dir/test.o"])
+    let ok = compiled.is_ok() && (try b.ask(ld, ["-x", "-r", "$dir/test.o", "-o", "$dir/test2.o"])).is_ok()
+    std.sys.Fs.remove_tree(b.at(dir)) catch { _ => () }
+    ok
+}
+
+/// The text of a file with arguments, one on each line.
+pub fn response_file(args: Vec<str>) -> str {
+    let out = ""
+    for a in args {
+        for i in 0..a.len() {
+            let c = a.byte(i)
+            if c == '\\' || c == '\'' || c == '"' || c == ' ' || c >= 9 && c <= 13 { out.push("\\") }
+            out.push(a[i..i + 1])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The longest command line cabal makes.
+const LONGEST_COMMAND: u64 = 30720
+
+/// The room arguments take on a command line.
+fn length_of(args: Vec<str>) -> u64 {
+    let out: u64 = 0
+    for a in args { out += a.len() + 1 }
+    out
+}
+
+/// The arguments of the calls needed for a long list of files: one call if they fit, otherwise a
+/// first one, those between, and a last one.
+fn staged(program: str, simple: Vec<str>, initial: Vec<str>, middle: Vec<str>, last: Vec<str>, files: Vec<str>) -> Vec<Vec<str>> {
+    let fixed: u64 = 0
+    for size in [length_of(simple), length_of(initial), length_of(middle), length_of(last)] { if size > fixed { fixed = size } }
+    fixed += program.len() + 1
+    let room = if fixed < LONGEST_COMMAND { LONGEST_COMMAND - fixed } else { 1 }
+    let chunks: Vec<Vec<str>> = []
+    let left: u64 = 0
+    for f in files {
+        if chunks.is_empty() || f.len() >= left {
+            chunks.push([])
+            left = room
+        }
+        let at = chunks.len() - 1
+        chunks[at].push(f.clone())
+        left = if left > f.len() + 1 { left - f.len() - 1 } else { 0 }
+    }
+    if chunks.is_empty() { return [simple.clone()] }
+    let out: Vec<Vec<str>> = []
+    for i in 0..chunks.len() {
+        let args = if chunks.len() == 1 { simple.clone() } else if i == 0 { initial.clone() } else if i + 1 == chunks.len() { last.clone() } else { middle.clone() }
+        args.append_cloned(chunks[i])
+        out.push(move args)
+    }
+    out
+}
+
+test "archives without times and owners" {
+    let text = "!<arch>\na.o/            1700000000  501   20    100644  3         `\nabc\nb.o/            1700000000  501   20    100644  2         `\nxy"
+    let bytes: Vec<u8> = [text.byte(i) for i in 0..text.len()]
+    clean_archive(mut bytes)?
+    assert std.text.from_utf8_lossy(bytes) == "!<arch>\na.o/            0           0     0     0644    3         `\nabc\nb.o/            0           0     0     0644    2         `\nxy"
+    let short: Vec<u8> = [text.byte(i) for i in 0..30]
+    assert (try clean_archive(mut short)).is_err()
+}
+
+test "long command lines are split" {
+    let files: Vec<str> = [std.text.repeat("x", 9999) for _ in 0..7]
+    let calls = staged("/bin/ar", ["-r"], ["-q"], ["-q"], ["-q", "-s"], files)
+    assert [c.len() for c in calls] == [4, 4, 3] && calls[2][1] == "-s"
+    assert staged("/bin/ar", ["-r"], ["-q"], ["-q"], ["-q", "-s"], ["a.o"]) == [["-r", "a.o"]]
+    assert response_file(["a b", "c'"]) == "a\\ b\nc\\'\n"
+}

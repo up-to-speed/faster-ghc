@@ -1,0 +1,473 @@
+/// Macros: what they are and how a call turns into tokens.
+namespace fhc.cpp
+
+@derive(Copy, Eq)
+priv enum Builtin {
+    None
+    Line
+    File
+    BaseFile
+    FileName
+    Counter
+    Level
+    Date
+    Time
+    /// What the compiler can do, and pragmas inside text: only the compiler has the answer.
+    Compiler
+}
+
+@derive(Copy)
+priv struct Macro {
+    /// Defined with parentheses, `F(x)`, so only `F(` calls it.
+    call: bool
+    variadic: bool
+    builtin: Builtin
+    /// Being expanded: its name stays as it is until that ends.
+    busy: bool
+    /// `count` name ids from `Cpp.params[params]`.
+    params: u32
+    count: u32
+    /// The body's text, which becomes tokens when the macro is first used.
+    text_from: u32
+    text_to: u32
+    ready: bool
+    /// `len` tokens from `Cpp.bodies[from]`.
+    from: u32
+    len: u32
+}
+
+/// Tokens being read in place of a macro call.
+priv struct Run {
+    /// Its tokens, unless `borrowed`: then they are `len` tokens from `Cpp.bodies[from]`.
+    own: Vec<Tok>
+    borrowed: bool
+    from: u64
+    len: u64
+    at: u64
+    /// The index of the macro plus one, or 0.
+    macro_: u32
+    /// A macro argument expanded on its own: reading doesn't go on past its end.
+    closed: bool
+    /// What the next token gets, from the token this stands for.
+    line_start: bool
+    space: bool
+    /// A blank before an empty argument, which goes to whatever follows.
+    late_space: bool
+}
+
+priv fn builtins(mut c: Cpp) {
+    for w in WORDS { let _ = c.names.intern(std.bytes.of_str(w)) }
+    let all: [(str, Builtin); 27] = [
+        ("__LINE__", .Line), ("__FILE__", .File), ("__BASE_FILE__", .BaseFile), ("__FILE_NAME__", .FileName), ("__COUNTER__", .Counter),
+        ("__INCLUDE_LEVEL__", .Level), ("__DATE__", .Date), ("__TIME__", .Time), ("__TIMESTAMP__", .Date),
+        ("__has_feature", .Compiler), ("__has_extension", .Compiler), ("__has_builtin", .Compiler), ("__has_constexpr_builtin", .Compiler),
+        ("__has_attribute", .Compiler), ("__has_c_attribute", .Compiler), ("__has_cpp_attribute", .Compiler),
+        ("__has_declspec_attribute", .Compiler), ("__has_embed", .Compiler), ("__has_include_next", .Compiler), ("__has_warning", .Compiler),
+        ("__is_identifier", .Compiler), ("__is_target_arch", .Compiler), ("__is_target_os", .Compiler), ("__building_module", .Compiler),
+        ("__MODULE__", .Compiler), ("__VA_OPT__", .Compiler), ("_Pragma", .Compiler),
+    ]
+    for (name, builtin) in all {
+        let id = c.names.intern(std.bytes.of_str(name))
+        add_macro(mut c, id, name.len(), std.bytes.of_str(name)[0], Macro { call: false, variadic: false, builtin, busy: false, params: 0, count: 0, text_from: 0, text_to: 0, ready: true, from: 0, len: 0 })
+    }
+}
+
+/// Defines name `id`, whose text is `len` bytes from `first` on.
+priv fn add_macro(mut c: Cpp, id: u32, len: u64, first: u8, m: Macro) {
+    while c.defined.len() <= id.to_u64() { c.defined.push(0) }
+    c.macros.push(m)
+    c.defined[id.to_u64()] = c.macros.len().to_u32()
+    if first < 128 { c.shapes[first.to_u64()] |= shape(len) }
+}
+
+@inline
+priv fn shape(len: u64) -> u64 { 1u64 << (if len < 63 { len } else { 63 }) }
+
+/// The index plus one of the macro called `id`, or 0.
+@inline
+priv fn macro_of(c: Cpp, id: u32) -> u32 {
+    if id.to_u64() < c.defined.len() { c.defined[id.to_u64()] } else { 0 }
+}
+
+/// The next token. With `expand`, macro calls turn into what they stand for.
+priv fn next(mut c: Cpp, expand: bool) -> Tok needs { std.sys.Fs } {
+    loop {
+        let n = c.running.len()
+        let t = if n > 0 {
+            if c.running[n - 1].at == c.running[n - 1].len {
+                if c.running[n - 1].closed { return Tok { kind: .Eof, flags: 0, name: 0, start: 0, end: 0, line: 0, col: 0 } }
+                end_run(mut c)
+                continue
+            }
+            run_token(mut c, n - 1)
+        } else { raw(mut c) }
+        if n == 0 {
+            if t.kind is .Hash && t.flags & PHYSICAL != 0 {
+                directive(mut c, t)
+                continue
+            }
+            if t.kind is .Eof {
+                end_file(mut c)
+                if c.outer.len() == 0 { return t }
+                leave_file(mut c)
+                continue
+            }
+            if !(t.kind is .Space | .Comment | .Eod) { c.read_any = true }
+        }
+        if !(t.kind is .Ident) { return t }
+        let m = macro_of(c, t.name)
+        if m == 0 { return t }
+        let i = (m - 1).to_u64()
+        if t.flags & FIXED != 0 { return t }
+        if c.macros[i].busy {
+            t.flags |= FIXED
+            return t
+        }
+        if !expand || c.macros[i].call && !paren_next(c) { return t }
+        if expand_call(mut c, t, i) is .Some(only) { return only }
+    }
+}
+
+priv fn run_token(mut c: Cpp, r: u64) -> Tok {
+    let i = c.running[r].at
+    let t = if c.running[r].borrowed { c.bodies[c.running[r].from + i] } else { c.running[r].own[i] }
+    c.running[r].at = i + 1
+    if i == 0 { t.flags = t.flags & ~(LINE_START | SPACED) }
+    if c.running[r].line_start { t.flags |= LINE_START }
+    if c.running[r].space { t.flags |= SPACED }
+    c.running[r].line_start = false
+    c.running[r].space = false
+    if c.running[r].macro_ != 0 { t.flags |= EXPANDED }
+    t.flags = t.flags & ~PHYSICAL
+    t
+}
+
+/// Leaves the innermost run, whose tokens have all been read.
+priv fn end_run(mut c: Cpp) {
+    let r = c.running.try_pop() ?? return
+    if r.macro_ != 0 {
+        c.macros[(r.macro_ - 1).to_u64()].busy = false
+        c.depth -= 1
+    }
+    pass_on(mut c, r.line_start, r.space || r.late_space)
+}
+
+/// Hands a line start or blank to the token read next.
+priv fn pass_on(mut c: Cpp, line_start: bool, space: bool) {
+    let n = c.running.len()
+    if n > 0 {
+        c.running[n - 1].line_start = line_start
+        c.running[n - 1].space = space
+    } else {
+        c.line_start = line_start
+        c.space = space
+    }
+}
+
+/// Whether a `(` comes next. In ordinary text a blank before it is a token, so then none does.
+priv fn paren_next(c: Cpp) -> bool {
+    let n = c.running.len()
+    while n > 0 {
+        n -= 1
+        let i = c.running[n].at
+        if i < c.running[n].len {
+            let t = if c.running[n].borrowed { c.bodies[c.running[n].from + i] } else { c.running[n].own[i] }
+            return t.kind is .LParen
+        }
+        if c.running[n].closed { return false }
+    }
+    let i = c.at
+    if c.directive {
+        loop {
+            let k = splice(c.text, i)
+            if k > 0 { i += k } else if class(c.text[i]) == B_BLANK { i += 1 } else { break }
+        }
+    }
+    i < c.end && c.text[i] == '('
+}
+
+/// Replaces a call of macro `m`: gives its only token when it's built in, or else starts a run.
+priv fn expand_call(mut c: Cpp, t: Tok, m: u64) -> Option<Tok> needs { std.sys.Fs } {
+    if t.flags & EXPANDED == 0 && c.depth == 0 {
+        c.call_line = t.line
+        c.call_col = t.col
+        c.call_end = t.line
+    }
+    if c.macros[m].builtin is .Compiler {
+        c.unsure = true
+        let same = t
+        same.flags |= FIXED
+        return .Some(same)
+    }
+    if !(c.macros[m].builtin is .None) { return .Some(builtin_token(mut c, t, m)) }
+    if !c.macros[m].ready { read_body(mut c, m) }
+    let args: Vec<Tok> = []
+    let ends: Vec<u64> = []
+    if c.macros[m].call {
+        let outer = c.in_call
+        c.in_call = true
+        let instead = arguments(mut c, t, m, mut args, mut ends)
+        c.in_call = outer
+        if instead is .Some(_) { return instead }
+    }
+    let line_start = t.flags & LINE_START != 0
+    let space = t.flags & SPACED != 0
+    let len = c.macros[m].len.to_u64()
+    if len == 0 {
+        pass_on(mut c, line_start, space)
+        return .None
+    }
+    let from = c.macros[m].from.to_u64()
+    if c.macros[m].count == 0 {
+        c.running.push(Run { own: [], borrowed: true, from, len, at: 0, macro_: (m + 1).to_u32(), closed: false, line_start, space, late_space: false })
+    } else {
+        let late = false
+        let own = substitute(mut c, m, args, ends, mut late)
+        let count = own.len()
+        c.running.push(Run { own: move own, borrowed: false, from: 0, len: count, at: 0, macro_: (m + 1).to_u32(), closed: false, line_start, space, late_space: late })
+    }
+    c.macros[m].busy = true
+    c.depth += 1
+    .None
+}
+
+/// Turns the body of macro `m` into tokens.
+priv fn read_body(mut c: Cpp, m: u64) {
+    let from = c.bodies.len()
+    let call = c.macros[m].call
+    let tokens: Vec<Tok> = []
+    tokenize(mut c, c.macros[m].text_from.to_u64(), c.macros[m].text_to.to_u64(), mut tokens)
+    let i: u64 = 0
+    while i < tokens.len() {
+        let t = tokens[i]
+        i += 1
+        // In traditional mode `#` and `##` are ordinary text in a macro with parameters. In others
+        // `##` still joins its neighbours.
+        if call && t.kind is .Hash | .HashHash { t.kind = .Other }
+        while !call && i + 1 < tokens.len() && tokens[i].kind is .HashHash {
+            i += 1
+            t = join(mut c, t, tokens[i]) ?? break
+            i += 1
+        }
+        c.bodies.push(t)
+    }
+    c.macros[m].from = from.to_u32()
+    c.macros[m].len = (c.bodies.len() - from).to_u32()
+    c.macros[m].ready = true
+}
+
+/// Appends the tokens of `Cpp.text[from..to]`, which is part of a directive, to `out`.
+priv fn tokenize(mut c: Cpp, from: u64, to: u64, mut out: Vec<Tok>) {
+    let (at, end, line, line_at, directive) = (c.at, c.end, c.line, c.line_at, c.directive)
+    let (line_start, physical, space) = (c.line_start, c.physical, c.space)
+    c.at = from
+    c.end = to
+    c.line_at = from
+    c.directive = true
+    c.line_start = false
+    c.physical = false
+    c.space = false
+    loop {
+        let t = raw(mut c)
+        if t.kind is .Eod { break }
+        out.push(t)
+    }
+    c.at = at
+    c.end = end
+    c.line = line
+    c.line_at = line_at
+    c.directive = directive
+    c.line_start = line_start
+    c.physical = physical
+    c.space = space
+}
+
+/// The one token that the texts of `a` and `b` form together, if they do.
+priv fn join(mut c: Cpp, a: Tok, b: Tok) -> Option<Tok> {
+    let text = "${word(c, a)}${word(c, b)}"
+    let from = c.text.len()
+    c.text.push_str(text)
+    c.text.push(0)
+    let out: Vec<Tok> = []
+    tokenize(mut c, from, from + text.len(), mut out)
+    if out.len() != 1 { return .None }
+    let t = out[0]
+    t.flags = a.flags
+    .Some(t)
+}
+
+/// Reads a call's arguments, from the `(` on: `args` gets the tokens of all of them, `ends` where
+/// each one stops. After an error, gives the token that takes the call's place.
+priv fn arguments(mut c: Cpp, name: Tok, m: u64, mut args: Vec<Tok>, mut ends: Vec<u64>) -> Option<Tok> needs { std.sys.Fs } {
+    let same = name
+    same.flags |= FIXED
+    let count = c.macros[m].count.to_u64()
+    let variadic = c.macros[m].variadic
+    let outermost = c.depth == 0
+    let t = next(mut c, false)
+    let extra = t
+    loop {
+        let depth: u64 = 0
+        let first = t
+        let from = args.len()
+        let last = false
+        loop {
+            t = next(mut c, false)
+            match t.kind {
+                .Eof | .Eod => {
+                    complain_at(mut c, true, name, "unterminated function-like macro invocation")
+                    return .Some(t)
+                }
+                .LParen => depth += 1
+                .RParen => {
+                    if depth == 0 {
+                        last = true
+                        break
+                    }
+                    depth -= 1
+                }
+                .Comma => if depth == 0 && (!variadic || ends.len() + 1 < count) { break }
+                .Comment => continue
+                _ => {}
+            }
+            args.push(t)
+        }
+        // `F()` has no argument, unlike `F( )`.
+        if last && ends.len() == 0 && args.len() == 0 { break }
+        if ends.len() == count { extra = if args.len() > from { args[from] } else { first } }
+        ends.push(args.len())
+        if last { break }
+    }
+    if outermost { c.call_end = t.line }
+    if ends.len() > count {
+        complain_at(mut c, true, extra, "too many arguments provided to function-like macro invocation")
+        return .Some(same)
+    }
+    if ends.len() < count {
+        let fine = ends.len() == 0 && count == 1 || variadic && (ends.len() + 1 == count || ends.len() == 0 && count == 2)
+        if !fine {
+            complain_at(mut c, true, t, "too few arguments provided to function-like macro invocation")
+            return .Some(same)
+        }
+        while ends.len() < count { ends.push(args.len()) }
+    }
+    .None
+}
+
+/// The body of macro `m` with its parameters replaced by the arguments, each expanded on its own
+/// first. `late` is set when a blank before an empty argument is still to be handed on.
+priv fn substitute(mut c: Cpp, m: u64, args: Vec<Tok>, ends: Vec<u64>, mut late: bool) -> Vec<Tok> needs { std.sys.Fs } {
+    let from = c.macros[m].from.to_u64()
+    let len = c.macros[m].len.to_u64()
+    let params = c.macros[m].params.to_u64()
+    let count = c.macros[m].count.to_u64()
+    let out: Vec<Tok> = Vec.with_capacity(len + args.len())
+    // Expanded arguments, end to end, once each has been needed
+    let done: Vec<Tok> = []
+    let ranges: Vec<(u64, u64)> = Vec.filled(count, (0u64, 0u64))
+    let known: Vec<bool> = Vec.filled(count, false)
+    for i in 0..len {
+        let t = c.bodies[from + i]
+        if i > 0 && t.flags & SPACED != 0 { late = true }
+        let p = count
+        if t.kind is .Ident {
+            for k in 0..count {
+                if c.params[params + k] == t.name {
+                    p = k
+                    break
+                }
+            }
+        }
+        if p == count {
+            if late { t.flags |= SPACED }
+            late = false
+            out.push(t)
+            continue
+        }
+        if !known[p] {
+            known[p] = true
+            let start = done.len()
+            expand_argument(mut c, args, if p == 0 { 0 } else { ends[p - 1] }, ends[p], mut done)
+            ranges[p] = (start, done.len())
+        }
+        let (a, b) = ranges[p]
+        for k in a..b {
+            let x = done[k]
+            if k == a {
+                x.flags = x.flags & ~(LINE_START | SPACED)
+                if late { x.flags |= SPACED }
+                late = false
+            }
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// Appends `args[from..to]` to `out`, its macros expanded.
+priv fn expand_argument(mut c: Cpp, args: Vec<Tok>, from: u64, to: u64, mut out: Vec<Tok>) needs { std.sys.Fs } {
+    if from == to { return }
+    let any = false
+    for i in from..to {
+        if args[i].kind is .Ident && macro_of(c, args[i].name) != 0 { any = true }
+    }
+    if !any {
+        for i in from..to { out.push(args[i]) }
+        return
+    }
+    let own: Vec<Tok> = Vec.with_capacity(to - from)
+    for i in from..to { own.push(args[i]) }
+    let first = args[from].flags
+    c.running.push(Run { own: move own, borrowed: false, from: 0, len: to - from, at: 0, macro_: 0, closed: true, line_start: first & LINE_START != 0, space: first & SPACED != 0, late_space: false })
+    c.depth += 1
+    loop {
+        let t = next(mut c, true)
+        if t.kind is .Eof { break }
+        out.push(t)
+    }
+    let _ = c.running.try_pop()
+    c.depth -= 1
+}
+
+/// `__LINE__` and its like
+priv fn builtin_token(mut c: Cpp, t: Tok, m: u64) -> Tok {
+    let builtin = c.macros[m].builtin
+    let file = if builtin is .BaseFile && c.outer.len() > 0 { c.outer[0].file } else { c.file }
+    let path = c.paths[file.to_u64()].clone()
+    let kind: Kind = .Str
+    if builtin is .Date | .Time { c.unsure = true }
+    let text = match builtin {
+        .Line => {
+            kind = .Number
+            if t.flags & EXPANDED != 0 { "${c.call_end}" } else { "${t.line}" }
+        }
+        .Counter => {
+            kind = .Number
+            c.counter += 1
+            "${c.counter - 1}"
+        }
+        .Level => {
+            kind = .Number
+            "${c.outer.len()}"
+        }
+        .FileName => {
+            let parts = path.split("/")
+            "\"${parts[parts.len() - 1]}\""
+        }
+        // Builds should give the same result every time, so these are what clang writes when it
+        // doesn't know the time.
+        .Date => "\"??? ?? ????\""
+        .Time => "\"??:??:??\""
+        _ => "\"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+    }
+    let start = c.text.len()
+    c.text.push_str(text)
+    c.text.push(0)
+    let made = t
+    made.kind = kind
+    made.name = 0
+    made.start = start.to_u32()
+    made.end = (start + text.len()).to_u32()
+    made.flags = (t.flags & ~(SPLICED | PHYSICAL)) | EXPANDED
+    made
+}

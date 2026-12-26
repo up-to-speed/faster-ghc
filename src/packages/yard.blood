@@ -1,0 +1,295 @@
+// Builds packages module by module. The modules of all packages are in one queue: each can be compiled as soon as the interfaces that it
+// imports are there, whatever package they are from. A few GHC processes compile them, and stay alive until all is done.
+namespace fhc.cabal
+
+/// What stays the same while packages are built.
+struct Yard {
+    place: Workplace
+    work: Work
+    /// Where the archive of each package is.
+    archives: Vec<str>
+    /// By id, what cabal's hash of a unit is made of.
+    texts: Map<str, str>
+    /// Apple's linker and the words it always gets, and what programs start with.
+    linker: Vec<str>
+    start: fhc.drive.StartCode
+    /// Options for GHC that say which assembler it calls.
+    assembler: Vec<str>
+    /// Where everything is made. It is on the store's disk, so that files can get a second name in the store.
+    dir: str
+    /// Starts a GHC process.
+    ghc: std.sys.Command
+    /// The exact compiler, which compiles what it can in GHC's place.
+    exact: Option<fhc.drive.Compiler>
+    /// How much memory the GHC processes may take together, in MB, and how much one that works alone may take if the package it compiles
+    /// says so.
+    memory: u64
+    most: u64
+    /// Whether packages and their modules decide about optimization.
+    optimized: bool
+    /// Whether fhc generates the code of modules that aren't optimized.
+    own_code: bool
+    began: u64
+}
+
+fn Yard.close(move y: Yard) {
+    let Yard { place, .. } = move y
+    Workplace.close(move place)
+}
+
+/// A unit that couldn't be built here, and why. The reason is empty for one that waits for another. `memory` says that GHC needs more than it
+/// may have.
+struct Left { at: u32, why: str, memory: bool }
+
+/// Builds the units with `hands` GHC processes. The result are those that are left, and the libraries that macOS hasn't searched yet (`examine_listed`).
+fn Yard.build(y: Yard, wanted: Vec<ToBuild>, hands: u64) -> (Vec<Left>, Vec<str>) needs { fhc.drive.Common } {
+    let site = std.sync.Mutex.new(Site.new(wanted, hands))
+    let tokens = std.sync.Semaphore.new(0)
+    let over = std.sync.WaitFlag.new()
+    // Beside the exact compiler GHC is needed only for a few modules, or none.
+    let early = if y.exact is .Some(_) { 0 } else { wanted.len() }
+    let _ = std.tasks.run_workers(hands + 1 + EXAMINERS, { i => if i < hands { y.hand(i, i < early, site, tokens, over) } else if i == hands { y.watch(site, tokens, over) } else { y.examine_all(site, over) } })
+    std.sync.WaitFlag.close(move over)
+    let s = std.sync.Mutex.into_inner(move site)
+    y.place.say.info("fhc compiled ${s.exactly} of ${s.modules.len()} modules, and GHC the others")
+    ([Left { at: u.at, why: u.trouble.clone(), memory: u.memory } for u in s.units if !u.done], s.unseen.clone())
+}
+
+/// Does one step after another until nothing is left that can be done. `early` starts a GHC before it is needed.
+fn Yard.hand(y: Yard, me: u64, early: bool, site: std.sync.Mutex<Site>, tokens: std.sync.Semaphore, over: std.sync.WaitFlag) needs { fhc.drive.Common } {
+    let g = Ghc { me, open: Set.new(), told: Set.new(), got: std.bytes.Bytes.new() }
+    let child: Option<std.sys.IoChild> = if early { y.start(mut g, y.memory / 2, site) } else { Option.None }
+    let h = Heard.new()
+    let exact: Option<std.sys.IoChild> = .None
+    loop {
+        let turn: Turn = site.with({ s => s.next(g.open, h, me) })
+        match turn {
+            .Over => break,
+            .Rest => tokens.acquire(1),
+            .Do { knot, step } => {
+                let since = std.sys.Clock.now()
+                let ending = try {
+                    // This is the only place that knows what compiles a module.
+                    if step is .Compile { module } {
+                        let retried: bool = site.with({ s =>
+                            s.find_reach(module)
+                            s.modules[module.to_u64()].alone
+                        })
+                        if retried || !y.compile_exactly(me, module, mut h, mut exact, site, tokens) { y.compile(module, mut g, mut child, site, tokens)? }
+                    } else { y.take_step(step, mut g, mut child, site)? }
+                    Ending.Good
+                } catch { StepFailed { text, .. } => Ending.Failed { why: text }, OutOfMemory { text } => Ending.Full { why: text } }
+                if y.place.say.level > 1 {
+                    let what: str = site.with({ s => s.name_of(step) })
+                    y.place.say.plain("[time] $me ${(since - y.began) / 1000} ${(std.sys.Clock.now() - since) / 1000} $what")
+                }
+                let sleepers: u64 = site.with({ s =>
+                    s.note(me, knot, step, ending)
+                    s.wake()
+                })
+                if sleepers > 0 { tokens.release(sleepers) }
+            }
+        }
+    }
+    over.notify_all()
+    let rest: u64 = site.with({ s => s.wake() })
+    if rest > 0 { tokens.release(rest) }
+    end_process(mut child, me, site)
+    drop_process(move child)
+    drop_process(move exact)
+}
+
+/// Does a step that isn't about a module.
+fn Yard.take_step(y: Yard, step: Step, mut g: Ghc, mut child: Option<std.sys.IoChild>, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed, OutOfMemory } {
+    match step {
+        .Unpack { unit } => y.unpack(unit, site)?,
+        .Script { unit } => y.run_script(unit, site)?,
+        .Configure { unit } => y.configure(unit, site)?,
+        .Generate { unit, at } => y.generate(unit, at, site)?,
+        .Scan { unit } => y.scan(unit, site)?,
+        .Serve { unit } => y.serve(unit, site)?,
+        .Foreign { unit, at } => y.compile_foreign(unit, at, mut g, mut child, site)?,
+        .Finish { unit } => y.finish(unit, site)?,
+        .Compile { .. } | .Point => (),
+    }
+}
+
+/// The directory for all that belongs to a unit.
+fn Yard.unit_dir(y: Yard, id: str) -> str { "${y.dir}/$id" }
+
+fn Yard.unpack(y: Yard, unit: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let (at, id): (u32, str) = site.with({ s => (s.units[unit.to_u64()].at, s.units[unit.to_u64()].id.clone()) })
+    let .Some(k) = y.place.plan.package_of(y.place.plan.units[at.to_u64()]) else { fail StepFailed { text: "$id has no package" } }
+    let source = y.place.unpack_unit(at, y.archives[k.to_u64()], y.unit_dir(id))?
+    let script = if y.place.plan.has_script(at) { std.sys.Fs.read("$source/configure") catch { _ => [] } } else { [] }
+    let _: () = site.with({ s => s.unpacked(unit, source, script) })
+}
+
+fn Yard.run_script(y: Yard, unit: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let u: UnitBuild = site.with({ s => s.units[unit.to_u64()].clone() })
+    y.place.run_script(u.at, u.source, "dist", quiet("${y.unit_dir(u.id)}/log"))?
+}
+
+fn Yard.configure(y: Yard, unit: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let u: UnitBuild = site.with({ s => s.units[unit.to_u64()].clone() })
+    let builds = y.place.configure_unit(u.at, u.source, y.work.jobs[u.at.to_u64()], y.optimized, quiet("${y.unit_dir(u.id)}/log"))?
+    let generated: Vec<Generated> = []
+    for i in 0..builds.len() {
+        let b = builds[i]
+        if b.component.kind != .Executable && !b.is_library() { fail StepFailed { text: "it has a ${component_title(b.component.kind, b.component.name)}" } }
+        if b.is_library() { write_file("${y.dir}/about/${b.unit}", b.first_entry("${y.dir}/database")?.description())? }
+        generated.append_move(b.set_up(i.to_u32())?)
+    }
+    let exact = [builds[i].exact_part(y.how_file(u, "$unit.$i")) for i in 0..builds.len()]
+    let _: () = site.with({ s => s.configured(unit, builds.clone(), generated.clone(), exact.clone()) })
+}
+
+/// Has a program make a module.
+fn Yard.generate(y: Yard, unit: u32, at: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let (g, b): (Generated, ComponentBuild) = site.with({ s =>
+        let u = s.units[unit.to_u64()]
+        let g = u.generated[at.to_u64()].clone()
+        (g, u.builds[g.part.to_u64()].clone())
+    })
+    let f = Finder.new()
+    b.preprocess_file(y.place.plan, mut f, b.places_of(g), b.object_dir(), g.name, true)?
+}
+
+/// Makes the files that a unit's modules need, and finds out what each of them imports.
+fn Yard.scan(y: Yard, unit: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let u: UnitBuild = site.with({ s => s.units[unit.to_u64()].clone() })
+    let p = y.place.plan
+    let parts: Vec<Making> = []
+    for i in 0..u.builds.len() {
+        let m = u.builds[i].prepare(p, u.at)?
+        let used = p.used_entries(m.build)
+        let headers: Vec<str> = []
+        for k in used { headers.append_move(k.paths("include-dirs")) }
+        let libraries: Vec<str> = ["${y.dir}/about/${k.unit}" for k in used if k.database != p.compiler.global_database()]
+        let options = m.arguments()
+        options.push("-w")
+        options.append_cloned(y.assembler)
+        let key = "$unit.$i"
+        let lacks = if y.exact is .None { "fhc can't" } else if m.build.includes.any({ i: Include => i.renaming is .Some(_) }) { "it renames modules of others" } else { fhc.drive.lacking(options, !y.optimized) }
+        if lacks != "" && y.place.say.level > 1 { y.place.say.plain("GHC compiles ${m.build.unit}: it asks for $lacks") }
+        if lacks == "" { write_file(y.how_file(u, key), std.json.encode(fhc.drive.ExactHow { options: fhc.drive.exact_options(options), headers: headers.clone(), warn: false, path: m.build.search_path(), plain: !y.optimized }))? }
+        let c = Scanned { order: y.order(key, u, m.build, options, libraries)?, lacks, heap: std.num.min(m.heap(), y.most), files: m.scan(headers), offers: y.offers(m.build, site)?, foreign: y.foreign_files(m, key, u, libraries)? }
+        let said: Result<(), StepFailed> = site.with({ s => try s.scanned(unit, i.to_u32(), c) })
+        if said is .Err(e) { fail e.clone() }
+        parts.push(move m)
+    }
+    let said: Result<(), StepFailed> = site.with({ s => try s.all_scanned(unit, parts.clone()) })
+    if said is .Err(e) { fail e.clone() }
+}
+
+/// The files of a component that aren't Haskell.
+fn Yard.foreign_files(y: Yard, m: Making, key: str, u: UnitBuild, libraries: Vec<str>) -> Vec<ForeignFile> needs { std.sys.Fs } fails { StepFailed } {
+    let b = m.build
+    let out: Vec<ForeignFile> = []
+    // cabal has a file that a preprocessor made among those of all languages, and compiles it as one of the first.
+    let known: Set<str> = Set.new()
+    for l in OTHER_LANGUAGES {
+        let files = [f.clone() for f in last_of_each(b.sources(m.inputs, l)) if known.insert(f.clone())]
+        if files.is_empty() { continue }
+        let o = b.source_options(l, files[0], .Dynamic)
+        o.mode = .None
+        o.input_files = []
+        let options = o.arguments(b.compiler)
+        options.push("-w")
+        options.append_cloned(y.assembler)
+        let mine = "$key.${out.len()}"
+        let order = y.order(mine, u, b, options, libraries)?
+        for f in files { out.push(ForeignFile { file: f.clone(), key: mine.clone(), order: order.clone(), wants_stubs: text_of(b.at(f)).contains("_stub.h") }) }
+    }
+    out
+}
+
+/// The file with GHC's arguments for a component, or for one of its files that aren't Haskell.
+fn Yard.words(y: Yard, u: UnitBuild, key: str) -> str { "${y.unit_dir(u.id)}/$key" }
+
+/// The same for the exact compiler (`fhc.drive.ExactHow`).
+fn Yard.how_file(y: Yard, u: UnitBuild, key: str) -> str { "${y.words(u, key)}.json" }
+
+/// Writes GHC's arguments into a file. The result is the line that tells a GHC process of a unit.
+fn Yard.order(y: Yard, key: str, u: UnitBuild, b: ComponentBuild, options: Vec<str>, libraries: Vec<str>) -> str needs { std.sys.Fs } fails { StepFailed } {
+    let file = y.words(u, key)
+    write_file(file, "${std.text.join(options, "\n")}\n")?
+    let words: Vec<str> = ["u", key.clone(), u.source.clone(), file, b.search_path()]
+    words.append_cloned(libraries)
+    std.text.join(words, "\t")
+}
+
+/// Where the programs are that a component's modules may call while they are compiled.
+fn ComponentBuild.search_path(b: ComponentBuild) -> str {
+    let dirs = b.tool_dirs.clone()
+    dirs.push(variable(b.env, "PATH") ?? "")
+    std.text.join(dirs, ":")
+}
+
+/// The modules of units that are being built which a component can import: where they are in the plan, and their names there.
+fn Yard.offers(y: Yard, b: ComponentBuild, site: std.sync.Mutex<Site>) -> Map<str, Vec<(u32, str)>> fails { StepFailed } {
+    let p = y.place.plan
+    let out: Map<str, Vec<(u32, str)>> = Map.new()
+    let places: Map<u32, u32> = site.with({ s => s.places.clone() })
+    for i in b.includes {
+        let .Some(at) = p.unit_place(i.unit) else { continue }
+        if places.lookup(at).is_none() { continue }
+        for e in p.offers(i.unit)? {
+            let .Some(behind) = p.unit_place(e.unit) else { continue }
+            if places.lookup(behind).is_none() { continue }
+            let names: Vec<str> = if i.renaming is .Some(r) { [new.clone() for (old, new) in r if old == e.name] } else { [e.name.clone()] }
+            for n in names {
+                let known = out.lookup(n) ?? []
+                known.push((behind, e.original.clone()))
+                out.insert(n.clone(), known)
+            }
+        }
+    }
+    out
+}
+
+/// Links a unit and puts it into the store.
+fn Yard.finish(y: Yard, unit: u32, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed } {
+    let (u, modules): (UnitBuild, Vec<ModuleBuild>) = site.with({ s => (s.units[unit.to_u64()].clone(), [m.clone() for m in s.modules if m.unit == unit]) })
+    let p = y.place.plan
+    let hashes: Map<str, str> = Map.new()
+    for m in modules { if !m.boot { hashes.insert(module_key(m.part, m.name, false), m.hash.clone()) } }
+    for i in 0..u.parts.len() {
+        // Programs are linked with all that they import. Of libraries, cabal only links what the description mentions.
+        u.parts[i].link(p, y.linker, y.start, [m.name.clone() for m in modules if m.part == i.to_u32() && m.unlisted && !m.boot])?
+    }
+    let plan_unit = p.units[u.at.to_u64()]
+    let .Some(k) = p.package_of(plan_unit) else { return }
+    let into = "${y.unit_dir(u.id)}/new"
+    let worker: Worker = .Here { builds: [m.build.clone() for m in u.parts] }
+    worker.install(p.compiler, p.packages[k.to_u64()], plan_unit, y.work.jobs[u.at.to_u64()].build, into)?
+    let place = p.store.unit(u.id)
+    write_file("$into$place/cabal-hash.txt", y.texts.lookup(u.id) ?? "")?
+    // Shared libraries are outside the unit's directory on macOS.
+    let others: Vec<str> = []
+    try {
+        files_beside(into, "", place, mut others)
+        for f in others {
+            std.sys.Fs.make_dir_all(dir_of(f))?
+            std.sys.Fs.rename("$into$f", f)?
+        }
+    } catch { std.sys.IoError { path, .. } => fail StepFailed { text: "$path can't be written" } }
+    let _: () = site.with({ s => s.unseen.append_cloned(others) })
+    if u.runs { fhc.drive.dismiss_splicer_aside(y.splicer_dir(unit)) }
+    for i in 0..u.parts.len() {
+        let b = u.parts[i].build
+        if !b.is_library() { continue }
+        let abi = abi_hash_of(p.compiler.version, [hashes.lookup(module_key(i.to_u32(), m, false)) ?? "" for m in b.component.exposed_modules])
+        write_file("${p.store.package_db()}/${b.unit}.conf", conf_text(b.registration(false, abi)))?
+    }
+    // Last, because a unit counts as built once its directory is there.
+    std.sys.Fs.rename("$into$place", place) catch { e => fail io_failed(e) }
+    let (count, all): (u64, u64) = site.with({ s =>
+        s.count += 1
+        s.units[unit.to_u64()].done = true
+        for m in u.parts { if m.build.is_library() { s.built.push("${p.store.package_db()}/${m.build.unit}.conf") } }
+        (s.count, s.units.len())
+    })
+    let which = if p.component(plan_unit) is .Some(c) { if c.0 == .Library { "" } else { " (${component_text(c.0, c.1)})" } } else { "" }
+    y.place.say.plain("[$count of $all] ${p.packages[k.to_u64()].package.id()}$which")
+}

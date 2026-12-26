@@ -1,0 +1,396 @@
+/// Makes the Haskell module for one `.hsc` file. The original compiles the generated C program and another file, links the two, and runs
+/// the result. Here the program is compiled once, to intermediate code, and what it would print is read from that. The original's way is
+/// left for files where this doesn't work, and for the messages about errors.
+///
+/// Ported from DirectCodegen.hs, UtilsCodegen.hs and Common.hs of hsc2hs 0.68.10.
+namespace fhc.hsc2hs
+
+/// What the command line asks for.
+pub struct Config {
+    /// The file with the macros. If it is empty, the ones in this program are used.
+    pub template: str = ""
+    pub compiler: str = ""
+    pub linker: str = ""
+    pub keep: bool = false
+    pub no_compile: bool = false
+    pub cross: bool = false
+    pub via_asm: bool = false
+    pub cross_safe: bool = false
+    pub columns: bool = false
+    pub verbose: bool = false
+    pub flags: Vec<Flag> = []
+    /// Whether every file is done the original's way
+    pub plainly: bool = false
+    /// Where relative paths start, if that isn't this program's current directory
+    pub here: str = ""
+    /// The environment of the compiler, if it isn't this program's
+    pub env: Option<Vec<str>> = .None
+}
+
+fn Config.at(c: Config, path: str) -> str { if c.here == "" { path.clone() } else { fhc.cabal.in_dir(c.here, path) } }
+
+/// A file that hsc2hs writes.
+pub struct NewFile { pub path: str, pub bytes: Vec<u8> }
+
+/// Where the results of a file go.
+pub struct Target {
+    pub output: str
+    /// The directory of the files in between, with a slash
+    pub dir: str
+    pub base: str
+}
+
+priv struct Job {
+    config: Config
+    to: Target
+    /// The file's name
+    name: str
+    pieces: Vec<Piece>
+    /// How many programs have been run; the files with their arguments are numbered.
+    count: u64
+}
+
+const SAFE: [str; 20] = [
+    "const", "offset", "size", "alignment", "peek", "poke", "ptr", "type", "enum", "error", "warning", "include", "define", "undef", "if"
+    "ifdef", "ifndef", "elif", "else", "endif"
+]
+
+/// Why there is no module: a message, or the text of an exception, which the program's name comes before.
+pub struct Ended { pub text: Vec<u8>, pub raised: bool = false }
+
+fn stop(text: str) -> Ended { Ended { text: fhc.haskell.text(text) } }
+
+/// Makes the module and, if the file has definitions, a header and a C file. Returns false if nothing more is to be done, for this file
+/// or any other. `calls` is how many programs the original would have run before.
+pub fn convert(config: Config, name: str, to: Target, move pieces: Vec<Piece>, mut calls: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    if config.cross {
+        convert_across(config, name, to, move pieces)?
+        return true
+    }
+    let job = Job { config: config.clone(), to: to.clone(), name: name.clone(), pieces, count: calls }
+    calls += 4
+    if config.cross_safe {
+        for p in job.pieces {
+            if p.is_text() || p.is_one_of(SAFE) { continue }
+            fail stop("${std.text.from_utf8_lossy(p.at.name)}:${p.at.line} directive \"${std.text.from_utf8_lossy(p.key)}\" is not safe for cross-compilation")
+        }
+    }
+    let program = job.file("_hsc_make.c")
+    if !config.no_compile && !config.keep && !config.verbose && !config.plainly {
+        if job.quickly()? is .Some(module_) && (try write(to.output, "openFile", module_)) is .Ok(_) {
+            job.write_definitions()?
+            return true
+        }
+    }
+    let template = config.template.clone()
+    if template == "" {
+        template = job.file("_hsc_template.h")
+        write(template, "withBinaryFile", fhc.haskell.text(TEMPLATE))?
+    }
+    job.config.template = template.clone()
+    write(program, "withBinaryFile", job.program(false).0)?
+    if config.no_compile { return false }
+    let done = try job.plainly(program)
+    if config.template == "" && !config.keep { std.sys.Fs.remove(template) catch { _ => () } }
+    done?
+    true
+}
+
+priv fn Job.file(job: Job, ending: str) -> str { "${job.to.dir}${job.to.base}$ending" }
+
+/// The C program. With `apart`, the texts aren't in it, but come second.
+priv fn Job.program(job: Job, apart: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let out: Vec<u8> = []
+    let c = job.config
+    if c.template == "" { out.push_str(TEMPLATE) } else { out.push_str("#include \"${c.template}\"\n") }
+    if apart { out.push_str(SHORTCUTS) }
+    push_head(mut out, c.flags, job.pieces)
+    out.push_str("\nint main (void)\n{\n")
+    let has_header = false
+    for p in job.pieces { if p.is("def") { has_header = true } }
+    if !has_header { push_options(mut out, c.flags, job.pieces) }
+    let printer = Printer { columns: c.columns, into: if apart { .Numbers } else { .Statements } }
+    push_statements(mut out, std.bytes.of_str(job.name), job.pieces, mut printer)
+    out.push_str("    return 0;\n}\n")
+    (out, std.mem.take(mut printer.texts))
+}
+
+/// Macros that would be loops become calls of functions that `Compiled.follow` knows.
+const SHORTCUTS: str = r#"
+void hsc_text_ (int);
+void hsc_const_str_ (const char *);
+void hsc_haskellize_ (const char *);
+#undef hsc_const_str
+#define hsc_const_str(x...) hsc_const_str_ (x);
+#undef hsc_haskellize
+#define hsc_haskellize(x...) hsc_haskellize_ (x);
+"#
+
+/// The module, if it can be read from the compiled program.
+priv fn Job.quickly(job: Job) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } fails { Ended } {
+    let .Some((run, texts)) = job.start()? else { return .None }
+    let told = try std.sys.Process.run_status(run)
+    std.sys.Fs.remove(job.config.at(run.args[2])) catch { _ => () }
+    let .Ok(out) = told else { return .None }
+    told_by(out, texts)
+}
+
+/// Writes the program that is compiled to intermediate code. Gives the compiler's command, with the program as its third argument, and
+/// the texts that aren't in the program. Nothing if the template has other macros than the shortcuts stand for.
+priv fn Job.start(job: Job) -> Option<(std.sys.Command, Vec<Vec<u8>>)> needs { std.sys.Fs } fails { Ended } {
+    let c = job.config
+    if c.template != "" {
+        let template = std.sys.Fs.read_text(c.at(c.template)) catch { _ => return .None }
+        for name in ["hsc_const_str", "hsc_haskellize"] { if macro_in(template, name) != macro_in(TEMPLATE, name) { return .None } }
+    }
+    let (text, texts) = job.program(true)
+    let file = job.file("_hsc_make.c")
+    write(c.at(file), "withBinaryFile", text)?
+    let run = std.sys.command(c.compiler)
+    run.args = ["-S", "-emit-llvm", file, "-o", "-"]
+    for f in c.flags { if f is .Compile { text: flag } { run.args.push(std.text.from_utf8_lossy(flag)) } }
+    run.cwd = c.here.clone()
+    run.env = c.env.clone()
+    .Some((run, texts))
+}
+
+/// The module, from what the compiler said.
+priv fn told_by(out: std.sys.Output, texts: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if !(out.status is .Code { code: 0 }) { return .None }
+    printed(std.bytes.of_str(out.stdout), texts)
+}
+
+/// The definition of a macro, with all its lines.
+priv fn macro_in(template: str, name: str) -> str {
+    let from = template.find("#define $name(") catch { NotFound => return "" }
+    let end = from
+    while end < template.len() && !(template.byte(end) == '\n' && template.byte(end - 1) != '\\') { end += 1 }
+    template[from..end].clone()
+}
+
+priv fn write(path: str, by: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Ended } {
+    let name = std.bytes.of_str(path)
+    let fd = fhc.haskell.opened(name, by) catch { e => fail raised(e) }
+    fhc.haskell.written(move fd, bytes, name) catch { e => fail raised(e) }
+}
+
+fn raised(move e: fhc.haskell.Raised) -> Ended { Ended { text: move e.text, raised: true } }
+
+/// The header and the C file for the definitions, if there are any.
+priv fn Job.definitions(job: Job) -> Vec<NewFile> {
+    let any = false
+    for p in job.pieces { if p.is("def") { any = true } }
+    if !any { return [] }
+    let header = "${job.to.base}_hsc.h"
+    let path = "${job.to.dir}$header"
+    let text = header_file(std.bytes.of_str(path), job.config.flags, job.pieces)
+    [NewFile { path, bytes: text }, NewFile { path: job.file("_hsc.c"), bytes: definitions_file(std.bytes.of_str(header), job.pieces) }]
+}
+
+priv fn Job.write_definitions(job: Job) needs { std.sys.Fs } fails { Ended } {
+    for f in job.definitions() { write(f.path, "withBinaryFile", f.bytes)? }
+}
+
+// ---- Inside another program ----
+
+/// How hsc2hs would be started.
+pub struct Start {
+    pub args: Vec<str>
+    /// The current directory
+    pub here: str
+    pub env: Option<Vec<str>>
+}
+
+/// How many compilers run at the same time.
+const MOST_COMPILERS: u64 = 8
+
+/// The files that these runs of hsc2hs would write. There is nothing for a run that takes more than one call of the compiler, because
+/// the file has a mistake in it, an option asks for something else, and so on. Then hsc2hs itself has to be started, and says why.
+pub fn convert_all(runs: Vec<Start>) -> Vec<Option<Vec<NewFile>>> needs { std.sys.Fs, std.sys.Process } {
+    let jobs: Vec<Option<Job>> = [r.job() for r in runs]
+    let commands: Vec<std.sys.Command> = []
+    let started: Vec<(u64, Vec<Vec<u8>>)> = []
+    for i in 0..jobs.len() {
+        let .Some(job) = jobs[i] else { continue }
+        let .Some((command, texts)) = job.start() catch { _ => .None } else { continue }
+        commands.push(command)
+        started.push((i, texts))
+    }
+    let told = try std.sys.run_batch(commands, MOST_COMPILERS)
+    for c in commands { std.sys.Fs.remove(fhc.cabal.in_dir(c.cwd, c.args[2])) catch { _ => () } }
+    let out: Vec<Option<Vec<NewFile>>> = [.None for _ in runs]
+    let .Ok(outputs) = told else { return out }
+    for k in 0..started.len() {
+        let (at, texts) = started[k]
+        let .Some(job) = jobs[at] else { continue }
+        let .Some(module_) = told_by(outputs[k], texts) else { continue }
+        let files: Vec<NewFile> = [NewFile { path: job.to.output.clone(), bytes: module_ }]
+        files.append_move(job.definitions())
+        out[at] = .Some(files)
+    }
+    out
+}
+
+priv fn Start.job(r: Start) -> Option<Job> needs { std.sys.Fs } {
+    for a in r.args { if a.starts_with("@") { return .None } }
+    let line = fhc.haskell.get_opt(known_options(), [std.bytes.of_str(a) for a in r.args])
+    if line.others.len() != 1 || !line.errors.is_empty() { return .None }
+    for o in ["help", "version", "no-compile", "cross-compile", "cross-safe", "keep-files", "verbose"] { if line.has(o) { return .None } }
+    let config = config_of(line)
+    if config.compiler == "" { return .None }
+    config.here = r.here.clone()
+    config.env = r.env.clone()
+    let path = std.text.from_utf8_lossy(line.others[0])
+    let to = config.target(path) catch { _ => return .None }
+    let name = fhc.cabal.normalise(path)
+    let source = std.sys.Fs.read(config.at(name)) catch { _ => return .None }
+    let pieces = parse(std.bytes.of_str(name), source) catch { _ => return .None }
+    .Some(Job { config, to, name, pieces, count: 0 })
+}
+
+// ---- The original's way ----
+
+/// The functions that the macros call.
+const UTILS: str = r#"
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <ctype.h>
+
+int hsc_printf(const char *format, ...) {
+    int r;
+    va_list argp;
+    va_start(argp, format);
+    r = vprintf(format, argp);
+    va_end(argp);
+    return r;
+}
+
+int hsc_toupper(int c) {
+    return toupper(c);
+}
+
+int hsc_tolower(int c) {
+    return tolower(c);
+}
+
+int hsc_putchar(int c) {
+    return putchar(c);
+}
+
+int hsc_fputs(const char *s, void *stream) {
+    return fputs(s, (FILE *)stream);
+}
+
+void *hsc_stdout(void) {
+    return (void *)stdout;
+}
+"#
+
+/// Compiles, links and runs the program. What a failed step leaves behind is what the original leaves behind.
+priv fn Job.plainly(mut job: Job, program: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let object = job.file("_hsc_make.o")
+    let options: Vec<str> = []
+    let link_options: Vec<str> = []
+    for f in job.config.flags {
+        if f is .Compile { text } { options.push(std.text.from_utf8_lossy(text)) }
+        if f is .Link { text } { link_options.push(std.text.from_utf8_lossy(text)) }
+    }
+    let compiler = job.config.compiler.clone()
+    let args = ["-c", program.clone(), "-o", object.clone()].to_vec()
+    args.append_cloned(options)
+    job.run("compiling $program", compiler, args, "")?
+    let done = try job.finish(object, options, link_options)
+    job.clean(program)
+    done?
+}
+
+priv fn Job.finish(mut job: Job, object: str, options: Vec<str>, link_options: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let utils = job.file("_hsc_utils.c")
+    let utils_object = job.file("_hsc_utils.o")
+    let done = try job.link(utils, utils_object, object, options, link_options)
+    job.clean(utils_object)
+    job.clean(utils)
+    done?
+}
+
+priv fn Job.link(mut job: Job, utils: str, utils_object: str, object: str, options: Vec<str>, link_options: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    write(utils, "withBinaryFile", std.bytes.of_str("#include \"${job.config.template}\"\n\n$UTILS"))?
+    let args = ["-c", utils.clone(), "-o", utils_object.clone()].to_vec()
+    args.append_cloned(options)
+    let compiler = job.config.compiler.clone()
+    job.run("compiling $utils", compiler, args, "")?
+    let program = job.file("_hsc_make")
+    let link_args = [object.clone(), utils_object.clone(), "-o", program.clone()].to_vec()
+    link_args.append_cloned(link_options)
+    let linker = job.config.linker.clone()
+    job.run("linking $object", linker, link_args, "")?
+    let output = job.to.output.clone()
+    let done = try job.run("running $program", program, [], output)
+    job.clean(object)
+    done?
+    let written = try job.write_definitions()
+    job.clean(program)
+    written?
+}
+
+/// Runs a program, which gets its arguments in a file. Its output goes to the file `into`, if there is one.
+priv fn Job.run(mut job: Job, doing: str, program: str, args: Vec<str>, into: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let list = "${job.to.dir}hsc2hscall${std.sys.Process.pid()}-${job.count}.rsp"
+    job.count += 1
+    let text: Vec<u8> = []
+    for a in args { push_quoted(mut text, a) }
+    write(list, "openTempFile", text)?
+    let shown = "$program ${std.text.join(args, " ")}${if into == "" { "" } else { " >$into" }}"
+    if job.config.verbose { std.sys.Stdio.eprintln("Executing: (@$list) $shown") }
+    let c = std.sys.command(program)
+    c.args = ["@$list"]
+    c.stdout = .Inherit
+    if into != "" {
+        write(into, "openFile", []) catch { e => {
+            std.sys.Fs.remove(list) catch { _ => () }
+            fail e
+        } }
+        c.stdout = .File { path: into.clone(), append: false }
+    }
+    let ended = try std.sys.Process.run_status(c)
+    std.sys.Fs.remove(list) catch { _ => () }
+    let out = match move ended {
+        .Ok(o) => o,
+        .Err(e) => fail Ended { raised: true, text: fhc.haskell.io_message(std.bytes.of_str(program), "createProcess: posix_spawnp", e.kind) },
+    }
+    let status = match out.status {
+        .Code { code } => "$code",
+        .Signal { number } => "-$number",
+        _ => "1",
+    }
+    if status == "0" { return }
+    let why: Vec<u8> = []
+    why.push_str("$doing failed (exit code $status)\nrsp file was: ")
+    fhc.haskell.push_show_string(mut why, std.bytes.of_str(list))
+    if into != "" {
+        why.push_str("\noutput file:")
+        fhc.haskell.push_show_string(mut why, std.bytes.of_str(into))
+    }
+    why.push_str("\ncommand was: $shown\nerror: ${out.stderr}\n")
+    fail Ended { text: move why }
+}
+
+/// Writes an argument for a response file.
+priv fn push_quoted(mut out: Vec<u8>, arg: str) {
+    for b in std.bytes.of_str(arg) {
+        if b == '\\' || b == '\'' || b == '"' || b < 0x80 && is_space(b) { out.push('\\') }
+        out.push(b)
+    }
+    out.push('\n')
+}
+
+/// Removes a file that was only needed for a while.
+priv fn Job.clean(job: Job, path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if job.config.keep { return }
+    std.sys.Fs.remove(path) catch { e => {
+        let why = std.text.from_utf8_lossy(fhc.haskell.io_message(std.bytes.of_str(path), "removeLink", e.kind))
+        std.sys.Stdio.eprintln("Failed to remove file $path; error= $why")
+    } }
+}

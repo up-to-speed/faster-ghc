@@ -1,0 +1,749 @@
+// Plans a project: reads its settings, asks the compiler, finds the packages, runs the solver and
+// makes the plan. Port of rebuildProjectConfig and rebuildInstallPlan
+// (Distribution.Client.ProjectPlanning, cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// What the command line says about a project.
+pub struct Request {
+    /// The current directory, without links in its path.
+    pub here: str
+    pub config_file: Option<str> = .None
+    pub settings: ProjectSettings
+    pub say: Say
+    pub bad_level: str = ""
+    pub checkouts: Checkouts = Checkouts {}
+    /// A directory for what compilers and other programs say about themselves, shared by projects. Empty if
+    /// every project keeps that for itself.
+    pub answers: str = ""
+    /// Only the package in the current directory counts, whatever project there is.
+    pub alone: bool = false
+}
+
+/// A project whose settings are read and whose packages are found.
+pub struct OpenProject {
+    pub root: ProjectRoot
+    pub user: UserDirs
+    pub dist: DistLayout
+    /// The directory of the store.
+    pub store: str
+    /// Settings from all files and the command line.
+    pub settings: ProjectSettings
+    pub packages: ProjectPackages
+    /// The compiler, or why there is none: that only matters once the project is planned.
+    pub compiler: Result<Compiler, Failure>
+    /// A wrong level that the command line gave, as an error.
+    pub bad_level: str
+    /// Files and directories that decide what the plan is.
+    pub inputs: Vec<str>
+    /// What was said about the settings.
+    pub remarks: Remarks
+    /// Packages whose units in the store count as installed.
+    pub from_store: Vec<str> = []
+}
+
+/// What cabal says about a project's settings whenever it uses them.
+pub struct Remarks {
+    /// The files they come from.
+    pub affected: str = ""
+    pub warnings: Vec<str> = []
+}
+
+pub fn Remarks.tell(r: Remarks, say: Say) needs { std.sys.Stdio } {
+    if r.affected != "" { say.aside(r.affected) }
+    for w in r.warnings { say.warn(w) }
+}
+
+/// A project and its plan.
+pub struct Project {
+    pub root: ProjectRoot
+    pub user: UserDirs
+    pub dist: DistLayout
+    pub store: StoreLayout
+    pub settings: ProjectSettings
+    pub plan: Plan
+    pub inputs: Vec<str>
+    /// Where the archive of each of the plan's packages is, or would be.
+    pub archives: Vec<str>
+    /// The state of the repositories' indexes, and how they were combined.
+    pub index_state: IndexState
+    pub active_repos: ActiveRepos
+}
+
+/// Plans the project of a request and writes `plan.json`.
+pub fn plan_project(r: Request) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let o = open_project(r)?
+    move o.plan(r.say)?
+}
+
+/// Reads a project's settings, asks its compiler and finds its packages.
+pub fn open_project(r: Request) -> OpenProject needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let say = r.say
+    let cli = r.settings
+    let warnings: Vec<str> = []
+    let root = if r.alone { ProjectRoot { dir: r.here.clone(), file: PROJECT_FILE.clone(), implicit: true } } else { find_project(r.here, cli.options.text(.ProjectDir), cli.options.text(.ProjectFile), mut warnings) catch { e => fail Failure { code: BARE, text: e.text } } }
+    let user = UserDirs.find(r.config_file)
+    let dist = DistLayout { shared: r.answers.clone(), ..DistLayout.of(root.dir, cli.options.text(.BuildDir)) }
+    let copies = Copies.of(dist, cli, say)
+    let got = try r.read_settings(root, user, dist, warnings, mut copies)
+    // Files from the network are only asked for again if something else has changed.
+    let settled = if got is .Ok(g) { g.heard } else { false }
+    if copies.outdated() && !settled {
+        copies.anew = true
+        got = try r.read_settings(root, user, dist, warnings, mut copies)
+    }
+    let SettingsRead { own, settings, both, compiler: known, located, now, heard, warnings: odd, inputs, again } = move got?
+
+    // What is odd about settings and packages is only said when they have changed.
+    let teller = if heard { Say { level: 0 } } else { say }
+    for w in odd { teller.warn(w) }
+    if known is .Some(.Err(e)) { fail e.clone() }
+    if own.options.has(.BuildDir) { teller.warn("The builddir option is not supported in project and config files. It will be ignored.") }
+
+    let notes: Vec<str> = []
+    let how = Checkouts { quiet: say.level == 0, ..r.checkouts.clone() }
+    let packages = read_packages(root.dir, dist, settings, move located?, how, say, mut notes) catch { e => {
+        for n in notes { teller.warn(n) }
+        fail e
+    } }
+    for n in notes { teller.warn(n) }
+    if again { now.keep(dist.cache("fhc-settings")) }
+    inputs.append_cloned(packages.inputs)
+    let compiler: Result<Compiler, Failure> = if known is .Some(c) { c.clone() } else { try find_compiler(both, dist, mut inputs) }
+    let affected = if own.files.is_empty() { "" } else { "Configuration is affected by the following files:\n${own.file_list(say.level >= 2)}" }
+    let remarks = Remarks { affected }
+    if settings.packages.is_empty() && settings.optional_packages.is_empty() { remarks.warnings.push("There are no packages or optional-packages in the project") }
+    remarks.tell(say)
+
+    let dir = if settings.options.text(.StoreDir) is .Some(d) { in_dir(r.here, d) } else { user.store.clone() }
+    OpenProject { root, user, dist, store: dir, settings, packages, compiler, bad_level: r.bad_level.clone(), inputs, remarks }
+}
+
+/// The settings of a project, and the names of its packages.
+struct SettingsRead {
+    /// What the files say, without and with what the command line says.
+    own: ProjectSettings
+    settings: ProjectSettings
+    /// The same whatever the conditions in the files say.
+    both: ProjectSettings
+    /// The compiler, if conditions needed it.
+    compiler: Option<Result<Compiler, Failure>>
+    located: Result<Located, Failure>
+    /// What was odd in the files.
+    warnings: Vec<str>
+    /// The files and directories this depends on.
+    inputs: Vec<str>
+    now: Reading
+    /// Whether everything is as it was the last time, and whether that has to be noted again.
+    heard: bool
+    again: bool
+}
+
+/// Reads all files with settings.
+fn Request.read_settings(r: Request, root: ProjectRoot, user: UserDirs, dist: DistLayout, warnings: Vec<str>, mut copies: Copies) -> SettingsRead needs { Network } fails { Failure } {
+    let cli = r.settings
+    let odd = warnings.clone()
+    let inputs: Vec<str> = [user.config_file.clone()]
+    // Those under conditions wait for the compiler.
+    let tree = SettingsTree.new()
+    tree.always = user.settings(r.say, mut odd)?
+    let ignored = cli.options.switch_(.IgnoreProject) == .Some(true) && !cli.options.has(.ProjectDir) && !cli.options.has(.ProjectFile)
+    if ignored || !is_file(root.path("")) { tree.always.add(implicit_settings()) }
+    if !ignored {
+        for (ending, kind) in [("", "project file"), (".freeze", "project freeze file"), (".local", "project local configuration file")] {
+            let path = root.path(ending)
+            inputs.push(path.clone())
+            if !is_file(path) { continue }
+            let part = read_project_file(root.dir, path, kind, mut copies)?
+            if !part.warnings.is_empty() { odd.push(part.warning_text(path)) }
+            tree.add(move part)
+        }
+    }
+    let both = tree.flat()
+    both.add(cli)
+    // The original forgets the imported files here: it goes on with what they said before.
+    for f in both.files { if f.len() > 1 && !is_address(f[0], true) { inputs.push(in_dir(root.dir, f[0])) } }
+    let own = tree.always.clone()
+    let compiler: Option<Result<Compiler, Failure>> = .None
+    if !tree.blocks.is_empty() {
+        let c = try find_compiler(both, dist, mut inputs)
+        if c is .Ok(found) { own = tree.resolve(found.target) }
+        compiler = .Some(move c)
+    }
+    let settings = own.clone()
+    settings.add(cli)
+
+    let located = try locate_packages(root.dir, settings)
+    let read = inputs.clone()
+    if located is .Ok(l) { read.append_move(l.files(root.dir)) }
+    let known_text: Vec<str> = [cli.options.text(.WithCompiler) ?? "", cli.options.text(.WithHcPkg) ?? "", cli.options.text(.CompilerFlavor) ?? "", std.sys.Env.var("PATH") ?? "", std.text.join(cli.local.options.words(.ExtraProgPath), ":")]
+    for (name, path) in cli.local.program_paths.entries() { known_text.push("$name=$path") }
+    let old = Reading.load(dist.cache("fhc-settings"))
+    let now = old.renewed(hash_text("${std.text.join(read, "\n")}\n${std.text.join(known_text, "\n")}"), read)
+    let heard = located.is_ok() && !(compiler is .Some(.Err(_))) && now.same_contents(old)
+    let again = !heard || now.stamps != old.stamps
+    SettingsRead { own, settings, both, compiler, located, warnings: odd, inputs, now, heard, again }
+}
+
+/// The files that settings and packages were read from.
+struct Reading {
+    /// Stands for their names, and for what else decides what is read.
+    key: str = ""
+    /// For each when it was changed, and a hash of what is in it.
+    stamps: Vec<str> = []
+    hashes: Vec<str> = []
+}
+
+fn Reading.load(file: str) -> Reading needs { std.sys.Fs } {
+    let lines = split_all(text_of(file), "\n")
+    let out = Reading { key: lines[0].clone() }
+    for i in 1..lines.len() {
+        let f = split_all(lines[i], "\t")
+        if f.len() != 2 { break }
+        out.stamps.push(f[0].clone())
+        out.hashes.push(f[1].clone())
+    }
+    out
+}
+
+/// The same for how the files are now. Only what has another stamp is read.
+fn Reading.renewed(old: Reading, key: str, files: Vec<str>) -> Reading needs { std.sys.Fs } {
+    let out = Reading { key: key.clone() }
+    let same = old.key == key && old.stamps.len() == files.len()
+    for i in 0..files.len() {
+        let stamp = stamp_text(files[i])
+        out.hashes.push(if same && old.stamps[i] == stamp { old.hashes[i].clone() } else if stamp == "-" || files[i].ends_with(".tar.gz") { stamp.clone() } else { hash_bytes(std.sys.Fs.read(files[i]) ?? []) })
+        out.stamps.push(stamp)
+    }
+    out
+}
+
+fn Reading.same_contents(r: Reading, old: Reading) -> bool { r.key == old.key && r.hashes == old.hashes }
+
+fn Reading.keep(r: Reading, file: str) needs { std.sys.Fs } {
+    let text = "${r.key}\n"
+    for i in 0..r.stamps.len() { text.push("${r.stamps[i]}\t${r.hashes[i]}\n") }
+    std.sys.Fs.make_dir_all(dir_of(file)) catch { _ => () }
+    std.sys.Fs.write_atomic(file, text) catch { _ => () }
+}
+
+fn line_text(line: u64) -> str { if line == 0 { "" } else { ":$line" } }
+
+/// The settings of a project without a project file.
+fn implicit_settings() -> ProjectSettings {
+    let p = ProjectSettings.new()
+    p.packages = ["./*.cabal"]
+    p.implicit = true
+    p
+}
+
+/// All settings, whatever their conditions say.
+fn SettingsTree.flat(t: SettingsTree) -> ProjectSettings {
+    let out = t.always.clone()
+    for b in t.blocks {
+        for part in b.yes { out.add(part.flat()) }
+        for part in b.no { out.add(part.flat()) }
+    }
+    out
+}
+
+/// The project files the settings come from, as cabal lists them.
+fn ProjectSettings.file_list(p: ProjectSettings, all: bool) -> str {
+    let lines: Vec<Vec<str>> = []
+    for f in p.files {
+        if !all && f.len() > 1 { continue }
+        // Sorted as lists of names, not as text.
+        lines.push(f.clone())
+    }
+    lines.sort_by(compare_chains)
+    std.text.join(["-${without_indent(importers(f, "  "))}" for f in lines], "\n")
+}
+
+fn without_indent(text: str) -> str { text[1..text.len()].clone() }
+
+fn compare_chains(a: Vec<str>, b: Vec<str>) -> Ordering {
+    for i in 0..a.len() {
+        if i >= b.len() { return .Greater }
+        let o = a[i].cmp(b[i])
+        if o != .Equal { return o }
+    }
+    if a.len() < b.len() { .Less } else { .Equal }
+}
+
+/// Finds the compiler and what it says about itself, which is kept until the compiler changes.
+fn find_compiler(settings: ProjectSettings, dist: DistLayout, mut inputs: Vec<str>) -> Compiler needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+    std.sys.Fs.make_dir_all(dist.cache("")) catch { e => fail Failure { code: 0, text: "${e}" } }
+    match settings.options.text(.CompilerFlavor) ?? "" {
+        "" | "ghc" => {}
+        "ghcjs" => fail Failure { code: 7620, text: "The program 'ghcjs' version >=0.1 is required but it could not be found." }
+        "uhc" => fail Failure { code: 7620, text: "The program 'uhc' version >=1.0.2 is required but it could not be found." }
+        _ => fail Failure { code: 3022, text: "Unknown compiler" }
+    }
+    let named = "ghc"
+    if settings.local.program_paths.index_of_str_opt("ghc") is .Some(at) { named = settings.local.program_paths.values_view()[at].clone() }
+    if settings.options.text(.WithCompiler) is .Some(w) { named = w }
+    let dirs = search_path(settings.local.options.words(.ExtraProgPath))
+    let .Some(path) = find_program(named, dirs) else {
+        if named == "ghc" { fail Failure { code: 4280, text: "The program 'ghc' version >=8.0 is required but it could not be found." } }
+        fail Failure { code: 5490, text: "Cannot find the program 'ghc'. User-specified path '$named' does not refer to an executable and the program is not on the system path." }
+    }
+    inputs.push(path.clone())
+    for (program, wanted) in settings.local.program_paths.entries() {
+        if program != "ghc" && find_program(wanted, dirs).is_none() { fail Failure { code: 5490, text: "Cannot find the program '$program'. User-specified path '$wanted' does not refer to an executable and the program is not on the system path." } }
+    }
+    let own = dist.cache("fhc-compiler")
+    let shared = if dist.shared == "" { own.clone() } else { "${dist.shared}/compiler-${hash_text(path)}" }
+    if kept_compiler(shared, path) is .Some(c) { return c }
+    if shared != own { if kept_compiler(own, path) is .Some(c) { return c } }
+    let info = ask_compiler(path, "--info")?
+    let extensions = ask_compiler(path, "--supported-extensions")?
+    let c = Compiler.of_answers(path, info, extensions) catch { e => fail Failure { code: 0, text: e.text } }
+    let options = "${c.property("LibDir")}/settings"
+    let text = "$path ${stamp_text(path)}\n$options\n${stamp_text(options)}\n${info.len()}\n$info$extensions"
+    if answers_alone(path, c.property("LibDir")) && write_shared(shared, text) { return c }
+    std.sys.Fs.write_atomic(own, text) catch { _ => () }
+    c
+}
+
+/// The compiler as it described itself, if neither its file nor its options have changed since.
+fn kept_compiler(file: str, path: str) -> Option<Compiler> needs { std.sys.Fs } {
+    let rest = text_of(file)
+    let head: Vec<str> = []
+    while head.len() < 4 {
+        let end = rest.find("\n") catch { _ => return .None }
+        head.push(rest[0..end].clone())
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    if head[0] != "$path ${stamp_text(path)}" || head[2] != stamp_text(head[1]) { return .None }
+    let size = parse_number(head[3])
+    if size == 0 || size > rest.len() { return .None }
+    let c = Compiler.of_answers(path, rest[0..size].clone(), rest[size..rest.len()].clone()) catch { _ => return .None }
+    .Some(c)
+}
+
+/// Writes a file that all projects read. Says whether that worked.
+fn write_shared(file: str, text: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir_of(file)) catch { _ => return false }
+    std.sys.Fs.write_atomic(file, text) catch { _ => return false }
+    true
+}
+
+/// Whether a program answers the same in every directory while its file stays as it is. Version managers put
+/// one program or script in the place of many, and it looks where it was started. macOS has programs in
+/// `/usr/bin` that start those of the chosen Xcode. GHC's own scripts name its directory `lib_dir`.
+fn answers_alone(path: str, lib_dir: str) -> bool needs { std.sys.Fs } {
+    let real = real_path(path)
+    if real.starts_with("/nix/store/") { return true }
+    if real.starts_with("/usr/bin/") || !file_name(real).starts_with(file_name(path)) { return false }
+    // Anything longer isn't a script that only starts another program.
+    let start = std.sys.Fs.read_regular_bounded(real, 16384) catch { _ => return true }
+    let text = std.text.from_utf8_lossy(start)
+    !text.starts_with("#!") || lib_dir != "" && text.contains(lib_dir)
+}
+
+fn ask_compiler(path: str, question: str) -> str needs { std.sys.Process } fails { Failure } { answer(path, question) catch { e => fail Failure { code: 0, text: e.text } } }
+
+/// A number at the start of a text, or 0.
+pub fn parse_number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' || n > 100000000000000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+/// Only all packages together can say where a program is that the compiler knows. That goes for every program that is there.
+fn ProjectSettings.check_tool_places(s: ProjectSettings, c: Compiler) needs { std.sys.Fs, std.sys.Env } fails { Failure } {
+    let packages = s.by_package.keys_view().to_vec()
+    packages.sort()
+    let dirs: Vec<str> = []
+    for package in packages {
+        let .Some(own) = s.by_package.get_view(package) else { continue }
+        let tools = own.program_paths.keys_view().to_vec()
+        tools.sort()
+        for tool in tools {
+            if !is_known_program(tool) { continue }
+            if dirs.is_empty() { dirs = search_path(s.local.options.words(.ExtraProgPath)) }
+            if s.local.program_paths.index_of_str_opt(tool).is_none() && c.find_tool(tool, dirs).is_none() { continue }
+            fail Failure { code: BARE, text: "The path to the compiler program (or programs used by the compiler) cannot be specified on a per-package basis in the cabal.project file (i.e. setting the '$tool-location' for package '$package'). All packages have to use the same compiler, so specify the path in a global 'program-locations' section." }
+        }
+    }
+}
+
+/// Plans the project and writes `plan.json`.
+pub fn OpenProject.plan(move o: OpenProject, say: Say) -> Project needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let settings = o.settings
+    let inputs = o.inputs
+    let compiler = match o.compiler {
+        .Ok(c) => c.clone(),
+        .Err(e) => fail e.clone(),
+    }
+    settings.check_tool_places(compiler)?
+    let databases = settings.databases()
+    if databases.is_empty() { fail Failure { code: 2300, text: "No package databases have been specified. If you use --package-db=clear, you must follow it with --package-db= with 'global', 'user' or a specific file." } }
+    let installed = Installed.new()
+    let missing: Vec<str> = []
+    let there: Vec<str> = []
+    for name in databases {
+        let db = compiler.database(name, o.user.home)
+        inputs.push(db.clone())
+        if is_file_db(name) && !(std.sys.Fs.exists(db) ?? false) { missing.push(db) } else { there.push(name.clone()) }
+    }
+    for i in 1..there.len() { if there[i] == GLOBAL_DB { fail Failure { code: 3000, text: "If the global package db is specified, it must be specified first and cannot be specified multiple times" } } }
+    for name in there {
+        let db = compiler.database(name, o.user.home)
+        if name == USER_DB && !is_dir(db) { continue }
+        installed.read(db) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } }
+    }
+    if !o.from_store.is_empty() {
+        let kept = Installed.new()
+        let db = StoreLayout.of(o.store, compiler).package_db()
+        if is_dir(db) { kept.read(db) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } } }
+        for p in kept.packages { if is_among(o.from_store, p.package) { installed.add(p.clone()) } }
+    }
+    // cabal only says something about planning when the solver has something new to think about, or
+    // when a database is missing.
+    let dirs = search_path(settings.local.options.words(.ExtraProgPath))
+    let key = settings.solver_key(o.packages, compiler, o.user, inputs, dirs)
+    let key_file = o.dist.cache("fhc-solver")
+    let anew = !missing.is_empty() || text_of(key_file) != key
+    let talk = if anew { say } else { Say { level: 0 } }
+    if talk.level >= 2 { for db in missing { talk.warn("Package db $db does not exist yet") } }
+    if anew && std.sys.Env.var("GHC_PACKAGE_PATH") is .Some(path) && std.sys.Env.var("CABAL_SANDBOX_PACKAGE_PATH") != .Some(path) {
+        fail Failure { code: 8123, text: "Use of GHC's environment variable GHC_PACKAGE_PATH is incompatible with Cabal. Use the flag --package-db to specify a package database (it can be used multiple times)." }
+    }
+    let state = IndexState {}
+    let active = ActiveRepos { entries: [] }
+    let repos: Vec<Repository> = []
+    warn_of_relative(settings.all_repositories(), talk)
+    let sources = settings.open_repos(o.user, mut state, mut active, mut repos, mut inputs, talk)?
+
+    let abilities = CompilerAbilities {
+        target: Target { os: compiler.target.os.clone(), arch: compiler.target.arch.clone(), compiler: "ghc", version: compiler.version.clone() },
+        extensions: compiler.extensions.clone(), languages: compiler.languages.clone(),
+    }
+    let wanted = [settings.wanted(p) for p in o.packages.all]
+    let choices = settings.solver_settings(o.user)
+    let pkg_config = PkgConfigDb { modules: .None }
+    let m = solver_model(wanted, choices, abilities, pkg_config, move sources, move installed)
+    m.options.verbose = talk.level >= 3
+    m.options.show_counts = say.level >= 2
+    talk.notice("Resolving dependencies...")
+    let result = try m.solve()
+    if m.pkg_config_asked {
+        // Few packages care about pkg-config, so it's only asked when one does.
+        let env = ["$name=$value" for (name, value) in std.sys.Env.vars()]
+        let program = find_program("pkg-config", dirs)
+        inputs.append_move(pkg_config_dirs(program, env))
+        pkg_config = PkgConfigDb.ask(program, env)
+        if pkg_config.modules.is_some() {
+            m.set_pkg_config(pkg_config)
+            m.heard.clear()
+            result = try m.solve()
+        }
+    }
+    for text in m.heard { talk.plain(text) }
+    let .Ok(found) = result else {
+        let why = if result is .Err(e) { e.text.clone() } else { "" }
+        fail Failure { code: 7107, text: why }
+    }
+    std.sys.Fs.write_atomic(key_file, key) catch { _ => () }
+    if o.bad_level != "" { fail Failure { code: BARE, text: o.bad_level } }
+
+    let cache = settings.options.text(.CacheDir) ?? o.user.packages
+    warn_of_relative(repos, talk)
+    m.fetch_unsigned(found, repos, cache, dirs, mut inputs, say)?
+    let nodes = m.chosen_nodes(found, o.packages, repos, cache)?
+    m.sources.close()
+    let store = StoreLayout.of(o.store, compiler)
+    let remarks: Vec<str> = []
+    let made = try elaborate(move nodes, compiler, o.dist, store, settings, pkg_config, mut remarks)
+    for text in remarks { say.plain(text) }
+    let plan = made?
+    std.sys.Fs.write_atomic(o.dist.cache("plan.json"), plan.json()) catch { e => fail Failure { code: 0, text: "${e}" } }
+    let archives = [k.archive(repos, cache) for k in plan.packages]
+    Project { root: o.root, user: o.user, dist: o.dist, store, settings, plan, inputs, archives, index_state: state, active_repos: active }
+}
+
+/// Where the archive with a package's files is, or would be once it's downloaded. Empty for a
+/// directory of the project.
+fn PlanPackage.archive(k: PlanPackage, repos: Vec<Repository>, cache: str) -> str {
+    if archive_of(k.place) is .Some(path) { return path }
+    let .Repo { url, secure: _, local } = k.place else { return "" }
+    for r in repos { if (if local { r.list_dir(cache) } else { r.url.clone() }) == url { return r.archive(cache, k.package.name, k.package.version) } }
+    ""
+}
+
+/// Stands for all that the solver's answer depends on. Programs are looked for in `dirs`.
+fn ProjectSettings.solver_key(p: ProjectSettings, packages: ProjectPackages, compiler: Compiler, user: UserDirs, inputs: Vec<str>, dirs: Vec<str>) -> str needs { std.sys.Fs } {
+    let text = "${compiler.path}\n${compiler.version.text()}\n${compiler.abi_tag}\n"
+    let o = p.options
+    for (opt, usual) in SOLVER_OPTIONS {
+        let value = if o.switch_(opt) is .Some(on) { "$on" } else if o.text(opt) is .Some(t) { t } else { std.text.join(o.words(opt), "\t") }
+        text.push("${if value == "" { usual.clone() } else if opt == .MaxBackjumps && value.starts_with("-") { "-" } else { value }}\n")
+    }
+    for (c, from) in p.constraints { text.push("${c.text()} from ${from.text}\n") }
+    if p.shares_profiled() { text.push("shares profiled\n") }
+    for (name, range) in p.preferences { text.push("prefer $name ${range.text()}\n") }
+    for (name, range) in p.extra_packages { text.push("extra $name ${range.text()}\n") }
+    text.push("older ${p.allow_older.text()}\nnewer ${p.allow_newer.text()}\nflags ${flags_text(p.local.flags)}\n")
+    // cabal solves anew if there is a section for another package, whatever is in it.
+    for (name, k) in p.by_package.entries() { text.push("flags $name ${flags_text(k.flags)}\n") }
+    for r in p.repositories { text.push("repository ${r.name} ${r.url} ${r.dir} ${maybe_letter(r.secure)} ${r.key_threshold} ${std.text.join(r.root_keys, ",")}\n") }
+    // cabal also solves anew if a program was named by its path before and isn't any more, or the other way round.
+    let named: Vec<(str, str)> = p.local.program_paths.entries()
+    if o.text(.WithCompiler) is .Some(path) { named.push(("ghc", path)) }
+    if o.text(.WithHcPkg) is .Some(path) { named.push(("ghc-pkg", path)) }
+    let programs = ["program $name ${find_program(path, dirs) ?? path}" for (name, path) in named]
+    programs.sort()
+    drop_repeats(mut programs)
+    text.push("${std.text.join(programs, "\n")}\n")
+    for k in packages.all {
+        let w = p.wanted(k)
+        text.push("package ${k.file} ${maybe_letter(w.tests)}${maybe_letter(w.benchmarks)} ${std.Hash.hash(k.description)}\n")
+        for d in k.added { text.push("added ${d.text()}\n") }
+        if k.place is .Checkout { from, .. } { text.push("${from.kind} ${from.location} ${from.tag ?? "-"} ${from.branch ?? "-"} ${std.text.join(from.subdirs, " ")} ${std.text.join(from.command, " ")}\n") }
+    }
+    let cache = o.text(.CacheDir) ?? user.packages
+    for r in p.repositories { for f in r.list_files(cache) { text.push("$f ${contents_text(f)}\n") } }
+    for i in inputs { if i.ends_with(".conf.d") { text.push("${stamp_text(i)}\n") } }
+    hash_text(text)
+}
+
+/// The settings that decide what the solver does, with their usual values.
+const SOLVER_OPTIONS: [(Opt, str); 14] = [
+    (.IndexState, ""), (.ActiveRepos, ""), (.PackageDbs, ""), (.ReorderGoals, "false"), (.CountConflicts, "true"), (.FineGrainedConflicts, "true"),
+    (.MinimizeConflictSet, "false"), (.IndependentGoals, "false"), (.StrongFlags, "false"), (.AllowBootInstalls, "false"), (.PreferOldest, "false"),
+    (.RejectUnconstrained, "none"), (.MaxBackjumps, "4000"), (.CabalLibVersion, ""),
+]
+
+/// When a file was last changed, and its size. A dash if it isn't there.
+pub fn stamp_text(path: str) -> str needs { std.sys.Fs } { if stat_of(path) is .Some(s) { "${s.modified.ns} ${s.len} ${s.inode}" } else { "-" } }
+
+/// Stands for what is in a file, whenever it was written.
+fn contents_text(path: str) -> str needs { std.sys.Fs } {
+    let .Some(s) = stat_of(path) else { return "-" }
+    if s.len == 0 { return "0" }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return "-" }
+    let text = "${s.len} ${std.hash.crc32(map.view_of())}"
+    std.ReadMap.close(move map) catch { _ => () }
+    text
+}
+
+/// The package databases the solver knows: the compiler's own, and what `package-dbs` adds.
+fn ProjectSettings.databases(p: ProjectSettings) -> Vec<str> {
+    let out: Vec<str> = [GLOBAL_DB.clone()]
+    for word in p.options.words(.PackageDbs) { if word == "clear" { out.clear() } else { out.push(word.clone()) } }
+    out
+}
+
+/// What is wanted of one of the project's packages.
+fn ProjectSettings.wanted(p: ProjectSettings, k: ProjectPackage) -> Wanted {
+    let local = k.place is .Directory { path: _ }
+    let o = p.local.options.clone()
+    if p.by_package.index_of_str_opt(k.description.package.name) is .Some(at) { o.add(p.by_package.values_view()[at].options) }
+    let off: Option<bool> = .Some(false)
+    Wanted { description: k.description.clone(), tests: if local { o.switch_(.Tests) } else { off }, benchmarks: if local { o.switch_(.Benchmarks) } else { off }, local }
+}
+
+/// Whether some package is to have shared libraries for profiling. Only newer versions of Cabal build them.
+fn ProjectSettings.shares_profiled(p: ProjectSettings) -> bool {
+    for k in p.by_package.values_view() { if k.options.switch_(.ProfShared) == .Some(true) { return true } }
+    p.local.options.switch_(.ProfShared) == .Some(true)
+}
+
+fn ProjectSettings.solver_settings(p: ProjectSettings, user: UserDirs) -> SolverSettings {
+    let o = p.options
+    let s = SolverSettings.default()
+    if p.shares_profiled() {
+        let range = VersionRange.OrLater { v: Version.of([3, 13]) }
+        s.constraints.push((UserConstraint { scope: .AnySetup, package: "Cabal", property: .Version { range } }, SettingSource { text: "--enable-profiling-shared" }))
+    }
+    s.extra = p.extra_packages.clone()
+    s.constraints.append_cloned(p.constraints)
+    s.preferences = p.preferences.clone()
+    s.flags = p.local.flags.clone()
+    for (name, k) in p.by_package.entries() { if !k.flags.is_empty() { s.package_flags.push((name.clone(), k.flags.clone())) } }
+    s.package_flags.sort_by({ (a: (str, Vec<(str, bool)>), b: (str, Vec<(str, bool)>)) -> Ordering => a.0.cmp(b.0) })
+    s.allow_older = p.allow_older.clone()
+    s.allow_newer = p.allow_newer.clone()
+    s.allow_boot_installs = o.switch_(.AllowBootInstalls) ?? false
+    s.prefer_oldest = o.switch_(.PreferOldest) ?? false
+    let jumps = o.text(.MaxBackjumps) ?? "4000"
+    s.options = fhc.cabal.solve.Options {
+        reorder_goals: o.switch_(.ReorderGoals) ?? false, count_conflicts: o.switch_(.CountConflicts) ?? true,
+        fine_grained: o.switch_(.FineGrainedConflicts) ?? true, minimize: o.switch_(.MinimizeConflictSet) ?? false,
+        independent: o.switch_(.IndependentGoals) ?? false, strong_flags: o.switch_(.StrongFlags) ?? false,
+        only_constrained: o.text(.RejectUnconstrained) == .Some("all"), limited: !jumps.starts_with("-"),
+        max_backjumps: if jumps.starts_with("-") { 0 } else { parse_number(jumps) },
+    }
+    s
+}
+
+/// Opens the indexes of the repositories in use. `repos` gets the repositories in the order in
+/// which the result numbers them.
+fn ProjectSettings.open_repos(p: ProjectSettings, user: UserDirs, mut state: IndexState, mut active: ActiveRepos, mut repos: Vec<Repository>, mut inputs: Vec<str>, say: Say) -> Sources needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let sources = Sources.new()
+    let all = p.all_repositories()
+    if all.is_empty() {
+        say.warn("No remote package servers have been specified. Usually you would have one specified in the config file.")
+        return sources
+    }
+    let cache = p.options.text(.CacheDir) ?? user.packages
+    let wanted: Option<IndexState> = .None
+    if p.options.text(.IndexState) is .Some(text) {
+        let r = Reader.of(text, Spec.latest())
+        if (try r.index_state()) is .Ok(s) { wanted = .Some(s) }
+    }
+    let names = [r.name.clone() for r in all]
+    let chosen = ActiveRepos.default()
+    if p.options.text(.ActiveRepos) is .Some(text) {
+        let r = Reader.of(text, Spec.latest())
+        if (try r.active_repos()) is .Ok(a) { chosen = a }
+    }
+    for r in all {
+        if r.kind() != .Signed || is_file("$cache/${r.name}/root.json") { continue }
+        let curl = find_program("curl", search_path(p.local.options.words(.ExtraProgPath))) ?? "curl"
+        r.link(cache, curl, say).bootstrap(r) catch { e => fail Failure { code: BARE, text: e.text } }
+    }
+    // All of them are read, even if not all are used.
+    let read = Map.new<str, RepoIndex>()
+    for repo in all {
+        let name = repo.name.clone()
+        let files = repo.list_files(cache)
+        let until: u64 = 0
+        if wanted is .Some(w) { until = w.of(name) } else {
+            let r = Reader.of(text_of(files[1]), Spec.latest())
+            if (try r.index_state()) is .Ok(s) { until = s.time }
+        }
+        inputs.append_move(files)
+        // Lists without times know only one state.
+        if until != 0 && repo.kind() != .Signed {
+            say.warn(if repo.dir != "" { "index-state ignored for file+noindex repositories" } else { "index-state ignored for old-format (remote repository '$name')" })
+            until = 0
+        }
+        let .Some(index) = repo.open_list(cache, say)? else { continue }
+        let days = if repo.dir == "" && stat_of(index.source()) is .Some(s) { (std.sys.Clock.wall().ns - s.modified.ns) / 86400000000000 } else { 0 }
+        if days >= 15 { say.warn("The package list for '$name' is $days days old.\nRun 'cabal update' to get the latest list of available packages.") }
+        index.until = until.cast_signed()
+        if until != 0 && index.newest < index.until {
+            fail Failure { code: 7159, text: "Latest known index-state for '$name' (${time_text(index.newest.cast_unsigned())}) is older than the requested index-state (${time_text(until)}).\nRun 'cabal update' or set the index-state to a value at or before ${time_text(index.newest.cast_unsigned())}." }
+        }
+        let last = if until == 0 { index.newest } else { index.state() }
+        if until != 0 && last == 0 {
+            say.warn("There is no index-state for '$name' exactly at the requested timestamp (${time_text(until)}). Also, there are no index-states before the one requested, so the repository '$name' will be empty.")
+        }
+        if last != 0 { state.by_repo.push((name.clone(), last.cast_unsigned())) }
+        read.insert(name, move index)
+    }
+    let order = chosen.order(names) catch { e => {
+        say.warn("no repository provided ${e.name}")
+        [(n.clone(), Joining.Merge) for n in names]
+    } }
+    active = ActiveRepos { entries: order.clone() }
+    for (name, how) in order {
+        if how == .Skip { continue }
+        let .Some(index) = read.remove(name) else { continue }
+        for r in all { if r.name == name && r.kind() == index.kind { repos.push(r.clone()) } }
+        sources.add_repo(move index) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } }
+    }
+    sources
+}
+
+/// Fetches the archives of chosen packages that come from repositories without signatures, unless
+/// they are there: nothing else tells their hashes, which the plan needs.
+fn fhc.cabal.solve.Model.fetch_unsigned(m: fhc.cabal.solve.Model, found: fhc.cabal.solve.Solution, repos: Vec<Repository>, cache: str, dirs: Vec<str>, mut inputs: Vec<str>, say: Say) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let wanted: Vec<(str, Version, Repository)> = []
+    for c in found.packages {
+        let i = m.instances[c.instance.to_u64()]
+        if i.unit != 0 { continue }
+        let s = m.sources.all[i.source.to_u64()]
+        let .Repo { repo, block: _ } = s.place else { continue }
+        if repos[repo.to_u64()].kind() != .Signed { wanted.push((s.name.clone(), s.version.clone(), repos[repo.to_u64()].clone())) }
+    }
+    wanted.sort_by({ (a: (str, Version, Repository), b: (str, Version, Repository)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    for (name, version, r) in wanted {
+        let file = r.archive(cache, name, version)
+        inputs.push(file.clone())
+        if is_file(file) { continue }
+        let id = "$name-${version.text()}"
+        say.plain("Downloading  $id")
+        if r.dir == "" {
+            std.sys.Fs.make_dir_all(dir_of(file)) catch { e => fail Failure { code: 0, text: "${e}" } }
+            download(find_program("curl", dirs) ?? "curl", r.archive_url(name, version), file, say)?
+        }
+        say.plain("Downloaded   $id")
+    }
+}
+
+/// The solver's choices with all that the plan needs to know about them.
+fn fhc.cabal.solve.Model.chosen_nodes(mut m: fhc.cabal.solve.Model, found: fhc.cabal.solve.Solution, packages: ProjectPackages, repos: Vec<Repository>, cache: str) -> Vec<ChosenNode> needs { std.sys.Fs } fails { Failure } {
+    let indexes: Vec<Option<TarIndex>> = [.None for _ in repos]
+    let out: Vec<ChosenNode> = []
+    for c in found.packages {
+        let i = m.instances[c.instance.to_u64()]
+        let links: Vec<ChosenLink> = [ChosenLink { component: m.component_of(l.component), to: l.to, is_program: l.is_program } for l in c.links]
+        if i.unit != 0 {
+            let unit = m.t.name(i.unit)
+            let .Some(at) = m.installed.by_unit(unit) else { fail Failure { code: 0, text: "$unit: not installed" } }
+            out.push(ChosenNode { installed: .Some(m.installed.packages[at.to_u64()].clone()), source: .None, links })
+            continue
+        }
+        let at = i.source
+        let g = m.sources.take(at) catch { _ => fail Failure { code: 0, text: "${m.t.name(i.package)}: unreadable" } }
+        let flags = [("${m.t.name(name)}", on) for (name, on) in c.flags]
+        let place: Place = .Directory { path: "" }
+        let local = false
+        let source = ArchiveFacts {}
+        let text: Vec<u8> = []
+        match m.sources.all[at.to_u64()].place {
+            .Local { at: n } => {
+                let k = packages.all[n.to_u64()]
+                place = k.place.clone()
+                local = k.place is .Directory { path: _ }
+                if archive_of(k.place) is .Some(file) { source.hash = hash_bytes(std.sys.Fs.read(file) catch { e => fail Failure { code: 0, text: "${e}" } }) }
+            }
+            .Repo { repo, block: _ } => {
+                let r = repos[repo.to_u64()]
+                place = .Repo { url: if r.dir != "" { r.list_dir(cache) } else { r.url.clone() }, secure: r.kind() == .Signed, local: r.dir != "" }
+                text = m.sources.text(at) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } }
+                if r.kind() != .Signed {
+                    let file = r.archive(cache, g.package.name, g.package.version)
+                    let data = std.sys.Fs.read(file) catch { e => fail read_failure(file, "withBinaryFile", e.kind) }
+                    source = ArchiveFacts { hash: hash_bytes(data), size: data.len() }
+                } else if indexes[repo.to_u64()].is_none() {
+                    indexes[repo.to_u64()] = .Some(TarIndex.open(m.sources.repos[repo.to_u64()].dir) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } })
+                }
+                if indexes[repo.to_u64()] is .Some(index) {
+                    let known = m.sources.archive_facts(index, repo, g.package.name, g.package.version) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } }
+                    source = known ?? ArchiveFacts {}
+                }
+            }
+        }
+        out.push(ChosenNode { installed: .None, source: .Some(ChosenPackage { description: g, place, local, flags, tests: c.stanzas & 1 != 0, benchmarks: c.stanzas & 2 != 0, source_hash: source.hash.clone(), source_size: source.size, description_text: text }), links })
+    }
+    out
+}
+
+/// The archive with a package's files, if it is on this computer.
+fn archive_of(place: Place) -> Option<str> {
+    match place {
+        .Archive { path } => .Some(path.clone()),
+        .Url { url: _, archive } => .Some(archive.clone()),
+        .Checkout { from: _, archive } => .Some(archive.clone()),
+        .Directory { path: _ } | .Repo { url: _, secure: _, local: _ } => .None,
+    }
+}
+
+fn fhc.cabal.solve.Model.component_of(m: fhc.cabal.solve.Model, c: fhc.cabal.solve.Component) -> Option<(Kind, str)> {
+    match c {
+        .Lib => .Some((.Library, "")),
+        .SubLib { name } => .Some((.SubLibrary, "${m.t.name(name)}")),
+        .Foreign { name } => .Some((.ForeignLibrary, "${m.t.name(name)}")),
+        .Exe { name } => .Some((.Executable, "${m.t.name(name)}")),
+        .Test { name } => .Some((.Test, "${m.t.name(name)}")),
+        .Bench { name } => .Some((.Benchmark, "${m.t.name(name)}")),
+        .Setup => .None,
+    }
+}

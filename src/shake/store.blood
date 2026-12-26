@@ -1,0 +1,304 @@
+/// What earlier runs found out, kept in `.shake.database`: a file of chunks, each a length and that many bytes. The first is a
+/// version, the second a list of the kinds of keys, each other one what is known about one key; the last one about a key counts.
+/// Port of Development.Shake.Internal.Core.Storage, of `putDatabase` in Core.Run, and of General.{Chunks,Binary,FileLock} (shake
+/// 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// The kinds of keys that the original has without a Shakefile, sorted. A kind is its place in this list.
+const KINDS: [str; 11] = [
+    "Development.Shake.Internal.Core.Types.Root",
+    "Development.Shake.Internal.Core.Types.StepKey",
+    "Development.Shake.Internal.Rules.Directory.DoesDirectoryExistQ",
+    "Development.Shake.Internal.Rules.Directory.DoesFileExistQ",
+    "Development.Shake.Internal.Rules.Directory.GetDirectoryContentsQ",
+    "Development.Shake.Internal.Rules.Directory.GetDirectoryDirsQ",
+    "Development.Shake.Internal.Rules.Directory.GetDirectoryFilesQ",
+    "Development.Shake.Internal.Rules.Directory.GetEnvQ",
+    "Development.Shake.Internal.Rules.File.FileQ",
+    "Development.Shake.Internal.Rules.Files.FilesQ",
+    "Development.Shake.Internal.Rules.Rerun.AlwaysRerunQ",
+]
+pub const ROOT: u8 = 0
+pub const STEP: u8 = 1
+pub const FILE: u8 = 8
+pub const FILES: u8 = 9
+pub const RERUN: u8 = 10
+/// No key has this number.
+pub const NO_KIND: u8 = 255
+
+/// The database while the program runs.
+pub struct Store {
+    path: str
+    /// Everything that is in the file or will be. A record that was replaced stays where it is.
+    pub bytes: Vec<u8> = []
+    /// How much of it the file has already.
+    written: u64 = 0
+    /// Whether the file has to be written from the start: it has remains of a write that was cut short, or too much that is out of date.
+    anew: bool = false
+    /// Nothing is kept.
+    nowhere: bool = false
+    /// For each key where its record is in `bytes`, behind the numbers of the kind and the key. 0 stands for no record.
+    pub places: Vec<u64> = [0]
+    pub kinds: Vec<u8> = [NO_KIND]
+}
+
+/// Where the parts of a record are in `Store.bytes`.
+@derive(Copy)
+pub struct Record {
+    pub key: u64
+    pub key_end: u64
+    /// Also the end of the part before, plus four
+    pub result: u64
+    pub result_end: u64
+    pub built: u32
+    pub changed: u32
+    /// The bits of an `f32`
+    pub execution: u32
+    pub depends: u64
+    pub depends_end: u64
+    pub traces: u64
+    pub traces_end: u64
+}
+
+/// The database can't be read or written, or somebody else is using it.
+pub struct StoreFailed { pub text: Vec<u8> }
+
+fn word_at(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+
+/// The chunk that begins at `at`, if there is a whole one.
+fn chunk_at(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+    if at + 4 > bytes.len() { return .None }
+    let end = at + 4 + word_at(bytes, at).to_u64()
+    if end > bytes.len() { .None } else { .Some((at + 4, end)) }
+}
+
+/// The parts of a record that has been looked at before.
+pub fn Store.record(s: Store, at: u64) -> Record {
+    let b = s.bytes.view_of()
+    let end = at - 6 + word_at(b, at - 10).to_u64()
+    let key = at + 4
+    let key_end = key + word_at(b, at).to_u64()
+    let result = key_end + 4
+    let result_end = result + word_at(b, key_end).to_u64()
+    let depends = result_end + 16
+    let depends_end = depends + word_at(b, result_end + 12).to_u64()
+    Record { key, key_end, result, result_end, built: word_at(b, result_end), changed: word_at(b, result_end + 4), execution: word_at(b, result_end + 8), depends, depends_end, traces: depends_end, traces_end: end }
+}
+
+/// What the original says when it can't read a record, and the place in its source.
+@derive(Copy, Eq)
+enum Damage { Short2, Short3, List, List2, Size, Index { of: u16 } }
+
+/// Looks for damage in a record, in the order in which the original comes across it.
+fn damage(b: [u8], from: u64, end: u64, known: Vec<bool>) -> Option<Damage> {
+    if end - from < 6 { return .Some(.Short2) }
+    let kind = std.bytes.load_u16_le(b, from)
+    if kind.to_u64() >= known.len() { return .Some(.Index { of: kind }) }
+    if !known[kind.to_u64()] { return .None }
+    let at = from + 6
+    for _ in 0..2 {
+        if end - at < 4 || end - at - 4 < word_at(b, at).to_u64() { return .Some(.List2) }
+        at += 4 + word_at(b, at).to_u64()
+    }
+    if end - at < 12 { return .Some(.Short3) }
+    at += 12
+    if end - at < 4 || end - at - 4 < word_at(b, at).to_u64() { return .Some(.List2) }
+    let depends_end = at + 4 + word_at(b, at).to_u64()
+    at += 4
+    while at < depends_end {
+        if depends_end - at < 4 { return .Some(.List) }
+        let size = word_at(b, at).to_u64()
+        if depends_end - at - 4 < size { return .Some(.List) }
+        if size % 4 != 0 { return .Some(.Size) }
+        at += 4 + size
+    }
+    while at < end {
+        if end - at < 4 || end - at - 4 < word_at(b, at).to_u64() { return .Some(.List) }
+        if word_at(b, at) < 8 { return .Some(.Short2) }
+        at += 4 + word_at(b, at).to_u64()
+    }
+    .None
+}
+
+fn Damage.lines(d: Damage) -> Vec<str> {
+    let (what, line, column): (str, u32, u32) = match d {
+        .Short2 => ("Reading from ByteString, insufficient left", 51, 86),
+        .Short3 => ("Reading from ByteString, insufficient left", 55, 112),
+        .List => ("getList, corrupted binary", 216, 19),
+        .List2 => ("getList, corrupted binary", 231, 19),
+        .Size => ("size mismatch", 192, 20),
+        .Index { of } => return ["Development.Shake: Internal error, please report to Neil Mitchell (Witness index out of bounds, $of)", called("errorInternal", "Development/Shake/Internal/Core/Storage", 224, 46)],
+    }
+    [what, "CallStack (from HasCallStack):", "  error, called at src/General/Binary.hs:$line:$column in $HOME_UNIT:General.Binary"]
+}
+
+/// The first chunk of the file. The rules have a version of their own, which an option can change.
+fn version_text(rules: str) -> Vec<u8> {
+    let shown: Vec<u8> = []
+    fhc.haskell.push_show_string(mut shown, std.bytes.of_str(rules))
+    let out = std.bytes.of_str("SHAKE-DATABASE-14-darwin-aarch64-")
+    out.push_bytes(shown.view_of()[1..shown.len() - 1])
+    out.push_str("\r\n")
+    out
+}
+
+/// The second chunk of the file.
+fn kinds_text() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(KINDS.len.to_u32())
+    for k in KINDS { out.push_u32_le(k.len().to_u32()) }
+    for k in KINDS { out.push_str(k) }
+    out
+}
+
+fn push_chunk(mut out: Vec<u8>, chunk: [u8]) {
+    out.push_u32_le(chunk.len().to_u32())
+    out.push_bytes(chunk)
+}
+
+/// A version as a message shows it.
+fn shown_version(version: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in version {
+        if b == '\r' || b == '\n' { break }
+        out.push(if b >= 32 && b < 127 { b } else { '?' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn db_failed(path: str, what: str, kind: std.sys.IoKind) -> StoreFailed { StoreFailed { text: fhc.haskell.io_message(std.bytes.of_str(path), what, kind) } }
+
+/// Reads the database in the directory `o.files`, which is made if it isn't there. What can't be used is reported and forgotten.
+pub fn open_store(o: Options, voice: Voice) -> Store needs { std.sys.Fs, std.sys.Stdio, Kernel } fails { StoreFailed } {
+    let path = "${o.files}/.shake.database"
+    let s = Store { path: path.clone() }
+    if o.files == "/dev/null" {
+        s.nowhere = true
+        return s
+    }
+    std.sys.Fs.make_dir_all(o.files) catch { e => fail db_failed(o.files, "createDirectory", e.kind) }
+    lock("${o.files}/.shake.lock") catch { x => fail StoreFailed { text: x.ended().text } }
+    if is_there("$path.backup") {
+        std.sys.Fs.rename("$path.backup", path) catch { e => fail db_failed(path, "renameFile:renamePath:rename", e.kind) }
+    }
+    let old: Vec<u8> = []
+    if is_there(path) { old = std.sys.Fs.read(path) catch { e => fail db_failed(path, "openFile", e.kind) } }
+    let version = version_text(o.version)
+    let kinds = kinds_text()
+    let from: u64 = 0
+    let same = false
+    if chunk_at(old, 0) is .Some((a, b)) {
+        same = std.bytes.eq(old.view_of()[a..b], version)
+        from = b
+    }
+    if !o.version_ignore && !same && !old.is_empty() {
+        let was = shown_version(if from == 0 { old.view_of() } else { old.view_of()[4..from] })
+        voice.say(.Warn, std.bytes.of_str("Shake database version changed (either shake library version, or shakeVersion):\n  File:         $path\n  Old version:  ${if was.len() > 200 { "${was[0..200]}..." } else { was }}\n  New version:  ${shown_version(version)}\nAll rules will be rebuilt\n"))
+        old = []
+    }
+    let table: Option<(u64, u64)> = if old.is_empty() { .None } else { chunk_at(old, from) }
+    let known: Vec<bool> = []
+    let missing: Vec<str> = []
+    // The place in `KINDS` of each kind that the file knows
+    let numbers: Vec<u8> = []
+    if table is .Some((a, b)) {
+        for name in listed(old.view_of()[a..b]) {
+            let at = NO_KIND
+            for i in 0..KINDS.len { if KINDS[i] == name { at = i.to_u8() } }
+            known.push(at != NO_KIND)
+            numbers.push(at)
+            if at == NO_KIND { missing.push(name.clone()) }
+        }
+        if !missing.is_empty() { voice.say(.Warn, std.bytes.of_str("Shake database rules have changed for the following types:\n  File:  $path\n${std.text.join([ "  Type:  $m\n" for m in missing ], "")}All rules using these types will be rebuilt\n")) }
+        let at = b
+        let count: u64 = 0
+        let broken: Option<Damage> = .None
+        while chunk_at(old, at) is .Some((a, b)) {
+            broken = damage(old, a, b, known)
+            if broken.is_some() { break }
+            let kind = std.bytes.load_u16_le(old, a).to_u64()
+            if known[kind] {
+                s.note(numbers[kind], word_at(old, a + 2), a + 6)
+                count += 1
+            }
+            at = b
+            continue()
+        }
+        if broken is .Some(d) {
+            voice.say(.Warn, std.bytes.of_str("Error when reading Shake database $path\n${std.text.join([ "  $l\n" for l in d.lines() ], "")}All files will be rebuilt\n"))
+            s.places = [0]
+            s.kinds = [NO_KIND]
+        } else {
+            s.anew = at < old.len()
+            old.truncate(at)
+            s.bytes = move old
+            s.written = s.bytes.len()
+            if count > s.places.len() * 2 || !same || !std.bytes.eq(s.bytes.view_of()[a..b], kinds) { s.compact(version, kinds) }
+            return s
+        }
+    }
+    push_chunk(mut s.bytes, version)
+    push_chunk(mut s.bytes, kinds)
+    s.anew = true
+    s
+}
+
+/// The names in a list of kinds.
+fn listed(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len() < 4 { return out }
+    let n = word_at(b, 0).to_u64()
+    let at = 4 + n * 4
+    for i in 0..n {
+        if 8 + i * 4 > b.len() { break }
+        let size = word_at(b, 4 + i * 4).to_u64()
+        if at + size > b.len() { break }
+        out.push(std.text.from_utf8_lossy(b[at..at + size]))
+        at += size
+    }
+    out
+}
+
+fn Store.note(mut s: Store, kind: u8, id: u32, at: u64) {
+    let i = id.to_u64()
+    while s.places.len() <= i {
+        s.places.push(0)
+        s.kinds.push(NO_KIND)
+    }
+    s.places[i] = at
+    s.kinds[i] = kind
+}
+
+/// Forgets records that others have replaced.
+fn Store.compact(mut s: Store, version: Vec<u8>, kinds: Vec<u8>) {
+    let out: Vec<u8> = Vec.with_capacity(s.bytes.len())
+    push_chunk(mut out, version)
+    push_chunk(mut out, kinds)
+    for i in 1..s.places.len() {
+        if s.places[i] == 0 { continue }
+        let r = s.record(s.places[i])
+        let from = s.places[i]
+        out.push_u32_le((r.traces_end - from + 6).to_u32())
+        out.push_u16_le(s.kinds[i].to_u16())
+        out.push_u32_le(i.to_u32())
+        s.places[i] = out.len()
+        out.push_bytes(s.bytes.view_of()[from..r.traces_end])
+    }
+    s.bytes = move out
+    s.written = 0
+    s.anew = true
+}
+
+/// Brings the file up to date.
+pub fn Store.save(mut s: Store) needs { std.sys.Fs } fails { StoreFailed } {
+    if s.nowhere { return }
+    if s.anew {
+        std.sys.Fs.write_atomic(s.path, s.bytes) catch { e => fail db_failed(s.path, "openFile", e.kind) }
+        s.anew = false
+        s.written = s.bytes.len()
+        return
+    }
+    if s.written == s.bytes.len() { return }
+    append_to(s.path, s.bytes.view_of()[s.written..s.bytes.len()]) catch { e => fail db_failed(s.path, "hFlush", e.kind) }
+    s.written = s.bytes.len()
+}

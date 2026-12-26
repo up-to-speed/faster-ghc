@@ -1,0 +1,340 @@
+// Reads the cache cabal keeps of a repository's index, `01-index.cache`: which packages there are,
+// and where in `01-index.tar` each .cabal file is. Port of the reading half of
+// Distribution.Client.IndexUtils (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The index of one repository.
+pub struct RepoIndex {
+    pub name: str
+    /// The directory of `01-index.tar` and `01-index.cache`, or of what takes their place.
+    pub dir: str
+    pub kind: ListKind
+    cache: Vec<u8>
+    /// Where each package entry starts in `cache`, in the order of the archive.
+    entries: Vec<u32>
+    /// The entry before this one with the same hash, plus one.
+    earlier: Vec<u32>
+    /// By hash of the package name: its last entry, plus one.
+    heads: Vec<u32>
+    /// Where the entries of preferred versions start.
+    preferred: Vec<u32>
+    /// Where the last entry ends.
+    end: u64
+    /// The time of the last entry in seconds since 1970, and the time to look at. 0 for none.
+    pub newest: i64
+    pub until: i64
+}
+
+/// A version of a package, and the block of the archive with its .cabal file. For a directory it is
+/// the place in its list.
+pub struct Listed { pub version: Version, pub block: u32 }
+
+/// An index that can't be used.
+pub struct IndexError { pub path: str, pub text: str }
+
+const HEADS: u64 = 65536
+
+/// Reads fields of the cache one after the other. At the first one that isn't there it stops.
+struct Cursor { at: u64, ok: bool }
+
+/// Moves past some bytes and returns where they were.
+@inline
+fn Cursor.skip(mut c: Cursor, data: [u8], len: u64) -> u64 {
+    let from = c.at
+    if c.ok && len <= data.len - from { c.at += len } else { c.ok = false }
+    from
+}
+
+@inline
+fn Cursor.u8(mut c: Cursor, data: [u8]) -> u8 {
+    let at = c.skip(data, 1)
+    if c.ok { data[at] } else { 0 }
+}
+
+@inline
+fn Cursor.u32(mut c: Cursor, data: [u8]) -> u32 {
+    let at = c.skip(data, 4)
+    if c.ok { std.bytes.load_u32_be(data, at) } else { 0 }
+}
+
+@inline
+fn Cursor.u64(mut c: Cursor, data: [u8]) -> u64 {
+    let at = c.skip(data, 8)
+    if c.ok { std.bytes.load_u64_be(data, at) } else { 0 }
+}
+
+/// Moves past a text and returns where it was.
+fn Cursor.text(mut c: Cursor, data: [u8]) -> (u64, u64) {
+    let len = c.u64(data)
+    let from = c.skip(data, len)
+    if c.ok { (from, c.at) } else { (0, 0) }
+}
+
+fn Cursor.version(mut c: Cursor, data: [u8]) -> Version {
+    if c.u8(data) == 0 {
+        // Four parts of 16 bits, each one more than its value; 0 where there is no part.
+        let packed = c.u64(data)
+        let parts: Vec<u64> = []
+        for shift in [48u32, 32, 16, 0] {
+            let part = packed >> shift & 0xffff
+            if part == 0 { break }
+            parts.push(part - 1)
+        }
+        return Version { parts }
+    }
+    let parts: Vec<u64> = [c.u64(data)]
+    let more = c.u64(data)
+    for _ in 0..more {
+        if !c.ok { break }
+        parts.push(c.u64(data))
+    }
+    Version { parts }
+}
+
+fn Cursor.skip_version(mut c: Cursor, data: [u8]) {
+    let small = c.u8(data) == 0
+    c.skip(data, 8)
+    if small { return }
+    for _ in 0..c.u64(data) {
+        if !c.ok { break }
+        c.skip(data, 8)
+    }
+}
+
+/// Seconds since 1970, or 0 where there is no time.
+fn Cursor.time(mut c: Cursor, data: [u8]) -> i64 { if c.u8(data) == 0 { 0 } else { c.u64(data).cast_signed() } }
+
+fn Cursor.dependency(mut c: Cursor, data: [u8]) -> Dependency {
+    let (from, to) = c.text(data)
+    let package = std.text.from_utf8_lossy(data[from..to])
+    let range = c.range(data)
+    let libraries: Vec<str> = []
+    let count = c.u64(data)
+    for _ in 0..count {
+        if !c.ok { break }
+        if c.u8(data) == 0 {
+            libraries.push("")
+            continue
+        }
+        let (start, end) = c.text(data)
+        libraries.push(std.text.from_utf8_lossy(data[start..end]))
+    }
+    Dependency { package, range, libraries }
+}
+
+fn Cursor.range(mut c: Cursor, data: [u8]) -> VersionRange {
+    match c.u8(data) {
+        0 => .This { v: c.version(data) },
+        1 => .Later { v: c.version(data) },
+        2 => .OrLater { v: c.version(data) },
+        3 => .Earlier { v: c.version(data) },
+        4 => .OrEarlier { v: c.version(data) },
+        5 => .MajorBound { v: c.version(data) },
+        6 => {
+            let a = c.range(data)
+            .Union { a, b: c.range(data) }
+        }
+        7 => {
+            let a = c.range(data)
+            .Intersect { a, b: c.range(data) }
+        }
+        _ => {
+            c.ok = false
+            VersionRange.none()
+        }
+    }
+}
+
+/// A hash of a name, good enough to spread names over the heads.
+@inline
+fn name_hash(data: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in from..to { h = (h ^ data[i].to_u64()).wrapping_mul(0x100000001b3) }
+    (h ^ h >> 29) % HEADS
+}
+
+/// Opens the index in directory `dir`, if there is one. Its list is made anew if it can't be read.
+fn RepoIndex.open(name: str, dir: str, say: Say) -> Option<RepoIndex> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let list = "$dir/01-index.cache"
+    let tar = "$dir/01-index.tar"
+    if !is_file(list) { return .None }
+    match try RepoIndex.read(name, dir) {
+        .Ok(r) => return if is_file(tar) { .Some(r) } else { .None },
+        .Err(e) => say.warn("Parsing the index cache failed (${e.text}). Trying to regenerate the index cache..."),
+    }
+    if !is_file(tar) { return .None }
+    remake(dir, false) catch { e => fail Failure { code: 0, text: "${e.path}: ${e.text}" } }
+    .Some(RepoIndex.read(name, dir) catch { e => fail Failure { code: 7158, text: e.text } })
+}
+
+fn RepoIndex.read(name: str, dir: str) -> RepoIndex needs { std.sys.Fs } fails { IndexError } {
+    let path = "$dir/01-index.cache"
+    let cache = std.sys.Fs.read(path) catch { e => fail IndexError { path, text: "${e}" } }
+    RepoIndex.of_cache(name, dir, .Signed, move cache) catch { e => fail IndexError { path, text: e.text } }
+}
+
+/// Why a list can't be read: what Data.Binary says.
+fn unreadable_at(at: u64, text: str) -> IndexError { IndexError { path: "", text: "Data.Binary.Get.runGet at position $at: $text" } }
+
+/// The name of a layout, which is kept as two numbers with their lowest byte first.
+fn layout_name(data: [u8]) -> str {
+    let bytes: Vec<u8> = [data[(if i < 8 { 7 - i } else { 23 - i })] for i in 0u64..16]
+    std.enc.hex_str(bytes)
+}
+
+fn RepoIndex.of_cache(name: str, dir: str, kind: ListKind, move cache: Vec<u8>) -> RepoIndex fails { IndexError } {
+    let r = RepoIndex {
+        name: name.clone(), dir: dir.clone(), kind, cache: move cache, entries: [], earlier: [], heads: Vec.filled(HEADS, 0u32), preferred: [], end: 0, newest: 0, until: 0,
+    }
+    let data = r.cache.view_of()
+    if data.len < 16 { fail unreadable_at(data.len / 8 * 8, "not enough bytes") }
+    // Another version of cabal may write another layout.
+    if data[0..16] != LIST_LAYOUT { fail unreadable_at(16, "Non-matching structured hashes: ${layout_name(data)}; expected: ${layout_name(LIST_LAYOUT)}") }
+    let c = Cursor { at: 16, ok: true }
+    r.newest = c.time(data)
+    let count = c.u64(data)
+    if !c.ok { fail unreadable_at(c.at, "not enough bytes") }
+    let entries: Vec<u32> = Vec.with_capacity(std.num.min(count, data.len / 20))
+    let earlier: Vec<u32> = Vec.with_capacity(std.num.min(count, data.len / 20))
+    for _ in 0..count {
+        let start = c.at.to_u32()
+        match c.u8(data) {
+            0 => {
+                let (from, to) = c.text(data)
+                let h = name_hash(data, from, to)
+                earlier.push(r.heads[h])
+                entries.push(start)
+                r.heads[h] = entries.len().to_u32()
+                c.skip_version(data)
+                c.skip(data, 4)
+                if c.u8(data) != 0 { c.skip(data, 8) }
+            }
+            1 => {
+                r.preferred.push(start)
+                c.dependency(data)
+                c.skip(data, 4)
+                c.time(data)
+            }
+            _ => fail unreadable_at(c.at, "Unknown encoding for constructor"),
+        }
+        if !c.ok { fail unreadable_at(c.at, "not enough bytes") }
+    }
+    r.entries = move entries
+    r.earlier = move earlier
+    r.end = c.at
+    r
+}
+
+/// Every version of a package up to the wanted time, each with its latest .cabal file.
+pub fn RepoIndex.versions(r: RepoIndex, name: str) -> Vec<Listed> {
+    let data = r.cache.view_of()
+    let wanted: [u8] = name
+    let out: Vec<Listed> = []
+    let at = r.heads[name_hash(wanted, 0, wanted.len)]
+    while at != 0 {
+        let c = Cursor { at: r.entries[at.to_u64() - 1].to_u64() + 1, ok: true }
+        at = r.earlier[at.to_u64() - 1]
+        let (from, to) = c.text(data)
+        if data[from..to] != wanted { continue }
+        let version = c.version(data)
+        let block = c.u32(data)
+        let time = c.time(data)
+        if r.until != 0 && time > r.until { continue }
+        let known = false
+        for l in out { if l.version == version { known = true } }
+        if !known { out.push(Listed { version, block }) }
+    }
+    out
+}
+
+/// The names of packages that are `name` if capital letters don't count.
+pub fn RepoIndex.names_like(r: RepoIndex, name: str) -> Vec<str> {
+    let data = r.cache.view_of()
+    let wanted = std.text.ascii_lower_str(name)
+    let out: Vec<str> = []
+    for start in r.entries {
+        let c = Cursor { at: start.to_u64() + 1, ok: true }
+        let (from, to) = c.text(data)
+        if to - from != wanted.len() { continue }
+        let found = std.text.from_utf8_lossy(data[from..to])
+        if std.text.ascii_lower_str(found) == wanted && !is_among(out, found) { out.push(found) }
+    }
+    out
+}
+
+/// The versions of each package its maintainers prefer. The last word on a package counts, but for a
+/// directory all of them do.
+pub fn RepoIndex.preferences(r: RepoIndex) -> Vec<(str, VersionRange)> {
+    let data = r.cache.view_of()
+    let out: Vec<(str, VersionRange)> = []
+    let known = Map.new<str, u64>()
+    for start in r.preferred {
+        let c = Cursor { at: start.to_u64() + 1, ok: true }
+        let d = c.dependency(data)
+        c.skip(data, 4)
+        let time = c.time(data)
+        if r.until != 0 && time > r.until { continue }
+        let at = known.index_of_str_opt(d.package)
+        if at is .Some(i) && r.kind != .Directory {
+            out[i].1 = d.range.clone()
+            continue
+        }
+        if at.is_none() { known.insert(d.package.clone(), out.len()) }
+        out.push((d.package.clone(), d.range.clone()))
+    }
+    out
+}
+
+/// The file that .cabal files are read from.
+fn RepoIndex.source(r: RepoIndex) -> str { "${r.dir}/${r.kind.source()}" }
+
+/// The time of the last entry that counts.
+pub fn RepoIndex.state(r: RepoIndex) -> i64 {
+    if r.until == 0 { return r.newest }
+    let data = r.cache.view_of()
+    let last: i64 = 0
+    for start in r.entries {
+        let c = Cursor { at: start.to_u64() + 1, ok: true }
+        c.text(data)
+        c.skip_version(data)
+        c.skip(data, 4)
+        let time = c.time(data)
+        if time <= r.until && time > last { last = time }
+    }
+    for start in r.preferred {
+        let c = Cursor { at: start.to_u64() + 1, ok: true }
+        c.dependency(data)
+        c.skip(data, 4)
+        let time = c.time(data)
+        if time <= r.until && time > last { last = time }
+    }
+    last
+}
+
+/// The file at `block` of the archive.
+pub fn RepoIndex.file(r: RepoIndex, tar: std.os.Fd, block: u32) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    let path = r.source()
+    if r.kind == .Directory {
+        let into = std.bytes.Bytes.new()
+        std.sys.Fs.read_at(tar, block.to_u64(), 8, mut into) catch { e => fail IndexError { path, text: "${e}" } }
+        let size = if into.len() == 8 { std.bytes.load_u64_be(into.view_of(), 0) } else { 0 }
+        std.sys.Fs.read_at(tar, block.to_u64() + 8, size, mut into) catch { e => fail IndexError { path, text: "${e}" } }
+        if into.len() != size + 8 { fail IndexError { path, text: "unexpected end of file" } }
+        return into.view_of()[8..].to_vec()
+    }
+    let at = block.to_u64() * 512
+    // Most .cabal files are shorter than this, so one read is enough.
+    let into = std.bytes.Bytes.new()
+    let got = std.sys.Fs.read_at(tar, at, 16384, mut into) catch { e => fail IndexError { path, text: "${e}" } }
+    if got < 512 { fail IndexError { path, text: "unexpected end of file" } }
+    let size: u64 = 0
+    for i in 124u64..136 {
+        let c = into.view_of()[i]
+        if c >= '0' && c <= '7' { size = size * 8 + (c - '0').to_u64() }
+    }
+    if size + 512 > got {
+        std.sys.Fs.read_at(tar, at + got, size + 512 - got, mut into) catch { e => fail IndexError { path, text: "${e}" } }
+    }
+    if into.len() < size + 512 { fail IndexError { path, text: "unexpected end of file" } }
+    into.view_of()[512..512 + size].to_vec()
+}

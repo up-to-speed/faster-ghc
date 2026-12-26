@@ -1,0 +1,133 @@
+// The command `update`: brings the lists of packages up to date. Port of
+// Distribution.Client.CmdUpdate (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// A repository to update, and up to when its entries shall count: 0 for all of them.
+struct UpdateRequest { repo: Repository, until: u64 }
+
+fn Invocation.update(v: Invocation, here: str) -> u8 needs { Machine } fails { Halt } {
+    let settings = v.update_settings(here)?
+    let cache = settings.options.text(.CacheDir) ?? UserDirs.find(v.config_file).packages
+    let curl = find_program("curl", search_path(settings.local.options.words(.ExtraProgPath))) ?? "curl"
+    let all = settings.all_repositories()
+    warn_of_relative(all, v.say)
+    for r in all {
+        if r.kind() != .Signed { continue }
+        if r.url.starts_with("file:") { fail failed(0, "repository ${r.name}: signed repositories have to be on a server yet.") }
+        r.link(cache, curl, v.say).bootstrap(r) catch { e => fail failed(BARE, e.text) }
+    }
+
+    let requests = v.update_requests(all)?
+    if requests.is_empty() {
+        v.say.notice("No remote repositories configured")
+        return 0
+    }
+    if requests.len() == 1 { v.say.notice("Downloading the latest package list from ${requests[0].repo.name}") } else {
+        let lines = ["- ${r.repo.name}" for r in requests]
+        v.say.notice("Downloading the latest package lists from: \n${std.text.join(lines, "\n")}\n")
+    }
+    let now: Option<u64> = if settings.options.switch_(.IgnoreExpiry) == .Some(true) { .Some((std.sys.Clock.wall().ns / 1000000000).cast_unsigned()) } else { .None }
+    for r in requests {
+        let link = r.repo.link(cache, curl, v.say)
+        match r.repo.kind() {
+            .Signed => link.update_repo(r, now) catch { e => fail failed(BARE, e.text) },
+            .Plain => link.update_unsigned() catch { e => fail .Failed { failure: e } },
+            .Directory => {
+                if !is_dir(r.repo.dir) { fail file_failed(r.repo.dir, "getDirectoryContents:openDirStream", if stat_of(r.repo.dir).is_some() { .NotDir } else { .NotFound }) }
+                r.repo.renew_directory(cache, file_names(r.repo.dir), v.say) catch { e => fail .Failed { failure: e } }
+            }
+        }
+    }
+    0
+}
+
+/// The settings of the project, or without one those of the user.
+fn Invocation.update_settings(v: Invocation, here: str) -> ProjectSettings needs { Machine } fails { Halt } {
+    if v.settings.options.switch_(.IgnoreProject) != .Some(true) {
+        match try open_project(v.request(here)) {
+            .Ok(o) => return o.settings,
+            .Err(e) => if !e.text.starts_with("No cabal.project file or cabal file matching") { fail .Failed { failure: e } },
+        }
+    }
+    let warnings: Vec<str> = []
+    let p = UserDirs.find(v.config_file).settings(v.say, mut warnings) catch { e => fail .Failed { failure: e } }
+    for w in warnings { v.say.warn(w) }
+    p.add(v.settings)
+    p
+}
+
+/// What the command line asks for: `REPOSITORY[,STATE]`, or else all repositories.
+fn Invocation.update_requests(v: Invocation, repos: Vec<Repository>) -> Vec<UpdateRequest> fails { Halt } {
+    if v.words.is_empty() { return [UpdateRequest { repo: r.clone(), until: 0 } for r in repos] }
+    let wanted: Vec<(str, u64)> = []
+    for w in v.words { wanted.push(read_update_request(w) catch { _ => fail failed(7080, "'v2-update' unable to parse repo: \"$w\"") }) }
+    let names = [r.name.clone() for r in repos]
+    let unknown = [name.clone() for (name, _) in wanted if !is_among(names, name)]
+    if !unknown.is_empty() { fail failed(7081, "'v2-update' repo(s): \"${std.text.join(unknown, "\", \"")}\" can not be found in known remote repo(s): ${std.text.join(names, ", ")}") }
+    let out: Vec<UpdateRequest> = []
+    for (name, until) in wanted {
+        for r in repos { if r.name == name {
+            out.push(UpdateRequest { repo: r.clone(), until })
+            break
+        } }
+    }
+    out
+}
+
+fn read_update_request(text: str) -> (str, u64) fails { SyntaxError } {
+    let r = Reader.of(text, Spec.latest())
+    let name = r.repo_name()?
+    let until: u64 = 0
+    if r.eat(",") { if !r.eat("HEAD") { until = r.time()? } }
+    r.finish()?
+    (name, until)
+}
+
+/// Updates one repository, and says what the state of its list is.
+fn Link.update_repo(l: Link, r: UpdateRequest, now: Option<u64>) needs { Machine } fails { UpdateFailed } {
+    let before = l.state()
+    std.sys.Fs.write_atomic("${l.dir}/01-index.timestamp", state_text(r.until)) catch { e => fail UpdateFailed { text: "${e}" } }
+    if l.update(now)? { l.say.plain("Package list of ${r.repo.name} has been updated.") } else {
+        l.touch_index()
+        l.say.plain("Package list of ${r.repo.name} is up to date.")
+    }
+    let after = l.state()
+    l.say.plain("The index-state is set to ${time_text(after)}.")
+    if before != 0 && after != before { l.say.plain("To revert to previous state run:\n    cabal v2-update '${r.repo.name},${time_text(before)}'\n") }
+}
+
+/// Up to when entries of the list count: what `01-index.timestamp` says, or the time of the last one.
+/// 0 if there is no list.
+fn Link.state(l: Link) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let r = Reader.of(text_of("${l.dir}/01-index.timestamp"), Spec.latest())
+    if (try r.time()) is .Ok(t) && r.done() { return t }
+    let start = std.bytes.Bytes.new()
+    if (try std.sys.Fs.open("${l.dir}/01-index.cache", .Read)) is .Ok(fd) {
+        let _ = std.sys.Fs.read_at(fd, 0, 64, mut start) catch { _ => 0 }
+        std.sys.Fs.close(move fd) catch { _ => () }
+    }
+    let data = start.view_of()
+    let c = Cursor { at: 16, ok: data.len > 16 && data[0..16] == LIST_LAYOUT }
+    let newest = c.time(data)
+    if c.ok { return newest.cast_unsigned() }
+    let index = RepoIndex.open("", l.dir, l.say.quieter()) catch { _ => return 0 }
+    if index is .Some(i) { i.newest.cast_unsigned() } else { 0 }
+}
+
+/// Notes that the index was up to date just now: cabal warns if it wasn't for a while.
+fn Link.touch_index(l: Link) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let tar = "${l.dir}/01-index.tar"
+    let .Some(s) = stat_of(tar) else { return }
+    let now = std.sys.FileTime.At { value: std.sys.Clock.wall() }
+    // What goes with the archive has to stay as new as it is.
+    let others = [f.clone() for f in ["$tar.idx", "${l.dir}/01-index.cache"] if stat_of(f) is .Some(o) && o.modified.ns >= s.modified.ns]
+    std.sys.Fs.set_times(tar, .Omit, now) catch { e => l.say.warn("Could not set modification time of index tarball -- ${e}") }
+    for f in others { std.sys.Fs.set_times(f, .Omit, now) catch { _ => () } }
+}
+
+test "update requests" {
+    assert read_update_request("hackage.haskell.org")? == ("hackage.haskell.org", 0)
+    assert read_update_request("hackage.haskell.org,HEAD")? == ("hackage.haskell.org", 0)
+    assert read_update_request("x_1,@1474732068")? == ("x_1", 1474732068)
+    for bad in ["", "a,", "a b", "a,yesterday", ",HEAD"] { assert (try read_update_request(bad)).is_err() }
+}

@@ -1,0 +1,439 @@
+// The search: settle one open goal after another, best choice first, and jump back over choices
+// that had no part in a conflict. Explores in the same order as cabal-install-solver 3.14.1.0
+// (Distribution.Solver.Modular.{Builder,Preference,Validate,Linking,Cycles,Explore}).
+namespace fhc.cabal.solve
+
+/// How a run ended.
+@derive(Copy, std.Eq, std.Show)
+enum End { Solved, Exhausted, Limit }
+
+/// Some minutes of searching.
+const MOST_STEPS: u64 = 400_000_000
+
+@derive(Copy, std.Eq)
+enum Step { Open, Try, Failed, End { how: End } }
+
+/// Explores until there is a solution, nothing is left to try, or the limit on backjumps is met.
+/// After `Exhausted`, `s.cs` holds the choices that can't be reconciled.
+fn Search.run(mut s: Search, mut m: Model) -> End needs { std.sys.Fs } {
+    for name in m.goals.clone() {
+        let path = if m.options.independent { s.path(Path { space: name }) } else { TOP }
+        let q = s.place(path, name)
+        s.places[q.to_u64()].wanted = true
+    }
+    // The first target is the first goal, so they go in backwards.
+    let n = m.goals.len()
+    for k in 0..n {
+        let name = m.goals[n - 1 - k]
+        let path = if m.options.independent { s.path(Path { space: name }) } else { TOP }
+        let q = s.place(path, name)
+        let v = s.places[q.to_u64()].var_
+        s.push_goal(Goal { kind: .Package, q, var_: v, detail: 0, on: List {}, off: List {}, why: Why {}, weak: false, prev: 0, next: 0 })
+    }
+    let step = Step.Open
+    // Even without a limit on backjumps the search must end some day.
+    for _ in 0..MOST_STEPS {
+        match step {
+            .Open => step = s.pick_goal(mut m),
+            .Try => step = s.try_next(mut m),
+            .Failed => {
+                if s.frames.is_empty() { return .Exhausted }
+                s.log.leave()
+                step = s.after_failure()
+            }
+            .End { how } => return how,
+        }
+    }
+    .Limit
+}
+
+// ---- Picking a goal ----
+
+fn Search.pick_goal(mut s: Search, mut m: Model) -> Step needs { std.sys.Fs } {
+    if s.first_goal == 0 {
+        s.log.add(.Success)
+        return .End { how: .Solved }
+    }
+    let id = if s.focus.active { s.focused_goal() } else { s.best_goal(mut m) }
+    let g = s.goals[id.to_u64()]
+    s.unlink_goal(id)
+    s.log.add(.Next { var_: g.var_, why: g.why })
+    if g.kind == .Package {
+        let name = s.places[g.q.to_u64()].name
+        m.prepare(name)
+        while s.taken.len() < m.instances.len() { s.taken.push(0) }
+        let known = m.instances_of(name)
+        let allowed = !m.options.only_constrained || m.constraints_of.contains(name) || m.goals.contains(name)
+        if known.len == 0 || !allowed {
+            let cs = Conflicts.one(g.var_, 0)
+            let more = s.goal_causes(m, g.q, g.why)
+            cs.add(more)
+            s.cs = move cs
+            s.refusal = if known.len == 0 { .Unknown } else { .NotExplicit }
+            return s.dead_goal()
+        }
+        let choices = s.package_choices(m, g)
+        return s.enter(g, move choices)
+    }
+    let decided = s.values[g.var_.to_u64()]
+    if decided != 0 {
+        // The same flag again, with other dependencies under it. Its value stands.
+        let on = decided == 2
+        if !s.apply_value(mut m, g, on) { return s.dead_goal() }
+        s.open_goals(m, g.q, if on { g.on } else { g.off })
+        return .Open
+    }
+    let first = if g.kind == .Flag { m.flags[g.detail.to_u64()].default_ } else { m.likes_stanza(s.places[g.q.to_u64()].name, g.detail) }
+    s.enter(g, [Choice { on: first }, Choice { on: !first }].to_vec())
+}
+
+fn Search.enter(mut s: Search, g: Goal, move choices: Vec<Choice>) -> Step {
+    let mark = s.mark()
+    s.frames.push(Frame { goal: g, choices, next: 0, done: false, mark, all: Conflicts.none(), before: Conflicts.none(), has_before: false })
+    .Try
+}
+
+/// A goal that fails before any choice is made counts as a backjump of its own.
+fn Search.dead_goal(mut s: Search) -> Step {
+    s.count_conflict()
+    s.log.failure(s.cs, s.refusal)
+    s.backjump()
+}
+
+/// Reports `s.cs` as a backjump.
+fn Search.backjump(mut s: Search) -> Step {
+    s.log.failure(s.cs, .Backjump)
+    if s.limited && s.backjumps >= s.max_backjumps { return .End { how: .Limit } }
+    s.backjumps += 1
+    .Failed
+}
+
+/// Remembers which variables were in conflict; goals that often are get settled earlier.
+fn Search.count_conflict(mut s: Search) {
+    let last = 0u32
+    for item in s.cs.items {
+        let v = (item >> 32).to_u32()
+        if v != last { s.counts[v.to_u64()] += 1 }
+        last = v
+    }
+}
+
+/// How long a goal can wait: 0 goes first.
+fn Search.patience(s: Search, g: Goal) -> u32 {
+    let open = s.values[g.var_.to_u64()] == 0
+    match g.kind {
+        .Package => {
+            let kind = s.paths[s.places[g.q.to_u64()].path.to_u64()].kind
+            if kind is .Setup | .Exe { 4 } else { 0 }
+        }
+        .Flag => if g.weak && open { 2 } else { 0 },
+        .Stanza => if g.weak && open { 1 } else { 0 },
+    }
+}
+
+/// The open goal to settle next: base if it is open, else the one most often in conflict so far,
+/// else the one that can wait least, else the latest added.
+fn Search.best_goal(mut s: Search, mut m: Model) -> u32 needs { std.sys.Fs } {
+    let base = m.t.find_text("base")
+    let only_base = false
+    let at = s.first_goal
+    while at != 0 {
+        let g = s.goals[at.to_u64()]
+        if g.kind == .Package && s.places[g.q.to_u64()].name == base { only_base = true }
+        at = g.next
+    }
+    let easy: Vec<u32> = []
+    if m.options.reorder_goals {
+        at = s.first_goal
+        while at != 0 {
+            let g = s.goals[at.to_u64()]
+            let is_base = g.kind == .Package && s.places[g.q.to_u64()].name == base
+            if (!only_base || is_base) && s.is_easy(mut m, g) { easy.push(at) }
+            at = g.next
+        }
+    }
+    let best = 0u32
+    let best_count = 0u32
+    let best_wait = 0u32
+    at = s.first_goal
+    while at != 0 {
+        let g = s.goals[at.to_u64()]
+        let here = at
+        at = g.next
+        if only_base && !(g.kind == .Package && s.places[g.q.to_u64()].name == base) { continue }
+        if !easy.is_empty() && !easy.contains(here) { continue }
+        let count = if m.options.count_conflicts { s.counts[g.var_.to_u64()] } else { 0 }
+        let wait = s.patience(g)
+        if best == 0 || count > best_count || count == best_count && wait < best_wait {
+            best = here
+            best_count = count
+            best_wait = wait
+        }
+    }
+    best
+}
+
+/// Whether at most one choice for a goal would pass the checks.
+fn Search.is_easy(mut s: Search, mut m: Model, g: Goal) -> bool needs { std.sys.Fs } {
+    if g.kind != .Package && s.values[g.var_.to_u64()] != 0 { return true }
+    if g.kind == .Package {
+        m.prepare(s.places[g.q.to_u64()].name)
+        while s.taken.len() < m.instances.len() { s.taken.push(0) }
+    }
+    let choices = if g.kind == .Package { s.package_choices(m, g) } else { [Choice { on: false }, Choice { on: true }].to_vec() }
+    let mark = s.mark()
+    let good: u64 = 0
+    for c in choices {
+        let ok = s.apply(mut m, g, c, choices)
+        s.undo(mark)
+        if ok { good += 1 }
+        if good > 1 { return false }
+    }
+    true
+}
+
+/// While explaining a failure, the goals of a known conflict come first.
+fn Search.focused_goal(s: Search) -> u32 {
+    let best = 0u32
+    let best_rank = 0u32
+    let at = s.first_goal
+    while at != 0 {
+        let v = s.goals[at.to_u64()].var_
+        let rank = if v.to_u64() < s.focus.first.len() && s.focus.first[v.to_u64()] { 0u32 } else if v == s.focus.then { 1u32 } else { 2u32 }
+        if best == 0 || rank < best_rank {
+            best = at
+            best_rank = rank
+        }
+        at = s.goals[at.to_u64()].next
+    }
+    best
+}
+
+/// The instances of a package, best first. Links to a goal that already uses an instance come
+/// before everything else, then versions its maintainers prefer.
+fn Search.package_choices(s: Search, m: Model, g: Goal) -> Vec<Choice> {
+    let name = s.places[g.q.to_u64()].name
+    let list = m.instances_of(name)
+    let out: Vec<Choice> = Vec.with_capacity(list.len.to_u64() + 2)
+    for i in list.from..list.from + list.len {
+        let user = s.taken[i.to_u64()]
+        if user != 0 { out.push(Choice { instance: i, link: s.places[user.to_u64()].path }) }
+    }
+    let linked = out.len()
+    for i in list.from..list.from + list.len { out.push(Choice { instance: i }) }
+    let taste = m.taste
+    if m.preferences.get_view(name) is .Some(p) {
+        taste = p.taste
+        if !p.ranges.is_empty() {
+            let kept: Vec<(u64, Choice)> = []
+            for c in out {
+                let bad: u64 = 0
+                for r in p.ranges { if !m.t.holds(r, m.instances[c.instance.to_u64()].version) { bad += 1 } }
+                kept.push((bad, c))
+            }
+            kept.sort_by({ (a: (u64, Choice), b: (u64, Choice)) -> Ordering =>
+                (a.1.link == 0).cmp(b.1.link == 0).then(a.0.cmp(b.0)).then(m.by_taste(taste, a.1.instance, b.1.instance))
+            })
+            return [k.1 for k in kept]
+        }
+    }
+    out.sort_by({ (a: Choice, b: Choice) -> Ordering => (a.link == 0).cmp(b.link == 0).then(m.by_taste(taste, a.instance, b.instance)) })
+    out
+}
+
+fn Model.by_taste(m: Model, taste: Taste, a: u32, b: u32) -> Ordering {
+    let x = m.instances[a.to_u64()]
+    let y = m.instances[b.to_u64()]
+    let newer = m.t.compare_versions(y.version, x.version)
+    let installed = (x.unit == 0).cmp(y.unit == 0)
+    match taste {
+        .Latest => newer.then(installed),
+        .Installed => installed.then(newer),
+        .Oldest => newer.reverse().then(installed),
+    }
+}
+
+// ---- Trying a choice ----
+
+fn Search.try_next(mut s: Search, mut m: Model) -> Step needs { std.sys.Fs } {
+    let top = s.frames.len() - 1
+    let g = s.frames[top].goal
+    let n = s.frames[top].next
+    if n == s.frames[top].choices.len() || s.frames[top].done { return s.give_up(m) }
+    let c = s.frames[top].choices[n]
+    s.frames[top].next = n + 1
+    if m.options.fine_grained && s.frames[top].has_before {
+        let blames = s.frames[top].before.blames(g.var_)
+        let news = Conflicts.none()
+        let skip = blames.is_empty()
+        if !skip && g.kind == .Package { skip = s.same_conflict(mut m, g.q, c.instance, blames, mut news) }
+        if skip {
+            s.frames[top].before.add(news)
+            let before = s.frames[top].before.clone()
+            s.frames[top].all.add(before)
+            s.log.skip(g, c, before.blames(g.var_))
+            s.cs = move before
+            s.count_conflict()
+            return .Try
+        }
+    }
+    s.log.enter(g, c)
+    let choices = std.mem.take(mut s.frames[top].choices)
+    let ok = s.apply(mut m, g, c, choices)
+    s.frames[top].choices = move choices
+    if ok {
+        s.frames[top].done = s.first_success_only
+        s.open_below(m, g, c)
+        ok = s.check_cycle(m.t, g.q)
+    }
+    if ok { return .Open }
+    s.count_conflict()
+    s.log.failure(s.cs, s.refusal)
+    .Failed
+}
+
+/// The choice just tried failed with `s.cs`. Goes on here, or further back if this goal had no
+/// part in it.
+fn Search.after_failure(mut s: Search) -> Step {
+    let top = s.frames.len() - 1
+    let mark = s.frames[top].mark
+    s.undo(mark)
+    if !s.cs.has(s.frames[top].goal.var_) {
+        s.frames.truncate(top)
+        return .Failed
+    }
+    let cs = std.mem.replace(mut s.cs, Conflicts.none())
+    s.frames[top].all.add(cs)
+    s.frames[top].before = move cs
+    s.frames[top].has_before = true
+    .Try
+}
+
+/// Every choice failed: the conflict is all of theirs together, and whatever made this a goal.
+fn Search.give_up(mut s: Search, m: Model) -> Step {
+    let top = s.frames.len() - 1
+    let g = s.frames[top].goal
+    let cs = if g.kind == .Package { s.goal_causes(m, g.q, g.why) } else { s.causes(m, g.why) }
+    cs.put(g.var_, 0)
+    s.cs = cs.clone()
+    s.count_conflict()
+    let all = std.mem.replace(mut s.frames[top].all, Conflicts.none())
+    cs.add(all)
+    s.cs = move cs
+    s.frames.truncate(top)
+    s.backjump()
+}
+
+/// Whether instance `i` is bound to run into the same conflicts as the one tried before it. Adds
+/// what else is then to blame.
+fn Search.same_conflict(mut s: Search, mut m: Model, q: u32, i: u32, blames: [u32], mut news: Conflicts) -> bool needs { std.sys.Fs } {
+    m.load(i)
+    let version = m.instances[i.to_u64()].version
+    let deps = m.infos[m.instances[i.to_u64()].info.to_u64()].deps
+    for b in blames {
+        match s.blames[b.to_u64()] {
+            .Other => return false,
+            .Needs { q: other } => {
+                let found = false
+                for k in deps.from..deps.from + deps.len {
+                    let d = m.deps[k.to_u64()]
+                    if d.kind == .Package && s.target(m, q, d) == other { found = true }
+                }
+                if !found { return false }
+            }
+            .Excludes { q: other, version: out } => {
+                let range = ANY
+                for k in deps.from..deps.from + deps.len {
+                    let d = m.deps[k.to_u64()]
+                    if d.kind == .Package && d.exact == 0 && s.target(m, q, d) == other { range = m.t.both(range, d.range) }
+                }
+                if m.t.holds(range, out) { return false }
+                let text = m.t.range_text(range)
+                let blame = s.blame(.ExcludedBy { q, text, range })
+                news.put(s.places[other.to_u64()].var_, blame)
+            }
+            .ExcludedBy { q: other, text, range } => {
+                if m.t.holds(range, version) { return false }
+                let blame = s.blame(.Excludes { q, version })
+                news.put(s.places[other.to_u64()].var_, blame)
+            }
+        }
+    }
+    true
+}
+
+/// Makes a choice and checks it against everything chosen before.
+fn Search.apply(mut s: Search, mut m: Model, g: Goal, c: Choice, all: [Choice]) -> bool needs { std.sys.Fs } {
+    if g.kind != .Package {
+        if !s.check_demands(m, g, c) { return false }
+        if g.kind == .Flag && !s.check_manual(m, g, c) { return false }
+        s.set_value(g.var_, c.on)
+        if !s.link_value(m, g, c.on) { return false }
+        return s.apply_value(mut m, g, c.on)
+    }
+    if !s.check_demands(m, g, c) { return false }
+    let user = s.taken[c.instance.to_u64()]
+    if c.link == 0 {
+        if user != 0 {
+            let cs = Conflicts.one(g.var_, 0)
+            cs.put(s.places[user.to_u64()].var_, 0)
+            return s.refuse(move cs, .SecondInstance)
+        }
+        s.taken[c.instance.to_u64()] = g.q
+        s.trail.push(.Used { instance: c.instance })
+    }
+    m.load(c.instance)
+    if !s.link_package(m, g.q, c) { return false }
+    let deps = m.infos[m.instances[c.instance.to_u64()].info.to_u64()].deps
+    match m.infos[m.instances[c.instance.to_u64()].info.to_u64()].defect {
+        .None => {}
+        .Shadowed => return s.refuse_var(g.var_, .Shadowed),
+        .Broken { unit } => return s.refuse_var(g.var_, .Broken { unit }),
+        .NewerSpec { version } => return s.refuse_var(g.var_, .NewerSpec { version }),
+    }
+    let parts_ok = s.check_parts(m, g.q, c.instance)
+    let parts_cs = s.cs.clone()
+    let parts_refusal = s.refusal
+    let own = s.ask(mut m, g.q, MAIN_LIB, Why { q: g.q }, 0, c.instance)
+    if !own {
+        // The choice itself is no news; say which requirement it goes against.
+        if s.refusal is .Clashing { a, b } { s.refusal = .Mismatch { with: a } }
+        return false
+    }
+    let new: Vec<u32> = []
+    s.active(m, g.q, deps, mut new)
+    if !s.require(mut m, g.q, new) { return false }
+    if !s.use_parts(m, g.q, new) { return false }
+    if !parts_ok { return s.refuse(move parts_cs, parts_refusal) }
+    s.save(g.q)
+    s.places[g.q.to_u64()].chosen = c.instance
+    s.places[g.q.to_u64()].link = c.link
+    if m.options.avoid_reinstalls && m.instances[c.instance.to_u64()].unit == 0 {
+        let version = m.instances[c.instance.to_u64()].version
+        for x in all {
+            let i = m.instances[x.instance.to_u64()]
+            if i.unit != 0 && i.version == version { return s.refuse_var(g.var_, .Reinstall) }
+        }
+    }
+    true
+}
+
+/// Adds what follows from deciding a flag or stanza.
+fn Search.apply_value(mut s: Search, mut m: Model, g: Goal, on: bool) -> bool {
+    let deps = m.infos[m.instances[s.places[g.q.to_u64()].chosen.to_u64()].info.to_u64()].deps
+    let new: Vec<u32> = []
+    s.newly_active(m, g.q, deps, g.var_, on, mut new)
+    s.require(mut m, g.q, new) && s.use_parts(m, g.q, new)
+}
+
+/// Opens the goals below a choice.
+fn Search.open_below(mut s: Search, m: Model, g: Goal, c: Choice) {
+    if g.kind != .Package { return s.open_goals(m, g.q, if c.on { g.on } else { g.off }) }
+    let info = m.instances[c.instance.to_u64()].info.to_u64()
+    let flags = m.infos[info].flags
+    for i in flags.from..flags.from + flags.len {
+        let v = s.flag_var(g.q, m.flags[i.to_u64()].name)
+        s.push_goal(Goal { kind: .Flag, q: g.q, var_: v, detail: i, on: List {}, off: List {}, why: Why { q: g.q }, weak: true, prev: 0, next: 0 })
+    }
+    s.open_goals(m, g.q, m.infos[info].deps)
+}

@@ -1,0 +1,591 @@
+// Compresses as zlib does at its usual level, byte for byte: the hash of a packed package is part of the ids of its
+// units. Port of deflate.c and trees.c (zlib 1.3.1, Jean-loup Gailly and Mark Adler, zlib licence).
+namespace fhc.cabal.deflate
+
+/// How far back a text may be repeated from, and half the size of the window.
+const REACH: u64 = 32768
+const MASK: u64 = 32767
+/// The longest repeat, and what must be known of the text to look for one: two more bytes start the next.
+const LONGEST: u64 = 258
+const LEAST_AHEAD: u64 = 262
+/// The farthest repeat that is looked for.
+const FARTHEST: u64 = 32506
+/// Letters and repeats in one block.
+const BLOCK: u64 = 16383
+
+/// How hard level 6 tries: with a repeat of `GOOD` bytes at hand it looks at fewer places, with one of `LAZY` at none,
+/// and it takes one of `NICE` at once.
+const GOOD: u64 = 8
+const LAZY: u64 = 16
+const NICE: u64 = 128
+const TRIES: u64 = 128
+/// Three bytes that far back cost more than they save.
+const TOO_FAR: u64 = 4096
+
+/// Codes for letters, for the end of a block (256) and for lengths; for distances; and for the lengths of codes.
+const LETTER_CODES: u64 = 286
+const DISTANCE_CODES: u64 = 30
+const LENGTH_CODES: u64 = 19
+const END: u64 = 256
+const LONGEST_CODE: u64 = 15
+
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const CODE_EXTRA: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7]
+/// The order in which a block says how long the codes for the lengths of codes are.
+const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// A code for each symbol: its bits, the first one lowest, and how many they are.
+struct Codes { bits: Vec<u32>, sizes: Vec<u32>, last: u64 }
+
+/// Which length and distance codes there are, and what each begins with.
+struct Tables {
+    length_code: Vec<u8>, length_base: Vec<u32>,
+    distance_code: Vec<u8>, distance_base: Vec<u32>,
+    /// The codes that need no description.
+    letters: Codes, distances: Codes,
+}
+
+/// A gzip file in the making. The text comes in pieces, and where they end can matter: it decides when the window moves.
+pub struct Gzip {
+    tables: Tables
+    window: std.bytes.Bytes
+    /// The last place with each hash, and the one before each place. 0 is none.
+    heads: Vec<u16>
+    before: Vec<u16>
+    at: u64 = 0
+    ahead: u64 = 0
+    /// Where the block began. It's negative if that has left the window.
+    block: i64 = 0
+    /// The repeat found for the last place.
+    length: u64 = 2
+    start: u64 = 0
+    /// Whether the letter before this place is still to be written.
+    waiting: bool = false
+    /// The block's letters and repeats: a distance or 0 in the upper bits, a letter or a length less 3 in the lower 8.
+    symbols: Vec<u32>
+    letters: Vec<u32>
+    distances: Vec<u32>
+    out: std.bytes.Bytes
+    held: u64 = 0
+    count: u64 = 0
+    check: u32 = 0xffff_ffffu32
+    total: u64 = 0
+}
+
+pub fn Gzip.new() -> Gzip {
+    let out = std.bytes.Bytes.new()
+    // No name, no time, made on Unix.
+    out.push_bytes([0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8])
+    let g = Gzip {
+        tables: tables(), window: std.bytes.Bytes.zeroed(2 * REACH + 8), heads: Vec.filled(REACH, 0u16), before: Vec.filled(REACH, 0u16),
+        symbols: Vec.with_capacity(BLOCK), letters: Vec.filled(LETTER_CODES, 0u32), distances: Vec.filled(DISTANCE_CODES, 0u32), out: move out,
+    }
+    g.letters[END] = 1
+    g
+}
+
+/// Adds a piece of the text.
+pub fn Gzip.push(mut g: Gzip, piece: [u8]) {
+    if piece.is_empty() { return }
+    g.check = crc(g.check, piece)
+    g.total += piece.len()
+    g.compress(piece, false)
+}
+
+/// The whole file.
+pub fn Gzip.finish(move g: Gzip) -> Vec<u8> {
+    g.compress([], true)
+    g.out.push_u32_le(g.check ^ 0xffff_ffffu32)
+    g.out.push_u32_le((g.total & 0xffff_ffff).to_u32())
+    (move g.out).into_vec()
+}
+
+fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Looks for repeats, always one place further than what it writes: a longer one may begin there.
+fn Gzip.compress(mut g: Gzip, piece: [u8], last: bool) {
+    let taken: u64 = 0
+    loop {
+        if g.ahead < LEAST_AHEAD {
+            taken = g.fill(piece, taken)
+            if g.ahead < LEAST_AHEAD && !last { return }
+            if g.ahead == 0 { break }
+        }
+        let head = if g.ahead >= 3 { g.insert(g.at) } else { 0u64 }
+        let previous = g.length
+        let previous_start = g.start
+        g.length = 2
+        if head != 0 && previous < LAZY && g.at - head <= FARTHEST {
+            let (length, start) = longest(g.window.view_of(), g.before, g.at, g.ahead, head, previous)
+            g.length = length
+            if start != 0 { g.start = start }
+            if length == 3 && g.at - g.start > TOO_FAR { g.length = 2 }
+        }
+        if previous >= 3 && g.length <= previous {
+            let last_insert = g.at + g.ahead - 3
+            g.note_repeat(g.at - 1 - previous_start, previous - 3)
+            g.ahead -= previous - 1
+            for _ in 0..previous - 2 {
+                g.at += 1
+                if g.at <= last_insert { let _ = g.insert(g.at) }
+            }
+            g.waiting = false
+            g.length = 2
+            g.at += 1
+            if g.symbols.len() == BLOCK { g.end_block(false) }
+        } else {
+            if g.waiting {
+                g.note_letter(g.window.byte(g.at - 1))
+                if g.symbols.len() == BLOCK { g.end_block(false) }
+            }
+            g.waiting = true
+            g.at += 1
+            g.ahead -= 1
+        }
+    }
+    if g.waiting {
+        g.note_letter(g.window.byte(g.at - 1))
+        g.waiting = false
+    }
+    g.end_block(true)
+}
+
+/// Fills the window. Says how much of the piece has been taken.
+fn Gzip.fill(mut g: Gzip, piece: [u8], from: u64) -> u64 {
+    let taken = from
+    loop {
+        let room = 2 * REACH - g.ahead - g.at
+        if g.at >= REACH + FARTHEST {
+            g.window.copy_within(0, REACH, REACH - room)
+            g.start = if g.start >= REACH { g.start - REACH } else { 0 }
+            g.at -= REACH
+            g.block -= REACH.to_i64()
+            move_back(mut g.heads)
+            move_back(mut g.before)
+            room += REACH
+        }
+        if taken == piece.len() { break }
+        let n = smaller(room, piece.len() - taken)
+        g.window.copy_from_slice(g.at + g.ahead, piece, taken, n)
+        taken += n
+        g.ahead += n
+        if g.ahead >= LEAST_AHEAD { break }
+        continue()
+    }
+    taken
+}
+
+fn move_back(mut places: Vec<u16>) {
+    for i in 0..places.len() {
+        let p = places[i]
+        places[i] = if p >= 32768u16 { p - 32768u16 } else { 0 }
+    }
+}
+
+/// Notes the three bytes at a place and gives the last place whose bytes have the same hash.
+fn Gzip.insert(mut g: Gzip, at: u64) -> u64 {
+    let w = std.bytes.load_u32_le(g.window.view_of(), at)
+    let hash = (((w & 0x1fu32) << 10) ^ ((w >> 3) & 0x1fe0u32) ^ ((w >> 16) & 0xffu32)).to_u64()
+    let head = g.heads[hash]
+    g.before[at & MASK] = head
+    g.heads[hash] = at.to_u16()
+    head.to_u64()
+}
+
+/// The longest repeat of what is at `at` that is longer than `previous`, looking from `head` backwards, and where it
+/// begins. 0 if there is none.
+fn longest(window: [u8], before: Vec<u16>, at: u64, ahead: u64, head: u64, previous: u64) -> (u64, u64) {
+    if previous >= ahead { return (ahead, 0) }
+    let tries = if previous >= GOOD { TRIES / 4 } else { TRIES }
+    let limit = if at > FARTHEST { at - FARTHEST } else { 0 }
+    let nice = smaller(NICE, ahead)
+    let most = smaller(LONGEST, ahead)
+    let best = previous
+    let start: u64 = 0
+    let ending = std.bytes.load_u16_le(window, at + best - 1)
+    let place = head
+    loop {
+        if std.bytes.load_u16_le(window, place + best - 1) == ending {
+            let n: u64 = 0
+            while n < most {
+                let differ = std.bytes.load_u64_le(window, at + n) ^ std.bytes.load_u64_le(window, place + n)
+                if differ != 0 {
+                    n += differ.trailing_zeros() / 8
+                    break
+                }
+                n += 8
+            }
+            if n > most { n = most }
+            if n > best {
+                start = place
+                best = n
+                if n >= nice { break }
+                ending = std.bytes.load_u16_le(window, at + best - 1)
+            }
+        }
+        place = before[place & MASK].to_u64()
+        if place <= limit { break }
+        tries -= 1
+        if tries == 0 { break }
+        continue()
+    }
+    (best, start)
+}
+
+fn Gzip.note_letter(mut g: Gzip, letter: u8) {
+    g.symbols.push(letter.to_u32())
+    g.letters[letter.to_u64()] += 1
+}
+
+fn Gzip.note_repeat(mut g: Gzip, distance: u64, length: u64) {
+    g.symbols.push(((distance << 8) | length).to_u32())
+    g.letters[g.tables.length_code[length].to_u64() + 257] += 1
+    g.distances[g.tables.code_of_distance(distance - 1)] += 1
+}
+
+fn Tables.code_of_distance(t: Tables, distance: u64) -> u64 {
+    (if distance < 256 { t.distance_code[distance] } else { t.distance_code[256 + (distance >> 7)] }).to_u64()
+}
+
+// ---- Codes ----
+
+/// The bits a block takes with codes of its own and with the fixed ones.
+struct Sizes { own: i64, fixed: i64 }
+
+fn tables() -> Tables {
+    let length_code: Vec<u8> = []
+    let length_base: Vec<u32> = []
+    for code in 0..28u64 {
+        length_base.push(length_code.len().to_u32())
+        for _ in 0..(1u64 << LENGTH_EXTRA[code].to_u64()) { length_code.push(code.to_u8()) }
+    }
+    // The greatest length has a code without extra bits.
+    length_code[255] = 28
+    length_base.push(0)
+    let distance_code: Vec<u8> = []
+    let distance_base: Vec<u32> = []
+    for code in 0..16u64 {
+        distance_base.push(distance_code.len().to_u32())
+        for _ in 0..(1u64 << DISTANCE_EXTRA[code].to_u64()) { distance_code.push(code.to_u8()) }
+    }
+    // From here on in steps of 128. The first two are never asked for.
+    distance_code.push(0)
+    distance_code.push(0)
+    for code in 16..DISTANCE_CODES {
+        distance_base.push(((distance_code.len() - 256) << 7).to_u32())
+        for _ in 0..(1u64 << (DISTANCE_EXTRA[code].to_u64() - 7)) { distance_code.push(code.to_u8()) }
+    }
+    let sizes: Vec<u32> = []
+    for n in 0..288u64 { sizes.push(if n <= 143 { 8 } else if n <= 255 { 9 } else if n <= 279 { 7 } else { 8 }) }
+    let letters = Codes { bits: [], sizes: move sizes, last: 287 }
+    letters.number()
+    let distances = Codes { bits: [], sizes: Vec.filled(DISTANCE_CODES, 5u32), last: DISTANCE_CODES - 1 }
+    for n in 0..DISTANCE_CODES { distances.bits.push(reversed(n, 5)) }
+    Tables { length_code: move length_code, length_base: move length_base, distance_code: move distance_code, distance_base: move distance_base, letters: move letters, distances: move distances }
+}
+
+fn reversed(code: u64, size: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..size { if (code >> i) & 1 == 1 { out |= 1u32 << (size - 1 - i).to_u32() } }
+    out
+}
+
+/// Gives the codes their bits: shorter ones first, codes of the same size in the order of their symbols.
+fn Codes.number(mut c: Codes) {
+    let counts: [u64; 16] = [0; 16]
+    for n in 0..c.last + 1 { counts[c.sizes[n].to_u64()] += 1 }
+    counts[0] = 0
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for size in 1..16u64 {
+        code = (code + counts[size - 1]) << 1
+        next[size] = code
+    }
+    c.bits = Vec.filled(c.sizes.len(), 0u32)
+    for n in 0..c.last + 1 {
+        let size = c.sizes[n].to_u64()
+        if size == 0 { continue }
+        c.bits[n] = reversed(next[size], size)
+        next[size] += 1
+    }
+}
+
+/// A heap of symbols, the rarest on top. Of two that are as rare, the one with the lower tree is on top.
+struct Heap { places: Vec<u64>, size: u64, counts: Vec<u32>, depths: Vec<u32> }
+
+fn Heap.above(h: Heap, a: u64, b: u64) -> bool { h.counts[a] < h.counts[b] || h.counts[a] == h.counts[b] && h.depths[a] <= h.depths[b] }
+
+fn Heap.sink(mut h: Heap, from: u64) {
+    let place = from
+    let symbol = h.places[place]
+    let below = place * 2
+    while below <= h.size {
+        if below < h.size && h.above(h.places[below + 1], h.places[below]) { below += 1 }
+        if h.above(symbol, h.places[below]) { break }
+        h.places[place] = h.places[below]
+        place = below
+        below *= 2
+    }
+    h.places[place] = symbol
+}
+
+/// The best codes of at most `most` bits for symbols that occur `counts` times. Symbols from `extra_from` on have extra
+/// bits, which count. `fixed` are the sizes of the fixed codes, if there are any.
+fn best_codes(counts: Vec<u32>, extra: [u8], extra_from: u64, fixed: Vec<u32>, most: u64, mut total: Sizes) -> Codes {
+    let n = counts.len()
+    let h = Heap { places: Vec.filled(n + 2, 0u64), size: 0, counts: counts.clone(), depths: Vec.filled(2 * n + 1, 0u32) }
+    h.counts.append_move(Vec.filled(n + 1, 0u32))
+    let last: Option<u64> = .None
+    for s in 0..n {
+        if h.counts[s] == 0 { continue }
+        h.size += 1
+        h.places[h.size] = s
+        last = .Some(s)
+    }
+    // There must be two codes at least.
+    while h.size < 2 {
+        let s: u64 = if last is .Some(x) { if x < 2 { x + 1 } else { 0 } } else { 0 }
+        if s != 0 || last.is_none() { last = .Some(s) }
+        h.size += 1
+        h.places[h.size] = s
+        h.counts[s] = 1
+        total.own -= 1
+        if !fixed.is_empty() { total.fixed -= fixed[s].to_i64() }
+    }
+    let last = last ?? 0
+    for i in 0..h.size / 2 { h.sink(h.size / 2 - i) }
+    // Joins the two rarest until one is left. `order` has them in the order in which they were taken.
+    let parent = Vec.filled(2 * n + 1, 0u64)
+    let order: Vec<u64> = []
+    let node = n
+    while h.size >= 2 {
+        let a = h.places[1]
+        h.places[1] = h.places[h.size]
+        h.size -= 1
+        h.sink(1)
+        let b = h.places[1]
+        order.push(a)
+        order.push(b)
+        h.counts[node] = h.counts[a] + h.counts[b]
+        h.depths[node] = (if h.depths[a] >= h.depths[b] { h.depths[a] } else { h.depths[b] }) + 1
+        parent[a] = node
+        parent[b] = node
+        h.places[1] = node
+        h.sink(1)
+        node += 1
+    }
+    order.push(h.places[1])
+    // The sizes, from the root on.
+    let sizes = Vec.filled(2 * n + 1, 0u64)
+    let of_size: [u64; 17] = [0; 17]
+    let too_long: i64 = 0
+    order.reverse()
+    for i in 1..order.len() {
+        let s = order[i]
+        let size = sizes[parent[s]] + 1
+        if size > most {
+            size = most
+            too_long += 1
+        }
+        sizes[s] = size
+        if s >= n { continue }
+        of_size[size] += 1
+        let more = if s >= extra_from { extra[s - extra_from].to_u64() } else { 0 }
+        let times = h.counts[s].to_u64()
+        total.own += (times * (size + more)).to_i64()
+        if !fixed.is_empty() { total.fixed += (times * (fixed[s].to_u64() + more)).to_i64() }
+    }
+    if too_long > 0 {
+        while too_long > 0 {
+            let size = most - 1
+            while of_size[size] == 0 { size -= 1 }
+            of_size[size] -= 1
+            of_size[size + 1] += 2
+            of_size[most] -= 1
+            too_long -= 2
+        }
+        // The rarest symbols get the longest codes.
+        let at = order.len()
+        for down in 0..most {
+            let size = most - down
+            let left = of_size[size]
+            while left > 0 {
+                at -= 1
+                let s = order[at]
+                if s >= n { continue }
+                if sizes[s] != size {
+                    total.own += (size.to_i64() - sizes[s].to_i64()) * h.counts[s].to_i64()
+                    sizes[s] = size
+                }
+                left -= 1
+            }
+        }
+    }
+    let codes = Codes { bits: [], sizes: [sizes[s].to_u32() for s in 0..n], last }
+    codes.number()
+    codes
+}
+
+// ---- Blocks ----
+
+/// How the sizes of a list of codes are written: a size or 16 (the last one again), 17 or 18 (0 several times), and the
+/// extra number with its bits.
+struct Told { code: u64, extra: u64, bits: u64 }
+
+fn told(c: Codes, mut out: Vec<Told>) {
+    let previous: u64 = 99
+    let next = c.sizes[0].to_u64()
+    let count: u64 = 0
+    let (most, least) = if next == 0 { (138u64, 3u64) } else { (7u64, 4u64) }
+    for n in 0..c.last + 1 {
+        let size = next
+        next = if n == c.last { 99 } else { c.sizes[n + 1].to_u64() }
+        count += 1
+        if count < most && size == next { continue }
+        if count < least { for _ in 0..count { out.push(Told { code: size, extra: 0, bits: 0 }) } } else if size != 0 {
+            if size != previous {
+                out.push(Told { code: size, extra: 0, bits: 0 })
+                count -= 1
+            }
+            out.push(Told { code: 16, extra: count - 3, bits: 2 })
+        } else if count <= 10 { out.push(Told { code: 17, extra: count - 3, bits: 3 }) } else { out.push(Told { code: 18, extra: count - 11, bits: 7 }) }
+        count = 0
+        previous = size
+        if next == 0 {
+            most = 138
+            least = 3
+        } else if size == next {
+            most = 6
+            least = 3
+        } else {
+            most = 7
+            least = 4
+        }
+    }
+}
+
+/// Writes the block in the shortest way: as it is, with the fixed codes, or with codes of its own.
+fn Gzip.end_block(mut g: Gzip, last: bool) {
+    let total = Sizes { own: 0, fixed: 0 }
+    let letters = best_codes(g.letters, LENGTH_EXTRA, 257, g.tables.letters.sizes, LONGEST_CODE, mut total)
+    let distances = best_codes(g.distances, DISTANCE_EXTRA, 0, g.tables.distances.sizes, LONGEST_CODE, mut total)
+    let sizes: Vec<Told> = []
+    told(letters, mut sizes)
+    told(distances, mut sizes)
+    let counts = Vec.filled(LENGTH_CODES, 0u32)
+    for t in sizes { counts[t.code] += 1 }
+    let codes = best_codes(counts, CODE_EXTRA, 0, [], 7, mut total)
+    let named = LENGTH_CODES
+    while named > 4 && codes.sizes[CODE_ORDER[named - 1].to_u64()] == 0 { named -= 1 }
+    total.own += (3 * named + 14).to_i64()
+    let own = (total.own + 10) >> 3
+    let fixed = (total.fixed + 10) >> 3
+    if fixed <= own { own = fixed }
+    let length = g.at.to_i64() - g.block
+    let end: u64 = if last { 1 } else { 0 }
+    if length + 4 <= own && g.block >= 0 {
+        g.put(end, 3)
+        g.fill_byte()
+        let length = length.to_u64()
+        g.out.push_u16_le(length.to_u16())
+        g.out.push_u16_le((length ^ 0xffff).to_u16())
+        let from = g.block.to_u64()
+        g.out.push_bytes(g.window.view_range(from, from + length))
+    } else if fixed == own {
+        g.put(2 + end, 3)
+        g.put_symbols(.None)
+    } else {
+        g.put(4 + end, 3)
+        g.put(letters.last - 256, 5)
+        g.put(distances.last, 5)
+        g.put(named - 4, 4)
+        for i in 0..named { g.put(codes.sizes[CODE_ORDER[i].to_u64()].to_u64(), 3) }
+        for t in sizes {
+            g.put(codes.bits[t.code].to_u64(), codes.sizes[t.code].to_u64())
+            if t.bits > 0 { g.put(t.extra, t.bits) }
+        }
+        g.put_symbols(.Some((letters, distances)))
+    }
+    g.symbols.clear()
+    for i in 0..LETTER_CODES { g.letters[i] = 0 }
+    for i in 0..DISTANCE_CODES { g.distances[i] = 0 }
+    g.letters[END] = 1
+    g.block = g.at.to_i64()
+    if last { g.fill_byte() }
+}
+
+/// Writes up to 32 bits.
+fn Gzip.put(mut g: Gzip, bits: u64, count: u64) {
+    g.held |= bits << g.count
+    g.count += count
+    if g.count >= 32 {
+        g.out.push_u32_le((g.held & 0xffff_ffff).to_u32())
+        g.held >>= 32
+        g.count -= 32
+    }
+}
+
+fn Gzip.fill_byte(mut g: Gzip) {
+    while g.count > 0 {
+        g.out.push_byte((g.held & 0xff).to_u8())
+        g.held >>= 8
+        g.count = if g.count > 8 { g.count - 8 } else { 0 }
+    }
+}
+
+/// Writes the block's symbols and its end, with codes of its own or the fixed ones.
+fn Gzip.put_symbols(mut g: Gzip, own: Option<(Codes, Codes)>) {
+    let letters = if own is .Some(o) { o.0.clone() } else { g.tables.letters.clone() }
+    let distances = if own is .Some(o) { o.1.clone() } else { g.tables.distances.clone() }
+    for i in 0..g.symbols.len() {
+        let s = g.symbols[i].to_u64()
+        let distance = s >> 8
+        let low = s & 0xff
+        if distance == 0 {
+            g.put(letters.bits[low].to_u64(), letters.sizes[low].to_u64())
+            continue
+        }
+        let code = g.tables.length_code[low].to_u64()
+        let size = letters.sizes[code + 257].to_u64()
+        let extra = LENGTH_EXTRA[code].to_u64()
+        let rest = if extra == 0 { 0 } else { low - g.tables.length_base[code].to_u64() }
+        g.put(letters.bits[code + 257].to_u64() | (rest << size), size + extra)
+        let code = g.tables.code_of_distance(distance - 1)
+        let size = distances.sizes[code].to_u64()
+        let extra = DISTANCE_EXTRA[code].to_u64()
+        g.put(distances.bits[code].to_u64() | ((distance - 1 - g.tables.distance_base[code].to_u64()) << size), size + extra)
+    }
+    g.put(letters.bits[END].to_u64(), letters.sizes[END].to_u64())
+}
+
+// ---- The checksum ----
+
+/// What each byte does to a CRC-32, alone and with up to 7 bytes after it.
+const CRC: [[u32; 256]; 8] = crc_tables()
+
+fn crc_tables() -> [[u32; 256]; 8] {
+    let t: [[u32; 256]; 8] = [[0; 256]; 8]
+    for n in 0..256u64 {
+        let c = n.to_u32()
+        for _ in 0..8u64 { c = if c & 1u32 != 0 { (c >> 1) ^ 0xedb8_8320u32 } else { c >> 1 } }
+        t[0][n] = c
+    }
+    for k in 1..8u64 { for n in 0..256u64 { t[k][n] = (t[k - 1][n] >> 8) ^ t[0][(t[k - 1][n] & 0xffu32).to_u64()] } }
+    t
+}
+
+fn crc(from: u32, piece: [u8]) -> u32 {
+    let c = from.to_u64()
+    let i: u64 = 0
+    while i + 8 <= piece.len() {
+        let w = std.bytes.load_u64_le(piece, i) ^ c
+        c = (CRC[7][w & 0xff] ^ CRC[6][(w >> 8) & 0xff] ^ CRC[5][(w >> 16) & 0xff] ^ CRC[4][(w >> 24) & 0xff] ^ CRC[3][(w >> 32) & 0xff] ^ CRC[2][(w >> 40) & 0xff] ^ CRC[1][(w >> 48) & 0xff] ^ CRC[0][w >> 56]).to_u64()
+        i += 8
+    }
+    while i < piece.len() {
+        c = (CRC[0][(c ^ piece[i].to_u64()) & 0xff]).to_u64() ^ (c >> 8)
+        i += 1
+    }
+    c.to_u32()
+}

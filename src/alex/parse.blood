@@ -1,0 +1,302 @@
+/// Parses a lexer specification.
+///
+/// Ported from Parser.y and ParseMonad.hs, with the automaton that happy made for it. Macros are
+/// replaced while parsing.
+namespace fhc.alex
+
+/// The value of a symbol on the parser's stack. Which fields count depends on the symbol.
+@derive(Copy)
+struct Value {
+    /// Where its first token stands, or its code
+    line: u32 = 0
+    col: u32 = 0
+    text: Span = Span {}
+    n: i64 = 0
+    m: i64 = 0
+    exp: u32 = 0
+    set: CharSet = EMPTY_SET
+    /// Whether an optional thing is there
+    some: bool = false
+    after: RightContext = .Nothing
+}
+
+struct Parser {
+    version: Version
+    scanner: Scanner
+    spec: Spec
+    /// Macros by name: indexes into `sets`, and expressions
+    set_macros: Map<Vec<u8>, u64>
+    exp_macros: Map<Vec<u8>, u32>
+    sets: Vec<CharSet>
+}
+
+/// The place of the set `.` in `Parser.sets`
+const DOT: u64 = 2
+
+// What a repetition does with an expression.
+const R_STAR: u32 = 1
+const R_PLUS: u32 = 2
+const R_QUES: u32 = 3
+const R_EXACTLY: u32 = 4
+const R_AT_LEAST: u32 = 5
+const R_BETWEEN: u32 = 6
+
+/// Parses `src`. If the file goes on with a byte that isn't UTF-8, `bad` is the exception for that.
+pub fn parse(version: Version, src: [u8], move bad: Vec<u8>) -> Spec fails { Fault, fhc.haskell.Raised } {
+    let old = version == .V3_2_7
+    let auto = if old {
+        fhc.haskell.Automaton.new(OLD_ROWS, OLD_CELLS, OLD_DEFAULTS, OLD_END)
+    } else {
+        fhc.haskell.Automaton.new(NEW_ROWS, NEW_CELLS, NEW_DEFAULTS, NEW_END)
+    }
+    let first_token = if old { OLD_FIRST_TOKEN } else { NEW_FIRST_TOKEN }
+    let p = Parser {
+        version
+        scanner: Scanner { numbers: old, bad: move bad }
+        spec: Spec { header: .None, directives: [], name: Span {}, rules: [], footer: .None, starts: [], exps: Exps.new(), sets: Sets.new(), warnings: [] }
+        set_macros: Map.new()
+        exp_macros: Map.new()
+        sets: []
+    }
+    p.define_set(std.bytes.of_str("white"), p.spec.sets.of_ascii(" \t\n\u{b}\u{c}\r"))
+    p.define_set(std.bytes.of_str("printable"), p.spec.sets.span(32, LAST_CHAR.to_i64()))
+    p.define_set(std.bytes.of_str("."), p.spec.sets.any_but_newline())
+    let states: Vec<u32> = [0]
+    let values: Vec<Value> = []
+    let token = p.scanner.next(src)?
+    while true {
+        match auto.action(states[states.len() - 1], first_token + token.kind.to_u64()) {
+            .Error => fail p.scanner.fault(std.bytes.of_str("parse error"))
+            .Accept => break
+            .Shift { state } => {
+                states.push(state)
+                values.push(Value { line: token.line, col: token.col, text: token.text, n: token.n })
+                token = p.scanner.next(src)?
+            }
+            .Reduce { rule } => {
+                let r = rule.to_u64() * 2
+                let symbol = if old { OLD_RULES[r] } else { NEW_RULES[r] }
+                let len = (if old { OLD_RULES[r + 1] } else { NEW_RULES[r + 1] }).to_u64()
+                let base = values.len() - len
+                let value = p.reduce(src, if old { renumbered(rule) } else { rule }, values.view_of()[base..values.len()])?
+                values.truncate(base)
+                values.push(value)
+                states.truncate(states.len() - len)
+                let .Shift { state } = auto.action(states[states.len() - 1], symbol.to_u64()) else { break }
+                states.push(state)
+            }
+        }
+    }
+    p.spec
+}
+
+priv fn Parser.define_set(mut p: Parser, move name: Vec<u8>, set: CharSet) {
+    p.sets.push(set)
+    p.set_macros.insert(name, p.sets.len() - 1)
+}
+
+/// The set of the macro `name`, used at `at`.
+priv fn Parser.set_named(p: Parser, name: [u8], at: Value) -> CharSet fails { Fault } {
+    if p.set_macros.get_view(name.to_vec()) is .Some(i) { return p.sets[i] }
+    let text: Vec<u8> = []
+    text.push_str("unknown set macro: $$")
+    text.push_bytes(name)
+    fail Fault { line: at.line, col: at.col, text }
+}
+
+/// The number since 3.2.7.1 of a rule from the grammar before. Those that went are 101 to 106.
+priv fn renumbered(rule: u32) -> u32 { if rule < 49 { rule } else if rule > 54 { rule - 1 } else { rule + 52 } }
+
+/// The value of the left side of rule `rule`, given the values of its right side.
+priv fn Parser.reduce(mut p: Parser, src: [u8], rule: u32, v: [Value]) -> Value fails { Fault, fhc.haskell.Raised } {
+    match rule {
+        // alex: maybe_code directives macdefs scanner maybe_code
+        1 => {
+            if v[0].some { p.spec.header = .Some(Code { line: v[0].line, text: v[0].text }) }
+            if v[4].some { p.spec.footer = .Some(Code { line: v[4].line, text: v[4].text }) }
+        }
+        // maybe_code: CODE
+        2 => return Value { some: true, ..v[0] }
+        // directive: WRAPPER STRING | ENCODING encoding | ACTIONTYPE STRING | TOKENTYPE STRING | TYPECLASS STRING
+        6 => p.spec.directives.push(.Wrapper { name: v[1].text })
+        7 => p.spec.directives.push(.Encoding { encoding: if v[1].n == 0 { .Latin1 } else { .Utf8 } })
+        8 => p.spec.directives.push(.Action { code: v[1].text })
+        9 => p.spec.directives.push(.Token { code: v[1].text })
+        10 => p.spec.directives.push(.TypeClass { code: v[1].text })
+        // encoding: STRING
+        11 => return Value { n: p.encoding(v[0].text.of(src))? }
+        // macdef: SMAC_DEF set | RMAC_DEF rexp
+        14 => p.define_set(v[0].text.of(src).to_vec(), v[1].set)
+        15 => p.exp_macros.insert(v[0].text.of(src).to_vec(), v[1].exp)
+        // scanner: BIND tokendefs
+        16 => p.spec.name = v[0].text
+        // tokendef: startcodes rule | startcodes '{' rules '}' | rule
+        19 => p.restrict(1, v[0])
+        20 => p.restrict(v[2].n.to_u64(), v[0])
+        21 => {
+            let trivial = p.spec.exps.nodes[v[0].exp.to_u64()] is .Eps
+            if !trivial && p.spec.exps.nullable[v[0].exp.to_u64()] {
+                p.spec.warnings.push(Warning { line: v[0].line, col: v[0].col, exp: v[0].exp })
+            }
+        }
+        // rule: context rhs
+        22 => {
+            p.spec.rules.push(Rule {
+                starts: List {}
+                before: if v[0].some { .Some(v[0].set) } else { .None }
+                exp: v[0].exp
+                after: v[0].after
+                code: if v[1].some { .Some(v[1].text) } else { .None }
+            })
+            return Value { exp: v[0].exp, ..v[1] }
+        }
+        // rules: rule rules | ; and the same for start codes
+        23 => return Value { n: v[1].n + 1 }
+        // startcodes: '<' startcodes0 '>'
+        25 => return v[1]
+        // startcodes0: startcode ',' startcodes0 | startcode
+        26 => return Value { n: v[2].n + 1 }
+        27 => return Value { n: 1 }
+        // startcode: ZERO | ID
+        28 | 29 => p.spec.starts.push(StartCode { name: v[0].text, number: 0 })
+        // rhs: CODE | ';'
+        30 => return Value { some: true, ..v[0] }
+        31 => return v[0]
+        // context: left_ctx rexp right_ctx | rexp right_ctx
+        32 => return Value { some: true, set: v[0].set, exp: v[1].exp, after: v[2].after }
+        33 => return Value { exp: v[0].exp, after: v[1].after }
+        // left_ctx: '^' | set '^'
+        34 => return Value { set: p.spec.sets.singleton('\n') }
+        35 => return v[0]
+        // right_ctx: '$' | '/' rexp | '/' CODE |
+        36 => {
+            let newline = p.spec.sets.singleton('\n')
+            return Value { after: .Exp { exp: p.spec.exps.add(.Ch { set: newline }) } }
+        }
+        37 => return Value { after: .Exp { exp: v[1].exp } }
+        38 => return Value { after: .Code { text: v[1].text } }
+        // rexp: alt '|' rexp | alt
+        40 => return Value { exp: p.spec.exps.add(.Alt { left: v[0].exp, right: v[2].exp }) }
+        // alt: alt term | term
+        42 => return Value { exp: p.spec.exps.add(.Seq { left: v[0].exp, right: v[1].exp }) }
+        // term: rexp0 rep | rexp0
+        44 => return Value { exp: p.repeat(v[0].exp, v[1]) }
+        41 | 43 | 45 => return v[0]
+        // rep: '*' | '+' | '?' | begin_mult '{' mult '}'
+        46 => return Value { exp: R_STAR }
+        47 => return Value { exp: R_PLUS }
+        48 => return Value { exp: R_QUES }
+        49 => return v[2]
+        // begin_mult:
+        50 => p.scanner.mode = .Count
+        // mult: NUM | NUM ',' | NUM ',' NUM
+        51 => return Value { exp: R_EXACTLY, n: v[0].n }
+        52 => return Value { exp: R_AT_LEAST, n: v[0].n }
+        53 => return Value { exp: R_BETWEEN, n: v[0].n, m: v[2].n }
+        // rep: '{' CHAR '}' | '{' CHAR ',' '}' | '{' CHAR ',' CHAR '}' | the same with NUM
+        101 => return Value { exp: R_EXACTLY, n: v[1].n - '0' }
+        102 => return Value { exp: R_AT_LEAST, n: v[1].n - '0' }
+        103 => {
+            let last = p.spec.sets.singleton(v[3].n)
+            p.spec.sets.usable(last)?
+            return Value { exp: R_BETWEEN, n: v[1].n - '0', m: v[3].n - '0' }
+        }
+        104 => return Value { exp: R_EXACTLY, n: v[1].n }
+        105 => return Value { exp: R_AT_LEAST, n: v[1].n }
+        106 => return Value { exp: R_BETWEEN, n: v[1].n, m: v[3].n }
+        // rexp0: '(' ')' | STRING | RMAC | set | '(' rexp ')'
+        54 => return Value { exp: p.spec.exps.add(.Eps) }
+        55 => return Value { exp: p.string(v[0].text.of(src)) }
+        56 => {
+            let name = v[0].text.of(src)
+            if p.exp_macros.get_view(name.to_vec()) is .Some(exp) { return Value { exp: exp.to_owned() } }
+            let text: Vec<u8> = []
+            text.push_str("unknown regex macro: %")
+            text.push_bytes(name)
+            fail Fault { line: 0, col: 0, text }
+        }
+        57 => return Value { exp: p.spec.exps.add(.Ch { set: v[0].set }) }
+        58 => return v[1]
+        // set: set '#' set0 | set0
+        59 => return Value { set: p.spec.sets.minus(v[0].set, v[2].set) }
+        60 => return v[0]
+        // set0: CHAR | CHAR '-' CHAR | smac | '[' sets ']' | '[' '^' sets ']' | '~' set0
+        61 => return Value { set: p.spec.sets.singleton(v[0].n) }
+        62 => return Value { set: p.spec.sets.span(v[0].n, v[2].n) }
+        63 => return Value { set: if v[0].some { p.sets[DOT] } else { p.set_named(v[0].text.of(src), v[0])? } }
+        64 => return v[1]
+        65 => return Value { set: p.other_than(v[2].set) }
+        66 => return Value { set: p.other_than(v[1].set) }
+        // sets: set sets |
+        67 => return Value { set: p.spec.sets.union(v[0].set, v[1].set) }
+        // smac: '.' | SMAC
+        69 => return Value { some: true }
+        70 => return v[0]
+        _ => ()
+    }
+    Value {}
+}
+
+/// Gives the last `count` rules the start codes that `starts` counts.
+priv fn Parser.restrict(mut p: Parser, count: u64, starts: Value) {
+    let len = starts.n.to_u32()
+    let list = List { from: p.spec.starts.len().to_u32() - len, len }
+    for i in p.spec.rules.len() - count..p.spec.rules.len() { p.spec.rules[i].starts = list }
+}
+
+/// `body` repeated as `rep` says (`repeat_rng`).
+priv fn Parser.repeat(mut p: Parser, body: u32, rep: Value) -> u32 {
+    if rep.exp == R_STAR { return p.spec.exps.add(.Star { body }) }
+    if rep.exp == R_PLUS { return p.spec.exps.add(.Plus { body }) }
+    if rep.exp == R_QUES { return p.spec.exps.add(.Ques { body }) }
+    let last = if rep.exp == R_AT_LEAST { p.spec.exps.add(.Star { body }) } else { p.spec.exps.add(.Eps) }
+    let least = p.spec.exps.repeat(body, rep.n, last)
+    if rep.exp != R_BETWEEN { return least }
+    let rest = p.spec.exps.add(.Eps)
+    let left = rep.m.wrapping_sub(rep.n)
+    while left > 0 {
+        let once = p.spec.exps.add(.Seq { left: body, right: rest })
+        rest = p.spec.exps.add(.Ques { body: once })
+        left -= 1
+    }
+    p.spec.exps.add(.Seq { left: least, right: rest })
+}
+
+/// The expression for the characters of `text` one after the other.
+priv fn Parser.string(mut p: Parser, text: [u8]) -> u32 {
+    let exp = p.spec.exps.add(.Eps)
+    let at = text.len()
+    while at > 0 {
+        at -= 1
+        while text[at] & 0xC0 == 0x80 { at -= 1 }
+        let one = p.spec.sets.singleton(fhc.haskell.char_at(text, at).c.to_i64())
+        let ch = p.spec.exps.add(.Ch { set: one })
+        exp = p.spec.exps.add(.Seq { left: ch, right: exp })
+    }
+    exp
+}
+
+/// The characters outside `set`, without the newline (`[^...]` and `~`).
+priv fn Parser.other_than(mut p: Parser, set: CharSet) -> CharSet {
+    p.spec.sets.minus(p.sets[DOT], set)
+}
+
+/// The number of the encoding `name`: 0 for Latin-1, 1 for UTF-8.
+priv fn Parser.encoding(p: Parser, name: [u8]) -> i64 fails { Fault } {
+    let small: Vec<u8> = []
+    let at: u64 = 0
+    while at < name.len() {
+        let c = fhc.haskell.char_at(name, at)
+        at += c.len
+        // Two letters outside ASCII also have small letters in it.
+        let l = if c.c >= 'A' && c.c <= 'Z' { c.c + 32 } else if c.c == 0x130 { 'i' } else if c.c == 0x212A { 'k' } else { c.c }
+        small.push_scalar(l)
+    }
+    for s in ["iso-8859-1", "latin1"] { if std.bytes.eq(small, s) { return 0 } }
+    for s in ["utf-8", "utf8"] { if std.bytes.eq(small, s) { return 1 } }
+    let text: Vec<u8> = []
+    text.push_str("encoding ")
+    fhc.haskell.push_show_string(mut text, name)
+    text.push_str(" not supported")
+    fail p.scanner.fault(move text)
+}

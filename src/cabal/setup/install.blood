@@ -1,0 +1,228 @@
+// Puts what was built where it's installed. Port of Distribution.Simple.Install, of the installing
+// half of Distribution.Simple.GHC and of Distribution.Simple.Program.Strip (Cabal 3.14.1.0,
+// BSD-3-Clause).
+namespace fhc.cabal
+
+/// A package that is to be installed.
+pub struct Installation {
+    pub package: Package
+    /// The components, each after those it needs. The package must have at least one.
+    pub builds: Vec<ComponentBuild>
+    /// The directory that stands for the root of the file system.
+    pub into: str
+    /// What the settings put before and after a program's name.
+    pub prefix: str = ""
+    pub suffix: str = ""
+}
+
+/// Installs the package's own files and those of its components. A file isn't copied but gets a
+/// second name, since the directory in which the package was built is removed afterwards.
+pub fn Installation.run(i: Installation) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let some = i.builds[0]
+    let gives = false
+    for c in i.package.components { if c.build.buildable && !(c.kind == .Test || c.kind == .Benchmark) { gives = true } }
+    if !gives { some.voice.warn("No executables and no library found. Nothing to do.") }
+    i.package_files(some)?
+    for b in i.builds {
+        match b.component.kind {
+            .Library | .SubLibrary => i.library(b)?,
+            .ForeignLibrary => i.foreign_library(b)?,
+            .Executable => i.program(b)?,
+            .Test | .Benchmark => (),
+        }
+    }
+}
+
+/// A place in the root directory of the installation.
+fn Installation.at(i: Installation, path: str) -> str { "${i.into}$path" }
+
+/// Installs data files, documentation and licenses.
+fn Installation.package_files(i: Installation, b: ComponentBuild) needs { std.sys.Fs, std.sys.Stdio } fails { StepFailed } {
+    let data = b.at(i.package.data_dir)
+    for pattern in i.package.data_files {
+        for file in i.package.files_matching(data, pattern)? { put_file(in_dir(data, file), "${i.at(b.dirs.data)}/$file", false)? }
+    }
+    let html = "${b.out}/doc/html/${i.package.name}"
+    b.voice.info("directory $html does exist: ${if is_dir(b.at(html)) { "True" } else { "False" }}")
+    if is_dir(b.at(html)) {
+        copy_tree(b.at(html), i.at(b.dirs.html)) catch { e => fail io_failed(e) }
+        let interface = "${i.package.name}.haddock"
+        if is_file(b.at("$html/$interface")) { put_file(b.at("$html/$interface"), "${i.at(b.dirs.haddock)}/$interface", false)? }
+    }
+    for file in i.package.license_files { put_file(b.at(file), "${i.at(b.dirs.doc)}/${file_name(file)}", false)? }
+}
+
+/// Installs the header files that a library offers.
+fn Installation.headers(i: Installation, b: ComponentBuild) needs { std.sys.Fs } fails { StepFailed } {
+    let dirs: Vec<str> = []
+    for d in b.items(.IncludeDirs) { if !is_absolute(d) { dirs.push(d.clone()) } }
+    dirs.insert(0, ".") catch { _ => () }
+    for file in b.items(.InstallIncludes) {
+        let found = ""
+        for d in dirs { for root in [b.source.clone(), b.at(b.dir())] { if found == "" && is_file(in_dir(in_dir(root, d), file)) { found = in_dir(in_dir(root, d), file) } } }
+        if found == "" { fail StepFailed { code: 3876, text: "can't find include file $file" } }
+        put_file(found, "${i.at(b.dirs.include())}/$file", false)?
+    }
+}
+
+fn Installation.library(i: Installation, b: ComponentBuild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let to = i.at(b.dirs.lib)
+    b.voice.plain(if b.component.kind == .Library { "Installing library in $to" } else { "Installing internal library ${b.component.name} in $to" })
+    i.headers(b)?
+    let ways = b.library_ways()
+    b.voice.info("Wanted install ways: [${std.text.join([way_name(w) for w in ways], ",")}]")
+    let from = b.at(b.dir())
+    let made = Set.new<str>()
+    for way in ways {
+        for m in b.modules() {
+            let file = "${module_path(m)}.${way.prefix()}hi"
+            if !is_file("$from/$file") { fail StepFailed { code: 6663, text: "Could not find module: $m with any suffix: [${haskell_string("${way.prefix()}hi")}] in the search path: [${haskell_string(b.dir())}]" } }
+            put_file_in("$from/$file", "$to/$file", false, mut made)?
+        }
+    }
+    // Plugins of GHC leave files there.
+    link_tree("$from/extra-compilation-artifacts", "$to/extra-compilation-artifacts")?
+    if !b.has_code() { return }
+    let unit = b.unit
+    let bundled = b.items(.ExtraBundledLibs)
+    for way in ways {
+        match way {
+            .Static => {
+                for name in and_more("HS$unit", bundled) { for f in and_more("", b.items(.ExtraLibFlavours)) { i.library_file(b, "lib$name$f.a", false)? } }
+                if b.options.ghci { i.library_file(b, "HS$unit.o", false)? }
+            }
+            .Profiled => {
+                i.library_file(b, b.compiler.library_file(unit, way), false)?
+                if b.options.ghci { i.library_file(b, "HS$unit.p_o", false)? }
+            }
+            .ProfiledDynamic => i.library_file(b, b.compiler.library_file(unit, way), true)?,
+            .Dynamic => i.shared_libraries(b, bundled)?,
+        }
+    }
+}
+
+/// Installs a library's shared libraries: its own, and those that come with it.
+fn Installation.shared_libraries(i: Installation, b: ComponentBuild, bundled: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let ending = if b.compiler.target.os == "osx" { "dylib" } else { "so" }
+    let flavours = and_more("", b.items(.ExtraDynLibFlavours))
+    let old = b.package.spec < Spec.of(3, 0)
+    for name in and_more("HS${b.unit}", if old { bundled } else { [] }) { for f in flavours { i.library_file(b, "lib$name$f-ghc${b.compiler.version.text()}.$ending", true)? } }
+    if old || bundled.is_empty() { return }
+    let files = [e.name.clone() for e in std.sys.Fs.list(b.at(b.dir())) catch { e => fail io_failed(e) }]
+    for name in bundled {
+        for f in flavours {
+            // Those that aren't Haskell's have a C in front, which isn't in the file's name.
+            let start = if name.starts_with("HS") { "lib$name$f-ghc${b.compiler.version.text()}.$ending" } else { "lib${name[1..name.len()]}$f.$ending" }
+            for file in files { if file.starts_with(start) && is_file(b.at("${b.dir()}/$file")) { i.library_file(b, file, true)? } }
+        }
+    }
+}
+
+/// Installs one of the files that make up a library.
+fn Installation.library_file(i: Installation, b: ComponentBuild, name: str, shared: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let to = "${i.at(if shared { b.dirs.shared_lib } else { b.dirs.lib })}/$name"
+    put_file(b.at("${b.dir()}/$name"), to, shared)?
+    // Only on some systems the program can take out what a library doesn't need.
+    if b.options.strip_libs && b.compiler.target.os == "linux" { b.strip(["--strip-unneeded"], to)? }
+}
+
+fn Installation.foreign_library(i: Installation, b: ComponentBuild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let to = i.at(b.dirs.lib)
+    b.voice.plain("Installing foreign library ${b.component.name} in $to")
+    i.headers(b)?
+    let (file, name) = b.foreign_files()
+    put_file(b.at("${b.dir()}/$file"), "$to/$file", b.component.foreign_type == .Shared)?
+    if file == name { return }
+    // Programs ask for the library by names with fewer numbers.
+    for link in [name, "lib${b.component.name}.so"] {
+        std.sys.Fs.remove("$to/$link") catch { _ => () }
+        std.sys.Fs.symlink(file, "$to/$link") catch { e => fail io_failed(e) }
+    }
+}
+
+fn Installation.program(i: Installation, b: ComponentBuild) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let dir = i.at(if b.component.private_scope { b.dirs.libexec } else { b.dirs.bin })
+    b.voice.plain("Installing executable ${b.component.name} in $dir")
+    // It never is, as the directory was only made now.
+    b.voice.warn("The directory $dir is not in the system search path.")
+    let to = "$dir/${i.prefix}${b.component.name}${i.suffix}"
+    put_file(b.at(b.program_file()), to, true)?
+    if b.options.strip_exes { b.strip(if b.compiler.target.os == "osx" { ["-x"] } else { [] }, to)? }
+}
+
+/// Takes the names out of a program or library that are only good for debugging.
+fn ComponentBuild.strip(b: ComponentBuild, args: Vec<str>, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let .Some(tool) = b.tools.get("strip") else {
+        b.voice.warn("Unable to strip executable or library '${without_extension(file_name(path))}' (missing the 'strip' program)")
+        return
+    }
+    let all = args.clone()
+    all.push(path.clone())
+    b.run(tool, all)?
+}
+
+fn and_more(first: str, more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    out.append_cloned(more)
+    out
+}
+
+/// A way as cabal shows it.
+fn way_name(w: Way) -> str { match w { .Static => "StaticWay", .Dynamic => "DynWay", .Profiled => "ProfWay", .ProfiledDynamic => "ProfDynWay" } }
+
+/// Gives a file a second name, or copies it if that can't be. Makes the directory for it.
+fn put_file(from: str, to: str, runs: bool) needs { std.sys.Fs } fails { StepFailed } {
+    let made = Set.new<str>()
+    put_file_in(from, to, runs, mut made)?
+}
+
+/// The same. `made` has the directories that are known to exist.
+fn put_file_in(from: str, to: str, runs: bool, mut made: Set<str>) needs { std.sys.Fs } fails { StepFailed } {
+    if made.insert(dir_of(to)) { std.sys.Fs.make_dir_all(dir_of(to)) catch { e => fail io_failed(e) } }
+    let s = std.sys.Fs.lstat(from) catch { e => fail io_failed(e) }
+    let mode: u32 = if runs { 0o755 } else { 0o644 }
+    let linked = s.kind is .File && s.mode.to_u32() & 0o777 == mode && (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))).is_ok()
+    if linked { return }
+    std.sys.Fs.copy_file(from, to) catch { e => fail io_failed(e) }
+    set_mode(to, mode) catch { e => fail io_failed(e) }
+}
+
+/// Sets what may be done with a file, and by whom.
+pub fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Read)?
+    let done = try std.sys.set_file_mode(f, mode)
+    std.sys.Fs.close(move f)?
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Puts all files below a directory into another one, if it's there.
+fn link_tree(from: str, to: str) needs { std.sys.Fs } fails { StepFailed } {
+    if !is_dir(from) { return }
+    let files: Vec<str> = []
+    files_below(from, "", mut files)
+    let made = Set.new<str>()
+    for f in files { put_file_in("$from/$f", "$to/$f", false, mut made)? }
+}
+
+/// The hash of what other packages can see of a library, which GHC finds in its interface files.
+pub fn ComponentBuild.abi_hash(b: ComponentBuild) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let ways = b.library_ways()
+    if ways.is_empty() { fail StepFailed { text: "libAbiHash: Can't find an enabled library way" } }
+    let way = ways[0]
+    // The way decides on the same options as for compiling. The user's are there twice.
+    let o = b.haskell_options(b.object_dir())
+    if way != .Static {
+        let m = b.module_options(Inputs {}, way)
+        o.extra.append_move(m.extra)
+        o.link_mode = m.link_mode
+        o.pic = m.pic
+        o.profiled = m.profiled
+        o.profile_detail = m.profile_detail
+        o.hi_suffix = m.hi_suffix
+        o.obj_suffix = m.obj_suffix
+    }
+    o.mode = .Some(.AbiHash)
+    o.input_modules = b.component.exposed_modules.clone()
+    let words = words_of(b.ask(b.tool("ghc")?, o.arguments(b.compiler))?)
+    if words.is_empty() { "" } else { words[0].clone() }
+}

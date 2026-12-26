@@ -1,0 +1,322 @@
+// The structured values in .cabal fields: version ranges, dependencies, mixins and re-exports.
+// Accepts what Cabal-syntax 3.14.1.0 (BSD-3-Clause) accepts for each format version.
+namespace fhc.cabal
+
+fn Reader.version_part(mut r: Reader) -> u64 fails { SyntaxError } {
+    let digits = r.while_ { c => is_digit(c) }
+    if digits == "" { fail r.expected("a version number") }
+    if digits.len() > 1 && digits.byte(0) == '0' { fail r.error("Version digit with leading zero") }
+    if digits.len() > 9 { fail r.error("At most 9 numbers are allowed per version number part") }
+    std.num.parse_u64(digits) catch { _ => 0 }
+}
+
+/// Old versions could end in tags, which nothing uses any more.
+fn Reader.version_tags(mut r: Reader) fails { SyntaxError } {
+    let any = false
+    while r.eat("-") {
+        r.alnum_word()?
+        any = true
+    }
+    if any { r.warn("version with tags") }
+}
+
+/// `1.2.3`
+pub fn Reader.version(mut r: Reader) -> Version fails { SyntaxError } {
+    let v = r.version_without_tags()?
+    r.version_tags()?
+    v
+}
+
+fn Reader.version_without_tags(mut r: Reader) -> Version fails { SyntaxError } {
+    let parts: Vec<u64> = [r.version_part()?]
+    while r.eat(".") { parts.push(r.version_part()?) }
+    Version { parts: move parts }
+}
+
+/// A version, and whether `.*` follows it.
+fn Reader.version_or_wildcard(mut r: Reader) -> (Version, bool) fails { SyntaxError } {
+    let parts: Vec<u64> = [r.version_part()?]
+    while r.eat(".") {
+        if r.eat("*") { return (Version { parts: move parts }, true) }
+        parts.push(r.version_part()?)
+    }
+    r.version_tags()?
+    (Version { parts: move parts }, false)
+}
+
+/// `>= 1 && < 2 || == 3.*`
+pub fn Reader.version_range(mut r: Reader) -> VersionRange fails { SyntaxError } {
+    r.spaces()
+    let a = r.range_term()?
+    r.spaces()
+    if !r.eat("||") { return a }
+    r.old_operator()
+    .Union { a, b: r.version_range()? }
+}
+
+fn Reader.range_term(mut r: Reader) -> VersionRange fails { SyntaxError } {
+    let a = r.range_factor()?
+    r.spaces()
+    if !r.eat("&&") { return a }
+    r.old_operator()
+    r.spaces()
+    .Intersect { a, b: r.range_term()? }
+}
+
+fn Reader.old_operator(mut r: Reader) {
+    if r.spec < Spec.of(1, 8) { r.warn(OLD_OPERATOR) }
+}
+
+const OLD_OPERATOR: str = "version operators used. To use version operators the package needs to specify at least 'cabal-version: >= 1.8'."
+const OLD_WILDCARD: str = "Wildcard syntax used. To use version wildcards the package needs to specify at least 'cabal-version: >= 1.6'."
+
+fn Reader.range_factor(mut r: Reader) -> VersionRange fails { SyntaxError } {
+    if r.eat("(") {
+        let inside = r.version_range()?
+        r.spaces()
+        r.need(")")?
+        r.spaces()
+        return inside
+    }
+    let dashes = r.spec < Spec.of(3, 4)
+    let op = r.while_ { c => c == '<' || c == '=' || c == '>' || c == '^' || (dashes && c == '-') }
+    if op == "" { fail r.expected("operator") }
+    if op == "-" {
+        if r.eat("any") { return .any() }
+        r.need("none")?
+        if r.spec < Spec.of(1, 22) { fail r.error("-none version range used. The package needs 'cabal-version: 1.22'.") }
+        return .none()
+    }
+    r.spaces()
+    if (op == "==" || op == "^>=") && r.eat("{") {
+        r.spaces()
+        let set: Vec<Version> = []
+        loop {
+            set.push(r.version_without_tags()?)
+            r.spaces()
+            if !r.eat(",") { break }
+            r.spaces()
+            continue()
+        }
+        r.need("}")?
+        if r.spec < Spec.of(3, 0) { fail r.error("version set syntax used. The package needs 'cabal-version: 3.0'.") }
+        return version_set(set, op != "==")
+    }
+    let (v, wild) = r.version_or_wildcard()?
+    if wild {
+        if op != "==" { fail r.error("wild-card version after non-== operator: \"$op\"") }
+        if r.spec < Spec.of(1, 6) { r.warn(OLD_WILDCARD) }
+        return .within(v)
+    }
+    match op {
+        "==" => .This { v },
+        ">=" => .OrLater { v },
+        ">" => .Later { v },
+        "<=" => .OrEarlier { v },
+        "<" => .Earlier { v },
+        "^>=" => {
+            if r.spec < Spec.of(2, 0) { fail r.error("major bounded version syntax (caret, ^>=) used. The package needs 'cabal-version: 2.0'.") }
+            .MajorBound { v }
+        }
+        _ => fail r.error("Unknown version operator \"$op\""),
+    }
+}
+
+/// Whether a version range could start here.
+fn Reader.at_range(r: Reader) -> bool {
+    let c = r.char()
+    c == '<' || c == '>' || c == '=' || c == '^' || c == '(' || (c == '-' && r.spec < Spec.of(3, 4))
+}
+
+fn Reader.optional_range(mut r: Reader) -> VersionRange fails { SyntaxError } {
+    if r.at_range() { r.version_range()? } else { .any() }
+}
+
+/// A compiler, perhaps with its versions.
+fn Reader.tested_compiler(mut r: Reader) -> (str, VersionRange) fails { SyntaxError } {
+    let word = r.alnum_word()?
+    if is_number(word) { fail r.expected("a compiler") }
+    r.spaces()
+    (compiler_name(word), r.optional_range()?)
+}
+
+/// `text`, `pkg:lib` or `pkg:{a, b}`, with an optional version range.
+pub fn Reader.dependency(mut r: Reader) -> Dependency fails { SyntaxError } {
+    let package = r.name()?
+    let libraries: Vec<str> = []
+    if r.eat(":") {
+        if r.spec < Spec.of(3, 0) { fail r.error("Sublibrary dependency syntax used. The package needs 'cabal-version: 3.0'.") }
+        if r.eat("{") {
+            r.spaces()
+            loop {
+                libraries.push(r.name()?)
+                r.spaces()
+                if !r.eat(",") { break }
+                r.spaces()
+                continue()
+            }
+            r.need("}")?
+        } else { libraries.push(r.name()?) }
+        // A library named like its package is the main one.
+        for l in mut libraries { if l == package { l = "" } }
+        libraries.sort()
+        drop_repeats(mut libraries)
+    } else { libraries.push("") }
+    r.spaces()
+    Dependency { package, range: r.optional_range()?, libraries: move libraries }
+}
+
+/// `package:program >= 1`
+pub fn Reader.tool_dependency(mut r: Reader) -> ToolDependency fails { SyntaxError } {
+    let package = r.name()?
+    r.need(":")?
+    let program = r.name()?
+    r.spaces()
+    ToolDependency { package, program, range: r.optional_range()? }
+}
+
+/// An entry of the old `build-tools` field: a program's name, not its package's.
+fn Reader.old_tool_dependency(mut r: Reader) -> ToolDependency fails { SyntaxError } {
+    let quoted = r.eat("\"")
+    let from = r.at
+    loop {
+        let part = r.while_ { c => is_alnum(c) || c == '+' || c == '_' }
+        if part == "" || is_number(part) { fail r.expected("a program's name") }
+        if !r.eat("-") { break }
+        continue()
+    }
+    let program = r.text[from..r.at].clone()
+    if quoted { r.need("\"")? }
+    r.spaces()
+    let around = r.eat("\"")
+    let range = r.optional_range()?
+    if around { r.need("\"")? }
+    ToolDependency { package: "", program, range }
+}
+
+/// A pkg-config package. pkg-config compares versions itself, so the range is kept as text.
+fn Reader.pkgconfig(mut r: Reader) -> PkgConfig fails { SyntaxError } {
+    let name = r.while_ { c => is_alnum(c) || c == '+' || c == '-' || c == '.' || c == '_' }
+    if name == "" { fail r.expected("a pkg-config package's name") }
+    r.spaces()
+    let range = r.while_ { c => c != ',' }
+    PkgConfig { name, range: range.trim() }
+}
+
+fn Reader.renaming(mut r: Reader) -> Renaming fails { SyntaxError } {
+    let lax = r.spec >= Spec.of(3, 0)
+    let hiding = r.eat("hiding")
+    if hiding { r.spaces() }
+    if r.char() != '(' {
+        if hiding { fail r.expected("\"(\"") }
+        return .All
+    }
+    r.skip()
+    if lax { r.spaces() } else if is_space(r.char()) { fail r.error("space after parenthesis, use cabal-version: 3.0 or higher") }
+    let names: Vec<(str, str)> = []
+    while r.char() != ')' {
+        let original = r.module_name()?
+        let name = original.clone()
+        if hiding { if lax { r.spaces() } } else {
+            r.spaces()
+            if r.eat("as") {
+                r.spaces()
+                name = r.module_name()?
+                r.spaces()
+            }
+        }
+        names.push((original, name))
+        if !r.eat(",") { break }
+        r.spaces()
+    }
+    r.need(")")?
+    if !hiding || lax { r.spaces() }
+    if hiding { .Hiding { names: [n.0.clone() for n in names] } } else { .Only { names: move names } }
+}
+
+/// `package (A as B) requires (C)`
+fn Reader.mixin(mut r: Reader) -> Mixin fails { SyntaxError } {
+    let package = r.name()?
+    let library = ""
+    if r.eat(":") {
+        if r.spec < Spec.of(3, 4) { fail r.error("Sublibrary mixin syntax used. The package needs 'cabal-version: 3.4'.") }
+        library = r.name()?
+        if library == package { library = "" }
+    }
+    r.spaces()
+    let provides = r.renaming()?
+    r.spaces()
+    let requires_ = Renaming.All
+    if r.eat("requires") {
+        r.spaces()
+        requires_ = r.renaming()?
+    }
+    Mixin { package, library: move library, provides, requires_: move requires_ }
+}
+
+/// `package:Module as Name`
+fn Reader.reexport(mut r: Reader) -> Reexport fails { SyntaxError } {
+    let from = r.at
+    let package = ""
+    if (try r.name()) is .Ok(p) && r.eat(":") { package = p.clone() } else { r.at = from }
+    let original = r.module_name()?
+    let name = original.clone()
+    r.spaces()
+    if r.eat("as") {
+        r.spaces()
+        name = r.module_name()?
+    }
+    Reexport { package: move package, original, name: move name }
+}
+
+// ---- Text ----
+
+/// `text >=2 && <3`, as Cabal prints it.
+pub fn Dependency.text(d: Dependency) -> str {
+    let out = d.package.clone()
+    if d.libraries.len() != 1 {
+        let names = [if l == "" { d.package.clone() } else { l.clone() } for l in d.libraries]
+        out.push(":{${std.text.join(names, ", ")}}")
+    } else if d.libraries[0] != "" { out.push(":${d.libraries[0]}") }
+    if !d.range.is_any() { out.push(" ${d.range.text()}") }
+    out
+}
+
+/// Reads a whole text as a version, or nothing if it isn't one.
+pub fn parse_version(text: str) -> Option<Version> {
+    let r = Reader.of(text, Spec.latest())
+    let v = r.version() catch { _ => { return .None } }
+    r.finish() catch { _ => { return .None } }
+    .Some(v)
+}
+
+fn dependency_text(text: str, spec: Spec) -> str {
+    let r = Reader.of(text, spec)
+    let d = r.dependency() catch { e => { return "error: ${e.text}" } }
+    r.finish() catch { e => { return "error: ${e.text}" } }
+    d.text()
+}
+
+test "dependencies" {
+    let new = Spec.latest()
+    assert dependency_text("text", new) == "text"
+    assert dependency_text("text>=2&&<3", new) == "text >=2 && <3"
+    assert dependency_text("text ( >=2 || ==1.* ) && <3", new) == "text (>=2 || >=1 && <2) && <3"
+    assert dependency_text("a:{c, a, b} ^>= {1.2, 1.3}", new) == "a:{a, b, c} ^>=1.2 || ^>=1.3"
+    assert dependency_text("a:a", new) == "a"
+    assert dependency_text("a -any", Spec.of(2, 4)) == "a"
+    assert dependency_text("a -any", new).starts_with("error")
+    assert dependency_text("a:b", Spec.of(2, 4)).starts_with("error")
+    assert dependency_text("a ^>=1", Spec.of(1, 24)).starts_with("error")
+    assert dependency_text("a == 01", new).starts_with("error")
+}
+
+test "mixins and re-exports" {
+    let r = Reader.of("sig (A as B, C) requires hiding (D)", Spec.latest())
+    let m = r.mixin()?
+    r.finish()?
+    assert m.provides == Renaming.Only { names: [("A", "B"), ("C", "C")] }
+    assert m.requires_ == Renaming.Hiding { names: ["D"] }
+    let s = Reader.of("containers:Data.Map as M", Spec.latest())
+    assert s.reexport()? == Reexport { package: "containers", original: "Data.Map", name: "M" }
+}

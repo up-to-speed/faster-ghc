@@ -1,0 +1,128 @@
+/// A `ghc` that does the common commands of build systems itself, with the files that GHC 9.8.4 would write, and lets the real GHC do the others.
+///
+/// Ported from ghc/Main.hs of GHC 9.8.4.
+namespace fhc.ghc
+
+/// Which commands only ask GHC about itself: their answers are remembered.
+priv const QUESTIONS: [str; 7] = ["-info", "V", "-version", "-numeric-version", "-supported-extensions", "-supported-languages", "-print-libdir"]
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, fhc.limit.Kernel, fhc.cabal.Pages, fhc.drive.Mapper } {
+        let words = std.os.args()
+        if may_compile(words) {
+            // The compiler needs a large stack, which a program only gets when it starts: this starts it once more.
+            fhc.limit.confine(8192, true)
+            return run(words)
+        }
+        let over = std.sync.WaitFlag.new()
+        let status: u8 = 0
+        scope {
+            let watcher = fork { fhc.limit.watch(8192, over, "ghc: this program takes more than 8 GB of memory, which must be a mistake in it.") }
+            status = run(words)
+            over.notify_all()
+            watcher.join_ok()
+        }
+        over.close()
+        status
+    }
+}
+
+/// Whether a command names a module of Haskell. A response file may do that too.
+priv fn may_compile(words: Vec<str>) -> bool {
+    for w in words { if w.starts_with("@") || source_kind(w) is .Haskell | .Boot { return true } }
+    false
+}
+
+/// Does a command of GHC. What isn't ported, and every command that has an error in it, is done by the real GHC, in the place of this process.
+pub fn run(words: Vec<str>) -> u8 needs { Machine } {
+    let start = std.perf.now_ns()
+    let ghc = Original.find()
+    let left = NotOurs { why: "" }
+    try {
+        let status = work(words, ghc)?
+        note(words, "", start)
+        return status
+    } catch { NotOurs { why } => left.why = why.clone() }
+    note(words, left.why, start)
+    if std.sys.Env.var("FHC_GHC_WHY") is .Some(_) { std.sys.Stdio.eprintln("ghc: the real GHC does this: ${left.why}") }
+    if std.sys.Env.var("FHC_GHC_ONLY") is .Some(_) { return 1 }
+    if ghc is .Some(real) { real.take_over(words) }
+    std.sys.Stdio.eprintln("ghc: the real GHC is needed for this (${left.why}), and there is none. FHC_GHC can name it.")
+    1
+}
+
+/// A line of the file that `FHC_GHC_LOG` names: how long a command took, and why the real GHC does it, if it does.
+@derive(std.Json)
+pub struct NotedCommand { us: u64, why: str, dir: str, words: Vec<str> }
+
+priv fn note(words: Vec<str>, why: str, start: u64) needs { Machine } {
+    let file = std.sys.Env.var("FHC_GHC_LOG") ?? return ()
+    let c = NotedCommand { us: (std.perf.now_ns() - start) / 1000, why: why.clone(), dir: std.sys.Fs.resolve(".") catch { _ => "" }, words: words.clone() }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .Append, 0o666) catch { _ => return () }
+    std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(c)}\n")) catch { _ => {} }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn work(words: Vec<str>, original: Option<Original>) -> u8 needs { Machine } fails { NotOurs } {
+    let .Some(ghc) = original else { fail NotOurs { why: "it isn't there" } }
+    let c = CommandWords.read(words)?
+    if is_among(c.mode, QUESTIONS[..]) || c.mode.starts_with("-print-") {
+        std.sys.Stdio.write_out(ghc.answer(words)?) catch { _ => return 1 }
+        return 0
+    }
+    let f = Flags.read(c)?
+    let library_dir = ghc.library_dir(words)?
+    let s = Settings.read(library_dir)?
+    if c.mode == "-abi-hash" { return print_abi_hash(c.inputs, f, UnitState.read(f, library_dir)?)? }
+    let sources: Vec<str> = []
+    for path in c.inputs {
+        if !fhc.cabal.is_file(path) { fail NotOurs { why: "$path isn't there" } }
+        match source_kind(path) {
+            .Object => f.link_inputs.insert(given_objects(f), path.clone()) catch { _ => {} }
+            .Other | .Cmm => fail NotOurs { why: "$path" }
+            _ => sources.push(path.clone())
+        }
+    }
+    f.check_outputs(sources)?
+    let units = UnitState.read(f, library_dir)?
+    let haskell = [p.clone() for p in sources if source_kind(p) is .Haskell | .Boot]
+    match c.mode {
+        "c" => {
+            if given_objects(f) > 0 || sources.is_empty() { fail NotOurs { why: "-c without sources" } }
+            // Modules in one command see what the ones before them have loaded.
+            if haskell.len() > 1 { fail NotOurs { why: "several modules" } }
+            for p in sources { if haskell.contains(p) { compile_module(p, f, units)? } else { compile_foreign(p, source_kind(p), f, s, units)? } }
+            0
+        }
+        "M" => {
+            if given_objects(f) > 0 || haskell.len() < sources.len() { fail NotOurs { why: "-M for other files than modules" } }
+            make_dependencies(haskell, f, units)?
+        }
+        "" | "-make" => {
+            if !haskell.is_empty() { fail NotOurs { why: "Haskell modules" } }
+            if c.mode == "-make" && sources.is_empty() && given_objects(f) == 0 { fail NotOurs { why: "no input files" } }
+            let objects = [compile_foreign(p, source_kind(p), f, s, units)? for p in sources]
+            if f.link == .Nothing { return 0 }
+            link(objects, [], f, s, units)?
+            0
+        }
+        _ => fail NotOurs { why: "the mode -${c.mode}" }
+    }
+}
+
+/// How many of the things to link are files that the command line names: they stand before the libraries.
+priv fn given_objects(f: Flags) -> u64 {
+    let n: u64 = 0
+    while n < f.link_inputs.len() && !f.link_inputs[n].starts_with("-l") { n += 1 }
+    n
+}
+
+/// `checkOptions`: what GHC refuses
+priv fn Flags.check_outputs(f: Flags, sources: Vec<str>) needs { std.sys.Fs } fails { NotOurs } {
+    if f.mode == "c" && sources.len() > 1 && !(f.out is .None && f.iface_out is .None) { fail NotOurs { why: "one output for several sources" } }
+    if f.mode != "c" && !(f.iface_out is .None) { fail NotOurs { why: "-ohi without -c" } }
+    for path in [f.out.clone(), f.iface_out.clone(), f.dyn_out.clone(), f.dyn_iface_out.clone()] {
+        if path is .Some(p) && !fhc.cabal.is_dir(fhc.cabal.dir_of(p)) { fail NotOurs { why: "the directory of $p isn't there" } }
+    }
+    return ()
+}

@@ -1,0 +1,583 @@
+// The command `install`: builds packages in the store, and links or copies their programs into a
+// directory or lists their libraries in an environment file for GHC. Port of
+// Distribution.Client.CmdInstall and InstallSymlink (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The options of `install`.
+pub struct InstallSwitches {
+    /// Libraries are wanted, not programs.
+    pub libraries: bool = false
+    /// The environment file for libraries: a name, a directory or a path.
+    pub environment: Option<str> = .None
+    /// What happens to files that are in the way: `always` (they are replaced), `never` or `prompt`.
+    pub overwrite: Option<str> = .None
+    /// `copy` or `symlink`
+    pub method: Option<str> = .None
+    /// Where programs go.
+    pub dir: Option<str> = .None
+}
+
+/// Fills in what the user's configuration says.
+fn InstallSwitches.completed(s: InstallSwitches, o: Options) -> InstallSwitches {
+    let out = s.clone()
+    if out.environment.is_none() { out.environment = o.text(.PackageEnv) }
+    if out.overwrite.is_none() { out.overwrite = o.text(.OverwritePolicy) }
+    if out.method.is_none() { out.method = o.text(.InstallMethod) }
+    if out.dir.is_none() { out.dir = o.text(.InstallDir) }
+    out
+}
+
+/// What the project is made of that `install` makes up, and which of its packages are wanted.
+struct Purchase {
+    settings: ProjectSettings
+    packages: Vec<ProjectPackage> = []
+    /// Where archives of more packages are to be fetched.
+    addresses: Vec<str> = []
+    wanted: Vec<Selector> = []
+    compiler: Result<Compiler, Failure>
+    store: str
+}
+
+/// Applies the settings for local packages to the wanted ones, and so to what comes from archives.
+fn Purchase.want(mut p: Purchase, name: str, w: Selector) {
+    let known = p.wanted.any({ x: Selector => match x { .Outside { name: n, .. } | .OutsideComponent { package: n, .. } => n == name, _ => false } })
+    if !known {
+        let local = p.settings.local.clone()
+        p.settings.add_package(name, local)
+    }
+    if !p.wanted.contains(w) { p.wanted.push(w.clone()) }
+}
+
+fn Invocation.install(v: Invocation, here: str) -> u8 needs { Machine } fails { Halt } {
+    // Packages in the store have neither tests nor benchmarks.
+    let mine = v.clone()
+    for (opt, code, what) in [(Opt.Tests, 7146u64, "tests"), (Opt.Benchmarks, 7147u64, "benchmarks")] {
+        if mine.settings.local.options.switch_(opt) == .Some(true) { fail failed(code, "--enable-$what was specified, but $what can't be enabled in a remote package") }
+        mine.settings.local.options.set(opt, .Switch { on: false }, false)
+    }
+    // These only change what the programs are called where they are installed.
+    let prefix = mine.settings.local.options.take_text(.ProgramPrefix) ?? ""
+    let suffix = mine.settings.local.options.take_text(.ProgramSuffix) ?? ""
+    let user = UserDirs.find(v.config_file)
+    let first = mine.request(here).settings_alone(user) catch { e => fail .Failed { failure: e } }
+    let how = v.install.completed(first.options)
+
+    let words: Vec<str> = if v.words.is_empty() { ["."] } else { v.words.clone() }
+    let p = mine.shop(words, how.libraries, user, here)?
+    let compiler = match p.compiler {
+        .Ok(c) => c.clone(),
+        .Err(e) => fail .Failed { failure: e.clone() },
+    }
+    let dir = new_directory(temp_dir(), "cabal-install.") catch { e => fail failed(0, "$e") }
+    let place = ProgramPlace {
+        dir: (how.dir ?? user.programs).clone(), chosen: how.dir.is_some(), store: StoreLayout.of(p.store, compiler).dir, copied: how.method == .Some("copy"),
+        overwrite: (how.overwrite ?? "never").clone(), prefix, suffix,
+    }
+    let status = try mine.install_from(move p, compiler, user, dir, how, place, here)
+    std.sys.Fs.remove_tree(dir) catch { _ => () }
+    status?
+}
+
+/// Finds out what the words mean: something of the project here, or packages from elsewhere.
+fn Invocation.shop(v: Invocation, words: Vec<str>, libraries: bool, user: UserDirs, here: str) -> Purchase needs { Machine } fails { Halt } {
+    if v.settings.options.switch_(.IgnoreProject) == .Some(true) && !v.words.is_empty() { return v.shop_elsewhere(words, user, here)? }
+    let opened = v.open_on(.Project, here, v.say.less()) catch { e => {
+        if v.words.is_empty() || !e.text.starts_with("No cabal.project file or cabal file matching") { fail .Failed { failure: e } }
+        return v.shop_elsewhere(words, user, here)?
+    } }
+    v.shop_here(move opened, words, if libraries { .Library } else { .Executable }, here)?
+}
+
+/// What words mean where there is a project. Its own packages are packed, so that they are built as
+/// if they came from elsewhere.
+fn Invocation.shop_here(v: Invocation, move opened: OpenProject, words: Vec<str>, only: Kind, here: str) -> Purchase needs { Machine } fails { Halt } {
+    let o = opened
+    let out = Purchase { settings: o.settings.clone(), compiler: o.compiler.clone(), store: o.store.clone() }
+    let extra = o.settings.extra_packages.clone()
+    let ids: Vec<(str, VersionRange)> = []
+    let rest: Vec<str> = []
+    for w in words {
+        let id = try either_parsec(w, Spec.latest(), { mut q => try q.package_id() })
+        if id is .Ok(x) { if !x.1.is_null() {
+            ids.push((x.0.clone(), VersionRange.This { v: x.1.clone() }))
+            continue
+        } }
+        rest.push(w.clone())
+    }
+    out.settings.extra_packages = []
+    if !rest.is_empty() {
+        let own = o.packages.all.clone()
+        let dist = o.dist.clone()
+        warn_of_relative(o.settings.all_repositories(), v.say.less())
+        let sources = o.settings.whole_index(o.user, v.say)?
+        let known = KnownTargets.of(own, [x.0.clone() for x in extra])
+        known.seen_from(here)
+        let selectors = select_words(rest, known, here, .None) catch { wrong => fail wrong.halt() }
+        let planned = (move o).plan(v.say.less()) catch { e => fail .Failed { failure: e } }
+        let plan = planned.plan.overview(planned.settings, planned.archives)
+        let (inside, listed) = sources.split_words(PlanTargets.of(plan), selectors)?
+        sources.close()
+        let chosen = plan.chosen(known, inside, .Build, false, [], false)?
+        let into = "${dist.dist}/sdist"
+        std.sys.Fs.make_dir_all(into) catch { e => fail failed(0, "$e") }
+        if !chosen.is_empty() {
+            for k in own {
+                let file = "$into/${k.description.package.id()}.tar.gz"
+                v.put_packed(k.packed()?, file, "tarball sdist")?
+                out.packages.push(ProjectPackage { place: .Archive { path: file.clone() }, file, ..k.clone() })
+            }
+            out.settings.extra_packages = extra
+        }
+        for c in chosen {
+            let name = plan.packages[plan.units[c.unit.to_u64()].package.to_u64()].name.clone()
+            out.want(name, .Outside { name: name.clone(), only: .Some(only) })
+        }
+        for name in listed {
+            out.settings.extra_packages.push((name.clone(), VersionRange.any()))
+            out.want(name, .Outside { name: name.clone(), only: .Some(only) })
+        }
+    }
+    for (name, range) in ids {
+        out.settings.extra_packages.push((name.clone(), range.clone()))
+        out.want(name, .Outside { name: name.clone(), only: .Some(only) })
+    }
+    out
+}
+
+/// Tells words for something in the plan from names of packages that only the index has.
+fn Sources.split_words(mut s: Sources, plan: PlanTargets, words: Vec<Selector>) -> (Vec<Selector>, Vec<str>) fails { Halt } {
+    let inside: Vec<Selector> = []
+    let listed: Vec<str> = []
+    for w in words {
+        if w is .Outside { name, .. } {
+            if !plan.has(name) && !s.versions(name).is_empty() {
+                listed.push(name.clone())
+                continue
+            }
+        }
+        inside.push(w.clone())
+    }
+    for w in inside {
+        let name = match w { .Outside { name, .. } => name.clone(), .OutsideComponent { package, .. } => package.clone(), _ => continue }
+        if plan.has(name) { continue }
+        let near = s.names_like(name)
+        if !near.is_empty() { fail failed(7148, unknown_package(name, near)) }
+    }
+    (inside, listed)
+}
+
+fn unknown_package(name: str, near: Vec<str>) -> str {
+    let out = "Unknown package \"$name\". "
+    if !near.is_empty() { out.push("Did you mean any of the following?\n${std.text.join(["- $n\n" for n in near], "")}") }
+    out
+}
+
+/// A word for `install` outside of projects.
+enum Ware { Package { name: str, version: Version, program: Option<str> }, Address { url: str } }
+
+/// What words mean without a project: `NAME`, `NAME-VERSION`, either with `:PROGRAM`, and addresses of
+/// archives.
+fn Invocation.shop_elsewhere(v: Invocation, words: Vec<str>, user: UserDirs, here: str) -> Purchase needs { Machine } fails { Halt } {
+    let settings = v.request(here).settings_alone(user) catch { e => fail .Failed { failure: e } }
+    let wares: Vec<Ware> = []
+    for w in words {
+        let read = try either_parsec(w, Spec.latest(), { mut q => try q.package_and_program() })
+        match read {
+            .Ok(x) => wares.push(.Package { name: x.0.0.clone(), version: x.0.1.clone(), program: x.1.clone() }),
+            .Err(e) => {
+                if !is_address(w, true) { fail failed(7106, "Invalid package ID: $w\n${e.text}") }
+                wares.push(.Address { url: w.clone() })
+            }
+        }
+    }
+    warn_of_relative(settings.all_repositories(), v.say)
+    let sources = settings.whole_index(user, v.say)?
+    for w in wares { if w is .Package { name, .. } { if sources.versions(name).is_empty() { fail failed(7144, unknown_package(name, sources.names_like(name))) } } }
+    sources.close()
+    let store = if settings.options.text(.StoreDir) is .Some(d) { in_dir(here, d) } else { user.store.clone() }
+    let inputs: Vec<str> = []
+    let compiler: Result<Compiler, Failure> = try find_compiler(settings, DistLayout { root: here.clone(), dist: user.notes.clone(), shared: user.notes.clone() }, mut inputs)
+    let out = Purchase { settings, compiler, store }
+    for w in wares {
+        match w {
+            .Package { name, version, program } => {
+                let range = if version.is_null() { VersionRange.any() } else { VersionRange.This { v: version.clone() } }
+                out.settings.extra_packages.push((name.clone(), range))
+                out.want(name, if program is .Some(p) { .OutsideComponent { package: name.clone(), kind: .Some(.Executable), name: p.clone(), part: .Whole } } else { .Outside { name: name.clone(), only: .None } })
+            }
+            // What the original wants then are the programs of local packages, and this one isn't local.
+            .Address { url } => {
+                out.addresses.push(url.clone())
+                out.wanted.push(.Everything { only: .Some(.Executable) })
+            }
+        }
+    }
+    out
+}
+
+fn Parsec.package_and_program(mut p: Parsec) -> ((str, Version), Option<str>) fails { Refused } {
+    let id = p.package_id()?
+    let program = p.maybe({ mut q => try q.program_part() })?
+    (id, program)
+}
+
+fn Parsec.program_part(mut p: Parsec) -> str fails { Refused } {
+    p.mark(":")?
+    p.name()?
+}
+
+/// The list of all packages, whatever time the settings ask for.
+fn ProjectSettings.whole_index(p: ProjectSettings, user: UserDirs, say: Say) -> Sources needs { Machine } fails { Halt } {
+    let all = p.clone()
+    let _ = all.options.take_text(.IndexState)
+    let _ = all.options.take_text(.ActiveRepos)
+    let state = IndexState {}
+    let active = ActiveRepos { entries: [] }
+    let repos: Vec<Repository> = []
+    let inputs: Vec<str> = []
+    all.open_repos(user, mut state, mut active, mut repos, mut inputs, say) catch { e => fail .Failed { failure: e } }
+}
+
+/// Plans and builds what is wanted in the directory `dir`, and installs it.
+fn Invocation.install_from(v: Invocation, move p: Purchase, compiler: Compiler, user: UserDirs, dir: str, how: InstallSwitches, place: ProgramPlace, here: str) -> u8 needs { Machine } fails { Halt } {
+    let bought = p
+    let list = how.library_list(compiler, user, here, v.say)
+    let dist = DistLayout.of(dir, bought.settings.options.text(.BuildDir))
+    for url in bought.addresses { bought.packages.push(fetched_package(url, "${dist.dist}/src", bought.settings, v.say) catch { e => fail .Failed { failure: e } }) }
+    if how.libraries { list.look_up(bought, compiler, user, v)? }
+    let settings = bought.settings
+    settings.extra_packages.append_cloned(list.packages)
+    make_places(dist) catch { e => fail .Failed { failure: e } }
+    let known = KnownTargets.of(bought.packages, [x.0.clone() for x in settings.extra_packages])
+    let o = OpenProject {
+        root: ProjectRoot { dir: dir.clone(), file: PROJECT_FILE.clone(), implicit: true }, user: user.clone(), dist, store: bought.store.clone(), settings,
+        packages: ProjectPackages { all: bought.packages.clone(), inputs: [] }, compiler: .Ok(compiler.clone()), bad_level: v.bad_level.clone(), inputs: [], remarks: Remarks {},
+        from_store: [x.0.clone() for x in list.packages],
+    }
+    let made = (move o).plan(v.say) catch { e => fail .Failed { failure: e } }
+    let planned = made.planned(known, Remarks {}, false)
+    let ready = v.prepare_aimed(move Aimed { ground: .Empty { dir: dir.clone() }, planned, selectors: bought.wanted.clone(), project: .Some(made), extended: .None }, .Build, here)?
+    v.show_work(ready, v.say)
+    let only_shown = v.dry_run || v.only_download
+    if !only_shown && !how.libraries {
+        place.make_ready(ready, v.say)?
+        place.check(ready, here)?
+    }
+    if v.dry_run { return 0 }
+    let status = v.carry_out(ready, .Build, here)?
+    if status != 0 || only_shown { return status }
+    if how.libraries { list.write(ready, compiler, StoreLayout.of(bought.store, compiler).package_db(), v.say)? } else {
+        place.make_ready(ready, v.say)?
+        place.fill(ready, here, v.say)?
+    }
+    0
+}
+
+// ---- Programs ----
+
+/// Where programs are installed, and how.
+struct ProgramPlace {
+    dir: str
+    /// Whether the user said so.
+    chosen: bool
+    /// The directory of the units they come from.
+    store: str
+    copied: bool
+    /// `always`, `never` or `prompt`
+    overwrite: str
+    prefix: str
+    suffix: str
+}
+
+fn ProgramPlace.target(p: ProgramPlace, name: str) -> str { in_dir(p.dir, "${p.prefix}$name${p.suffix}") }
+
+/// Makes the directory, and warns if there is nothing to put into it.
+fn ProgramPlace.make_ready(p: ProgramPlace, r: Prepared, say: Say) needs { Machine } fails { Halt } {
+    if !p.chosen { say.warn("installdir is not defined. Set it in your cabal config file or use --installdir=<path>. Using default installdir: ${haskell_string(p.dir)}") }
+    if !is_dir(p.dir) {
+        say.info("creating ${p.dir}")
+        std.sys.Fs.make_dir_all(p.dir) catch { e => fail file_failed(p.dir, "createDirectory", e.kind) }
+    }
+    if r.chosen.any({ c: Chosen => c.kind == .Executable }) { return }
+    let names: Vec<str> = []
+    for c in r.chosen { for w in c.by { names.push(if w is .Outside { name, only } { "$name${if only is .Some(k) { ":${filter_word(k)}" } else { "" }}" } else { "" }) } }
+    let line = std.text.repeat("@", 60)
+    say.warn("\n$line\n@ WARNING: Installation might not be completed as desired! @\n$line\nThe command \"cabal install [TARGETS]\" doesn't expose libraries.\n* You might have wanted to add them as dependencies to your package. In this case add \"${std.text.join(names, ", ")}\" to the build-depends field(s) of your package's .cabal file.\n* You might have wanted to add them to a GHC environment. In this case use \"cabal install --lib ${std.text.join(names, " ")}\".  The \"--lib\" flag is provisional: see https://github.com/haskell/cabal/issues/6481 for more information.")
+}
+
+fn file_failed(path: str, what: str, kind: std.sys.IoKind) -> Halt { .Failed { failure: io_failure(path, what, kind) } }
+
+/// The programs of each unit, with their names.
+fn Prepared.programs(r: Prepared) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    for c in r.chosen {
+        if c.kind != .Executable { continue }
+        let unit = r.planned.overview.units[c.unit.to_u64()].id.clone()
+        let last = out.len()
+        if last > 0 && out[last - 1].0 == unit { out[last - 1].1.push(c.name.clone()) } else { out.push((unit, [c.name.clone()])) }
+    }
+    out
+}
+
+/// Whether a program can go to its place: nothing is there, or the link that was made for it
+/// before, or what is there may go.
+fn ProgramPlace.is_free(p: ProgramPlace, source: str, name: str, here: str) -> bool needs { std.sys.Fs } { p.overwrite != "never" || p.found(source, name, here) != .Other }
+
+/// What is at a program's place.
+@derive(Copy, std.Eq)
+enum AtPlace { Nothing, OurLink, Other }
+
+fn ProgramPlace.found(p: ProgramPlace, source: str, name: str, here: str) -> AtPlace needs { std.sys.Fs } {
+    let target = p.target(name)
+    let s = std.sys.Fs.lstat(target) catch { _ => return .Nothing }
+    if !(s.kind is .Symlink) { return .Other }
+    // The original takes a link as seen from the current directory.
+    let to = std.sys.Fs.read_link(target) catch { _ => return .Other }
+    if real_path(in_dir(here, to)) == source { .OurLink } else { .Other }
+}
+
+/// Refuses to go on if something is in the way.
+fn ProgramPlace.check(p: ProgramPlace, r: Prepared, here: str) needs { std.sys.Fs } fails { Halt } {
+    for (unit, names) in r.programs() { for name in names { if !p.is_free("${p.store}/$unit/bin/$name", name, here) { fail p.refused(name) } } }
+}
+
+fn ProgramPlace.refused(p: ProgramPlace, name: str) -> Halt {
+    failed(7149, if p.overwrite == "never" { "Path '${p.target(name)}' already exists. Use --overwrite-policy=always to overwrite." } else if p.copied { "Copying '$name' failed." } else { "Symlinking" })
+}
+
+/// Links or copies the programs.
+fn ProgramPlace.fill(p: ProgramPlace, r: Prepared, here: str, say: Say) needs { Machine } fails { Halt } {
+    let answers = Answers {}
+    for (unit, names) in r.programs() {
+        for name in names { if !p.is_free("${p.store}/$unit/bin/$name", name, here) { fail p.refused(name) } }
+        for name in names {
+            say.notice("${if p.copied { "Copying" } else { "Symlinking" }} '$name' to '${p.target(name)}'")
+            if !p.put("${p.store}/$unit/bin", name, here, mut answers)? { fail p.refused(name) }
+        }
+    }
+}
+
+/// Puts a program into its place. False if something is there that has to stay.
+fn ProgramPlace.put(p: ProgramPlace, dir: str, name: str, here: str, mut answers: Answers) -> bool needs { Machine } fails { Halt } {
+    let source = in_dir(dir, name)
+    let target = p.target(name)
+    let there = if p.copied { std.sys.Fs.exists(target) ?? false } else { p.found(source, name, here) == .Other }
+    if there {
+        if p.overwrite == "never" { return false }
+        if p.overwrite == "prompt" && !answers.agrees("Existing file found while installing ${if p.copied { "executable" } else { "symlink" }}. Do you want to overwrite that file? (y/n)")? { return false }
+    }
+    if p.copied {
+        if there { std.sys.Fs.remove(target) catch { e => fail file_failed(target, "removeLink", e.kind) } }
+        std.sys.Fs.copy_file(source, target) catch { e => fail file_failed(source, "copyFile", e.kind) }
+        return true
+    }
+    if there || p.found(source, name, here) == .OurLink { std.sys.Fs.remove(target) catch { e => fail file_failed(target, "removeLink", e.kind) } }
+    std.sys.Fs.symlink(in_dir(path_of_link(normalise(p.dir), dir), name), target) catch { e => fail file_failed(target, "createSymbolicLink", e.kind) }
+    true
+}
+
+/// The pieces of a path with the slashes that end them.
+fn path_pieces(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) != '/' || i + 1 < path.len() && path.byte(i + 1) == '/' { continue }
+        out.push(path[from..i + 1].clone())
+        from = i + 1
+    }
+    if from < path.len() { out.push(path[from..path.len()].clone()) }
+    out
+}
+
+/// How a link in the directory `dir` names the directory `to`.
+fn path_of_link(dir: str, to: str) -> str {
+    let a = path_pieces(dir)
+    let b = path_pieces(to)
+    let same: u64 = 0
+    while same < a.len() && same < b.len() && a[same] == b[same] { same += 1 }
+    let out = ""
+    for _ in same..a.len() { out = in_dir(out, "..") }
+    for i in same..b.len() { out = in_dir(out, b[i]) }
+    out
+}
+
+/// What the user has typed and nobody has read yet.
+struct Answers { waiting: Vec<u8> = [] }
+
+/// Asks until the answer is yes or no.
+fn Answers.agrees(mut a: Answers, question: str) -> bool needs { std.sys.Stdio } fails { Halt } {
+    loop {
+        std.sys.Stdio.write_out("$question? ") catch { _ => () }
+        let line = a.line()?
+        let low = small_letters(line)
+        if low == "y" { return true }
+        if low == "n" { return false }
+        std.sys.Stdio.write_out("Couldn't parse $line, please try again!\n") catch { _ => () }
+        continue()
+    }
+}
+
+fn Answers.line(mut a: Answers) -> str needs { std.sys.Stdio } fails { Halt } {
+    loop {
+        for i in 0..a.waiting.len() {
+            if a.waiting[i] != '\n' { continue }
+            let line = std.text.from_utf8_lossy(a.waiting[0..i])
+            a.waiting = a.waiting[i + 1..a.waiting.len()].to_vec()
+            return line
+        }
+        let more = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut more) catch { _ => 0 }
+        if got == 0 {
+            if a.waiting.is_empty() { fail failed(BARE, "<stdin>: hGetLine: end of file") }
+            let rest = std.text.from_utf8_lossy(a.waiting)
+            a.waiting = []
+            return rest
+        }
+        a.waiting.push_bytes(more.view_of())
+        continue()
+    }
+}
+
+// ---- Libraries ----
+
+/// An environment file for GHC that lists libraries.
+struct LibraryList {
+    file: str = ""
+    /// Whether the user has to be told that there is such a file now.
+    is_news: bool
+    /// The units that are listed, and the versions of their packages.
+    units: Vec<str> = []
+    packages: Vec<(str, VersionRange)> = []
+    /// The unit of `base`, and the package databases besides the store.
+    base: Option<str> = .None
+    databases: Vec<str> = []
+}
+
+/// Reads the environment file that libraries are to be added to.
+fn InstallSwitches.library_list(s: InstallSwitches, c: Compiler, user: UserDirs, here: str, say: Say) -> LibraryList needs { Machine } {
+    let system = environment_system(c.target.platform(), c.id())
+    let file = "${user.home}/.ghc/$system/environments/default"
+    if s.environment is .Some(name) {
+        if without_extension(file_name(name)) == name { file = "${user.home}/.ghc/$system/environments/$name" } else {
+            file = normalise(in_dir(here, name))
+            if !name.ends_with("/") { file = without_slash(file) }
+            if is_dir(file) { file = in_dir(file, ".ghc.environment.$system") }
+        }
+    }
+    if is_file(file) {
+        if read_environment(text_of(file)) is .Some(units) { return LibraryList { file, is_news: false, units: units.clone() } }
+        say.warn("The environment file $file is unparsable. Libraries cannot be installed.")
+    }
+    LibraryList { file, is_news: s.environment.is_none() }
+}
+
+/// Finds out what the listed units are. Those of packages that are installed now are left out, if the
+/// user wants that.
+fn LibraryList.look_up(mut l: LibraryList, p: Purchase, c: Compiler, user: UserDirs, v: Invocation) needs { Machine } fails { Halt } {
+    l.databases = p.settings.databases()
+    let installed = Installed.new()
+    let all = l.databases.clone()
+    all.push(StoreLayout.of(p.store, c).package_db())
+    for name in all {
+        let db = c.database(name, user.home)
+        if std.sys.Fs.exists(db) ?? false { installed.read(db) catch { e => fail failed(0, "${e.path}: ${e.text}") } }
+    }
+    let last = Version.of([])
+    for at in installed.named("base") {
+        let b = installed.packages[at.to_u64()]
+        if l.base.is_none() || b.version > last {
+            last = b.version.clone()
+            l.base = .Some(b.unit.clone())
+        }
+    }
+
+    let targets = [k.description.package.name.clone() for k in p.packages]
+    for (name, _) in p.settings.extra_packages { targets.push(name.clone()) }
+    let both: Vec<str> = []
+    let listed = l.units.clone()
+    l.units = []
+    for unit in listed {
+        let .Some(at) = installed.by_unit(unit) else { continue }
+        let k = installed.packages[at.to_u64()]
+        if is_among(targets, k.package) {
+            both.push(k.package.clone())
+            continue
+        }
+        l.packages.push((k.package.clone(), VersionRange.This { v: k.version.clone() }))
+        l.units.push(unit.clone())
+    }
+    if !both.is_empty() && !v.last_said("force-reinstalls", "no-force-reinstalls") {
+        both.sort()
+        drop_repeats(mut both)
+        fail failed(7145, "Packages requested to install already exist in environment file at ${l.file}. Overwriting them may break other packages. Use --force-reinstalls to proceed anyway. Packages: ${std.text.join(both, ", ")}")
+    }
+}
+
+/// Whether the option `yes` was given, and `no` not after it.
+fn Invocation.last_said(v: Invocation, yes: str, no: str) -> bool {
+    let on = false
+    for g in v.given { if g.name == yes { on = true } else if g.name == no { on = false } }
+    on
+}
+
+/// Adds the libraries that were wanted, and writes the file.
+fn LibraryList.write(l: LibraryList, r: Prepared, c: Compiler, store: str, say: Say) needs { Machine } fails { Halt } {
+    let text = "clear-package-db\n"
+    let all = l.databases.clone()
+    all.push(store.clone())
+    for db in all { if !is_file_db(db) { text.push("$db-package-db\n") } else if std.sys.Fs.exists(db) ?? false { text.push("package-db $db\n") } }
+    let units: Vec<str> = if l.base is .Some(b) { [b.clone()] } else { [] }
+    units.append_cloned(l.units)
+    for x in r.chosen { if x.kind is .Library | .SubLibrary { units.push(r.planned.overview.units[x.unit.to_u64()].id.clone()) } }
+    drop_repeats(mut units)
+    for u in units { text.push("package-id $u\n") }
+    std.sys.Fs.make_dir_all(dir_of(l.file)) catch { e => fail file_failed(dir_of(l.file), "createDirectory", e.kind) }
+    std.sys.Fs.write_atomic(l.file, text) catch { e => fail file_failed(l.file, "openTempFile", e.kind) }
+    if l.is_news { say.warn("The libraries were installed by creating a global GHC environment file at:\n${l.file}\n\n$NEWS_OF_LIBRARIES") }
+}
+
+const NEWS_OF_LIBRARIES: str = "The presence of such an environment file is likely to confuse or break other tools because it changes GHC's behaviour: it changes the default package set in ghc and ghci from its normal value (which is \"all boot libraries\"). GHC environment files are little-used and often not tested for.
+
+Furthermore, management of these environment files is still more difficult than it could be; see e.g. https://github.com/haskell/cabal/issues/6481 .
+
+Double-check that creating a global GHC environment file is really what you wanted! You can limit the effects of the environment file by creating it in a specific directory using the --package-env flag. For example, use:
+
+cabal install --lib <packages...> --package-env .
+
+to create the file in the current directory."
+
+/// The units that an environment file lists. Nothing if it can't be read.
+fn read_environment(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let lines = split_all(text.replace("\r\n", "\n"), "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let last = i + 1 == lines.len()
+        if line == "" && last { continue }
+        if line.contains("\r") { return .None }
+        if line.starts_with("--") || line == "global-package-db" || line == "user-package-db" || line == "clear-package-db" { continue }
+        if line.starts_with("package-id") {
+            let unit = line[10..line.len()].trim().clone()
+            if !only_has(unit, "-_.+") || line.ends_with(" ") { return .None }
+            out.push(unit)
+            continue
+        }
+        // The path of a database has to be followed by another line.
+        if line.starts_with("package-db") && line.len() > 10 && !last { continue }
+        return .None
+    }
+    .Some(out)
+}
+
+test "links to programs" {
+    assert path_pieces("/a//b/c") == ["/", "a//", "b/", "c"]
+    assert path_of_link("/h/.local/bin", "/h/.local/state/store/x/bin") == "../state/store/x/bin"
+    assert path_of_link("bin", "/s/x/bin") == "/s/x/bin"
+    assert path_of_link("/h/bin/", "/h/s/bin") == "../s/bin"
+}
+
+test "environment files" {
+    assert read_environment("-- a\nclear-package-db\nglobal-package-db\npackage-db /x y\npackage-id a-1-in\npackage-id b\n") == .Some(["a-1-in", "b"])
+    assert read_environment("package-id a b\n").is_none() && read_environment("x\n").is_none() && read_environment("package-db /x").is_none()
+    assert read_environment("") == .Some([])
+}

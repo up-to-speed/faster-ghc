@@ -1,0 +1,199 @@
+// The packages a plan can be made of: those of the project, and those of the repositories. Follows
+// getSourcePackagesAtIndexState (Distribution.Client.IndexUtils) and what planPackages and
+// Distribution.Client.Dependency do to descriptions before solving (cabal-install 3.14.1.0,
+// BSD-3-Clause). Descriptions are read when somebody asks for them.
+namespace fhc.cabal
+
+/// Where a package's files are.
+@derive(Copy, std.Eq)
+pub enum PackagePlace {
+    /// One of the project's packages, by number.
+    Local { at: u32 },
+    /// A package of a repository, and the block of the archive with its .cabal file.
+    Repo { repo: u32, block: u32 },
+}
+
+/// One version of a package.
+pub struct Source {
+    pub name: str
+    pub version: Version
+    pub place: PackagePlace
+    description: Option<GenericPackage>
+    /// The format version a .cabal file needs that can't be read.
+    unreadable: Version
+}
+
+/// A version the solver can choose, and its number in `Sources.all`.
+pub struct Candidate { pub version: Version, pub at: u32 }
+
+/// The .cabal file is written in a format this version doesn't know.
+pub struct NewerFormat { pub needs: Version }
+
+pub struct Sources {
+    pub all: Vec<Source>
+    pub repos: Vec<RepoIndex>
+    /// The open archives of `repos`.
+    archives: Vec<i32>
+    /// The project's packages in `all`, by name.
+    locals: Map<str, Vec<u32>>
+    pub newer: Relax
+    pub older: Relax
+    /// The setup dependencies of packages with a `Setup.hs` that doesn't state them.
+    windows: bool
+}
+
+pub fn Sources.new() -> Sources {
+    Sources { all: [], repos: [], archives: [], locals: Map.new(), newer: Relax.none(), older: Relax.none(), windows: false }
+}
+
+/// Adds a repository. A later one's packages count before the same packages of an earlier one.
+pub fn Sources.add_repo(mut s: Sources, move r: RepoIndex) needs { std.sys.Fs } fails { IndexError } {
+    let path = r.source()
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail IndexError { path, text: "${e}" } }
+    s.archives.push(std.os.into_raw(move fd))
+    s.repos.push(move r)
+}
+
+/// Closes the archives.
+pub fn Sources.close(mut s: Sources) needs { std.sys.Fs } {
+    for raw in s.archives { std.sys.Fs.close(std.os.from_raw(raw)) catch { e => () } }
+    s.archives.clear()
+}
+
+/// Adds a package of the project. It hides the same version in the repositories.
+pub fn Sources.add_local(mut s: Sources, move g: GenericPackage) -> u32 {
+    let at = s.all.len().to_u32()
+    let name = g.package.name.clone()
+    s.prepare(mut g)
+    s.all.push(Source { name: name.clone(), version: g.package.version.clone(), place: .Local { at }, description: .Some(g), unreadable: Version.of([]) })
+    if s.locals.index_of_str_opt(name) is .Some(i) {
+        let list = s.locals.values_view()[i].clone()
+        list.push(at)
+        s.locals.insert(name, move list)
+    } else { s.locals.insert(name, [at]) }
+    at
+}
+
+/// Every version of a package.
+pub fn Sources.versions(mut s: Sources, name: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    if s.locals.index_of_str_opt(name) is .Some(i) {
+        for at in s.locals.values_view()[i] {
+            let version = s.all[at.to_u64()].version.clone()
+            out.retain { c: Candidate => c.version != version }
+            out.push(Candidate { version, at })
+        }
+    }
+    let known = out.len()
+    for r in 0..s.repos.len() {
+        for l in s.repos[r].versions(name) {
+            let taken = false
+            for i in 0..out.len() {
+                if out[i].version != l.version { continue }
+                taken = true
+                if i >= known { s.all[out[i].at.to_u64()].place = .Repo { repo: r.to_u32(), block: l.block } }
+            }
+            if taken { continue }
+            let at = s.all.len().to_u32()
+            s.all.push(Source { name: name.clone(), version: l.version.clone(), place: .Repo { repo: r.to_u32(), block: l.block }, description: .None, unreadable: Version.of([]) })
+            out.push(Candidate { version: l.version.clone(), at })
+        }
+    }
+    out
+}
+
+/// The names of repositories' packages that are `name` if capital letters don't count, in order.
+pub fn Sources.names_like(s: Sources, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.repos { out.append_move(r.names_like(name)) }
+    out.sort()
+    drop_repeats(mut out)
+    out
+}
+
+/// The text of a package's .cabal file, as its repository has it.
+pub fn Sources.text(s: Sources, at: u32) -> Vec<u8> needs { std.sys.Fs } fails { IndexError } {
+    let .Repo { repo, block } = s.all[at.to_u64()].place else { return [] }
+    let fd = std.os.from_raw(s.archives[repo.to_u64()])
+    let got = try s.repos[repo.to_u64()].file(fd, block)
+    std.os.into_raw(move fd)
+    got?
+}
+
+/// A package's description with the project's settings applied. Give it back with `keep`, or the
+/// next one to ask waits for it to be read again.
+pub fn Sources.take(mut s: Sources, at: u32) -> GenericPackage needs { std.sys.Fs } fails { NewerFormat } {
+    let i = at.to_u64()
+    let known: Option<GenericPackage> = .None
+    std.mem.swap(mut known, mut s.all[i].description)
+    if move known is .Some(g) { return g }
+    if !s.all[i].unreadable.is_null() { fail NewerFormat { needs: s.all[i].unreadable.clone() } }
+    let text = s.text(at) catch { e => [] }
+    let parsed = parse_package(text) catch { e => {
+        s.all[i].unreadable = format_version(text)
+        fail NewerFormat { needs: s.all[i].unreadable.clone() }
+    } }
+    let g = move parsed.package
+    s.prepare(mut g)
+    g
+}
+
+pub fn Sources.keep(mut s: Sources, at: u32, move g: GenericPackage) { s.all[at.to_u64()].description = .Some(g) }
+
+/// Fills in setup dependencies and leaves out the bounds the project doesn't want.
+fn Sources.prepare(s: Sources, mut g: GenericPackage) {
+    let type_ = g.package.build_type()
+    if (type_ == .Custom || type_ == .Hooks) && g.package.setup_depends.is_none() {
+        g.package.setup_depends = .Some(default_setup(g.package, s.windows))
+        g.package.setup_assumed = true
+    }
+    g.relax(s.newer, false)
+    g.relax(s.older, true)
+}
+
+const SETUP_PACKAGES: [str; 12] = [
+    "array", "base", "binary", "bytestring", "containers", "deepseq", "directory", "filepath", "pretty", "process", "time", "transformers",
+]
+
+/// What a `Setup.hs` may import when its package doesn't say.
+fn default_setup(p: Package, windows: bool) -> Vec<Dependency> {
+    let out: Vec<Dependency> = []
+    for name in SETUP_PACKAGES { out.push(Dependency { package: name.clone(), range: .any(), libraries: [""] }) }
+    for name in [if windows { "Win32" } else { "unix" }, "ghc-prim", "template-haskell"] {
+        out.push(Dependency { package: name.clone(), range: .any(), libraries: [""] })
+    }
+    if p.name != "Cabal" {
+        let range = VersionRange.Intersect { a: .OrLater { v: p.spec.first_library() }, b: .Earlier { v: Version.of([1, 25]) } }
+        out.push(Dependency { package: "Cabal", range, libraries: [""] })
+    }
+    out
+}
+
+const FORMATS: [(u64, u64); 20] = [
+    (1, 0), (1, 2), (1, 4), (1, 6), (1, 8), (1, 10), (1, 12), (1, 18), (1, 20), (1, 22), (1, 24),
+    (2, 0), (2, 2), (2, 4), (3, 0), (3, 4), (3, 6), (3, 8), (3, 12), (3, 14),
+]
+
+/// The first Cabal library that knows a format version: the one after the previous format's.
+pub fn Spec.first_library(s: Spec) -> Version {
+    for i in 1..FORMATS.len() { if FORMATS[i] == (s.major, s.minor) { return Version.of([FORMATS[i - 1].0, FORMATS[i - 1].1 + 1]) } }
+    Version.of([1, 0])
+}
+
+/// The version on the first line of a .cabal file nobody could read.
+fn format_version(text: [u8]) -> Version {
+    let first = ""
+    for line in std.text.lines(std.text.from_utf8_lossy(text)) {
+        first = line.clone()
+        break
+    }
+    let colon = first.find(":") ?? 0
+    if first == "" { return Version.of([0]) }
+    parse_version(first[colon + 1..first.len()].trim().clone()) ?? Version.of([0])
+}
+
+test "the first library for a format" {
+    assert Spec.of(3, 0).first_library() == Version.of([2, 5])
+    assert Spec.of(2, 0).first_library() == Version.of([1, 25])
+    assert Spec.of(1, 0).first_library() == Version.of([1, 0])
+}

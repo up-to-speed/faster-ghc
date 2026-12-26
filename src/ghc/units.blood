@@ -1,0 +1,358 @@
+// The packages that a command sees: which databases there are, which units in them can be used, which of them can be imported from, and in which order they
+// are linked.
+//
+// Ported from GHC.Unit.State of GHC 9.8.4. GHC keeps units and package names in maps whose order is the order in which it first met each name. That order
+// decides which of two equal packages wins and how libraries follow each other in the linker's command, so it is kept here as `ranks`.
+namespace fhc.ghc
+
+/// A unit of a package database
+pub struct GhcUnit {
+    /// What its database says, with directories in the place of variables
+    raw: fhc.ghc_pkg.Unit,
+    /// Its id in the database
+    real_id: str,
+    /// The id under which GHC knows it. That is the package's name for the packages that GHC itself knows (`base`), else `real_id`.
+    id: str,
+    /// The ids of the units that it needs, as GHC knows them
+    depends: Vec<str>,
+    /// The place of its database. A later one wins.
+    database: u64,
+}
+
+/// `UnitVisibility`: what can be imported from a unit
+pub struct Visibility {
+    /// All its modules, under their own names
+    all: bool,
+    renamed: Vec<(str, str)>,
+    package: str,
+    /// Whether an option names the unit
+    asked: bool,
+}
+
+/// `UnitState`
+pub struct UnitState {
+    /// The units that can be used, by `real_id`, in the order of their ranks
+    units: Map<str, GhcUnit>,
+    /// The units from which something can be imported, by `real_id`, in the order of their ranks
+    visible: Map<str, Visibility>,
+    /// The `real_id` of each unit by `id`
+    places: Map<str, str>,
+    /// `preloadUnits` by `real_id`: the units that are always linked. Each comes after those that it needs, so the linker gets them the other way round.
+    preload: Vec<str>,
+    ranks: Map<str, u64>,
+}
+
+/// The packages whose ids GHC replaces by their names (`wiredInUnitIds`), in its order
+priv const WIRED_IN: [str; 5] = ["ghc-prim", "ghc-bignum", "base", "rts", "template-haskell"]
+
+priv fn UnitState.note(mut s: UnitState, name: str) { if s.ranks.lookup(name) is .None { s.ranks.insert(name.clone(), s.ranks.len()) } }
+
+priv fn UnitState.rank(s: UnitState, name: str) -> u64 { s.ranks.get_cloned(name) ?? std.u64.MAX }
+
+/// The directories of the package databases, the most important one last: `getUnitDbRefs`.
+priv fn database_dirs(f: Flags, library_dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { NotOurs } {
+    let global = fhc.cabal.in_dir(library_dir, "package.conf.d")
+    // The most important one first, as GHC has it while it reads options. An empty text stands for the user's.
+    let dirs: Vec<Option<str>> = [.None, .Some(global.clone())]
+    if std.sys.Env.var("GHC_PACKAGE_PATH") is .Some(path) {
+        let ends = path.ends_with(":")
+        let own: Vec<Option<str>> = []
+        for p in (if ends { path[..path.len() - 1].clone() } else { path.clone() }).split(":") { own.push(.Some(if p == "" { "." } else { p.clone() })) }
+        if ends { for d in dirs { own.push(d.clone()) } }
+        dirs = move own
+    }
+    for flag in f.databases {
+        match flag {
+            .Path { path } => dirs.insert(0, .Some(path.clone())) catch { _ => {} }
+            .Global => dirs.insert(0, .Some(global.clone())) catch { _ => {} }
+            .User => dirs.insert(0, .None) catch { _ => {} }
+            .NoUser => dirs = [d.clone() for d in dirs if d is .Some(_)]
+            .NoGlobal => dirs = [d.clone() for d in dirs if !(d is .Some(p) && p == global)]
+            .Clear => dirs.clear()
+        }
+    }
+    let out: Vec<str> = []
+    dirs.reverse()
+    for d in dirs {
+        if d is .Some(path) { out.push(path.clone()) } else if user_dir("package.conf.d") is .Some(path) { out.push(path) }
+    }
+    out
+}
+
+/// `versionedAppDir`: a file or directory in GHC's directory in the user's home, if it is there.
+fn user_dir(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    for base in ["$home/.ghc", "${if data.starts_with("/") { data } else { "$home/.local/share" }}/ghc"] {
+        let dir = "$base/aarch64-darwin-9.8.4"
+        if fhc.cabal.is_dir(dir) { return if fhc.cabal.is_dir("$dir/$name") || fhc.cabal.is_file("$dir/$name") { .Some("$dir/$name") } else { .None } }
+    }
+    .None
+}
+
+/// Reads one database: `readUnitDatabase`.
+priv fn UnitState.read_database(mut s: UnitState, dir: str, library_dir: str, number: u64) needs { std.sys.Fs } fails { NotOurs } {
+    let path = fhc.cabal.without_slash(dir)
+    let cache = std.sys.Fs.read("$path/package.cache") catch { _ => {
+        // An empty directory is an empty database.
+        let all = std.sys.Fs.list(path) catch { _ => fail NotOurs { why: "the package database $dir can't be read" } }
+        for e in all { if e.name.ends_with(".conf") { fail NotOurs { why: "the package database $dir has no cache" } } }
+        return ()
+    } }
+    let units = fhc.ghc_pkg.read_cache(move cache) catch { _ => fail NotOurs { why: "the package database $dir is damaged" } }
+    let root = fhc.cabal.dir_of(path)
+    for u in units {
+        let id = u.id()
+        if u.holes().len() > 0 || u.flag(fhc.ghc_pkg.INDEFINITE) { fail NotOurs { why: "the unit $id has holes" } }
+        s.note(id)
+        let raw = u.clone()
+        raw.expand(library_dir, root)
+        s.units.insert(id.clone(), GhcUnit { raw: move raw, real_id: id.clone(), id: id.clone(), depends: u.words(fhc.ghc_pkg.DEPENDS), database: number })
+    }
+    return ()
+}
+
+/// The units in the order of their ranks.
+priv fn UnitState.in_order(s: UnitState) -> Vec<str> {
+    let all = [ (s.rank(id), id.clone()) for id in s.units.keys_view() ]
+    all.sort_by({ (x: (u64, str), y: (u64, str)) -> Ordering => x.0.cmp(y.0) })
+    [ id.clone() for (_, id) in all ]
+}
+
+/// Removes units and all that need them: `removeUnits`.
+priv fn UnitState.remove(mut s: UnitState, ids: Vec<str>) {
+    let left = ids.clone()
+    while left.try_pop() is .Some(id) {
+        if s.units.lookup(id) is .None { continue }
+        s.units.remove(id)
+        for (other, u) in s.units.entries() { if u.depends.contains(id) { left.push(other.clone()) } }
+    }
+}
+
+/// Leaves only units that work: `validateDatabase`.
+priv fn UnitState.validate(mut s: UnitState, f: Flags) fails { NotOurs } {
+    let broken: Vec<str> = []
+    for (id, u) in s.units.entries() { for d in u.depends { if s.units.lookup(d) is .None { broken.push(id.clone()) } } }
+    s.remove(broken)
+    s.no_cycles()?
+    let ignored: Vec<str> = []
+    for name in f.ignored { for (id, u) in s.units.entries() { if u.is_called(name) { ignored.push(id.clone()) } } }
+    s.remove(ignored)
+    let shadowed: Vec<str> = []
+    for (id, u) in s.units.entries() {
+        for (dep, abi) in u.raw.abi_depends() {
+            let same = if s.units.lookup(dep) is .Some(d) { d.raw.text(fhc.ghc_pkg.ABI) == abi } else { false }
+            if !same { shadowed.push(id.clone()) }
+        }
+    }
+    s.remove(shadowed)
+    return ()
+}
+
+/// GHC leaves out units that need each other. That has never been seen, so it isn't done here.
+priv fn UnitState.no_cycles(s: UnitState) fails { NotOurs } {
+    // 1 while a unit's needs are looked at, 2 when it is done
+    let marks: Map<str, u64> = Map.new()
+    for start in s.units.keys_view() {
+        let stack: Vec<(str, u64)> = [(start.clone(), 0)]
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let (id, next) = stack[top].clone()
+            if next == 0 {
+                if marks.get_cloned(id) == .Some(2) {
+                    let _ = stack.try_pop()
+                    continue
+                }
+                marks.insert(id.clone(), 1)
+            }
+            let .Some(u) = s.units.lookup(id) else { fail NotOurs { why: "the missing unit $id" } }
+            if next == u.depends.len() {
+                marks.insert(id.clone(), 2)
+                let _ = stack.try_pop()
+                continue
+            }
+            stack[top] = (id.clone(), next + 1)
+            let d = u.depends[next].clone()
+            if marks.get_cloned(d) == .Some(1) { fail NotOurs { why: "units that need each other" } }
+            if marks.get_cloned(d) is .None { stack.push((d, 0)) }
+        }
+    }
+    return ()
+}
+
+/// `matchingStr`: a unit's package, with or without its version
+priv fn GhcUnit.is_called(u: GhcUnit, name: str) -> bool {
+    u.raw.package == name || u.raw.package.len() < name.len() && name.starts_with(u.raw.package) && (if u.raw.version.is_null() { u.raw.package == name } else { "${u.raw.package}-${u.raw.version.text()}" == name })
+}
+
+/// `compareByPreference`
+priv fn GhcUnit.preferred(a: GhcUnit, b: GhcUnit) -> Ordering { a.raw.version.cmp(b.raw.version).then(a.database.cmp(b.database)) }
+
+/// The most preferable of some units: the first of `sortByPreference`.
+priv fn UnitState.best(s: UnitState, ids: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    for id in ids {
+        if best is .Some(old) {
+            if s.units.lookup(id) is .Some(u) && s.units.lookup(old) is .Some(v) && u.preferred(v) is .Greater { best = .Some(id.clone()) }
+        } else { best = .Some(id.clone()) }
+    }
+    best
+}
+
+/// Works out the state of a command: `mkUnitState`.
+pub fn UnitState.read(f: Flags, library_dir: str) -> UnitState needs { std.sys.Env, std.sys.Fs } fails { NotOurs } {
+    let s = UnitState { units: Map.new(), visible: Map.new(), places: Map.new(), preload: [], ranks: Map.new() }
+    let dirs = database_dirs(f, library_dir)?
+    for i in 0..dirs.len() { s.read_database(dirs[i], library_dir, i)? }
+    s.validate(f)?
+    let order = s.in_order()
+    // Which packages can be used without an option: of each name the most preferable one, if it is exposed.
+    let best: Map<str, str> = Map.new()
+    if !f.hide_all {
+        for id in order {
+            let .Some(u) = s.units.lookup(id) else { continue }
+            s.note(u.raw.package)
+            let wins = if best.lookup(u.raw.package) is .Some(old) && s.units.lookup(old) is .Some(v) { !(v.preferred(u) is .Greater) } else { true }
+            if wins { best.insert(u.raw.package.clone(), id.clone()) }
+        }
+    }
+    let visible: Map<str, Visibility> = Map.new()
+    for id in order {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        if !u.raw.flag(fhc.ghc_pkg.EXPOSED) { continue }
+        s.note(u.raw.package)
+        let .Some(top) = best.lookup(u.raw.package) else { continue }
+        let .Some(v) = s.units.lookup(top) else { continue }
+        if u.preferred(v) is .Equal { visible.insert(id.clone(), Visibility { all: true, renamed: [], package: u.raw.package.clone(), asked: false }) }
+    }
+    for flag in f.packages { s.apply(flag, order, f.hide_all, mut visible)? }
+    s.wire_in(order, visible)
+    s.visible = s.sorted(move visible)
+    // `closeUnitDeps`: what is needed first goes to the end, as linkers want it.
+    let wanted: Vec<str> = []
+    if f.link_packages { for name in ["base", "rts"] { if name != f.unit && s.places.lookup(name) is .Some(id) { wanted.push(id.clone()) } } }
+    for (id, v) in s.visible.entries() { if v.asked { wanted.push(id.clone()) } }
+    let all: Vec<str> = []
+    for id in wanted { s.add_unit(mut all, id)? }
+    s.preload = move all
+    s
+}
+
+/// The map in the order of the ranks of the ids that GHC knows.
+priv fn UnitState.sorted(s: UnitState, move visible: Map<str, Visibility>) -> Map<str, Visibility> {
+    let all: Vec<(u64, str)> = []
+    for id in visible.keys_view() { if s.units.lookup(id) is .Some(u) { all.push((s.rank(u.id), id.clone())) } }
+    all.sort_by({ (x: (u64, str), y: (u64, str)) -> Ordering => x.0.cmp(y.0) })
+    let out: Map<str, Visibility> = Map.new()
+    for (_, id) in all { if visible.lookup(id) is .Some(v) { out.insert(id.clone(), v.clone()) } }
+    out
+}
+
+/// `applyPackageFlag`
+priv fn UnitState.apply(mut s: UnitState, flag: PackageFlag, order: Vec<str>, hide_all: bool, mut visible: Map<str, Visibility>) fails { NotOurs } {
+    let found: Vec<str> = []
+    for id in order {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        let fits = match flag.wanted {
+            .Name { text } | .Hide { text } => u.is_called(text),
+            .Id { text } => text == id,
+        }
+        if fits { found.push(id.clone()) }
+    }
+    let .Some(id) = s.best(found) else { fail NotOurs { why: "a package that isn't there" } }
+    if flag.wanted is .Hide { .. } {
+        for x in found { visible.remove(x) }
+        return ()
+    }
+    let .Some(u) = s.units.lookup(id) else { return () }
+    let package = u.raw.package.clone()
+    s.note(package)
+    if !hide_all && flag.renamed.is_empty() {
+        let others = [ k.clone() for (k, v) in visible.entries() if k != id && v.package == package ]
+        for k in others { visible.remove(k) }
+    }
+    let v = if visible.lookup(id) is .Some(old) { old.clone() } else { Visibility { all: false, renamed: [], package, asked: true } }
+    v.all = v.all || flag.own_names
+    v.renamed.append_cloned(flag.renamed)
+    v.asked = true
+    visible.insert(id, move v)
+    return ()
+}
+
+/// `findWiredInUnits`
+priv fn UnitState.wire_in(mut s: UnitState, order: Vec<str>, visible: Map<str, Visibility>) {
+    let names: Map<str, str> = Map.new()
+    for name in WIRED_IN {
+        s.note(name)
+        let all = [ id.clone() for id in order if s.units.lookup(id) is .Some(u) && u.raw.package == name ]
+        let exposed = [ id.clone() for id in all if visible.lookup(id) is .Some(_) ]
+        if s.best(if exposed.is_empty() { all } else { exposed }) is .Some(id) { names.insert(id, name.clone()) }
+    }
+    let units: Map<str, GhcUnit> = Map.new()
+    for id in order {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        let new = u.clone()
+        if names.lookup(id) is .Some(name) { new.id = name.clone() }
+        new.depends = [ (if names.lookup(d) is .Some(name) { name.clone() } else { d.clone() }) for d in u.depends ]
+        s.places.insert(new.id.clone(), id.clone())
+        units.insert(id.clone(), move new)
+    }
+    s.units = move units
+}
+
+/// `add_unit`, but with the new ones at the end
+priv fn UnitState.add_unit(s: UnitState, mut all: Vec<str>, id: str) fails { NotOurs } {
+    if all.contains(id) { return () }
+    let .Some(u) = s.units.lookup(id) else { fail NotOurs { why: "the missing unit $id" } }
+    for d in u.depends {
+        let .Some(real) = s.places.lookup(d) else { fail NotOurs { why: "the missing unit $d" } }
+        s.add_unit(mut all, real)?
+    }
+    all.push(id.clone())
+    return ()
+}
+
+/// The units that are always linked, and `more` (ids as GHC knows them) with all that they need, in the order in which the linker gets them:
+/// `preloadUnitsInfo'`.
+pub fn UnitState.linked(s: UnitState, more: Vec<str>) -> Vec<GhcUnit> fails { NotOurs } {
+    let all = s.preload.clone()
+    for id in more {
+        let .Some(real) = s.places.lookup(id) else { fail NotOurs { why: "the missing unit $id" } }
+        s.add_unit(mut all, real)?
+    }
+    all.reverse()
+    let out: Vec<GhcUnit> = []
+    for id in all { out.push(s.unit(id)?) }
+    out
+}
+
+/// The unit with this id, as its database has it
+pub fn UnitState.unit(s: UnitState, real_id: str) -> GhcUnit fails { NotOurs } {
+    let .Some(u) = s.units.lookup(real_id) else { fail NotOurs { why: "the missing unit $real_id" } }
+    u.clone()
+}
+
+/// The values of a field in some units, each once and none empty: `collectIncludeDirs` and its like
+fn once_each(units: Vec<GhcUnit>, field: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for u in units { for w in u.raw.words(field) { if w != "" && seen.insert(w.clone()) { out.push(w.clone()) } } }
+    out
+}
+
+/// All values of a field in some units
+fn all_of(units: Vec<GhcUnit>, field: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in units { out.append_move(u.raw.words(field)) }
+    out
+}
+
+/// The options of the preprocessor that define `MIN_VERSION_text` and its like for the units that can be used
+pub fn UnitState.version_macros(s: UnitState) -> str {
+    let out = ""
+    for id in s.visible.keys_view() {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        out.push(fhc.cpp.version_macros(u.raw.package, u.raw.version.text()))
+    }
+    out
+}

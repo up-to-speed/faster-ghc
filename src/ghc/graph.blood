@@ -1,0 +1,187 @@
+// The modules that a command reaches from its first ones, found through their source files, in the order in which GHC works on them.
+//
+// Ported from GHC.Driver.Make (`downsweep`, `summariseFile`, `summariseModule`, `moduleGraphNodes`, `topSortModuleGraph`), GHC.Parser.Header (`getImports`) and
+// GHC.Unit.Finder of GHC 9.8.4.
+namespace fhc.ghc
+
+/// `ModSummary`: a module of the unit itself, or its `hs-boot` file
+struct ModuleNode {
+    name: str,
+    boot: bool,
+    path: str,
+    location: Location,
+    text: Vec<u8>,
+    source: fhc.parse.Source,
+    /// `ms_srcimps` and `ms_textual_imps`: the modules it imports with and without `{-# SOURCE #-}`, each with the package that the import names
+    source_imports: Vec<(str, str)>,
+    imports: Vec<(str, str)>,
+}
+
+/// `ModuleGraph`. The nodes are in the order of their names, a module before its `hs-boot` file.
+struct ModuleGraph {
+    nodes: Vec<ModuleNode>,
+    places: Map<str, u64>,
+}
+
+/// How a module's text is read: what the preprocessor hears
+struct Reading {
+    options: Vec<str>,
+    macros: str,
+    version_header: str,
+}
+
+fn Reading.of(f: Flags, units: UnitState) -> Reading needs { std.sys.Fs } fails { NotOurs } {
+    let r = Reading { options: f.session.clone(), macros: if f.has_version_macros() { units.version_macros() } else { "" }, version_header: version_header(f, units)? }
+    for d in once_each(units.linked([])?, fhc.ghc_pkg.INCLUDE_DIRS) { r.options.push("-I$d") }
+    r
+}
+
+priv fn node_key(name: str, boot: bool) -> str { if boot { "$name[boot]" } else { name.clone() } }
+
+/// `findHomeModule`: the source file of a module, without its extension, and the extension. An import directory `.` leaves no trace in the path.
+fn Flags.find_source(f: Flags, name: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let path = module_path(name)
+    for d in f.imports {
+        let base = if d == "." { path.clone() } else { fhc.cabal.in_dir(d, path) }
+        for end in ["hs", "lhs", "hsig", "lhsig"] { if fhc.cabal.is_file("$base.$end") { return .Some((base, end.clone())) } }
+    }
+    .None
+}
+
+/// Reads a module's file up to its imports: `getPreprocessedImports`.
+priv fn ModuleNode.read(path: str, f: Flags, r: Reading) -> ModuleNode needs { std.sys.Fs } fails { NotOurs } {
+    let text = read_file(path)?
+    let source = fhc.parse.prepare_with(path, text.clone(), r.options, r.macros)
+    if source.failed() || source.unknown_option != "" { fail NotOurs { why: "the head of $path" } }
+    let boot = source_kind(path) is .Boot
+    let name = source.header.module_.clone()
+    let n = ModuleNode { name: name.clone(), boot, path: path.clone(), location: f.location(path, name, boot), text: move text, source: move source, source_imports: [], imports: [] }
+    let has_prelude = name == "Prelude"
+    // GHC's parser gives the imports of a module's head from the last to the first.
+    for k in 0..n.source.header.imports.len() {
+        let i = n.source.header.imports[n.source.header.imports.len() - 1 - k]
+        if i.source { n.source_imports.push((i.module_.clone(), i.package.clone())) } else {
+            // `mkPrelImports`: an import of the Prelude takes the place of the one that nobody writes, unless it names a package.
+            if i.module_ == "Prelude" && i.package == "" { has_prelude = true }
+            // There is no file for this one.
+            if i.module_ != "GHC.Prim" { n.imports.push((i.module_.clone(), i.package.clone())) }
+        }
+    }
+    if !has_prelude && n.source.exts.has(.ImplicitPrelude) { n.imports.insert(0, ("Prelude", "")) catch { _ => {} } }
+    n
+}
+
+/// Whether an import can be about the unit's own module: it names no package, or this one.
+fn Flags.is_own_import(f: Flags, package: str) -> bool { package == "" || package == "this" || f.package_name == .Some(package.clone()) }
+
+/// `downsweep`: reads all modules that these files and modules reach.
+fn ModuleGraph.read(roots: Vec<str>, f: Flags, r: Reading, excluded: Vec<str>) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } fails { NotOurs } {
+    let g = ModuleGraph { nodes: [], places: Map.new() }
+    // Files to read next. The first ones may have any name, all others are known by the module that they must have.
+    let next: Vec<(str, str)> = []
+    for x in roots {
+        if source_kind(x) is .Haskell | .Boot { next.push((x.clone(), "")) } else {
+            let .Some((base, end)) = f.find_source(x) else { fail NotOurs { why: "the module $x isn't there" } }
+            next.push(("$base.$end", x.clone()))
+        }
+    }
+    let known: Set<str> = Set.new()
+    while !next.is_empty() {
+        let read = std.tasks.par_map_dynamic(next.view_of(), 1, { (item: (str, str)) -> Option<ModuleNode> => (try ModuleNode.read(item.0, f, r)).ok() })
+        let more: Vec<(str, str)> = []
+        let new: Vec<ModuleNode> = []
+        for i in 0..read.len() {
+            let .Some(n) = std.mem.replace(mut read[i], .None) else { fail NotOurs { why: "the head of ${next[i].0}" } }
+            if next[i].1 != "" && n.name != next[i].1 { fail NotOurs { why: "${n.path} has another module" } }
+            let key = node_key(n.name, n.boot)
+            if g.places.lookup(key) is .Some(_) { fail NotOurs { why: "two files with the module ${n.name}" } }
+            known.insert(key.clone())
+            g.places.insert(key, g.nodes.len() + new.len())
+            new.push(move n)
+        }
+        for n in new {
+            // A module's `hs-boot` file belongs to it, and the module to the file.
+            let own = if n.boot { n.path[..n.path.len() - 5].clone() } else { "${n.path}-boot" }
+            if known.insert(node_key(n.name, !n.boot)) {
+                if fhc.cabal.is_file(own) { more.push((own, n.name.clone())) } else if n.boot { fail NotOurs { why: "$own isn't there" } }
+            }
+            for (list, boot) in [(n.source_imports.clone(), true), (n.imports.clone(), false)] {
+                for (name, package) in list {
+                    if !f.is_own_import(package) || excluded.contains(name) || !known.insert(node_key(name, boot)) { continue }
+                    if f.find_source(name) is .Some((base, end)) {
+                        let path = "$base.$end${if boot { "-boot" } else { "" }}"
+                        if fhc.cabal.is_file(path) { more.push((path, name.clone())) }
+                    }
+                }
+            }
+        }
+        for n in new { g.nodes.push(n.clone()) }
+        next = move more
+    }
+    g.sort()
+    g
+}
+
+/// Puts the nodes into the order of `Map NodeKey`.
+priv fn ModuleGraph.sort(mut g: ModuleGraph) {
+    let nodes = std.mem.take(mut g.nodes)
+    nodes.sort_by({ (a: ModuleNode, b: ModuleNode) -> Ordering => a.name.cmp(b.name).then(a.boot.cmp(b.boot)) })
+    g.places.clear()
+    for i in 0..nodes.len() { g.places.insert(node_key(nodes[i].name, nodes[i].boot), i) }
+    g.nodes = move nodes
+}
+
+fn ModuleGraph.place(g: ModuleGraph, name: str, boot: bool) -> Option<u64> { g.places.get_cloned(node_key(name, boot)) }
+
+/// `nodeDependencies`: its own `hs-boot` file and the unit's modules that it imports
+fn ModuleGraph.depends(g: ModuleGraph, n: ModuleNode, f: Flags) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !n.boot && g.place(n.name, true) is .Some(i) { out.push(i) }
+    for (name, package) in n.source_imports { if f.is_own_import(package) && g.place(name, true) is .Some(i) && !out.contains(i) { out.push(i) } }
+    for (name, package) in n.imports { if f.is_own_import(package) && g.place(name, false) is .Some(i) && !out.contains(i) { out.push(i) } }
+    out
+}
+
+/// `topSortModuleGraph False`: the places of the nodes, each after those that it depends on. `linked` says whether there is a program to link at the end, which GHC
+/// counts among the nodes here. Modules that need each other are for the real GHC.
+fn ModuleGraph.order(g: ModuleGraph, f: Flags, linked: bool) -> Vec<u64> fails { NotOurs } {
+    // GHC numbers the nodes from the last to the first.
+    let n = g.nodes.len()
+    let extra: u64 = if linked { 1 } else { 0 }
+    let d = fhc.exact.Digraph.new()
+    if linked {
+        d.vertex()
+        for i in 0..n { d.edge((n - 1 - i + extra).to_u32()) }
+    }
+    for k in 0..n {
+        d.vertex()
+        for i in g.depends(g.nodes[n - 1 - k], f) { d.edge((n - 1 - i + extra).to_u32()) }
+    }
+    d.components()
+    let out: Vec<u64> = []
+    for p in d.parts {
+        if d.is_cyclic(p) { fail NotOurs { why: "modules that import each other" } }
+        let v = d.members[p.from.to_u64()].to_u64()
+        if v >= extra { out.push(n - 1 - (v - extra)) }
+    }
+    out
+}
+
+/// The unit that offers a module to the command, and which module of which unit it is: `lookupModuleWithSuggestions`. Nothing if there is none or more than one.
+fn UnitState.find_module(s: UnitState, name: str, package: str) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for (id, v) in s.visible.entries() {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        if package != "" && u.raw.package != package { continue }
+        let looked: Vec<str> = if v.all { [name.clone()] } else { [] }
+        for (from, to) in v.renamed { if to == name && !looked.contains(from) { looked.push(from.clone()) } }
+        if looked.is_empty() { continue }
+        for (m, other) in u.raw.modules() {
+            if !looked.contains(m) { continue }
+            let here: (str, str) = if other is .Some(x) { if x is .Of { unit, name: real } { (unit.text(), real.clone()) } else { continue } } else { (id.clone(), m.clone()) }
+            if found is .Some(old) && old != here { return .None }
+            found = .Some(here)
+        }
+    }
+    found
+}

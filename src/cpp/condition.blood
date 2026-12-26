@@ -1,0 +1,393 @@
+/// The expressions of `#if` and `#elif`: C's integer arithmetic in 64 bits.
+namespace fhc.cpp
+
+@derive(Copy)
+priv struct Value {
+    bits: u64
+    unsigned: bool
+    /// The name this is, when it's nothing but the name of no macro.
+    name: u32 = 0
+    /// The name that `defined` or `!defined` asks for, when that is all there is.
+    asked: u32 = 0
+    negated: bool = false
+    line: u32 = 0
+    col: u32 = 0
+}
+
+const NO_VALUE: Value = Value { bits: 0, unsigned: false }
+
+/// How tightly `?` binds: the loosest an expression outside parentheses may use.
+const PREC_QUESTION: u8 = 4
+const PREC_COMMA: u8 = 3
+const NO_OPERATOR: u8 = 255
+
+/// Reads the rest of the directive's line as a condition. One with an error in it is false.
+priv fn condition(mut c: Cpp) -> bool needs { std.sys.Fs } {
+    let t = operand(mut c)
+    let v = NO_VALUE
+    let ok = value(mut c, mut t, true, mut v)
+    c.not_defined = if ok && t.kind is .Eod && v.negated { v.asked } else { 0 }
+    if ok && !(t.kind is .Eod) { ok = operators(mut c, mut t, PREC_QUESTION, true, mut v) }
+    if ok && !(t.kind is .Eod) { complain_at(mut c, true, t, "expected end of line in preprocessor expression") }
+    while !(t.kind is .Eod | .Eof) { t = next(mut c, false) }
+    ok && v.bits != 0
+}
+
+priv fn operand(mut c: Cpp) -> Tok needs { std.sys.Fs } { next(mut c, true) }
+
+/// Reads a value and the unary operators before it, starting at `t`, and moves `t` past it. A value that
+/// isn't `live` can't change the result, so problems with it don't matter. False after an error.
+priv fn value(mut c: Cpp, mut t: Tok, live: bool, mut v: Value) -> bool needs { std.sys.Fs } {
+    match t.kind {
+        .Ident => {
+            if t.name == W_DEFINED { return is_defined_value(mut c, mut t, mut v) }
+            let call = c.running.len() == 0 && t.flags & EXPANDED == 0 && word(c, t) == "__has_include"
+            if call { return has_include(mut c, mut t, mut v) }
+            let (line, col) = if t.flags & EXPANDED != 0 { (c.call_line, c.call_col) } else { (t.line, t.col) }
+            if live && c.undef_is_error { complain(mut c, true, line, col, "'${word(c, t)}' is not defined, evaluates to 0") }
+            v = Value { bits: 0, unsigned: false, name: t.name, line, col }
+            t = operand(mut c)
+            true
+        }
+        .Number => {
+            if !integer(mut c, t, live, mut v) { return false }
+            t = operand(mut c)
+            true
+        }
+        .Char => {
+            // Clang has more to say about escapes and about literals of several characters.
+            if t.end - t.start != 3 { c.unsure = true }
+            v = Value { bits: character(c, t), unsigned: false }
+            t = operand(mut c)
+            true
+        }
+        .LParen => {
+            t = operand(mut c)
+            if !value(mut c, mut t, live, mut v) { return false }
+            if !(t.kind is .RParen) {
+                if !operators(mut c, mut t, 1, live, mut v) { return false }
+                v.asked = 0
+                if !(t.kind is .RParen) {
+                    complain_at(mut c, true, t, "expected ')' in preprocessor expression")
+                    return false
+                }
+            }
+            v.name = 0
+            t = operand(mut c)
+            true
+        }
+        .Plus => {
+            t = operand(mut c)
+            if !value(mut c, mut t, live, mut v) { return false }
+            v.name = 0
+            true
+        }
+        .Minus => {
+            t = operand(mut c)
+            if !value(mut c, mut t, live, mut v) { return false }
+            v = Value { bits: minus(0, v.bits), unsigned: v.unsigned }
+            true
+        }
+        .Tilde => {
+            t = operand(mut c)
+            if !value(mut c, mut t, live, mut v) { return false }
+            v = Value { bits: ~v.bits, unsigned: v.unsigned }
+            true
+        }
+        .Exclaim => {
+            t = operand(mut c)
+            if !value(mut c, mut t, live, mut v) { return false }
+            v = Value { asked: v.asked, negated: v.asked != 0, ..truth(v.bits == 0) }
+            true
+        }
+        .Eod | .RParen => {
+            complain_at(mut c, true, t, "expected value in expression")
+            false
+        }
+        _ => {
+            complain_at(mut c, true, t, "invalid token at start of a preprocessor expression")
+            false
+        }
+    }
+}
+
+priv fn truth(yes: bool) -> Value { Value { bits: if yes { 1 } else { 0 }, unsigned: false } }
+
+priv fn word(c: Cpp, t: Tok) -> str { std.text.from_utf8_lossy(clean(c.text, t.start.to_u64(), t.end.to_u64())) }
+
+/// `defined X` or `defined(X)`, from `defined` on
+priv fn is_defined_value(mut c: Cpp, mut t: Tok, mut v: Value) -> bool needs { std.sys.Fs } {
+    if t.flags & EXPANDED != 0 && !in_body(c, t) {
+        complain_at(mut c, false, t, "macro expansion producing 'defined' has undefined behavior")
+    }
+    t = next(mut c, false)
+    let paren = t.kind is .LParen
+    if paren { t = next(mut c, false) }
+    if !macro_name(mut c, t) { return false }
+    v = Value { asked: t.name, ..truth(macro_of(c, t.name) != 0 || word(c, t) == "__has_include") }
+    if paren {
+        t = next(mut c, false)
+        if !(t.kind is .RParen) {
+            complain_at(mut c, true, t, "missing ')' after 'defined'")
+            return false
+        }
+    }
+    t = operand(mut c)
+    true
+}
+
+/// Whether `t`, the token read last, stands in the body of a macro with parameters.
+priv fn in_body(c: Cpp, t: Tok) -> bool {
+    let n = c.running.len()
+    while n > 0 {
+        n -= 1
+        if c.running[n].macro_ == 0 { continue }
+        let m = c.macros[(c.running[n].macro_ - 1).to_u64()]
+        return m.call && t.start >= m.text_from && t.start < m.text_to
+    }
+    false
+}
+
+/// `__has_include("file.h")` or `__has_include(<file.h>)`
+priv fn has_include(mut c: Cpp, mut t: Tok, mut v: Value) -> bool needs { std.sys.Fs } {
+    t = next(mut c, false)
+    if !(t.kind is .LParen) {
+        complain_at(mut c, true, t, "missing '(' after '__has_include'")
+        return false
+    }
+    while class(c.text[c.at]) == B_BLANK { c.at += 1 }
+    let quote = c.text[c.at]
+    let name = header_name(c.text, c.at)
+    if name == "" {
+        complain_at(mut c, true, t, "expected \"FILENAME\" or <FILENAME>")
+        return false
+    }
+    c.at += name.len() + 2
+    let found = false
+    for path in places(c, name, quote == '"') {
+        if std.sys.Fs.exists(path) ?? false { found = true }
+    }
+    // Clang also looks in the system's directories.
+    if !found { c.unsure = true }
+    v = truth(found)
+    t = next(mut c, false)
+    if !(t.kind is .RParen) {
+        complain_at(mut c, true, t, "missing ')' after '__has_include'")
+        return false
+    }
+    t = operand(mut c)
+    true
+}
+
+/// The number `t`, with C's `0x`, `0b` and octal forms and its `U` and `L` suffixes.
+priv fn integer(mut c: Cpp, t: Tok, live: bool, mut v: Value) -> bool {
+    let text = std.bytes.of_str(word(c, t))
+    let n = text.len()
+    let i: u64 = 0
+    let base: u64 = 10
+    if n > 1 && text[0] == '0' {
+        let x = text[1] | 0x20
+        if x == 'x' {
+            base = 16
+            i = 2
+        } else if x == 'b' {
+            base = 2
+            i = 2
+        } else { base = 8 }
+    }
+    let total: u64 = 0
+    let too_large = false
+    let from = i
+    while i < n {
+        let b = text[i]
+        let digit: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() } else if base == 16 && (b | 0x20) >= 'a' && (b | 0x20) <= 'f' { ((b | 0x20) - 'a').to_u64() + 10 } else { break }
+        if digit >= base {
+            if base == 8 && floating(text, i) { break }
+            complain_at(mut c, true, t, "invalid digit '${digit}' in ${if base == 8 { "octal" } else { "binary" }} constant")
+            return false
+        }
+        if total > (0xFFFF_FFFF_FFFF_FFFFu64 - digit) / base { too_large = true } else { total = total * base + digit }
+        i += 1
+    }
+    if floating(text, i) {
+        complain_at(mut c, true, t, "floating point literal in preprocessor expression")
+        return false
+    }
+    let suffix = i
+    let unsigned = false
+    let longs: u64 = 0
+    while i < n {
+        let b = text[i] | 0x20
+        if b == 'u' && !unsigned { unsigned = true }
+        else if b == 'l' && (longs == 0 || longs == 1 && text[i - 1] == text[i]) { longs += 1 }
+        else { break }
+        i += 1
+    }
+    if i < n || i == from && base != 8 {
+        let rest = std.text.from_utf8_lossy(text[suffix..])
+        complain_at(mut c, true, t, "invalid suffix '$rest' on integer constant")
+        return false
+    }
+    if too_large && live { complain_at(mut c, true, t, "integer literal is too large to be represented in any integer type") }
+    if total >> 63 == 1 { c.unsure = true }
+    v = Value { bits: total, unsigned: unsigned || too_large || total >> 63 == 1 }
+    true
+}
+
+/// Whether a number whose digits end at `i` goes on as a floating-point one.
+priv fn floating(text: [u8], i: u64) -> bool {
+    let j = i
+    while j < text.len() && class(text[j]) == B_DIGIT { j += 1 }
+    j < text.len() && (text[j] == '.' || text[j] | 0x20 == 'e' || text[j] | 0x20 == 'p')
+}
+
+/// The value of a character literal: a plain character or a simple escape.
+priv fn character(c: Cpp, t: Tok) -> u64 {
+    let i = t.start.to_u64() + 1
+    let b = c.text[i]
+    if b != '\\' { return b.to_u64() }
+    match c.text[i + 1] {
+        'n' => 10
+        't' => 9
+        'r' => 13
+        '0' => 0
+        'a' => 7
+        'b' => 8
+        'f' => 12
+        'v' => 11
+        other => other.to_u64()
+    }
+}
+
+/// How tightly the binary operator `k` binds. `NO_OPERATOR` when it isn't one.
+priv fn precedence(k: Kind) -> u8 {
+    match k {
+        .Star | .Slash | .Percent => 14
+        .Plus | .Minus => 13
+        .LessLess | .GreaterGreater => 12
+        .Less | .LessEq | .Greater | .GreaterEq => 11
+        .EqualEqual | .ExclaimEq => 10
+        .Amp => 9
+        .Caret => 8
+        .Pipe => 7
+        .AmpAmp => 6
+        .PipePipe => 5
+        .Question => PREC_QUESTION
+        .Colon => 2
+        .Comma => PREC_COMMA
+        .RParen | .Eod => 0
+        _ => NO_OPERATOR
+    }
+}
+
+/// Reports that `t` can't follow the operand `v`.
+priv fn no_operator(mut c: Cpp, t: Tok, v: Value) -> bool {
+    if t.kind is .LParen && v.name != 0 {
+        let text = "function-like macro '${c.names.str_of(v.name)}' is not defined"
+        complain(mut c, true, v.line, v.col, text)
+    } else { complain_at(mut c, true, t, "token is not a valid binary operator in a preprocessor subexpression") }
+    false
+}
+
+/// Precedence climbing: goes on from `v` with the operators at `t` that bind at least as tightly
+/// as `least`.
+priv fn operators(mut c: Cpp, mut t: Tok, least: u8, live: bool, mut v: Value) -> bool needs { std.sys.Fs } {
+    let prec = precedence(t.kind)
+    loop {
+        if prec == NO_OPERATOR { return no_operator(mut c, t, v) }
+        if prec < least { return true }
+        let op = t
+        let right_live = if op.kind is .AmpAmp | .Question { live && v.bits != 0 } else if op.kind is .PipePipe { live && v.bits == 0 } else { live }
+        t = operand(mut c)
+        let r = NO_VALUE
+        if !value(mut c, mut t, right_live, mut r) { return false }
+        let this = prec
+        prec = precedence(t.kind)
+        if prec == NO_OPERATOR { return no_operator(mut c, t, r) }
+        let inner = if op.kind is .Question { PREC_COMMA } else { this + 1 }
+        if prec >= inner {
+            if !operators(mut c, mut t, inner, right_live, mut r) { return false }
+            prec = precedence(t.kind)
+        }
+        if op.kind is .Question {
+            if !(t.kind is .Colon) {
+                complain_at(mut c, true, t, "expected ':'")
+                return false
+            }
+            t = operand(mut c)
+            let other = NO_VALUE
+            let other_live = live && v.bits == 0
+            if !value(mut c, mut t, other_live, mut other) { return false }
+            if !operators(mut c, mut t, this, other_live, mut other) { return false }
+            v = Value { bits: if v.bits != 0 { r.bits } else { other.bits }, unsigned: r.unsigned || other.unsigned }
+            prec = precedence(t.kind)
+            continue
+        }
+        if op.kind is .Colon {
+            complain_at(mut c, true, op, "':' without preceding '?'")
+            return false
+        }
+        if r.bits == 0 && op.kind is .Slash | .Percent {
+            if live {
+                complain_at(mut c, true, op, "${if op.kind is .Slash { "division" } else { "remainder" }} by zero in preprocessor expression")
+                return false
+            }
+            v = NO_VALUE
+            continue
+        }
+        if large(v) || large(r) || r.bits >= 32 && op.kind is .LessLess | .GreaterGreater { c.unsure = true }
+        v = apply(op.kind, v, r)
+    }
+}
+
+/// Whether arithmetic on `v` may overflow or lose its sign, which clang warns about.
+@overflow(wrap)
+priv fn large(v: Value) -> bool { v.unsigned || v.bits + (1u64 << 31) > 1u64 << 32 }
+
+@overflow(wrap)
+priv fn minus(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn apply(op: Kind, a: Value, b: Value) -> Value {
+    let unsigned = a.unsigned || b.unsigned
+    // Signed values compare like unsigned ones once their sign bit is flipped.
+    let flip: u64 = if unsigned { 0 } else { 1u64 << 63 }
+    let (x, y) = (a.bits ^ flip, b.bits ^ flip)
+    match op {
+        .Star => Value { bits: a.bits * b.bits, unsigned }
+        .Plus => Value { bits: a.bits + b.bits, unsigned }
+        .Minus => Value { bits: a.bits - b.bits, unsigned }
+        .Slash | .Percent => {
+            let a_minus = !unsigned && a.bits >> 63 == 1
+            let b_minus = !unsigned && b.bits >> 63 == 1
+            let p = if a_minus { minus(0, a.bits) } else { a.bits }
+            let q = if b_minus { minus(0, b.bits) } else { b.bits }
+            if op is .Slash {
+                let d = p / q
+                return Value { bits: if a_minus != b_minus { minus(0, d) } else { d }, unsigned }
+            }
+            let m = p % q
+            Value { bits: if a_minus { minus(0, m) } else { m }, unsigned }
+        }
+        .LessLess => Value { bits: if b.bits < 64 { a.bits << b.bits } else { 0 }, unsigned: a.unsigned }
+        .GreaterGreater => {
+            let n = if b.bits < 64 { b.bits } else { 63 }
+            let shifted = a.bits >> n
+            // The sign fills the bits that open up.
+            if !a.unsigned && a.bits >> 63 == 1 && n > 0 { shifted |= ~(0xFFFF_FFFF_FFFF_FFFFu64 >> n) }
+            Value { bits: shifted, unsigned: a.unsigned }
+        }
+        .Less => truth(x < y)
+        .LessEq => truth(x <= y)
+        .Greater => truth(x > y)
+        .GreaterEq => truth(x >= y)
+        .EqualEqual => truth(a.bits == b.bits)
+        .ExclaimEq => truth(a.bits != b.bits)
+        .Amp => Value { bits: a.bits & b.bits, unsigned }
+        .Caret => Value { bits: a.bits ^ b.bits, unsigned }
+        .Pipe => Value { bits: a.bits | b.bits, unsigned }
+        .AmpAmp => truth(a.bits != 0 && b.bits != 0)
+        .PipePipe => truth(a.bits != 0 || b.bits != 0)
+        _ => b
+    }
+}

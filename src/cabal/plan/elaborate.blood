@@ -1,0 +1,416 @@
+// Turns the solver's choices into a plan: which components are built, with which options, and the
+// ids of the results. Port of elaborateInstallPlan (Distribution.Client.ProjectPlanning),
+// Distribution.Client.ProjectPlanning.SetupPolicy (cabal-install 3.14.1.0) and of
+// Distribution.Backpack.ConfiguredComponent (Cabal 3.14.1.0), all BSD-3-Clause.
+namespace fhc.cabal
+
+/// What a chosen package is, besides what the solver says.
+pub struct ChosenPackage {
+    pub description: GenericPackage
+    pub place: Place
+    pub local: bool
+    pub flags: Vec<(str, bool)>
+    pub tests: bool
+    pub benchmarks: bool
+    pub source_hash: str = ""
+    pub source_size: u64 = 0
+    pub description_text: Vec<u8> = []
+}
+
+/// A node of the solver's plan: an installed unit or a package to build, and the nodes each of its
+/// components depends on.
+pub struct ChosenNode {
+    pub installed: Option<InstalledPackage>
+    pub source: Option<ChosenPackage>
+    pub links: Vec<ChosenLink>
+}
+
+pub struct ChosenLink {
+    /// Nothing for `Setup.hs`.
+    pub component: Option<(Kind, str)>
+    pub to: u32
+    pub is_program: bool
+}
+
+struct Elaborator {
+    plan: Plan
+    settings: ProjectSettings
+    pkg_config: PkgConfigDb
+    /// By node: what it became.
+    units: Vec<Vec<u32>>
+    passed_on: Vec<PassedOn> = []
+}
+
+/// Makes the plan. `nodes` has dependencies before their users. `remarks` gets what the user should know.
+pub fn elaborate(move nodes: Vec<ChosenNode>, move compiler: Compiler, dist: DistLayout, store: StoreLayout, settings: ProjectSettings, pkg_config: PkgConfigDb, mut remarks: Vec<str>) -> Plan fails { Failure } {
+    let count = nodes.len()
+    let inplace: Vec<bool> = Vec.filled(count, false)
+    let names: Vec<(str, Version)> = []
+    for i in 0..count {
+        let n = nodes[i]
+        if n.source is .Some(s) {
+            names.push((s.description.package.name.clone(), s.description.package.version.clone()))
+            if s.local { inplace[i] = true }
+        }
+        if n.installed is .Some(p) { names.push((p.package.clone(), p.version.clone())) }
+        for l in n.links { if inplace[l.to.to_u64()] { inplace[i] = true } }
+    }
+    let plan = Plan { compiler, dist: dist.clone(), store: StoreLayout { dir: store.dir.clone() }, packages: [], installed: [], units: [], sorted: [] }
+    let e = Elaborator { plan: move plan, settings: settings.clone(), pkg_config: PkgConfigDb { modules: pkg_config.modules.clone() }, units: [] }
+    let locals = Set.new<str>()
+    for n in nodes { if n.source is .Some(s) { if s.local { locals.insert(s.description.package.id()) } } }
+    let kinds = e.library_kinds(nodes, names, locals)
+    for i in 0..count {
+        let made: Vec<u32> = []
+        if nodes[i].installed is .Some(p) {
+            let at = e.plan.installed.len().to_u32()
+            e.plan.installed.push(p.clone())
+            made.push(e.plan.units.len().to_u32())
+            e.plan.units.push(Unit { id: p.unit.clone(), kind: .Installed { at }, libs: [], tools: [], tool_dirs: [], pkg_config: [], parts: [] })
+        }
+        if nodes[i].source is .Some(s) {
+            made = e.package(s, nodes[i].links, inplace[i], kinds[i], nodes, names)?
+            for text in missing_ways(e.own_kinds(s.description.package.name, s.local), e.plan.compiler) { remarks.push("Warning:\n    $text\n    In the ${if inplace[i] { "inplace " } else { "" }}package '${s.description.package.id()}'") }
+        }
+        e.units.push(move made)
+    }
+    let out = move e.plan
+    let order = [i.to_u32() for i in 0..out.units.len()]
+    order.sort_by({ (a: u32, b: u32) -> Ordering => out.units[a.to_u64()].id.cmp(out.units[b.to_u64()].id) })
+    out.sorted = move order
+    out
+}
+
+/// Which kinds of libraries a node's package needs: for sharing, for profiling, for both.
+@derive(Copy)
+struct LibraryKinds { shared: bool = false, profiled: bool = false, profiled_shared: bool = false }
+
+/// The settings that hold for a package, the last ones counting most.
+fn Elaborator.settings_for(e: Elaborator, name: str, local: bool) -> PackageSettings {
+    let out = e.settings.all.clone()
+    if local { out.add(e.settings.local) }
+    if e.settings.by_package.index_of_str_opt(name) is .Some(at) { out.add(e.settings.by_package.values_view()[at]) }
+    out
+}
+
+/// The kinds of libraries that the settings ask for in one package.
+fn Elaborator.own_kinds(e: Elaborator, name: str, local: bool) -> LibraryKinds {
+    let c = e.plan.compiler
+    let own = c.own_way()
+    let o = e.settings_for(name, local).options
+    let dynamic = o.switch_(.DynExe) == .Some(true)
+    let profiled = o.switch_(.Prof) == .Some(true)
+    // Programs linked dynamically need shared libraries, of the kind they are themselves.
+    let shared = o.switch_(.SharedLib)
+    if shared.is_none() && dynamic && !(profiled && c.has_way("p_dyn")) { shared = .Some(true) }
+    let both = o.switch_(.ProfShared)
+    if both.is_none() && dynamic && profiled && c.has_way("p_dyn") { both = .Some(true) }
+    let lib = o.switch_(.ProfLib)
+    if lib.is_none() { lib = o.switch_(.Prof) }
+    LibraryKinds {
+        shared: shared ?? (own == "dyn" && c.has_way("dyn")), profiled: lib ?? (own == "p" && c.has_way("p")),
+        profiled_shared: both ?? (own == "p_dyn" && c.has_way("p_dyn")),
+    }
+}
+
+/// What to say if the compiler can't build some of these kinds.
+fn missing_ways(k: LibraryKinds, c: Compiler) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.profiled && !c.has_way("p") { out.push("Compiler does not support building p libraries, profiling is disabled") }
+    if k.shared && !c.has_way("dyn") { out.push("Compiler does not support building dyn libraries, dynamic libraries are disabled") }
+    if k.profiled_shared && !c.has_way("p_dyn") { out.push("Compiler does not support building p_dyn libraries, profiling dynamic libraries are disabled.") }
+    out
+}
+
+/// A library that others need in some kind has to have its own dependencies in that kind, too.
+fn Elaborator.library_kinds(e: Elaborator, nodes: Vec<ChosenNode>, names: Vec<(str, Version)>, locals: Set<str>) -> Vec<LibraryKinds> {
+    let c = e.plan.compiler
+    let out = [e.own_kinds(name, locals.contains("$name-${version.text()}")) for (name, version) in names]
+    // Users come after what they depend on, so one pass from the end reaches everything.
+    for k in 0..nodes.len() {
+        let i = nodes.len() - 1 - k
+        let mine = out[i]
+        for l in nodes[i].links {
+            if l.component.is_none() || l.is_program { continue }
+            let at = l.to.to_u64()
+            out[at] = LibraryKinds { shared: out[at].shared || mine.shared, profiled: out[at].profiled || mine.profiled, profiled_shared: out[at].profiled_shared || mine.profiled_shared }
+        }
+    }
+    [LibraryKinds { shared: k.shared && c.has_way("dyn"), profiled: k.profiled && c.has_way("p"), profiled_shared: k.profiled_shared && c.has_way("p_dyn") } for k in out]
+}
+
+fn level(o: Options, opt: Opt, or_else: u8) -> u8 {
+    let .Some(text) = o.text(opt) else { return or_else }
+    if text.len() == 1 && text.byte(0) >= '0' && text.byte(0) <= '3' { text.byte(0) - '0' } else { or_else }
+}
+
+fn build_options(o: Options, kinds: LibraryKinds) -> BuildOptions {
+    let both = o.text(.ProfDetail)
+    BuildOptions {
+        vanilla: o.switch_(.VanillaLib) ?? true, shared: kinds.shared, static_: o.switch_(.StaticLib) ?? false, profiled: kinds.profiled,
+        profiled_shared: kinds.profiled_shared, ghci: o.switch_(.GhciLib) ?? false, dynamic_exe: o.switch_(.DynExe) ?? false,
+        static_exe: o.switch_(.StaticExe) ?? false, profiled_exe: o.switch_(.Prof) ?? false, coverage: o.switch_(.Coverage) ?? false,
+        optimization: level(o, .Optimization, 1), split_objs: o.switch_(.SplitObjs) ?? false, split_sections: o.switch_(.SplitSections) ?? false,
+        strip_libs: o.switch_(.StripLibs) ?? false, strip_exes: o.switch_(.StripExes) ?? false, debug_info: level(o, .DebugInfo, 0),
+        relocatable: o.switch_(.Relocatable) ?? false,
+        // cabal gives libraries the programs' detail and the other way round.
+        library_detail: o.text(.ProfDetail) ?? "default", program_detail: o.text(.ProfLibDetail) ?? both ?? "default",
+    }
+}
+
+/// Which component a dependency is.
+fn Elaborator.provides(e: Elaborator, unit: u32, package: str, kind: Kind, name: str) -> bool {
+    let u = e.plan.units[unit.to_u64()]
+    match u.kind {
+        .Installed { at } => {
+            let p = e.plan.installed[at.to_u64()]
+            p.package == package && p.library == name && (kind == .Library || kind == .SubLibrary)
+        }
+        .Component { package: at, part } => {
+            let p = e.plan.packages[at.to_u64()].package
+            let c = p.components[part.to_u64()]
+            p.name == package && c.kind == kind && c.name == name
+        }
+        .Whole { package: at } => {
+            let p = e.plan.packages[at.to_u64()].package
+            if p.name != package { return false }
+            for c in p.components { if c.kind == kind && c.name == name && c.build.buildable { return true } }
+            false
+        }
+    }
+}
+
+fn Elaborator.find(e: Elaborator, units: Vec<u32>, package: str, kind: Kind, name: str) -> Option<u32> {
+    for u in units { if e.provides(u, package, kind, name) { return .Some(u) } }
+    .None
+}
+
+fn Elaborator.unit_package(e: Elaborator, unit: u32) -> str {
+    let u = e.plan.units[unit.to_u64()]
+    if u.kind is .Installed { at } { return e.plan.installed[at.to_u64()].package.clone() }
+    if e.plan.package_of(u) is .Some(at) { e.plan.packages[at.to_u64()].package.name.clone() } else { "" }
+}
+
+fn push_new(mut into: Vec<u32>, u: u32) { if !into.contains(u) { into.push(u) } }
+
+/// A package's units: one for each component, or one for all of it.
+fn Elaborator.package(mut e: Elaborator, s: ChosenPackage, links: Vec<ChosenLink>, inplace: bool, kinds: LibraryKinds, nodes: Vec<ChosenNode>, names: Vec<(str, Version)>) -> Vec<u32> fails { Failure } {
+    let target = e.plan.compiler.target
+    let done = s.description.finalize(FlagChoice { flags: s.flags.clone() }, Requested { tests: s.tests, benchmarks: s.benchmarks }, target, { d => true }) catch { _ => fail Failure { code: 0, text: "Failed to finalizePD in elaborateSolverToCommon" } }
+    let p = move done.package
+    for c in p.components { if !c.signatures.is_empty() { fail Failure { code: 0, text: "${p.id()}: packages with signatures (Backpack) are not supported yet." } } }
+    let settings = e.settings_for(p.name, s.local)
+    let has = (false, false)
+    for c in p.components {
+        if c.kind == .Test { has.0 = true }
+        if c.kind == .Benchmark { has.1 = true }
+    }
+    let o = settings.options
+    let documentation = o.switch_(.Documentation) ?? false
+    let whole: Vec<str> = []
+    match p.build_type() {
+        .Configure => whole.push("build-type is Configure"),
+        .Custom => whole.push("build-type is Custom"),
+        .Hooks => whole.push("build-type is Hooks"),
+        .Make => whole.push("build-type is Make"),
+        .Simple => (),
+    }
+    if p.spec < Spec.of(1, 8) { whole.push("cabal-version is less than 1.8") }
+    let order = p.build_order(s.tests, s.benchmarks) catch { c => fail wrong_package(p.id(), inplace, hung("Dependency cycle between the following components:", c.names)) }
+    if order.is_empty() { whole.push("there are no buildable components") }
+    if e.settings.options.switch_(.PerComponent) == .Some(false) { whole.push("you passed --disable-per-component") }
+    let custom = p.build_type() == .Custom || p.build_type() == .Hooks
+    let setup: SetupStyle = .Internal
+    if custom && !p.setup_assumed { setup = .Explicit } else if custom { setup = .Implicit } else if p.spec > Spec.of(3, 14) { setup = .External }
+    let setup_version = Version.of([3, 14, 1, 0])
+    if setup == .Implicit && p.name == "Cabal" { setup_version = p.version.clone() } else if setup != .Internal {
+        setup_version = cabal_of_setup(links, nodes, names) ?? p.spec.first_library()
+    }
+    let at = e.plan.packages.len().to_u32()
+    let hash = if s.description_text.is_empty() { "" } else { hash_bytes(s.description_text) }
+    let build = build_options(o, kinds)
+    e.plan.packages.push(PlanPackage {
+        package: move p, place: s.place.clone(), flags: s.flags.clone(), flag_defaults: [(f.name.clone(), f.default) for f in s.description.flags], tests: s.tests,
+        benchmarks: s.benchmarks, wants_tests: if has.0 { o.switch_(.Tests) } else { .None }, wants_benchmarks: if has.1 { o.switch_(.Benchmarks) } else { .None },
+        description_hash: hash, source_hash: s.source_hash.clone(), source_size: s.source_size, description_text: s.description_text.clone(), local: s.local, inplace, setup,
+        setup_version, build, settings, documentation, whole: whole.clone(),
+    })
+    let mine: Vec<u32> = []
+    let parts: Vec<PartDepends> = []
+    for part in order {
+        let used: Vec<UsedLibrary> = []
+        let d = e.part_depends(at, part, links, mine, whole.is_empty(), mut used)?
+        if whole.is_empty() {
+            let u = Unit { id: "", kind: .Component { package: at, part }, libs: move d.libs, tools: move d.tools, tool_dirs: move d.tool_dirs, pkg_config: move d.pkg_config, parts: [] }
+            u.id = e.unit_id(u)
+            e.link(at, part, used, u.id)?
+            mine.push(e.add_unit(move u))
+        } else {
+            e.link(at, part, used, "")?
+            parts.push(d)
+        }
+    }
+    if whole.is_empty() { return mine }
+    e.whole_package(at, order, move parts, links, custom)?
+}
+
+/// The version of Cabal among what a package's setup needs, directly or not.
+fn cabal_of_setup(links: Vec<ChosenLink>, nodes: Vec<ChosenNode>, names: Vec<(str, Version)>) -> Option<Version> {
+    let seen = Set.new<u32>()
+    let todo: Vec<u32> = []
+    for l in links { if l.component.is_none() && !l.is_program { todo.push(l.to) } }
+    while !todo.is_empty() {
+        let .Some(n) = todo.try_pop() else { break }
+        if !seen.insert(n) { continue }
+        if names[n.to_u64()].0 == "Cabal" { return .Some(names[n.to_u64()].1.clone()) }
+        for l in nodes[n.to_u64()].links { if l.component.is_some() && !l.is_program { todo.push(l.to) } }
+    }
+    .None
+}
+
+/// What a component depends on. `mine` are the units of the package's components before it. When
+/// the package is built as a whole, other components of it don't count.
+fn Elaborator.part_depends(e: Elaborator, package: u32, part: u32, links: Vec<ChosenLink>, mine: Vec<u32>, single: bool, mut used: Vec<UsedLibrary>) -> PartDepends fails { Failure } {
+    let p = e.plan.packages[package.to_u64()].package
+    let c = p.components[part.to_u64()]
+    let libs: Vec<u32> = []
+    let tools: Vec<u32> = []
+    // Programs may also come from packages that are there for their library, but a package named for
+    // its programs counts first.
+    let tool_names = Set.new<str>()
+    for programs in [true, false] {
+        for l in links {
+            let .Some(from) = l.component else { continue }
+            if from.0 != c.kind || from.1 != c.name || l.is_program != programs { continue }
+            for u in e.units[l.to.to_u64()] { if !programs { libs.push(u) } }
+            let name = e.node_name(l.to)
+            if tool_names.insert(name) { for u in e.units[l.to.to_u64()] { tools.push(u) } }
+        }
+    }
+    let known = libs.clone()
+    known.append_cloned(mine)
+    let found: Vec<(u32, str, str)> = []
+    if p.spec >= Spec.of(1, 8) {
+        for d in c.build.depends {
+            let names = d.libraries.clone()
+            names.sort()
+            for l in names {
+                let kind: Kind = if l == "" { .Library } else { .SubLibrary }
+                if d.package == p.name && !single {
+                    let own: Option<u32> = .None
+                    for i in 0..p.components.len() { if p.components[i].kind == kind && p.components[i].name == l { own = .Some(i.to_u32()) } }
+                    let .Some(at) = own else { fail e.wrong_part(package, part, "Dependency on unbuildable ${library_words(l)} from ${d.package}") }
+                    used.push(UsedLibrary { place: .Own { part: at }, package: d.package.clone(), library: l.clone() })
+                    continue
+                }
+                let .Some(u) = e.find(known, d.package, kind, l) else {
+                    let what = if known.any({ u => e.unit_package(u) == d.package }) { "${library_words(l)} from ${d.package}" } else { "package ${d.package}" }
+                    fail e.wrong_part(package, part, "Dependency on unbuildable $what")
+                }
+                found.push((u, d.package.clone(), l.clone()))
+                used.push(UsedLibrary { place: .Unit { at: u }, package: d.package.clone(), library: l.clone() })
+            }
+        }
+    } else {
+        let old: Vec<(u32, str, str)> = []
+        for u in libs {
+            let name = e.unit_package(u)
+            if name != p.name && e.provides(u, name, .Library, "") { old.push((u, name, "")) }
+        }
+        old.sort_by({ (a: (u32, str, str), b: (u32, str, str)) -> Ordering => a.1.cmp(b.1) })
+        for (u, name, library) in old { used.push(UsedLibrary { place: .Unit { at: u }, package: name.clone(), library: library.clone() }) }
+        found = move old
+    }
+    let out = PartDepends { component: .Some((c.kind, c.name.clone())), libs: [], tools: [], tool_dirs: [], pkg_config: [] }
+    // Libraries with a mixin come first, in the order of the mixins.
+    for m in c.build.mixins {
+        for (u, name, library) in found { if name == m.package && library == m.library { push_new(mut out.libs, u) } }
+    }
+    for (u, _, _) in found { push_new(mut out.libs, u) }
+    let sources = tools.clone()
+    sources.append_cloned(mine)
+    for (from, program) in p.tools_of(c) {
+        if from == p.name && !single { continue }
+        if e.find(sources, from, .Executable, program) is .Some(u) { push_new(mut out.tools, u) }
+    }
+    for t in out.tools {
+        let u = e.plan.units[t.to_u64()]
+        if u.kind is .Whole { package: at } {
+            for other in e.plan.packages[at.to_u64()].package.components { if other.kind == .Executable { out.tool_dirs.push((t, e.plan.program_dir(u, other.name))) } }
+        } else if e.plan.component(u) is .Some(which) { out.tool_dirs.push((t, e.plan.program_dir(u, which.1))) }
+    }
+    for k in c.build.pkgconfig {
+        let version = ""
+        if e.pkg_config.modules is .Some(modules) { for (name, v) in modules { if name == k.name && is_pkg_version(v) { version = v.clone() } } }
+        out.pkg_config.push((k.name.clone(), version))
+    }
+    out
+}
+
+fn Elaborator.node_name(e: Elaborator, node: u32) -> str {
+    let units = e.units[node.to_u64()]
+    if units.is_empty() { "" } else { e.unit_package(units[0]) }
+}
+
+/// Adds the unit for a package that is built as a whole.
+fn Elaborator.whole_package(mut e: Elaborator, package: u32, order: Vec<u32>, move parts: Vec<PartDepends>, links: Vec<ChosenLink>, custom: bool) -> Vec<u32> fails { Failure } {
+    let k = e.plan.packages[package.to_u64()]
+    for part in order {
+        if k.package.components[part.to_u64()].kind == .SubLibrary {
+            fail wrong_package(k.package.id(), k.inplace, "Internal libraries only supported with per-component builds.\n${filled("Per-component builds were disabled because", k.whole)}")
+        }
+    }
+    let all = parts
+    if custom {
+        let setup = PartDepends { component: .None, libs: [], tools: [], tool_dirs: [], pkg_config: [] }
+        for l in links {
+            if l.component.is_some() { continue }
+            for u in e.units[l.to.to_u64()] { if e.provides(u, e.unit_package(u), .Library, "") { push_new(mut setup.libs, u) } }
+        }
+        all.push(setup)
+    }
+    // In the order of components, with the setup last.
+    all.sort_by({ (a: PartDepends, b: PartDepends) -> Ordering => compare_parts(a.component, b.component) })
+    let u = Unit { id: "", kind: .Whole { package }, libs: [], tools: [], tool_dirs: [], pkg_config: [], parts: [] }
+    for d in all {
+        if d.component.is_some() {
+            for l in d.libs { push_new(mut u.libs, l) }
+            for t in d.tools { u.tools.push(t) }
+            for t in d.tool_dirs { u.tool_dirs.push(t.clone()) }
+        }
+        u.pkg_config.append_cloned(d.pkg_config)
+    }
+    u.parts = move all
+    u.id = e.unit_id(u)
+    [e.add_unit(move u)]
+}
+
+fn library_words(name: str) -> str { if name == "" { "library" } else { "library '$name'" } }
+
+fn compare_parts(a: Option<(Kind, str)>, b: Option<(Kind, str)>) -> Ordering {
+    if a is .Some(x) { if b is .Some(y) { x.0.cmp(y.0).then(x.1.cmp(y.1)) } else { .Less } } else if b.is_some() { .Greater } else { .Equal }
+}
+
+/// The id of a unit that knows what it depends on.
+fn Elaborator.unit_id(e: Elaborator, u: Unit) -> str {
+    let .Some(at) = e.plan.package_of(u) else { return "" }
+    let k = e.plan.packages[at.to_u64()]
+    if k.inplace {
+        let part = e.plan.component(u)
+        if part is .Some(c) { if c.1 == "" { "${k.package.id()}-inplace" } else { "${k.package.id()}-inplace-${c.1}" } } else { "${k.package.id()}-inplace" }
+    } else { short_id(k.package.name, k.package.version, hash_text(e.plan.hash_input(u, e.settings, []))) }
+}
+
+fn Elaborator.add_unit(mut e: Elaborator, move u: Unit) -> u32 {
+    e.plan.units.push(move u)
+    e.plan.units.len().to_u32() - 1
+}
+
+/// A unit id as cabal makes them on macOS, where paths to libraries must be short: the name without
+/// its vowels and the start of the hash.
+fn short_id(name: str, version: Version, hash: str) -> str {
+    let kept: Vec<u8> = [name.byte(i) for i in 0..name.len() if !is_vowel(name.byte(i))]
+    "${std.text.from_utf8_lossy(kept)}-${version.text()}-${hash[0..8]}"
+}
+
+fn is_vowel(c: u8) -> bool { c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' }

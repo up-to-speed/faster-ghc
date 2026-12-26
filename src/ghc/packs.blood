@@ -1,0 +1,130 @@
+// The interface files of installed units, as the exact compiler wants them: in packs (`fhc.exact.core.Pack`), which lie one after the other in memory.
+// The files of a unit in the Nix store or in a store of cabal never change, so all commands share a pack of them, whose pages are only read where the compiler looks.
+// Those of other units may be written at this moment by another command, so they are read anew each time.
+namespace fhc.ghc
+
+/// The bytes of all packs, and where each starts and how long it is
+struct Packed { bytes: Vec<u8>, places: Vec<(u64, u64)> }
+
+/// The memory page of a Mac. A file can only be mapped at one.
+priv const PAGE: u64 = 16384
+
+/// How many bytes of interface files the project's own modules may have
+priv const HOME_BYTES: u64 = 1 << 30
+
+/// The units from which something can be imported, and all that these need
+priv fn UnitState.reached(s: UnitState) -> Vec<str> fails { NotOurs } {
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for id in s.visible.keys_view() {
+        all.push(id.clone())
+        seen.insert(id.clone())
+    }
+    let i: u64 = 0
+    while i < all.len() {
+        for d in s.unit(all[i])?.depends {
+            let .Some(real) = s.places.lookup(d) else { fail NotOurs { why: "the missing unit $d" } }
+            if seen.insert(real.clone()) { all.push(real.clone()) }
+        }
+        i += 1
+    }
+    all
+}
+
+/// Whether nobody changes a unit's files
+priv fn GhcUnit.is_settled(u: GhcUnit) -> bool {
+    let dirs = u.raw.words(fhc.ghc_pkg.IMPORT_DIRS)
+    for d in dirs { if !d.starts_with("/nix/store/") && !d.contains("/store/ghc-$VERSION") { return false } }
+    !dirs.is_empty()
+}
+
+/// All packs for a command. `suffix` is that of the installed interface files: `hi`, or `dyn_hi` for the dynamic way.
+fn UnitState.packs(s: UnitState, suffix: str) -> Packed needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, fhc.drive.Mapper } fails { NotOurs } {
+    let ids = s.reached()?
+    let dir = "${shared_dir()}/packs"
+    // Those that aren't there yet are made first.
+    let missing: Vec<u64> = []
+    let files: Vec<(str, u64)> = []
+    for i in 0..ids.len() {
+        let u = s.unit(ids[i])?
+        let file = if u.is_settled() { "$dir/${u.pack_name(suffix)}.pack" } else { "" }
+        let len: u64 = if fhc.drive.look(file) is .Some(seen) { seen.len } else { 0 }
+        if len == 0 { missing.push(i) }
+        files.push((file, len))
+    }
+    if !missing.is_empty() { std.sys.Fs.make_dir_all(dir) catch { _ => () } }
+    let units: Vec<GhcUnit> = []
+    for i in missing { units.push(s.unit(ids[i])?) }
+    let made = std.tasks.par_map_dynamic(units.view_of(), 1, { u => read_unit(u, suffix).bytes() })
+    let inside: Map<u64, u64> = Map.new()
+    for k in 0..missing.len() {
+        let i = missing[k]
+        files[i].1 = made[k].len()
+        // If the pack can't be kept, its bytes are copied.
+        let kept_now = files[i].0 != "" && (try std.sys.Fs.write_atomic(files[i].0, made[k])) is .Ok(_)
+        if !kept_now { inside.insert(i, k) }
+    }
+    let places: Vec<(u64, u64)> = []
+    let end: u64 = 0
+    for (_, len) in files {
+        places.push((end, len))
+        end = (end + len + PAGE - 1) / PAGE * PAGE
+    }
+    // Large vectors start at a page, and cost nothing where nobody writes.
+    let bytes = std.Vec.zeroed_u8(end + HOME_BYTES)
+    for i in 0..files.len() {
+        let (at, len) = places[i]
+        if inside.get_cloned(i) is .Some(k) {
+            bytes.copy_from_slice(at, made[k], 0, len)
+            continue
+        }
+        if map_pack(files[i].0, mut bytes, at, len) { continue }
+        let copy = std.sys.Fs.read(files[i].0) catch { _ => fail NotOurs { why: "${files[i].0} can't be read" } }
+        if copy.len() != len { fail NotOurs { why: "${files[i].0} is damaged" } }
+        bytes.copy_from_slice(at, copy, 0, len)
+    }
+    bytes.truncate(end)
+    Packed { bytes: move bytes, places: move places }
+}
+
+priv fn GhcUnit.pack_name(u: GhcUnit, suffix: str) -> str {
+    fhc.drive.digest(std.bytes.of_str("${fhc.exact.core.PACK_VERSION}\n$suffix\n${u.real_id}\n${u.raw.text(fhc.ghc_pkg.ABI)}\n${std.text.join(u.raw.words(fhc.ghc_pkg.IMPORT_DIRS), "\n")}"))
+}
+
+/// Reads all interface files of a unit that are there.
+priv fn read_unit(u: GhcUnit, suffix: str) -> fhc.exact.core.Pack needs { std.sys.Fs } {
+    let title = if u.raw.version.is_null() { u.raw.package.clone() } else { "${u.raw.package}-${u.raw.version.text()}" }
+    if u.raw.library is .Some(l) { title = "$title:$l" }
+    let p = fhc.exact.core.Pack { id: u.real_id.clone(), package: u.raw.package.clone(), title, modules: [], offers: [] }
+    let names = u.raw.words(fhc.ghc_pkg.HIDDEN_MODULES)
+    for (name, other) in u.raw.modules() {
+        if other is .Some(m) {
+            if m is .Of { unit, name: module_ } { p.offers.push(fhc.exact.core.PackOffer { name: name.clone(), unit: unit.text(), module_: module_.clone() }) }
+        } else {
+            p.offers.push(fhc.exact.core.PackOffer { name: name.clone(), unit: "", module_: name.clone() })
+            names.push(name.clone())
+        }
+    }
+    let dirs = u.raw.words(fhc.ghc_pkg.IMPORT_DIRS)
+    for name in names {
+        for d in dirs {
+            let bytes = std.sys.Fs.read("$d/${module_path(name)}.$suffix") catch { _ => { continue } }
+            p.modules.push((name.clone(), move bytes))
+            break
+        }
+    }
+    p
+}
+
+/// Lets a file's pages take the place of a part of `bytes`. What is written there later stays in this process.
+priv fn map_pack(path: str, mut bytes: Vec<u8>, at: u64, len: u64) -> bool needs { fhc.drive.Mapper } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { _ => return false }
+        let fd = fhc.drive.Mapper.open(name, 0, 0)
+        if fd < 0 { return false }
+        // PROT_READ | PROT_WRITE, and MAP_PRIVATE | MAP_FIXED
+        let there = fhc.drive.Mapper.map_over(mut bytes[at..at + len], 3, 0x12, fd, 0)
+        let _ = fhc.drive.Mapper.close(fd)
+        there != std.u64.MAX
+    }
+}

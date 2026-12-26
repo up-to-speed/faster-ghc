@@ -1,0 +1,113 @@
+// Links a component with Apple's linker alone, where cabal runs GHC, which runs a C compiler, which runs the linker.
+namespace fhc.cabal
+
+/// Links a library or program from the objects of its modules and of its other sources. `linker` is Apple's and the words it always gets,
+/// and `extra` are modules that the description doesn't mention.
+fn Making.link(m: Making, p: Plan, linker: Vec<str>, start: fhc.drive.StartCode, extra: Vec<str>) needs { fhc.drive.Common } fails { StepFailed } {
+    let b = m.build
+    let library = b.is_library()
+    if library && !b.has_code() { return }
+    let used = p.used_entries(b)
+    let l = LinkWords { dirs: [], names: [], others: [] }
+    for d in b.existing(b.items(.ExtraLibDirs)) { l.dirs.push(b.at(d)) }
+    l.names.append_move(b.items(.ExtraLibs))
+    for d in b.items(.FrameworkDirs) { l.others.append_move(["-F", b.at(d)]) }
+    for f in b.items(.Frameworks) { l.others.append_move(["-framework", f.clone()]) }
+    let words = linker.clone()
+    let objects: Vec<str> = []
+    let to = ""
+    if library {
+        // `-undefined dynamic_lookup` is what GHC says for every library. The space is for paths that GHC may add later.
+        to = "${b.dir()}/${b.compiler.library_file(b.unit, .Dynamic)}"
+        words.append_move(["-dylib", "-undefined", "dynamic_lookup", "-install_name", "@rpath/${file_name(to)}", "-headerpad", "8000"])
+        objects = b.objects(m.inputs, .Dynamic)
+        for k in used { if k.package != "rts" { l.add(k, b.compiler, "")? } }
+    } else {
+        to = b.program_file()
+        let options = b.items(.GhcOptions)
+        options.append_move(b.items(.GhcSharedOptions))
+        let runtime = fhc.drive.Rts.of(options)
+        l.add_options([o[5..].clone() for o in options if o.starts_with("-optl") && o.len() > 5])?
+        l.add_options(b.items(.LdOptions))?
+        let headers: Vec<str> = []
+        for k in used {
+            l.add(k, b.compiler, runtime.suffix())?
+            if k.package == "rts" { headers = k.paths("include-dirs") }
+        }
+        if m.inputs.haskell_main == "" || options.contains("-no-hs-main") { fail StepFailed { text: "a program that doesn't start in Haskell" } }
+        objects.push(runtime.start_object(start, std.text.join(["-I$d" for d in headers], "\n")) catch { fhc.drive.Broken { text } => fail StepFailed { text }, std.sys.IoError { path, .. } => fail StepFailed { text: "$path can't be written" } })
+        let modules = m.inputs.modules.clone()
+        modules.push(main_module(b.items(.GhcOptions)))
+        modules.append_cloned(extra)
+        for name in modules { objects.push("${b.object_dir()}/${module_path(name)}.dyn_o") }
+        for f in b.other_sources(m.inputs) { objects.push(in_dir(b.object_dir(), replace_extension(f, "o"))) }
+    }
+    if library { l.add_options(b.items(.LdOptions))? }
+    words.append_move(["-o", to.clone()])
+    words.append_move(objects)
+    words.append_move(move l.others)
+    drop_repeats(mut l.dirs)
+    words.append_move(["-L$d" for d in l.dirs])
+    words.append_move(["-l$n" for n in l.names if n != "m" && n != "dl" && n != "pthread" && n != "c"])
+    for d in b.run_paths([.Dynamic]) { words.append_move(["-rpath", d.clone()]) }
+    words.push("-lSystem")
+    let program = words.remove(0) catch { NotFound => return }
+    std.sys.Fs.make_dir_all(dir_of(b.at(to))) catch { e => fail io_failed(e) }
+    b.run(Tool { name: "ld", path: program, version: .None, first: [], last: [] }, words)?
+}
+
+/// Libraries to link with, by name, and where they may be.
+struct LinkWords { dirs: Vec<str>, names: Vec<str>, others: Vec<str> }
+
+/// Adds a library's own files and what it needs of the system. `runtime` tells the runtime systems apart.
+fn LinkWords.add(mut l: LinkWords, k: InstalledPackage, c: Compiler, runtime: str) fails { StepFailed } {
+    let dirs = k.paths("dynamic-library-dirs")
+    if dirs.is_empty() { dirs = k.paths("library-dirs") }
+    l.dirs.append_move(dirs)
+    for n in k.words("hs-libraries") {
+        // The names of C libraries that come with a package start with a C that their files don't have.
+        l.names.push(if n.starts_with("HS") || k.package == "rts" { "$n${if k.package == "rts" { runtime.clone() } else { "" }}-${c.id().replace("-", "")}" } else if n.starts_with("C") { n[1..].clone() } else { n.clone() })
+    }
+    l.names.append_move(k.words("extra-libraries"))
+    for d in k.paths("framework-dirs") { l.others.append_move(["-F", d.clone()]) }
+    for f in k.words("frameworks") { l.others.append_move(["-framework", f.clone()]) }
+    l.add_options(k.words("ld-options"))?
+}
+
+/// Adds options that are meant for a C compiler that links.
+fn LinkWords.add_options(mut l: LinkWords, options: Vec<str>) fails { StepFailed } {
+    for o in options {
+        if o.starts_with("-Wl,") { l.others.append_move([w.clone() for w in o[4..].clone().split(",")]) }
+        else if o.starts_with("-l") || o.starts_with("-L") || o.starts_with("-F") || o == "-framework" || !o.starts_with("-") { l.others.push(o.clone()) }
+        else if o != "-pthread" { fail StepFailed { text: "the option $o for linking" } }
+    }
+}
+
+/// The ABI hash of a library, from those of its exposed modules in the order of its description. The same as `ghc --abi-hash`.
+pub fn abi_hash_of(v: Version, modules: Vec<str>) -> str {
+    // 9.8.4 is 9084 here.
+    let version = v.parts[0] * 100 + v.parts[1]
+    for i in 2..v.parts.len() { version = version * 10 + v.parts[i] }
+    let out: Vec<u8> = [0]
+    // A signed number: the last byte's second highest bit is its sign.
+    while version >= 64 {
+        out.push((version & 127 | 128).to_u8())
+        version >>= 7
+    }
+    out.push(version.to_u8())
+    for m in modules {
+        for half in [m[0..16].clone(), m[16..32].clone()] {
+            let n = std.num.parse_u64_radix(half, 16) ?? 0
+            while n >= 128 {
+                out.push((n & 127 | 128).to_u8())
+                n >>= 7
+            }
+            out.push(n.to_u8())
+        }
+    }
+    std.enc.hex_str(std.crypto.md5(out))
+}
+
+test "the ABI hash of splitmix 0.1.3.2 as GHC 9.8.4 compiles it without optimization" {
+    assert abi_hash_of(Version.of([9, 8, 4]), ["c13af4cace7068e7e818d36a3077bd1e", "f51414c42550085fb29840da1e7af8a2"]) == "d662fecdf86ca60bfa9a6ed3db8aad57"
+}

@@ -1,0 +1,481 @@
+/// The keys with what is known about them, who waits for whom, and the order in which rules run. The original does this with
+/// closures that call each other; here each kind of closure is a value, and one that begins inside another is on top of a stack.
+/// With one job at a time everything happens in the same order as there. Port of Development.Shake.Internal.Core.{Build,Database,
+/// Types} and General.{Pool,Wait} (shake 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+@derive(Copy, Eq)
+enum State {
+    /// No key has this number.
+    Absent
+    /// It has no result yet.
+    Missing
+    /// Its result comes from an earlier run, and nobody knows yet whether it still holds.
+    Loaded
+    Running
+    Ready
+    Failed
+}
+
+/// A key.
+@derive(Copy)
+struct Node {
+    kind: u8
+    state: State = .Missing
+    /// A file's number in `Ninja.names`, or that of a list of files in `Engine.lists`
+    name: u32 = 0
+    /// The runs in which its rule ran and in which its result changed for the last time
+    built: u32 = 0
+    changed: u32 = 0
+    /// Where its record is in `Store.bytes`, or 0
+    record: u64 = 0
+    /// Its place in `Engine.stack` while its rule runs
+    stack: u32 = 0
+    /// Who waits for it: the first and the last one in a chain of `Engine.waiters`
+    first: u32 = 0
+    last: u32 = 0
+    /// Its place in `Engine.failures`
+    failure: u32 = 0
+    /// Whether `--lint` compares the file with the result after the run
+    checked: bool = false
+    /// Whether `--skip` hides the results of a rule that makes several files
+    hidden: bool = false
+}
+
+/// Somebody who waits for a key.
+@derive(Copy)
+struct Waiter { scan: u32, next: u32 }
+
+/// Somebody who asked for several keys at once and waits for those that weren't there.
+@derive(Copy)
+struct Scan {
+    /// A task, or with `check` a key whose dependencies are being looked at
+    who: u32
+    check: bool
+    /// Where the next group of dependencies is, in `Store.bytes`
+    next: u64
+    /// How many keys will still report
+    open: u32
+    /// Whether it still matters what they say
+    live: bool
+}
+
+/// The keys from which a rule was reached. The last one is on top.
+@derive(Copy)
+struct Above {
+    below: u32
+    /// The key, or 0 for the action at the bottom
+    id: u32
+    /// Where in the original's source it is asked for
+    place: Place
+    depth: u32
+    /// A place far below, which makes it quick to find one at a given depth
+    jump: u32
+}
+
+/// Something that has to be done before the next task.
+@derive(Copy)
+enum Frame {
+    /// Starts the keys that a scan waits for: `pending[from..to]`, the last one first.
+    Start { scan: u32, from: u32, to: u32, stack: u32, place: Place }
+    /// Looks at a group of dependencies of a key.
+    Check { id: u32, at: u64 }
+    /// Tells a chain of waiters about a key.
+    Tell { waiter: u32, id: u32 }
+}
+
+/// Tasks in the order in which they came.
+struct Queue { items: Vec<u32> = [], next: u64 = 0 }
+
+fn Queue.push(mut q: Queue, x: u32) { q.items.push(x) }
+
+fn Queue.is_empty(q: Queue) -> bool { q.next == q.items.len() }
+
+fn Queue.take(mut q: Queue) -> Option<u32> {
+    if q.is_empty() { return .None }
+    let x = q.items[q.next]
+    q.next += 1
+    if q.is_empty() {
+        q.items.clear()
+        q.next = 0
+    }
+    .Some(x)
+}
+
+/// What comes of asking for keys.
+@derive(Copy)
+enum Got {
+    All
+    /// The task goes on when they are there.
+    Later
+    /// One of them failed: a place in `Engine.failures`
+    Failure { of: u32 }
+}
+
+/// What a look at a key says.
+@derive(Copy)
+enum Look { Good, Bad { failure: u32 }, Later }
+
+pub struct Engine {
+    o: Options
+    voice: Voice
+    n: Ninja
+    store: Store
+    /// The number of this run
+    step: u32 = 0
+    nodes: Vec<Node> = [Node { kind: NO_KIND, state: .Absent }]
+    /// For each number of a file name the key of that file, or 0
+    file_keys: Vec<u32> = []
+    /// Lists of files as they are in the database, and the keys that they have
+    lists: fhc.lex.Names = fhc.lex.Names.empty()
+    list_keys: Vec<u32> = []
+    root_key: u32 = 0
+    step_key: u32 = 0
+    rerun_key: u32 = 0
+
+    failures: Vec<Failure> = [Failure {}]
+    stack: Vec<Above> = [Above { below: 0, id: 0, place: .Action, depth: 0, jump: 0 }]
+    waiters: Vec<Waiter> = [Waiter { scan: 0, next: 0 }]
+    free_waiters: Vec<u32> = []
+    scans: Vec<Scan> = []
+    free_scans: Vec<u32> = []
+    pending: Vec<u32> = []
+    frames: Vec<Frame> = []
+    tasks: Vec<Task> = []
+    free_tasks: Vec<u32> = []
+    /// Tasks that go on with a failure, tasks that go on with what they waited for, and keys whose rules have to run: twice the
+    /// number of the key, and one more if a dependency changed
+    failing: Queue = Queue {}
+    resuming: Queue = Queue {}
+    starting: Queue = Queue {}
+
+    /// For each number of a key the last search that met it
+    seen: Vec<u32> = []
+    search: u32 = 0
+
+    rules: Rules
+    pools: Vec<Pool> = []
+    files: Files = Files {}
+    /// What options want for the files that fit a pattern
+    wishes: Vec<Wish> = []
+    /// When the run began
+    since: u64
+    /// How many commands may run at once, how many run, and one that a rule wants to run now
+    threads: u64
+    busy: u64 = 0
+    wanted: Option<Job> = .None
+    /// The Ninja files, the last one first
+    sources: Vec<u32> = []
+    /// The dependencies of the action at the start, once it is done
+    root_depends: Option<Vec<u8>> = .None
+    /// The Ninja files have changed during the run.
+    again: bool = false
+    /// The failure of the action at the start, and whether everything stops because of it
+    first_failure: u32 = 0
+    stopped: bool = false
+}
+
+/// What an option wants for some files.
+struct Wish { what: Rebuild, pattern: Pattern }
+
+/// Puts what the database knows into the engine.
+fn Engine.load(mut e: Engine) {
+    let n = e.store.places.len()
+    e.nodes.reserve(n)
+    for id in 1..n {
+        let at = e.store.places[id]
+        let kind = e.store.kinds[id]
+        if at == 0 {
+            e.nodes.push(Node { kind: NO_KIND, state: .Absent })
+            continue
+        }
+        let r = e.store.record(at)
+        let node = Node { kind, state: .Loaded, built: r.built, changed: r.changed, record: at }
+        if kind == FILE {
+            node.name = e.n.names.intern(e.store.bytes.view_of()[r.key..r.key_end])
+            put_at(mut e.file_keys, node.name, id.to_u32())
+        } else if kind == FILES {
+            node.name = e.lists.intern(e.store.bytes.view_of()[r.key..r.key_end])
+            put_at(mut e.list_keys, node.name, id.to_u32())
+        } else if kind == ROOT { e.root_key = id.to_u32() } else if kind == STEP { e.step_key = id.to_u32() } else if kind == RERUN { e.rerun_key = id.to_u32() }
+        e.nodes.push(node)
+    }
+}
+
+/// Makes a list longer.
+fn grow<T: std.Copy>(mut list: Vec<T>, len: u64, x: T) {
+    list.reserve(len - list.len())
+    while list.len() < len { list.push(x.clone()) }
+}
+
+/// Sets an element of a list that is as long as it has to be. What nobody has set is 0.
+fn put_at(mut list: Vec<u32>, at: u32, x: u32) {
+    let i = at.to_u64()
+    if i >= list.len() { grow(mut list, i + i / 2 + 16, 0) }
+    list[i] = x
+}
+
+fn get_at(list: Vec<u32>, at: u32) -> u32 { if at.to_u64() < list.len() { list[at.to_u64()] } else { 0 } }
+
+fn Engine.new_key(mut e: Engine, kind: u8, name: u32) -> u32 {
+    e.nodes.push(Node { kind, name })
+    (e.nodes.len() - 1).to_u32()
+}
+
+/// The key of a file. The name must be normalised.
+fn Engine.file_key(mut e: Engine, name: u32) -> u32 {
+    let id = get_at(e.file_keys, name)
+    if id == 0 {
+        id = e.new_key(FILE, name)
+        put_at(mut e.file_keys, name, id)
+    }
+    id
+}
+
+/// The key of a list of files, given as the database has it.
+fn Engine.list_key(mut e: Engine, files: Vec<u8>) -> u32 {
+    let name = e.lists.intern(files)
+    let id = get_at(e.list_keys, name)
+    if id == 0 {
+        id = e.new_key(FILES, name)
+        put_at(mut e.list_keys, name, id)
+    }
+    id
+}
+
+/// The number of this run: one more than that of the last one, which is kept at once.
+fn Engine.next_step(mut e: Engine) {
+    e.step = 1
+    if e.step_key == 0 {
+        e.step_key = e.new_key(STEP, 0)
+    } else {
+        let r = e.store.record(e.nodes[e.step_key.to_u64()].record)
+        if r.result_end - r.result == 4 { e.step = word_at(e.store.bytes, r.result) + 1 }
+    }
+    let result: Vec<u8> = []
+    result.push_u32_le(e.step)
+    e.write(e.step_key, result, Written { built: e.step, changed: e.step })
+}
+
+/// The parts of a record besides the key and the result.
+struct Written {
+    built: u32
+    changed: u32
+    execution: f32 = 0.0
+    depends: Vec<u8> = []
+    traces: Vec<u8> = []
+}
+
+/// Adds a record to the database.
+fn Engine.write(mut e: Engine, id: u32, result: [u8], w: Written) {
+    let node = e.nodes[id.to_u64()]
+    let key: Vec<u8> = if node.kind == FILE { e.n.names.get(node.name).to_vec() } else if node.kind == FILES { e.lists.get(node.name).to_vec() } else { [] }
+    let len = 6 + 4 + key.len() + 4 + result.len() + 12 + 4 + w.depends.len() + w.traces.len()
+    e.store.bytes.push_u32_le(len.to_u32())
+    e.store.bytes.push_u16_le(node.kind.to_u16())
+    e.store.bytes.push_u32_le(id)
+    let at = e.store.bytes.len()
+    push_chunk(mut e.store.bytes, key)
+    push_chunk(mut e.store.bytes, result)
+    e.store.bytes.push_u32_le(w.built)
+    e.store.bytes.push_u32_le(w.changed)
+    e.store.bytes.push_u32_le(std.f32.to_bits(w.execution))
+    push_chunk(mut e.store.bytes, w.depends)
+    e.store.bytes.push_bytes(w.traces)
+    e.nodes[id.to_u64()].record = at
+    e.nodes[id.to_u64()].built = w.built
+    e.nodes[id.to_u64()].changed = w.changed
+}
+
+/// Puts a key on top of others.
+fn Engine.push_above(mut e: Engine, below: u32, id: u32, place: Place) -> u32 {
+    let b = e.stack[below.to_u64()]
+    let j = e.stack[b.jump.to_u64()]
+    // The jumps are as long as in a skew-binary list, so that a walk down takes a number of steps like the logarithm of the depth.
+    let jump = if b.depth - j.depth == j.depth - e.stack[j.jump.to_u64()].depth { j.jump } else { below }
+    e.stack.push(Above { below, id, place, depth: b.depth + 1, jump })
+    (e.stack.len() - 1).to_u32()
+}
+
+/// Whether a key whose rule runs is somewhere in a stack.
+fn Engine.is_above(e: Engine, top: u32, id: u32) -> bool {
+    let wanted = e.nodes[id.to_u64()].stack
+    let depth = e.stack[wanted.to_u64()].depth
+    let at = top
+    while e.stack[at.to_u64()].depth > depth {
+        let a = e.stack[at.to_u64()]
+        at = if e.stack[a.jump.to_u64()].depth >= depth { a.jump } else { a.below }
+    }
+    at == wanted
+}
+
+/// Looks at a key that somebody with this stack needs.
+fn Engine.look(mut e: Engine, id: u32, stack: u32, place: Place) -> Look {
+    if id.to_u64() >= e.nodes.len() { return .Bad { failure: 0 } }
+    let node = e.nodes[id.to_u64()]
+    match node.state {
+        .Ready => .Good,
+        .Failed => .Bad { failure: node.failure },
+        .Running => if e.is_above(stack, id) {
+            let failure = e.recursion(id, stack, place)
+            .Bad { failure }
+        } else { .Later },
+        .Missing | .Loaded => .Later,
+        .Absent => .Bad { failure: 0 },
+    }
+}
+
+fn Engine.new_scan(mut e: Engine, s: Scan) -> u32 {
+    if e.free_scans.try_pop() is .Some(at) {
+        e.scans[at.to_u64()] = s
+        return at
+    }
+    e.scans.push(s)
+    (e.scans.len() - 1).to_u32()
+}
+
+/// A task asks for keys. Whatever isn't up to date is started.
+fn Engine.ask(mut e: Engine, task: u32, ids: Vec<u32>, stack: u32, place: Place) -> Got {
+    e.search += 1
+    if e.seen.len() < e.nodes.len() { grow(mut e.seen, e.nodes.len() + e.nodes.len() / 2, 0) }
+    let from = e.pending.len()
+    for id in ids {
+        let i = id.to_u64()
+        if e.seen[i] == e.search { continue }
+        e.seen[i] = e.search
+        match e.look(id, stack, place) {
+            .Good => (),
+            .Later => e.pending.push(id),
+            .Bad { failure } => {
+                e.pending.truncate(from)
+                return .Failure { of: failure }
+            }
+        }
+    }
+    let to = e.pending.len()
+    if from == to { return .All }
+    let scan = e.new_scan(Scan { who: task, check: false, next: 0, open: (to - from).to_u32(), live: true })
+    e.frames.push(.Start { scan, from: from.to_u32(), to: to.to_u32(), stack, place })
+    e.settle()
+    .Later
+}
+
+/// Does everything that has to be done before the next task.
+fn Engine.settle(mut e: Engine) {
+    while !e.frames.is_empty() {
+        let last = e.frames.len() - 1
+        match e.frames[last] {
+            .Start { scan, from, to, stack, place } => {
+                if from == to {
+                    let _ = e.frames.try_pop()
+                    e.pending.truncate(from.to_u64())
+                    continue
+                }
+                e.frames[last] = .Start { scan, from, to: to - 1, stack, place }
+                e.start(e.pending[to.to_u64() - 1], scan, stack, place)
+            }
+            .Check { id, at } => {
+                let _ = e.frames.try_pop()
+                e.check(id, at)
+            }
+            .Tell { waiter, id } => {
+                let w = e.waiters[waiter.to_u64()]
+                e.free_waiters.push(waiter)
+                if w.next == 0 { let _ = e.frames.try_pop() } else { e.frames[last] = .Tell { waiter: w.next, id } }
+                e.report(w.scan, id)
+            }
+        }
+    }
+}
+
+/// Starts a key that a scan waits for, unless that has happened in the meantime.
+fn Engine.start(mut e: Engine, id: u32, scan: u32, stack: u32, place: Place) {
+    let i = id.to_u64()
+    let state = e.nodes[i].state
+    if state is .Ready | .Failed | .Absent { return e.report(scan, id) }
+    let waiter = Waiter { scan, next: 0 }
+    let w: u32 = 0
+    if e.free_waiters.try_pop() is .Some(at) {
+        w = at
+        e.waiters[at.to_u64()] = waiter
+    } else {
+        w = e.waiters.len().to_u32()
+        e.waiters.push(waiter)
+    }
+    if state is .Running {
+        e.waiters[e.nodes[i].last.to_u64()].next = w
+        e.nodes[i].last = w
+        return
+    }
+    e.nodes[i].first = w
+    e.nodes[i].last = w
+    e.nodes[i].stack = e.push_above(stack, id, place)
+    e.nodes[i].state = .Running
+    if state is .Missing { return e.starting.push(id * 2 + 1) }
+    e.frames.push(.Check { id, at: e.store.record(e.nodes[i].record).depends })
+}
+
+/// Looks at the dependencies of a key from the group at `at` on, until one is found that has to be waited for.
+fn Engine.check(mut e: Engine, id: u32, at: u64) {
+    let node = e.nodes[id.to_u64()]
+    let end = e.store.record(node.record).depends_end
+    let from = e.pending.len()
+    let group = at
+    while group < end {
+        let next = group + 4 + word_at(e.store.bytes, group).to_u64()
+        let i = group + 4
+        while i < next {
+            let on = word_at(e.store.bytes, i)
+            i += 4
+            match e.look(on, node.stack, .Nowhere) {
+                .Good => if e.nodes[on.to_u64()].changed <= node.built { continue },
+                .Later => {
+                    e.pending.push(on)
+                    continue
+                }
+                .Bad { failure: _ } => (),
+            }
+            e.pending.truncate(from)
+            return e.starting.push(id * 2 + 1)
+        }
+        let to = e.pending.len()
+        if to > from {
+            let scan = e.new_scan(Scan { who: id, check: true, next, open: (to - from).to_u32(), live: true })
+            return e.frames.push(.Start { scan, from: from.to_u32(), to: to.to_u32(), stack: node.stack, place: .Nowhere })
+        }
+        group = next
+    }
+    e.starting.push(id * 2)
+}
+
+/// Tells a scan that a key is there or has failed.
+fn Engine.report(mut e: Engine, scan: u32, id: u32) {
+    let s = e.scans[scan.to_u64()]
+    let node = e.nodes[id.to_u64()]
+    let bad = node.state is .Failed | .Absent || (s.check && node.changed > e.nodes[s.who.to_u64()].built)
+    s.open -= 1
+    let decided = s.live && (bad || s.open == 0)
+    if decided { s.live = false }
+    e.scans[scan.to_u64()] = s
+    if s.open == 0 { e.free_scans.push(scan) }
+    if !decided { return }
+    if s.check {
+        if bad { e.starting.push(s.who * 2 + 1) } else { e.frames.push(.Check { id: s.who, at: s.next }) }
+    } else if bad {
+        e.tasks[s.who.to_u64()].failure = node.failure
+        e.failing.push(s.who)
+    } else {
+        e.resuming.push(s.who)
+    }
+}
+
+/// A key has its result, or has failed: those who wait for it hear of it.
+fn Engine.settled(mut e: Engine, id: u32, state: State) {
+    let i = id.to_u64()
+    let first = e.nodes[i].first
+    e.nodes[i].state = state
+    e.nodes[i].first = 0
+    e.nodes[i].last = 0
+    if first != 0 { e.frames.push(.Tell { waiter: first, id }) }
+    e.settle()
+}

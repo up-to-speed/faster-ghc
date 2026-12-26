@@ -1,0 +1,269 @@
+// Finds the packages of a project and reads their descriptions. Port of findProjectPackages and
+// fetchAndReadSourcePackages (Distribution.Client.ProjectConfig, cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// Where the files of a package are.
+@derive(std.Eq)
+pub enum Place {
+    /// A directory that isn't cabal's: one of the project's own packages.
+    Directory { path: str },
+    /// An archive of the project's.
+    Archive { path: str },
+    /// An archive from the network, kept at `archive`.
+    Url { url: str, archive: str },
+    /// A directory in a checkout, packed at `archive`. `from` has at most one subdirectory.
+    Checkout { from: Checkout, archive: str },
+    /// A repository's package. A `local` repository is a directory, and `secure` ones sign their index.
+    Repo { url: str, secure: bool, local: bool },
+}
+
+/// A package the project names.
+pub struct ProjectPackage {
+    pub description: GenericPackage
+    pub place: Place
+    /// The .cabal file, or the archive it was read from.
+    pub file: str
+    /// Dependencies that all its components have besides their own.
+    pub added: Vec<Dependency> = []
+}
+
+/// Gives all components of a package more dependencies.
+pub fn ProjectPackage.add_depends(mut p: ProjectPackage, more: Vec<Dependency>) {
+    p.added = more.clone()
+    p.description.trees = [t.with_depends(more) for t in p.description.trees]
+}
+
+fn CondTree.with_depends(t: CondTree, more: Vec<Dependency>) -> CondTree {
+    let part = t.part.clone()
+    let all = more.clone()
+    all.append_cloned(part.build.depends)
+    part.build.depends = all
+    CondTree { part, branches: [Branch { cond: b.cond.clone(), yes: b.yes.with_depends(more), no: [n.with_depends(more) for n in b.no] } for b in t.branches] }
+}
+
+/// An error in cabal's words, with the number it gives it, 0, or `BARE`, and the exit status it ends with.
+@derive(std.Eq)
+pub struct Failure { pub code: u64, pub text: str, pub status: u8 = 1 }
+
+/// Marks errors that cabal prints as they are, without saying that they are errors.
+pub const BARE: u64 = 1
+
+/// As cabal prints it.
+pub fn Failure.shown(f: Failure) -> str {
+    // A program that failed has said why.
+    if f.text == "" { return "" }
+    if f.code == 0 { return "Error: ${f.text}\n" }
+    if f.code == BARE { return "${f.text}\n" }
+    "Error: [Cabal-${f.code}]\n${f.text}${if f.text.ends_with("\n") { "" } else { "\n" }}\n"
+}
+
+/// What cabal says if a file can't be used. `what` is the function of Haskell's libraries that gave up.
+fn io_failure(path: str, what: str, kind: std.sys.IoKind) -> Failure { Failure { code: BARE, text: std.text.from_utf8_lossy(fhc.haskell.io_message(std.bytes.of_str(path), what, kind)) } }
+
+/// The same for a file that was to be read.
+fn read_failure(path: str, what: str, kind: std.sys.IoKind) -> Failure { Failure { code: BARE, text: std.text.from_utf8_lossy(fhc.haskell.unreadable(std.bytes.of_str(path), what, kind)) } }
+
+/// The packages of a project, and the files and directories this depends on.
+pub struct ProjectPackages {
+    pub all: Vec<ProjectPackage>
+    pub inputs: Vec<str>
+}
+
+/// What the `packages:` fields name.
+pub struct Located {
+    found: Vec<Found>
+    /// Files and directories this depends on.
+    inputs: Vec<str>
+}
+
+/// The files with the descriptions of the packages.
+pub fn Located.files(l: Located, root: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in l.found { match f {
+        .Directory { dir: _, file } => out.push(in_dir(root, file)),
+        .Archive { path } => out.push(in_dir(root, path)),
+        .Url { url } => out.push(url.clone()),
+    } }
+    out
+}
+
+/// One thing a `packages:` field named.
+enum Found { Directory { dir: str, file: str }, Archive { path: str }, Url { url: str } }
+
+/// Why a name in a `packages:` field is no package.
+struct NoPackage { text: str }
+
+/// Finds the project's packages, without reading them.
+pub fn locate_packages(root: str, settings: ProjectSettings) -> Located needs { std.sys.Fs, std.sys.Env } fails { Failure } {
+    let out = Located { found: [], inputs: [] }
+    for required in [true, false] {
+        let bad: Vec<str> = []
+        for name in if required { settings.packages } else { settings.optional_packages } {
+            let list = locate(root, name, required, mut out.inputs) catch { e => {
+                let empty = settings.implicit && e.text.starts_with("The package location glob ")
+                bad.push(if empty { no_implicit(name) } else { e.text })
+                []
+            } }
+            out.found.append_move(list)
+        }
+        if !bad.is_empty() { fail Failure { code: BARE, text: bad_locations(settings, bad) } }
+    }
+    out
+}
+
+/// Reads the project's packages. `warnings` gets what cabal warns about.
+pub fn read_packages(root: str, dist: DistLayout, settings: ProjectSettings, move located: Located, checkouts: Checkouts, say: Say, mut warnings: Vec<str>) -> ProjectPackages needs { Network } fails { Failure } {
+    let out = ProjectPackages { all: [], inputs: located.inputs.clone() }
+    let found = located.found
+    for f in found {
+        let .Directory { dir, file } = f else { continue }
+        let path = in_dir(root, file)
+        out.inputs.push(path.clone())
+        let description = read_description(path, file)?
+        out.all.push(ProjectPackage { description, place: .Directory { path: if dir == "" { root.clone() } else { in_dir(root, dir) } }, file: path })
+    }
+    for f in found {
+        let .Archive { path: name } = f else { continue }
+        let path = in_dir(root, name)
+        out.inputs.push(path.clone())
+        out.all.push(ProjectPackage { description: read_archive(path)?, place: .Archive { path: path.clone() }, file: path })
+    }
+    for f in found {
+        let .Url { url } = f else { continue }
+        let p = fetched_package(url, "${dist.dist}/src", settings, say)?
+        out.inputs.push(p.file.clone())
+        out.all.push(move p)
+    }
+    out.checkouts(dist, settings, checkouts, mut warnings)?
+    out
+}
+
+fn no_implicit(name: str) -> str {
+    "No cabal.project file or cabal file matching the default glob '$name' was found.\nPlease create a package description file <pkgname>.cabal or a cabal.project file referencing the packages you want to build."
+}
+
+fn bad_locations(settings: ProjectSettings, bad: Vec<str>) -> str {
+    if settings.implicit || settings.files.is_empty() { return std.text.join(["$b\n" for b in bad], "") }
+    let out = "When using configuration from:\n"
+    for f in settings.files { out.push("  - ${f[0]}\n") }
+    out.push("The following errors occurred:")
+    for b in bad { out.push("\n  - $b") }
+    out
+}
+
+/// The package in the archive at an address, which is fetched into the directory `dir` unless it is
+/// there. A note beside it tells whether it is still the one that was fetched.
+fn fetched_package(url: str, dir: str, settings: ProjectSettings, say: Say) -> ProjectPackage needs { Network } fails { Failure } {
+    let name = without_extension(without_extension(file_name(without_slash(path_in(url)))))
+    let base = "$dir/${short_name(name)}-${hash_text(url)}"
+    let path = "$base.tar.gz"
+    let note = "$base.cache"
+    let there = is_file(path) && text_of(note) == stamp_text(path)
+    if !there {
+        say.notice("Downloading ${shown_address(url)}")
+        std.sys.Fs.make_dir_all(dir) catch { e => fail io_failure(dir, "createDirectory", e.kind) }
+        download(find_program("curl", search_path(settings.local.options.words(.ExtraProgPath))) ?? "curl", url, path, say)?
+    }
+    let description = read_archive(path)?
+    if !there { std.sys.Fs.write_atomic(note, stamp_text(path)) catch { e => fail io_failure(note, "withBinaryFile", e.kind) } }
+    ProjectPackage { description, place: .Url { url: url.clone(), archive: path.clone() }, file: path }
+}
+
+/// At most ten letters of a name, as cabal has them in the names of what it fetches.
+fn short_name(name: str) -> str {
+    let n: u64 = 0
+    let nine: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) & 0xc0 == 0x80 { continue }
+        if n == 9 { nine = i }
+        n += 1
+    }
+    if n > 10 { "${name[0..nine]}_" } else { name.clone() }
+}
+
+/// What an address in a `packages:` field stands for, if it is one.
+fn locate_address(root: str, name: str, mut inputs: Vec<str>) -> Option<Found> needs { std.sys.Fs } fails { NoPackage } {
+    if !is_address(name, false) { return .None }
+    let scheme = name[0..name.find(":") ?? 0].clone()
+    if !std.text.matches_at(name, scheme.len(), "://") { return .None }
+    let known = scheme == "http" || scheme == "https" || scheme == "file"
+    if host_of(name) != "" {
+        if !known { fail NoPackage { text: "The package location URI '$name' does not use a supported URI scheme. The supported URI schemes are http, https and file." } }
+        return .Some(.Url { url: name.clone() })
+    }
+    if !known { return .None }
+    if scheme != "file" || name.contains("?") { fail NoPackage { text: "The package location URI '$name' does not appear to be a valid absolute URI." } }
+    let path = path_in(name)
+    if !is_file(in_dir(root, path)) && !is_dir(in_dir(root, path)) { return .None }
+    .Some(check_match(root, path, mut inputs)?)
+}
+
+/// What a name in a `packages:` field stands for.
+fn locate(root: str, name: str, required: bool, mut inputs: Vec<str>) -> Vec<Found> needs { std.sys.Fs, std.sys.Env } fails { NoPackage } {
+    if required { if locate_address(root, name, mut inputs)? is .Some(f) { return [f.clone()] } }
+    let .Some(glob) = parse_glob(name) else {
+        let path = in_dir(root, name)
+        if required && (is_file(path) || is_dir(path)) { return [check_match(root, name, mut inputs)?] }
+        fail NoPackage { text: "The package location syntax '$name' is not recognised." }
+    }
+    let plain = glob.plain_path().is_some()
+    if !plain { inputs.push(in_dir(root, dir_of(name))) }
+    let matches = glob.find(root)
+    if matches.is_empty() {
+        if !required { return [] }
+        fail NoPackage { text: if plain { no_location(name) } else { "The package location glob '$name' does not match any files or directories." } }
+    }
+    let out: Vec<Found> = []
+    let bad: Vec<str> = []
+    for m in matches {
+        let f = check_match(root, m, mut inputs) catch { e => {
+            bad.push(e.text)
+            continue
+        } }
+        out.push(f)
+    }
+    if out.is_empty() && required {
+        if plain && bad.len() == 1 { fail NoPackage { text: bad[0].clone() } }
+        fail NoPackage { text: "The package location glob '$name' does not match any recognised forms of package. ${std.text.join([" $b" for b in bad], "")}" }
+    }
+    out
+}
+
+fn no_location(name: str) -> str { "The package location '$name' does not exist." }
+
+/// What kind of package a file or directory is.
+fn check_match(root: str, name: str, mut inputs: Vec<str>) -> Found needs { std.sys.Fs } fails { NoPackage } {
+    let path = in_dir(root, name)
+    if is_dir(path) {
+        inputs.push(path.clone())
+        let files: Vec<str> = []
+        for e in std.sys.Fs.list(path) catch { _ => [] } { if e.name.ends_with(".cabal") && !e.name.starts_with(".") { files.push(e.name.clone()) } }
+        if files.is_empty() { fail NoPackage { text: "The package directory '$name' does not contain any .cabal file." } }
+        if files.len() > 1 { fail NoPackage { text: "The package directory '$name' contains multiple .cabal files (which is not currently supported)." } }
+        return .Directory { dir: name.clone(), file: in_dir(name, files[0]) }
+    }
+    if name.ends_with(".tar.gz") { return .Archive { path: name.clone() } }
+    if extension(name) == ".cabal" { return .Directory { dir: dir_of(name), file: name.clone() } }
+    if !is_file(path) && is_dir(dir_of(path)) { fail NoPackage { text: no_location(name) } }
+    fail NoPackage { text: "The package location '$name' is not recognised. The supported file targets are .cabal files, .tar.gz tarballs or package directories (i.e. directories containing a .cabal file)." }
+}
+
+/// Reads the .cabal file in an archive.
+fn read_archive(path: str) -> GenericPackage needs { std.sys.Fs } fails { Failure } {
+    let packed = std.sys.Fs.read(path) catch { e => fail Failure { code: 0, text: "$path: ${e}" } }
+    let found = described_in(move packed) catch { e => fail Failure { code: BARE, text: e.text } }
+    if found.is_empty() { fail Failure { code: BARE, text: "NoCabalFileFound ${haskell_string(path)}" } }
+    if found.len() > 1 { fail Failure { code: BARE, text: "MultipleCabalFilesFound ${haskell_string(path)}" } }
+    parse_description(found[0].1, found[0].0)?
+}
+
+/// Reads a .cabal file. `name` is what errors call it.
+fn read_description(path: str, name: str) -> GenericPackage needs { std.sys.Fs } fails { Failure } {
+    let text = std.sys.Fs.read(path) catch { e => fail Failure { code: 0, text: "$name: ${e}" } }
+    parse_description(text, name)?
+}
+
+fn parse_description(text: Vec<u8>, name: str) -> GenericPackage fails { Failure } {
+    let p = parse_package(text) catch { _ => fail Failure { code: BARE, text: explain(text).report(name, text) } }
+    p.package.clone()
+}

@@ -1,0 +1,159 @@
+/// Turns `.hsc` files, which are Haskell with parts that depend on C, into Haskell modules: the same ones as hsc2hs.
+///
+/// Ported from Main.hs and Flags.hs of hsc2hs 0.68.10.
+namespace fhc.hsc2hs
+
+const VERSION: str = "0.68.10"
+
+/// The options of the command line.
+fn known_options() -> Vec<fhc.haskell.OptDescr> {
+    [
+        fhc.haskell.option("o", "output", .Required, "FILE", "name of main output file"),
+        fhc.haskell.option("t", "template", .Required, "FILE", "template file"),
+        fhc.haskell.option("c", "cc", .Required, "PROG", "C compiler to use"),
+        fhc.haskell.option("l", "ld", .Required, "PROG", "linker to use"),
+        fhc.haskell.option("C", "cflag", .Required, "FLAG", "flag to pass to the C compiler"),
+        fhc.haskell.option("I", "", .Required, "DIR", "passed to the C compiler"),
+        fhc.haskell.option("L", "lflag", .Required, "FLAG", "flag to pass to the linker"),
+        fhc.haskell.option("i", "include", .Required, "FILE", "as if placed in the source"),
+        fhc.haskell.option("D", "define", .Required, "NAME[=VALUE]", "as if placed in the source"),
+        fhc.haskell.option("", "no-compile", .Nothing, "", "stop after writing *_hsc_make.c"),
+        fhc.haskell.option("x", "cross-compile", .Nothing, "", "activate cross-compilation mode"),
+        fhc.haskell.option("", "via-asm", .Nothing, "", "use a crude asm parser to compute constants when cross compiling"),
+        fhc.haskell.option("", "cross-safe", .Nothing, "", "restrict .hsc directives to those supported by --cross-compile"),
+        fhc.haskell.option("k", "keep-files", .Nothing, "", "do not remove temporary files"),
+        fhc.haskell.option("", "column", .Nothing, "", "annotate output with COLUMN pragmas (requires GHC 8.2)"),
+        fhc.haskell.option("v", "verbose", .Nothing, "", "dump commands to stderr"),
+        fhc.haskell.option("?", "help", .Nothing, "", "display this help and exit"),
+        fhc.haskell.option("V", "version", .Nothing, "", "output version information and exit"),
+    ]
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, fhc.limit.Kernel } {
+        // Starting again to get a limit would cost too much here.
+        let over = std.sync.WaitFlag.new()
+        let program = fhc.haskell.program_name()
+        let status: u8 = 0
+        scope {
+            let watcher = fork { fhc.limit.watch(8192, over, "hsc2hs: this program takes more than 8 GB of memory, which must be a mistake in it.") }
+            run(program) catch { e => status = if e.raised { fhc.haskell.crashed(program, e.text.clone()) } else { fhc.haskell.stopped(program, e.text, false) } }
+            over.notify_all()
+            watcher.join_ok()
+        }
+        over.close()
+        status
+    }
+}
+
+/// Does what the command line says.
+priv fn run(program: Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let (args, _) = fhc.haskell.arguments("--")
+    let known = known_options()
+    let line = fhc.haskell.get_opt(known, with_files(args)?)
+    let name = program.clone()
+    if std.bytes.ends_with(name, "-bin") { name.truncate(name.len() - 4) }
+    let usage = fhc.haskell.usage_info(fhc.haskell.joined([fhc.haskell.text("Usage: "), name, fhc.haskell.text(" [OPTIONS] INPUT.hsc [...]\n")]), known)
+    if line.has("help") { return answer(usage)? }
+    if line.has("version") { return answer(fhc.haskell.text("hsc2hs version $VERSION\n"))? }
+    if line.others.is_empty() || !line.errors.is_empty() { fail Ended { text: fhc.haskell.joined([line.errors.clone(), usage]) } }
+
+    let c = config_of(line)
+    c.find_template()
+    c.find_compiler()?
+    let calls: u64 = 0
+    for file in line.others {
+        let path = std.text.from_utf8_lossy(file)
+        let to = c.target(path)?
+        let shown = fhc.cabal.normalise(path)
+        let source = std.sys.Fs.read(shown) catch { e => {
+            fail Ended { raised: true, text: fhc.haskell.unreadable(std.bytes.of_str(shown), "openBinaryFile", e.kind) }
+        } }
+        let pieces = parse(std.bytes.of_str(shown), source) catch { e => {
+            fail Ended { text: fhc.haskell.joined([e.at.name.clone(), fhc.haskell.text(":${e.at.line}:${e.at.col}: "), e.text.clone(), fhc.haskell.text("\n")]) }
+        } }
+        if !convert(c, shown, to, move pieces, mut calls)? { return }
+    }
+}
+
+priv fn answer(text: Vec<u8>) needs { std.sys.Stdio } fails { Ended } { fhc.haskell.answered(text) catch { e => fail raised(e) } }
+
+/// Puts what is in a file in the place of each `@FILE` (GHC.ResponseFile's `getArgsWithResponseFiles`).
+priv fn with_files(args: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Ended } {
+    let out: Vec<Vec<u8>> = []
+    for a in args {
+        if a.is_empty() || a[0] != '@' {
+            out.push(a.clone())
+            continue
+        }
+        let path = std.text.from_utf8_lossy(a.view_of()[1..a.len()])
+        let text = std.sys.Fs.read(path) catch { e => {
+            fail stop("Error while expanding response file: ${std.text.from_utf8_lossy(fhc.haskell.io_message(std.bytes.of_str(path), "openFile", e.kind))}\n")
+        } }
+        for w in fhc.cabal.unescape_args(std.text.from_utf8_lossy(text)) { out.push(std.bytes.of_str(w)) }
+    }
+    out
+}
+
+/// What the options say, without the template and the compiler that they don't name.
+fn config_of(line: fhc.haskell.CommandLine) -> Config {
+    let c = Config { keep: line.has("keep-files"), no_compile: line.has("no-compile"), cross: line.has("cross-compile"), via_asm: line.has("via-asm"), cross_safe: line.has("cross-safe"), columns: line.has("column"), verbose: line.has("verbose") }
+    for o in line.options {
+        let .Some(arg) = o.arg.clone() else { continue }
+        let text = std.text.from_utf8_lossy(arg)
+        match o.name {
+            "template" => c.template = text,
+            "cc" => c.compiler = text,
+            "ld" => c.linker = text,
+            "cflag" => c.flags.push(.Compile { text: arg }),
+            "" => c.flags.push(.Compile { text: std.bytes.of_str("-I$text") }),
+            "lflag" => c.flags.push(.Link { text: arg }),
+            "include" => c.flags.push(.Include { file: if text.starts_with("\"") || text.starts_with("<") { arg } else { std.bytes.of_str("\"$text\"") } }),
+            "define" => {
+                let end = text.find("=") catch { NotFound => text.len() }
+                c.flags.push(.Define { name: std.bytes.of_str(text[0..end]), value: if end < text.len() { .Some(std.bytes.of_str(text[end + 1..text.len()])) } else { .None } })
+            }
+            "output" => c.flags.push(.Output { file: arg }),
+            _ => {},
+        }
+    }
+    c
+}
+
+/// The template that GHC installs, if this program is there in the place of GHC's own.
+priv fn Config.find_template(mut c: Config) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if c.template != "" { return }
+    let places: Vec<str> = []
+    if std.sys.Env.var("hsc2hs_datadir") is .Some(dir) { places.push("$dir/template-hsc.h") }
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    if me.starts_with("/") { places.push("${std.path.parent(std.path.parent(me) catch { NotFound => "/" }) catch { NotFound => "/" }}/lib/template-hsc.h") }
+    for p in places { if fhc.cabal.is_file(p) { return c.template = p.clone() } }
+}
+
+priv fn Config.find_compiler(mut c: Config) needs { std.sys.Fs, std.sys.Env } fails { Ended } {
+    if c.compiler == "" {
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            let path = "${if dir == "" { "." } else { dir }}/cc"
+            if c.compiler == "" && fhc.cabal.is_file(path) { c.compiler = path }
+        }
+        if c.compiler == "" { fail stop("Can't find cc\n") }
+    }
+    if c.linker == "" { c.linker = c.compiler.clone() }
+}
+
+/// Where the module for a file goes.
+fn Config.target(c: Config, path: str) -> Target fails { Ended } {
+    let outputs: Vec<str> = []
+    for f in c.flags { if f is .Output { file } { outputs.push(std.text.from_utf8_lossy(file)) } }
+    if outputs.len() > 1 { fail stop("Only one output file may be specified\n") }
+    let named = outputs.len() == 1
+    let output = if named { outputs[0].clone() } else { path.clone() }
+    let (dir, file) = split_file_name(std.bytes.of_str(output))
+    let name = std.text.from_utf8_lossy(file)
+    let dot = name.rfind(".") catch { NotFound => name.len() }
+    let to = Target { output, dir: std.text.from_utf8_lossy(dir), base: name[0..dot].clone() }
+    if named { return to }
+    let ending = name[dot..name.len()].clone()
+    to.output = if ending.ends_with("c") { "${to.dir}${to.base}${ending[0..ending.len() - 1]}" } else if ending == ".hs" { "${to.dir}${to.base}_out.hs" } else { "${to.dir}${to.base}.hs" }
+    to
+}

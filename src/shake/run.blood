@@ -1,0 +1,248 @@
+/// One run on a Ninja file: from reading it over building what is asked for to the checks and reports at the end. Port of
+/// Development.Ninja.All, and of `run` in Development.Shake.Internal.Core.Run (shake 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// The program ends with this exception.
+pub struct Ended {
+    pub text: Vec<u8> = []
+    /// Ctrl-C ended it, and there is nothing to say.
+    pub interrupted: bool = false
+}
+
+/// What a run needs of the machine.
+pub bundle Machine = { Hands, Runners, Kernel, std.sys.Signals }
+
+/// An exception outside of all rules as the original shows it.
+fn Raised.ended(r: Raised) -> Ended {
+    let text = r.text.clone()
+    if !r.calls.is_empty() { text.push_str("\nCallStack (from HasCallStack):\n  ${std.text.join(r.calls, "\n  ")}") }
+    Ended { text }
+}
+
+/// Exceptions about the whole build have a line at the end that is empty.
+fn structured_end(message: str, list: Vec<(str, Vec<u8>)>, advice: str) -> Ended { Ended { text: structured(message, list, advice) } }
+
+/// Refuses pools for less than no commands. The last pool in the file is the first one that the original makes.
+fn Ninja.check_pools(n: Ninja) fails { Raised } {
+    let i = n.pools.len()
+    while i > 0 {
+        i -= 1
+        if n.pools[i].depth >= 0 { continue }
+        let text = std.bytes.of_str("You cannot create a resource named ")
+        text.push_bytes(utf8_of_latin1(n.names.get(n.pools[i].name)))
+        text.push_str(" with a negative quantity, you used ${n.pools[i].depth}")
+        fail Raised { text, calls: [called("errorIO", "Development/Shake/Internal/Resource", 104, 9)] }
+    }
+}
+
+/// Builds what the Ninja file says. True if its rules changed the Ninja files, so that everything has to begin again.
+fn build_with(o: Options, voice: Voice, n: Ninja) -> bool needs { Machine } fails { Ended } {
+    n.check_pools() catch { x => fail x.ended() }
+    let store = open_store(o, voice) catch { e => fail Ended { text: e.text.clone() } }
+    let threads = if o.threads == 0 { std.os.cpu_count() } else { o.threads.cast_unsigned() }
+    let wishes = [ Wish { what: w.what, pattern: pattern_of(std.bytes.of_str(w.pattern)) } for w in o.rebuild ]
+    let e = Engine { o: o.clone(), voice: voice.clone(), n: n.clone(), store: move store, rules: Rules {}, since: std.sys.Clock.now(), threads, wishes }
+    e.load()
+    e.set_up()
+    e.next_step()
+    if !e.store.anew { e.look_ahead() }
+    if !o.no_build { e.start_action() }
+    let interrupted = e.work() catch { x => fail Ended { text: x.text.clone() } }
+    let end = try e.finish(interrupted)
+    e.store.save() catch { x => fail Ended { text: x.text.clone() } }
+    match end { .Ok(_) => e.again, .Err(x) => fail Ended { text: x.text.clone(), interrupted: x.interrupted } }
+}
+
+/// The states of the Ninja files.
+fn Engine.source_states(mut e: Engine) -> Vec<Option<FileValue>> needs { Hands } fails { Raised } {
+    let out: Vec<Option<FileValue>> = []
+    for s in e.sources {
+        let v = e.file_value(s)?
+        if v.is_some() && is_directory(e.n.names.get(s)) { fail Raised { text: directory_error(shown_utf8(e.n.names.get(s))) } }
+        out.push(v)
+    }
+    out
+}
+
+fn is_directory(path: [u8]) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(std.text.from_utf8_lossy(path)) catch { _ => return false }
+    st.kind is .Dir
+}
+
+fn directory_error(move name: Vec<u8>) -> Vec<u8> {
+    structured("Build system error - expected a file, got a directory", [("Directory", name)], "Probably due to calling 'need' on a directory. Shake only permits 'need' on files.")
+}
+
+/// Begins with the action at the start, which first asks for the Ninja files: rules can make them, too.
+fn Engine.start_action(mut e: Engine) needs { Hands } {
+    let t = e.new_task(Task { id: 0, stack: 0, step: .Sources, began: e.now() })
+    let files = e.n.sources.clone()
+    files.reverse()
+    try {
+        for f in files {
+            let raw = e.n.names.intern(f)
+            e.sources.push(e.normal_of(raw))
+        }
+        let states = e.source_states()?
+        e.tasks[t.to_u64()].before = states
+        let ids = [ e.file_key(s) for s in e.sources ]
+        let next = e.needs(t, ids, .Sources, true, .Sources)?
+        e.go_on(t, move next)?
+    } catch {
+        Raised { text, calls } => e.fell(t, Raised { text: text.clone(), calls: calls.clone() }),
+        Fallen { of } => e.failed(t, of),
+    }
+}
+
+/// The Ninja files are up to date: now what the arguments name is needed, or what the Ninja file says it makes by default.
+fn Engine.sources_there(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let before = std.mem.take(mut e.tasks[t.to_u64()].before)
+    if e.source_states()? != before {
+        e.again = true
+        return .Go { to: .Targets }
+    }
+    let names: Vec<u32> = []
+    for a in e.o.targets { names.push(e.n.names.intern(latin1_of_utf8(std.bytes.of_str(a)))) }
+    if names.is_empty() {
+        // The files of later statements come first.
+        let k = e.n.default_ends.len()
+        while k > 0 {
+            k -= 1
+            for i in (if k == 0 { 0 } else { e.n.default_ends[k - 1] })..e.n.default_ends[k] { names.push(e.n.defaults[i.to_u64()]) }
+        }
+    }
+    if names.is_empty() {
+        let single: Vec<u32> = []
+        let several: Vec<u32> = []
+        for name in 0u32..e.n.names.len().to_u32() {
+            if get_at(e.rules.single, name) != 0 { single.push(name) }
+            if get_at(e.rules.several, name) != 0 { several.push(name) }
+        }
+        sort_as_map(mut single, e.n.names)
+        sort_as_map(mut several, e.n.names)
+        names.append_copy(single)
+        names.append_copy(several)
+    }
+    let ids = e.keys_of(names)?
+    e.needs(t, ids, .Targets, true, .Targets)?
+}
+
+/// Everything that was asked for is there.
+fn Engine.all_there(mut e: Engine, t: u32) {
+    let depends = std.mem.take(mut e.tasks[t.to_u64()].depends)
+    e.root_depends = .Some(e.flat_depends(depends))
+    e.free_task(t)
+}
+
+/// What comes after the last rule.
+fn Engine.finish(mut e: Engine, interrupted: bool) needs { Machine } fails { Ended } {
+    if interrupted { fail Ended { interrupted: true } }
+    if e.first_failure != 0 { fail Ended { text: e.failures[e.first_failure.to_u64()].text.clone() } }
+    let stuck: Vec<(str, Vec<u8>)> = []
+    for id in 1u32..e.nodes.len().to_u32() { if e.nodes[id.to_u64()].state is .Running { stuck.push(("Key value ${stuck.len() + 1}", e.shown_key(id))) } }
+    if !stuck.is_empty() { fail structured_end("Build system error - indirect recursion detected", stuck, "Rules may not be recursive") }
+    if e.o.no_build {
+        e.voice.say(.Info, b"Warning: No want/action statements, nothing to do")
+    } else if e.root_depends is .Some(depends) {
+        if e.root_key == 0 { e.root_key = e.new_key(ROOT, 0) }
+        let traces: Vec<u8> = []
+        let end = e.now()
+        push_trace(mut traces, [], end, end)
+        e.write(e.root_key, [], Written { built: e.step, changed: e.step, depends: depends.clone(), traces })
+        e.nodes[e.root_key.to_u64()].state = .Ready
+    }
+    if e.o.lint.is_some() { e.check_all()? }
+    for file in e.o.report {
+        e.voice.say(.Info, std.bytes.of_str("Writing report to $file"))
+        e.write_report(file)?
+    }
+    for file in e.o.live {
+        e.voice.say(.Info, std.bytes.of_str("Writing live list to $file"))
+        let text: Vec<u8> = []
+        for node in e.nodes {
+            if node.kind != FILE || !(node.state is .Ready) { continue }
+            text.push_bytes(shown_utf8(e.n.names.get(node.name)))
+            text.push('\n')
+        }
+        if file == "-" { std.sys.Stdio.write_out(text) catch { _ => () } } else { write_file(std.bytes.of_str(file), text, "withFile") catch { x => fail x.ended() } }
+    }
+}
+
+/// `--lint`: files that rules have made or used must be as they were then.
+fn Engine.check_all(mut e: Engine) needs { Machine } fails { Ended } {
+    let bad: Vec<(u32, Vec<u8>, Vec<u8>)> = []
+    for id in 1u32..e.nodes.len().to_u32() {
+        let node = e.nodes[id.to_u64()]
+        if !(node.state is .Ready) || !node.checked { continue }
+        let new = e.changed_since(id) catch { x => fail x.ended() }
+        if new is .Some((old, now)) { bad.push((id, old.clone(), now.clone())) }
+    }
+    if bad.is_empty() { return e.voice.say(.Verbose, b"Lint checking succeeded") }
+    let list: Vec<(str, Vec<u8>)> = []
+    let i = bad.len()
+    while i > 0 {
+        i -= 1
+        if !list.is_empty() { list.push(("", [])) }
+        list.push(("Key", e.shown_key(bad[i].0)))
+        list.push(("Old", bad[i].1.clone()))
+        list.push(("New", bad[i].2.clone()))
+    }
+    fail structured_end("Lint checking error - ${if bad.len() == 1 { "value has" } else { "${bad.len()} values have" }} changed since being depended upon", list, "")
+}
+
+/// The result of a rule and the state of its files now, if that is something else.
+fn Engine.changed_since(mut e: Engine, id: u32) -> Option<(Vec<u8>, Vec<u8>)> needs { Hands } fails { Raised } {
+    let node = e.nodes[id.to_u64()]
+    let missing = b"<missing>".to_vec()
+    if node.kind == FILE {
+        let .Some(.Direct { value: old }) = e.old_answer(id) else { return .None }
+        let shown = std.bytes.of_str("(Just ${old.text()},\"\")")
+        let .Some(now) = e.whole_value(node.name, e.o.change)? else { return .Some((shown, missing)) }
+        if e.compare(e.o.change, old, mut now, node.name)? == .Cheap { return .None }
+        return .Some((shown, std.bytes.of_str(now.text())))
+    }
+    let files = e.numbers_in(node.name)
+    let old = e.old_values(id) ?? []
+    if old.is_empty() { return .None }
+    let shown = std.bytes.of_str("(${files_text(old)},\"\")")
+    let .Some(now) = e.values_of(files, e.o.change)? else { return .Some((shown, missing)) }
+    if e.compare_all(old, mut now, files)? == .Cheap { return .None }
+    .Some((shown, std.bytes.of_str(files_text(now))))
+}
+
+fn files_text(values: Vec<FileValue>) -> str { "Files${std.text.join([ " {${v.text()[6..v.text().len()]}" for v in values ], "")}" }
+
+/// The commands for the inputs of build statements as tools for C++ want them (`-t compdb`).
+fn compile_commands(n: Ninja, wanted: Vec<str>, dir: str) -> Vec<u8> {
+    let rules: Map<u32, Rule> = Map.new()
+    for r in n.rules {
+        let name = std.text.from_utf8_lossy(utf8_of_latin1(n.names.get(r.name)))
+        if wanted.contains(name) && !rules.contains(r.name) { let _ = rules.insert(r.name, r) }
+    }
+    let entries: Vec<Vec<u8>> = []
+    // Statements with one output come before those with several.
+    for several in [false, true] {
+        for edge in n.edges {
+            if edge.rule == PHONY || (n.outputs(edge).len() != 1) != several || n.inputs(edge).is_empty() { continue }
+            let .Some(rule) = rules.get_view(edge.rule) else { continue }
+            let l = n.local(edge, rule.to_owned(), n.outputs(edge).to_vec())
+            let none: Vec<u8> = []
+            let out = b"  {\n    \"directory\": ".to_vec()
+            fhc.haskell.push_show_string(mut out, std.bytes.of_str(dir))
+            out.push_bytes(b",\n    \"command\": ")
+            push_show_bytes(mut out, n.var(l, COMMAND) ?? none)
+            out.push_bytes(b",\n    \"file\": ")
+            push_show_bytes(mut out, n.names.get(n.inputs(edge)[0]))
+            out.push_bytes(b"\n  }")
+            entries.push(move out)
+        }
+    }
+    let out = b"[\n".to_vec()
+    for i in 0..entries.len() {
+        out.push_bytes(entries[i])
+        if i + 1 < entries.len() { out.push(',') }
+        out.push('\n')
+    }
+    out.push_bytes(b"]\n")
+    out
+}

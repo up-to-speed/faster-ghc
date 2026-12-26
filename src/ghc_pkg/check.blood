@@ -1,0 +1,221 @@
+// Checks units before they are registered, and those that are. Port of `checkPackageConfig`,
+// `checkConsistency` and `closure` in ghc-pkg's Main.hs (GHC 9.8.4, BSD-3-Clause).
+namespace fhc.ghc_pkg
+
+/// What is wrong with a unit, and how much force lets that pass.
+struct Flaw { force: u64, text: str }
+
+/// What a check of a unit found.
+struct Findings { flaws: Vec<Flaw> = [], warnings: Vec<str> = [] }
+
+fn Findings.flaw(mut f: Findings, force: u64, text: str) { f.flaws.push(Flaw { force, text: text.clone() }) }
+
+/// What a unit may depend on: all units of these databases, and where each is. If an id is there
+/// twice, the last one counts.
+struct Neighbours { stack: Vec<Database>, places: Map<str, (u64, u64)> }
+
+fn Neighbours.of(move stack: Vec<Database>) -> Neighbours {
+    let places: Map<str, (u64, u64)> = Map.new()
+    for d in 0..stack.len() { for i in 0..stack[d].units.len() { places.insert(stack[d].units[i].id(), (d, i)) } }
+    Neighbours { stack, places }
+}
+
+/// The part of a stack of databases that units of `place` may depend on.
+fn stack_from(stack: Vec<Database>, place: str) -> Vec<Database> {
+    let at: u64 = 0
+    while at < stack.len() && stack[at].place != place { at += 1 }
+    stack[at..].to_vec()
+}
+
+/// Checks a unit. With `several` the database may have several units of a package's version. With
+/// `update` the unit may be there already.
+fn Run.examine(r: Run, u: Unit, n: Neighbours, several: bool, update: bool) -> Findings needs { std.sys.Fs } fails { Unusable } {
+    let f = Findings {}
+    let package = u.package_id()
+    if (try read_package_id(package)) is .Err(e) { f.flaw(NEVER, "invalid package identifier: '$package': ${e.text}") }
+    if u.id() == "" { f.flaw(NEVER, "missing id field") }
+    if u.id() != u.text(KEY) { f.flaw(NEVER, "installed package info from too old version of Cabal (key field does not match id field)") }
+    if !update {
+        let same: Vec<str> = []
+        for d in n.stack { for other in d.units { if other.id() == u.id() { same.push(u.id()) } } }
+        if !same.is_empty() { f.flaw(NEVER, "package(s) with this id already exist: ${std.text.join(same, " ")}") }
+    }
+    if !update && !several && !n.stack.is_empty() {
+        let similar: Vec<str> = []
+        for other in n.stack[0].units { if std.text.ascii_lower_str(other.package_id()) == std.text.ascii_lower_str(package) { similar.push(other.package_id()) } }
+        if similar.contains(package) { f.flaw(NEVER, "package $package is already installed") }
+        if !similar.is_empty() { f.flaw(ALL, "Package names may be treated case-insensitively in the future.\nPackage $package overlaps with: ${std.text.join(similar, " ")}") }
+    }
+    for id in u.words(DEPENDS) { if !n.places.contains(id) { f.flaw(ALL, "dependency \"$id\" doesn't exist") } }
+    let twice = repeated(u.words(DEPENDS))
+    if !twice.is_empty() { f.flaw(ALL, "package has duplicate dependencies: ${std.text.join(twice, " ")}") }
+
+    for d in u.words(IMPORT_DIRS) { r.look_at(mut f, "import-dirs", d, true, false) }
+    for field in [LIBRARY_DIRS, DYNAMIC_LIBRARY_DIRS, INCLUDE_DIRS, FRAMEWORK_DIRS] { for d in u.words(field) { r.look_at(mut f, FIELDS[field].0, d, true, true) } }
+    for d in u.words(HADDOCK_INTERFACES) { r.look_at(mut f, "haddock-interfaces", d, false, true) }
+    for d in u.words(HADDOCK_HTML) {
+        if d.starts_with("http://") || d.starts_with("https://") { continue }
+        r.look_at(mut f, "haddock-html", if d.starts_with("file://") { d[7..d.len()].clone() } else { d.clone() }, true, true)
+    }
+
+    let modules = u.modules()
+    let names = [m.0.clone() for m in modules]
+    names.append_move(u.words(HIDDEN_MODULES))
+    let again = repeated(names)
+    if !again.is_empty() { f.flaw(ALL, "package has duplicate modules: ${std.text.join(again, " ")}") }
+    for (name, origin) in modules { if origin is .Some(m) { n.look_at_origin(mut f, u, m)? } else { r.look_for_module(mut f, u, name) } }
+    for name in u.words(HIDDEN_MODULES) { r.look_for_module(mut f, u, name) }
+    if has_holes(u.holes()) { return f }
+    let dirs = u.words(LIBRARY_DIRS)
+    dirs.append_move(u.words(DYNAMIC_LIBRARY_DIRS))
+    for lib in u.words(HS_LIBRARIES) {
+        let files: Vec<str> = ["lib$lib.a", "lib${lib}_p.a", "lib$lib-ghc$GHC_VERSION.so", "lib$lib-ghc$GHC_VERSION.dylib", "$lib-ghc$GHC_VERSION.dll"]
+        if !r.any_there(files, dirs) { f.flaw(FILES, "cannot find any of ${show_strings(files)} on library path") }
+    }
+    f
+}
+
+/// The words that are in the list more than once, sorted.
+fn repeated(words: Vec<str>) -> Vec<str> {
+    let sorted = words.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for i in 1..std.num.max(sorted.len(), 1) { if sorted[i] == sorted[i - 1] && !out.contains(sorted[i]) { out.push(sorted[i].clone()) } }
+    out
+}
+
+/// Whether some hole isn't filled.
+fn has_holes(holes: Vec<(str, Module)>) -> bool {
+    for (_, m) in holes {
+        match m {
+            .Hole { .. } => return true,
+            .Of { unit: .Filled { holes: inner, .. }, .. } => if has_holes(inner) { return true },
+            .Of { .. } => {},
+        }
+    }
+    false
+}
+
+/// Checks that a file or directory is there. `may_miss` says that it is no error if not.
+fn Run.look_at(r: Run, mut f: Findings, field: str, path: str, is_dir: bool, may_miss: bool) needs { std.sys.Fs } {
+    if !fhc.cabal.is_absolute(path) {
+        return f.flaw(FILES, "$field: $path is a relative path which makes no sense (as there is nothing for it to be relative to). You can make paths relative to the package database itself by using $${pkgroot}.")
+    }
+    if if is_dir { fhc.cabal.is_dir(path) } else { fhc.cabal.is_file(path) } { return }
+    let text = "$field: $path doesn't exist or isn't a ${if is_dir { "directory" } else { "file" }}"
+    if may_miss { f.warnings.push("Warning: $text") } else { f.flaw(FILES, text) }
+}
+
+fn Run.any_there(r: Run, files: Vec<str>, dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    for file in files { for dir in dirs { if fhc.cabal.is_file(r.at(fhc.cabal.in_dir(dir, file))) { return true } } }
+    false
+}
+
+/// Checks that a module's interface is there. `GHC.Prim` has none.
+fn Run.look_for_module(r: Run, mut f: Findings, u: Unit, name: str) needs { std.sys.Fs } {
+    if name == "GHC.Prim" { return }
+    let path = name.replace(".", "/")
+    let files: Vec<str> = ["$path.hi", "$path.p_hi", "$path.dyn_hi"]
+    if !r.any_there(files, u.words(IMPORT_DIRS)) { f.flaw(FILES, "cannot find any of ${show_strings(files)}") }
+}
+
+/// Checks the module that a unit exposes under a name of its own.
+fn Neighbours.look_at_origin(n: Neighbours, mut f: Findings, u: Unit, origin: Module) fails { Unusable } {
+    let .Of { unit, name } = origin else { fail Unusable { text: "Impermissible reexport\nCallStack (from HasCallStack):\n  error, called at utils/ghc-pkg/Main.hs:2095:39 in ghc-pkg-9.8.4-inplace:Main" } }
+    let .Plain { id } = unit else { return }
+    let definer = u.clone()
+    if id != u.id() {
+        let .Some(at) = n.places.get_view(id) else { return f.flaw(ALL, "module reexport refers to a non-existent defining package: $id") }
+        definer = n.stack[at.0].units[at.1].clone()
+        if !n.reaches(u, id) { return f.flaw(ALL, "module reexport refers to a defining package that is not a direct (or indirect) dependency of this package: $id") }
+    }
+    for (exposed, from) in definer.modules() {
+        if exposed != name { continue }
+        if from is .Some(_) { f.flaw(ALL, "module reexport refers to a module $name that is reexported but not defined in the defining package $id") }
+        return
+    }
+    f.flaw(ALL, "module reexport refers to a module $name that is not exposed in the defining package $id")
+}
+
+/// Whether a unit needs another one, perhaps through others.
+fn Neighbours.reaches(n: Neighbours, u: Unit, wanted: str) -> bool {
+    let seen: std.Set<str> = std.Set.new()
+    let next = u.words(DEPENDS)
+    while next.try_pop() is .Some(id) {
+        if id == wanted { return true }
+        if !seen.insert(id.clone()) { continue() }
+        if n.places.get_view(id) is .Some(at) { next.append_move(n.stack[at.0].units[at.1].words(DEPENDS)) }
+        continue()
+    }
+    false
+}
+
+/// Says what was found, and whether that is all right.
+fn Run.report(mut r: Run, f: Findings, prefix: str, force: Option<u64>) -> bool {
+    if r.verbosity >= NORMAL { for w in f.warnings { r.warn("$prefix$w") } }
+    let fine = true
+    for flaw in f.flaws {
+        if force is .Some(allowed) && allowed >= flaw.force {
+            if r.verbosity >= NORMAL { r.warn("$prefix${flaw.text} (ignoring)") }
+            continue
+        }
+        fine = false
+        r.warn("$prefix${flaw.text}${if force is .Some(_) && flaw.force < NEVER { " (use --force to override)" } else { "" }}")
+    }
+    fine
+}
+
+/// The units that can't work because something that they need, perhaps through others, isn't there.
+/// Those that need each other count as well.
+fn broken_units(units: Vec<Unit>) -> Vec<u64> {
+    let left = [i for i in 0..units.len()]
+    let fine: std.Set<str> = std.Set.new()
+    let ids = [u.id() for u in units]
+    let needs = [u.words(DEPENDS) for u in units]
+    loop {
+        let good: Vec<u64> = []
+        let bad: Vec<u64> = []
+        for i in left {
+            let all = true
+            for id in needs[i] { if !fine.contains(id) { all = false } }
+            if all { good.push(i) } else { bad.push(i) }
+        }
+        if good.is_empty() { return bad }
+        for i in good { fine.insert(ids[i].clone()) }
+        left = bad
+        continue()
+    }
+}
+
+/// `check`: looks for mistakes in all units.
+fn Run.check(mut r: Run) needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    let d = r.databases(.Read, true, true, true)?
+    let simple = r.has("simple-output")
+    let n = Neighbours.of(d.stack.clone())
+    let bad: Vec<Unit> = []
+    let names: Vec<str> = []
+    let rest: Vec<Unit> = []
+    for db in d.stack {
+        for u in db.units {
+            let f = r.examine(u, n, true, true) catch { Unusable { text } => fail r.crash(text) }
+            if f.flaws.is_empty() {
+                if !simple { r.report(f, "", .None) }
+                continue
+            }
+            if !simple {
+                r.warn("There are problems in package ${u.package_id()}:")
+                r.report(f, "  ", .None)
+            }
+            names.push(u.package_id())
+            bad.push(u.clone())
+        }
+    }
+    for db in d.stack { for u in db.units { if !names.contains(u.package_id()) { rest.push(u.clone()) } } }
+    for i in broken_units(rest) { bad.push(rest[i].clone()) }
+    if bad.is_empty() { return }
+    if simple { r.list_simply(bad) } else {
+        r.warn("\nThe following packages are broken, either because they have a problem\nlisted above, or because they depend on a broken package.")
+        for u in bad { r.warn(if r.has("show-unit-ids") { u.id() } else { u.package_id() }) }
+    }
+    fail Ended { code: 1 }
+}

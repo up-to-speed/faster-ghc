@@ -1,0 +1,255 @@
+// The GHC processes that compile the modules of packages: `helper/Compile.hs`.
+namespace fhc.cabal
+
+/// What a hand knows about its GHC process.
+struct Ghc {
+    /// Which hand.
+    me: u64
+    /// The components for which the process has compiled something: the unit's number and the component's.
+    open: Set<u64>
+    /// The units it has been told of.
+    told: Set<str>
+    /// What it said that hasn't been read yet.
+    got: std.bytes.Bytes
+}
+
+/// Compiling something takes more memory than it may.
+struct OutOfMemory { text: str }
+
+/// The file in which a hand's GHC process leaves a program, for `make_object`.
+fn Yard.program_file(y: Yard, me: u64) -> str { "${y.dir}/program.$me" }
+
+/// Starts a GHC process for a hand, with a heap of at most `heap` MB. None if that fails.
+fn Yard.start(y: Yard, mut g: Ghc, heap: u64, site: std.sync.Mutex<Site>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let c = y.ghc.clone()
+    c.args.push("+RTS")
+    c.args.append_move(fhc.drive.runtime_options(heap, 1, 64))
+    c.args.push("-RTS")
+    let env = c.env ?? []
+    if y.own_code { env.push("FHC_CODE=${y.program_file(g.me)}") }
+    if !y.optimized { env.push("FHC_PLAIN=1") }
+    c.env = .Some(env)
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: "${y.dir}/ghc.${g.me}", append: true }, own_group: false, reset_sigpipe: true }) catch { _ => return .None }
+    let pid = child.pid()
+    let _: () = site.with({ s =>
+        s.processes[g.me] = pid
+        s.ended[g.me] = false
+    })
+    g.open = Set.new()
+    g.told = Set.new()
+    g.got = std.bytes.Bytes.new()
+    .Some(move child)
+}
+
+/// Ends a hand's GHC process, if it has one.
+fn end_process(mut child: Option<std.sys.IoChild>, me: u64, site: std.sync.Mutex<Site>) needs { std.sys.Process } {
+    let _: () = site.with({ s => s.processes[me] = 0 })
+    put_process(mut child, .None)
+}
+
+/// How a request ended.
+enum Reply {
+    Good
+    /// Good, but for the object file: GHC has left the program in the hand's file, and has given out so many unique numbers.
+    Program { count: u64, object: str }
+    Bad { text: str }
+    Full
+    Gone
+}
+
+/// Compiles a module.
+fn Yard.compile(y: Yard, module: u32, mut g: Ghc, mut child: Option<std.sys.IoChild>, site: std.sync.Mutex<Site>, tokens: std.sync.Semaphore) needs { fhc.drive.Common } fails { StepFailed, OutOfMemory } {
+    let (m, order, heap, source): (ModuleBuild, str, u64, str) = site.with({ s =>
+        let m = s.modules[module.to_u64()].clone()
+        let u = s.units[m.unit.to_u64()]
+        (m, u.orders[m.part.to_u64()].clone(), u.heaps[m.part.to_u64()], u.source.clone())
+    })
+    // A module that needs a lot gets a process of its own.
+    if m.alone {
+        end_process(mut child, g.me, site)
+        put_process(mut child, y.start(mut g, std.num.max(heap, y.memory), site))
+    }
+    let what = "${m.unit}.${m.part}\t${m.file}\n"
+    let reply = y.ask(mut g, mut child, site, order, "${if m.loops { "l" } else { "c" }}\t$what", { hash => note_interface(module, hash, site, tokens) })
+    let trouble: Result<(), NoObject> = if reply is .Program { count, object } { try make_object(y.program_file(g.me), count, std.path.join(source, object)) } else { .Ok(()) }
+    if trouble is .Err(e) {
+        y.place.say.info("GHC generates the code of ${m.name}: ${e.why}")
+        reply = y.ask(mut g, mut child, site, order, "${if m.loops { "L" } else { "C" }}\t$what", { _ => () })
+    }
+    g.open.insert(m.unit.to_u64() << 8 | m.part.to_u64())
+    if m.alone { end_process(mut child, g.me, site) }
+    y.judge(reply, m.name, std.num.max(heap, y.memory))?
+}
+
+/// Lets modules that wait for an interface go on.
+fn note_interface(module: u32, hash: str, site: std.sync.Mutex<Site>, tokens: std.sync.Semaphore) {
+    let sleepers: u64 = site.with({ s =>
+        s.see_interface(module, hash)
+        s.wake()
+    })
+    if sleepers > 0 { tokens.release(sleepers) }
+}
+
+fn Yard.compile_foreign(y: Yard, unit: u32, at: u32, mut g: Ghc, mut child: Option<std.sys.IoChild>, site: std.sync.Mutex<Site>) needs { fhc.drive.Common } fails { StepFailed, OutOfMemory } {
+    let f: ForeignFile = site.with({ s => s.units[unit.to_u64()].foreign[at.to_u64()].clone() })
+    let reply = y.ask(mut g, mut child, site, f.order, "c\t${f.key}\t${f.file}\n", { _ => () })
+    y.judge(reply, f.file, y.memory)?
+}
+
+/// Fails if a request did. `limit` is how much memory GHC could take, in MB.
+fn Yard.judge(y: Yard, r: Reply, what: str, limit: u64) fails { StepFailed, OutOfMemory } {
+    match r {
+        .Good | .Program { .. } => (),
+        .Bad { text } => fail StepFailed { text: "$what doesn't compile:\n$text" },
+        .Full => fail OutOfMemory { text: "GHC needs more than ${fhc.drive.amount(limit)} of memory for $what" },
+        .Gone => fail StepFailed { text: "GHC stops while it compiles $what" },
+    }
+}
+
+/// Lets a hand have a process. It has none before.
+fn put_process(mut child: Option<std.sys.IoChild>, move new: Option<std.sys.IoChild>) needs { std.sys.Process } { drop_process(std.mem.replace(mut child, move new)) }
+
+/// Ends a process, if there is one. None of them has anything to tidy up.
+fn drop_process(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move child {
+        .Some(c) => c.abort()
+        .None => {}
+    }
+}
+
+/// Sends a request, after the order that tells of the unit if the process doesn't know it. `on_interface` gets the hash of the interface as
+/// soon as it is there.
+fn Yard.ask(y: Yard, mut g: Ghc, mut child: Option<std.sys.IoChild>, site: std.sync.Mutex<Site>, order: str, request: str, on_interface: |str| -> ()) -> Reply needs { std.sys.Process } {
+    // It may have been ended while it had nothing to do.
+    let alive: bool = site.with({ s =>
+        s.asked[g.me] = true
+        s.processes[g.me] != 0
+    })
+    if !alive { end_process(mut child, g.me, site) }
+    let c = match std.mem.replace(mut child, .None) {
+        .Some(c) => c
+        .None => match y.start(mut g, y.memory / 2, site) {
+            .Some(c) => c
+            .None => {
+                let _: () = site.with({ s => s.asked[g.me] = false })
+                return .Gone
+            }
+        }
+    }
+    let text = if g.told.insert(order.clone()) { "$order\n$request" } else { request.clone() }
+    let errors = ""
+    let program: Option<(u64, str)> = .None
+    let reply = Reply.Gone
+    alive = true
+    c.write_all(std.bytes.of_str(text)) catch { _ => { alive = false } }
+    while alive {
+        let line = ""
+        match take_line(mut g.got) {
+            .Some(l) => line = l
+            .None => {
+                let more = c.read_stdout_some(mut g.got) catch { _ => 0 }
+                alive = more > 0
+                continue
+            }
+        }
+        let rest = if line.len() > 2 { line[2..].clone() } else { "" }
+        if line.starts_with("i") { on_interface(rest) }
+        else if line.starts_with("e") { errors.push("$rest\n") }
+        else if line.starts_with("p") {
+            let words = rest.split("\t")
+            if words.len() == 2 { program = .Some((std.num.parse_u64(words[0]) ?? 0, words[1].clone())) }
+        }
+        else if line.starts_with("k") || line.starts_with("f") {
+            reply = if line.starts_with("f") { Reply.Bad { text: errors.clone() } } else if program is .Some(p) { Reply.Program { count: p.0, object: p.1.clone() } } else { Reply.Good }
+            break
+        }
+        else if line.starts_with("m") {
+            reply = .Full
+            alive = false
+        }
+    }
+    put_process(mut child, .Some(move c))
+    let full: bool = site.with({ s =>
+        s.asked[g.me] = false
+        s.ended[g.me]
+    })
+    if !alive {
+        if full { reply = .Full }
+        end_process(mut child, g.me, site)
+    }
+    reply
+}
+
+/// Takes the first line from what was read, once all of it is there.
+fn take_line(mut got: std.bytes.Bytes) -> Option<str> {
+    let all = got.len()
+    let end = std.bytes.find_byte(got.view_of(), 0, all, '\n')
+    if end == all { return .None }
+    let line = std.text.from_utf8_lossy(got.view_range(0, end))
+    got.copy_within(0, end + 1, all - end - 1)
+    got.truncate(all - end - 1)
+    .Some(line)
+}
+
+/// Looks after the memory that the GHC processes and those that run splices take. While it's a lot, no more work begins, and GHC processes without work end. If it
+/// gets more than they may have, the biggest one ends. GHC then compiles the modules whose splices it was running.
+fn Yard.watch(y: Yard, site: std.sync.Mutex<Site>, tokens: std.sync.Semaphore, over: std.sync.WaitFlag) needs { fhc.limit.Kernel, std.sys.Fs, std.sys.Process } {
+    while !over.wait_timeout(50_000_000) {
+        let (processes, others): (Vec<u32>, Vec<u32>) = site.with({ s => (s.processes.clone(), s.exact.clone()) })
+        // By unit, the processes that run splices.
+        let servers: Vec<(u32, u32)> = site.with({ s => [ (i.to_u32(), s.units[i].splicer) for i in 0..s.units.len() if s.units[i].runs && !s.units[i].done ] })
+        let splicers: Vec<u32> = []
+        for (unit, before) in servers {
+            let pid = if before != 0 && fhc.limit.taken_by(before) == 0 { 0u32 } else { before }
+            if pid == 0 { pid = fhc.drive.splicer_in(y.splicer_dir(unit)) }
+            if pid != before { let _: () = site.with({ s => s.units[unit.to_u64()].splicer = pid }) }
+            splicers.push(pid)
+        }
+        let used = [if p == 0 { 0 } else { fhc.limit.taken_by(p) } for p in processes]
+        let all: u64 = 0
+        // These have a limit of their own.
+        for p in others { if p != 0 { all += fhc.limit.taken_by(p) } }
+        let (most, hungry) = (0u64, 0u32)
+        for p in splicers {
+            let mine = if p == 0 { 0 } else { fhc.limit.taken_by(p) }
+            all += mine
+            if mine > most {
+                most = mine
+                hungry = p
+            }
+        }
+        let biggest: u64 = 0
+        for i in 0..used.len() {
+            all += used[i]
+            if used[i] > used[biggest] { biggest = i }
+        }
+        let (doomed, sleepers): (Vec<u32>, u64) = site.with({ s =>
+            let limit = std.num.max(y.memory, s.alone)
+            s.full = all > limit * 3 / 4
+            let doomed: Vec<u32> = []
+            for i in 0..processes.len() {
+                // Another process may have come in the place of the one that was measured.
+                if used[i] == 0 || s.processes[i] != processes[i] { continue }
+                if !s.asked[i] && s.full {
+                    s.processes[i] = 0
+                    doomed.push(processes[i])
+                } else if i == biggest && all > limit && used[i] >= most {
+                    s.ended[i] = true
+                    doomed.push(processes[i])
+                }
+            }
+            if all > limit && most > used[biggest] { doomed.push(hungry) }
+            (doomed, if s.full { 0 } else { s.wake() })
+        })
+        for p in doomed { fhc.limit.end(p) }
+        if sleepers > 0 { tokens.release(sleepers) }
+    }
+}
+
+test "lines of an answer" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("i\tab\nk\t\nx")
+    assert take_line(mut b) == .Some("i\tab") && take_line(mut b) == .Some("k\t") && take_line(mut b).is_none()
+    b.push_str("y\n")
+    assert take_line(mut b) == .Some("xy") && b.is_empty()
+}

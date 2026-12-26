@@ -1,0 +1,455 @@
+// Turns package descriptions and installed packages into what the solver reads. Port of
+// Distribution.Solver.Modular.IndexConversion (cabal-install-solver 3.14.1.0, BSD-3-Clause).
+// The order of dependencies is part of the result: goals are opened in that order.
+namespace fhc.cabal.solve
+
+/// A condition with everything decided but flags.
+@derive(Copy)
+enum Cond { Known { yes: bool }, Flag { name: u32 }, Not { c: u32 }, And { a: u32, b: u32 }, Or { a: u32, b: u32 } }
+
+/// What to do once a condition is known: go on with another condition, or with a block.
+@derive(Copy)
+enum Then { Yes, No, Ask { cond: u32, yes: u32, no: u32 } }
+
+/// The package being converted, and where in it we are.
+struct Convert {
+    package: u32
+    spec: fhc.cabal.Spec
+    component: Component
+    stanzas: u8
+    /// Its flags in `Model.flags`.
+    decls: List
+    conds: Vec<Cond>
+    thens: Vec<Then>
+    /// Flags decided on the way to the current block.
+    decided: Vec<(u32, bool)>
+    /// The flags around the current block, in name order, for `Reason`.
+    around: Vec<FlagNeed>
+}
+
+/// Makes sure the dependencies of an instance are known.
+pub fn Model.load(mut m: Model, i: u32) needs { std.sys.Fs } {
+    let instance = m.instances[i.to_u64()]
+    if instance.info != 0 { return }
+    let info = if instance.unit != 0 { m.convert_installed(instance) } else { m.convert_source(instance) }
+    m.instances[i.to_u64()].info = m.infos.len().to_u32()
+    m.infos.push(info)
+}
+
+/// Finds the instances of a package the first time it is asked for.
+pub fn Model.prepare(mut m: Model, name: u32) needs { std.sys.Fs } {
+    if name.to_u64() < m.packages.len() && m.packages[name.to_u64()].from != 0 { return }
+    let text = m.t.texts[name.to_u64()].clone()
+    let list: Vec<Instance> = []
+    for at in m.installed.named(text) {
+        let p = m.installed.packages[at.to_u64()].clone()
+        let version = m.t.version(p.version)
+        let unit = m.t.text(p.unit)
+        list.push(Instance { package: name, version, unit, source: at })
+    }
+    for c in m.sources.versions(text) {
+        let version = m.t.version(c.version)
+        list.push(Instance { package: name, version, unit: 0, source: c.at })
+    }
+    m.add_package(name, move list)
+}
+
+// ---- Installed packages ----
+
+fn Model.convert_installed(mut m: Model, instance: Instance) -> Info needs { std.sys.Fs } {
+    let p = m.installed.packages[instance.source.to_u64()].clone()
+    let component = if p.library == "" { Component.Lib } else { Component.SubLib { name: m.t.text(p.library) } }
+    let deps: Vec<Dep> = []
+    for unit in p.depends {
+        let .Some(at) = m.installed.by_unit(unit) else {
+            return Info { deps: List {}, parts: List {}, flags: List {}, defect: .Broken { unit: m.t.text(unit) } }
+        }
+        let name = m.t.text(m.installed.packages[at.to_u64()].solver_name())
+        let id = m.t.text(unit)
+        m.prepare(name)
+        let exact = m.with_unit(name, id)
+        deps.push(Dep { kind: .Package, name, part: MAIN_LIB, exact, component })
+    }
+    let parts = List { from: m.parts.len().to_u32(), len: 1 }
+    m.parts.push(PartInfo { part: MAIN_LIB, visible: true, buildable: true })
+    Info { deps: m.push_deps(deps), parts, flags: List {}, defect: .None }
+}
+
+/// The instance of a package that is the installed unit `unit`.
+fn Model.with_unit(m: Model, name: u32, unit: u32) -> u32 {
+    let list = m.instances_of(name)
+    for i in list.from..list.from + list.len { if m.instances[i.to_u64()].unit == unit { return i } }
+    0
+}
+
+// ---- Packages built from source ----
+
+fn Model.convert_source(mut m: Model, instance: Instance) -> Info needs { std.sys.Fs } {
+    let g = m.sources.take(instance.source) catch { e => {
+        return Info { deps: List {}, parts: List {}, flags: List {}, defect: .NewerSpec { version: m.t.version(e.needs) } }
+    } }
+    let info = m.convert_package(instance.package, g)
+    m.sources.keep(instance.source, move g)
+    info
+}
+
+fn Model.convert_package(mut m: Model, name: u32, g: fhc.cabal.GenericPackage) -> Info {
+    let decls: Vec<FlagDecl> = []
+    for f in g.flags { decls.push(FlagDecl { name: m.t.text(f.name), default_: f.default, manual: f.manual, weak: !(m.options.strong_flags || f.manual) }) }
+    decls.sort_by({ (a: FlagDecl, b: FlagDecl) -> Ordering => m.t.compare_names(a.name, b.name) })
+    let flags = List { from: m.flags.len().to_u32(), len: decls.len().to_u32() }
+    for d in decls { m.flags.push(d) }
+
+    let c = Convert { package: name, spec: g.package.spec, component: .Lib, stanzas: 0, decls: flags, conds: [], thens: [.Yes, .No], decided: [], around: [] }
+    let deps: Vec<Dep> = []
+    let tests: Vec<Dep> = []
+    let has_tests = false
+    let benches: Vec<Dep> = []
+    let has_benches = false
+    let parts: Vec<PartInfo> = []
+    for tree in g.trees {
+        let part = tree.part.name.clone()
+        let id = m.t.text(part)
+        c.stanzas = 0
+        match tree.part.kind {
+            .Library => c.component = .Lib,
+            .SubLibrary => c.component = .SubLib { name: id },
+            .ForeignLibrary => c.component = .Foreign { name: id },
+            .Executable => c.component = .Exe { name: id },
+            .Test => {
+                c.component = .Test { name: id }
+                c.stanzas = 1
+            }
+            .Benchmark => {
+                c.component = .Bench { name: id }
+                c.stanzas = 2
+            }
+        }
+        match tree.part.kind {
+            .Library | .SubLibrary | .Executable => {
+                let known = if tree.part.kind == .Library { MAIN_LIB } else if tree.part.kind == .SubLibrary { named_lib(id) } else { program(id) }
+                let private = tree.part.kind == .SubLibrary && m.sure(name, tree, .Private) == .Some(true)
+                parts.push(PartInfo { part: known, visible: !private, buildable: m.sure(name, tree, .Buildable) != .Some(false) })
+            }
+            _ => {}
+        }
+        let found = m.convert_component(mut c, tree)
+        match tree.part.kind {
+            .Test => {
+                has_tests = true
+                tests.append_copy(found)
+            }
+            .Benchmark => {
+                has_benches = true
+                benches.append_copy(found)
+            }
+            _ => deps.append_copy(found),
+        }
+    }
+    if has_tests { deps.push(Dep { kind: .Stanza, name: 0, on: m.push_deps(tests) }) }
+    if has_benches { deps.push(Dep { kind: .Stanza, name: 1, on: m.push_deps(benches) }) }
+    if g.package.setup_depends is .Some(setup) {
+        for d in setup {
+            let package = m.t.text(d.package)
+            let range = m.t.range(d.range)
+            for l in d.libraries { deps.push(Dep { kind: .Package, name: package, part: m.library_part(l), range, component: .Setup }) }
+        }
+    }
+    let from = m.parts.len().to_u32()
+    for p in parts { m.parts.push(p) }
+    Info { deps: m.push_deps(deps), parts: List { from, len: parts.len().to_u32() }, flags, defect: .None }
+}
+
+fn Model.library_part(mut m: Model, library: str) -> u32 { if library == "" { MAIN_LIB } else { named_lib(m.t.text(library)) } }
+
+/// The dependencies of one component. A component that is only buildable under some condition needs
+/// them only then.
+fn Model.convert_component(mut m: Model, mut c: Convert, tree: fhc.cabal.CondTree) -> Vec<Dep> {
+    c.conds.clear()
+    c.thens.truncate(2)
+    c.decided.clear()
+    c.around.clear()
+    if tree.always_buildable() { return m.convert_tree(mut c, tree) }
+    match tree.buildable_when() {
+        .Always { yes } => if yes { m.convert_tree(mut c, tree) } else { [] },
+        cond => {
+            let id = m.simplify(mut c, cond)
+            let deps = m.convert_choice(mut c, id, 0, 1, tree, [])
+            m.merge_simple(deps)
+        }
+    }
+}
+
+/// The dependencies of a block and the blocks inside it.
+fn Model.convert_tree(mut m: Model, mut c: Convert, tree: fhc.cabal.CondTree) -> Vec<Dep> {
+    let reason = m.reason(c)
+    let component = c.component
+    let build = tree.part.build
+    let out: Vec<Dep> = []
+    for d in build.depends {
+        let name = m.t.text(d.package)
+        let range = m.t.range(d.range)
+        for l in d.libraries { out.push(Dep { kind: .Package, name, part: m.library_part(l), range, reason, component }) }
+    }
+    for item in [fhc.cabal.Item.DefaultExtensions, .OtherExtensions, .OldExtensions] {
+        for e in build.of(item) { out.push(Dep { kind: .Extension, name: m.t.text(e), reason, component }) }
+    }
+    if build.default_language != "" { out.push(Dep { kind: .Language, name: m.t.text(build.default_language), reason, component }) }
+    for l in build.of(.OtherLanguages) { out.push(Dep { kind: .Language, name: m.t.text(l), reason, component }) }
+    for p in build.pkgconfig {
+        let range = m.pkg_ranges.len().to_u32()
+        m.pkg_ranges.push(fhc.cabal.parse_pkg_range(p.range, c.spec) catch { e => .Any })
+        out.push(Dep { kind: .PkgConfig, name: m.t.text(p.name), range, reason, component })
+    }
+    for b in tree.branches {
+        let cond = m.simplify(mut c, b.cond)
+        let deps = m.convert_choice(mut c, cond, 0, 1, b.yes, b.no.view_of())
+        out.append_copy(deps)
+    }
+    for d in build.build_tool_depends { m.push_tool(c, d.package, d, reason, mut out) }
+    for d in build.build_tools { if is_known_tool(d.program) { m.push_tool(c, d.program, d, reason, mut out) } }
+    m.merge_simple(out)
+}
+
+/// Programs that old `build-tools` fields may name; the package has the same name.
+fn is_known_tool(name: str) -> bool {
+    match name {
+        "hscolour" | "haddock" | "happy" | "alex" | "hsc2hs" | "c2hs" | "cpphs" | "greencard" | "hspec-discover" => true,
+        _ => false,
+    }
+}
+
+fn Model.push_tool(mut m: Model, c: Convert, package: str, d: fhc.cabal.ToolDependency, reason: u32, mut out: Vec<Dep>) {
+    let name = m.t.text(package)
+    if name == c.package { return }
+    out.push(Dep { kind: .Package, name, part: program(m.t.text(d.program)), range: m.t.range(d.range), reason, component: c.component })
+}
+
+/// The reason for everything in the current block.
+fn Model.reason(mut m: Model, c: Convert) -> u32 { m.keep_reason(c.around, c.stanzas) }
+
+fn Model.keep_reason(mut m: Model, flags: [FlagNeed], stanzas: u8) -> u32 {
+    if flags.is_empty() && stanzas == 0 { return 0 }
+    let from = m.needs.len().to_u32()
+    for f in flags { m.needs.push(f) }
+    m.reasons.push(Reason { flags: List { from, len: flags.len().to_u32() }, stanzas })
+    m.reasons.len().to_u32() - 1
+}
+
+// ---- Conditions ----
+
+/// Decides everything in a condition but its flags.
+fn Model.simplify(mut m: Model, mut c: Convert, cond: fhc.cabal.Condition) -> u32 {
+    let new = match cond {
+        .Always { yes } => Cond.Known { yes },
+        .Os { name } => Cond.Known { yes: name == m.target.os },
+        .Arch { name } => Cond.Known { yes: name == m.target.arch },
+        .Impl { compiler, range } => Cond.Known { yes: compiler == m.target.compiler && range.contains(m.target.version) },
+        .Flag { name } => Cond.Flag { name: m.t.text(name) },
+        .Not { c: inner } => Cond.Not { c: m.simplify(mut c, inner) },
+        .And { a, b } => Cond.And { a: m.simplify(mut c, a), b: m.simplify(mut c, b) },
+        .Or { a, b } => Cond.Or { a: m.simplify(mut c, a), b: m.simplify(mut c, b) },
+    }
+    c.conds.push(new)
+    c.conds.len().to_u32() - 1
+}
+
+/// The dependencies of `yes` where the condition holds and of `no` where it doesn't.
+fn Model.convert_choice(mut m: Model, mut c: Convert, cond: u32, then: u32, other: u32, yes: fhc.cabal.CondTree, no: [fhc.cabal.CondTree]) -> Vec<Dep> {
+    match c.conds[cond.to_u64()] {
+        .Known { yes: holds } => m.go_on(mut c, if holds { then } else { other }, yes, no),
+        .Not { c: inner } => m.convert_choice(mut c, inner, other, then, yes, no),
+        .And { a, b } => {
+            let next = c.thens.len().to_u32()
+            c.thens.push(.Ask { cond: b, yes: then, no: other })
+            m.convert_choice(mut c, a, next, other, yes, no)
+        }
+        .Or { a, b } => {
+            let next = c.thens.len().to_u32()
+            c.thens.push(.Ask { cond: b, yes: then, no: other })
+            m.convert_choice(mut c, a, then, next, yes, no)
+        }
+        .Flag { name } => {
+            for (f, on) in c.decided { if f == name { return m.go_on(mut c, if on { then } else { other }, yes, no) } }
+            // What both sides need is needed whatever the flag is, in either side's version.
+            let on_side = m.under(mut c, name, true, .Both, then, yes, no)
+            let off_side = m.under(mut c, name, false, .Both, other, yes, no)
+            let out: Vec<Dep> = []
+            for a in on_side {
+                if a.kind != .Package || a.exact != 0 { continue }
+                for b in off_side {
+                    if b.kind != .Package || b.exact != 0 || a.name != b.name || a.part != b.part { continue }
+                    let reason = m.join_reasons(a.reason, b.reason)
+                    out.push(Dep { kind: .Package, name: a.name, part: a.part, range: m.t.either(a.range, b.range), reason, component: c.component })
+                }
+            }
+            let on = m.under(mut c, name, true, .On, then, yes, no)
+            let off = m.under(mut c, name, false, .Off, other, yes, no)
+            out.push(Dep { kind: .Flag, name, decl: m.decl_of(c, name), on: m.push_deps(on), off: m.push_deps(off) })
+            out
+        }
+    }
+}
+
+/// The dependencies that apply once a condition came out as `then`.
+fn Model.go_on(mut m: Model, mut c: Convert, then: u32, yes: fhc.cabal.CondTree, no: [fhc.cabal.CondTree]) -> Vec<Dep> {
+    match c.thens[then.to_u64()] {
+        .Yes => m.convert_tree(mut c, yes),
+        .No => if no.is_empty() { [] } else { m.convert_tree(mut c, no[0]) },
+        .Ask { cond, yes: t, no: f } => m.convert_choice(mut c, cond, t, f, yes, no),
+    }
+}
+
+/// Goes on with flag `name` decided, noting it as `use_` in the reasons.
+fn Model.under(mut m: Model, mut c: Convert, name: u32, on: bool, use_: FlagUse, then: u32, yes: fhc.cabal.CondTree, no: [fhc.cabal.CondTree]) -> Vec<Dep> {
+    let around = c.around.clone()
+    let depth = c.decided.len()
+    let conds = c.conds.len()
+    let thens = c.thens.len()
+    c.decided.push((name, on))
+    let at: u64 = 0
+    while at < c.around.len() && m.t.compare_names(c.around[at].flag, name) == .Less { at += 1 }
+    c.around.insert(at, FlagNeed { flag: name, use_ }) catch { NotFound => () }
+    let out = m.go_on(mut c, then, yes, no)
+    c.around = move around
+    c.decided.truncate(depth)
+    c.conds.truncate(conds)
+    c.thens.truncate(thens)
+    out
+}
+
+fn Model.decl_of(m: Model, c: Convert, name: u32) -> u32 {
+    for i in c.decls.from..c.decls.from + c.decls.len { if m.flags[i.to_u64()].name == name { return i } }
+    0
+}
+
+/// The flags and stanzas of both reasons. Where they differ about a flag, `a` counts.
+fn Model.join_reasons(mut m: Model, a: u32, b: u32) -> u32 {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    let x = m.reasons[a.to_u64()]
+    let y = m.reasons[b.to_u64()]
+    let flags: Vec<FlagNeed> = []
+    let i = x.flags.from
+    let j = y.flags.from
+    let i_end = i + x.flags.len
+    let j_end = j + y.flags.len
+    while i < i_end || j < j_end {
+        if j == j_end {
+            flags.push(m.needs[i.to_u64()])
+            i += 1
+            continue
+        }
+        if i == i_end {
+            flags.push(m.needs[j.to_u64()])
+            j += 1
+            continue
+        }
+        match m.t.compare_names(m.needs[i.to_u64()].flag, m.needs[j.to_u64()].flag) {
+            .Greater => {
+                flags.push(m.needs[j.to_u64()])
+                j += 1
+            }
+            by_name => {
+                flags.push(m.needs[i.to_u64()])
+                i += 1
+                if by_name == .Equal { j += 1 }
+            }
+        }
+    }
+    m.keep_reason(flags, x.stanzas | y.stanzas)
+}
+
+/// Joins dependencies on the same part of the same package into one, in name order, and puts
+/// everything else after them, last first.
+fn Model.merge_simple(mut m: Model, deps: Vec<Dep>) -> Vec<Dep> {
+    let out: Vec<Dep> = []
+    let rest: Vec<Dep> = []
+    for d in deps {
+        if d.kind != .Package || d.exact != 0 {
+            rest.push(d)
+            continue
+        }
+        let known = false
+        for i in 0..out.len() {
+            let old = out[i]
+            if old.name != d.name || old.part != d.part || old.component != d.component { continue }
+            out[i].range = m.t.both(d.range, old.range)
+            out[i].reason = m.join_reasons(d.reason, old.reason)
+            known = true
+            break
+        }
+        if !known { out.push(d) }
+    }
+    out.sort_by({ (a: Dep, b: Dep) -> Ordering =>
+        m.t.compare_names(a.name, b.name).then(m.t.compare_parts(a.part, b.part)).then(m.t.compare_components(a.component, b.component))
+    })
+    let n = rest.len()
+    for i in 0..n { out.push(rest[n - 1 - i]) }
+    out
+}
+
+// ---- What a component is under the constraints given so far ----
+
+enum Trait { Buildable, Private }
+
+fn Trait.of(t: Trait, c: fhc.cabal.Component) -> bool { match t { .Buildable => c.build.buildable, .Private => !c.public } }
+
+/// Whether a component has a trait; nothing if that depends on a flag nobody has set for every use
+/// of the package.
+fn Model.sure(mut m: Model, name: u32, tree: fhc.cabal.CondTree, t: Trait) -> Option<bool> {
+    if !t.of(tree.part) { return .Some(false) }
+    let out: Option<bool> = .Some(true)
+    let unknown: Option<bool> = .None
+    for b in tree.branches {
+        let yes = m.sure(name, b.yes, t)
+        let no = if b.no.is_empty() { Option.Some(true) } else { m.sure(name, b.no[0], t) }
+        let here = match m.decide(name, b.cond) {
+            .Some(holds) => if holds { yes } else { no },
+            .None => if yes == no { yes } else { unknown },
+        }
+        if here == .Some(false) { return here }
+        if here.is_none() { out = .None }
+    }
+    out
+}
+
+fn Model.decide(mut m: Model, name: u32, cond: fhc.cabal.Condition) -> Option<bool> {
+    match cond {
+        .Always { yes } => Option.Some(yes),
+        .Os { name: os } => .Some(os == m.target.os),
+        .Arch { name: arch } => .Some(arch == m.target.arch),
+        .Impl { compiler, range } => .Some(compiler == m.target.compiler && range.contains(m.target.version)),
+        .Flag { name: flag } => {
+            let id = m.t.text(flag)
+            m.flag_everywhere(name, id)
+        }
+        .Not { c } => if m.decide(name, c) is .Some(yes) { .Some(!yes) } else { .None },
+        .And { a, b } => {
+            let x = m.decide(name, a)
+            let y = m.decide(name, b)
+            if x == .Some(false) || y == .Some(false) { return .Some(false) }
+            if x == .Some(true) { y } else if y == .Some(true) { x } else { .None }
+        }
+        .Or { a, b } => {
+            let x = m.decide(name, a)
+            let y = m.decide(name, b)
+            if x == .Some(true) || y == .Some(true) { return .Some(true) }
+            if x == .Some(false) { y } else if y == .Some(false) { x } else { .None }
+        }
+    }
+}
+
+/// The value that constraints on every use of the package give to a flag.
+fn Model.flag_everywhere(m: Model, name: u32, flag: u32) -> Option<bool> {
+    let .Some(ids) = m.constraints_of.get_view(name) else { return .None }
+    for id in ids.view_of() {
+        let c = m.constraints[id.to_u64()]
+        if c.scope != .Any { continue }
+        if c.demand is .Flags { set } {
+            let found = m.setting(set, flag)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}

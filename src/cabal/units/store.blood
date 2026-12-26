@@ -1,0 +1,197 @@
+// Builds a unit from its archive and puts it into the store. Port of
+// Distribution.Client.ProjectBuilding.withTarballLocalDirectory, of buildAndInstallUnpackedPackage
+// in Distribution.Client.ProjectBuilding.UnpackedPackage and of Distribution.Client.Store
+// (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// Makes a directory that only this process uses: `NAME-N`, where N is the process or a number
+/// after it.
+fn new_directory(parent: str, name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent)?
+    let n = std.sys.Process.pid()
+    loop {
+        let dir = "$parent/$name-$n"
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) {
+            if !(std.sys.Fs.exists(dir)?) { fail e.clone() }
+            n += 1
+            continue()
+        }
+        return dir
+    }
+}
+
+/// Unpacks the files of a package, and puts the .cabal file of the repository in place of the
+/// archive's, which may be older. They end up in the directory `PACKAGE` in `into`.
+fn Workplace.unpack(w: Workplace, k: PlanPackage, archive: str, into: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadTar } {
+    let id = k.package.id()
+    let packed = w.read_archive(k, archive)?
+    w.say.info("Extracting $archive to $into...")
+    std.sys.Fs.make_dir_all(into) catch { e => fail tar_failed(e) }
+    unpack_archive(move packed, into, id)?
+    let file = "$into/$id/${k.package.name}.cabal"
+    if !is_file(file) { fail BadTar { text: "Cabal file not found in the archive: $file" } }
+    if k.description_text.is_empty() { return }
+    w.say.info("Updating ${k.package.name}.cabal with the latest revision from the index.")
+    std.sys.Fs.write_atomic(file, k.description_text) catch { e => fail tar_failed(e) }
+}
+
+/// Says how far the build of a unit is, if several are built at once.
+fn Workplace.progress(w: Workplace, phase: str, k: PlanPackage, u: Unit) needs { std.sys.Stdio } {
+    if !w.parallel { return }
+    let what = if w.plan.component(u) is .Some(c) { component_text(c.0, c.1) } else { "all, legacy fallback: ${std.text.join(k.whole, " ")}" }
+    w.say.plain("$phase${std.text.repeat(" ", 13 - phase.len())}${k.package.id()} ($what)")
+}
+
+/// Builds a unit in a directory of its own and puts it into the store.
+fn Workplace.build_stored(w: Workplace, archive: str, at: u32, job: Job, purpose: Purpose) needs { Programs, std.tasks.Tasks } fails { UnitFailed } {
+    let u = w.plan.units[at.to_u64()]
+    let .Some(package) = w.plan.package_of(u) else { return }
+    let k = w.plan.packages[package.to_u64()]
+    let temp = new_directory(w.plan.dist.temp(), "src") catch { e => fail UnitFailed { phase: .Unpack, why: io_failed(e) } }
+    let unpacked = try w.unpack(k, archive, temp)
+    let done: Result<(), UnitFailed> = if unpacked is .Err(e) { .Err(UnitFailed { phase: .Unpack, why: StepFailed { text: e.text.clone() } }) } else { try w.build_unpacked(at, k, "$temp/${k.package.id()}", job, purpose) }
+    std.sys.Fs.remove_tree(temp) catch { _ => () }
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Builds a unit whose files are in `source`, and puts it into the store.
+fn Workplace.build_unpacked(w: Workplace, at: u32, k: PlanPackage, source: str, job: Job, purpose: Purpose) needs { Programs, std.tasks.Tasks } fails { UnitFailed } {
+    let p = w.plan
+    let u = p.units[at.to_u64()]
+    let values = package_values(p.compiler, k.package.name, k.package.version, u.id)
+    let voice = Voice { say: w.say, log: fill_path(w.log_template, values) }
+    if voice.log != "" {
+        std.sys.Fs.make_dir_all(dir_of(voice.log)) catch { _ => () }
+        std.sys.Fs.remove(voice.log) catch { _ => () }
+    }
+    w.progress("Starting", k, u)
+    let worker = w.worker(at, source, "dist", Stanzas { tests: job.tests, benchmarks: job.benchmarks }, voice, true, []) catch { e => fail voice.failed(.Configure, e) }
+    w.progress("Building", k, u)
+    let wanted = job.build.clone()
+    if wanted.is_empty() { if worker is .Here { builds } { wanted = [(b.component.kind, b.component.name.clone()) for b in builds] } }
+    worker.build(p, k.package, wanted) catch { e => fail voice.failed(.Build, e) }
+    if k.documents(job, purpose) is .Some(o) {
+        w.progress("Haddock", k, u)
+        w.document(worker, k, job, purpose, o) catch { e => fail voice.failed(.Document, e) }
+    }
+    w.progress("Installing", k, u)
+    let incoming = new_directory(p.store.incoming(), "new") catch { e => fail voice.failed(.Install, io_failed(e)) }
+    let done = try w.enter_store(worker, k, u, wanted, if purpose == .Document { job.targets.clone() } else { [] }, normalise(incoming))
+    std.sys.Fs.remove_tree(incoming) catch { _ => () }
+    if done is .Err(e) { fail voice.failed(.Install, e) }
+    w.progress("Completed", k, u)
+}
+
+/// Puts what was built below the directory `into`.
+fn Worker.install(w: Worker, c: Compiler, k: PlanPackage, u: Unit, targets: Vec<(Kind, str)>, into: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    match w {
+        .Here { builds } => {
+            let wanted = needed_builds(builds, targets)
+            if wanted.is_empty() { return }
+            let values = package_values(c, k.package.name, k.package.version, u.id)
+            Installation { package: k.package.clone(), builds: wanted, into: into.clone(), prefix: fill_path(k.settings.options.text(.ProgramPrefix) ?? "", values), suffix: fill_path(k.settings.options.text(.ProgramSuffix) ?? "", values) }.run()?
+        }
+        .Own { setup } => {
+            let words: Vec<str> = ["--destdir=$into"]
+            words.append_move(k.package.target_words(targets))
+            setup.run("copy", words)?
+        }
+    }
+}
+
+/// Installs a unit below the directory `into` of the store's, registers it, and moves it to its
+/// place. Units are in the store completely or not at all. `documented` are the components that the
+/// command names to have them documented.
+fn Workplace.enter_store(w: Workplace, worker: Worker, k: PlanPackage, u: Unit, targets: Vec<(Kind, str)>, documented: Vec<(Kind, str)>, into: str) needs { Programs } fails { StepFailed } {
+    let store = w.plan.store
+    worker.install(w.plan.compiler, k, u, targets, into)?
+    let place = store.unit(u.id)
+    let entry = "$into$place"
+    std.sys.Fs.make_dir_all(entry) catch { e => fail outside(io_failed(e)) }
+    w.say.info("creating file with the inputs used to compute the package hash: $entry/cabal-hash.txt")
+    write_file("$entry/cabal-hash.txt", w.plan.hash_input(u, w.settings, documented))?
+    // Shared libraries are outside the unit's directory on macOS.
+    let others: Vec<str> = []
+    files_beside(into, "", place, mut others)
+
+    let lock = std.sys.Fs.open("${store.incoming()}/${u.id}.lock", .ReadWriteCreate) catch { e => fail outside(io_failed(e)) }
+    let free = (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok()
+    if !free {
+        w.say.info("Waiting for file lock on store entry ${w.plan.compiler.id()}/${u.id}")
+        std.sys.Fs.lock(lock, .Exclusive) catch { _ => () }
+    }
+    let done: Result<(), StepFailed> = if is_dir(place) {
+        w.say.info("Concurrent build race: abandoning build in favour of existing store entry ${w.plan.compiler.id()}/${u.id}")
+        .Ok(())
+    } else { try w.settle(worker, u, targets, into, others) }
+    std.sys.Fs.close(move lock) catch { _ => () }
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// The last steps, for which nobody else may work on the same unit.
+fn Workplace.settle(w: Workplace, worker: Worker, u: Unit, targets: Vec<(Kind, str)>, into: str, others: Vec<str>) needs { Programs } fails { StepFailed } {
+    let libraries: Vec<(str, Vec<ConfField>)> = []
+    if w.plan.registers(u, targets) {
+        match worker {
+            .Here { builds } => for b in needed_builds(builds, targets) { if b.is_library() { libraries.push((b.unit.clone(), b.registration(false, b.abi_hash()?))) } },
+            .Own { setup } => libraries.push((u.id.clone(), setup.registration(u.id, false, w.plan.dist.temp())?)),
+        }
+    }
+    for (unit, fields) in libraries {
+        let done: Result<(), StepFailed> = w.registering.with({ mut memory => try w.register(w.plan.store.package_db(), unit, fields, mut memory) })
+        if done is .Err(e) { fail outside(e) }
+    }
+    let place = w.plan.store.unit(u.id)
+    std.sys.Fs.rename("$into$place", place) catch { e => fail outside(io_failed(e)) }
+    for f in others {
+        std.sys.Fs.make_dir_all(dir_of(f)) catch { e => fail outside(io_failed(e)) }
+        std.sys.Fs.rename("$into$f", f) catch { e => fail outside(io_failed(e)) }
+    }
+}
+
+/// Writes what there is to say about a library into a database.
+fn Workplace.register(w: Workplace, database: str, unit: str, fields: Vec<ConfField>, mut memory: fhc.ghc_pkg.Memory) needs { Programs } fails { StepFailed } {
+    write_file("$database/$unit.conf", conf_text(fields))?
+    let .Some(tool) = w.tools.get("ghc-pkg") else { return }
+    let c = std.sys.command(tool.path)
+    c.args = ["recache", "--package-db=$database"]
+    c.args.append_move(database_level(w.say))
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let voice = Voice { say: w.say }
+    voice.running(c)
+    let fine = false
+    if ghc_pkg_inside(c, w.env, "", mut memory) is .Some(answer) {
+        voice.pass_on(answer)
+        fine = answer.code == 0
+    } else {
+        let out = std.sys.Process.run_status(c) catch { e => fail StepFailed { text: "${tool.path}: ${e}" } }
+        fine = out.status is .Code { code: 0 }
+    }
+    if !fine { fail StepFailed { code: 8012, text: "'${tool.path}' exited with an error:\n" } }
+}
+
+/// The files below `root` that aren't below `but`, as paths that start with a slash.
+fn files_beside(root: str, dir: str, but: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$root$dir") catch { _ => [] } {
+        let path = "$dir/${e.name}"
+        if path == but { continue }
+        if e.kind is .Dir { files_beside(root, path, but, mut out) } else { out.push(path) }
+    }
+}
+
+/// Unpacks a package that is built in the project's directory for sources, unless it's there.
+fn Workplace.unpack_inplace(w: Workplace, archive: str, at: u32) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadTar } {
+    let u = w.plan.units[at.to_u64()]
+    let .Some(package) = w.plan.package_of(u) else { return }
+    let k = w.plan.packages[package.to_u64()]
+    let source = w.plan.source_dir(k)
+    // Several units can have the same package.
+    let done: Result<(), BadTar> = w.registering.with({ _ => if is_dir(source) { .Ok(()) } else { try w.unpack(k, archive, w.plan.dist.sources()) } })
+    if done is .Err(e) { fail e.clone() }
+    // An archive can bring files along that preprocessors made.
+    if is_dir("$source/dist") && !is_dir(w.plan.dist_dir(u)) {
+        std.sys.Fs.make_dir_all(dir_of(w.plan.dist_dir(u))) catch { _ => () }
+        std.sys.Fs.rename("$source/dist", w.plan.dist_dir(u)) catch { e => fail tar_failed(e) }
+    }
+}

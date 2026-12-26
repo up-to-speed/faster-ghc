@@ -1,0 +1,196 @@
+// Compiling one module of Haskell, with the exact compiler (`fhc.exact.core`).
+//
+// Ported from GHC.Driver.Pipeline.Execute (`runHscPhase`), GHC.Driver.Main (`hscRecompStatus`, `hscMaybeWriteIface`) and GHC.Iface.Load of GHC 9.8.4, for commands
+// that compile a single module (`-c`).
+namespace fhc.ghc
+
+/// An interface file of the unit that is being compiled
+priv struct HomeIface { name: str, bytes: Vec<u8> }
+
+/// Reads interface files only to see what they say about others.
+priv struct Scout { store: fhc.exact.core.Store }
+
+priv fn Scout.new() -> Scout { Scout { store: fhc.exact.core.Store.new() } }
+
+/// Reads the head of an interface file; nothing if it can't be used. `name` only has to differ from those of other files.
+priv fn Scout.look(mut s: Scout, name: str, bytes: [u8]) -> Option<(fhc.exact.core.ModId, u64)> {
+    let m = fhc.exact.core.ModId { id: s.store.names.module_id(s.store.intern("unit").id, s.store.intern(name).id) }
+    let file = s.store.add_iface_file(m, bytes)
+    if s.store.read_iface_file(file) != "" { return .None }
+    .Some((m, file.to_u64()))
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { NotOurs } { std.sys.Fs.read(path) catch { _ => fail NotOurs { why: "$path can't be read" } } }
+
+/// The interface files of the unit itself that a module reaches through its imports, each a module's name and whether it is `{-# SOURCE #-}`. If one import reaches a
+/// module and another one its `hs-boot` file, the second list has the latter.
+priv fn Flags.reached(f: Flags, imports: Vec<(str, bool)>) -> (Vec<HomeIface>, Vec<HomeIface>) needs { std.sys.Fs } fails { NotOurs } {
+    let scout = Scout.new()
+    let left = imports.clone()
+    let next: u64 = 0
+    let seen: Set<str> = Set.new()
+    let proper: Map<str, u64> = Map.new()
+    let boots: Map<str, u64> = Map.new()
+    let files: Vec<HomeIface> = []
+    while next < left.len() {
+        let (name, boot) = left[next].clone()
+        next += 1
+        let key = if boot { "$name[boot]" } else { name.clone() }
+        if !seen.insert(key.clone()) { continue }
+        let .Some(place) = f.home_iface(name) else { continue }
+        let path = if boot { "$place-boot" } else { place }
+        if !fhc.cabal.is_file(path) { fail NotOurs { why: "$path isn't there" } }
+        let bytes = read_file(path)?
+        let .Some((m, _)) = scout.look(key, bytes) else { fail NotOurs { why: "$path can't be used" } }
+        let deps = scout.store.iface_deps(m)
+        for d in deps.direct_mods { left.push((std.text.from_utf8_lossy(scout.store.names.text_of(d.name.id)), d.boot)) }
+        if boot { boots.insert(name.clone(), files.len()) } else { proper.insert(name.clone(), files.len()) }
+        files.push(HomeIface { name, bytes: move bytes })
+    }
+    let out: Vec<HomeIface> = []
+    let twofold: Vec<HomeIface> = []
+    for (_, i) in proper.entries() { out.push(files[i].clone()) }
+    for (name, i) in boots.entries() { if proper.lookup(name) is .None { out.push(files[i].clone()) } else { twofold.push(files[i].clone()) } }
+    (move out, move twofold)
+}
+
+/// Whether the C preprocessor hears of the versions of packages: `Opt_VersionMacros`
+fn Flags.has_version_macros(f: Flags) -> bool {
+    let on = true
+    for o in f.session { if o == "-fno-version-macros" { on = false } else if o == "-fversion-macros" { on = true } }
+    on
+}
+
+/// `stderrSupportsAnsiColors`: at a terminal messages have colours, unless an option says otherwise.
+priv fn shows_colours() -> bool needs { std.sys.Stdio, std.sys.Env } { std.sys.Stdio.is_tty(2) && std.sys.Env.var("TERM") != .Some("dumb") }
+
+/// Whether the user has chosen other colours (`parseScheme`)
+priv fn has_own_colours() -> bool needs { std.sys.Env } { std.sys.Env.var("GHC_COLORS") is .Some(_) || std.sys.Env.var("GHC_COLOURS") is .Some(_) }
+
+/// Compiles a module and writes its files. Returns the object file.
+fn compile_module(path: str, f: Flags, units: UnitState) -> str needs { Machine } fails { NotOurs } {
+    let boot = source_kind(path) is .Boot
+    let text = read_file(path)?
+    let linked = units.linked([])?
+    let dirs = once_each(linked, fhc.ghc_pkg.INCLUDE_DIRS)
+    let macros = if f.has_version_macros() { units.version_macros() } else { "" }
+    let for_cpp = f.session.clone()
+    for d in dirs { for_cpp.push("-I$d") }
+    let source = fhc.parse.prepare_with(path, text.clone(), for_cpp, macros)
+    if source.failed() || source.unknown_option != "" { fail NotOurs { why: "the head of $path" } }
+    if source.exts.has(.TemplateHaskell) || source.exts.has(.QuasiQuotes) { fail NotOurs { why: "a module that may have splices" } }
+    let name = source.header.module_.clone()
+    let l = f.location_alone(path, name, boot)
+    let old = f.old_iface(l, text)?
+    // Which of the imports are modules of the unit itself, the session finds out by the interface files that it gets.
+    let imports: Vec<(str, bool)> = []
+    let prelude = source.exts.has(.ImplicitPrelude) && name != "Prelude"
+    for i in source.header.imports { if i.package is "" | "this" { imports.push((i.module_.clone(), i.source)) } }
+    if prelude { imports.push(("Prelude", false)) }
+    let (reached, twofold) = f.reached(imports)?
+    let packed = units.packs(if f.dynamic { "dyn_hi" } else { "hi" })?
+    let image = read_file(builtin_file()?)?
+    let session = fhc.exact.core.Session.new(move image, move packed.bytes, packed.places) catch { fhc.exact.core.NoSession { why } => fail NotOurs { why } }
+    let visible: Vec<str> = []
+    for (id, v) in units.visible.entries() {
+        if !v.renamed.is_empty() { fail NotOurs { why: "modules under other names" } }
+        if v.all { visible.push(id.clone()) }
+    }
+    session.add_unit(fhc.exact.core.HomeUnit { id: f.unit.clone(), package: (f.package_name ?? "").clone(), modules: [], offers: [], depends: visible })
+    let numbers: Vec<u32> = []
+    for i in reached { numbers.push(session.add_iface(0, i.name, i.bytes)) }
+    let boots: Vec<u32> = []
+    for i in twofold { boots.push(session.add_iface(0, i.name, i.bytes)) }
+    let self_boot: Vec<u8> = []
+    if !boot && f.home_iface(name) is .Some(place) && fhc.cabal.is_file("$place-boot") { self_boot = read_file("$place-boot")? }
+    let how = fhc.exact.core.ModuleSource { path: path.clone(), boot, options: f.session.clone(), version_header: version_header(f, units)?, package_macros: macros, package_dirs: dirs, ascii: std.sys.Env.var("GHC_NO_UNICODE") is .Some(_), colours: shows_colours() }
+    let task = fhc.exact.core.SessionModule { unit: 0, name: name.clone(), source: how, reached: move numbers, boots: move boots, self_boot: move self_boot }
+    let compiled = provide { fhc.exact.core.SpliceHost.None } { try session.compile(task, move text, { _ => () }) }
+    match move compiled {
+        .Ok(made) => {
+            if made.printed != "" { fail NotOurs { why: "a module that prints something" } }
+            if !made.stub.source.is_empty() || !made.stub.header.is_empty() { fail NotOurs { why: "C code of foreign declarations" } }
+            if made.warned != "" { fail NotOurs { why: "the text of a warning: ${made.warned}" } }
+            if !made.messages.is_empty() && has_own_colours() { fail NotOurs { why: "warnings in the user's own colours" } }
+            for text in fhc.exact.core.shown_with_source(made.messages) { std.sys.Stdio.write_err_bytes(text) catch { _ => () } }
+            write_iface(l.iface, made.iface, old)?
+            if boot { touch(l.object)? } else { write_file(l.object, made.object)? }
+            if f.dynamic_too {
+                write_iface(l.dyn_iface, made.dyn_iface, old)?
+                if boot { touch(l.dyn_object)? } else { write_file(l.dyn_object, made.dyn_object)? }
+            }
+            l.object.clone()
+        }
+        .Err(fhc.exact.core.NotCompiled { stage, why, file, line, col, error: _ }) => fail NotOurs { why: "$stage: $why ($file:$line:$col)" }
+    }
+}
+
+/// The file with what GHC knows without reading anything: in `$FHC_HOME`, or in `helper` beside this program's directory.
+fn builtin_file() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { NotOurs } {
+    let name = "helper/builtin-$VERSION.txt"
+    let me = std.sys.Fs.resolve(std.sys.Process.self_path() catch { _ => "" }) catch { _ => "" }
+    for dir in [std.sys.Env.var("FHC_HOME") ?? "", fhc.cabal.dir_of(fhc.cabal.dir_of(me))] { if dir != "" && fhc.cabal.is_file("$dir/$name") { return "$dir/$name" } }
+    fail NotOurs { why: "$name isn't there" }
+}
+
+/// The hash of the interface that an earlier command left, if there is one (`mi_iface_hash`): GHC doesn't write an interface again whose hash is the same.
+/// Fails if GHC has to see whether the module needs to be compiled at all.
+priv fn Flags.old_iface(f: Flags, l: Location, text: [u8]) -> Option<fhc.exact.core.Fingerprint> needs { std.sys.Fs } fails { NotOurs } {
+    if !fhc.cabal.is_file(l.iface) { return .None }
+    let scout = Scout.new()
+    let .Some((_, file)) = scout.look("Old", read_file(l.iface)?) else { return .None }
+    let h = scout.store.hi.files[file]
+    if !f.recompile && fhc.cabal.is_file(l.object) && h.src_hash == fingerprint(text) { fail NotOurs { why: "whether the module needs to be compiled" } }
+    .Some(h.iface_hash)
+}
+
+/// `abiHash`: prints one hash for the interfaces of these modules.
+fn print_abi_hash(modules: Vec<str>, f: Flags, units: UnitState) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { NotOurs } {
+    let hashes: Vec<str> = []
+    for name in modules {
+        let path = f.home_iface(name) ?? ""
+        if path == "" || !fhc.cabal.is_file(path) { path = units.iface_of(name, "")? }
+        let .Some(facts) = fhc.exact.core.IfaceFacts.of(read_file(path)?) else { fail NotOurs { why: "$path can't be used" } }
+        hashes.push(facts.abi.clone())
+    }
+    std.sys.Stdio.write_out("${fhc.cabal.abi_hash_of(fhc.cabal.Version.of([9, 8, 4]), hashes)}\n") catch { _ => return 1 }
+    0
+}
+
+/// `getFileHash`: the MD5 sum of a source file, as GHC keeps it in the interface
+priv fn fingerprint(text: [u8]) -> fhc.exact.core.Fingerprint {
+    let sum = std.crypto.md5(text)
+    let f = fhc.exact.core.Fingerprint {}
+    for i in 0..8u64 {
+        f.a = f.a << 8 | sum[i].to_u64()
+        f.b = f.b << 8 | sum[i + 8].to_u64()
+    }
+    f
+}
+
+/// `hscMaybeWriteIface`
+priv fn write_iface(path: str, bytes: Vec<u8>, old: Option<fhc.exact.core.Fingerprint>) needs { std.sys.Fs } fails { NotOurs } {
+    if old is .Some(hash) {
+        let scout = Scout.new()
+        if scout.look("New", bytes) is .Some((_, file)) && scout.store.hi.files[file].iface_hash == hash { return () }
+    }
+    write_file(path, bytes)?
+    return ()
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { NotOurs } {
+    make_dir_of(path)?
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => fail NotOurs { why: "$path can't be written" } }
+    return ()
+}
+
+/// What `touch` does
+priv fn touch(path: str) needs { std.sys.Fs } fails { NotOurs } {
+    make_dir_of(path)?
+    if !fhc.cabal.is_file(path) {
+        write_file(path, [])?
+        return ()
+    }
+    std.sys.Fs.set_times(path, .Now, .Now) catch { _ => fail NotOurs { why: "$path can't be written" } }
+    return ()
+}

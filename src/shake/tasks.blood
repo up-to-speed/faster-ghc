@@ -1,0 +1,421 @@
+/// Running the rule of a key, step by step: a task goes on until it has to wait for other keys, for its turn, or for a command. Port of
+/// Development.Ninja.All, of `runKey` in Development.Shake.Internal.Core.Build, and of `ruleRun` in Rules.{File,Files,Rerun} (shake
+/// 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// Where a task goes on.
+@derive(Copy, Eq)
+enum Step {
+    /// The action at the start: the Ninja files are up to date, or everything that was asked for.
+    Sources, Targets,
+    /// A build statement: its inputs are there, those that only have to be there as well, it's this command's turn, the command has ended,
+    /// the files that it said it used are there, the file with more dependencies is there, and they are. `Checked` comes before the last
+    /// two steps if `--lint` has to look at the files.
+    Inputs, OrderOnly, Turn, Ended, Showed, Depfile, Includes, Checked,
+    /// The rule for all files of a statement has run, which is all that this one of them needs.
+    Forward,
+    /// `--skip`: this rule will be looked at again in the next run.
+    Skipped,
+}
+
+/// Where a build statement gets more dependencies from.
+@derive(Copy, Eq)
+enum Deps { File, Gcc, Msvc }
+
+/// A rule that runs.
+struct Task {
+    /// The key, or 0 for the action at the start
+    id: u32
+    stack: u32
+    step: Step
+    /// Whether a dependency of the key changed
+    changed: bool = false
+    edge: u32 = 0
+    /// The failure of a key that it waited for, or 0
+    failure: u32 = 0
+    /// Its dependencies and the times of its command so far, as the database has them
+    depends: Vec<u8> = []
+    traces: Vec<u8> = []
+    /// When it began, how long it waited, and since when it does
+    began: u64 = 0
+    waited: u64 = 0
+    since: u64 = 0
+    /// The files it makes, normalised
+    made: Vec<u32> = []
+    command: Vec<u8> = []
+    description: Vec<u8> = []
+    depfile: Vec<u8> = []
+    deps: Deps = .File
+    /// What comes before the name of an included file, for `Deps.Msvc`
+    prefix: Vec<u8> = []
+    /// A file that is removed in the end, or empty
+    rspfile: Vec<u8> = []
+    /// The place of its pool, and 1 more
+    pool: u32 = 0
+    ended: Option<JobEnd> = .None
+    /// `--lint`: files that were needed afterwards, as they were before
+    late: Vec<u32> = []
+    before: Vec<Option<FileValue>> = []
+    /// Where it goes on after `Checked`
+    then: Step = .Inputs
+}
+
+/// How a result differs from the one of an earlier run.
+@derive(Copy, Eq)
+enum Changed { Nothing, Stored, Same, Different }
+
+/// The result of a rule as the database has it.
+struct Outcome {
+    changed: Changed
+    result: Vec<u8> = []
+    checked: bool = false
+    hidden: bool = false
+}
+
+/// What follows a step.
+enum Next { Go { to: Step }, Wait, Done { outcome: Outcome } }
+
+/// A command to run.
+struct Job { task: u32, line: Vec<u8>, grab: bool }
+
+/// The services that rules need.
+pub bundle Hands = { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc }
+
+/// The time since the run began, in nanoseconds.
+fn Engine.now(e: Engine) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - e.since }
+
+fn Engine.new_task(mut e: Engine, move t: Task) -> u32 {
+    if e.free_tasks.try_pop() is .Some(at) {
+        e.tasks[at.to_u64()] = move t
+        return at
+    }
+    e.tasks.push(move t)
+    (e.tasks.len() - 1).to_u32()
+}
+
+/// Asks for keys, and notes them as dependencies if `keep`.
+fn Engine.needs(mut e: Engine, t: u32, ids: Vec<u32>, place: Place, keep: bool, then: Step) -> Next needs { std.sys.Clock } fails { Fallen } {
+    let i = t.to_u64()
+    if ids.is_empty() { return .Go { to: then } }
+    if keep {
+        e.tasks[i].depends.push_u32_le((ids.len() * 4).to_u32())
+        for id in ids { e.tasks[i].depends.push_u32_le(id) }
+    }
+    e.tasks[i].step = then
+    match e.ask(t, ids, e.tasks[i].stack, place) {
+        .All => .Go { to: then },
+        .Later => {
+            e.tasks[i].since = e.now()
+            .Wait
+        }
+        .Failure { of } => fail Fallen { of },
+    }
+}
+
+/// A key that a rule needs has failed.
+struct Fallen { of: u32 }
+
+/// Starts the rule of a key.
+fn Engine.begin(mut e: Engine, id: u32, changed: bool) needs { Hands } {
+    let t = e.new_task(Task { id, stack: e.nodes[id.to_u64()].stack, step: .Inputs, changed, began: e.now() })
+    let kind = e.nodes[id.to_u64()].kind
+    try {
+        let next = if kind == FILE { e.file_rule(t)? } else if kind == FILES { e.files_rule(t)? } else { Next.Done { outcome: Outcome { changed: .Different } } }
+        e.go_on(t, move next)?
+    } catch {
+        Raised { text, calls } => e.fell(t, Raised { text: text.clone(), calls: calls.clone() }),
+        Fallen { of } => e.failed(t, of),
+    }
+}
+
+/// A task goes on with what it waited for.
+fn Engine.resume(mut e: Engine, t: u32) needs { Hands } {
+    let i = t.to_u64()
+    let now = e.now()
+    if e.tasks[i].step != .Ended { e.tasks[i].waited += now - e.tasks[i].since }
+    if e.tasks[i].failure != 0 { return e.failed(t, e.tasks[i].failure) }
+    let step = e.tasks[i].step
+    try {
+        e.go_on(t, .Go { to: step })?
+    } catch {
+        Raised { text, calls } => e.fell(t, Raised { text: text.clone(), calls: calls.clone() }),
+        Fallen { of } => e.failed(t, of),
+    }
+}
+
+/// Goes through the steps of a task until it waits or is done.
+fn Engine.go_on(mut e: Engine, t: u32, move next: Next) needs { Hands } fails { Raised, Fallen } {
+    loop {
+        match next {
+            .Wait => return,
+            .Done { outcome } => return e.done(t, outcome),
+            .Go { to } => {
+                let after = match to {
+                    .Sources => e.sources_there(t)?,
+                    .Targets => return e.all_there(t),
+                    .Inputs => e.inputs_there(t)?,
+                    .OrderOnly => e.order_only_there(t)?,
+                    .Turn => e.run_command(t)?,
+                    .Ended => e.command_ended(t)?,
+                    .Showed => e.after_command(t)?,
+                    .Depfile => e.depfile_there(t)?,
+                    .Includes => e.finish_statement(t)?,
+                    .Checked => e.check_late(t)?,
+                    .Forward => e.forward(t)?,
+                    .Skipped => e.skipped(t)?,
+                }
+                next = move after
+                continue()
+            }
+        }
+    }
+}
+
+/// What an option wants for a file.
+fn Engine.wish(e: Engine, name: u32) -> Rebuild {
+    if e.wishes.is_empty() { return .Normal }
+    let path = shown_utf8(e.n.names.get(name))
+    let i = e.wishes.len()
+    while i > 0 {
+        i -= 1
+        if e.wishes[i].pattern.fits(path) { return e.wishes[i].what }
+    }
+    .Normal
+}
+
+/// The value of a file in the database.
+fn value_at(b: [u8], at: u64) -> FileValue { FileValue { time: word_at(b, at), size: word_at(b, at + 4), hash: word_at(b, at + 8) } }
+
+fn push_value(mut out: Vec<u8>, v: FileValue) {
+    out.push_u32_le(v.time)
+    out.push_u32_le(v.size)
+    out.push_u32_le(v.hash)
+}
+
+/// What a rule for one file found out: nothing about a file that isn't there, or its state, which the rule may have from the rule for
+/// all files of its statement.
+@derive(Copy)
+enum Answer { Phony, Direct { value: FileValue }, Forward { value: FileValue } }
+
+fn answer_in(b: [u8], from: u64, to: u64) -> Answer {
+    if from == to { .Phony } else if to - from == 20 { .Direct { value: value_at(b, from + 8) } } else { .Forward { value: value_at(b, from + 9) } }
+}
+
+fn Answer.bytes(a: Answer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match a {
+        .Phony => (),
+        .Direct { value } => {
+            out.push_u64_le(0)
+            push_value(mut out, value)
+        }
+        .Forward { value } => {
+            out.push(0)
+            out.push_u64_le(0)
+            push_value(mut out, value)
+        }
+    }
+    out
+}
+
+fn Engine.old_answer(e: Engine, id: u32) -> Option<Answer> {
+    let at = e.nodes[id.to_u64()].record
+    if at == 0 { return .None }
+    let r = e.store.record(at)
+    .Some(answer_in(e.store.bytes, r.result, r.result_end))
+}
+
+/// Whether the result of an earlier run still holds; if not, what has to be done.
+fn Engine.file_rule(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let id = e.tasks[t.to_u64()].id
+    let name = e.nodes[id.to_u64()].name
+    let old = e.old_answer(id)
+    match e.wish(name) {
+        .Now => return e.rebuild_file(t, id, old)?,
+        .Later => {
+            if old is .Some(_) { return .Done { outcome: Outcome { changed: .Nothing } } }
+            if e.file_value(name)? is .None { return e.rebuild_file(t, id, old)? }
+            return e.rerun_later(t)?
+        }
+        .Normal => (),
+    }
+    if e.tasks[t.to_u64()].changed { return e.rebuild_file(t, id, old)? }
+    match old {
+        .Some(.Direct { value }) => {
+            let .Some(now) = e.file_value(name)? else { return e.rebuild_file(t, id, old)? }
+            let same = e.compare(e.o.change, value, mut now, name)?
+            if same == .No { return e.rebuild_file(t, id, old)? }
+            if same == .Cheap && (value.hash != NO_HASH || e.o.change is .Modtime | .ModtimeAndDigestInput) { return .Done { outcome: Outcome { changed: .Nothing, checked: true } } }
+            if now.hash == NO_HASH && e.o.change != .Modtime { now.hash = e.file_hash(name)? }
+            .Done { outcome: Outcome { changed: .Stored, result: Answer.Direct { value: now }.bytes(), checked: true } }
+        }
+        .Some(.Forward { value: _ }) => .Done { outcome: Outcome { changed: .Nothing } },
+        _ => e.rebuild_file(t, id, old)?,
+    }
+}
+
+/// `--skip` hides a file that has no result yet: it counts as it is, and will be looked at in the next run.
+fn Engine.rerun_later(mut e: Engine, t: u32) -> Next needs { std.sys.Clock } fails { Fallen } {
+    if e.rerun_key == 0 { e.rerun_key = e.new_key(RERUN, 0) }
+    e.needs(t, [e.rerun_key], .Rerun, true, .Skipped)?
+}
+
+fn Engine.skipped(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised } {
+    let node = e.nodes[e.tasks[t.to_u64()].id.to_u64()]
+    if node.kind == FILE {
+        let v = e.whole_value(node.name, e.o.change)? ?? FileValue { time: 0, size: 0 }
+        return .Done { outcome: Outcome { changed: .Stored, result: Answer.Direct { value: v }.bytes(), checked: true } }
+    }
+    let files = e.numbers_in(node.name)
+    let all = e.values_of(files, e.o.change)? ?? []
+    .Done { outcome: Outcome { changed: .Stored, result: list_bytes(all), checked: true } }
+}
+
+/// Says at `--verbose` that a rule runs.
+fn Engine.tell_key(e: Engine, id: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    if !e.voice.tells(.Verbose) { return }
+    let text = b"# ".to_vec()
+    text.push_bytes(e.shown_key(id))
+    e.voice.tell(.Verbose, text)
+}
+
+/// Runs the rule for a file.
+fn Engine.rebuild_file(mut e: Engine, t: u32, id: u32, old: Option<Answer>) -> Next needs { Hands } fails { Raised, Fallen } {
+    e.tell_key(id)
+    let name = e.nodes[id.to_u64()].name
+    match e.maker(id)? {
+        .Nobody => {
+            let .Some(v) = e.whole_value(name, e.o.change)? else {
+                let text = std.bytes.of_str("Error, file does not exist and no rule available:\n  ")
+                text.push_bytes(e.shown_key(id))
+                fail Raised { text, calls: [called("error", "Development/Shake/Internal/Rules/File", 179, 58)] }
+            }
+            e.answered(old, .Direct { value: v })
+        }
+        .One { edge } => {
+            e.tasks[t.to_u64()].edge = edge
+            e.tasks[t.to_u64()].made = [name]
+            e.start_statement(t)?
+        }
+        .Several { edge } => {
+            e.agree(e.table_name(name), edge)?
+            e.tasks[t.to_u64()].edge = edge
+            let all = e.key_of_all(edge)
+            e.needs(t, [all], .Forward, true, .Forward)?
+        }
+    }
+}
+
+/// A file has a new state. Says how it differs from the old one.
+fn Engine.answered(e: Engine, old: Option<Answer>, new: Answer) -> Next {
+    let now: Option<FileValue> = match new { .Phony => .None, .Direct { value } => .Some(value), .Forward { value } => .Some(value) }
+    let was: Option<FileValue> = match old { .Some(.Direct { value }) => .Some(value), .Some(.Forward { value }) => .Some(value), _ => .None }
+    let changed = Changed.Different
+    if was is .Some(w) && now is .Some(n) {
+        if e.o.change.same(w, n) != .No { changed = .Same }
+    }
+    .Done { outcome: Outcome { changed, result: new.bytes(), checked: new is .Direct } }
+}
+
+/// The rule for all files of a statement has run: one of them takes its own state from it.
+fn Engine.forward(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised } {
+    let task = e.tasks[t.to_u64()].id
+    let all = e.nodes[e.key_of_all(e.tasks[t.to_u64()].edge).to_u64()]
+    let r = e.store.record(all.record)
+    if all.hidden || r.result_end - r.result == 8 { return .Done { outcome: Outcome { changed: .Different } } }
+    let name = e.nodes[task.to_u64()].name
+    let files = e.numbers_in(all.name)
+    let at: u64 = 0
+    while at + 1 < files.len() && files[at] != name { at += 1 }
+    e.answered(e.old_answer(task), .Forward { value: value_at(e.store.bytes, r.result + 8 + at * 12) })
+}
+
+/// The numbers of the files in a list.
+fn Engine.numbers_in(mut e: Engine, list: u32) -> Vec<u32> {
+    let names = names_in(e.lists.get(list))
+    [ e.n.names.intern(n) for n in names ]
+}
+
+/// The states of several files, or nothing if one isn't there.
+fn Engine.values_of(mut e: Engine, files: Vec<u32>, change: Change) -> Option<Vec<FileValue>> needs { Hands } fails { Raised } {
+    let out: Vec<FileValue> = Vec.with_capacity(files.len())
+    let all = true
+    for f in files { if e.whole_value(f, change)? is .Some(v) { out.push(v) } else { all = false } }
+    if all { .Some(out) } else { .None }
+}
+
+fn list_bytes(values: Vec<FileValue>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + values.len() * 12)
+    out.push_u64_le(0)
+    for v in values { push_value(mut out, v) }
+    out
+}
+
+/// The states that a list of files had after an earlier run.
+fn Engine.old_values(e: Engine, id: u32) -> Option<Vec<FileValue>> {
+    let at = e.nodes[id.to_u64()].record
+    if at == 0 { return .None }
+    let r = e.store.record(at)
+    let out: Vec<FileValue> = []
+    let i = r.result + 8
+    while i + 12 <= r.result_end {
+        out.push(value_at(e.store.bytes, i))
+        i += 12
+    }
+    .Some(out)
+}
+
+/// Compares the states of several files.
+fn Engine.compare_all(e: Engine, old: Vec<FileValue>, mut now: Vec<FileValue>, files: Vec<u32>) -> Same needs { std.sys.Fs } fails { Raised } {
+    if old.len() != now.len() { return .No }
+    let out = Same.Cheap
+    for i in 0..old.len() {
+        match e.compare(e.o.change, old[i], mut now[i], files[i])? {
+            .No => return .No,
+            .Expensive => out = .Expensive,
+            .Cheap => (),
+        }
+    }
+    out
+}
+
+/// The same for all files of a build statement that makes several.
+fn Engine.files_rule(mut e: Engine, t: u32) -> Next needs { Hands } fails { Raised, Fallen } {
+    let id = e.tasks[t.to_u64()].id
+    let files = e.numbers_in(e.nodes[id.to_u64()].name)
+    let old = e.old_values(id)
+    let wishes = [ e.wish(f) for f in files ]
+    if wishes.contains(.Now) { return e.rebuild_files(t, id, files)? }
+    if wishes.contains(.Later) {
+        if old is .Some(_) { return .Done { outcome: Outcome { changed: .Nothing, hidden: true } } }
+        if e.values_of(files, .Modtime)? is .None { return e.rebuild_files(t, id, files)? }
+        return e.rerun_later(t)?
+    }
+    let .Some(was) = old else { return e.rebuild_files(t, id, files)? }
+    if e.tasks[t.to_u64()].changed { return e.rebuild_files(t, id, files)? }
+    let .Some(now) = e.values_of(files, .Modtime)? else { return e.rebuild_files(t, id, files)? }
+    match e.compare_all(was, mut now, files)? {
+        .No => e.rebuild_files(t, id, files)?,
+        .Cheap => .Done { outcome: Outcome { changed: .Nothing, checked: true } },
+        .Expensive => {
+            for i in 0..files.len() { if now[i].hash == NO_HASH { now[i].hash = e.file_hash(files[i])? } }
+            .Done { outcome: Outcome { changed: .Stored, result: list_bytes(now), checked: true } }
+        }
+    }
+}
+
+fn Engine.rebuild_files(mut e: Engine, t: u32, id: u32, files: Vec<u32>) -> Next needs { Hands } fails { Raised, Fallen } {
+    e.tell_key(id)
+    let edge: u32 = 0
+    if !files.is_empty() { edge = get_at(e.rules.several, e.table_name(files[0])) }
+    if edge == 0 || e.made_by(edge - 1) != files {
+        fail Raised { text: structured("Build system error - key matches no rules", [
+            ("Key type", std.bytes.of_str(kind_name(FILES))),
+            ("Key value", e.shown_key(id)),
+            ("Rules matched", b"0".to_vec()),
+        ], "Either add a rule that produces the above key, or stop requiring the above key") }
+    }
+    e.tasks[t.to_u64()].edge = edge - 1
+    e.tasks[t.to_u64()].made = files.clone()
+    e.start_statement(t)?
+}

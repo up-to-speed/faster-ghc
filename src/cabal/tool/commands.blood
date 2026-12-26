@@ -1,0 +1,449 @@
+// The commands that work on targets. Port of Distribution.Client.ScriptUtils.withContextAndSelectors
+// and of the actions in Distribution.Client.CmdBuild, CmdTest, CmdBench, CmdRun and CmdListBin
+// (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// What commands need of the computer.
+pub bundle Machine = { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks }
+
+/// Why a command ends early.
+pub enum Halt {
+    Failed { failure: Failure },
+    /// There is nothing to do, and this says so.
+    Idle { notice: str },
+}
+
+/// What a command works on.
+enum Ground {
+    Project,
+    /// The project that cabal makes up for a script.
+    Script { path: str },
+    /// The one it makes up for a session where there is no project, in a directory of its own.
+    Empty { dir: str },
+}
+
+/// A plan, and what the command line names in it.
+struct Aimed {
+    ground: Ground
+    planned: Planned
+    /// Empty if a session is wanted for the package here, but there is none.
+    selectors: Vec<Selector>
+    /// Nothing if what was noted about the project earlier was enough.
+    project: Option<Project>
+    /// The component that gets more dependencies for a session.
+    extended: Option<Extended>
+}
+
+/// What a command found out before it does its work.
+struct Prepared {
+    ground: Ground
+    planned: Planned
+    words: Vec<Selector>
+    chosen: Vec<Chosen>
+    work: Work
+    statuses: Vec<Status>
+    /// The project, unless what was noted about it earlier was enough.
+    project: Option<Project>
+    /// Arguments for GHC in an interactive session.
+    session_flags: Vec<str>
+}
+
+/// Runs a command and gives its exit status.
+pub fn Invocation.run(v: Invocation, here: str) -> u8 needs { Machine } {
+    let done: Result<u8, Halt> = match v.command {
+        "build" => try v.work(if v.only_configure { .Configure } else { .Build }, .None, here),
+        "test" => try v.work(.Test, .Some(.Test), here),
+        "bench" => try v.work(.Bench, .Some(.Benchmark), here),
+        "run" => try v.work(.Run, .Some(.Executable), here),
+        "list-bin" => try v.work(.ListBin, .Some(.Executable), here),
+        "repl" => try v.session(here),
+        "haddock" => try v.with_output_from(here).work(.Document, .None, here),
+        "update" => try v.update(here),
+        "clean" => try v.clean(here),
+        "configure" => try v.configure(here),
+        "freeze" => try v.freeze(here),
+        "exec" => try v.exec(here),
+        "sdist" => try v.sdist(here),
+        "check" => try v.check(here),
+        "install" => try v.install(here),
+        "path" => try v.show_places(here),
+        _ => .Err(.Failed { failure: Failure { code: 0, text: "cabal: the command '${v.command}' is not supported yet." } }),
+    }
+    match done {
+        .Ok(status) => status,
+        .Err(.Idle { notice }) => {
+            v.say.notice(notice)
+            0
+        }
+        .Err(.Failed { failure }) => {
+            std.sys.Stdio.write_err_bytes(failure.shown()) catch { _ => () }
+            failure.status
+        }
+    }
+}
+
+/// Finds the targets, plans, and works out what is to be done.
+fn Invocation.work(v: Invocation, purpose: Purpose, only: Option<Kind>, here: str) -> u8 needs { Machine } fails { Halt } {
+    if purpose == .ListBin && v.words.len() != 1 { fail failed(if v.words.is_empty() { 7024 } else { 7025 }, if v.words.is_empty() { "One target is required, none provided" } else { "One target is required, given multiple" }) }
+    // The command `run` passes all but its first word on.
+    let words = v.words.clone()
+    if purpose == .Run { words.truncate(1) }
+    // `list-bin` prints nothing but the file, unless it's asked to.
+    let say = if purpose == .ListBin && !v.said_level() { Say { level: 0 } } else { v.say }
+    let p = v.prepare(purpose, only, words, here, say)?
+    let v = v.on(p.ground)
+    let say = if purpose == .ListBin { say } else { v.say }
+    v.warn_about_runtime_options(purpose)
+    let o = p.planned.overview
+    if purpose != .ListBin || say.level >= 1 { v.show_work(p, say) }
+    if purpose == .ListBin {
+        let c = p.chosen[0]
+        std.sys.Stdio.write_out("${o.program(o.units[c.unit.to_u64()], c.kind, c.name, p.planned.root, p.planned.store)}\n") catch { _ => () }
+        return 0
+    }
+    if v.dry_run {
+        if purpose == .Run { say.notice("Running of executable suppressed by flag(s)") }
+        return 0
+    }
+    let status = v.carry_out(p, purpose, here)?
+    if status != 0 || purpose != .Run { return status }
+    if v.only_download {
+        say.notice("Running of executable suppressed by flag(s)")
+        return 0
+    }
+    v.run_program(p)
+}
+
+/// Says what is going to be built.
+fn Invocation.show_work(v: Invocation, p: Prepared, say: Say) needs { std.sys.Stdio } {
+    let o = p.planned.overview
+    let order = p.work.order(o)
+    if !order.is_empty() {
+        let style = ListingStyle { level: say.level, dry_run: v.dry_run, optimization: p.planned.optimization.clone() }
+        say.plain(o.listing(p.work, order, p.statuses, style))
+    } else if v.command == "build" { say.notice("Up to date") }
+}
+
+/// Builds what is to be built, and gives the exit status.
+fn Invocation.carry_out(v: Invocation, p: Prepared, purpose: Purpose, here: str) -> u8 needs { Machine } fails { Halt } {
+    let o = p.planned.overview
+    if !p.work.order(o).is_empty() {
+        let project = if p.project is .Some(made) { made.clone() } else {
+            // Only an overview was at hand. What there is to say was said when it was made.
+            let opened = v.open_on(p.ground, here, Say { level: 0 }) catch { e => fail .Failed { failure: e } }
+            (move opened).plan(Say { level: 0 }) catch { e => fail .Failed { failure: e } }
+        }
+        if project.settings.options.switch_(.Offline) == .Some(true) {
+            let refused = project.plan.refused(p.work)
+            if !refused.is_empty() && o.report_failures(p.work, refused, true, v.say) { return 1 }
+        }
+        let pace = Pace { only_download: v.only_download, ..project.settings.pace() }
+        // Components that are loaded together only write down what GHC needs to know about them.
+        let together = purpose == .Repl && p.chosen.len() > 1
+        let into = if !together { (v.repl.multi_file ?? "").clone() } else { new_directory(project.dist.dist, "multi-out") catch { e => fail failed(0, "${e}") } }
+        let work = Work { jobs: p.work.jobs.clone(), purpose, session: SessionOptions { no_load: v.repl.no_load, flags: p.session_flags.clone(), into: into.clone() }, open_pages: v.open_pages }
+        let w = Workplace.open(project.plan, o, project.settings, v.say, work, pace.jobs != 1)
+        let outcomes = w.build_units(o, work, p.statuses, pace)
+        Workplace.close(move w)
+        p.planned.write_environment(p.planned.note_good_units(work, p.statuses, [r is .Some(.Built) for r in outcomes]))
+        let status: u8 = 0
+        if v.only_download { for r in outcomes { if r is .Some(.Failed { why }) { fail failed(BARE, why.why.text) } } }
+        project.plan.write_reports(work, outcomes, project.settings.options.words(.BuildSummary))
+        if !v.only_download { if o.report_failures(work, outcomes, purpose == .Build || purpose == .Repl, v.say) { status = 1 } else if together { status = p.open_together(project.plan.compiler.path, pace.jobs, into, v.say) } }
+        if together && !v.repl.keep_files { std.sys.Fs.remove_tree(into) catch { _ => () } }
+        if status != 0 { return status }
+    } else if p.planned.environment_file { p.planned.write_environment(p.planned.note_good_units(p.work, p.statuses, [false for _ in o.units])) }
+    0
+}
+
+/// The project's plan, for a command that names none of its targets.
+fn Invocation.planned(v: Invocation, here: str) -> Planned needs { Machine } fails { Halt } {
+    let since = std.sys.Clock.wall().ns
+    let key = plan_key(v.given, here, v.say.level)
+    let warnings: Vec<str> = []
+    if (try find_project(here, v.settings.options.text(.ProjectDir), v.settings.options.text(.ProjectFile), mut warnings)) is .Ok(root) {
+        if recall_plan(DistLayout.of(root.dir, v.settings.options.text(.BuildDir)).dist, key) is .Some(p) {
+            if !p.for_session {
+                p.remarks.tell(v.say)
+                return p.clone()
+            }
+        }
+    }
+    let opened = v.open(here)?
+    let known = KnownTargets.of(opened.packages.all, [x.0.clone() for x in opened.settings.extra_packages])
+    let remarks = opened.remarks.clone()
+    let made = (move opened).plan(v.say) catch { e => fail .Failed { failure: e } }
+    let p = made.planned(known, remarks, false)
+    p.keep(key, made.inputs, since)
+    p
+}
+
+/// How many units are built at once, and what happens when one can't be.
+fn ProjectSettings.pace(s: ProjectSettings) -> Pace needs { std.tasks.Tasks } {
+    let jobs = s.options.text(.Jobs) ?? "1"
+    Pace { jobs: if jobs == "$$ncpus" { std.tasks.Tasks.width() } else { std.num.max(1, parse_number(jobs)) }, keep_going: s.options.switch_(.KeepGoing) == .Some(true) }
+}
+
+/// The same command with the directory for documentation as an absolute path.
+fn Invocation.with_output_from(v: Invocation, here: str) -> Invocation {
+    let out = v.clone()
+    out.settings.local.options.start_paths(.HaddockOutputDir, here)
+    out
+}
+
+/// Makes a setting that is a path absolute, as seen from the directory `here`.
+fn Options.start_paths(mut o: Options, opt: Opt, here: str) { if o.text(opt) is .Some(path) { o.set(opt, .Text { text: in_dir(here, path) }, false) } }
+
+fn Invocation.request(v: Invocation, here: str) -> Request needs { std.sys.Fs, std.sys.Env } {
+    Request {
+        here: here.clone(), config_file: v.config_file.clone(), settings: v.settings.clone(), say: v.say, bad_level: v.bad_level.clone(),
+        answers: UserDirs.find(v.config_file).notes,
+    }
+}
+
+fn failed(code: u64, text: str) -> Halt { .Failed { failure: Failure { code, text: text.clone() } } }
+
+/// Whether the command line says how much to print.
+fn Invocation.said_level(v: Invocation) -> bool {
+    for g in v.given { if g.name == "verbose" { return true } }
+    false
+}
+
+/// Refuses what a command can't do with `--only-dependencies`.
+fn Purpose.no_dependencies_only(p: Purpose) -> Option<Failure> {
+    match p {
+        .Test => .Some(Failure { code: 7042, text: "The test command does not support '--only-dependencies'. You may wish to use 'build --only-dependencies' and then use 'test'." }),
+        .Bench => .Some(Failure { code: 7092, text: "The bench command does not support '--only-dependencies'. You may wish to use 'build --only-dependencies' and then use 'bench'." }),
+        .Run => .Some(Failure { code: 7066, text: "The run command does not support '--only-dependencies'. You may wish to use 'build --only-dependencies' and then use 'run'." }),
+        .Document => .Some(Failure { code: 7108, text: "The haddock command does not support '--only-dependencies'." }),
+        .Repl => .Some(Failure { code: 7073, text: "The repl command does not support '--only-dependencies'. You may wish to use 'build --only-dependencies' and then use 'repl'." }),
+        _ => .None,
+    }
+}
+
+/// Refuses `--only-dependencies` if the command can't do it. Most commands say so once there is a
+/// plan; for sessions it is said before.
+fn Invocation.refuse_dependencies_only(v: Invocation, purpose: Purpose, before_plan: bool) fails { Halt } {
+    if !v.only_dependencies || before_plan && purpose != .Repl { return }
+    if purpose.no_dependencies_only() is .Some(e) { fail .Failed { failure: e } }
+}
+
+/// Opens an interactive session. Where there is no project, it gets a directory that is removed afterwards.
+fn Invocation.session(v: Invocation, here: str) -> u8 needs { Machine } fails { Halt } {
+    let status = try v.work(.Repl, .Some(.Library), here)
+    std.sys.Fs.remove_tree(session_dir()) catch { _ => () }
+    status?
+}
+
+fn session_dir() -> str needs { std.sys.Env, std.sys.Process } { in_dir(temp_dir(), "cabal-repl.-${std.sys.Process.pid()}") }
+
+/// The directory for files that aren't kept.
+fn temp_dir() -> str needs { std.sys.Env } { without_slash(std.sys.Env.var("TMPDIR") ?? "/tmp") }
+
+/// The command as it is carried out on this ground: a script runs in silence unless the command line says otherwise.
+fn Invocation.on(v: Invocation, ground: Ground) -> Invocation {
+    if ground is .Script { .. } && v.command == "run" && !v.said_level() { Invocation { say: Say { level: 0 }, ..v.clone() } } else { v.clone() }
+}
+
+fn Invocation.open_on(v: Invocation, ground: Ground, here: str, say: Say) -> OpenProject needs { Machine } fails { Failure } {
+    let r = Request { say, ..v.request(here) }
+    match ground {
+        .Project => open_project(r)?,
+        .Script { path } => open_script(r, path)?,
+        .Empty { dir } => open_empty(r, dir)?,
+    }
+}
+
+/// Plans what the command line is about, and finds its targets.
+fn Invocation.aim(v: Invocation, purpose: Purpose, only: Option<Kind>, words: Vec<str>, here: str, say: Say) -> Aimed needs { Machine } fails { Halt } {
+    // These need a project; the others can do without one.
+    let needs_project = purpose is .Test | .Bench | .Document
+    let since = std.sys.Clock.wall().ns
+    let key = plan_key(v.given, here, say.level)
+    let extends = purpose == .Repl && !v.repl.depends.is_empty()
+    let nobody = KnownTargets { packages: [] }
+    if v.settings.options.switch_(.IgnoreProject) == .Some(true) && !needs_project {
+        let wrong = if (try select_words(words, nobody, here, only)) is .Err(e) { e.clone() } else { WrongWords { all: [] } }
+        return v.aim_elsewhere(purpose, words, wrong, key, since, here, say)?
+    }
+    let warnings: Vec<str> = []
+    if (try find_project(here, v.settings.options.text(.ProjectDir), v.settings.options.text(.ProjectFile), mut warnings)) is .Ok(root) {
+        if recall_plan(DistLayout.of(root.dir, v.settings.options.text(.BuildDir)).dist, key) is .Some(p) {
+            if !(p.multi_repl && p.for_session != (purpose == .Repl)) && !extends {
+                p.remarks.tell(v.say)
+                let known = p.known.clone()
+                known.seen_from(here)
+                match try select_words(words, known, here, only) {
+                    .Ok(selectors) => return Aimed { ground: .Project, planned: Planned { known, ..p.clone() }, selectors: selectors.clone(), project: .None, extended: .None },
+                    .Err(wrong) => {
+                        if purpose == .Repl && words.is_empty() { return Aimed { ground: .Project, planned: Planned { known, ..p.clone() }, selectors: [], project: .None, extended: .None } }
+                        if needs_project { fail wrong.halt() }
+                        return v.aim_elsewhere(purpose, words, wrong, key, since, here, say)?
+                    }
+                }
+            }
+        }
+    }
+    let opened = v.open_on(.Project, here, v.say) catch { e => {
+        if !e.text.starts_with("No cabal.project file or cabal file matching") || needs_project { fail .Failed { failure: e } }
+        let wrong = if (try select_words(words, nobody, here, only)) is .Err(w) { w.clone() } else { WrongWords { all: [] } }
+        return v.aim_elsewhere(purpose, words, wrong, key, since, here, say)?
+    } }
+    let known = KnownTargets.of(opened.packages.all, [x.0.clone() for x in opened.settings.extra_packages])
+    known.seen_from(here)
+    let selectors = select_words(words, known, here, only) catch { wrong => {
+        if purpose != .Repl || !words.is_empty() {
+            if needs_project { fail wrong.halt() }
+            return v.aim_elsewhere(purpose, words, wrong, key, since, here, say)?
+        }
+        []
+    } }
+    if purpose == .Document { opened.settings.local.options.start_paths(.HaddockOutputDir, here) }
+    v.plan_ground(.Project, move opened, known, selectors, purpose, key, since, here, say)?
+}
+
+/// Turns to a script, or to a session without a project, if the wrong words allow it.
+fn Invocation.aim_elsewhere(v: Invocation, purpose: Purpose, words: Vec<str>, wrong: WrongWords, project_key: str, since: i64, here: str, say: Say) -> Aimed needs { Machine } fails { Halt } {
+    let ground: Ground = .Empty { dir: session_dir() }
+    if purpose != .Repl || !words.is_empty() {
+        let .Some(path) = wrong.script(words, here) else { fail wrong.halt() }
+        v.refuse_dependencies_only(purpose, true)?
+        if purpose == .Repl && words.len() != 1 { fail failed(7075, "'repl' takes a single argument which should be a script: ${std.text.join(words, " ")}") }
+        ground = .Script { path }
+    }
+    let selectors: Vec<Selector> = [.Packages { named: true, at: [0], only: .None }]
+    let key = project_key.clone()
+    if ground is .Script { path } {
+        // Links to a script share its directory, but the program has another name.
+        key = "$key ${file_name(path)}"
+        let dir = UserDirs.find(v.config_file).script_dir(real_path(in_dir(here, path)))
+        if recall_plan(DistLayout.of_script(dir, v.settings.options.text(.BuildDir)).dist, key) is .Some(p) {
+            if v.repl.depends.is_empty() && !(p.multi_repl && p.for_session != (purpose == .Repl)) {
+                p.remarks.tell(v.say)
+                return Aimed { ground, planned: p.clone(), selectors, project: .None, extended: .None }
+            }
+        }
+    }
+    let quiet = v.on(ground).say
+    let opened = v.open_on(ground, here, v.say) catch { e => fail .Failed { failure: e } }
+    let known = KnownTargets.of(opened.packages.all, [])
+    v.plan_ground(ground, move opened, known, selectors, purpose, key, since, here, if quiet.level == 0 { quiet } else { say })?
+}
+
+/// Plans an opened project. If a session wants more dependencies, that takes two plans.
+fn Invocation.plan_ground(v: Invocation, ground: Ground, move o: OpenProject, known: KnownTargets, selectors: Vec<Selector>, purpose: Purpose, key: str, since: i64, here: str, say: Say) -> Aimed needs { Machine } fails { Halt } {
+    v.refuse_dependencies_only(purpose, true)?
+    let opened = o
+    let remarks = opened.remarks.clone()
+    let for_session = purpose == .Repl && opened.settings.options.switch_(.MultiRepl) == .Some(true)
+    if for_session { opened.settings.constraints = with_session_constraint(opened.settings.constraints) }
+    let extended: Option<Extended> = .None
+    let own_packages: Vec<ProjectPackage> = []
+    let extends = purpose == .Repl && !v.repl.depends.is_empty()
+    if extends {
+        // Which component gets the dependencies depends on what the plan would be without them.
+        let first = (move opened).plan(say.less()) catch { e => fail .Failed { failure: e } }
+        if selectors.is_empty() { fail nothing_to_open() }
+        let o = first.plan.overview(first.settings, first.archives)
+        let chosen = o.chosen(known, selectors, purpose, for_session, [], true)?
+        extended = o.extended(chosen, o.work(chosen, purpose, first.store.units()))
+        opened = v.open_on(ground, here, Say { level: 0 }) catch { e => fail .Failed { failure: e } }
+        if for_session { opened.settings.constraints = with_session_constraint(opened.settings.constraints) }
+        own_packages = opened.packages.all.clone()
+        if extended is .Some(x) { opened.packages.all = x.add_to(own_packages, v.repl.depends) }
+    }
+    let made = (move opened).plan(say) catch { e => fail .Failed { failure: e } }
+    let p = made.planned(known, remarks, for_session)
+    if extended is .Some(x) { x.forget(mut made.plan, own_packages) }
+    if !extends { p.keep(key, made.inputs, since) }
+    Aimed { ground: ground.clone(), planned: p, selectors: selectors.clone(), project: .Some(made), extended }
+}
+
+/// What cabal says if a session is wanted for the package in the current directory and there is none.
+fn nothing_to_open() -> Halt { failed(7076, "Internal error when trying to open a repl for the package $MADE_UP-0. The package is not in the set of available targets for the project plan, which would suggest an inconsistency between readTargetSelectors and resolveTargets.") }
+
+fn Invocation.prepare(v: Invocation, purpose: Purpose, only: Option<Kind>, words: Vec<str>, here: str, say: Say) -> Prepared needs { Machine } fails { Halt } {
+    v.prepare_aimed(move v.aim(purpose, only, words, here, say)?, purpose, here)?
+}
+
+/// Works out what is to be done for the targets.
+fn Invocation.prepare_aimed(v: Invocation, move a: Aimed, purpose: Purpose, here: str) -> Prepared needs { Machine } fails { Halt } {
+    let p = a.planned
+    v.refuse_dependencies_only(purpose, false)?
+    if a.selectors.is_empty() { fail nothing_to_open() }
+
+    let documented: Vec<Kind> = [.Library, .SubLibrary]
+    for kind in [Kind.ForeignLibrary, .Executable, .Test, .Benchmark] { if document_option(kind) is .Some(opt) { if v.settings.local.options.switch_(opt) == .Some(true) { documented.push(kind) } } }
+    let chosen = p.overview.chosen(p.known, a.selectors, purpose, p.multi_repl, documented, purpose == .Test && v.settings.local.options.switch_(.TestFailWhenNone) == .Some(true))?
+    let work = p.overview.work(chosen, purpose, StoreLayout { dir: p.store.clone() }.units())
+    if v.only_dependencies { work.only_dependencies(p.overview) catch { e => fail failed(if v.command == "install" { 7150 } else { 7072 }, e.text) } }
+    let statuses = p.overview.statuses(work)
+    for text in p.overview.spoiled(statuses) { v.on(a.ground).say.warn(text) }
+    for i in 0..statuses.len() { if statuses[i] == .UpToDate { work.jobs[i].ready = true } }
+    let session_flags: Vec<str> = []
+    if purpose == .Repl && !(a.ground is .Project) {
+        // GHC starts in the directory of the made-up package.
+        let file = in_dir(p.root, "setcwd.ghci")
+        std.sys.Fs.write_atomic(file, ":cd $here") catch { e => fail failed(0, "$e") }
+        session_flags.push("-ghci-script$file")
+    }
+    session_flags.append_cloned(v.repl.options)
+    if a.extended is .Some(x) { if a.project is .Some(q) { session_flags.append_move(x.arguments(q.plan, p.overview, work, !v.repl.no_transitive)) } }
+    Prepared { ground: a.ground, planned: p, words: a.selectors, chosen, work, statuses, project: a.project, session_flags }
+}
+
+/// The components that words stand for. `documented` are the kinds that are documented without being
+/// named. With `needs_tests` it's an error if packages have no tests.
+fn Overview.chosen(o: Overview, known: KnownTargets, words: Vec<Selector>, purpose: Purpose, multi: bool, documented: Vec<Kind>, needs_tests: bool) -> Vec<Chosen> fails { Halt } {
+    let targets = PlanTargets.of(o)
+    targets.documented = documented.clone()
+    let chosen = targets.choose(known, words, purpose, multi) catch { e => {
+        if e.idle is .Some(notice) { if !needs_tests { fail .Idle { notice } } }
+        fail .Failed { failure: e.failure }
+    } }
+    let single = purpose == .Run || purpose == .ListBin || purpose == .Repl && !multi
+    if single && chosen.len() > 1 { fail .Failed { failure: different_targets(known, chosen, purpose) } }
+    chosen
+}
+
+/// What is wrong with the words of a command line.
+struct WrongWords { all: Vec<WrongWord> }
+
+fn WrongWords.halt(w: WrongWords) -> Halt { .Failed { failure: wrong_words(w.all) } }
+
+/// The script that the words mean instead, if there is a file of that name. The first wrong word decides.
+fn WrongWords.script(w: WrongWords, words: Vec<str>, here: str) -> Option<str> needs { std.sys.Fs } {
+    if words.is_empty() || w.all.is_empty() { return .None }
+    let name = match w.all[0] {
+        .EmptyProject => words[0].clone(),
+        .NoScript { word } => word.clone(),
+        .Internal { word, .. } => if words.len() == 1 { word.clone() } else { "" },
+        _ => w.all[0].may_be_script() ?? "",
+    }
+    if name != "" && is_file(in_dir(here, name)) { .Some(name) } else { .None }
+}
+
+/// Finds out what the words of a command line name.
+fn select_words(words: Vec<str>, known: KnownTargets, here: str, only: Option<Kind>) -> Vec<Selector> needs { std.sys.Fs } fails { WrongWords } {
+    if words.is_empty() {
+        if known.packages.is_empty() { fail WrongWords { all: [.EmptyProject] } }
+        let at = [i.to_u32() for i in 0..known.packages.len() if known.packages[i].here]
+        if at.is_empty() { fail WrongWords { all: [.NothingNamed { suggest_all: only != .Some(Kind.Executable) }] } }
+        return [.Packages { named: false, at, only: .None }]
+    }
+    // Only a script's name may end with a colon.
+    if words.len() == 1 && words[0].ends_with(":") { fail WrongWords { all: [.NoScript { word: words[0].clone() }] } }
+    let out: Vec<Selector> = []
+    let wrong: Vec<WrongWord> = []
+    for w in words { if split_word(w).is_none() { wrong.push(.Unreadable { word: w.clone() }) } }
+    if !wrong.is_empty() { fail WrongWords { all: wrong } }
+    for w in words {
+        let s = known.find(w, here, only) catch { e => {
+            wrong.push(e)
+            continue
+        } }
+        out.push(s)
+    }
+    if !wrong.is_empty() { fail WrongWords { all: wrong } }
+    out
+}

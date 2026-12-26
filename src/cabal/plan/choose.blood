@@ -1,0 +1,189 @@
+// Sets up the solver for a project and runs it. Port of planPackages in
+// Distribution.Client.ProjectPlanning and of the parameters it builds with
+// Distribution.Client.Dependency (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// A package of the project and what is wanted of it.
+pub struct Wanted {
+    pub description: GenericPackage
+    /// Whether its tests and benchmarks were asked for or ruled out.
+    pub tests: Option<bool> = .None
+    pub benchmarks: Option<bool> = .None
+    /// Whether it is part of the project, not just built from a place the project names.
+    pub local: bool = true
+}
+
+/// The settings that decide which versions are chosen.
+pub struct SolverSettings {
+    /// Packages from the repositories that are built along with the project's.
+    pub extra: Vec<(str, VersionRange)> = []
+    pub constraints: Vec<(UserConstraint, SettingSource)> = []
+    pub preferences: Vec<(str, VersionRange)> = []
+    /// Flags for every package of the project, and flags by package.
+    pub flags: Vec<(str, bool)> = []
+    pub package_flags: Vec<(str, Vec<(str, bool)>)> = []
+    pub allow_older: Relax
+    pub allow_newer: Relax
+    pub allow_boot_installs: bool = false
+    pub prefer_oldest: bool = false
+    pub options: fhc.cabal.solve.Options
+}
+
+pub fn SolverSettings.default() -> SolverSettings {
+    SolverSettings { allow_older: Relax.none(), allow_newer: Relax.none(), options: fhc.cabal.solve.Options {} }
+}
+
+/// What the compiler can do, for the solver.
+pub struct CompilerAbilities {
+    pub target: Target
+    pub extensions: Vec<str>
+    pub languages: Vec<str>
+}
+
+/// The modules pkg-config knows, or nothing if it can't be asked.
+pub struct PkgConfigDb { pub modules: Option<Vec<(str, str)>> }
+
+/// Packages that can't be built again, as the compiler depends on them.
+const FIXED: [str; 8] = ["base", "ghc-bignum", "ghc-internal", "ghc-prim", "ghc", "integer-gmp", "integer-simple", "template-haskell"]
+
+/// The oldest Cabal library a `Setup.hs` may use with this compiler.
+fn oldest_setup_cabal(ghc: Version) -> Version {
+    for (from, to) in [([9u64, 10], [3u64, 12]), ([9, 6], [3, 10]), ([9, 4], [3, 8]), ([9, 2], [3, 6]), ([9, 0], [3, 4]), ([8, 10], [3, 2]), ([8, 8], [3, 0]), ([8, 6], [2, 4]), ([8, 4], [2, 2]), ([8, 2], [2, 0]), ([8, 0], [1, 24]), ([7, 10], [1, 22])] {
+        if ghc >= Version.of(from) { return Version.of(to) }
+    }
+    Version.of([1, 20])
+}
+
+/// Sets up the solver: every package that might be chosen, and what the project and the command
+/// line say about them.
+pub fn solver_model(wanted: Vec<Wanted>, settings: SolverSettings, abilities: CompilerAbilities, pkg_config: PkgConfigDb, move sources: Sources, move installed: Installed) -> fhc.cabal.solve.Model {
+    let target = Target { os: abilities.target.os.clone(), arch: abilities.target.arch.clone(), compiler: abilities.target.compiler.clone(), version: abilities.target.version.clone() }
+    sources.newer = settings.allow_newer.clone()
+    sources.older = settings.allow_older.clone()
+    sources.windows = target.os == "windows"
+    for w in wanted {
+        installed.hide(w.description.package.name, w.description.package.version)
+        sources.add_local(w.description.clone())
+    }
+    let ghc = target.version.clone()
+    let m = fhc.cabal.solve.Model.new(move sources, move installed, move target)
+    m.options = settings.options.clone()
+    for e in abilities.extensions { m.extensions.insert(m.t.text(e)) }
+    for l in abilities.languages { m.languages.insert(m.t.text(l)) }
+    m.set_pkg_config(pkg_config)
+
+    // Constraints. When several rule out a choice, the last one given gets the blame.
+    if !settings.allow_boot_installs {
+        for name in FIXED { m.demand(name, .Any, .Installed, "non-reinstallable package") }
+    }
+    let oldest = VersionRange.OrLater { v: oldest_setup_cabal(ghc) }
+    m.demand_range("Cabal", .AnySetup, oldest, "minimum version of Cabal used by Setup.hs")
+    m.demand_range("Cabal", .AnySetup, .Earlier { v: Version.of([3, 16]) }, "maximum version of Cabal used by Setup.hs")
+    for (c, source) in settings.constraints { m.demand_user(c, source) }
+    let unlabelled = "config file, command line flag, or user target"
+    for w in wanted {
+        let stanzas = (if w.tests == .Some(true) { 1u8 } else { 0u8 }) + (if w.benchmarks == .Some(true) { 2u8 } else { 0u8 })
+        if stanzas != 0 { m.demand(w.description.package.name, TOP_SCOPE, .Stanzas { bits: stanzas }, unlabelled) }
+    }
+    for (name, flags) in settings.package_flags { m.demand_flags(name, flags, unlabelled) }
+    if !settings.flags.is_empty() {
+        for w in wanted { if w.local { m.demand_flags(w.description.package.name, settings.flags, unlabelled) } }
+    }
+    for w in wanted { m.demand_range(w.description.package.name, .Target, .This { v: w.description.package.version.clone() }, "user target") }
+    for (name, range) in settings.extra { m.demand_range(name, TOP_SCOPE, range, "user target") }
+
+    // Preferences.
+    m.taste = if settings.prefer_oldest { .Oldest } else { .Installed }
+    for w in wanted {
+        let name = m.t.text(w.description.package.name)
+        if !m.goals.contains(name) { m.goals.push(name) }
+        let stanzas = (if w.local && w.tests != .Some(false) { 1u8 } else { 0u8 }) + (if w.local && w.benchmarks != .Some(false) { 2u8 } else { 0u8 })
+        let p = m.preference_of(name)
+        if !settings.prefer_oldest { p.taste = .Latest }
+        p.stanzas = stanzas
+        m.preferences.insert(name, move p)
+    }
+    for (package, _) in settings.extra {
+        let name = m.t.text(package)
+        if m.goals.contains(name) { continue }
+        m.goals.push(name)
+        let p = m.preference_of(name)
+        if !settings.prefer_oldest { p.taste = .Latest }
+        m.preferences.insert(name, move p)
+    }
+    let goals = std.mem.take(mut m.goals)
+    goals.sort_by({ (a: u32, b: u32) -> Ordering => m.t.compare_names(a, b) })
+    m.goals = move goals
+    let ranges = settings.preferences.clone()
+    for r in m.sources.repos { ranges.append_cloned(r.preferences()) }
+    for (name, range) in ranges {
+        let id = m.t.text(name)
+        let p = m.preference_of(id)
+        p.ranges.push(m.t.range(range))
+        m.preferences.insert(id, move p)
+    }
+    m
+}
+
+/// Tells the solver what pkg-config has.
+pub fn fhc.cabal.solve.Model.set_pkg_config(mut m: fhc.cabal.solve.Model, db: PkgConfigDb) {
+    let .Some(modules) = db.modules else { return }
+    m.has_pkg_config = true
+    for (name, version) in modules { m.pkg_config.insert(m.t.text(name), version.clone()) }
+}
+
+const TOP_SCOPE: fhc.cabal.solve.Scope = fhc.cabal.solve.Scope.Qualified { kind: .Top, a: 0, b: 0 }
+
+fn fhc.cabal.solve.Model.preference_of(m: fhc.cabal.solve.Model, name: u32) -> fhc.cabal.solve.Preference {
+    if m.preferences.index_of_opt(name) is .Some(at) { return m.preferences.values_view()[at].clone() }
+    fhc.cabal.solve.Preference { ranges: [], taste: m.taste, stanzas: 0 }
+}
+
+fn fhc.cabal.solve.Model.demand(mut m: fhc.cabal.solve.Model, package: str, scope: fhc.cabal.solve.Scope, demand: fhc.cabal.solve.Demand, origin: str) {
+    let id = m.origin(SettingSource { text: origin.clone() })
+    let name = m.t.text(package)
+    m.constrain(fhc.cabal.solve.Constraint { package: name, scope, demand, origin: id })
+}
+
+fn fhc.cabal.solve.Model.demand_range(mut m: fhc.cabal.solve.Model, package: str, scope: fhc.cabal.solve.Scope, range: VersionRange, origin: str) {
+    let id = m.t.range(range)
+    m.demand(package, scope, .Version { range: id }, origin)
+}
+
+fn fhc.cabal.solve.Model.demand_flags(mut m: fhc.cabal.solve.Model, package: str, flags: Vec<(str, bool)>, origin: str) {
+    let set = m.keep_settings(flags)
+    m.demand(package, TOP_SCOPE, .Flags { set }, origin)
+}
+
+fn fhc.cabal.solve.Model.keep_settings(mut m: fhc.cabal.solve.Model, flags: Vec<(str, bool)>) -> fhc.cabal.solve.List {
+    let from = m.settings.len().to_u32()
+    for (name, on) in flags { m.settings.push(fhc.cabal.solve.Setting { flag: m.t.text(name), on }) }
+    fhc.cabal.solve.List { from, len: flags.len().to_u32() }
+}
+
+/// The number of a source in `m.origins`.
+fn fhc.cabal.solve.Model.origin(mut m: fhc.cabal.solve.Model, source: SettingSource) -> u32 {
+    for i in 0..m.origins.len() { if m.origins[i].text == source.text && m.origins[i].files == source.files { return i.to_u32() } }
+    m.origins.push(fhc.cabal.solve.Origin { text: source.text.clone(), files: source.files.clone() })
+    m.origins.len().to_u32() - 1
+}
+
+fn fhc.cabal.solve.Model.demand_user(mut m: fhc.cabal.solve.Model, c: UserConstraint, source: SettingSource) {
+    let scope = match c.scope {
+        .Top => TOP_SCOPE,
+        .Setup { of } => fhc.cabal.solve.Scope.Qualified { kind: .Setup, a: m.t.text(of), b: 0 },
+        .AnySetup => fhc.cabal.solve.Scope.AnySetup,
+        .Any => fhc.cabal.solve.Scope.Any,
+    }
+    let demand = match c.property {
+        .Version { range } => fhc.cabal.solve.Demand.Version { range: m.t.range(range) },
+        .Installed => fhc.cabal.solve.Demand.Installed,
+        .Source => fhc.cabal.solve.Demand.Source,
+        .Flags { set } => fhc.cabal.solve.Demand.Flags { set: m.keep_settings(set) },
+        .Tests => fhc.cabal.solve.Demand.Stanzas { bits: 1 },
+        .Benchmarks => fhc.cabal.solve.Demand.Stanzas { bits: 2 },
+    }
+    let package = m.t.text(c.package)
+    let origin = m.origin(source)
+    m.constrain(fhc.cabal.solve.Constraint { package, scope, demand, origin })
+}

@@ -1,0 +1,535 @@
+// Reads project files: `cabal.project` and the files it imports, with their conditional parts.
+// Port of the first half of Distribution.Client.ProjectConfig.Legacy (cabal-install 3.14.1.0,
+// BSD-3-Clause).
+namespace fhc.cabal
+
+/// Why a project file can't be used. `line` is 0 if it's not about one line.
+pub struct ProjectFileError { pub path: str, pub line: u64, pub text: str }
+
+/// Settings of which some depend on the platform or the compiler.
+pub struct SettingsTree {
+    pub always: ProjectSettings
+    /// These come after all of `always`.
+    pub blocks: Vec<SettingsBlock> = []
+    /// What was odd in the files, in the order of their lines.
+    pub warnings: Vec<str> = []
+    /// How many files were imported.
+    pub imports: u64 = 0
+    /// The first mistake in the files. Reading goes on after it, because a file that can't be had
+    /// counts for more.
+    error: Option<ProjectFileError> = .None
+}
+
+/// The settings after an `if`, and those after its `else`, if there is one.
+pub struct SettingsBlock { pub cond: Condition, pub yes: Vec<SettingsTree>, pub no: Vec<SettingsTree> }
+
+pub fn SettingsTree.new() -> SettingsTree { SettingsTree { always: ProjectSettings.new() } }
+
+/// Adds settings that come later and so win.
+pub fn SettingsTree.add(mut t: SettingsTree, move more: SettingsTree) {
+    let m = more
+    t.always.add(m.always)
+    t.blocks.append_move(std.mem.take(mut m.blocks))
+    t.warnings.append_move(std.mem.take(mut m.warnings))
+    t.imports += m.imports
+    if m.error is .Some(e) { t.refuse(e) }
+}
+
+fn SettingsTree.refuse(mut t: SettingsTree, e: ProjectFileError) { if t.error.is_none() { t.error = .Some(e.clone()) } }
+
+/// Whether settings under a condition choose a compiler. cabal can't have that: it needs the compiler to
+/// decide about conditions.
+fn SettingsTree.chooses_compiler(t: SettingsTree, conditional: bool) -> bool {
+    let o = t.always.options
+    if conditional && (o.has(.CompilerFlavor) || o.has(.WithCompiler) || o.has(.WithHcPkg)) { return true }
+    t.blocks.any({ b: SettingsBlock => b.yes.any({ x: SettingsTree => x.chooses_compiler(true) }) || b.no.any({ x: SettingsTree => x.chooses_compiler(true) }) })
+}
+
+/// What cabal says about the odd things in the project file at `path` and those it imports: the last
+/// one first, and on each line the project file's name once more for each import.
+pub fn SettingsTree.warning_text(t: SettingsTree, path: str) -> str {
+    let names = path.clone()
+    for _ in 0..t.imports { names.push(", ${file_name(path)}") }
+    let lines = [remark_line(names, w) for w in t.warnings]
+    lines.reverse()
+    std.text.join(lines, "")
+}
+
+/// A remark after the names of its files. One about bytes says the line first.
+fn remark_line(names: str, remark: str) -> str { if remark.starts_with(":") { "$names$remark\n" } else { "$names: $remark\n" } }
+
+/// Says that a field's text wasn't UTF-8, which only cabal's older readers do.
+fn note_bytes(field: Field, mut warnings: Vec<str>) {
+    let lines = split_all(field_text(field), "\n")
+    for i in 0..lines.len() {
+        if lines[i].contains("\u{fffd}") {
+            warnings.push(":${field.pos.row + i}: Invalid UTF-8 text in the '${option_name(field.name)}' field.")
+            return
+        }
+    }
+}
+
+/// The settings that hold on `target`.
+pub fn SettingsTree.resolve(t: SettingsTree, target: Target) -> ProjectSettings {
+    let out = t.always.clone()
+    for b in t.blocks {
+        let yes = b.cond.decide(target, FlagChoice { flags: [] }) == .Some(true)
+        for part in if yes { b.yes } else { b.no } { out.add(part.resolve(target)) }
+    }
+    out
+}
+
+/// What reading a file that may come from the network takes.
+pub bundle Network = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+
+/// The copies of project files that are imported from addresses.
+pub struct Copies {
+    dir: str
+    /// Where curl is looked for first.
+    dirs: Vec<str>
+    say: Say
+    /// Files are fetched although there is a copy.
+    anew: bool = false
+    /// Copies from before were used.
+    used: bool = false
+    /// Something was fetched.
+    fetched: bool = false
+}
+
+pub fn Copies.of(dist: DistLayout, settings: ProjectSettings, say: Say) -> Copies { Copies { dir: "${dist.dist}/src", dirs: settings.local.options.words(.ExtraProgPath), say } }
+
+/// Whether the settings that were read could be different with new copies.
+fn Copies.outdated(c: Copies) -> bool { c.used && !c.anew }
+
+/// The text at an address.
+fn Copies.text(mut c: Copies, url: str) -> Vec<u8> needs { Network } fails { Failure } {
+    let path = "${c.dir}/${shown_address(url).replace("/", "_")}"
+    if !c.anew && is_file(path) { c.used = true } else {
+        // Whoever reads with old copies starts again with new ones.
+        if c.outdated() { fail Failure { code: 0, text: "$path is missing" } }
+        c.anew = true
+        c.fetched = true
+        std.sys.Fs.make_dir_all(c.dir) catch { e => fail io_failure(c.dir, "createDirectory", e.kind) }
+        download(find_program("curl", search_path(c.dirs)) ?? "curl", url, path, c.say)?
+    }
+    std.sys.Fs.read(path) catch { e => fail read_failure(path, "withBinaryFile", e.kind) }
+}
+
+/// Reads the file at `path` and what it imports. `root` is the project's directory, `kind` what errors
+/// call the file.
+pub fn read_project_file(root: str, path: str, kind: str, mut copies: Copies) -> SettingsTree needs { Network } fails { Failure } {
+    let text = std.sys.Fs.read(path) catch { e => fail read_failure(path, "withBinaryFile", e.kind) }
+    ProjectReader { root: root.clone(), file: path.clone() }.all(text, make_relative(root, path), kind, mut copies)?
+}
+
+/// Reads settings that a script contains. `name` is what messages call the script, `here` the current
+/// directory.
+pub fn read_project_text(here: str, name: str, text: str, mut copies: Copies) -> SettingsTree needs { Network } fails { Failure } {
+    ProjectReader { root: here.clone(), file: name.clone() }.all(std.bytes.of_str(text), name, "script", mut copies)?
+}
+
+struct ProjectReader {
+    root: str
+    /// The file the project starts with; errors name it.
+    file: str
+}
+
+/// Reads the first file, which is called `name`, and those it imports.
+fn ProjectReader.all(f: ProjectReader, source: Vec<u8>, name: str, kind: str, mut copies: Copies) -> SettingsTree needs { Network } fails { Failure } {
+    let chain: Vec<str> = [name.clone()]
+    let out = f.read(source, chain, mut copies)?
+    if out.error is .Some(e) { fail Failure { code: 7090, text: "Error parsing $kind ${e.path}${line_text(e.line)}:\n${e.text}" } }
+    out
+}
+
+fn ProjectReader.error(f: ProjectReader, line: u64, text: str) -> ProjectFileError { ProjectFileError { path: f.file.clone(), line, text: text.clone() } }
+
+/// Reads one file. `chain` is the file as its importer names it, then its importers.
+fn ProjectReader.read(f: ProjectReader, source: Vec<u8>, chain: Vec<str>, mut copies: Copies) -> SettingsTree needs { Network } fails { Failure } {
+    let got = outline(std.bytes.of_str(lenient_text(source))) catch { e => return SettingsTree { error: .Some(f.error(e.row, "Parse of field '${e.without_place()}' failed.")), ..SettingsTree.new() } }
+    let out = f.block(got.fields, chain, mut copies)?
+    if out.chooses_compiler(false) { out.refuse(f.error(0, "Cannot set compiler in a conditional clause of a cabal project file")) }
+    let remarks = [w.text.clone() for w in layout_warnings(got.warnings)]
+    remarks.reverse()
+    remarks.append_move(std.mem.take(mut out.warnings))
+    out.warnings = remarks
+    out
+}
+
+/// Reads fields in order. What stands before an import or a condition is taken together.
+fn ProjectReader.block(f: ProjectReader, fields: [Field], chain: Vec<str>, mut copies: Copies) -> SettingsTree needs { Network } fails { Failure } {
+    let out = SettingsTree.new()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < fields.len() {
+        let field = fields[i]
+        if !field.is_section && field.name == "import" {
+            let inner: Vec<str> = [field_text(field)]
+            inner.append_cloned(chain)
+            let names = f.normal(inner)
+            let above = names[1..names.len()].to_vec()
+            if above.contains(names[0]) {
+                out.refuse(f.error(0, "cyclical import of ${names[0]};\n${importers(names, "  ")}"))
+                return out
+            }
+            f.part(fields[from..i], above, mut out)
+            let text = if is_address(names[0], true) { copies.text(names[0])? } else {
+                let path = in_dir(f.root, names[0])
+                std.sys.Fs.read(path) catch { e => fail read_failure(path, "withBinaryFile", e.kind) }
+            }
+            out.add(f.read(text, inner, mut copies)?)
+            out.imports += 1
+            i += 1
+            from = i
+            continue
+        }
+        if field.is_section && field.name == "if" {
+            f.part(fields[from..i], chain, mut out)
+            i = f.condition(fields, i, chain, mut out, mut copies)?
+            from = i
+            continue
+        }
+        i += 1
+    }
+    f.part(fields[from..i], f.normal(chain), mut out)
+    out
+}
+
+/// Reads an `if` with its `elif`s and `else`, and returns where the next field is.
+fn ProjectReader.condition(f: ProjectReader, fields: [Field], at: u64, chain: Vec<str>, mut out: SettingsTree, mut copies: Copies) -> u64 needs { Network } fails { Failure } {
+    let field = fields[at]
+    let cond = read_clause(field.args, if field.name == "if" { "if" } else { "else" }) catch { e => {
+        out.refuse(f.error(field.pos.row, e.text))
+        Condition.Always { yes: true }
+    } }
+    let yes = f.block(field.body, chain, mut copies)?
+    let no: Vec<SettingsTree> = []
+    let next = at + 1
+    if next < fields.len() && fields[next].is_section {
+        if fields[next].name == "else" {
+            no.push(f.block(fields[next].body, chain, mut copies)?)
+            next += 1
+        } else if fields[next].name == "elif" {
+            let inner = SettingsTree.new()
+            next = f.condition(fields, next, chain, mut inner, mut copies)?
+            no.push(move inner)
+        }
+    }
+    out.note(yes)
+    for t in no { out.note(t) }
+    out.blocks.push(SettingsBlock { cond, yes: [move yes], no })
+    next
+}
+
+/// Notes what was odd or wrong in settings under a condition.
+fn SettingsTree.note(mut t: SettingsTree, part: SettingsTree) {
+    t.warnings.append_cloned(part.warnings)
+    t.imports += part.imports
+    if part.error is .Some(e) { t.refuse(e) }
+}
+
+/// Reads the condition of an `if` or `elif`. cabal writes it down once more as `KIND(CONDITION)`, with
+/// one byte for each character, and reads that. Places in errors count from there.
+fn read_clause(args: [SectionArg], kind: str) -> Condition fails { SyntaxError } {
+    let text: Vec<u8> = []
+    text.push_str("$kind(")
+    for c in section_args(args).chars() { text.push_byte((c & 255).to_u8()) }
+    text.push_str(")")
+    let got = outline(text)?
+    let words = got.fields[0].args
+    let why = if !got.fields[0].is_section { "\nNo fields in clause" } else {
+        match try read_condition(words, got.fields[0].pos) {
+            .Ok(c) => return c.clone(),
+            .Err(e) => if condition_error(words) is .Some(exact) { with_bytes(exact.text, text) } else { "\n${e.text}" },
+        }
+    }
+    fail SyntaxError { row: 1, col: 1, text: "\"<condition>\" (line 1, column 1):$why" }
+}
+
+/// Puts bytes of `text` back into an error about a word: reading made characters of those that aren't
+/// UTF-8.
+fn with_bytes(error: str, text: Vec<u8>) -> str {
+    let place = "(Position 1 "
+    let lost = "\\239\\191\\189"
+    let start = error.find(place) catch { _ => return error.clone() }
+    let at = parse_number(error[start + place.len()..error.len()]) - 1
+    let parts = split_all(error, lost)
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        while at < text.len() {
+            let good = std.bytes.utf8_step(text, at) ?? 0
+            if good == 0 { break }
+            at += good
+        }
+        out.push(if at < text.len() { "\\${text[at]}" } else { lost })
+        out.push(parts[i])
+        at += 1
+    }
+    out
+}
+
+/// A file and those that import it, as cabal lists them.
+pub fn importers(chain: Vec<str>, indent: str) -> str {
+    let out = "$indent${chain[0]}"
+    for i in 1..chain.len() { out.push("\n$indent  imported by: ${chain[i]}") }
+    out
+}
+
+/// The files of a chain relative to the project's directory instead of each to its importer.
+fn ProjectReader.normal(f: ProjectReader, chain: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let importer = "."
+    let n = chain.len()
+    for k in 0..n {
+        let name = chain[n - 1 - k]
+        let full = if is_address(name, true) { name.clone() } else {
+            let joined = in_dir(in_dir(f.root, dir_of(importer)), name)
+            std.sys.Fs.resolve(joined) catch { _ => std.path.normalize(joined) }
+        }
+        importer = full.clone()
+        out.push(if is_address(full, true) { full } else { make_relative(f.root, full) })
+    }
+    out.reverse()
+    out
+}
+
+// ---- One stretch of fields ----
+
+/// A package's settings while a stretch is read. Of several lines with options for one program in
+/// the same stretch, cabal puts the later ones first.
+struct Part { settings: PackageSettings, args: Vec<(str, Vec<str>)> }
+
+fn Part.new() -> Part { Part { settings: PackageSettings.new(), args: [] } }
+
+/// The settings once everything is read.
+fn Part.done(move p: Part) -> PackageSettings {
+    let s = p.settings
+    for (name, args) in p.args {
+        let all = args.clone()
+        all.append_move(s.args(name))
+        s.program_args.insert(name.clone(), all)
+    }
+    // The older name for test coverage counts for more.
+    if s.options.switch_(.LibCoverage) is .Some(on) { s.options.set(.Coverage, .Switch { on }, false) }
+    s
+}
+
+/// Adds what fields say that have no imports and conditions between them.
+fn ProjectReader.part(f: ProjectReader, fields: [Field], chain: Vec<str>, mut out: SettingsTree) {
+    let p = f.stretch(fields, chain, mut out.warnings) catch { e => return out.refuse(e) }
+    out.always.add(p)
+}
+
+fn ProjectReader.stretch(f: ProjectReader, fields: [Field], chain: Vec<str>, mut warnings: Vec<str>) -> ProjectSettings fails { ProjectFileError } {
+    let p = ProjectSettings.new()
+    p.files.push(chain.clone())
+    let local = Part.new()
+    let all = Part.new()
+    let by_package: Map<str, Part> = Map.new()
+    for field in fields {
+        if !field.is_section {
+            if !f.project_field(field, chain, mut p, mut warnings)? && !f.package_field(field, mut p.options, mut local, mut warnings)? {
+                warnings.push("Unrecognized field '${small_name(field.name)}' on line ${field.pos.row}")
+            }
+            continue
+        }
+        let arg = section_args(field.args)
+        match field.name {
+            "package" => {
+                let part = Part.new()
+                // What a section says about the whole project is ignored.
+                let ignored = Options.new()
+                for inner in field.body {
+                    if inner.is_section { warnings.push("Unrecognized section '${small_name(inner.name)}' on line ${inner.pos.row}") } else {
+                        let known = f.package_field(inner, mut ignored, mut part, mut warnings)? || f.program_field(inner, mut part, mut warnings)
+                        if !known { warnings.push("Unrecognized field '${small_name(inner.name)}' on line ${inner.pos.row}") }
+                    }
+                }
+                if arg == "*" {
+                    all.settings.add(part.settings)
+                    all.args.append_move(std.mem.take(mut part.args))
+                } else {
+                    let r = Reader.of(arg, Spec.latest())
+                    let bad = "a 'package' section requires a package name as an argument"
+                    let name = r.name() catch { _ => fail f.error(field.pos.row, bad) }
+                    r.finish() catch { _ => fail f.error(field.pos.row, bad) }
+                    // Of two sections for one package, the first counts for more.
+                    if by_package.index_of_str_opt(name) is .Some(at) {
+                        part.settings.add(by_package.values_view()[at].settings)
+                        part.args.append_cloned(by_package.values_view()[at].args)
+                    }
+                    by_package.insert(name, move part)
+                }
+            }
+            "program-options" | "program-locations" => {
+                for inner in field.body {
+                    let fits = inner.name.ends_with(if field.name == "program-options" { "-options" } else { "-location" })
+                    if inner.is_section { warnings.push("Unrecognized section '${small_name(inner.name)}' on line ${inner.pos.row}") } else if !fits || !f.program_field(inner, mut local, mut warnings) {
+                        warnings.push("Unrecognized field '${small_name(inner.name)}' on line ${inner.pos.row}")
+                    }
+                }
+                if arg != "" { fail f.error(field.pos.row, "the section '${field.name}' takes no arguments") }
+            }
+            "repository" => p.repositories.push(f.repository(field, arg, mut warnings)?),
+            "source-repository-package" => p.checkouts.push(f.checkout(field, arg, mut warnings)?),
+            _ => warnings.push("Unrecognized section '${small_name(field.name)}' on line ${field.pos.row}"),
+        }
+    }
+    p.local = local.done()
+    p.all = all.done()
+    let names = by_package.keys_view()
+    for i in 0..names.len() { p.by_package.insert(names[i].clone(), by_package.values_view()[i].clone().done()) }
+    p
+}
+
+/// The words after a section's name as text, with quotes where a word needs them.
+fn section_args(args: [SectionArg]) -> str {
+    std.text.join([if a.kind == .Other { a.text.clone() } else { token_text(a.text) } for a in args], " ")
+}
+
+/// A word as cabal prints it: quoted unless it's plain.
+pub fn token_text(word: str) -> str {
+    let odd = word == "" || word.starts_with("--") || word.ends_with(":") || word.contains(",") || has_space(word)
+    if odd { haskell_string(word) } else { word.clone() }
+}
+
+/// A field's text.
+fn field_text(field: Field) -> str { std.text.join([l.text.clone() for l in field.lines], "\n") }
+
+fn ProjectReader.bad(f: ProjectReader, field: Field, why: BadValue) -> ProjectFileError { f.error(field.pos.row, why.about(option_name(field.name), field_text(field))) }
+
+/// The name of the option that a field stands for. Errors have this one: options for Haddock and
+/// tests don't say what they are for.
+fn option_name(field: str) -> str {
+    if field.starts_with("haddock-") { return field[8..field.len()].clone() }
+    if field.starts_with("test-") && field != "test-wrapper" && field != "test-options" { return field[5..field.len()].clone() }
+    field.clone()
+}
+
+/// A field's value, read by one of the exact readers.
+fn ProjectReader.value<T>(f: ProjectReader, field: Field, read: |mut Parsec| -> Result<T, Refused>) -> T fails { ProjectFileError } {
+    either_parsec(field_text(field), Spec.latest(), read) catch { e => fail f.error(field.pos.row, e.text) }
+}
+
+/// Reads a field about the whole project. Says whether it knows the field.
+fn ProjectReader.project_field(f: ProjectReader, field: Field, chain: Vec<str>, mut p: ProjectSettings, mut warnings: Vec<str>) -> bool fails { ProjectFileError } {
+    let text = field_text(field)
+    match field.name {
+        "packages" | "optional-packages" => {
+            let list = read_words(text, true) catch { e => fail f.bad(field, e) }
+            if field.name == "packages" { p.packages.append_move(move list) } else { p.optional_packages.append_move(move list) }
+            note_bytes(field, mut warnings)
+        }
+        "extra-packages" | "preferences" => {
+            let list = f.value(field, { mut q => try q.comma_list(false, { mut r => try r.package_range() }) })?
+            if field.name == "preferences" { p.preferences.append_move(move list) } else { p.extra_packages.append_move(move list) }
+        }
+        "constraints" => {
+            let source = SettingSource { text: "project config ${chain[0]}", files: chain.clone() }
+            for c in f.value(field, { mut q => try q.comma_list(false, { mut r => try r.user_constraint() }) })? { p.constraints.push((c.clone(), source.clone())) }
+        }
+        "allow-older" | "allow-newer" => {
+            let relax = f.value(field, { mut q => try q.relax() })?
+            if field.name == "allow-older" { p.allow_older = p.allow_older.with(relax) } else { p.allow_newer = p.allow_newer.with(relax) }
+        }
+        _ => {
+            let .Some(rule) = rule_named(PROJECT_RULES, field.name) else { return false }
+            p.options.set(rule.opt, move f.setting(field, rule, mut warnings)?, rule.form == .Set)
+        }
+    }
+    true
+}
+
+/// The value of a field that one of the rules is about.
+fn ProjectReader.setting(f: ProjectReader, field: Field, rule: Rule, mut warnings: Vec<str>) -> Value fails { ProjectFileError } {
+    let v = read_value(rule.form, field.name, field_text(field), mut warnings) catch { e => fail f.bad(field, e) }
+    if !(rule.form is .CommaList | .Compiler | .HaddockTarget) { note_bytes(field, mut warnings) }
+    v
+}
+
+/// Reads a field that packages can have. Those about the compiler go to `project`.
+fn ProjectReader.package_field(f: ProjectReader, field: Field, mut project: Options, mut part: Part, mut warnings: Vec<str>) -> bool fails { ProjectFileError } {
+    if field.name == "flags" {
+        // A second field replaces the first.
+        part.settings.flags = f.value(field, { mut q => try q.maybe({ mut r => try r.flag_settings() }) })? ?? []
+        return true
+    }
+    if field.name == "with-compiler" || field.name == "with-hc-pkg" || field.name == "compiler" || field.name == "haddock-keep-temp-files" {
+        let .Some(rule) = rule_named(PROJECT_RULES, field.name) else { return false }
+        project.set(rule.opt, move f.setting(field, rule, mut warnings)?, false)
+        return true
+    }
+    let .Some(rule) = rule_named(PACKAGE_RULES, field.name) else { return false }
+    part.settings.options.set_rule(rule, move f.setting(field, rule, mut warnings)?)
+    true
+}
+
+/// Sets what a rule names; `haddock-all` stands for four settings.
+pub fn Options.set_rule(mut o: Options, rule: Rule, move v: Value) {
+    if rule.opt == .HaddockAll {
+        for opt in [Opt.HaddockExecutables, .HaddockTests, .HaddockBenchmarks, .HaddockForeignLibs] { o.set(opt, v.clone(), false) }
+        return
+    }
+    o.set(rule.opt, move v, rule.form == .Set)
+}
+
+/// Reads `PROGRAM-options` or `PROGRAM-location`.
+fn ProjectReader.program_field(f: ProjectReader, field: Field, mut part: Part, mut warnings: Vec<str>) -> bool {
+    let text = field_text(field)
+    let options = field.name.ends_with("-options")
+    if !options && !field.name.ends_with("-location") { return false }
+    let name = field.name[0..field.name.len() - if options { 8 } else { 9 }].clone()
+    if !is_program(name) { return false }
+    if options { part.args.push((name, split_args(text))) } else { part.settings.program_paths.insert(name, text) }
+    note_bytes(field, mut warnings)
+    true
+}
+
+/// Reads a `repository NAME` section.
+fn ProjectReader.repository(f: ProjectReader, field: Field, name: str, mut warnings: Vec<str>) -> Repository fails { ProjectFileError } {
+    read_repository(field, name, false, mut warnings) catch { e => fail f.error(e.row, e.text) }
+}
+
+/// Reads a `source-repository-package` section. Its fields are read like those of .cabal files.
+fn ProjectReader.checkout(f: ProjectReader, section: Field, arg: str, mut warnings: Vec<str>) -> Checkout fails { ProjectFileError } {
+    let fields: Vec<Field> = []
+    for inner in section.body {
+        // Places in a value only count its lines and characters.
+        let pos = Pos { row: inner.pos.row, col: 0 }
+        if inner.is_section { warnings.push("Unrecognized section '${small_name(inner.name)}' on line ${inner.pos.row}") } else {
+            fields.push(Field { name: inner.name.clone(), pos, is_section: false, lines: [FieldLine { pos, text: field_text(inner) }] })
+        }
+    }
+    let p = Parser { spec: Spec.latest(), warnings: [], common: [] }
+    let out = p.checkout(fields) catch { e => fail f.error(0, "???:${e.row}:${e.col}: ${e.text}") }
+    p.warnings.reverse()
+    for w in p.warnings { warnings.push("???:${w.pos.row}:${w.pos.col}: ${w.text}") }
+    if arg != "" { fail f.error(section.pos.row, "the section 'source-repository-package' takes no arguments") }
+    out
+}
+
+fn Parser.checkout(mut p: Parser, fields: Vec<Field>) -> Checkout fails { SyntaxError } {
+    let odd: Vec<Field> = [f.clone() for f in fields if !(f.name is "type" | "location" | "tag" | "branch" | "subdir" | "post-checkout-command")]
+    odd.sort_by({ (a: Field, b: Field) -> Ordering => a.name.cmp(b.name) })
+    for f in odd { p.note(f.pos, "Unknown field: ${haskell_string(f.name)}") }
+    let .Some(kind) = p.single(fields, "type", { mut q => try q.repository_word() })? else { fail wrong(NOWHERE, "\"type\" field missing") }
+    let .Some(location) = p.single(fields, "location", { mut q => try q.token() })? else { fail wrong(NOWHERE, "\"location\" field missing") }
+    let out = Checkout { kind: std.text.ascii_lower_str(kind), location }
+    out.tag = p.single(fields, "tag", { mut q => try q.token() })?
+    out.branch = p.single(fields, "branch", { mut q => try q.token() })?
+    for f in fields { if f.name == "subdir" { out.subdirs.append_move(p.value(f, { mut q => try q.spaced_words(true, false) })?) } }
+    out.command = p.single(fields, "post-checkout-command", { mut q => try q.spaced_words(false, true) })? ?? []
+    out
+}
+
+/// Reads the field `name`, of which there should be only one. Of several, the last counts.
+fn Parser.single<T>(mut p: Parser, fields: [Field], name: str, read: |mut Parsec| -> Result<T, Refused>) -> Option<T> fails { SyntaxError } {
+    let all: Vec<Field> = [f.clone() for f in fields if f.name == name]
+    if all.len() > 1 {
+        let places = ["${f.pos.row}:${f.pos.col}" for f in all]
+        p.note(all[0].pos, "The field \"$name\" is specified more than once at positions ${std.text.join(places, ", ")}")
+    }
+    let out: Option<T> = .None
+    for i in 0..all.len() { if i > 0 || all.len() == 1 { out = .Some(p.value(all[i], read)?) } }
+    out
+}

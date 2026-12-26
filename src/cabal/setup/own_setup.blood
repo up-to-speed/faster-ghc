@@ -1,0 +1,304 @@
+// Packages that bring their own `Setup.hs`: compiles it and has it do the work. Port of
+// Distribution.Client.SetupWrapper, of the filters for flags in Distribution.Client.Setup and of the
+// setupHs* functions in Distribution.Client.ProjectPlanning (cabal-install 3.14.1.0,
+// BSD-3-Clause). cabal compiles the program anew before each command, which GHC finds needless
+// after the first time; here that is done once.
+namespace fhc.cabal
+
+/// A package's own `Setup`, compiled. Each step of the build is a call of it.
+pub struct OwnSetup {
+    /// An absolute path.
+    pub program: str
+    /// The version of the Cabal library in it. Older ones don't know all flags.
+    pub cabal: Version
+    /// The package's directory, in which it runs, and the one for the results.
+    pub source: str
+    pub out: str
+    /// `NAME=VALUE`
+    pub env: Vec<str>
+    pub voice: Voice
+}
+
+/// Whether only the package's own `Setup` knows how to build it.
+pub fn Package.has_own_setup(p: Package) -> bool { p.build_type() is .Custom | .Hooks }
+
+/// Has the program do one of its commands.
+pub fn OwnSetup.run(s: OwnSetup, command: str, words: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } { s.voice.run(s.command(command, words))? }
+
+/// The same for commands that run programs of the package, which may read what the user types.
+fn OwnSetup.run_terminal(s: OwnSetup, command: str, words: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    s.voice.converse(s.command(command, words))?
+}
+
+fn OwnSetup.command(s: OwnSetup, command: str, words: Vec<str>) -> std.sys.Command needs { std.sys.Fs, std.sys.Stdio } {
+    let c = std.sys.command(s.program)
+    c.args = [command.clone(), "--verbose=${s.voice.say.flags()}", "--builddir=${s.out}"]
+    c.args.append_cloned(words)
+    c.cwd = s.source.clone()
+    c.env = .Some(s.env.clone())
+    s.voice.info("${s.program} ${std.text.join(c.args, " ")}")
+    s.voice.running(c)
+    c
+}
+
+// ---- Compiling it ----
+
+/// Compiles a package's `Setup`, unless that was done for the same files. `out` is the directory for
+/// the package's results as seen from `source`.
+pub fn Workplace.own_setup(w: Workplace, at: u32, source: str, out: str, voice: Voice) -> OwnSetup needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let p = w.plan
+    let u = p.units[at.to_u64()]
+    let .Some(package) = p.package_of(u) else { fail StepFailed {} }
+    let k = p.packages[package.to_u64()]
+    let hooks = k.package.build_type() == .Hooks
+    let dir = "$out/setup"
+    let full = in_dir(source, dir)
+    std.sys.Fs.make_dir_all(full) catch { e => fail outside(io_failed(e)) }
+    if hooks { bring_hooks(source, full)? } else { bring_setup(source, full)? }
+    write_file("$full/setup.version", "mkVersion ${version_digits(k.setup_version)}\n")?
+
+    let used: Vec<Include> = []
+    let steady = true
+    for part in u.parts {
+        if part.component.is_some() { continue }
+        for l in part.libs {
+            if p.is_inplace(l) { steady = false }
+            let i = p.include(l)
+            if i.library == "" { used.push(i) }
+        }
+    }
+    // The program that calls the hooks needs Cabal, even if they themselves don't.
+    if hooks && !used.any({ i: Include => i.package == "Cabal" }) {
+        for x in p.installed { if x.package == "Cabal" && x.version == k.setup_version { used.push(Include { unit: x.unit.clone(), package: "Cabal", library: "", version: x.version.clone() }) } }
+    }
+    let macros = if k.setup == .Explicit { "$dir/setup_macros.h" } else { "" }
+    let header = if macros == "" { "" } else { macros_header([(i.package.clone(), i.version.clone()) for i in used], [], "", "", k.package.version) }
+    if macros != "" { write_if_new(in_dir(source, macros), header)? }
+    let databases = w.registration_databases()
+    if !k.inplace { databases.truncate(databases.len() - 1) }
+    let o = GhcOptions {
+        mode: .Some(.Make), level: if w.say.level == 0 { .Some(0) } else { .None }, from_cabal: true, input_files: ["$dir/setup.hs"], output_file: "$dir/setup", obj_dir: dir.clone(), hi_dir: dir.clone(),
+        clear_source_path: true, source_path: ["."], databases, hide_all_packages: true, packages: [i.unit.clone() for i in used], includes: if macros == "" { [] } else { [macros] },
+        extensions: if hooks && !used.any({ i: Include => i.package == "base" }) { ["NoImplicitPrelude"] } else { [] }, extra: ["-threaded"],
+    }
+    let c = std.sys.command(p.compiler.path)
+    c.args = o.arguments(p.compiler)
+    c.cwd = source.clone()
+
+    // What the program is made of, if it's only made of that.
+    let script = text_of("$full/setup.hs")
+    let note = if k.inplace { "${p.dist_dir(u)}/cache/fhc-setup" } else { "" }
+    let made_of = hash_text(std.text.join([p.compiler.path.clone(), std.text.join(c.args, "\n"), script.clone(), text_of("$full/SetupHooks.hs"), header], "\0"))
+    if note == "" || text_of(note) != made_of || !is_file("$full/setup") {
+        if note != "" { std.sys.Fs.remove(note) catch { _ => () } }
+        voice.compile(c)?
+        let all: Vec<str> = []
+        files_below(full, "", mut all)
+        for f in all { if extension(f) == ".hi" && f != "Main.hi" { steady = false } }
+        if script.contains("#include") || script.contains("TemplateHaskell") || hooks { steady = false }
+        if note != "" && steady { write_file(note, made_of)? }
+    }
+    let env = w.env.clone()
+    env.push("HASKELL_DIST_DIR=$out")
+    let path = w.program_path(k, u)
+    path.push(w.path.clone())
+    env.push("PATH=${std.text.join(path, ":")}")
+    OwnSetup { program: real_path("$full/setup"), cabal: k.setup_version.clone(), source: source.clone(), out: out.clone(), env, voice: voice.clone() }
+}
+
+/// Runs GHC for a `Setup`. If there is a log, only what GHC prints on stdout gets into it, and that
+/// only if there are no errors.
+fn Voice.compile(v: Voice, c: std.sys.Command) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    v.running(c)
+    if v.log == "" { return v.run(c)? }
+    let out = std.sys.Process.run_status(c) catch { e => fail outside(io_failed(e)) }
+    if !(out.status is .Code { code: 0 }) { fail outside(StepFailed { code: 7300, text: "'${c.program}' exited with an error:\n${out.stderr}" }) }
+    append_text(v.log, out.stdout)
+}
+
+/// A failure in cabal itself.
+fn outside(e: StepFailed) -> StepFailed { StepFailed { outside: true, ..e.clone() } }
+
+/// Copies a package's `Setup.hs` or `Setup.lhs` into a directory, unless the copy is newer.
+fn bring_setup(source: str, into: str) needs { std.sys.Fs } fails { StepFailed } {
+    let literate = !is_file(in_dir(source, "Setup.hs"))
+    let from = in_dir(source, if literate { "Setup.lhs" } else { "Setup.hs" })
+    if !is_file(from) { fail StepFailed { code: 7082, text: "Using 'build-type: Custom' but there is no Setup.hs or Setup.lhs script.", outside: true } }
+    let to = "$into/setup.hs"
+    if !is_newer(from, to) { return }
+    if literate { write_file(to, unlit(from, text_of(from)) catch { e => fail outside(e) })? } else { copy_with_mode(from, to)? }
+}
+
+/// Copies a package's hooks into a directory, and puts a `Setup` beside them that calls them.
+fn bring_hooks(source: str, into: str) needs { std.sys.Fs } fails { StepFailed } {
+    let from = in_dir(source, "SetupHooks.hs")
+    if !is_file(from) { fail StepFailed { code: BARE, text: "Using 'build-type: Hooks' but there is no SetupHooks.hs file.", outside: true } }
+    copy_with_mode(from, "$into/SetupHooks.hs")?
+    write_if_new("$into/setup.hs", "{-# LANGUAGE NoImplicitPrelude #-}\nimport Distribution.Simple; import SetupHooks; main = defaultMainWithSetupHooks setupHooks\n")?
+}
+
+fn copy_with_mode(from: str, to: str) needs { std.sys.Fs } fails { StepFailed } {
+    let .Some(s) = stat_of(from) else { fail outside(StepFailed { text: "$from: does not exist" }) }
+    std.sys.Fs.copy_file(from, to) catch { e => fail outside(io_failed(e)) }
+    set_mode(to, s.mode.to_u32() & 0o777) catch { e => fail outside(io_failed(e)) }
+}
+
+// ---- Its flags ----
+
+/// The flags of a command, in the order in which cabal writes them.
+struct SetupFlags { list: Vec<str> }
+
+fn SetupFlags.add(mut f: SetupFlags, flag: str) { f.list.push(flag.clone()) }
+fn SetupFlags.value(mut f: SetupFlags, name: str, value: str) { f.list.push("--$name=$value") }
+fn SetupFlags.each(mut f: SetupFlags, name: str, values: Vec<str>) { for v in values { f.value(name, v) } }
+fn SetupFlags.turn(mut f: SetupFlags, name: str, on: bool) { f.list.push(if on { "--enable-$name" } else { "--disable-$name" }) }
+
+/// What `configure` is told. The versions of Cabal that work with today's GHC only differ in a few
+/// flags; those that much older versions don't know are here all the same.
+/// `loaded` are the libraries that only an interactive session has.
+pub fn Workplace.setup_flags(w: Workplace, at: u32, s: OwnSetup, stanzas: Stanzas, loaded: Vec<u32>) -> Vec<str> needs { std.sys.Fs } {
+    let p = w.plan
+    let u = p.units[at.to_u64()]
+    let .Some(package) = p.package_of(u) else { return [] }
+    let k = p.packages[package.to_u64()]
+    let values = package_values(p.compiler, k.package.name, k.package.version, u.id)
+    let o = k.settings.options
+    let f = SetupFlags { list: ["--ghc"] }
+
+    let d = if k.inplace { user_install_dirs(w.settings.options, w.prefix, values) } else { p.store.install_dirs(u.id, p.compiler.target.os) }
+    f.value("prefix", d.prefix)
+    f.value("bindir", d.bin)
+    f.value("libdir", d.lib)
+    f.value("libsubdir", "")
+    f.value("dynlibdir", d.shared_lib)
+    f.value("libexecdir", d.libexec)
+    f.value("libexecsubdir", "")
+    f.value("datadir", d.data)
+    f.value("datasubdir", "")
+    f.value("docdir", d.doc)
+    f.value("htmldir", d.html)
+    f.value("haddockdir", d.haddock)
+    f.value("sysconfdir", d.sysconf)
+    if o.text(.ProgramPrefix) is .Some(x) { f.value("program-prefix", x) }
+    if o.text(.ProgramSuffix) is .Some(x) { f.value("program-suffix", x) }
+
+    let b = k.build
+    f.turn("library-vanilla", b.vanilla)
+    f.turn("library-profiling", b.profiled)
+    f.turn("shared", b.shared)
+    f.turn("static", b.static_)
+    f.turn("executable-dynamic", b.dynamic_exe)
+    f.turn("executable-static", b.static_exe)
+    f.turn("profiling", b.profiled_exe)
+    if s.cabal >= Version.of([3, 13]) { f.turn("profiling-shared", b.profiled_shared) }
+    f.value("profiling-detail", b.program_detail)
+    f.value("library-profiling-detail", b.library_detail)
+    match b.optimization { 0 => f.add("--disable-optimization"), 1 => f.add("--enable-optimization"), n => f.add("--enable-optimization=$n") }
+    match b.debug_info { 0 => f.add("--disable-debug-info"), 2 => f.add("--enable-debug-info"), n => f.add("--enable-debug-info=$n") }
+    f.turn("build-info", o.switch_(.BuildInfo) == .Some(true))
+    f.turn("library-for-ghci", b.ghci)
+    f.turn("split-sections", b.split_sections)
+    f.turn("split-objs", b.split_objs)
+    f.turn("executable-stripping", b.strip_exes)
+    f.turn("library-stripping", b.strip_libs)
+    f.each("configure-option", o.words(.ConfigureOptions))
+    f.value("package-db", "clear")
+    f.each("package-db", w.databases)
+    if k.inplace { f.value("package-db", w.project_database) }
+    for (name, on) in k.flags { f.value("flags", if on { name.clone() } else { "-$name" }) }
+    f.each("extra-include-dirs", o.words(.ExtraIncludeDirs))
+    f.value("ipid", u.id)
+    f.each("extra-lib-dirs", o.words(.ExtraLibDirs))
+    f.each("extra-lib-dirs-static", o.words(.ExtraLibDirsStatic))
+    f.each("extra-framework-dirs", o.words(.ExtraFrameworkDirs))
+    f.each("extra-prog-path", o.words(.ExtraProgPath))
+    for l in u.libs {
+        let i = p.include(l)
+        if !loaded.contains(l) { f.value("dependency", "${i.package}${if i.library == "" { "" } else { ":${i.library}" }}=${i.unit}") }
+    }
+    for l in u.libs {
+        let i = p.include(l)
+        // Before 3.13, Cabal wanted no version here.
+        let version = if s.cabal >= Version.of([3, 13]) { "-${i.version.text()}" } else { "" }
+        if loaded.contains(l) { f.value("promised-dependency", "${i.package}$version${if i.library == "" { "" } else { ":${i.library}" }}=${i.unit}") }
+    }
+    f.turn("tests", stanzas.tests)
+    f.turn("coverage", b.coverage)
+    f.add("--exact-configuration")
+    f.turn("benchmarks", stanzas.benchmarks)
+    f.turn("relocatable", b.relocatable)
+    if s.cabal >= Version.of([3, 11]) { f.each("coverage-for", p.covered_with(u)) }
+
+    let tools = w.tools.clone()
+    for (name, path) in k.settings.program_paths.entries() { tools.add(Tool { name: name.clone(), path: path.clone(), version: .None, first: [], last: [] }) }
+    for t in tools.all { if is_known_program(t.name) { f.value("with-${t.name}", t.path) } }
+    for t in KNOWN_PROGRAMS {
+        if t.name == "ghc" { f.add("--ghc-option=-hide-all-packages") }
+        // Asking for documentation puts this option in the place of the user's.
+        f.each("${t.name}-option", if t.name == "ghc" && k.documentation { ["-haddock"] } else { k.settings.args(t.name) })
+    }
+    f.list
+}
+
+/// The project's own packages among those a unit uses, whose tests may want to know what they ran.
+fn Plan.covered_with(p: Plan, u: Unit) -> Vec<str> {
+    let used = [i.package.clone() for i in [p.include(l) for l in u.libs]]
+    let out: Vec<str> = []
+    for at in p.sorted {
+        let .Some(n) = p.package_of(p.units[at.to_u64()]) else { continue }
+        let k = p.packages[n.to_u64()]
+        if k.local && used.contains(k.package.name) { out.push(p.units[at.to_u64()].id.clone()) }
+    }
+    out
+}
+
+/// Has the program run test suites.
+pub fn OwnSetup.test(s: OwnSetup, names: Vec<str>, o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let f = SetupFlags { list: [] }
+    f.value("log", o.text(.TestLog) ?? TEST_LOG.clone())
+    f.value("machine-log", o.text(.TestMachineLog) ?? MACHINE_LOG.clone())
+    f.value("show-details", o.text(.TestShowDetails) ?? "direct")
+    if o.switch_(.TestKeepTix) == .Some(true) { f.add("--keep-tix-files") }
+    if s.cabal >= Version.of([3, 0]) { if o.text(.TestWrapper) is .Some(x) { f.value("test-wrapper", x) } }
+    if o.switch_(.TestFailWhenNone) == .Some(true) { f.add("--fail-when-no-test-suites") }
+    f.each("test-option", o.words(.TestOptions))
+    f.list.append_cloned(names)
+    s.run_terminal("test", f.list)?
+}
+
+/// Has the program run benchmarks.
+pub fn OwnSetup.bench(s: OwnSetup, names: Vec<str>, o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let f = SetupFlags { list: [] }
+    f.each("benchmark-option", o.words(.BenchmarkOptions))
+    f.list.append_cloned(names)
+    s.run_terminal("bench", f.list)?
+}
+
+/// Has the program open an interactive session.
+pub fn OwnSetup.open_session(s: OwnSetup, words: Vec<str>, o: SessionOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let f = SetupFlags { list: [] }
+    if o.no_load { f.add("--repl-no-load") }
+    f.each("repl-options", o.flags)
+    if o.into != "" { f.value("repl-multi-file", o.into) }
+    f.list.append_cloned(words)
+    s.run_terminal("repl", f.list)?
+}
+
+// ---- What it says about a library ----
+
+/// What the program says about the package's library, for a package database. `temp` is a directory
+/// for a file that is needed for a moment.
+pub fn OwnSetup.registration(s: OwnSetup, unit: str, inplace: bool, temp: str) -> Vec<ConfField> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let dir = new_directory(temp, "package-registration-") catch { e => fail outside(io_failed(e)) }
+    let file = "${real_path(dir)}/pkgConf"
+    let words: Vec<str> = if inplace { ["--inplace"] } else { [] }
+    words.push("--gen-pkg-config=$file")
+    let done = try s.run("register", words)
+    let text = try std.sys.Fs.read(file)
+    std.sys.Fs.remove_tree(dir) catch { _ => () }
+    if done is .Err(e) { fail e.clone() }
+    let bytes = match text { .Ok(b) => b, .Err(e) => fail outside(io_failed(e)) }
+    let fields = read_conf(bytes) catch { e => fail StepFailed { code: 7038, text: "Couldn't parse the output of 'setup register --gen-pkg-config':${haskell_string("${e.row}:${e.col}: ${e.text}\n")}", outside: true } }
+    for i in 0..fields.len() { if fields[i].name == "id" { fields[i] = conf_value("id", unit) } }
+    fields
+}

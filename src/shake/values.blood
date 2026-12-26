@@ -1,0 +1,171 @@
+/// What the database keeps about a file: its time, its size and perhaps a hash of its content, each cut down to 32 bits. Port of
+/// Development.Shake.Internal.FileInfo and of `fileStoredValue` and `fileEqualValue` in Rules.File (shake 0.19.8, BSD-3-Clause).
+namespace fhc.shake
+
+/// Three numbers that say which state a file is in. 1 in place of the hash means that there is none.
+@derive(Copy, Eq)
+pub struct FileValue { pub time: u32, pub size: u32, pub hash: u32 = NO_HASH }
+
+const NO_HASH: u32 = 1
+
+/// How two states of a file compare.
+@derive(Copy, Eq)
+enum Same { Cheap, Expensive, No }
+
+/// What is known about files that nothing has touched since the program began.
+struct Files {
+    /// For each number of a file name 0 if nobody has looked, 1 if there is no such file, 2 if there is one
+    looked: Vec<u8> = []
+    values: Vec<FileValue> = []
+    /// False from the first command on: it can change any file.
+    still: bool = true
+}
+
+/// Numbers from outside keep away from 0 and 1, which mean something else.
+fn as_info(x: u32) -> u32 { if x > 0xFFFF_FFFD { x } else { x + 2 } }
+
+/// `==` of two of these numbers.
+fn same_info(a: u32, b: u32) -> bool { a == 0 || b == 0 || (a != 1 && b != 1 && a == b) }
+
+/// The time and size of a file or directory. Nothing if it isn't there.
+@overflow(wrap)
+fn stat_value(path: [u8]) -> Option<FileValue> needs { std.os.Libc } fails { std.os.Errno } {
+    let st = std.os.stat_bytes(path) catch { e => {
+        if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .None }
+        fail e
+    } }
+    let at = std.sys.stat_layout()
+    // The time in picoseconds
+    let time = st.words[at.mtime_at].cast_unsigned() * 1_000_000_000_000 + st.words[at.mtime_at + 1].cast_unsigned() * 1000
+    .Some(FileValue { time: as_info((time & 0xFFFF_FFFF).to_u32()), size: as_info((st.words[at.size_at].cast_unsigned() & 0xFFFF_FFFF).to_u32()) })
+}
+
+/// The hash of a file's content: FNV-1 with 64 bits, of which the lower half is kept. That half depends on nothing else.
+@overflow(wrap)
+fn content_hash(bytes: [u8]) -> u32 {
+    let h: u32 = 0
+    for b in bytes { h = (h * 0x1B3) ^ b.to_u32() }
+    as_info(h)
+}
+
+/// The time and size of the file with this name.
+fn Engine.file_value(mut e: Engine, name: u32) -> Option<FileValue> needs { std.os.Libc } fails { Raised } {
+    let i = name.to_u64()
+    if e.files.still {
+        if i >= e.files.looked.len() {
+            grow(mut e.files.looked, e.n.names.len() + 64, 0)
+            grow(mut e.files.values, e.n.names.len() + 64, FileValue { time: 0, size: 0 })
+        }
+        if e.files.looked[i] != 0 { return if e.files.looked[i] == 2 { .Some(e.files.values[i]) } else { .None } }
+    }
+    let v = stat_value(e.n.names.get(name)) catch { x => fail Raised { text: fhc.haskell.io_message(e.n.names.get(name), "getFileStatus", if x.code == std.os.EACCES || x.code == std.os.EPERM { .Denied } else { .Other { code: x.code } }) } }
+    if e.files.still {
+        e.files.looked[i] = if v.is_some() { 2 } else { 1 }
+        if v is .Some(x) { e.files.values[i] = x }
+    }
+    v
+}
+
+/// The hash of the file with this name.
+fn Engine.file_hash(e: Engine, name: u32) -> u32 needs { std.sys.Fs } fails { Raised } {
+    let path = e.n.names.get(name).to_vec()
+    let bytes = std.sys.Fs.read(std.text.from_utf8_lossy(path)) catch { x => fail Raised { text: fhc.haskell.io_message(path, "withFile", x.kind) } }
+    content_hash(bytes)
+}
+
+/// The state of a file with everything that is kept about it.
+fn Engine.whole_value(mut e: Engine, name: u32, change: Change) -> Option<FileValue> needs { std.sys.Fs, std.os.Libc } fails { Raised } {
+    let .Some(v) = e.file_value(name)? else { return .None }
+    if change != .Modtime { v.hash = e.file_hash(name)? }
+    .Some(v)
+}
+
+/// Whether two states of a file count as the same (`fileEqualValue`).
+fn Change.same(change: Change, old: FileValue, now: FileValue) -> Same {
+    let time = same_info(old.time, now.time)
+    let content = same_info(old.size, now.size) && same_info(old.hash, now.hash)
+    match change {
+        .Modtime => if time { .Cheap } else { .No },
+        .Digest => if content { .Cheap } else { .No },
+        .ModtimeOrDigest => if time && content { .Cheap } else { .No },
+        .ModtimeAndDigest | .ModtimeAndDigestInput => if time { .Cheap } else if content { .Expensive } else { .No },
+    }
+}
+
+/// The same for all files of a list.
+fn Change.all_same(change: Change, old: Vec<FileValue>, now: Vec<FileValue>) -> Same {
+    if old.len() != now.len() { return .No }
+    let out = Same.Cheap
+    for i in 0..old.len() {
+        match change.same(old[i], now[i]) {
+            .No => return .No,
+            .Expensive => out = .Expensive,
+            .Cheap => (),
+        }
+    }
+    out
+}
+
+/// Compares what is known about a file with how it is now. The hash of `now` is only made, and put there, if it matters.
+fn Engine.compare(e: Engine, change: Change, old: FileValue, mut now: FileValue, name: u32) -> Same needs { std.sys.Fs } fails { Raised } {
+    let time = same_info(old.time, now.time)
+    let matters = match change { .Modtime => false, .Digest => true, .ModtimeOrDigest => time, .ModtimeAndDigest | .ModtimeAndDigestInput => !time }
+    if matters && same_info(old.size, now.size) && now.hash == NO_HASH { now.hash = e.file_hash(name)? }
+    change.same(old, now)
+}
+
+/// The value as messages show it.
+fn FileValue.text(v: FileValue) -> str { "File {mod=${info_text(v.time)},size=${info_text(v.size)},digest=${info_text(v.hash)}}" }
+
+fn info_text(x: u32) -> str {
+    if x == 0 { return "EQ" }
+    if x == 1 { return "NEQ" }
+    let out = ""
+    let n = x - 2
+    let digits = "0123456789ABCDEF"
+    loop {
+        out = "${digits[(n & 15).to_u64()..(n & 15).to_u64() + 1]}$out"
+        n = n >> 4
+        if n == 0 { return "0x$out" }
+    }
+}
+
+/// Files that a worker looks at ahead of time.
+@derive(Copy)
+struct Ahead { from: u64, to: u64 }
+
+/// Looks at all files that the database knows before the first of them is needed, with several threads.
+fn Engine.look_ahead(mut e: Engine) needs { std.os.Libc, std.tasks.Tasks } {
+    let names: Vec<u32> = []
+    for node in e.nodes { if node.kind == FILE { names.push(node.name) } }
+    if names.len() < 512 { return }
+    let parts: Vec<Ahead> = []
+    let at: u64 = 0
+    while at < names.len() {
+        let to = std.num.min(at + 256, names.len())
+        parts.push(Ahead { from: at, to })
+        at = to
+    }
+    let all = e.n.names
+    let found = std.tasks.par_map_dynamic(parts, 1, { p => looked_at(all, names, p) })
+    grow(mut e.files.looked, e.n.names.len() + 64, 0)
+    grow(mut e.files.values, e.n.names.len() + 64, FileValue { time: 0, size: 0 })
+    for p in 0..parts.len() {
+        for i in 0..found[p].len() {
+            let name = names[parts[p].from + i].to_u64()
+            e.files.looked[name] = found[p][i].0
+            e.files.values[name] = found[p][i].1
+        }
+    }
+}
+
+/// What is there under some names. A file that can't be looked at is left for later.
+fn looked_at(all: fhc.lex.Names, names: Vec<u32>, p: Ahead) -> Vec<(u8, FileValue)> needs { std.os.Libc } {
+    let out: Vec<(u8, FileValue)> = Vec.with_capacity(p.to - p.from)
+    for i in p.from..p.to {
+        let none = FileValue { time: 0, size: 0 }
+        let r = try stat_value(all.get(names[i]))
+        out.push(match r { .Ok(.Some(v)) => (2u8, v), .Ok(.None) => (1u8, none), .Err(_) => (0u8, none) })
+    }
+    out
+}

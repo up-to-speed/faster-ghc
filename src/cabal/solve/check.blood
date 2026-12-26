@@ -1,0 +1,427 @@
+// What a choice has to satisfy, given the choices made before it. A check that fails leaves the
+// conflict in `s.cs` and its description in `s.refusal`; the caller undoes what was done so far.
+namespace fhc.cabal.solve
+
+fn Search.refuse(mut s: Search, move cs: Conflicts, why: Refusal) -> bool {
+    s.cs = move cs
+    s.refusal = why
+    false
+}
+
+fn Search.refuse_var(mut s: Search, v: u32, why: Refusal) -> bool { s.refuse(Conflicts.one(v, 0), why) }
+
+// ---- The user's constraints ----
+
+fn Search.in_scope(s: Search, scope: Scope, q: u32) -> bool {
+    let place = s.places[q.to_u64()]
+    let path = s.paths[place.path.to_u64()]
+    match scope {
+        .Any => true,
+        .AnySetup => path.kind == .Setup,
+        .Qualified { kind, a, b } => path.kind == kind && path.a == a && path.b == b,
+        .Target => path.kind == .Top && (path.space == 0 || path.space == place.name),
+    }
+}
+
+/// The constraints on goal `q`'s package that `choice` breaks, if any. The last one given wins.
+fn Search.check_demands(mut s: Search, m: Model, g: Goal, choice: Choice) -> bool {
+    let name = s.places[g.q.to_u64()].name
+    let .Some(ids) = m.constraints_of.get_view(name) else { return true }
+    for id in ids.view_of() {
+        let c = m.constraints[id.to_u64()]
+        if !s.in_scope(c.scope, g.q) { continue }
+        let bad = match (g.kind, c.demand) {
+            (.Package, .Version { range }) => if m.t.holds(range, m.instances[choice.instance.to_u64()].version) { Refusal.None } else { Refusal.VersionDemand { range, origin: c.origin } },
+            (.Package, .Installed) => if m.instances[choice.instance.to_u64()].unit != 0 { Refusal.None } else { Refusal.InstalledDemand { origin: c.origin } },
+            (.Package, .Source) => if m.instances[choice.instance.to_u64()].unit == 0 { Refusal.None } else { Refusal.SourceDemand { origin: c.origin } },
+            (.Flag, .Flags { set }) => {
+                let want = m.setting(set, m.flags[g.detail.to_u64()].name)
+                if want is .Some(on) && on != choice.on { Refusal.FlagDemand { origin: c.origin } } else { Refusal.None }
+            }
+            (.Stanza, .Stanzas { bits }) => if !choice.on && (bits.to_u32() >> g.detail) & 1 != 0 { Refusal.FlagDemand { origin: c.origin } } else { Refusal.None },
+            _ => Refusal.None,
+        }
+        if bad != .None { return s.refuse_var(g.var_, bad) }
+    }
+    true
+}
+
+fn Model.setting(m: Model, set: List, flag: u32) -> Option<bool> {
+    for i in set.from..set.from + set.len {
+        let x = m.settings[i.to_u64()]
+        if x.flag == flag { return .Some(x.on) }
+    }
+    .None
+}
+
+/// A manual flag keeps its default unless some constraint on the package, whatever its scope,
+/// asks for the other value.
+fn Search.check_manual(mut s: Search, m: Model, g: Goal, choice: Choice) -> bool {
+    let f = m.flags[g.detail.to_u64()]
+    if !f.manual || choice.on == f.default_ { return true }
+    let name = s.places[g.q.to_u64()].name
+    if m.constraints_of.get_view(name) is .Some(ids) {
+        for id in ids.view_of() {
+            let .Flags { set } = m.constraints[id.to_u64()].demand else { continue }
+            for i in set.from..set.from + set.len {
+                let x = m.settings[i.to_u64()]
+                if x.flag == f.name && x.on == choice.on { return true }
+            }
+        }
+    }
+    s.refuse_var(g.var_, .ManualFlag)
+}
+
+// ---- Dependencies that become active ----
+
+/// The dependencies in `list` that apply under the flags and stanzas decided so far.
+fn Search.active(mut s: Search, m: Model, q: u32, list: List, mut out: Vec<u32>) {
+    for i in list.from..list.from + list.len {
+        let d = m.deps[i.to_u64()]
+        match d.kind {
+            .Flag => {
+                let v = s.flag_var(q, d.name)
+                match s.values[v.to_u64()] {
+                    0 => {}
+                    1 => s.active(m, q, d.off, mut out),
+                    _ => s.active(m, q, d.on, mut out),
+                }
+            }
+            .Stanza => {
+                let v = s.stanza_var(q, d.name)
+                if s.values[v.to_u64()] == 2 { s.active(m, q, d.on, mut out) }
+            }
+            _ => out.push(i),
+        }
+    }
+}
+
+/// The dependencies in `list` that apply because variable `v` has just been decided.
+fn Search.newly_active(mut s: Search, m: Model, q: u32, list: List, v: u32, on: bool, mut out: Vec<u32>) {
+    for i in list.from..list.from + list.len {
+        let d = m.deps[i.to_u64()]
+        let mine = match d.kind {
+            .Flag => s.flag_var(q, d.name),
+            .Stanza => s.stanza_var(q, d.name),
+            _ => { continue }
+        }
+        if mine == v {
+            s.active(m, q, if on { d.on } else { d.off }, mut out)
+        } else {
+            match s.values[mine.to_u64()] {
+                0 => {}
+                1 => s.newly_active(m, q, d.off, v, on, mut out),
+                _ => s.newly_active(m, q, d.on, v, on, mut out),
+            }
+        }
+    }
+}
+
+/// Adds the requirements of dependencies `new` of goal `q`.
+fn Search.require(mut s: Search, mut m: Model, q: u32, new: Vec<u32>) -> bool {
+    for i in new {
+        let d = m.deps[i.to_u64()]
+        let why = Why { q, reason: d.reason }
+        match d.kind {
+            .Extension => if !m.extensions.is_empty() && !m.extensions.contains(d.name) {
+                return s.refuse(s.causes(m, why), .Extension { name: d.name })
+            }
+            .Language => if !m.languages.is_empty() && !m.languages.contains(d.name) {
+                return s.refuse(s.causes(m, why), .Language { name: d.name })
+            }
+            .PkgConfig => {
+                m.pkg_config_asked = true
+                if !m.has_pkg_config { return s.refuse(s.causes(m, why), .NoPkgConfig { name: d.name, range: d.range }) }
+                if !m.pkg_config_has(d.name, d.range) { return s.refuse(s.causes(m, why), .PkgConfig { name: d.name, range: d.range }) }
+            }
+            .Package => {
+                let to = s.target(m, q, d)
+                if !s.ask(mut m, to, d.part, why, d.range, d.exact) { return false }
+            }
+            .Flag | .Stanza => {}
+        }
+    }
+    true
+}
+
+/// Asks for a range or for one exact instance of the package at `q`.
+fn Search.ask(mut s: Search, mut m: Model, q: u32, part: u32, why: Why, range: u32, exact: u32) -> bool {
+    let p = s.places[q.to_u64()]
+    let new = Clash { why, q, part, exact, range }
+    if p.fixed != 0 {
+        let old = Clash { why: p.fixed_why, q, part: p.fixed_part, exact: p.fixed, range: 0 }
+        if exact != 0 {
+            if exact == p.fixed { return true }
+            let cs = s.causes(m, p.fixed_why)
+            let more = s.causes(m, why)
+            cs.add(more)
+            return s.refuse(move cs, .Clashing { a: old, b: new })
+        }
+        let v = m.instances[p.fixed.to_u64()].version
+        if m.t.holds(range, v) { return true }
+        let cs = s.version_conflict(mut m, q, v, p.fixed_why, range, why)
+        return s.refuse(move cs, .Clashing { a: old, b: new })
+    }
+    if exact != 0 {
+        let v = m.instances[exact.to_u64()].version
+        let at = p.first
+        while at != 0 {
+            let a = s.asks[at.to_u64()]
+            if !m.t.holds(a.range, v) {
+                let cs = s.version_conflict(mut m, q, v, why, a.range, a.why)
+                let old = Clash { why: a.why, q, part: a.part, exact: 0, range: a.range }
+                return s.refuse(move cs, .Clashing { a: old, b: new })
+            }
+            at = a.next
+        }
+        s.save(q)
+        s.places[q.to_u64()].fixed = exact
+        s.places[q.to_u64()].fixed_part = part
+        s.places[q.to_u64()].fixed_why = why
+        return true
+    }
+    s.save(q)
+    let id = s.asks.len().to_u32()
+    s.asks.push(Ask { range, part, why, next: 0 })
+    if p.last == 0 {
+        s.places[q.to_u64()].first = id
+    } else {
+        s.trail.push(.AskNext { at: p.last })
+        s.asks[p.last.to_u64()].next = id
+    }
+    s.places[q.to_u64()].last = id
+    true
+}
+
+/// The conflict between a chosen version and a range that leaves it out. If neither hangs on a
+/// flag or stanza, it says exactly what went wrong, so that similar versions can be skipped.
+fn Search.version_conflict(mut s: Search, mut m: Model, q: u32, version: u32, chooser: Why, range: u32, asker: Why) -> Conflicts {
+    if chooser.q == q && chooser.reason == 0 && asker.reason == 0 {
+        let text = m.t.range_text(range)
+        let out_of = s.blame(.ExcludedBy { q: asker.q, text, range })
+        let leaves_out = s.blame(.Excludes { q, version })
+        let cs = Conflicts.one(s.places[q.to_u64()].var_, out_of)
+        cs.put(s.places[asker.q.to_u64()].var_, leaves_out)
+        return cs
+    }
+    let cs = s.causes(m, asker)
+    let more = s.causes(m, chooser)
+    cs.add(more)
+    cs
+}
+
+// ---- Parts of packages ----
+
+fn Model.part_info(m: Model, instance: u32, part: u32) -> Option<PartInfo> {
+    let list = m.infos[m.instances[instance.to_u64()].info.to_u64()].parts
+    for i in list.from..list.from + list.len {
+        if m.parts[i.to_u64()].part == part { return .Some(m.parts[i.to_u64()]) }
+    }
+    .None
+}
+
+/// Notes the parts that dependencies `new` of `q` use, checking those of packages already chosen.
+fn Search.use_parts(mut s: Search, m: Model, q: u32, new: Vec<u32>) -> bool {
+    for i in new {
+        let d = m.deps[i.to_u64()]
+        if d.kind != .Package { continue }
+        let why = Why { q, reason: d.reason }
+        let to = s.target(m, q, d)
+        let p = s.places[to.to_u64()]
+        if p.chosen != 0 {
+            let bad = match m.part_info(p.chosen, d.part) {
+                .None => Refusal.NeedsMissingPart { q: to, part: d.part },
+                .Some(x) => if !x.visible && to != q { Refusal.NeedsPrivatePart { q: to, part: d.part } } else if !x.buildable { Refusal.NeedsUnbuildablePart { q: to, part: d.part } } else { Refusal.None },
+            }
+            if bad != .None {
+                let cs = s.causes(m, why)
+                cs.put_plain(p.var_)
+                return s.refuse(move cs, bad)
+            }
+        }
+        s.note_use(to, d.part, why)
+    }
+    true
+}
+
+fn Search.note_use(mut s: Search, q: u32, part: u32, why: Why) {
+    let first = s.places[q.to_u64()].used
+    let at = first
+    while at != 0 {
+        let u = s.uses[at.to_u64()]
+        if u.part == part {
+            if u.why != why {
+                s.trail.push(.UseWhy { at, old: u.why })
+                s.uses[at.to_u64()].why = why
+            }
+            return
+        }
+        at = u.next
+    }
+    s.save(q)
+    s.places[q.to_u64()].used = s.uses.len().to_u32()
+    s.uses.push(Use { part, why, next: first })
+}
+
+/// Checks that `instance` has every part that has been asked of `q`: first that they exist, then
+/// that they can be used, each time in cabal's order of parts.
+fn Search.check_parts(mut s: Search, m: Model, q: u32, instance: u32) -> bool {
+    let worst = 0u32
+    let refusal = Refusal.None
+    let absent = false
+    let at = s.places[q.to_u64()].used
+    while at != 0 {
+        let u = s.uses[at.to_u64()]
+        let info = m.part_info(instance, u.part)
+        let bad = match info {
+            .None => Refusal.LacksPart { part: u.part, why: u.why },
+            .Some(x) => if !x.visible { Refusal.PrivatePart { part: u.part, why: u.why } } else if !x.buildable { Refusal.UnbuildablePart { part: u.part, why: u.why } } else { Refusal.None },
+        }
+        if bad != .None {
+            let first = refusal == .None || info.is_none() && !absent || info.is_none() == absent && m.t.compare_parts(u.part, s.uses[worst.to_u64()].part) == .Less
+            if first {
+                worst = at
+                refusal = bad
+                absent = info.is_none()
+            }
+        }
+        at = u.next
+    }
+    if refusal == .None { return true }
+    let cs = s.causes(m, s.uses[worst.to_u64()].why)
+    cs.put_plain(s.places[q.to_u64()].var_)
+    s.refuse(move cs, refusal)
+}
+
+// ---- Goals ----
+
+/// Adds the goals that the dependencies in `list` of goal `q` give rise to. Later ones come first
+/// in the list of open goals.
+fn Search.open_goals(mut s: Search, m: Model, q: u32, list: List) {
+    for i in list.from..list.from + list.len {
+        let d = m.deps[i.to_u64()]
+        match d.kind {
+            .Flag => {
+                let v = s.flag_var(q, d.name)
+                let weak = m.flags[d.decl.to_u64()].weak || d.on.len == 0 && d.off.len == 0
+                s.push_goal(Goal { kind: .Flag, q, var_: v, detail: d.decl, on: d.on, off: d.off, why: Why { q }, weak, prev: 0, next: 0 })
+            }
+            .Stanza => {
+                let v = s.stanza_var(q, d.name)
+                let weak = d.on.len == 0 || m.likes_stanza(s.places[q.to_u64()].name, d.name)
+                s.push_goal(Goal { kind: .Stanza, q, var_: v, detail: d.name, on: d.on, off: List {}, why: Why { q }, weak, prev: 0, next: 0 })
+            }
+            .Package => {
+                let to = s.target(m, q, d)
+                if to == q {
+                    // Only a package's own Setup can make it depend on itself.
+                    if d.component == .Setup { s.add_user(to, .Setup, q) }
+                } else if s.places[to.to_u64()].wanted {
+                    s.add_user(to, d.component, q)
+                } else {
+                    s.want(to, d.component, Why { q, reason: d.reason })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Model.likes_stanza(m: Model, name: u32, stanza: u32) -> bool {
+    if m.preferences.get_view(name) is .Some(p) { (p.stanzas.to_u32() >> stanza) & 1 != 0 } else { false }
+}
+
+fn Search.add_user(mut s: Search, to: u32, component: Component, q: u32) {
+    let at = s.places[to.to_u64()].users
+    while at != 0 {
+        let u = s.users[at.to_u64()]
+        if u.q == q && u.component == component { return }
+        at = u.next
+    }
+    s.push_user(to, component, q)
+}
+
+fn Search.push_user(mut s: Search, to: u32, component: Component, q: u32) {
+    s.save(to)
+    let next = s.places[to.to_u64()].users
+    s.places[to.to_u64()].users = s.users.len().to_u32()
+    s.users.push(User { component, q, next })
+}
+
+/// Makes the package at `q` a goal.
+fn Search.want(mut s: Search, q: u32, component: Component, why: Why) {
+    s.push_user(q, component, why.q)
+    s.places[q.to_u64()].wanted = true
+    let v = s.places[q.to_u64()].var_
+    s.push_goal(Goal { kind: .Package, q, var_: v, detail: 0, on: List {}, off: List {}, why, weak: false, prev: 0, next: 0 })
+}
+
+// ---- Cycles ----
+
+/// Whether `q` depends on itself, now that its latest choice is made.
+fn Search.check_cycle(mut s: Search, t: Tables, q: u32) -> bool {
+    s.round += 1
+    let round = s.round
+    let todo: Vec<u32> = [q]
+    let found = false
+    while todo.try_pop() is .Some(x) {
+        let at = s.places[x.to_u64()].users
+        while at != 0 {
+            let u = s.users[at.to_u64()]
+            if u.q == q {
+                found = true
+                break
+            }
+            if s.seen[u.q.to_u64()] != round {
+                s.seen[u.q.to_u64()] = round
+                todo.push(u.q)
+            }
+            at = u.next
+        }
+        if found { break }
+    }
+    if !found { return true }
+    let cs = Conflicts.none()
+    for x in s.one_cycle(t, q) { cs.put(s.places[x.to_u64()].var_, 0) }
+    s.refuse(move cs, .Cycle)
+}
+
+/// The goals on the cycle through `q` that cabal reports: from each goal it goes on to the first
+/// of its users that lies on a cycle too.
+fn Search.one_cycle(s: Search, t: Tables, q: u32) -> Vec<u32> {
+    let path: Vec<u32> = [q]
+    let now = q
+    loop {
+        let next = 0u32
+        let at = s.places[now.to_u64()].users
+        while at != 0 {
+            let u = s.users[at.to_u64()]
+            if s.reaches(u.q, q) {
+                next = u.q
+                break
+            }
+            at = u.next
+        }
+        if next == 0 || next == q { return path }
+        if path.contains(next) { return path }
+        path.push(next)
+        now = next
+    }
+}
+
+/// Whether `from` is `to` or is needed by it, however indirectly.
+fn Search.reaches(s: Search, from: u32, to: u32) -> bool {
+    let seen: Vec<bool> = Vec.filled(s.places.len(), false)
+    let todo: Vec<u32> = [from]
+    while todo.try_pop() is .Some(x) {
+        if x == to { return true }
+        if seen[x.to_u64()] { continue }
+        seen[x.to_u64()] = true
+        let at = s.places[x.to_u64()].users
+        while at != 0 {
+            todo.push(s.users[at.to_u64()].q)
+            at = s.users[at.to_u64()].next
+        }
+    }
+    false
+}

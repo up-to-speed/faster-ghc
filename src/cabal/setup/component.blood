@@ -1,0 +1,345 @@
+// One component's build: everything its steps need to know, where its files go, and how programs
+// are run for it. Follows Distribution.Types.LocalBuildInfo, Distribution.Simple.BuildPaths and
+// Distribution.Simple.Program.Run (Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// A library a component uses.
+@derive(std.Eq)
+pub struct Include {
+    pub unit: str
+    pub package: str
+    /// Empty for the package's main library.
+    pub library: str
+    pub version: Version
+    /// The modules a mixin brings in, each with the name it gets. All modules if there is no mixin.
+    pub renaming: Option<Vec<(str, str)>> = .None
+}
+
+/// The unit as an argument for GHC: `UNIT (A as B, C)`.
+pub fn Include.argument(i: Include) -> str {
+    let .Some(names) = i.renaming else { return i.unit.clone() }
+    "${i.unit} (${std.text.join([if old == new { old.clone() } else { "$old as $new" } for (old, new) in names], ", ")})"
+}
+
+/// A module that a library offers, and the unit and module that stand behind it.
+@derive(std.Eq)
+pub struct Export { pub name: str, pub unit: str, pub original: str }
+
+/// In which form objects are made: for static or for dynamic linking, with or without profiling.
+@derive(Copy, std.Eq, std.Show)
+pub enum Way { Static, Dynamic, Profiled, ProfiledDynamic }
+
+/// What the endings of object and interface files start with.
+pub fn Way.prefix(w: Way) -> str { match w { .Static => "", .Dynamic => "dyn_", .Profiled => "p_", .ProfiledDynamic => "p_dyn_" } }
+
+/// A step of a build failed. What there is to say about it has been printed, unless it's in `text`.
+pub struct StepFailed {
+    pub text: str = ""
+    pub code: u64 = 0
+    pub status: i32 = 1
+    /// It failed in cabal itself, not in what cabal has a `Setup` do. Then the text belongs to the
+    /// message about the failed unit.
+    pub outside: bool = false
+}
+
+pub struct ComponentBuild {
+    pub package: Package
+    /// With the directories the settings add and what pkg-config says.
+    pub component: Component
+    pub unit: str
+    /// The package's directory. Programs run in it.
+    pub source: str
+    /// The directory for all that is made: an absolute path, or one in `source`.
+    pub out: str
+    pub options: BuildOptions
+    pub compiler: Compiler
+    pub tools: Tools
+    pub databases: Vec<str>
+    /// The libraries it uses, in the order in which GHC gets them.
+    pub includes: Vec<Include>
+    /// What a library offers, by name.
+    pub exports: Vec<Export>
+    pub dirs: InstallDirs
+    /// Where the shared libraries of everything it depends on are.
+    pub library_dirs: Vec<str>
+    /// Directories of programs of the same package that its build needs.
+    pub tool_dirs: Vec<str>
+    /// `NAME=VALUE`, for the programs.
+    pub env: Vec<str>
+    /// The directory that cabal itself works in while it builds the component. Empty for the one it
+    /// was started in.
+    pub here: str
+    pub voice: Voice
+    /// How many modules GHC may compile at once: 0 for as many as there are processors.
+    pub jobs: Option<u64>
+    pub semaphore: str
+    /// Whether the component is part of a package that is built as a whole.
+    pub whole: bool
+    /// Whether it's built for an interactive session with another component.
+    pub for_session: bool = false
+}
+
+// ---- Places ----
+
+/// The directory with a component's results.
+pub fn ComponentBuild.dir(b: ComponentBuild) -> str { if b.component.kind == .Library { "${b.out}/build" } else { "${b.out}/build/${b.component.name}" } }
+
+pub fn ComponentBuild.is_library(b: ComponentBuild) -> bool { b.component.kind == .Library || b.component.kind == .SubLibrary }
+
+/// The directory for objects and interfaces.
+pub fn ComponentBuild.object_dir(b: ComponentBuild) -> str { if b.is_library() { b.dir() } else { "${b.dir()}/${b.component.name}-tmp" } }
+
+/// The directories for generated modules: the component's and the package's.
+pub fn ComponentBuild.autogen_dir(b: ComponentBuild) -> str { "${b.dir()}/autogen" }
+pub fn ComponentBuild.global_autogen_dir(b: ComponentBuild) -> str { "${b.out}/build/global-autogen" }
+
+/// The database for the package's own libraries while it is being built.
+pub fn ComponentBuild.internal_database(b: ComponentBuild) -> str { "${b.out}/package.conf.inplace" }
+
+/// A path in the package's directory as one that can be opened.
+pub fn ComponentBuild.at(b: ComponentBuild, path: str) -> str { in_dir(b.source, path) }
+
+/// The words of one of the component's fields.
+pub fn ComponentBuild.items(b: ComponentBuild, item: Item) -> Vec<str> { b.component.build.of(item).to_vec() }
+
+/// The modules of a library or foreign library: exposed, hidden and signatures.
+pub fn ComponentBuild.modules(b: ComponentBuild) -> Vec<str> {
+    let out = b.component.exposed_modules.clone()
+    out.append_move(b.items(.OtherModules))
+    out.append_cloned(b.component.signatures)
+    drop_repeats(mut out)
+    out
+}
+
+/// `Data/Map` for `Data.Map`
+pub fn module_path(name: str) -> str { name.replace(".", "/") }
+
+/// The ways in which a library is built, in cabal's order.
+pub fn ComponentBuild.library_ways(b: ComponentBuild) -> Vec<Way> {
+    let o = b.options
+    let out: Vec<Way> = []
+    if o.profiled_shared { out.push(.ProfiledDynamic) }
+    if o.profiled { out.push(.Profiled) }
+    if o.shared { out.push(.Dynamic) }
+    if o.vanilla || o.static_ { out.push(.Static) }
+    out
+}
+
+/// The way of a program, test or benchmark.
+pub fn ComponentBuild.program_way(b: ComponentBuild) -> Way {
+    let o = b.options
+    if o.dynamic_exe { if o.profiled_exe { .ProfiledDynamic } else { .Dynamic } } else if o.profiled_exe { .Profiled } else { .Static }
+}
+
+/// The way of a foreign library.
+pub fn ComponentBuild.foreign_way(b: ComponentBuild) -> Way {
+    let dynamic = b.component.foreign_type == .Shared && !b.component.standalone
+    let o = b.options
+    if dynamic { if o.profiled_exe { .ProfiledDynamic } else { .Dynamic } } else if o.profiled_exe { .Profiled } else { .Static }
+}
+
+/// All the ways this component is built in.
+pub fn ComponentBuild.ways(b: ComponentBuild) -> Vec<Way> {
+    match b.component.kind { .Library | .SubLibrary => b.library_ways(), .ForeignLibrary => [b.foreign_way()], _ => [b.program_way()] }
+}
+
+/// The way GHC itself is built in, which is the way of modules it runs while compiling.
+pub fn Compiler.way(c: Compiler) -> Way {
+    match c.own_way() { "dyn" => .Dynamic, "p" => .Profiled, "p_dyn" => .ProfiledDynamic, _ => .Static }
+}
+
+// ---- Names of libraries ----
+
+/// The file of a unit's library in a way. macOS calls shared libraries `.dylib`.
+pub fn Compiler.library_file(c: Compiler, unit: str, way: Way) -> str {
+    let ending = if c.target.os == "osx" { "dylib" } else { "so" }
+    match way {
+        .Static => "libHS$unit.a", .Profiled => "libHS${unit}_p.a", .Dynamic => "libHS$unit-ghc${c.version.text()}.$ending",
+        .ProfiledDynamic => "libHS${unit}_p-ghc${c.version.text()}.$ending",
+    }
+}
+
+// ---- Talking ----
+
+/// Where a build says things: to the terminal, or to a file.
+pub struct Voice { pub say: Say, pub log: str = "" }
+
+fn Voice.put(v: Voice, text: str, aloud: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if v.log != "" { append_text(v.log, text) } else if aloud { std.sys.Stdio.write_err_bytes(text) catch { _ => () } } else { v.say.put(text) }
+}
+
+/// Adds text to the end of a file.
+pub fn append_text(path: str, text: str) needs { std.sys.Fs } {
+    let f = std.sys.Fs.open(path, .Append) catch { _ => return }
+    std.sys.Fs.write_all(f, text) catch { _ => () }
+    std.sys.Fs.close(move f) catch { _ => () }
+}
+
+/// Writes a text file, in place of an old one.
+pub fn write_file(path: str, text: str) needs { std.sys.Fs } fails { StepFailed } { std.sys.Fs.write_atomic(path, text) catch { e => fail StepFailed { text: "${e}" } } }
+
+pub fn Voice.notice(v: Voice, text: str) needs { std.sys.Fs, std.sys.Stdio } { if v.say.level >= 1 { v.put(v.say.shaped(text), false) } }
+/// The same as `notice` without breaking lines.
+pub fn Voice.plain(v: Voice, text: str) needs { std.sys.Fs, std.sys.Stdio } { if v.say.level >= 1 { v.put(with_newline(text), false) } }
+pub fn Voice.info(v: Voice, text: str) needs { std.sys.Fs, std.sys.Stdio } { if v.say.level >= 2 { v.put(v.say.shaped(text), false) } }
+pub fn Voice.warn(v: Voice, text: str) needs { std.sys.Fs, std.sys.Stdio } { if v.say.level >= 1 && !v.say.nowarn { v.put(v.say.shaped("Warning: $text"), true) } }
+
+/// Says which program is run, as one would type it.
+pub fn Voice.running(v: Voice, c: std.sys.Command) needs { std.sys.Fs, std.sys.Stdio } {
+    if v.say.level < 2 { return }
+    let words: Vec<str> = [shell_word(c.program)]
+    for a in c.args { words.push(shell_word(a)) }
+    v.put("Running: ${std.text.join(words, " ")}\n", false)
+}
+
+/// A word for a shell, in quotes if it needs them (System.Process's `showCommandForUser`).
+pub fn shell_word(word: str) -> str {
+    let plain = word != ""
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !is_alnum(c.to_u32()) && c < 128 && c != '-' && c != '_' && c != '.' && c != ',' && c != '/' { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// `library 'x'`, `executable 'x'` and so on, as messages name components.
+pub fn component_title(kind: Kind, name: str) -> str {
+    match kind {
+        .Library => "library", .SubLibrary => "library '$name'", .ForeignLibrary => "foreign library '$name'", .Executable => "executable '$name'",
+        .Test => "test suite '$name'", .Benchmark => "benchmark '$name'",
+    }
+}
+
+/// `Building library for foo-1.0...`
+pub fn ComponentBuild.announce(b: ComponentBuild, doing: str) needs { std.sys.Fs, std.sys.Stdio } {
+    b.voice.notice("$doing ${component_title(b.component.kind, b.component.name)} for ${b.package.id()}...")
+}
+
+// ---- Running programs ----
+
+/// Runs a program in the package's directory and waits for it.
+pub fn ComponentBuild.run(b: ComponentBuild, tool: Tool, args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    b.voice.run(b.command(tool, args))?
+}
+
+/// Runs a program whose messages are the build's own, and waits for it.
+pub fn Voice.run(v: Voice, c: std.sys.Command) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let c = c.clone()
+    c.stdout = v.outlet()
+    c.stderr = v.outlet()
+    let _ = v.finish(c)?
+}
+
+/// Runs ghc-pkg, in this program if it is GHC's own.
+fn Voice.run_ghc_pkg(v: Voice, c: std.sys.Command) needs { Programs } fails { StepFailed } {
+    let memory = fhc.ghc_pkg.Memory {}
+    let .Some(answer) = ghc_pkg_inside(c, [], "", mut memory) else { return v.run(c)? }
+    v.pass_on(answer)
+    if answer.code != 0 { fail v.ended_with(c, answer.code.to_u32()) }
+}
+
+/// Prints what a program said that ran inside this one.
+fn Voice.pass_on(v: Voice, answer: fhc.ghc_pkg.Answer) needs { std.sys.Fs, std.sys.Stdio } {
+    for s in answer.said {
+        match s {
+            .Out { text } => if v.log != "" { append_text(v.log, text) } else { std.sys.Stdio.write_out(text) catch { _ => () } },
+            .Err { text } => if v.log != "" { append_text(v.log, text) } else { std.sys.Stdio.write_err_bytes(text) catch { _ => () } },
+        }
+    }
+}
+
+/// Where programs print.
+fn Voice.outlet(v: Voice) -> std.sys.Stream { if v.log == "" { .Inherit } else { .File { path: v.log.clone(), append: true } } }
+
+/// Runs a program and gives what it prints on stdout.
+pub fn ComponentBuild.ask(b: ComponentBuild, tool: Tool, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let c = b.command(tool, args)
+    c.stderr = b.voice.outlet()
+    b.voice.finish(c)?
+}
+
+/// Runs a program that reads a text. What it prints is only shown if it fails.
+pub fn feed(c: std.sys.Command, text: str) needs { std.sys.Process } fails { StepFailed } {
+    let out = tell_and_end(c, text)?
+    if out.status is .Code { code: 0 } { return }
+    fail exited_badly(c, out.stderr)
+}
+
+/// A program failed, and `errors` is what it said on standard error.
+fn exited_badly(c: std.sys.Command, errors: str) -> StepFailed { StepFailed { code: 8012, text: "'${c.program}' exited with an error:\n$errors" } }
+
+/// Runs a program that reads a text, and gives what it prints, however it ends.
+pub fn tell(c: std.sys.Command, text: str) -> str needs { std.sys.Process } fails { StepFailed } { tell_and_end(c, text)?.stdout }
+
+fn tell_and_end(c: std.sys.Command, text: str) -> std.sys.Output needs { std.sys.Process } fails { StepFailed } {
+    let merged = c.stderr is .MergeStdout
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: if merged { .MergeStdout } else { .Capture }, own_group: false, reset_sigpipe: true }) catch { e => fail not_started(c, e) }
+    // A program that stops reading early says why itself.
+    child.write_all(std.bytes.of_str(text)) catch { _ => () }
+    child.close_stdin()
+    child.close() catch { e => fail StepFailed { text: "${c.program}: ${e}" } }
+}
+
+/// A command that is run now, which `-v2` tells.
+fn ComponentBuild.command(b: ComponentBuild, tool: Tool, args: Vec<str>) -> std.sys.Command needs { std.sys.Fs, std.sys.Stdio } {
+    let c = b.command_for(tool, args)
+    b.voice.running(c)
+    c
+}
+
+fn ComponentBuild.command_for(b: ComponentBuild, tool: Tool, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(tool.path)
+    c.args = tool.first.clone()
+    c.args.append_cloned(args)
+    c.args.append_cloned(tool.last)
+    c.cwd = b.source.clone()
+    let env = b.env.clone()
+    if tool.search_path is .Some(path) { set_variable(mut env, "PATH", path) }
+    c.env = .Some(env)
+    c
+}
+
+/// A program couldn't be started.
+fn not_started(c: std.sys.Command, e: std.sys.IoError) -> StepFailed {
+    let start = if c.cwd == "" { "posix_spawnp" } else { "execve" }
+    StepFailed { code: BARE, text: std.text.from_utf8_lossy(fhc.haskell.io_message(std.bytes.of_str(c.program), "createProcess: $start", e.kind)) }
+}
+
+/// Waits for a program, and gives what it prints if nobody else gets that.
+fn Voice.finish(v: Voice, c: std.sys.Command) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let out = std.sys.Process.run_status(c) catch { e => fail not_started(c, e) }
+    match out.status {
+        .Code { code: 0 } => out.stdout.clone(),
+        .Code { code } => fail v.ended_with(c, code.to_u32()),
+        .Signal { number } => {
+            v.info("${c.program} returned ExitFailure -$number")
+            fail StepFailed { status: 0 - number.to_i32() }
+        }
+        _ => fail StepFailed {},
+    }
+}
+
+/// A program ended with a status that means that something is wrong.
+fn Voice.ended_with(v: Voice, c: std.sys.Command, code: u32) -> StepFailed needs { std.sys.Fs, std.sys.Stdio } {
+    v.info("${c.program} returned ExitFailure $code")
+    StepFailed { status: code.to_i32() }
+}
+
+/// A program the build can't do without.
+pub fn ComponentBuild.tool(b: ComponentBuild, name: str) -> Tool fails { StepFailed } {
+    let .Some(t) = b.tools.get(name) else { fail StepFailed { code: 6666, text: "The program '$name' is required but it could not be found." } }
+    t
+}
+
+/// Runs GHC.
+pub fn ComponentBuild.ghc(b: ComponentBuild, o: GhcOptions) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    b.with_path(o.extra_path).run(b.tool("ghc")?, o.arguments(b.compiler))?
+}
+
+/// The same build with more directories at the start of the search path.
+fn ComponentBuild.with_path(b: ComponentBuild, dirs: Vec<str>) -> ComponentBuild {
+    let out = b.clone()
+    if dirs.is_empty() { return out }
+    out.env = [if e.starts_with("PATH=") { "PATH=${std.text.join(dirs, ":")}:${e[5..e.len()]}" } else { e.clone() } for e in out.env]
+    out
+}

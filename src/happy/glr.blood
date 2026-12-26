@@ -1,0 +1,479 @@
+/// A parser that gives all readings of an ambiguous text (option `-l`). It is made of two modules:
+/// one with the tables and the user's code, and one with the parser.
+///
+/// Ported from ProduceGLRCode.lhs (Happy.Backend.GLR.ProduceCode since 2.0).
+namespace fhc.happy
+
+/// How such a parser gets at values.
+@derive(Copy)
+struct GlrStyle {
+    /// Compute the values of all readings (-k), and not only hand out the code of each branch
+    tree: bool
+    /// Keep only those children of a branch that its code uses (-f)
+    filter: bool
+}
+
+/// The user's module: its name, and the code before the grammar without the module's declaration.
+struct GlrModule { name: Vec<u8>, header: Vec<u8> }
+
+/// Finds the user's module. If it isn't declared, its name is the last part of `base`, which is
+/// the path of the parser without its ending.
+fn Job.glr_module(job: Job, base: [u8]) -> GlrModule {
+    let header: Vec<u8> = []
+    push_header(mut header, job.g, job.style)
+    let .Some(at) = word_in(header, 0, "module") else {
+        let from = base.len()
+        while from > 0 && base[from - 1] != '/' && base[from - 1] != '\\' { from -= 1 }
+        return GlrModule { name: base[from..base.len()].to_vec(), header }
+    }
+    let from = at + 6 + fhc.haskell.char_at(header, at + 6).len
+    while from < header.len() && !in_module_name(header, from) { from += fhc.haskell.char_at(header, from).len }
+    let to = from
+    while to < header.len() && in_module_name(header, to) { to += fhc.haskell.char_at(header, to).len }
+    let rest = header[0..at].to_vec()
+    rest.push_byte('\n')
+    if word_in(header, at + 6, "where") is .Some(end) {
+        rest.push_bytes(header[end + 5..header.len()])
+        rest.push_byte('\n')
+    }
+    GlrModule { name: header[from..to].to_vec(), header: rest }
+}
+
+/// Where the keyword `word` is in `text`, from `from` on. Something must follow it.
+priv fn word_in(text: [u8], from: u64, word: str) -> Option<u64> {
+    let at = from
+    while at + word.len() < text.len() {
+        let end = at + word.len()
+        if std.bytes.eq(text[at..end], word) && !in_word(text, end) && (at == 0 || !is_quote(text[at - 1]) && !is_alpha_num_before(text, at)) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_quote(b: u8) -> bool { b == '_' || b == '\'' }
+priv fn in_word(text: [u8], at: u64) -> bool { is_quote(text[at]) || is_alpha_num_at(text, at) }
+priv fn in_module_name(text: [u8], at: u64) -> bool { text[at] == '.' || in_word(text, at) }
+
+/// How many lines end in `text`.
+priv fn newlines(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b == '\n' { n += 1 } }
+    n
+}
+
+/// Writes the options for GHC of both modules.
+priv fn Job.push_glr_options(job: Job, mut out: Vec<u8>) {
+    if job.g.version < .V2_0_2 { out.push_str("{-# OPTIONS ${if job.style.ghc { old_options(job.style) } else { "" }} #-}\n") } else {
+        for e in extensions(job.g.version) { out.push_str("{-# LANGUAGE $e #-}\n\n") }
+    }
+}
+
+// ---- The code of productions ----
+
+/// A constructor of the type `GSem`. It stands for productions whose code uses values of the same
+/// types in the same places and gives the same type.
+struct Shape {
+    name: str
+    /// The places of the values, counted from 1
+    places: Vec<i64>
+    /// Their types, which only count if values are computed
+    args: Vec<Vec<u8>>
+    result: Vec<u8>
+    /// For each function, a production with its code
+    prods: Vec<u32>
+    /// How many productions there are
+    count: u64 = 0
+}
+
+struct Shapes {
+    list: Vec<Shape>
+    /// The function of each production
+    fns: Vec<str>
+}
+
+/// The exception that comes up when something asks which symbols the code uses, if it asks for
+/// symbols before the first.
+priv fn Shape.missing(s: Shape) -> Option<str> {
+    if s.places.is_empty() || s.places[0] > 0 { return .None }
+    .Some(if s.places[0].wrapping_sub(1) < 0 { "Prelude.!!: negative index" } else { "Prelude.!!: index too large" })
+}
+
+/// The type of the values of `symbol` (`typeOf`).
+priv fn Job.type_of(job: Job, symbol: u32) -> Vec<u8> fails { fhc.haskell.Raised } {
+    let g = job.g
+    if !g.is_nonterm(symbol) { return g.file.token_type()?.of(g.src).to_vec() }
+    let .Some(t) = g.types[(symbol - g.first_nonterm).to_u64()] else { return std.bytes.of_str("()") }
+    let text: Vec<u8> = []
+    g.push_type(mut text, t)?
+    text
+}
+
+/// The code of a production. If values are computed, blank code gives `()`.
+priv fn Grammar.code_of(g: Grammar, prod: Production, tree: bool) -> [u8] {
+    let code = g.text(prod.code)
+    let s = trimmed(code, 0, code.len())
+    if tree && s.from == s.to { "()" } else { code }
+}
+
+/// The symbol at place `i` of a production.
+priv fn Grammar.symbol_at(g: Grammar, prod: Production, i: i64) -> u32 { g.symbols[prod.right.start() + i.to_u64() - 1] }
+
+/// Sorts the productions by the types and the code that they have (`mkGSemType`).
+priv fn Job.shapes(job: Job, tree: bool, codes: Vec<TokenCode>) -> Shapes fails { fhc.haskell.Raised } {
+    let g = job.g
+    let shapes = Shapes { list: [], fns: Vec.filled(g.starts.len(), "") }
+    let known = Strings.new()
+    let known_code = Strings.new()
+    let names: Vec<str> = []
+    let key: Vec<u8> = []
+    for p in g.starts.len()..g.prods.len() {
+        let prod = g.prods[p]
+        let places = g.used.view_of()[prod.used.start()..prod.used.end()].to_vec()
+        places.sort()
+        places.dedup()
+        let args: Vec<Vec<u8>> = []
+        if tree { for i in places { args.push(if i > 0 { job.type_of(g.symbol_at(prod, i))? } else { [] }) } }
+        let result = job.type_of(prod.left)?
+        key.clear()
+        for i in places { key.push_str("$i ") }
+        for a in args {
+            key.push_str(":${a.len()} ")
+            key.push_bytes(a)
+        }
+        key.push_byte('=')
+        key.push_bytes(result)
+        let s = known.number(key).to_u64()
+
+        key.clear()
+        key.push_str("$s ")
+        for i in places {
+            if i <= 0 || g.symbol_at(prod, i) < g.first_term { continue }
+            let t = (g.symbol_at(prod, i) - g.first_term).to_u64()
+            let code = if g.version < .V2_1_7 { g.tokens[t].code.of(g.src) } else { codes[t].text.view_of() }
+            let hole = if codes[t].hole is .Some(h) { h } else { 0 }
+            key.push_str("$i $hole:${code.len()} ")
+            key.push_bytes(code)
+        }
+        key.push_byte('=')
+        key.push_bytes(g.code_of(prod, tree))
+        let f = known_code.number(key).to_u64()
+        if s == shapes.list.len() { shapes.list.push(Shape { name: "Sem_$s", places, args, result, prods: [] }) }
+        if f == names.len() {
+            names.push("semfn_${s}_${shapes.list[s].prods.len()}")
+            shapes.list[s].prods.push(p.to_u32())
+        }
+        shapes.list[s].count += 1
+        shapes.fns.push(names[f].clone())
+    }
+    shapes
+}
+
+/// Writes the type of the values in the parser's forest (`mkGSemType`).
+priv fn Job.push_shapes(job: Job, mut out: Vec<u8>, tree: bool, shapes: Shapes) fails { fhc.haskell.Raised } {
+    out.push_str("data GSem\n = NoSem\n | SemTok (${job.token()?})${if tree { "\n" } else { "" }}")
+    for s in shapes.list {
+        out.push_str(" | ${s.name} (")
+        if tree && s.missing() is .Some(text) { fail raised(text) }
+        for a in s.args {
+            out.push_bytes(a)
+            out.push_str(" -> ")
+        }
+        if tree && job.monad()?.given { out.push_str("${job.monad()?.monad} (${shown(s.result)})") } else { out.push_bytes(s.result) }
+        out.push_str(") \n")
+    }
+    if !tree {
+        out.push_str("   deriving (Show)\n")
+        return
+    }
+    out.push_str("instance Show GSem where\n")
+    for s in shapes.list { out.push_str("  show ${s.name}{} = \"${s.name}\"\n") }
+}
+
+/// Writes the pattern for the value at place `i` of a production. `before` and `after` go around
+/// the code of a token (`mk_binder`).
+priv fn Grammar.push_binder(g: Grammar, mut out: Vec<u8>, prod: Production, i: i64, codes: Vec<TokenCode>, before: str, after: str) {
+    let symbol = g.symbol_at(prod, i)
+    let is_used = false
+    for u in prod.used.start()..prod.used.end() { if g.used[u] == i { is_used = true } }
+    if !is_used || symbol < g.first_term {
+        out.push_str("happy_var_$i")
+        return
+    }
+    let code = codes[(symbol - g.first_term).to_u64()]
+    let text = code.text.view_of()
+    out.push_str(before)
+    if code.hole is .Some(hole) {
+        // The parenthesis is closed right after the value.
+        out.push_byte('(')
+        out.push_bytes(text[0..hole])
+        out.push_str("happy_var_$i)")
+        out.push_bytes(text[hole..text.len()])
+    } else {
+        out.push_str("happy_var_$i@(")
+        out.push_bytes(text)
+        out.push_byte(')')
+    }
+    out.push_str(after)
+}
+
+/// Writes the functions that make a branch from its children (`mkSemObjects`).
+priv fn Job.push_branches(job: Job, mut out: Vec<u8>, how: GlrStyle, shapes: Shapes, codes: Vec<TokenCode>) fails { fhc.haskell.Raised } {
+    let g = job.g
+    let monad = if how.tree { job.monad()? } else { MonadText { given: false, context: "", monad: "", bind: "", unit: "" } }
+    for s in shapes.list {
+        for p in s.prods {
+            let prod = g.prods[p.to_u64()]
+            out.push_str("${shapes.fns[p.to_u64()]} ns@(")
+            if s.places.len() > 0 {
+                if s.missing() is .Some(text) { if g.tokens.len() > 0 && s.places.any({ i => i.wrapping_sub(1) >= 0 }) { fail raised(text) } }
+                for i in 1..s.places[s.places.len() - 1] + 1 {
+                    if how.tree { out.push_str("happy_var_$i") } else { g.push_binder(mut out, prod, i, codes, "(_,_,HappyTok (", "))") }
+                    out.push_byte(':')
+                }
+            }
+            out.push_str("happy_rest) =  Branch (${s.name} (")
+            let code = g.code_of(prod, how.tree)
+            if how.tree {
+                for i in s.places {
+                    out.push_byte('\\')
+                    g.push_binder(mut out, prod, i, codes, "", "")
+                    out.push_str(" -> ")
+                }
+            }
+            if how.tree && monad.given {
+                if code[0] == '%' { g.push_indented(mut out, prod, code[1..code.len()])? } else {
+                    out.push_str("${monad.unit} (")
+                    g.push_code(mut out, prod, code)?
+                    out.push_byte(')')
+                }
+            } else { g.push_code(mut out, prod, code)? }
+            out.push_str(")) ")
+            if how.filter {
+                out.push_byte('(')
+                for i in s.places { out.push_str("happy_var_$i:") }
+                out.push_str("[])\n")
+            } else { out.push_str("ns\n") }
+            // To tell the next production from this one, the original looks at what they use.
+            if s.missing() is .Some(text) { if s.count > 1 && g.tokens.len() > 0 { fail raised(text) } }
+        }
+    }
+}
+
+/// Writes `code`, which is the end of the code of `prod`, on lines of its own.
+priv fn Grammar.push_indented(g: Grammar, mut out: Vec<u8>, prod: Production, code: [u8]) fails { fhc.haskell.Raised } {
+    if code.len == 0 { fail raised("Prelude.init: empty list") }
+    let start = true
+    for i in 0..code.len {
+        if start { out.push_str("\n    ") }
+        start = code[i] == '\n'
+        if !start { out.push_byte(code[i]) }
+    }
+    g.push_code(mut out, prod, "")?
+}
+
+/// Writes what gets the values out of a forest (`mkDecodeUtils`).
+priv fn Job.push_decoders(job: Job, mut out: Vec<u8>, how: GlrStyle, shapes: Shapes) fails { fhc.haskell.Raised } {
+    let monad = job.monad()?
+    let unit = monad.unit
+    if monad.given {
+        out.push_str("happy_join x = (${monad.bind}) x id\nhappy_ap f a = (${monad.bind}) f (\\f -> (${monad.bind}) a (\\a -> $unit(f a)))\n")
+        out.push_str("type Decode_Result a = (${monad.monad}) a\nhappy_return = $unit :: a -> Decode_Result a\n")
+    } else { out.push_str("type Decode_Result a = a\nhappy_ap = ($$)\nhappy_return = id\n") }
+    // One instance for each type
+    let done: Vec<bool> = Vec.filled(shapes.list.len(), false)
+    for first in 0..shapes.list.len() {
+        if done[first] { continue }
+        out.push_str("instance ${if how.tree { "TreeDecode" } else { "LabelDecode" }} (${shown(shapes.list[first].result)}) where \n")
+        for i in first..shapes.list.len() {
+            let s = shapes.list[i]
+            if s.result != shapes.list[first].result { continue }
+            done[i] = true
+            if !how.tree {
+                out.push_str("  unpack (${s.name} s) = s\n")
+                continue
+            }
+            out.push_str("  decode_b f (Branch (${s.name} s) (")
+            let children = if how.filter || s.places.is_empty() { s.places.len() } else { s.places[s.places.len() - 1].to_u64() }
+            for n in 0..children { out.push_str("b_$n:") }
+            out.push_str("_)) = ")
+            if monad.given { out.push_str("map happy_join $$ ") }
+            for _ in s.places { out.push_str("(cross_fn ") }
+            out.push_str(if monad.given { "[$unit s]" } else { "[s]" })
+            for n in 0..s.places.len() { out.push_str(" $$ decode f b_${if how.filter { n } else { s.places[n].to_u64() - 1 }})") }
+            out.push_byte('\n')
+        }
+        if how.tree { out.push_byte('\n') }
+    }
+}
+
+// ---- The two modules ----
+
+/// Writes the module with the tables and the user's code (`content`). `base` is what all such
+/// modules have, and `path` is where the module goes.
+fn Job.push_glr_data(job: Job, mut out: Vec<u8>, how: GlrStyle, module: GlrModule, base: Template, path: [u8]) fails { fhc.haskell.Raised } {
+    let g = job.g
+    let header = module.header.view_of()
+    job.push_glr_options(mut out)
+    // Options at the top of the user's code stay there.
+    let top: u64 = 0
+    while top < header.len() {
+        let at = top
+        while at < header.len() && fhc.haskell.is_space(fhc.haskell.char_at(header, at).c) { at += fhc.haskell.char_at(header, at).len }
+        let end = top
+        while header[end] != '\n' { end += 1 }
+        if at > end || !std.bytes.starts_with(header[at..end], "{-#") { break }
+        top = end + 1
+    }
+    out.push_bytes(header[0..top])
+    out.push_str("\n\n-- parser (data) produced by Happy (GLR) Version ${g.version.text()}\n\nmodule ${shown(module.name)}Data where\n\n")
+    out.push_bytes(header[top..header.len()])
+    out.push_str("\n\n")
+    base.push(mut out)?
+    let line = newlines(header) + newlines(base.text) + 10
+    out.push_str("\n\n{-# LINE $line ")
+    fhc.haskell.push_show_string(mut out, path)
+    out.push_str("#-}\n\n")
+    line += 4
+    if g.file.footer is .Some(f) {
+        out.push_bytes(f.of(g.src))
+        line += newlines(f.of(g.src))
+    }
+    out.push_str("\n\n{-# LINE $line ")
+    fhc.haskell.push_show_string(mut out, path)
+    out.push_str("#-}\n\ndata GSymbol = HappyEOF | HappyTok {-!Int-} (")
+    let token = job.token()?
+    out.push_str("$token)")
+    for s in g.first_nonterm..g.first_term { out.push_str(" | G_${shown(g.name(s))} \n") }
+    out.push_str("   deriving (Show,Eq,Ord)\n\n")
+
+    let codes = g.token_codes()
+    let shapes = job.shapes(how.tree, codes)?
+    job.push_shapes(mut out, how.tree, shapes)?
+    out.push_str("\n\n")
+    job.push_branches(mut out, how, shapes, codes)?
+    out.push_str("\n\n")
+    job.push_decoders(mut out, how, shapes)?
+    out.push_str("\n\ntype UserDefTok = $token\ninstance TreeDecode ($token) where\n  decode_b f (Branch (SemTok t) []) = [happy_return t]\ninstance LabelDecode ($token) where\n  unpack (SemTok t) = t\n\n\n")
+    job.push_glr_actions(mut out, shapes, codes)?
+    job.push_glr_gotos(mut out)
+}
+
+/// Writes what each state does after a token, and what the reductions are (`writeActionTbl`).
+priv fn Job.push_glr_actions(job: Job, mut out: Vec<u8>, shapes: Shapes, codes: Vec<TokenCode>) fails { fhc.haskell.Raised } {
+    let g = job.g
+    let hash = job.hash()
+    // The patterns for the tokens, from `FIRST_TOKEN` on
+    let patterns: Vec<Vec<u8>> = []
+    for c in codes {
+        let text = std.bytes.of_str("HappyTok (")
+        push_blank(mut text, c)
+        text.push_byte(')')
+        if g.version < .V2_1_7 {
+            // The original does that twice.
+            let again: Vec<u8> = []
+            let hole = push_token_code(mut again, text)
+            text.clear()
+            push_blank(mut text, TokenCode { text: again, hole })
+        }
+        patterns.push(text)
+    }
+    patterns.push(std.bytes.of_str("HappyEOF"))
+    let a = job.actions
+    for s in 0..job.states.len() {
+        for t in FIRST_TOKEN..a.tokens {
+            let act = a.at(s, t)
+            if act == FAIL || act == MUST_FAIL { continue }
+            out.push_str("action $s$hash ( ")
+            out.push_bytes(patterns[(t - FIRST_TOKEN).to_u64()])
+            out.push_str(" ) = ")
+            let winner = a.winner(act)
+            if winner == ACCEPT { out.push_str("Accept\n") } else {
+                let first = true
+                if is_shift(winner) { out.push_str("Shift ${target(winner)} [") } else {
+                    out.push_str("Reduce [red_${target(winner)}")
+                    first = false
+                }
+                if is_conflict(act) {
+                    let losers = a.conflicts[target(act).to_u64()].losers
+                    for i in losers.start()..losers.end() {
+                        if !is_reduce(a.losers[i]) { continue }
+                        out.push_str("${if first { "" } else { "," }}red_${target(a.losers[i])}")
+                        first = false
+                    }
+                }
+                out.push_str("]\n")
+            }
+        }
+    }
+    out.push_str("action _ _ = Error\n")
+    for p in g.starts.len()..g.prods.len() {
+        // 2.1 has the number of the reduction in a type that it shows with its name, which no Haskell compiler takes.
+        out.push_str(if g.version < .V2_1_7 { "red_$p" } else { "red_MkName {getName = $p}" })
+        out.push_str(" = (G_${shown(g.name(g.prods[p].left))},${g.prods[p].right.len} :: Int,")
+        if p == g.starts.len() && g.tokens.len() > 0 { for s in shapes.list { if s.missing() is .Some(text) { fail raised(text) } } }
+        out.push_str("${shapes.fns[p]})\n")
+    }
+}
+
+/// Writes the code of a token with `_` for its value.
+priv fn push_blank(mut out: Vec<u8>, code: TokenCode) {
+    if code.hole is .Some(hole) {
+        out.push_bytes(code.text.view_of()[0..hole])
+        out.push_byte('_')
+        out.push_bytes(code.text.view_of()[hole..code.text.len()])
+    } else { out.push_bytes(code.text) }
+}
+
+/// Writes where each state goes on after a nonterminal (`writeGotoTbl`).
+priv fn Job.push_glr_gotos(job: Job, mut out: Vec<u8>) {
+    let hash = job.hash()
+    for s in 0..job.states.len() {
+        let from = job.states.goto_from[s.to_u64()].to_u64()
+        let some = false
+        for i in from..from + job.states.goto_len[s.to_u64()].to_u64() {
+            let symbol = job.states.goto_symbol[i]
+            if symbol >= job.it.nonterms { break }
+            out.push_str("goto $s$hash G_${shown(job.g.name(job.g.first_nonterm + symbol))} = ${job.states.goto_state[i]}$hash\n")
+            some = true
+        }
+        if some { out.push_byte('\n') }
+    }
+    out.push_str("goto _ _ = -1$hash\n")
+}
+
+/// Writes the module with the parser, which is mostly `lib` (`lib_content`).
+fn Job.push_glr_driver(job: Job, mut out: Vec<u8>, how: GlrStyle, module: GlrModule, lib: Template) fails { fhc.haskell.Raised } {
+    let g = job.g
+    if g.version >= .V2_0_2 { out.push_str("{-# LANGUAGE CPP #-}\n${if job.style.debug { "#define HAPPY_DEBUG 1\n" } else { "" }}#define HAPPY_GHC 1\n\n") }
+    job.push_glr_options(mut out)
+    let name = shown(module.name)
+    out.push_str("\n-- parser (driver) produced by Happy (GLR) Version ${g.version.text()}\n\nmodule $name(\n")
+    if g.file.lexer()? is .Some(l) { out.push_str("  ${shown(l.lexer.of(g.src))},") }
+    let start = shown(g.strings.of(g.starts[0].name))
+    out.push_str("\n  $start\n\n")
+    // The module with the tables is imported in place of a line.
+    let mark = "fakeimport DATA\n"
+    let text = lib.text.clone()
+    if lib.raised is .None && !text.is_empty() && text[text.len() - 1] != '\n' { text.push_byte('\n') }
+    let at: u64 = 0
+    while at < text.len() && !std.bytes.starts_with(text.view_of()[at..text.len()], mark) { at = std.bytes.find_byte(text, at, text.len(), '\n') + 1 }
+    if at >= text.len() { fail fhc.haskell.Raised { text: if lib.raised is .Some(r) { r.clone() } else { std.bytes.of_str(no_mark(g.version)) } } }
+    out.push_bytes(text.view_of()[0..at])
+    out.push_byte('\n')
+    if job.style.ghc { push_imports(mut out, g.version, job.style) }
+    out.push_str("\nimport ${name}Data\n$start = glr_parse \nuse_filtering = ${if how.filter { "True" } else { "False" }}\ntop_symbol = G_${shown(g.name(g.starts[0].symbol))}\n")
+    out.push_bytes(text.view_of()[at + mark.len()..text.len()])
+    if lib.raised is .Some(r) { fail fhc.haskell.Raised { text: r.clone() } }
+    out.push_byte('\n')
+}
+
+/// The exception for a library without the line that is replaced.
+priv fn no_mark(version: Version) -> str {
+    match version {
+        .V1_20_1_1 => "src/ProduceGLRCode.lhs:224:12-80: Non-exhaustive patterns in (pre, _drop_me : post)\n"
+        .V2_0_2 | .V2_1_7 | .V2_2 => {
+            let line: u32 = if version == .V2_0_2 { 204 } else { 205 }
+            "backend-glr/src/Happy/Backend/GLR/ProduceCode.lhs:$line:12-80: Non-exhaustive patterns in (pre,\n                                                             _drop_me : post)\n"
+        }
+    }
+}

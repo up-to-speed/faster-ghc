@@ -1,0 +1,109 @@
+// The commands of ghc-pkg. Port of the rest of ghc-pkg's Main.hs (GHC 9.8.4, BSD-3-Clause).
+namespace fhc.ghc_pkg
+
+/// `init`: makes an empty database.
+fn Run.init(mut r: Run, place: str) needs { std.sys.Fs } fails { Ended } {
+    if fhc.cabal.stat_of(r.at(place)) is .Some(_) { fail r.die("cannot create: $place already exists") }
+    std.sys.Fs.make_dir_all(r.at(place)) catch { e => fail r.crash(unusable(place, "createDirectory", e.kind).text) }
+    r.take_lock(fhc.cabal.in_dir(place, CACHE)) catch { Unusable { text } => fail r.crash(text) }
+    r.change(Database { place: place.clone(), absolute: r.absolute(place) }, [], [])?
+}
+
+/// `register` and `update`: adds the unit that a file describes. `update` replaces those of the same
+/// package.
+fn Run.register(mut r: Run, file: str, update: bool) needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    let d = r.databases(.ChangeTop, true, true, false)?
+    let changed = d.stack[d.changed].clone()
+    let text = r.description(file)?
+    let expanded = if r.has("expand-env-vars") { r.with_variables(text)? } else { text }
+    let (unit, remarks) = read_unit(std.bytes.of_str(expanded)) catch { BadUnit { errors } => fail r.die(lines_of(errors)) }
+    if r.verbosity >= NORMAL { r.out_line("done.") }
+    let package = unit.package_id()
+    r.report(Findings { warnings: remarks }, "$package: Warning: ", .None)
+
+    // The unit is checked with directories in the place of variables, and registered with the variables.
+    let there = unit.clone()
+    let lowest = d.stack[d.stack.len() - 1].place.clone()
+    there.expand(fhc.cabal.dir_of(lowest), r.absolute(fhc.cabal.dir_of(changed.place)))
+    let several = r.has("enable-multi-instance")
+    let n = Neighbours.of(stack_from(d.stack, changed.place))
+    let f = r.examine(there, n, several, update) catch { Unusable { text: why } => fail r.crash(why) }
+    if !r.report(f, "$package: ", .Some(r.force())) { fail Ended { code: 1 } }
+
+    let changes: Vec<Change> = []
+    if !several { for u in changed.units { if u.package_id() == package && u.holes() == unit.holes() { changes.push(.Remove { id: u.id() }) } } }
+    changes.push(.Add { unit })
+    r.change(changed, changes, d.stack)?
+}
+
+/// The text of a unit's description.
+fn Run.description(mut r: Run, file: str) -> str needs { std.sys.Fs } fails { Ended } {
+    if file != "-" {
+        if r.verbosity >= NORMAL { r.out("Reading package info from ${fhc.cabal.haskell_string(file)} ... ") }
+        let bytes = std.sys.Fs.read(r.at(file)) catch { e => fail r.crash(unusable(file, "openBinaryFile", e.kind).text) }
+        return fhc.cabal.lenient_text(bytes)
+    }
+    if r.verbosity >= NORMAL { r.out("Reading package info from stdin ... ") }
+    let bytes = r.start.input.clone()
+    std.text.from_utf8(bytes) catch { _ => {
+        let at: u64 = 0
+        while at < bytes.len() { at += std.bytes.utf8_step(bytes, at) catch { _ => break } }
+        fail r.crash(std.text.from_utf8_lossy(fhc.haskell.undecodable(std.bytes.of_str("<stdin>"), bytes[at])))
+    } }
+}
+
+/// The text with the values of environment variables in the place of `${NAME}`.
+fn Run.with_variables(mut r: Run, text: str) -> str fails { Ended } {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if std.text.matches_at(text, at, "$${") {
+            let end = at + 2
+            while end < text.len() && text.byte(end) != '}' && text.byte(end) != '\n' { end += 1 }
+            if end < text.len() && text.byte(end) == '}' {
+                let name = text[at + 2..end].clone()
+                if name is "pkgroot" | "pkgrooturl" { out.push("$${$name}") } else if r.variable(name) is .Some(value) { out.push(value) } else {
+                    r.unless_forced("Unable to expand variable ${fhc.cabal.haskell_string(name)}")?
+                }
+                at = end + 1
+                continue
+            }
+        }
+        let c = std.text.decode_char(text, at)
+        out.push(text[at..at + c.len])
+        at += c.len
+    }
+    out
+}
+
+/// `expose`, `hide`, `trust`, `distrust` and `unregister`. `to` makes a change of each unit.
+fn Run.modify(mut r: Run, wanted: Wanted, to: Unit -> Change) needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    let d = r.databases(.ChangeWith { wanted: wanted.clone() }, true, true, false)?
+    let changed = d.stack[d.changed].clone()
+    let ids = [u.id() for u in changed.units if wanted.fits(u)]
+    let changes = [to(u) for u in changed.units if ids.contains(u.id())]
+
+    let all: Vec<Unit> = []
+    let new = after(changed.units, changes)
+    for db in d.stack {
+        all.append_cloned(db.units)
+        if db.place != changed.place { new.append_cloned(db.units) }
+    }
+    let old_broken = [all[i].id() for i in broken_units(all)]
+    let named: Vec<str> = []
+    for i in broken_units(new) {
+        let u = new[i].clone()
+        if old_broken.contains(u.id()) { continue }
+        let same: u64 = 0
+        for other in all { if other.package_id() == u.package_id() { same += 1 } }
+        named.push(if same == 1 { u.package_id() } else { "${u.package_id()}@${u.id()}" })
+    }
+    if !named.is_empty() { r.unless_forced("unregistering would break the following packages: ${std.text.join(named, " ")}")? }
+    r.change(changed, changes, d.stack)?
+}
+
+/// `recache`: reads the files of a database and writes its cache.
+fn Run.recache(mut r: Run) needs { std.sys.Fs, std.os.Libc } fails { Ended } {
+    let d = r.databases(.ChangeTop, true, false, false)?
+    r.change(d.stack[d.changed].clone(), [], d.stack)?
+}

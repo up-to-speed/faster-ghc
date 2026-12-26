@@ -1,0 +1,285 @@
+// What earlier builds of a unit left behind: how it was configured, which files it was built from,
+// and whether it is registered. Port of Distribution.Client.ProjectBuilding.PackageFileMonitor and
+// of the parts of Distribution.Client.FileMonitor and Distribution.Client.SourceFiles that it uses
+// (cabal-install 3.14.1.0, BSD-3-Clause). The files have the names cabal gives them, but not its
+// format, so each of the two programs starts afresh after the other.
+namespace fhc.cabal
+
+/// A file that matters for a build: it is read, or it would be if it were there.
+pub struct Watched { pub path: str, pub there: bool }
+
+/// Whether what was built before is still good.
+@derive(std.Eq)
+pub enum Change {
+    None,
+    /// Nothing is known about an earlier build.
+    FirstRun,
+    /// What is known can't be read.
+    Unreadable,
+    /// This file has changed.
+    File { path: str },
+    /// Only these components were built.
+    Targets { built: Vec<str> },
+}
+
+/// How a list of what will be built gives a change as the reason. `configured` tells whether it's
+/// about how the unit is configured.
+pub fn Change.reason(c: Change, configured: bool) -> str {
+    match c {
+        .None => "", .FirstRun => "first run", .Unreadable => "cannot read state cache", .File { path } => "file $path changed",
+        .Targets { built: _ } => if configured { "configuration changed" } else { "additional components to build" },
+    }
+}
+
+/// The first line of the files with the state.
+const STATE_MARK: str = "fhc-state 1"
+
+/// Whether a unit is configured as the plan wants it.
+pub fn config_change(dir: str, config: str) -> Change needs { std.sys.Fs } {
+    if !is_file("$dir/cache/config") { return .FirstRun }
+    let text = text_of("$dir/cache/config")
+    if !text.starts_with("$STATE_MARK\n") { return .Unreadable }
+    if text == "$STATE_MARK\n$config\n" { .None } else { .Targets { built: [] } }
+}
+
+/// The .cabal file in `source`, if it has changed after the unit was configured.
+pub fn changed_description(dir: str, source: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(then) = stat_of("$dir/cache/config") else { return .None }
+    for name in description_files(source) { if stat_of(in_dir(source, name)) is .Some(now) { if now.modified.ns > then.modified.ns { return .Some(name.clone()) } } }
+    .None
+}
+
+pub fn is_registered(dir: str) -> bool needs { std.sys.Fs } { text_of("$dir/cache/registration") == "$STATE_MARK\n" }
+
+/// Notes that a unit was configured.
+pub fn note_config(dir: str, config: str) needs { std.sys.Fs } fails { StepFailed } {
+    write_file("$dir/cache/config", "$STATE_MARK\n$config\n")?
+}
+
+pub fn note_registered(dir: str) needs { std.sys.Fs } fails { StepFailed } { write_file("$dir/cache/registration", "$STATE_MARK\n")? }
+
+pub fn forget_registered(dir: str) needs { std.sys.Fs } { std.sys.Fs.remove("$dir/cache/registration") catch { _ => () } }
+
+/// Whether the components are built from the files as they are now. `source` is the package's directory.
+pub fn build_change(dir: str, source: str, components: Vec<str>) -> Change needs { std.sys.Fs } {
+    if !is_file("$dir/cache/build") { return .FirstRun }
+    let lines = split_all(text_of("$dir/cache/build"), "\n")
+    if lines.len() < 2 || lines[0] != STATE_MARK { return .Unreadable }
+    let built = [c.clone() for c in lines[1].split("\t") if c != ""]
+    // A file can only have appeared in a directory that has changed.
+    let quiet = Set.new<str>()
+    for l in lines[2..] {
+        if l == "" { continue }
+        let rest = l[1..l.len()].clone()
+        match l.byte(0) {
+            '/' => {
+                let gap = rest.find(" ") catch { _ => return .Unreadable }
+                let path = rest[gap + 1..rest.len()].clone()
+                let now = if stat_of(in_dir(source, path)) is .Some(s) { "${s.modified.ns}" } else { "0" }
+                if now == rest[0..gap] { quiet.insert(path.clone()) }
+            }
+            '-' => if !quiet.contains(dir_of(rest)) && stat_of(in_dir(source, rest)).is_some() { return .File { path: rest } },
+            '=' => {
+                let f = [x.clone() for x in rest.split(" ")]
+                if f.len() < 3 { return .Unreadable }
+                let path = rest[f[0].len() + f[1].len() + 2..rest.len()].clone()
+                let .Some(s) = stat_of(in_dir(source, path)) else { return .File { path } }
+                if "${s.modified.ns}" != f[0] && content_hash(in_dir(source, path)) != f[1] { return .File { path } }
+            }
+            _ => return .File { path: rest },
+        }
+    }
+    for c in components { if !built.contains(c) { return .Targets { built } } }
+    .None
+}
+
+fn content_hash(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return "" }
+    hash_bytes(data)
+}
+
+/// Notes what was built, and from which files. `since` is when the build began: files that have
+/// changed later may have been read before.
+pub fn note_build(dir: str, source: str, components: Vec<str>, watched: Vec<Watched>, since: i64) needs { std.sys.Fs } fails { StepFailed } {
+    let folders = Set.new<str>()
+    let out = "$STATE_MARK\n${std.text.join(components, "\t")}\n"
+    for w in watched { if !w.there { folders.insert(dir_of(w.path)) } }
+    for f in folders.items_view() { out.push("/${if stat_of(in_dir(source, f)) is .Some(s) { "${s.modified.ns}" } else { "0" }} $f\n") }
+    let seen = Set.new<str>()
+    for w in watched {
+        if !seen.insert(w.path.clone()) { continue }
+        if !w.there {
+            out.push("-${w.path}\n")
+            continue
+        }
+        let full = in_dir(source, w.path)
+        let .Some(s) = stat_of(full) else {
+            out.push("!${w.path}\n")
+            continue
+        }
+        if s.modified.ns > since { out.push("!${w.path}\n") } else { out.push("=${s.modified.ns} ${content_hash(full)} ${w.path}\n") }
+    }
+    write_file("$dir/cache/build", out)?
+}
+
+// ---- Which files matter ----
+
+/// Collects the files that matter for a package's components. `problem` is the first missing file.
+struct Watcher { source: str, finder: Finder, out: Vec<Watched>, problem: Option<Failure> = .None }
+
+/// The files that components are built from, relative to the package's directory. cabal reports the
+/// first that has changed, and starts with those of the last component.
+pub fn watched_files(package: Package, components: Vec<Component>, source: str) -> Vec<Watched> needs { std.sys.Fs } {
+    let w = Watcher { source: source.clone(), finder: Finder.new(), out: [] }
+    let extra: Vec<str> = []
+    for pattern in package.extra_source_files { extra.append_move(package.files_matching(source, pattern) catch { _ => [] }) }
+    for c in components { w.component(c, extra) }
+    w.out.reverse()
+    move w.out
+}
+
+/// The files that would be in an archive of the package in `source`, whatever its conditions say.
+/// That is what matters for packages whose build can do anything. Empty if the package can't be read.
+pub fn source_files(source: str) -> Vec<Watched> needs { std.sys.Fs } {
+    let files = [e.name.clone() for e in std.sys.Fs.list(source) catch { _ => [] } if extension(e.name) == ".cabal" && without_extension(e.name) != ""]
+    if files.len() != 1 { return [] }
+    let text = std.sys.Fs.read(in_dir(source, files[0])) catch { _ => return [] }
+    let parsed = parse_package(text) catch { _ => return [] }
+    let w = parsed.package.sources(source, files[0])
+    move w.out
+}
+
+/// The files for an archive of the package in `source`, in the order of their names. One that is missing is an error.
+pub fn GenericPackage.packed_files(g: GenericPackage, source: str, file: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let w = g.sources(source, file)
+    if w.problem is .Some(f) { fail f.clone() }
+    let out = [f.path.clone() for f in w.out]
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Port of listPackageSources in Distribution.Simple.SrcDist. `file` is the name of the description.
+fn GenericPackage.sources(g: GenericPackage, source: str, file: str) -> Watcher needs { std.sys.Fs } {
+    let p = g.package.clone()
+    let w = Watcher { source: source.clone(), finder: Finder.new(), out: [] }
+    let components = g.flattened()
+    let made_here: Vec<str> = ["Paths_${mangled(p.name)}", "PackageInfo_${mangled(p.name)}"]
+    for kind in [Kind.Library, Kind.SubLibrary, Kind.Executable, Kind.ForeignLibrary, Kind.Test, Kind.Benchmark] {
+        for c in components { if c.kind == kind { w.all_sources(c, made_here) } }
+    }
+    for pattern in p.data_files { w.matching(p, in_dir(if p.data_dir == "" { "." } else { p.data_dir.clone() }, pattern)) }
+    for patterns in [p.extra_source_files.clone(), p.extra_doc_files.clone(), p.extra_files.clone()] { for pattern in patterns { w.matching(p, pattern) } }
+    for f in p.license_files { w.note(f) }
+    for c in components {
+        if c.kind != .Library && c.kind != .SubLibrary { continue }
+        let dirs = [d.clone() for d in c.build.of(.IncludeDirs) if !is_absolute(d)]
+        dirs.insert(0, "") catch { _ => () }
+        let made = c.build.of(.AutogenIncludes).to_vec()
+        for f in c.build.of(.InstallIncludes) { if !made.contains(f) && !w.found(dirs, f, [""]) { w.miss(2987, "can't find include file $f") } }
+    }
+    for name in ["Setup", "SetupHooks"] { let _ = w.found([""], name, [".hs", ".lhs"]) }
+    w.note(file)
+    w
+}
+
+/// Notes the first thing that is missing.
+fn Watcher.miss(mut w: Watcher, code: u64, text: str) { if w.problem.is_none() { w.problem = .Some(Failure { code, text: text.clone() }) } }
+
+/// Notes the files that a pattern of the package stands for.
+fn Watcher.matching(mut w: Watcher, p: Package, pattern: str) needs { std.sys.Fs } {
+    let files = p.files_matching(w.source, pattern) catch { e => {
+        w.miss(e.code, e.text)
+        return
+    } }
+    for f in files { w.note(f) }
+}
+
+fn Watcher.note(mut w: Watcher, path: str) {
+    let path = normalise(path)
+    w.out.push(Watched { path, there: true })
+}
+
+/// All files of a component. A module can have several, one for each case of a condition.
+fn Watcher.all_sources(mut w: Watcher, c: Component, made_here: Vec<str>) needs { std.sys.Fs } {
+    let dirs = c.build.of(.SourceDirs).to_vec()
+    if dirs.is_empty() { dirs.push("") }
+    drop_repeats(mut dirs)
+    let endings = [".$e" for e in PROCESSED]
+    let main = endings.clone()
+    endings.append_cloned([".hs", ".lhs", ".hsig", ".lhsig"])
+    let missing: Vec<str> = []
+    if c.main_is != "" { if !w.found(dirs, without_extensions(c.main_is), main) && !w.found(dirs, c.main_is, [""]) { missing.push(c.main_is.clone()) } }
+    for f in c.mod_def_files { if !w.found(and_more("", dirs), f, [""]) { missing.push(f.clone()) } }
+    let modules = c.exposed_modules.clone()
+    modules.append_cloned(c.signatures)
+    if c.test_module != "" { modules.push(c.test_module.clone()) }
+    modules.append_cloned(c.build.of(.OtherModules).to_vec())
+    let made = c.build.of(.AutogenModules).to_vec()
+    made.append_cloned(made_here)
+    modules.retain { m: str => !made.contains(m) }
+    for m in modules {
+        let there = false
+        for d in dirs {
+            for e in endings {
+                if !w.finder.has(in_dir(w.source, in_dir(d, "${module_path(m)}$e"))) { continue }
+                w.note(in_dir(d, "${module_path(m)}$e"))
+                there = true
+            }
+        }
+        if !there { w.miss(6421, "Could not find module: $m with any suffix: [${std.text.join([haskell_string(e[1..]) for e in endings], ",")}].\nIf the module is autogenerated it should be added to 'autogen-modules'.") }
+    }
+    for f in missing { w.miss(2115, "$f doesn't exist") }
+    for m in modules { let _ = w.found(dirs, module_path(m), [".hs-boot", ".lhs-boot"]) }
+    for item in [Item.CSources, Item.CxxSources, Item.CmmSources, Item.AsmSources, Item.JsSources] { for f in c.build.of(item) { w.note(f) } }
+}
+
+/// Notes the first file there is.
+fn Watcher.found(mut w: Watcher, dirs: Vec<str>, name: str, endings: Vec<str>) -> bool needs { std.sys.Fs } {
+    for d in dirs {
+        for e in endings {
+            if !w.finder.has(in_dir(w.source, in_dir(d, "$name$e"))) { continue }
+            w.note(in_dir(d, "$name$e"))
+            return true
+        }
+    }
+    false
+}
+
+/// Notes a file under all the names it could have, up to the first that is there.
+fn Watcher.first(mut w: Watcher, dirs: Vec<str>, name: str, endings: Vec<str>) -> bool needs { std.sys.Fs } {
+    for d in dirs {
+        for e in endings {
+            let path = normalise(in_dir(d, "$name$e"))
+            let there = w.finder.has(in_dir(w.source, path))
+            w.out.push(Watched { path, there })
+            if there { return true }
+        }
+    }
+    false
+}
+
+fn Watcher.component(mut w: Watcher, c: Component, extra: Vec<str>) needs { std.sys.Fs } {
+    let dirs = c.build.of(.SourceDirs).to_vec()
+    drop_repeats(mut dirs)
+    let modules = c.exposed_modules.clone()
+    modules.append_cloned(c.signatures)
+    if c.test_module != "" { modules.push(c.test_module.clone()) }
+    modules.append_cloned(c.build.of(.OtherModules).to_vec())
+    if c.interface is .Unsupported { name: _, version: _ } { return }
+    if c.kind == .ForeignLibrary { for f in c.mod_def_files { let _ = w.first([""], f, [""]) } }
+    let made = [".$e" for e in PROCESSED]
+    let endings = made.clone()
+    endings.append_cloned([".hs", ".lhs", ".hsig", ".lhsig"])
+    for m in modules { let _ = w.first(dirs, module_path(m), endings) }
+    let boot = made.clone()
+    boot.append_cloned([".hs-boot", ".lhs-boot"])
+    for m in modules { let _ = w.first(dirs, module_path(m), boot) }
+    for item in [Item.CSources, Item.CxxSources, Item.JsSources, Item.CmmSources, Item.AsmSources] { for f in c.build.of(item) { let _ = w.first([""], f, [""]) } }
+    for f in extra { let _ = w.first([""], f, [""]) }
+    let headers: Vec<str> = [""]
+    headers.append_cloned(c.build.of(.IncludeDirs).to_vec())
+    drop_repeats(mut headers)
+    for f in c.build.of(.InstallIncludes) { let _ = w.first(headers, f, [""]) }
+    if c.main_is != "" { if !w.first(dirs, without_extension(c.main_is), made) { let _ = w.first(dirs, c.main_is, [""]) } }
+}

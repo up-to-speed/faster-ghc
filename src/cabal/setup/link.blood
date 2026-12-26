@@ -1,0 +1,145 @@
+// Links libraries and programs. Port of Distribution.Simple.GHC.Build.Link (Cabal 3.14.1.0,
+// BSD-3-Clause).
+namespace fhc.cabal
+
+/// Links a component from the objects of its modules and other sources.
+pub fn ComponentBuild.link(b: ComponentBuild, inputs: Inputs) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    b.voice.info("Linking...")
+    if b.is_library() { b.link_library(inputs)? } else if b.component.kind == .ForeignLibrary { b.link_foreign(inputs)? } else { b.link_program(inputs)? }
+}
+
+/// The directories in which a program or library looks for shared libraries when it runs.
+fn ComponentBuild.run_paths(b: ComponentBuild, ways: Vec<Way>) -> Vec<str> {
+    if !ways.contains(.Dynamic) || b.compiler.target.os != "osx" && b.compiler.target.os != "linux" { return [] }
+    let here = if b.compiler.target.os == "osx" { "@loader_path" } else { "$$ORIGIN" }
+    let out: Vec<str> = [if is_absolute(d) { d.clone() } else { "$here/$d" } for d in b.library_dirs]
+    out.append_move(b.items(.ExtraLibDirs))
+    out
+}
+
+/// Those directories of a list that exist.
+fn ComponentBuild.existing(b: ComponentBuild, dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } { [d.clone() for d in dirs if is_dir(b.at(d))] }
+
+/// Adds what linking needs to the options with which the modules were compiled.
+fn ComponentBuild.with_linking(b: ComponentBuild, inputs: Inputs, way: Way) -> GhcOptions needs { std.sys.Fs } {
+    let o = b.module_options(inputs, way)
+    let whole = b.options.static_exe
+    o.link_options = b.items(.LdOptions)
+    if whole { o.link_options.push("-static") }
+    if b.tools.get("ld") is .Some(t) { o.link_options.append_cloned(t.last) }
+    o.link_libs = b.items(if whole { .ExtraLibsStatic } else { .ExtraLibs })
+    o.link_dirs = b.existing(b.items(if whole { .ExtraLibDirsStatic } else { .ExtraLibDirs }))
+    o.frameworks = b.items(.Frameworks)
+    o.framework_dirs = b.items(.FrameworkDirs)
+    for f in b.other_sources(inputs) { o.input_files.push(in_dir(b.object_dir(), replace_extension(f, "o"))) }
+    o.no_link = .Some(false)
+    o.rpaths = b.run_paths([way])
+    o
+}
+
+/// The program's file.
+pub fn ComponentBuild.program_file(b: ComponentBuild) -> str { "${b.dir()}/${b.component.name}" }
+
+fn ComponentBuild.link_program(b: ComponentBuild, inputs: Inputs) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let o = b.with_linking(inputs, b.program_way())
+    // Without a Haskell file, the main function is in one of the other sources.
+    o.no_hs_main = inputs.haskell_main == ""
+    o.output_file = b.program_file()
+    b.ghc(o)?
+}
+
+/// The file of a foreign library, and what it's called while it is linked. On Linux the linker puts
+/// that name into the library.
+pub fn ComponentBuild.foreign_files(b: ComponentBuild) -> (str, str) {
+    let plain = "lib${b.component.name}"
+    if b.compiler.target.os == "osx" { return ("$plain.dylib", "$plain.dylib") }
+    let numbers: Vec<u64> = []
+    if b.component.version_info is .Some(v) { numbers = [v.0 - v.2, v.2, v.1] } else if b.component.version_linux is .Some(v) { numbers = v.parts.clone() }
+    let file = "$plain.so"
+    for n in numbers { file.push(".$n") }
+    (file, if numbers.is_empty() { "$plain.so" } else { "$plain.so.${numbers[0]}" })
+}
+
+fn ComponentBuild.link_foreign(b: ComponentBuild, inputs: Inputs) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let o = b.with_linking(inputs, b.foreign_way())
+    o.link_rts = true
+    o.no_hs_main = true
+    o.shared = true
+    o.pic = true
+    o.mod_def_files = b.component.mod_def_files.clone()
+    let (file, name) = b.foreign_files()
+    o.output_file = "${b.dir()}/$name"
+    b.ghc(o)?
+    if file != name { std.sys.Fs.rename(b.at("${b.dir()}/$name"), b.at("${b.dir()}/$file")) catch { e => fail StepFailed { text: "${e}" } } }
+}
+
+/// The objects a library is made of, in one way.
+fn ComponentBuild.objects(b: ComponentBuild, inputs: Inputs, way: Way) -> Vec<str> {
+    let ending = "${way.prefix()}o"
+    let out: Vec<str> = ["${b.dir()}/${module_path(m)}.$ending" for m in inputs.modules]
+    for f in b.other_sources(inputs) { out.push(in_dir(b.dir(), replace_extension(f, ending))) }
+    out
+}
+
+/// The same if GHC was told to split them, which makes a directory of objects for each module.
+fn ComponentBuild.split_objects(b: ComponentBuild, inputs: Inputs, way: Way) -> Vec<str> needs { std.sys.Fs } fails { StepFailed } {
+    let ending = "${way.prefix()}o"
+    let out: Vec<str> = []
+    for m in inputs.modules {
+        let dir = "${b.dir()}/${module_path(m)}_${ending}_split"
+        let files = std.sys.Fs.list(b.at(dir)) catch { e => fail StepFailed { code: BARE, text: std.text.from_utf8_lossy(fhc.haskell.io_message(std.bytes.of_str(if b.here == "" { b.at(dir) } else { dir }), "getDirectoryContents:openDirStream", e.kind)) } }
+        for f in files { if extension(f.name) == ".$ending" { out.push("$dir/${f.name}") } }
+    }
+    out.append_cloned(b.objects(inputs, way)[inputs.modules.len()..].to_vec())
+    out
+}
+
+fn ComponentBuild.link_library(b: ComponentBuild, inputs: Inputs) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let ways = b.library_ways()
+    if b.objects(inputs, .Static).is_empty() { return }
+    // The original looks for the plain ones first, whether it needs them or not.
+    if b.options.split_objs { let _ = b.split_objects(inputs, .Static)? }
+    let file = "${b.dir()}/${b.compiler.library_file(b.unit, .Static)}"
+    for way in ways {
+        let objects = if b.options.split_objs { b.split_objects(inputs, way)? } else { b.objects(inputs, way) }
+        let target = "${b.dir()}/${b.compiler.library_file(b.unit, way)}"
+        match way {
+            .Profiled => {
+                b.archive(target, objects)?
+                if b.options.ghci { b.join_objects("${b.dir()}/HS${b.unit}.p_o", objects)? }
+            }
+            .Static => {
+                if b.options.vanilla {
+                    b.archive(target, objects)?
+                    if b.options.ghci { b.join_objects("${b.dir()}/HS${b.unit}.o", objects)? }
+                }
+                if b.options.static_ {
+                    let o = b.library_link(objects, "${b.dir()}/libHS${b.unit}-ghc${b.compiler.version.text()}.a")
+                    o.static_lib = true
+                    b.ghc(o)?
+                }
+            }
+            .Dynamic | .ProfiledDynamic => {
+                let o = b.library_link(objects, target)
+                o.shared = true
+                o.link_mode = .Some(.Dynamic)
+                if way == .ProfiledDynamic {
+                    o.profiled = true
+                    o.profile_detail = profile_detail(b.options.library_detail, true)
+                }
+                o.frameworks = b.items(.Frameworks)
+                o.framework_dirs = b.items(.FrameworkDirs)
+                o.rpaths = b.run_paths(ways)
+                b.ghc(o)?
+            }
+        }
+    }
+}
+
+/// The options that all calls of GHC for linking a library share.
+fn ComponentBuild.library_link(b: ComponentBuild, objects: Vec<str>, target: str) -> GhcOptions needs { std.sys.Fs } {
+    GhcOptions {
+        hide_all_packages: true, no_auto_link: true, databases: b.all_databases(), this_unit: b.unit.clone(), packages: b.package_arguments(),
+        input_files: objects.clone(), output_file: target.clone(), link_libs: b.items(.ExtraLibs), link_dirs: b.existing(b.items(.ExtraLibDirs)),
+    }
+}

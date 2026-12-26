@@ -1,0 +1,187 @@
+// `ghc -M`: rules for `make` that say which files the object file of each module depends on.
+//
+// Ported from GHC.Driver.MakeFile of GHC 9.8.4.
+namespace fhc.ghc
+
+priv const START_MARK: str = "# DO NOT DELETE: Beginning of Haskell dependencies"
+priv const END_MARK: str = "# DO NOT DELETE: End of Haskell dependencies"
+
+/// `doMkDependHS`
+fn make_dependencies(roots: Vec<str>, f: Flags, units: UnitState) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.tasks.Tasks } fails { NotOurs } {
+    // Ways and their suffixes don't count here, but for those of `-dep-suffix`.
+    let flags = f.clone()
+    flags.object_suffix = "o"
+    flags.iface_suffix = "hi"
+    let suffixes = f.dep_suffixes.clone()
+    suffixes.reverse()
+    if suffixes.is_empty() { suffixes.push("") }
+    let r = Reading.of(flags, units)?
+    let g = ModuleGraph.read(roots, flags, r, f.dep_excluded)?
+    let main = g.place(f.main_module, false) is .Some(_)
+    let order = g.order(flags, main || f.no_main || f.link is .Dynamic | .Archive)?
+    let root = std.sys.Fs.resolve(".") catch { _ => fail NotOurs { why: "the current directory" } }
+    // GHC parses the whole module to know its files, and stops at the first one that is wrong.
+    let names = if f.dep_cpp { builtin_file()? } else { "" }
+    let read: Vec<Result<Vec<str>, NotOurs>> = if f.dep_cpp {
+        std.tasks.par_map_dynamic(g.nodes.view_of(), 1, { (n: ModuleNode) -> Result<Vec<str>, NotOurs> => try n.other_files(r.version_header, names) })
+    } else { [] }
+    // Where the interfaces of modules from other units are, by their names and packages
+    let found: Map<str, str> = Map.new()
+    let out = ""
+    for i in order {
+        let n = g.nodes[i]
+        let objects = with_suffixes(n.location.object, suffixes)
+        rule(mut out, root, objects, n.path)
+        if n.boot {
+            let object = n.location.object[..n.location.object.len() - 5].clone()
+            for s in suffixes { rule(mut out, root, with_suffixes(object, [s.clone()]), with_suffixes(n.location.iface, [s.clone()])[0]) }
+        }
+        if f.dep_cpp {
+            match read[i] {
+                .Ok(files) => for file in files { rule(mut out, root, objects, file) }
+                .Err(e) => fail e.clone()
+            }
+        }
+        for (list, boot) in [(n.source_imports.clone(), true), (n.imports.clone(), false)] {
+            for (name, package) in list {
+                if f.dep_excluded.contains(name) { continue }
+                let iface = ""
+                if flags.is_own_import(package) && g.place(name, boot) is .Some(k) { iface = g.nodes[k].location.iface.clone() } else {
+                    if flags.is_own_import(package) && flags.find_source(name) is .Some(_) { fail NotOurs { why: "$name has no hs-boot file" } }
+                    let key = "$name $package"
+                    if found.lookup(key) is .None { found.insert(key.clone(), units.iface_of(name, package)?) }
+                    iface = (found.lookup(key) ?? "").clone()
+                    if boot { iface.push("-boot") }
+                    if !f.dep_packages { continue }
+                }
+                let ifaces = with_suffixes(iface, suffixes)
+                for k in 0..objects.len() { rule(mut out, root, [objects[k].clone()], ifaces[k]) }
+            }
+        }
+    }
+    put_between(f.dep_file, out)?
+    0
+}
+
+/// The files besides its source that a module's text comes from: `hpm_src_files`, as `GHC.Parser` fills it. The exact compiler has the same (`Store.source_files`).
+priv fn ModuleNode.other_files(n: ModuleNode, version_header: str, names: str) -> Vec<str> needs { std.sys.Fs } fails { NotOurs } {
+    let s = n.source
+    let parsed = fhc.exact.core.parse_module(fhc.exact.core.Store.new(), s.text, n.path, s.exts, fhc.exact.flags.Flags.new().warnings)
+    if parsed.why != "" {
+        // The parser needs GHC's own names where `[]` and the like are declared.
+        let image = read_file(names)?
+        let all = fhc.exact.core.Store.initial(move image) catch { fhc.exact.BadDump { why, .. } => fail NotOurs { why } }
+        parsed = fhc.exact.core.parse_module(move all, s.text, n.path, s.exts, fhc.exact.flags.Flags.new().warnings)
+    }
+    if parsed.why != "" { fail NotOurs { why: "${n.path} doesn't parse: ${parsed.why}" } }
+    let header = if s.exts.has(.CPP) { version_header.clone() } else { "" }
+    let paths: Vec<str> = []
+    if s.marked { for x in parsed.files { paths.push(if x == "" { header.clone() } else { x.clone() }) } } else {
+        for k in 0..s.includes.len() {
+            let i = s.includes.len() - 1 - k
+            if i + 1 == s.from_options { paths.push(header.clone()) }
+            paths.push(s.includes[i].clone())
+        }
+        if s.from_options == 0 { paths.push(header.clone()) }
+    }
+    let out: Vec<str> = []
+    let own = normalise(n.path)
+    for path in paths {
+        let p = normalise(path)
+        if path == "" || path.starts_with("<") || p == own || out.contains(p) || !fhc.cabal.is_file(p) { continue }
+        out.push(p)
+    }
+    out
+}
+
+/// Where the interface file of another unit's module is: `findPackageModule`. Only if the unit has several directories does GHC look whether it is there.
+fn UnitState.iface_of(s: UnitState, name: str, package: str) -> str needs { std.sys.Fs } fails { NotOurs } {
+    let .Some((id, real)) = s.find_module(name, package) else { fail NotOurs { why: "the module $name isn't there, or several times" } }
+    let dirs = s.unit(id)?.raw.words(fhc.ghc_pkg.IMPORT_DIRS)
+    let path = "${module_path(real)}.hi"
+    if dirs.len() == 1 { return fhc.cabal.in_dir(dirs[0], path) }
+    for d in dirs { if fhc.cabal.is_file(fhc.cabal.in_dir(d, path)) { return fhc.cabal.in_dir(d, path) } }
+    fail NotOurs { why: "the interface of $name isn't there" }
+}
+
+/// `insertSuffixes`: `x.hi` and `p` give `x.p_hi`
+priv fn with_suffixes(file: str, extra: Vec<str>) -> Vec<str> {
+    let base = fhc.cabal.without_extension(file)
+    let end = fhc.cabal.extension(file)
+    [ "$base.$x${if end == "" { "" } else { end[1..].clone() }}" for x in extra ]
+}
+
+/// `writeDependency`
+priv fn rule(mut out: str, root: str, targets: Vec<str>, on: str) {
+    for i in 0..targets.len() {
+        if i > 0 { out.push(" ") }
+        push_for_make(mut out, normalise(targets[i]))
+    }
+    out.push(" : ")
+    // `makeRelative`
+    let there = normalise(on)
+    let from = if root == "/" { "/" } else { "$root/" }
+    push_for_make(mut out, if there.starts_with(from) { there[from.len()..].clone() } else { there })
+    out.push("\n")
+}
+
+/// `escapeSpaces`
+priv fn push_for_make(mut out: str, path: str) {
+    if !path.contains(" ") && !path.contains("\t") {
+        out.push(path)
+        return ()
+    }
+    for c in path.chars() {
+        if c == 32 || c == 9 { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+}
+
+/// `System.FilePath.normalise`
+fn normalise(path: str) -> str {
+    if !path.contains("//") && !path.contains("./") && !path.ends_with(".") { return path.clone() }
+    let out = if path.starts_with("/") { "/" } else { "" }
+    let first = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push("/") }
+        out.push(part)
+        first = false
+    }
+    if out == "" { out = "." }
+    if (path.ends_with("/") || path.ends_with("/.")) && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// Puts the rules into the makefile, between the two marks if it has them, else at its end, and keeps the old one as `.bak`: `beginMkDependHS`, `endMkDependHS`.
+priv fn put_between(file: str, rules: str) needs { std.sys.Fs } fails { NotOurs } {
+    let before = ""
+    let after = ""
+    if fhc.cabal.is_file(file) {
+        let old = std.sys.Fs.read_text(file) catch { _ => fail NotOurs { why: "$file can't be read" } }
+        let at: u64 = 0
+        let part = 0u32
+        while at < old.len() {
+            let end = std.bytes.find_byte(std.bytes.of_str(old), at, old.len(), '\n')
+            let line = old[at..end].clone()
+            at = end + 1
+            if part == 0 { if line == START_MARK { part = 1 } else { before.push("$line\n") } } else if part == 1 { if line == END_MARK { part = 2 } } else {
+                // The rest stays as it is, also without a line's end.
+                after = old[end - line.len()..].clone()
+                break
+            }
+        }
+        std.sys.Fs.write_atomic("$file.bak", old) catch { _ => fail NotOurs { why: "$file.bak can't be written" } }
+    }
+    std.sys.Fs.write_atomic(file, "$before$START_MARK\n$rules$END_MARK\n$after") catch { _ => fail NotOurs { why: "$file can't be written" } }
+    return ()
+}
+
+test "paths in rules" {
+    assert normalise("./a//b/./c.hs") == "a/b/c.hs" && normalise("/x/../y/") == "/x/../y/" && normalise("./") == "./" && normalise(".") == "."
+    assert with_suffixes("a/b.hi", ["", "p_"]) == ["a/b.hi", "a/b.p_hi"] && with_suffixes("a/b.hi-boot", [""]) == ["a/b.hi-boot"]
+    let out = ""
+    rule(mut out, "/r", ["./A B.o"], "/r/x/A.hs")
+    rule(mut out, "/r", ["A.o", "A.p_o"], "/rx/A.hs")
+    assert out == "A\\ B.o : x/A.hs\nA.o A.p_o : /rx/A.hs\n"
+}

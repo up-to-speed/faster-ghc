@@ -1,0 +1,399 @@
+// Gathers what the build of a unit needs from the plan. Port of what Distribution.Simple.Configure
+// decides about components (Cabal 3.14.1.0) and of setupHsScriptOptions and setupHsConfigureFlags in
+// Distribution.Client.ProjectPlanning (cabal-install 3.14.1.0), both BSD-3-Clause.
+namespace fhc.cabal
+
+/// What the builds of all units of a run share.
+pub struct Workplace {
+    pub plan: Plan
+    pub settings: ProjectSettings
+    /// The programs found for all packages.
+    pub tools: Tools
+    /// Directories of programs that the settings name for all packages.
+    pub program_dirs: Vec<str>
+    /// The environment, without `PATH`, and the variables that say where the packages' data is.
+    pub env: Vec<str>
+    /// `PATH`
+    pub path: str
+    /// Where cabal would install things for the user.
+    pub prefix: str
+    /// The databases of the compiler and the settings, then the store's and the project's.
+    pub databases: Vec<str>
+    pub project_database: str
+    pub say: Say
+    pub semaphore: str
+    /// Whether several units can be built at once. The terminal then only gets a line for each step.
+    pub parallel: bool
+    /// The file for all that is said while a unit for the store is built, with variables. Empty for
+    /// the terminal.
+    pub log_template: str
+    /// Taken while a database is changed that all units share. Holds what is known about those.
+    pub registering: std.sync.Mutex<fhc.ghc_pkg.Memory>
+}
+
+/// Gets ready to do the work on a plan's units.
+pub fn Workplace.open(plan: Plan, o: Overview, settings: ProjectSettings, say: Say, work: Work, parallel: bool) -> Workplace needs { Programs, std.sys.Env, std.tasks.Tasks } {
+    let program_dirs = settings.local.options.words(.ExtraProgPath)
+    let tools = find_tools(plan.compiler, settings.local.program_paths, search_path(program_dirs), plan.dist)
+    let inplace = false
+    for i in 0..plan.units.len() { if work.jobs[i].used && !work.jobs[i].ready && plan.is_inplace(i.to_u32()) { inplace = true } }
+    for dir in ["${plan.dist.dist}/build", plan.dist.temp()] { std.sys.Fs.make_dir_all(dir) catch { _ => () } }
+    let needed: Vec<str> = [plan.store.package_db()]
+    if inplace { needed.push(plan.dist.package_db(plan.compiler.id())) }
+    needed.sort()
+    let env: Vec<str> = []
+    let path = ""
+    for (name, value) in std.sys.Env.vars() { if name == "PATH" { path = value.clone() } else { env.push("$name=$value") } }
+    for db in needed { make_database(tools, db, env, say) }
+    for (name, dir) in o.data_dirs(work) { set_variable(mut env, name, dir) }
+    let databases = [if is_file_db(db) { real_path(db) } else { db.clone() } for db in settings.databases()]
+    databases.push(real_path(plan.store.package_db()))
+    let project_database = real_path(plan.dist.package_db(plan.compiler.id()))
+    // Detailed reports need the logs that are usual when several units are built at once.
+    let o = settings.options
+    let usual = "${o.text(.LogsDir) ?? ""}/$$compiler/$$libname.log"
+    let detailed = o.text(.BuildReporting) == .Some("detailed")
+    let log_template = if detailed || o.text(.BuildLog).is_none() && parallel { usual } else { o.text(.BuildLog) ?? "" }
+    Workplace {
+        plan: plan.clone(), settings: settings.clone(), tools, program_dirs, env, path, prefix: user_prefix(), databases, project_database, say, semaphore: "", parallel, log_template,
+        registering: std.sync.Mutex.new(fhc.ghc_pkg.Memory {}),
+    }
+}
+
+/// A program of this computer, not one that a unit brings along.
+pub fn Workplace.find(w: Workplace, name: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = w.program_dirs.clone()
+    for d in w.path.split(":") { if d != "" { dirs.push(d.clone()) } }
+    find_program(name, dirs)
+}
+
+/// Ends the work.
+pub fn Workplace.close(move w: Workplace) { let _ = std.sync.Mutex.into_inner(move w.registering) }
+
+/// Makes a package database unless it's there.
+fn make_database(tools: Tools, path: str, env: Vec<str>, say: Say) needs { Programs } {
+    if is_dir(path) { return }
+    std.sys.Fs.make_dir_all(dir_of(path)) catch { _ => () }
+    let .Some(tool) = tools.get("ghc-pkg") else { return }
+    let c = std.sys.command(tool.path)
+    c.args = ["init", path.clone()]
+    c.args.append_move(database_level(say))
+    c.stdout = .Inherit
+    c.stderr = .Inherit
+    let voice = Voice { say }
+    voice.running(c)
+    let memory = fhc.ghc_pkg.Memory {}
+    if ghc_pkg_inside(c, env, "", mut memory) is .Some(answer) { return voice.pass_on(answer) }
+    let _ = std.sys.Process.run_status(c) catch { _ => return }
+}
+
+/// A path without links in it.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) catch { _ => path.clone() } }
+
+/// Sets a variable in a list of `NAME=VALUE`.
+pub fn set_variable(mut env: Vec<str>, name: str, value: str) {
+    env.retain { e: str => !e.starts_with("$name=") }
+    env.push("$name=$value")
+}
+
+/// The directory of a package's files, unless it's unpacked anew for each build.
+pub fn Plan.source_dir(p: Plan, k: PlanPackage) -> str { if k.place is .Directory { path } { path.clone() } else { p.dist.unpacked(k.package.id()) } }
+
+/// Where a unit's build directory is, seen from the package's directory.
+pub fn build_dir_from(source: str, dir: str) -> str {
+    let root = "${without_slash(normalise(source))}/"
+    if dir.starts_with(root) { dir[root.len()..dir.len()].clone() } else { dir.clone() }
+}
+
+/// What to build of a package that is built as a whole.
+@derive(Copy)
+pub struct Stanzas { pub tests: bool, pub benchmarks: bool }
+
+/// The builds of a unit's components, dependencies first. `source` is the package's directory and
+/// `out` the one for the results. Unless it's done anew, nothing is said about it.
+pub fn Workplace.configure(w: Workplace, unit: u32, source: str, out: str, stanzas: Stanzas, voice: Voice, anew: bool) -> Vec<ComponentBuild> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { StepFailed } {
+    let p = w.plan
+    let u = p.units[unit.to_u64()]
+    let .Some(at) = p.package_of(u) else { return [] }
+    let k = p.packages[at.to_u64()]
+    if k.package.build_type() == .Make { fail StepFailed { text: "${k.package.id()}: the build type Make is not supported yet." } }
+    let whole = u.kind is .Whole { package: _ }
+    let loud = voice
+    let quiet = Voice { say: Say { level: 0, ..voice.say }, log: voice.log.clone() }
+    let voice = if anew { loud.clone() } else { quiet }
+    let description: Option<GenericPackage> = if anew { .Some(described_by(source, voice)?) } else { .None }
+    voice.notice(if p.component(u) is .Some(c) { "Configuring ${component_title(c.0, c.1)} for ${k.package.id()}..." } else { "Configuring ${k.package.id()}..." })
+    std.sys.Fs.make_dir_all(in_dir(source, "$out/build")) catch { e => fail StepFailed { text: "${e}" } }
+    let options = settled_options(k, p.compiler, voice)
+
+    let first = w.program_path(k, u)
+    let path = if first.is_empty() { w.path.clone() } else { "${std.text.join(first, ":")}:${w.path}" }
+    let extra = k.settings.options.words(.ExtraProgPath)
+    let env = w.unit_environment(k, path, out)
+    let tools = w.unit_tools(k, first)
+
+    let components: Vec<Component> = []
+    if u.kind is .Component { package: _, part } { components.push(k.package.components[part.to_u64()].clone()) } else {
+        let order = k.package.build_order(stanzas.tests, stanzas.benchmarks) catch { _ => [] }
+        for part in order { components.push(k.package.components[part.to_u64()].clone()) }
+    }
+    let values = package_values(p.compiler, k.package.name, k.package.version, u.id)
+    let dirs = if k.inplace { user_install_dirs(w.settings.options, w.prefix, values) } else { p.store.install_dirs(u.id, p.compiler.target.os) }
+    let databases = w.databases.clone()
+    if k.inplace { databases.push(w.project_database.clone()) }
+    let has_library = false
+    for c in components { if c.kind == .Library { has_library = true } }
+
+    for c in components { check_tools(k.package, c, tools)? }
+    let ready: Vec<Component> = []
+    for c in components { ready.push(with_settings(k, c, tools, env)?) }
+    if description is .Some(g) { check_package(g, k, ready, source, voice)? }
+    for c in ready { if c.kind == .ForeignLibrary { check_foreign(c, p.compiler.target)? } }
+
+    let builds: Vec<ComponentBuild> = []
+    for c in ready {
+        let libs = u.libs.clone()
+        let tool_dirs: Vec<str> = []
+        if whole {
+            for d in u.parts { if d.component == .Some((c.kind, c.name.clone())) { libs = d.libs.clone() } }
+            for (package, program) in k.package.tools_of(c) { if package == k.package.name { tool_dirs.push(in_dir(source, "$out/build/$program")) } }
+        }
+        let id = if whole && c.name != "" { "${u.id}-${c.name}" } else { u.id.clone() }
+        let includes = p.includes(k.package, c, libs, if whole && has_library && c.kind != .Library { u.id.clone() } else { "" })?
+        let exports: Vec<Export> = if c.kind == .Library || c.kind == .SubLibrary { p.exports(k.package, c, includes, id)? } else { [] }
+        let b = ComponentBuild {
+            package: k.package.clone(), component: c.clone(), unit: id, source: source.clone(), out: out.clone(), options: options.clone(), compiler: p.compiler.clone(), tools: tools.with_own(k.package, c, in_dir(source, out), path),
+            databases: databases.clone(), includes, exports, dirs: dirs.clone(), library_dirs: [], tool_dirs, env: env.clone(), here: if w.parallel { source.clone() } else { "" }, voice: loud.clone(), jobs: .None,
+            semaphore: w.semaphore.clone(), whole,
+        }
+        if b.ways().contains(.Dynamic) || b.component.is_detailed() && b.library_ways().contains(.Dynamic) { b.library_dirs = w.shared_dirs(b, u.id, false) }
+        builds.push(b)
+    }
+    if builds.is_empty() { return builds }
+    if anew && options.relocatable { w.check_relocatable(builds, databases, dirs)? }
+    let has_script = k.package.build_type() == .Configure
+    if has_script && anew { builds[0].run_configure_script(k.flags, extra, k.settings.options.words(.ConfigureOptions))? }
+    if has_script { add_more_info(mut builds)? }
+    if anew { check_foreign_code(builds, p)? }
+    builds
+}
+
+/// A package that can be moved has to have its dependencies below its own prefix, if they are in the same
+/// database.
+fn Workplace.check_relocatable(w: Workplace, builds: [ComponentBuild], databases: Vec<str>, dirs: InstallDirs) needs { std.sys.Fs } fails { StepFailed } {
+    let ids: Vec<str> = []
+    for b in builds { for i in b.includes { ids.push(i.unit.clone()) } }
+    let own = databases[databases.len() - 1]
+    let found = w.plan.entries(w.plan.closure(ids), databases)
+    found.retain { i => i.database == own }
+    found.sort_by({ (a: InstalledPackage, b: InstalledPackage) -> Ordering => a.package.cmp(b.package).then(a.library.cmp(b.library)) })
+    for i in found {
+        for d in i.paths("library-dirs") {
+            if !real_path(d).starts_with(real_path(dirs.prefix)) { fail StepFailed { code: 6667, text: "Library directory of a dependency: ${haskell_string(d)}\nis not relative to the installation prefix:\n${haskell_string(dirs.prefix)}" } }
+        }
+    }
+}
+
+/// The environment of the programs that build a unit into `out`. `path` is where they look for others.
+fn Workplace.unit_environment(w: Workplace, k: PlanPackage, path: str, out: str) -> Vec<str> {
+    let extra = k.settings.options.words(.ExtraProgPath)
+    let env = w.env.clone()
+    env.push("HASKELL_DIST_DIR=$out")
+    env.push("PATH=${if extra.is_empty() { "$path:$path" } else { "$path:${std.text.join(extra, ":")}:$path" }}")
+    env
+}
+
+/// Runs the `configure` script of a unit's package, whose results are those that `configure` would have in `out`. It needs nothing of what the unit depends on, but
+/// for programs that the script itself asks for.
+pub fn Workplace.run_script(w: Workplace, unit: u32, source: str, out: str, voice: Voice) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { StepFailed } {
+    let p = w.plan
+    let u = p.units[unit.to_u64()]
+    let .Some(at) = p.package_of(u) else { return }
+    let k = p.packages[at.to_u64()]
+    let first = w.program_path(k, u)
+    let path = if first.is_empty() { w.path.clone() } else { "${std.text.join(first, ":")}:${w.path}" }
+    let dirs = if k.inplace { user_install_dirs(w.settings.options, w.prefix, package_values(p.compiler, k.package.name, k.package.version, u.id)) } else { p.store.install_dirs(u.id, p.compiler.target.os) }
+    let b = ComponentBuild {
+        package: k.package.clone(), component: Component.new(.Library, ""), unit: u.id.clone(), source: source.clone(), out: out.clone(), options: k.build.clone(), compiler: p.compiler.clone(), tools: w.unit_tools(k, first),
+        databases: [], includes: [], exports: [], dirs, library_dirs: [], tool_dirs: [], env: w.unit_environment(k, path, out), here: if w.parallel { source.clone() } else { "" }, voice: voice.clone(), jobs: .None,
+        semaphore: "", whole: false,
+    }
+    b.run_configure_script(k.flags, k.settings.options.words(.ExtraProgPath), k.settings.options.words(.ConfigureOptions))?
+}
+
+/// The directories in which programs for a unit are looked for before those of the user: where its
+/// own tools are, then those that the settings name.
+fn Workplace.program_path(w: Workplace, k: PlanPackage, u: Unit) -> Vec<str> {
+    let out = [dir.clone() for (_, dir) in u.tool_dirs]
+    out.append_move(k.settings.options.words(.ExtraProgPath))
+    out.append_cloned(w.program_dirs)
+    drop_repeats(mut out)
+    out
+}
+
+/// The names of the .cabal files in a directory.
+fn description_files(source: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in std.sys.Fs.list(source) catch { _ => [] } if extension(e.name) == ".cabal" && without_extension(e.name) != "" && is_file(in_dir(source, e.name))]
+}
+
+/// Reads the .cabal file in a package's directory and prints what is odd about its text.
+fn described_by(source: str, voice: Voice) -> GenericPackage needs { std.sys.Fs, std.sys.Stdio } fails { StepFailed } {
+    let files = description_files(source)
+    if files.is_empty() { fail StepFailed { code: 7654, text: "No cabal file found.\nPlease create a package description file <pkgname>.cabal" } }
+    if files.len() > 1 { fail StepFailed { code: 5554, text: "Multiple cabal files found.\nPlease use only one of: ${std.text.join(files, ", ")}" } }
+    voice.info("Using Parsec parser")
+    let text = std.sys.Fs.read(in_dir(source, files[0])) catch { e => fail io_failed(e) }
+    let found = parse_carefully(text) catch { e => fail StepFailed { text: "${files[0]}:${e.row}:${e.col}: ${e.text}" } }
+    for w in found.warnings { voice.warn("${files[0]}:${w.pos.row}:${w.pos.col}: ${w.text}") }
+    found.package
+}
+
+/// Prints what is wrong with a package, and gives up if it can't be built. `ready` are the components at
+/// hand with all that belongs to them; the directories of the others are looked at too.
+fn check_package(g: GenericPackage, k: PlanPackage, ready: [Component], source: str, voice: Voice) needs { std.sys.Fs, std.sys.Stdio } fails { StepFailed } {
+    let all = ready.to_vec()
+    for c in k.package.components {
+        if ready.any({ r: Component => r.kind == c.kind && r.name == c.name }) { continue }
+        let other = c.clone()
+        other.build.merge(k.extra_dirs())
+        all.push(other)
+    }
+    let found = g.checks()
+    found.append_move(k.package.file_checks(all, source))
+    let fatal = [c.text() for c in found if c.level == .Impossible]
+    if !fatal.is_empty() { fail StepFailed { code: 5559, text: std.text.join(fatal, "\n\n") } }
+    for c in found { if c.level == .Warning { voice.warn(c.text()) } }
+}
+
+/// Where the shared libraries are that a component needs. With `inplace`, those of the same package
+/// are looked for where they are built, else where they would be installed.
+fn Workplace.shared_dirs(w: Workplace, b: ComponentBuild, unit: str, inplace: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let others: Vec<str> = []
+    for i in b.includes {
+        if i.unit != unit && !(b.whole && i.unit.starts_with("$unit-")) { others.push(i.unit.clone()) } else if !inplace { out.push(real_path(b.dirs.shared_lib)) } else {
+            out.push(real_path(b.at("${b.out}/build${if i.library == "" { "" } else { "/${i.library}" }}")))
+        }
+    }
+    out.append_move(w.plan.shared_dirs(w.plan.closure(others), b.databases))
+    drop_repeats(mut out)
+    out
+}
+
+/// The options of a package's build after all that rules some of them out.
+fn settled_options(k: PlanPackage, c: Compiler, voice: Voice) -> BuildOptions needs { std.sys.Fs, std.sys.Stdio } {
+    let o = k.build.clone()
+    if o.split_sections && o.split_objs {
+        voice.warn("--enable-split-sections and --enable-split-objs are mutually exclusive; ignoring the latter")
+        o.split_objs = false
+    }
+    if !c.has_way("p_dyn") && o.profiled_exe { o.dynamic_exe = false }
+    if o.profiled_exe && !o.profiled && !o.profiled_shared { voice.warn("Executables will be built with profiling, but library profiling is disabled. Linking will fail if any executables depend on the library.") }
+    if o.debug_info != 0 {
+        if o.strip_libs { voice.warn("Setting debug-info implies library-stripping: False") }
+        if o.strip_exes { voice.warn("Setting debug-info implies executable-stripping: False") }
+        o.strip_libs = false
+        o.strip_exes = false
+    }
+    if o.dynamic_exe && !o.profiled_exe && !o.shared { voice.warn("Executables will use dynamic linking, but a shared library is not being built. Linking will fail if any executables depend on the library.") }
+    if o.dynamic_exe && o.profiled_exe && !o.profiled_shared { voice.warn("Executables will use profiled dynamic linking, but a profiled shared library is not being built. Linking will fail if any executables depend on the library.") }
+    o
+}
+
+/// The programs for a package, with the arguments its settings give them. `dirs` are searched for
+/// those not found for all packages.
+fn Workplace.unit_tools(w: Workplace, k: PlanPackage, dirs: Vec<str>) -> Tools needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out = w.tools.clone()
+    let found: Vec<(str, str)> = []
+    for t in KNOWN_PROGRAMS { if !out.has(t.name) { if find_program(if t.name == "hscolour" { "HsColour" } else { t.name }, dirs) is .Some(path) { found.push((t.name.clone(), path)) } } }
+    if !found.is_empty() {
+        let versions = w.plan.compiler.ask_versions(found, w.plan.dist)
+        for i in 0..found.len() { out.add(Tool { name: found[i].0.clone(), path: found[i].1.clone(), version: versions[i].clone(), first: [], last: [] }) }
+    }
+    for i in 0..out.all.len() {
+        let name = out.all[i].name.clone()
+        let args = k.settings.args(name)
+        if name == "ghc" {
+            // Asking for documentation puts this option in the place of the user's.
+            if k.documentation { args = ["-haddock"] }
+            args.insert(0, "-hide-all-packages") catch { _ => () }
+        }
+        out.all[i].last = args
+    }
+    out
+}
+
+/// What the settings add to every component of a package: directories of libraries, headers and frameworks.
+fn PlanPackage.extra_dirs(k: PlanPackage) -> BuildInfo {
+    let more = BuildInfo.new()
+    for (item, opt) in [(Item.ExtraLibDirs, Opt.ExtraLibDirs), (Item.ExtraLibDirsStatic, Opt.ExtraLibDirsStatic), (Item.FrameworkDirs, Opt.ExtraFrameworkDirs), (Item.IncludeDirs, Opt.ExtraIncludeDirs)] { more.items[item.at()] = k.settings.options.words(opt) }
+    more
+}
+
+/// A component with what the settings and pkg-config add to it.
+fn with_settings(k: PlanPackage, c: Component, tools: Tools, env: Vec<str>) -> Component needs { std.sys.Process } fails { StepFailed } {
+    let out = c.clone()
+    out.build.merge(k.extra_dirs())
+    if c.build.pkgconfig.is_empty() { return out }
+    let .Some(tool) = tools.get("pkg-config") else { fail StepFailed { code: 7620, text: "The program 'pkg-config' version >=0.9.0 is required but it could not be found." } }
+    let names = [m.name.clone() for m in c.build.pkgconfig]
+    let versions = std.text.lines(pkg_config_says(tool.path, joined(["--modversion"], names), env) ?? "")
+    for i in 0..names.len() {
+        let m = c.build.pkgconfig[i]
+        let range = parse_pkg_range(m.range, k.package.spec) catch { _ => PkgRange.Any }
+        let v = if versions.len() == names.len() { versions[i].clone() } else { (pkg_config_says(tool.path, ["--modversion", m.name.clone()], env) ?? "").trim().clone() }
+        let which = "The pkg-config package '${m.name}'${if range is .Any { "" } else { " version ${range.text()}" }} is required but"
+        if v == "" { fail StepFailed { code: 7123, text: "$which it could not be found." } }
+        if !range.holds(v) { fail StepFailed { code: 7600, text: "$which the version installed on the system is version $v" } }
+    }
+    drop_repeats(mut names)
+    let flags = BuildInfo.new()
+    for word in pkg_config_words(tool.path, env, ["--cflags"], names)? { if word.starts_with("-I") { flags.items[Item.IncludeDirs.at()].push(word[2..word.len()].clone()) } else { flags.items[Item.CcOptions.at()].push(word.clone()) } }
+    for word in pkg_config_words(tool.path, env, ["--libs"], names)? {
+        if word.starts_with("-l") { flags.items[Item.ExtraLibs.at()].push(word[2..word.len()].clone()) } else if word.starts_with("-L") { flags.items[Item.ExtraLibDirs.at()].push(word[2..word.len()].clone()) } else { flags.items[Item.LdOptions.at()].push(word.clone()) }
+    }
+    for word in pkg_config_words(tool.path, env, ["--libs", "--static"], names)? {
+        if word.starts_with("-l") { flags.items[Item.ExtraLibsStatic.at()].push(word[2..word.len()].clone()) } else if word.starts_with("-L") { flags.items[Item.ExtraLibDirsStatic.at()].push(word[2..word.len()].clone()) }
+    }
+    out.build.merge(flags)
+    out
+}
+
+fn pkg_config_words(program: str, env: Vec<str>, question: Vec<str>, names: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { StepFailed } {
+    let .Some(text) = pkg_config_says(program, joined(question, names), env) else { fail StepFailed { status: 1 } }
+    words_of(text)
+}
+
+fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// Checks that the programs a component names are there, in versions it accepts.
+fn check_tools(p: Package, c: Component, tools: Tools) fails { StepFailed } {
+    let wanted: Vec<(str, VersionRange)> = []
+    let of_packages = p.tools_of(c)
+    for t in c.build.build_tool_depends { if t.package != p.name { wanted.push((t.program.clone(), t.range.clone())) } }
+    for t in c.build.build_tools { if !of_packages.contains((p.name.clone(), t.program.clone())) { wanted.push((t.program.clone(), t.range.clone())) } }
+    for (name, range) in wanted {
+        if !is_known_program(name) { continue }
+        let any = range.is_any()
+        let which = if any { "" } else { " version ${range.text()}" }
+        let .Some(t) = tools.get(name) else { fail StepFailed { code: if any { 6666 } else { 7620 }, text: "The program '$name'$which is required but it could not be found." } }
+        if any { continue }
+        let .Some(v) = t.version else { fail StepFailed { code: 1008, text: "The program '$name'$which is required but the version of ${t.path} could not be determined." } }
+        if !range.contains(v) { fail StepFailed { code: 8038, text: "The program '$name'$which is required but the version found at ${t.path} is version ${v.text()}" } }
+    }
+}
+
+/// Checks that a foreign library can be built for a system.
+fn check_foreign(c: Component, t: Target) fails { StepFailed } {
+    let static_ = c.foreign_type == .Static
+    let problem = if t.os == "osx" {
+        if static_ { "We can currently only build shared foreign libraries on OSX" } else if !c.mod_def_files.is_empty() { "Module definition file not supported on OSX" } else if c.version_info.is_some() { "Foreign library versioning not currently supported on OSX" } else { "" }
+    } else if t.os == "linux" {
+        if static_ { "We can currently only build shared foreign libraries on Linux" } else if !c.mod_def_files.is_empty() { "Module definition file not supported on Linux" } else if c.version_info.is_some() && c.version_linux.is_some() { "You must not specify both lib-version-info and lib-version-linux" } else { "" }
+    } else { "" }
+    if problem != "" { fail StepFailed { code: 4574, text: "Cannot build some foreign libraries: $problem" } }
+}

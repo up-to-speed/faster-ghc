@@ -1,0 +1,549 @@
+// A stand-in for GHC, ghc-pkg, ar, ld and the other programs that builds run, for tests that would
+// take too long with the real ones. It answers questions as the real program did when it was asked,
+// notes every other call with all that matters in it, and writes small files where the real program
+// would put its results. Which program it is depends on the name it's started by.
+//
+// It lives in `ROOT/bin`. `ROOT/answers/TOOL/QUESTION` has an exit status in the first line and then
+// what the program printed; `ROOT/real/TOOL` has the path of a program that does the work itself.
+// The variable MOCK_LOG names the file for the notes, one JSON object on each line. MOCK_MISSING
+// has C headers and libraries, with commas between them, that the C compiler doesn't find.
+//
+// Sources can say what happens to them:
+//     -- warn: TEXT      the compiler prints a warning
+//     -- fail: TEXT      the compiler prints an error and fails
+//     -- undocumented: TEXT  haddock prints an error and fails
+//     -- run: COMMANDS   the program made of this module runs them with `sh`
+//     -- quiet: YES      that program doesn't say its name first
+// The program for a `detailed` test suite NAME writes the results in `$CASE/p/NAME.logs` where cabal
+// asks for them.
+namespace fhc.cabal.mock
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, fhc.limit.Kernel } {
+        let over = std.sync.WaitFlag.new()
+        let status: u8 = 0
+        scope {
+            let watcher = fork { fhc.limit.watch(8192, over, "a stand-in takes more than 8 GB of memory") }
+            status = play(std.os.args())
+            over.notify_all()
+            watcher.join_ok()
+        }
+        over.close()
+        status
+    }
+}
+
+/// The program that is played.
+struct Role {
+    /// `ghc`, `ar` and so on, without a version.
+    name: str
+    root: str
+    args: Vec<str>
+}
+
+/// What is noted about a call.
+@derive(std.Json)
+struct Call { tool: str, cwd: str, args: Vec<str>, env: Vec<str>, files: Vec<str> }
+
+fn play(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    let me = std.sys.Process.self_path() catch { _ => return 99 }
+    let r = Role { name: plain_name(fhc.cabal.file_name(me)), root: fhc.cabal.dir_of(fhc.cabal.dir_of(me)), args: args.clone() }
+    if r.answered() is .Some(code) { return code }
+    r.note()
+    let real = fhc.cabal.text_of("${r.root}/real/${r.name}").trim().clone()
+    if real != "" {
+        let c = std.sys.command(real)
+        c.args = args.clone()
+        let exit = fhc.cabal.on_terminal(c) catch { e => return r.fails("${e}") }
+        return if exit is .Code { code } { code } else { 1 }
+    }
+    match r.name {
+        "ghc" => r.ghc(), "ar" => r.ar(), "ld" => r.ld(), "strip" => r.strip(), "cc" => r.cc(), "program" => r.program(), "setup" => r.setup(), "hpc" => r.hpc(), "haddock" => r.haddock(), "pkg-config" => r.pkg_config(), _ => r.convert(),
+    }
+}
+
+/// `ghc-pkg` for `ghc-pkg-9.8.4` and `haddock` for `haddock-ghc-9.8.4`
+fn plain_name(file: str) -> str {
+    let end = file.len()
+    while end > 0 && (file.byte(end - 1) >= '0' && file.byte(end - 1) <= '9' || file.byte(end - 1) == '.' || file.byte(end - 1) == '-') { end -= 1 }
+    if end == 0 || end == file.len() { return file.clone() }
+    let name = file[0..end].clone()
+    if name.ends_with("-ghc") { name[0..name.len() - 4].clone() } else { name }
+}
+
+/// Answers a question that the real program was asked before.
+fn Role.answered(r: Role) -> Option<u8> needs { std.sys.Host } {
+    if r.args.is_empty() || !r.args[0].starts_with("-") && r.args[0] != "version" { return .None }
+    // Options that a package always adds don't matter.
+    let path = "${r.root}/answers/${r.name}/${r.args[0].replace("/", "%")}"
+    if !fhc.cabal.is_file(path) { return .None }
+    let text = fhc.cabal.text_of(path)
+    let end = text.find("\n") catch { _ => return .None }
+    std.sys.Stdio.write_out(text[end + 1..text.len()]) catch { _ => () }
+    .Some(if text[0..end] == "0" { 0 } else { 1 })
+}
+
+/// Notes the call.
+fn Role.note(r: Role) needs { std.sys.Host } {
+    let .Some(log) = std.sys.Env.var("MOCK_LOG") else { return }
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if !k.starts_with("MOCK_") && k != "_" && k != "PWD" && k != "OLDPWD" && k != "SHLVL"]
+    env.sort()
+    let files: Vec<str> = []
+    for a in r.args { if a.starts_with("@") { files.push("$a\n${fhc.cabal.text_of(a[1..a.len()])}") } else if r.name == "cc" && a.ends_with(".c") { files.push(fhc.cabal.text_of(a)) } }
+    if r.name == "haddock" { files.push(fhc.cabal.text_of(option(r.words(), "prologue"))) }
+    let c = Call { tool: r.name.clone(), cwd: std.sys.Fs.resolve(".") catch { _ => "" }, args: r.args.clone(), env, files }
+    fhc.cabal.append_text(log, "${std.json.encode(c)}\n")
+}
+
+fn Role.fails(r: Role, text: str) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("${r.name}: $text")
+    1
+}
+
+/// The first digits of a text's hash.
+fn mark(text: str) -> str { fhc.cabal.hash_text(text)[0..16].clone() }
+
+/// Writes a file and the directories it is in.
+fn put(path: str, text: str) needs { std.sys.Host } {
+    std.sys.Fs.make_dir_all(fhc.cabal.dir_of(path)) catch { _ => () }
+    std.sys.Fs.write_atomic(path, text) catch { e => std.sys.Stdio.eprintln("${e}") }
+}
+
+/// The arguments, with those from response files in the place of the files' names.
+fn Role.words(r: Role) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for a in r.args {
+        if !a.starts_with("@") {
+            out.push(a.clone())
+            continue
+        }
+        for line in std.text.lines(fhc.cabal.text_of(a[1..a.len()])) { if line != "" { out.push(line.replace("\\", "")) } }
+    }
+    out
+}
+
+// ---- GHC ----
+
+/// Options with a value in the next word.
+const WITH_VALUE: [str; 33] = [
+    "-o", "-odir", "-hidir", "-stubdir", "-dumpdir", "-hiedir", "-hpcdir", "-outputdir", "-osuf", "-hisuf", "-hcsuf", "-dynosuf", "-dynhisuf", "-dyno", "-package-db", "-package-id",
+    "-package", "-package-env", "-this-unit-id", "-this-package-name", "-working-dir", "-main-is", "-x", "-framework", "-framework-path", "-dylib-install-name", "-jsem", "-pgmc", "-pgma", "-pgml", "-pgmP", "-pgmF", "-unit",
+]
+
+/// A call of GHC.
+struct Order { values: Map<str, str>, flags: Set<str>, dirs: Vec<str>, inputs: Vec<str> }
+
+fn Order.of(words: Vec<str>) -> Order {
+    let o = Order { values: Map.new(), flags: Set.new(), dirs: [], inputs: [] }
+    let i: u64 = 0
+    while i < words.len() {
+        let a = words[i].clone()
+        i += 1
+        if fhc.cabal.is_among(WITH_VALUE, a) {
+            if i < words.len() { o.values.insert(a, words[i].clone()) }
+            i += 1
+        } else if a == "-i" { o.dirs.clear() } else if a.starts_with("-i") {
+            let dirs = a[2..a.len()].clone()
+            for d in dirs.split(":") { o.dirs.push(d.clone()) }
+        } else if a.starts_with("-") || a.starts_with("+") { o.flags.insert(a) } else { o.inputs.push(a) }
+    }
+    o
+}
+
+fn Order.value(o: Order, name: str, other: str) -> str { if o.values.index_of_str_opt(name) is .Some(at) { o.values.values_view()[at].clone() } else { other.clone() } }
+
+/// A path in a directory that may not be given.
+fn below(dir: str, path: str) -> str { if dir == "" { path.clone() } else { "$dir/$path" } }
+
+/// The rest of each comment with a remark for this program.
+fn remarks(text: str, kind: str) -> Vec<str> {
+    let head = "-- $kind: "
+    let out: Vec<str> = []
+    for line in std.text.lines(text) { if line.starts_with(head) { out.push(line[head.len()..line.len()].clone()) } }
+    out
+}
+
+fn Role.ghc(r: Role) -> u8 needs { std.sys.Host } {
+    let o = Order.of(r.words())
+    if o.flags.contains("--abi-hash") {
+        let text = mark("${std.text.join(o.inputs, " ")} ${o.value("-this-unit-id", "")}")
+        std.sys.Stdio.write_out("$text$text\n") catch { _ => () }
+        return 0
+    }
+    if o.flags.contains("-E") {
+        // The C preprocessor alone.
+        let text = ""
+        for i in o.inputs { text.push("# 1 \"$i\"\n${fhc.cabal.text_of(i)}") }
+        put(o.value("-o", "a.i"), text)
+        return 0
+    }
+    if o.flags.contains("--interactive") {
+        // What is typed comes back, and `exit N` ends the session with that status. cabal leaves the
+        // order of several components to the file system.
+        if o.values.index_of_str_opt("-unit").is_some() { o.inputs.sort() }
+        let said = "mock GHCi: ${std.text.join(o.inputs, " ")}\n"
+        let typed = std.sys.Stdio.read_all_bytes(1 << 20) catch { _ => std.bytes.Bytes.new() }
+        let status: u8 = 0
+        for line in std.text.lines(std.text.from_utf8_lossy(typed.view_of())) {
+            said.push("> $line\n")
+            if line.starts_with("exit ") { status = fhc.cabal.parse_number(line[5..line.len()]).to_u8() }
+        }
+        std.sys.Stdio.write_out("${said}Leaving GHCi.\n") catch { _ => () }
+        return status
+    }
+    let sources: Vec<(str, str)> = []
+    let objects: Vec<str> = []
+    for i in o.inputs {
+        if i.ends_with(".o") || i.ends_with("_o") || i.ends_with(".a") {
+            objects.push(i.clone())
+            continue
+        }
+        let ending = fhc.cabal.extension(i)
+        let known = fhc.cabal.is_among([".hs", ".lhs", ".hsig", ".lhsig", ".c", ".cc", ".cpp", ".cxx", ".cmm", ".S", ".s", ".m", ".js"], ending)
+        if known {
+            sources.push(("", i.clone()))
+            continue
+        }
+        let .Some(path) = o.find(i) else { return r.fails("Can't find $i") }
+        sources.push((i.clone(), path))
+    }
+    let programs: Vec<str> = []
+    let loud = !o.flags.contains("-v0") && !o.flags.contains("-w")
+    for n in 0..sources.len() {
+        let (name, path) = sources[n].clone()
+        if !fhc.cabal.is_file(path) { return r.fails("can't find file: $path") }
+        let text = fhc.cabal.text_of(path)
+        for w in remarks(text, "warn") { std.sys.Stdio.eprintln("$path:1:1: warning: $w") }
+        for w in remarks(text, "fail") {
+            std.sys.Stdio.eprintln("\n$path:1:1: error: $w")
+            return 1
+        }
+        let haskell = path.ends_with("hs") || path.ends_with("hsig")
+        let place = o.place(if name != "" { fhc.cabal.module_path(name) } else if haskell { fhc.cabal.module_path(module_in(text)) } else { fhc.cabal.without_extension(path) }, haskell)
+        let what = "$path ${mark(text)}"
+        let made = "object of $what\n"
+        for line in remarks(text, "run") { made.push("run: $line\n") }
+        if !remarks(text, "quiet").is_empty() { made.push("quiet: yes\n") }
+        if haskell && loud && !o.flags.contains("-c") && fhc.cabal.text_of(place.object) != made { std.sys.Stdio.write_out("[${n + 1} of ${sources.len()}] Compiling $path ( $path, ${place.object} )\n") catch { _ => () } }
+        if !o.flags.contains("-fno-code") {
+            put(place.object, made)
+            objects.push(place.object.clone())
+        }
+        if haskell { put(place.interface, "interface of $what\n") }
+        if haskell && o.flags.contains("-fhpc") { put("${o.value("-hpcdir", ".hpc")}/${o.value("-this-unit-id", "")}/${place.name.replace("/", ".")}.mix", "parts of $what\n") }
+        if o.flags.contains("-dynamic-too") {
+            put(place.shared_object, made)
+            if haskell { put(place.shared_interface, "interface of $what\n") }
+        }
+        if haskell && text.contains("foreign export") { put("${below(o.value("-stubdir", ""), place.name)}_stub.h", "stubs of $what\n") }
+    }
+    let out = o.value("-o", "")
+    if out == "" || o.flags.contains("-c") || o.flags.contains("-no-link") { return 0 }
+    let parts = ""
+    let commands: Vec<str> = []
+    let quiet = false
+    for f in objects {
+        if !fhc.cabal.is_file(f) { return r.fails("no such file: $f") }
+        let text = fhc.cabal.text_of(f)
+        parts.push("${fhc.cabal.file_name(f)} ${mark(text)}\n")
+        for line in std.text.lines(text) {
+            if line.starts_with("run: ") { commands.push(line[5..line.len()].clone()) }
+            if line.starts_with("quiet: ") { quiet = true }
+        }
+    }
+    if o.flags.contains("-shared") || o.flags.contains("-staticlib") {
+        put(out, "library of\n$parts")
+        return 0
+    }
+    let player = if fhc.cabal.file_name(out) == "setup" { "setup" } else { "program" }
+    put(out, "#!/bin/sh\n# program of\n${std.text.join(["# $l\n" for l in std.text.lines(parts)], "")}${if quiet { "MOCK_QUIET=1 " } else { "" }}'${r.root}/bin/$player' \"$$0\" \"$$@\" || exit\n${std.text.join(commands, "\n")}\n")
+    fhc.cabal.set_mode(out, 0o755) catch { _ => () }
+    0
+}
+
+/// The file of a module.
+fn Order.find(o: Order, name: str) -> Option<str> needs { std.sys.Host } {
+    let dirs = o.dirs.clone()
+    if dirs.is_empty() { dirs.push("") }
+    for d in dirs { for e in [".hs", ".lhs", ".hsig", ".lhsig"] { if fhc.cabal.is_file(below(d, "${fhc.cabal.module_path(name)}$e")) { return .Some(below(d, "${fhc.cabal.module_path(name)}$e")) } } }
+    .None
+}
+
+/// The name in a module's first line that has one.
+fn module_in(text: str) -> str {
+    for line in std.text.lines(text) {
+        let words = fhc.cabal.words_of(line)
+        if words.len() > 1 && (words[0] == "module" || words[0] == "signature") { return words[1].replace("(", "") }
+    }
+    "Main"
+}
+
+/// Where the results for a source go.
+struct Place { name: str, object: str, interface: str, shared_object: str, shared_interface: str }
+
+fn Order.place(o: Order, name: str, haskell: bool) -> Place {
+    let all = o.value("-outputdir", "")
+    let objects = below(o.value("-odir", all), name)
+    let interfaces = below(o.value("-hidir", all), name)
+    let single = if haskell && !o.flags.contains("-c") { "" } else { o.value("-o", "") }
+    Place {
+        name: name.clone(), object: if single != "" { single } else { "$objects.${o.value("-osuf", "o")}" }, interface: "$interfaces.${o.value("-hisuf", "hi")}",
+        shared_object: "$objects.${o.value("-dynosuf", "dyn_o")}", shared_interface: "$interfaces.${o.value("-dynhisuf", "dyn_hi")}",
+    }
+}
+
+// ---- Libraries ----
+
+/// Makes an archive as BSD's `ar` does, or adds to one.
+fn Role.ar(r: Role) -> u8 needs { std.sys.Host } {
+    let names = [w.clone() for w in r.words() if !w.starts_with("-")]
+    if names.is_empty() { return r.fails("no archive") }
+    let all = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read(names[0])) is .Ok(old) { all.push_bytes(old) } else { all.push_str("!<arch>\n") }
+    for f in names[1..] {
+        let data = std.sys.Fs.read(f) catch { _ => return r.fails("$f: No such file or directory") }
+        let name = fhc.cabal.file_name(f)
+        while name.len() % 4 != 0 { name.push(" ") }
+        let size = name.len() + data.len()
+        all.push_str("${padded("#1/${name.len()}", 16)}${padded("1700000000", 12)}${padded("501", 6)}${padded("20", 6)}${padded("100644", 8)}${padded("$size", 10)}`\n$name")
+        all.push_bytes(data)
+        if size % 2 == 1 { all.push_byte(10) }
+    }
+    std.sys.Fs.write_atomic(names[0], all.view_of()) catch { e => return r.fails("${e}") }
+    0
+}
+
+fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+/// Joins object files.
+fn Role.ld(r: Role) -> u8 needs { std.sys.Host } {
+    let out = "a.out"
+    let parts = "joined\n"
+    let words = r.words()
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "-o" && i < words.len() {
+            out = words[i].clone()
+            i += 1
+        } else if !w.starts_with("-") {
+            if !fhc.cabal.is_file(w) { return r.fails("file not found: $w") }
+            parts.push("${fhc.cabal.file_name(w)} ${mark(fhc.cabal.text_of(w))}\n")
+        }
+    }
+    put(out, parts)
+    0
+}
+
+fn Role.strip(r: Role) -> u8 needs { std.sys.Host } {
+    for f in r.args {
+        if f.starts_with("-") { continue }
+        if !fhc.cabal.is_file(f) { return r.fails("can't open file: $f") }
+        fhc.cabal.append_text(f, "# stripped\n")
+    }
+    0
+}
+
+/// The C compiler, which cabal only uses to see whether headers and libraries are there.
+fn Role.cc(r: Role) -> u8 needs { std.sys.Host } {
+    let missing = Set.new<str>()
+    if std.sys.Env.var("MOCK_MISSING") is .Some(list) { for x in list.split(",") { missing.insert(x.clone()) } }
+    let out = ""
+    for i in 0..r.args.len() {
+        let a = r.args[i].clone()
+        if a == "-o" && i + 1 < r.args.len() { out = r.args[i + 1].clone() }
+        if a.starts_with("-l") && missing.contains(a[2..a.len()].clone()) { return r.fails("library not found for $a") }
+        if !a.ends_with(".c") { continue }
+        for line in std.text.lines(fhc.cabal.text_of(a)) {
+            let words = fhc.cabal.words_of(line)
+            if words.len() == 2 && words[0] == "#include" && missing.contains(words[1].replace("\"", "")) { return r.fails("${words[1]} file not found") }
+        }
+    }
+    if out != "" { put(out, "made by cc\n") }
+    0
+}
+
+// ---- Other programs ----
+
+/// Preprocessors copy their input and put a line before it.
+fn Role.convert(r: Role) -> u8 needs { std.sys.Host } {
+    let out = ""
+    let dir = ""
+    let input = ""
+    let words = r.words()
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w == "-o" && i < words.len() {
+            out = words[i].clone()
+            i += 1
+        } else if w.starts_with("--output-dir=") { dir = w[13..w.len()].clone() } else if w.starts_with("--output=") { out = w[9..w.len()].clone() } else if w.starts_with("-O") { out = w[2..w.len()].clone() } else if !w.starts_with("-") { input = w }
+    }
+    if out == "" || input == "" { return r.fails("no work for ${std.text.join(r.args, " ")}") }
+    if !fhc.cabal.is_file(input) { return r.fails("can't find $input") }
+    let text = fhc.cabal.text_of(input)
+    for w in remarks(text, "fail") { return r.fails("$input: $w") }
+    put(below(dir, out), "-- made by ${r.name} from $input\n$text")
+    0
+}
+
+/// Reads modules and writes pages, an interface file, or a list for Hoogle, as the arguments say.
+fn Role.haddock(r: Role) -> u8 needs { std.sys.Host } {
+    let words = r.words()
+    let dir = option(words, "odir")
+    let name = option(words, "package-name")
+    let about = "made for $name\n"
+    let linked = fhc.cabal.is_among(words, "--hyperlinked-source")
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        if w.starts_with("--read-interface=") {
+            let parts = [p.clone() for p in w.split(",")]
+            if !fhc.cabal.is_file(parts[parts.len() - 1]) { return r.fails("can't read ${parts[parts.len() - 1]}") }
+        }
+        // What GHC made is in a copy that is only there for a moment.
+        if (w == "--optghc=-odir" || w == "--optghc=-hidir") && i + 1 < words.len() {
+            let folder = words[i + 1][9..words[i + 1].len()].clone()
+            let made: Vec<str> = []
+            fhc.cabal.files_below(folder, "", mut made)
+            made.sort()
+            for f in made { about.push("${w[10..w.len()]} $f\n") }
+        }
+        if w.starts_with("-") { continue }
+        if !fhc.cabal.is_file(w) { return r.fails("can't find file: $w") }
+        let text = fhc.cabal.text_of(w)
+        for x in remarks(text, "warn") { std.sys.Stdio.eprintln("$w:1:1: warning: $x") }
+        for x in remarks(text, "undocumented") {
+            std.sys.Stdio.eprintln("\n$w:1:1: error: $x")
+            return 1
+        }
+        about.push("$w ${mark(text)}\n")
+        std.sys.Stdio.write_out("100% in '$w'\n") catch { _ => () }
+        if linked { put("$dir/src/${module_in(text)}.html", "source of $w\n") }
+    }
+    put(option(words, "dump-interface"), "interface\n$about")
+    if fhc.cabal.is_among(words, "--html") { put("$dir/index.html", "pages\n$about") }
+    if fhc.cabal.is_among(words, "--hoogle") { put("$dir/${name.replace(":", "-")}.txt", "list\n$about") }
+    if fhc.cabal.is_among(words, "--quickjump") { put("$dir/doc-index.json", "index\n$about") }
+    0
+}
+
+/// The modules that pkg-config knows.
+const MODULES: [(str, str); 3] = [("foo-c", "2.0.1"), ("zlib", "1.3.1"), ("tiny", "0.9-rc1")]
+
+/// Says where the C libraries of modules are.
+fn Role.pkg_config(r: Role) -> u8 needs { std.sys.Host } {
+    let shared = true
+    let flags: Vec<str> = []
+    for a in r.args[1..] {
+        if a == "--static" { shared = false }
+        if a.starts_with("--") { continue }
+        let version = ""
+        for (name, v) in MODULES { if name == a { version = v.clone() } }
+        if version == "" { return r.fails("Package $a was not found in the pkg-config search path.") }
+        match r.args[0] {
+            "--modversion" => std.sys.Stdio.write_out("$version\n") catch { _ => () },
+            "--cflags" => flags.push("-I/opt/$a/include -D$a=1"),
+            "--libs" => flags.push("-L/opt/$a/lib -l$a${if shared { " -pthread" } else { " -lm" }}"),
+            _ => return r.fails("Unknown option ${r.args[0]}"),
+        }
+    }
+    if !flags.is_empty() { std.sys.Stdio.write_out("${std.text.join(flags, " ")} \n") catch { _ => () } }
+    0
+}
+
+/// Sums up what programs counted, or makes a report of it.
+fn Role.hpc(r: Role) -> u8 needs { std.sys.Host } {
+    let read = ""
+    for a in r.args { if a.ends_with(".tix") && !a.starts_with("--") { read.push(fhc.cabal.text_of(a)) } }
+    if read == "" { return r.fails("no counts") }
+    if option(r.args, "output") != "" { put(option(r.args, "output"), "sum of\n$read") } else { put("${option(r.args, "destdir")}/hpc_index.html", "report on\n$read") }
+    0
+}
+
+/// What programs do before the commands in their sources.
+fn Role.program(r: Role) -> u8 needs { std.sys.Host } {
+    if r.args.is_empty() { return 1 }
+    if r.args[0].ends_with("Stub") { return r.run_tests() }
+    if std.sys.Env.var("HPCTIXFILE") is .Some(file) { put(file, "counts of ${fhc.cabal.file_name(r.args[0])}\n") }
+    if std.sys.Env.var("MOCK_QUIET").is_some() { return 0 }
+    std.sys.Stdio.write_out("this is ${fhc.cabal.file_name(r.args[0])}${std.text.join([" [$a]" for a in r.args[1..]], "")}\n") catch { _ => () }
+    0
+}
+
+/// The program of a `detailed` test suite. Its input is `("FILE",UnqualComponentName "NAME")`.
+fn Role.run_tests(r: Role) -> u8 needs { std.sys.Host } {
+    let asked = std.sys.Stdio.read_all_bytes(100000) catch { _ => return r.fails("no input") }
+    let words = [w.clone() for w in std.text.from_utf8_lossy(asked.view_of()).split("\"")]
+    if words.len() != 5 { return r.fails("not understood: ${std.text.join(words, "\"")}") }
+    let logs = fhc.cabal.text_of("${std.sys.Env.var("CASE") ?? ""}/p/${words[3]}.logs").trim().clone()
+    std.sys.Stdio.write_out("running ${words[3]}${std.text.join([" [$a]" for a in r.args[1..]], "")}\n") catch { _ => () }
+    std.sys.Stdio.eprintln("on stderr")
+    if std.sys.Env.var("HPCTIXFILE") is .Some(file) { put(file, "counts of ${words[3]}\n") }
+    std.sys.Fs.write_atomic(words[1], "TestSuiteLog {testSuiteName = UnqualComponentName \"${words[3]}\", testLogs = $logs, logFile = \"${words[1]}\"}") catch { e => return r.fails("${e}") }
+    if logs.contains("= Error ") { 2 } else if logs.contains("= Fail ") { 1 } else { 0 }
+}
+
+/// A package's own `Setup`, which remembers how it was configured and makes something to install.
+fn Role.setup(r: Role) -> u8 needs { std.sys.Host } {
+    if r.args.len() < 2 { return 1 }
+    let out = option(r.args, "builddir")
+    let command = r.args[1].clone()
+    std.sys.Stdio.write_out("setup: $command\n") catch { _ => () }
+    if command == "configure" {
+        put("$out/setup-config", "${std.text.join([a.clone() for a in r.args[2..]], "\n")}\n")
+        return 0
+    }
+    let known: Vec<str> = [l.clone() for l in std.text.lines(fhc.cabal.text_of("$out/setup-config"))]
+    if known.is_empty() { return r.fails("run configure first") }
+    let unit = option(known, "ipid")
+    let lib = option(known, "libdir")
+    if fhc.cabal.is_among(r.args, "--inplace") { lib = "$out/build" }
+    match command {
+        "build" => put("$out/build/made", "made by a Setup\n"),
+        "test" | "bench" => {
+            std.sys.Stdio.write_out("${std.text.join([a.clone() for a in r.args[2..]], "\n")}\n") catch { _ => () }
+            if r.args[r.args.len() - 1] == "wrong" { return 1 }
+        }
+        "haddock" => {
+            for e in std.sys.Fs.list(".") catch { _ => [] } {
+                if fhc.cabal.extension(e.name) != ".cabal" { continue }
+                let name = fhc.cabal.without_extension(e.name)
+                for line in std.text.lines(fhc.cabal.text_of(e.name)) {
+                    let words = fhc.cabal.words_of(line)
+                    if fhc.cabal.is_among(r.args, "--for-hackage") && words.len() == 2 && words[0] == "version:" { name = "$name-${words[1]}-docs" }
+                }
+                put("$out/doc/html/$name/index.html", "made by a Setup\n")
+            }
+        }
+        "copy" => put("${option(r.args, "destdir")}/$lib/made", fhc.cabal.text_of("$out/build/made")),
+        "register" => {
+            let name = ""
+            let version = ""
+            for e in std.sys.Fs.list(".") catch { _ => [] } {
+                if fhc.cabal.extension(e.name) != ".cabal" { continue }
+                for line in std.text.lines(fhc.cabal.text_of(e.name)) {
+                    let words = fhc.cabal.words_of(line)
+                    if words.len() == 2 && name == "" && std.text.ascii_lower_str(words[0]) == "name:" { name = words[1].clone() }
+                    if words.len() == 2 && version == "" && std.text.ascii_lower_str(words[0]) == "version:" { version = words[1].clone() }
+                }
+            }
+            put(option(r.args, "gen-pkg-config"), "name: $name\nversion: $version\nvisibility: public\nid: $unit\nkey: $unit\nabi: ${mark(name)}${mark(version)}\nexposed: True\nimport-dirs: $lib\nlibrary-dirs: $lib\n")
+        }
+        _ => (),
+    }
+    0
+}
+
+/// The value of the last option `--NAME=VALUE`.
+fn option(words: Vec<str>, name: str) -> str {
+    let out = ""
+    let head = "--$name="
+    for w in words { if w.starts_with(head) { out = w[head.len()..w.len()].clone() } }
+    out
+}

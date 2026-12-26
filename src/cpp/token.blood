@@ -1,0 +1,388 @@
+/// C tokens, as clang splits up a file in assembler mode with traditional preprocessing.
+namespace fhc.cpp
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Eof
+    /// The end of a directive's line
+    Eod
+    /// White space, which traditional mode keeps
+    Space
+    Comment
+    Ident
+    Number
+    Char
+    Str
+    LParen
+    RParen
+    Comma
+    Ellipsis
+    Period
+    Amp
+    AmpAmp
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Exclaim
+    ExclaimEq
+    Tilde
+    Caret
+    Less
+    LessLess
+    LessEq
+    Greater
+    GreaterGreater
+    GreaterEq
+    Pipe
+    PipePipe
+    Equal
+    EqualEqual
+    Question
+    Colon
+    Hash
+    HashHash
+    /// Punctuation nothing here asks about, unfinished literals, and characters C has no use for
+    Other
+}
+
+/// Starts a line.
+const LINE_START: u8 = 1
+/// Has white space before it, which isn't a token of its own.
+const SPACED: u8 = 2
+/// Starts a line in the file itself, so a `#` here is a directive.
+const PHYSICAL: u8 = 4
+/// The name of a macro that must stay as it is, because it was met inside its own expansion.
+const FIXED: u8 = 8
+/// Comes out of a macro.
+const EXPANDED: u8 = 16
+/// Has backslash-newlines in it, which don't belong to its text.
+const SPLICED: u8 = 32
+
+@derive(Copy)
+priv struct Tok {
+    kind: Kind
+    flags: u8
+    /// The name id of an identifier.
+    name: u32
+    /// The token's bytes in `Cpp.text`.
+    start: u32
+    end: u32
+    line: u32
+    col: u32
+}
+
+// What a byte can start
+const B_OTHER: u8 = 0
+const B_BLANK: u8 = 1
+const B_NEWLINE: u8 = 2
+const B_IDENT: u8 = 3
+const B_DIGIT: u8 = 4
+const B_QUOTE: u8 = 5
+const B_WIDE: u8 = 6
+const B_PUNCT: u8 = 7
+
+priv fn build_bytes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let b = i.to_u8()
+        t[i] = if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' { B_IDENT }
+            else if b >= '0' && b <= '9' { B_DIGIT }
+            else if b == ' ' || b == '\t' || b == 11 || b == 12 { B_BLANK }
+            else if b == '\n' || b == '\r' { B_NEWLINE }
+            else if b == '"' || b == '\'' { B_QUOTE }
+            else if b >= 0x80 { B_WIDE }
+            else if b > ' ' && b < 127 { B_PUNCT }
+            else { B_OTHER }
+    }
+    t
+}
+
+const BYTES: [u8; 256] = build_bytes()
+
+@inline
+priv fn class(b: u8) -> u8 { BYTES[b.to_u64()] }
+
+priv fn blank(b: u8) -> bool { class(b) == B_BLANK || class(b) == B_NEWLINE }
+
+/// The length of the backslash-newline at `i`, blanks between them included, or 0.
+priv fn splice(text: [u8], i: u64) -> u64 {
+    if text[i] != '\\' { return 0 }
+    let j = i + 1
+    while class(text[j]) == B_BLANK { j += 1 }
+    if text[j] == '\r' && text[j + 1] == '\n' { return j + 2 - i }
+    if text[j] == '\n' || text[j] == '\r' { return j + 1 - i }
+    0
+}
+
+/// The end of the identifier at `i`. Clang lets every character outside ASCII continue one.
+priv fn ident_end(text: [u8], i: u64) -> u64 {
+    let j = i
+    loop {
+        let k = class(text[j])
+        if k == B_IDENT || k == B_DIGIT { j += 1 }
+        else if k == B_WIDE {
+            let n = wide_len(text, j)
+            if n == 0 { break }
+            j += n
+        }
+        else { break }
+    }
+    j
+}
+
+/// The length of the character outside ASCII at `i`, or 0 when it's white space or not UTF-8.
+priv fn wide_len(text: [u8], i: u64) -> u64 {
+    let d = std.bytes.decode_utf8_at(text, i) catch { _ => return 0 }
+    let c: u32 = d.c
+    if c == 0x85 || c == 0xA0 || c == 0x1680 || c == 0x180E || c >= 0x2000 && c <= 0x200A || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 { return 0 }
+    d.len
+}
+
+/// The end of the number at `i`. C numbers run on over letters, dots and exponents' signs.
+priv fn number_end(text: [u8], i: u64) -> u64 {
+    let j = i
+    loop {
+        let b = text[j]
+        let k = class(b)
+        if k == B_IDENT || k == B_DIGIT || b == '.' { j += 1 }
+        else if (b == '+' || b == '-') && j > i && (text[j - 1] | 0x20 == 'e' || text[j - 1] | 0x20 == 'p') { j += 1 }
+        else if k == B_WIDE {
+            let n = wide_len(text, j)
+            if n == 0 { break }
+            j += n
+        }
+        else { break }
+    }
+    j
+}
+
+/// A string or character literal: its end, whether a quote ends it (if not, it takes the rest of its
+/// line), and how many backslash-newlines it has.
+priv struct Quoted { end: u64, done: bool, lines: u32 }
+
+/// The string or character literal at `i`
+priv fn quoted(text: [u8], i: u64) -> Quoted {
+    let quote = text[i]
+    let j = i + 1
+    let lines: u32 = 0
+    if quote == '\'' && text[j] == '\'' { return Quoted { end: j + 1, done: false, lines } }
+    loop {
+        let b = text[j]
+        if b == quote { return Quoted { end: j + 1, done: true, lines } }
+        if b == '\\' {
+            let n = splice(text, j)
+            if n > 0 {
+                j += n
+                lines += 1
+                continue
+            }
+            j += 1
+            // The escaped character may itself follow a backslash-newline.
+            n = splice(text, j)
+            if n > 0 {
+                j += n
+                lines += 1
+            }
+            if text[j] == '\n' || text[j] == '\r' || text[j] == 0 { return Quoted { end: j, done: false, lines } }
+            j += 1
+            continue
+        }
+        if b == '\n' || b == '\r' || b == 0 { return Quoted { end: j, done: false, lines } }
+        j += 1
+    }
+    Quoted { end: j, done: false, lines }
+}
+
+/// The punctuation at `i`: the longest token C has, and its length.
+priv fn punctuation(text: [u8], i: u64) -> (Kind, u64) {
+    let b = text[i]
+    let n = text[i + 1]
+    match b {
+        '(' => (.LParen, 1)
+        ')' => (.RParen, 1)
+        ',' => (.Comma, 1)
+        '~' => (.Tilde, 1)
+        '?' => (.Question, 1)
+        '.' => if n == '.' && text[i + 2] == '.' { (.Ellipsis, 3) } else { (.Period, 1) }
+        '&' => if n == '&' { (.AmpAmp, 2) } else if n == '=' { (.Other, 2) } else { (.Amp, 1) }
+        '+' => if n == '+' || n == '=' { (.Other, 2) } else { (.Plus, 1) }
+        '-' => if n == '-' || n == '>' || n == '=' { (.Other, 2) } else { (.Minus, 1) }
+        '*' => if n == '=' { (.Other, 2) } else { (.Star, 1) }
+        '/' => if n == '=' { (.Other, 2) } else { (.Slash, 1) }
+        '%' => if n == '=' || n == '>' || n == ':' { (.Other, 2) } else { (.Percent, 1) }
+        '!' => if n == '=' { (.ExclaimEq, 2) } else { (.Exclaim, 1) }
+        '^' => if n == '=' { (.Other, 2) } else { (.Caret, 1) }
+        '=' => if n == '=' { (.EqualEqual, 2) } else { (.Equal, 1) }
+        ':' => if n == ':' || n == '>' { (.Other, 2) } else { (.Colon, 1) }
+        '#' => if n == '#' { (.HashHash, 2) } else { (.Hash, 1) }
+        '|' => if n == '|' { (.PipePipe, 2) } else if n == '=' { (.Other, 2) } else { (.Pipe, 1) }
+        '<' => {
+            if n == '<' { return if text[i + 2] == '=' { (.Other, 3) } else { (.LessLess, 2) } }
+            if n == '=' { return (.LessEq, 2) }
+            if n == ':' || n == '%' { return (.Other, 2) }
+            (.Less, 1)
+        }
+        '>' => {
+            if n == '>' { return if text[i + 2] == '=' { (.Other, 3) } else { (.GreaterGreater, 2) } }
+            if n == '=' { return (.GreaterEq, 2) }
+            (.Greater, 1)
+        }
+        _ => (.Other, 1)
+    }
+}
+
+/// The next token of the current file, macros not expanded.
+priv fn raw(mut c: Cpp) -> Tok {
+    let flags: u8 = (if c.line_start { LINE_START } else { 0 }) | (if c.space { SPACED } else { 0 }) | (if c.physical { PHYSICAL } else { 0 })
+    c.line_start = false
+    c.space = false
+    c.physical = false
+    let start = c.at
+    let line = c.line
+    let col = (start - c.line_at + 1).to_u32()
+    loop {
+        let i = c.at
+        if i >= c.end {
+            if c.directive {
+                c.directive = false
+                c.line_start = true
+                c.physical = true
+                return Tok { kind: .Eod, flags, name: 0, start: i.to_u32(), end: i.to_u32(), line, col }
+            }
+            return Tok { kind: .Eof, flags, name: 0, start: i.to_u32(), end: i.to_u32(), line, col }
+        }
+        let b = c.text[i]
+        let k = class(b)
+        if k == B_BLANK {
+            let j = i + 1
+            while class(c.text[j]) == B_BLANK { j += 1 }
+            c.at = j
+            // A blank token that starts with a backslash-newline counts as spaced itself.
+            if c.directive || start != i { flags |= SPACED }
+            if !c.directive { return Tok { kind: .Space, flags, name: 0, start: start.to_u32(), end: j.to_u32(), line, col } }
+            start = j
+            line = c.line
+            col = (j - c.line_at + 1).to_u32()
+            continue
+        }
+        if k == B_NEWLINE {
+            if c.directive {
+                c.at = if b == '\r' && c.text[i + 1] == '\n' { i + 2 } else { i + 1 }
+                c.line += 1
+                c.line_at = c.at
+                c.directive = false
+                c.line_start = true
+                c.physical = true
+                return Tok { kind: .Eod, flags, name: 0, start: start.to_u32(), end: i.to_u32(), line, col }
+            }
+            let j = i
+            loop {
+                let next = class(c.text[j])
+                if next != B_BLANK && next != B_NEWLINE { break }
+                if c.text[j] == '\n' {
+                    c.line += 1
+                    c.line_at = j + 1
+                }
+                j += 1
+            }
+            c.at = j
+            c.line_start = true
+            c.physical = true
+            return Tok { kind: .Space, flags: flags & ~SPACED, name: 0, start: start.to_u32(), end: j.to_u32(), line, col }
+        }
+        if b == '\\' {
+            let n = splice(c.text, i)
+            if n > 0 {
+                c.at = i + n
+                c.line += 1
+                c.line_at = c.at
+                flags |= SPLICED
+                // To C, what stands on both sides of it may be one token.
+                if i > 0 && !blank(c.text[i - 1]) && !blank(c.text[c.at]) { c.unsure = true }
+                continue
+            }
+        }
+        if b == '/' && c.text[i + 1] == '*' {
+            if !comment(mut c, i) {
+                complain(mut c, true, line, col, "unterminated /* comment")
+                return Tok { kind: .Other, flags, name: 0, start: start.to_u32(), end: c.end.to_u32(), line, col }
+            }
+            if !c.directive { return Tok { kind: .Comment, flags, name: 0, start: start.to_u32(), end: c.at.to_u32(), line, col } }
+            flags |= SPACED
+            start = c.at
+            line = c.line
+            col = (start - c.line_at + 1).to_u32()
+            continue
+        }
+        let kind: Kind = .Other
+        let name: u32 = 0
+        let end = i + 1
+        if k == B_IDENT {
+            kind = .Ident
+            end = ident_end(c.text, i)
+            if !c.skipping || c.directive { name = intern(mut c.names, c.text, i, end) }
+        } else if k == B_DIGIT || b == '.' && class(c.text[i + 1]) == B_DIGIT {
+            kind = .Number
+            end = number_end(c.text, i)
+        } else if k == B_QUOTE {
+            let q = quoted(c.text, i)
+            end = q.end
+            if q.done { kind = if b == '"' { .Str } else { .Char } }
+            if q.lines > 0 {
+                flags |= SPLICED
+                c.line += q.lines
+                c.line_at = last_line(c.text, end)
+            }
+        } else if k == B_WIDE {
+            let n = wide_len(c.text, i)
+            if n == 0 {
+                // White space outside ASCII, or a stray byte
+                n = 1
+                while class(c.text[i + n]) == B_WIDE && c.text[i + n] & 0xC0 == 0x80 { n += 1 }
+            }
+            end = i + n
+        } else {
+            let (p, n) = punctuation(c.text, i)
+            kind = p
+            end = i + n
+            // To C, `%:` is another way to write `#`.
+            if b == '%' && c.text[i + 1] == ':' && flags & PHYSICAL != 0 { c.unsure = true }
+        }
+        c.at = end
+        return Tok { kind, flags, name, start: start.to_u32(), end: end.to_u32(), line, col }
+    }
+}
+
+priv fn intern(mut names: fhc.lex.Names, text: [u8], from: u64, to: u64) -> u32 { names.intern(text[from..to]) }
+
+/// The start of the line that byte `i` is on.
+priv fn last_line(text: [u8], i: u64) -> u64 {
+    let j = i
+    while j > 0 && text[j - 1] != '\n' { j -= 1 }
+    j
+}
+
+/// Moves past the comment at `i`. False when nothing ends it.
+priv fn comment(mut c: Cpp, i: u64) -> bool {
+    let j = i + 2
+    while j + 1 < c.end {
+        let b = c.text[j]
+        if b == '*' && c.text[j + 1] == '/' {
+            c.at = j + 2
+            return true
+        }
+        if b == '/' && c.text[j + 1] == '*' && c.text[j + 2] != '/' && !c.skipping {
+            let col = (j - c.line_at + 1).to_u32()
+            complain(mut c, false, c.line, col, "'/*' within block comment")
+        }
+        j += 1
+        if b == '\n' {
+            c.line += 1
+            c.line_at = j
+        }
+    }
+    c.at = c.end
+    false
+}

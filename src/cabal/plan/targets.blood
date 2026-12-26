@@ -1,0 +1,520 @@
+// Which components of a plan a command works on. Port of resolveTargets and availableTargets
+// (Distribution.Client.ProjectOrchestration and ProjectPlanning), of the functions with which each
+// command chooses targets, and of the messages in Distribution.Client.CmdErrorMessages
+// (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// What targets are chosen for.
+@derive(Copy, std.Eq)
+pub enum Purpose { Configure, Build, Test, Bench, Run, ListBin, Repl, Document }
+
+/// Whether a component can be a target, in the order in which messages list the reasons.
+@derive(Copy, std.Eq, std.Ord)
+enum TargetState { DisabledByUser, DisabledBySolver, NotBuildable, NotLocal, Default, OnRequest }
+
+/// A component that a unit of the plan could build.
+struct PlanTarget {
+    unit: u32
+    /// The unit's place in the order of ids.
+    rank: u32
+    /// The package's name and version.
+    package: str
+    version: Version
+    kind: Kind
+    /// Empty for the main library.
+    name: str
+    state: TargetState
+    local: bool
+}
+
+/// All components of a plan's packages, by package and component. The units that build the same
+/// component are in descending order.
+pub struct PlanTargets {
+    groups: Vec<Vec<PlanTarget>>
+    /// The names of packages that have no components at all.
+    empty: Vec<str> = []
+    /// The kinds of components that `haddock` documents without being told their names.
+    pub documented: Vec<Kind> = [.Library, .SubLibrary]
+}
+
+/// A component that was chosen, and the words that name it.
+pub struct Chosen {
+    pub unit: u32
+    rank: u32
+    pub kind: Kind
+    pub name: str
+    pub by: Vec<Selector>
+}
+
+/// Why a word gives no target.
+struct NoTarget {
+    text: str
+    /// If this is the only problem, it is none: there's just nothing to do, and this says so.
+    idle: Option<str> = .None
+}
+
+fn PlanTarget.id(t: PlanTarget) -> str { "${t.package}-${t.version.text()}" }
+fn PlanTarget.can(t: PlanTarget) -> bool { t.state == .Default || t.state == .OnRequest }
+
+/// Finds the components of all packages of a plan.
+pub fn PlanTargets.of(p: Overview) -> PlanTargets {
+    let all: Vec<PlanTarget> = []
+    let empty: Vec<str> = []
+    // Another component's unit only knows why this one can't be built.
+    let others: Vec<PlanTarget> = []
+    for i in 0..p.sorted.len() {
+        let rank = (p.sorted.len() - 1 - i).to_u32()
+        let at = p.sorted[rank.to_u64()]
+        let u = p.units[at.to_u64()]
+        let k = p.packages[u.package.to_u64()]
+        if k.installed {
+            all.push(PlanTarget { unit: at, rank, package: k.name.clone(), version: k.version.clone(), kind: .Library, name: "", state: .Default, local: false })
+            continue
+        }
+        if k.components.is_empty() { empty.push(k.name.clone()) }
+        for c in 0..k.components.len() {
+            let mine = if u.component is .Some(own) { own.to_u64() == c } else { false }
+            let t = PlanTarget { unit: at, rank, package: k.name.clone(), version: k.version.clone(), kind: k.components[c].kind, name: k.components[c].name.clone(), state: k.state_of(k.components[c], mine), local: k.local }
+            if u.component.is_none() || mine { all.push(t) } else if !t.can() { others.push(t) }
+        }
+    }
+    all.sort_by(compare_targets)
+    others.sort_by(compare_targets)
+    let groups: Vec<Vec<PlanTarget>> = []
+    for t in all {
+        let same = !groups.is_empty() && compare_targets(groups[groups.len() - 1][0], t) == .Equal
+        if same { groups[groups.len() - 1].push(t.clone()) } else { groups.push([t.clone()]) }
+    }
+    let out = PlanTargets { groups, empty }
+    let real = out.groups.len()
+    for t in others {
+        if out.group(t, real).is_some() { continue }
+        let n = out.groups.len()
+        if n > real && compare_targets(out.groups[n - 1][0], t) == .Equal { continue }
+        out.groups.push([t.clone()])
+    }
+    if out.groups.len() > real { out.groups.sort_by({ (a: Vec<PlanTarget>, b: Vec<PlanTarget>) -> Ordering => compare_targets(a[0], b[0]) }) }
+    out
+}
+
+fn compare_targets(a: PlanTarget, b: PlanTarget) -> Ordering {
+    a.package.cmp(b.package).then(a.version.cmp(b.version)).then(a.kind.cmp(b.kind)).then(a.name.cmp(b.name))
+}
+
+/// Finds a component among the first `count` groups, which are in order.
+fn PlanTargets.group(t: PlanTargets, like: PlanTarget, count: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        match compare_targets(t.groups[mid][0], like) { .Equal => return .Some(mid), .Less => low = mid + 1, .Greater => high = mid }
+    }
+    .None
+}
+
+/// Whether a component of the package can be built. `mine` says that the unit is that component.
+fn OverviewPackage.state_of(k: OverviewPackage, c: OverviewComponent, mine: bool) -> TargetState {
+    if c.kind != .Test && c.kind != .Benchmark { return if c.buildable { .Default } else { .NotBuildable } }
+    if !k.local && !mine { return .NotLocal }
+    let wanted = if c.kind == .Test { k.wants_tests } else { k.wants_benchmarks }
+    let planned = if c.kind == .Test { k.tests } else { k.benchmarks }
+    if wanted == .Some(false) { return .DisabledByUser }
+    if wanted.is_none() && !planned { return .DisabledBySolver }
+    if !c.buildable { return .NotBuildable }
+    if wanted == .Some(true) { .Default } else { .OnRequest }
+}
+
+/// The components of a package, or of all its versions if `version` is nothing. The last come first.
+fn PlanTargets.of_package(t: PlanTargets, package: str, version: Option<Version>) -> Vec<PlanTarget> {
+    let out: Vec<PlanTarget> = []
+    for i in 0..t.groups.len() {
+        let g = t.groups[t.groups.len() - 1 - i]
+        if g[0].package != package { continue }
+        if version is .Some(v) { if g[0].version != v { continue } }
+        out.append_cloned(g)
+    }
+    out
+}
+
+/// Whether a package is in the plan.
+fn PlanTargets.has(t: PlanTargets, package: str) -> bool { t.empty.contains(package) || t.groups.any({ g: Vec<PlanTarget> => g[0].package == package }) }
+
+/// The components of the project's own packages: packages in order, components of each backwards.
+fn PlanTargets.local(t: PlanTargets) -> Vec<PlanTarget> {
+    let out: Vec<PlanTarget> = []
+    let i: u64 = 0
+    while i < t.groups.len() {
+        let end = i
+        while end < t.groups.len() && t.groups[end][0].package == t.groups[i][0].package && t.groups[end][0].version == t.groups[i][0].version { end += 1 }
+        for k in i..end { for x in t.groups[end - 1 - (k - i)] { if x.local { out.push(x.clone()) } } }
+        i = end
+    }
+    out
+}
+
+/// Finds the targets for the words of a command line.
+pub fn PlanTargets.choose(t: PlanTargets, known: KnownTargets, words: Vec<Selector>, purpose: Purpose, multi: bool) -> Vec<Chosen> fails { TargetFailure } {
+    let found: Vec<(PlanTarget, Selector)> = []
+    let problems: Vec<NoTarget> = []
+    for w in words {
+        let list = t.for_word(known, w, purpose, multi) catch { e => {
+            problems.push(e)
+            continue
+        } }
+        for x in list { found.push((x.clone(), w.clone())) }
+    }
+    if !problems.is_empty() {
+        let text = std.text.join([p.text.clone() for p in problems], "\n")
+        // The original has no text for one kind of problem, and dies while it prints the message.
+        for p in problems { if p.text.starts_with("cabal: ") && (problems.len() > 1 || p.idle.is_none()) { fail TargetFailure { failure: Failure { code: BARE, text: "Error: [Cabal-${purpose.code()}]\n${p.text}" }, idle: .None } } }
+        fail TargetFailure { failure: Failure { code: purpose.code(), text: "$text\n" }, idle: if problems.len() == 1 { problems[0].idle.clone() } else { .None } }
+    }
+    let out: Vec<Chosen> = []
+    for i in 0..found.len() {
+        // The word given last comes first.
+        let (x, w) = found[found.len() - 1 - i]
+        let seen = false
+        for k in 0..out.len() {
+            if out[k].unit != x.unit || out[k].kind != x.kind || out[k].name != x.name { continue }
+            out[k].by.push(w.clone())
+            seen = true
+        }
+        if !seen { out.push(Chosen { unit: x.unit, rank: x.rank, kind: x.kind, name: x.name.clone(), by: [w.clone()] }) }
+    }
+    out.sort_by({ (a: Chosen, b: Chosen) -> Ordering => a.rank.cmp(b.rank).then(a.kind.cmp(b.kind)).then(a.name.cmp(b.name)) })
+    out
+}
+
+/// The error for words without targets. If there is just nothing to do, `idle` is what to say instead.
+pub struct TargetFailure { pub failure: Failure, pub idle: Option<str> }
+
+/// The number of the error for words without targets.
+fn Purpose.code(p: Purpose) -> u64 {
+    match p { .Configure | .Build | .Document => 7127, .Test => 7043, .Bench => 7093, .Run => 7070, .ListBin => 7044, .Repl => 7076 }
+}
+
+/// What messages call what the command does.
+fn Purpose.verb(p: Purpose) -> str {
+    match p { .Configure | .Build => "build", .Test => "test", .Bench => "benchmark", .Run => "run", .ListBin => "list-bin", .Repl => "open a repl for", .Document => "build documentation for" }
+}
+
+fn PlanTargets.for_word(t: PlanTargets, known: KnownTargets, w: Selector, purpose: Purpose, multi: bool) -> Vec<PlanTarget> fails { NoTarget } {
+    match w {
+        .Packages { named: _, at, only } => {
+            if at.len() != 1 { fail NoTarget { text: "TODO: add support for multiple packages in a directory.  Got\n${std.text.join([known.packages[i.to_u64()].id() for i in at], "\n")}\n" } }
+            let p = known.packages[at[0].to_u64()]
+            let v = p.version.clone() ?? Version.of([])
+            choose_among(known, w, t.wanted(of_kind(t.of_package(p.name, .Some(v)), only), only, purpose), purpose, multi)?
+        }
+        .Everything { only } => choose_among(known, w, t.wanted(of_kind(t.local(), only), only, purpose), purpose, multi)?,
+        .Outside { name, only } => {
+            if !t.has(name) { fail not_in_project(purpose, name) }
+            choose_among(known, w, t.wanted(of_kind(t.of_package(name, .None), only), only, purpose), purpose, multi)?
+        }
+        .Component { at, kind, name, part } => {
+            let p = known.packages[at.to_u64()]
+            let v = p.version.clone() ?? Version.of([])
+            let like = PlanTarget { unit: 0, rank: 0, package: p.name.clone(), version: v, kind, name: name.clone(), state: .Default, local: false }
+            let .Some(g) = t.group(like, t.groups.len()) else {
+                fail NoTarget { text: "Internal error when trying to ${purpose.verb()} the ${shown_component(kind, name)} from the package ${p.id()}. The package,component pair is not in the set of available targets for the project plan, which would suggest an inconsistency between readTargetSelectors and resolveTargets." }
+            }
+            each_component(t.groups[g], part, purpose)?
+        }
+        .OutsideComponent { package, kind, name, part } => {
+            if !t.has(package) { fail not_in_project(purpose, package) }
+            let list = [x.clone() for x in t.of_package(package, .None) if if kind is .Some(k) { x.kind == k && x.name == name } else { x.name == name || x.name == "" && package == name }]
+            if list.is_empty() {
+                let what = if kind is .Some(k) { called(package, k, name) } else { "component $name" }
+                let sort = if kind is .Some(k) { kind_text(word_kind(k), false) } else { "component" }
+                fail NoTarget { text: "Cannot ${purpose.verb()} the $what from the package $package, because the package does not contain a $sort with that name." }
+            }
+            each_component(list, part, purpose)?
+        }
+    }
+}
+
+fn not_in_project(purpose: Purpose, name: str) -> NoTarget {
+    NoTarget { text: "Cannot ${purpose.verb()} the package $name, it is not in this project (either directly or indirectly). If you want to add it to the project then edit the cabal.project file." }
+}
+
+/// Turns components off that `haddock` leaves out unless the word or an option asks for their kind.
+fn PlanTargets.wanted(t: PlanTargets, list: Vec<PlanTarget>, only: Option<Kind>, purpose: Purpose) -> Vec<PlanTarget> {
+    if purpose != .Document || only.is_some() { return list.clone() }
+    [if x.can() && !t.documented.contains(x.kind) { PlanTarget { state: .DisabledByUser, ..x.clone() } } else { x.clone() } for x in list]
+}
+
+const NOTHING_TO_DOCUMENT: str = "No documentation was generated as this package does not contain a library. Perhaps you want to use the --haddock-all flag, or one or more of the --haddock-executables, --haddock-tests, --haddock-benchmarks or --haddock-internal flags."
+
+fn of_kind(list: Vec<PlanTarget>, only: Option<Kind>) -> Vec<PlanTarget> {
+    let .Some(k) = only else { return list.clone() }
+    [x.clone() for x in list if word_kind(x.kind) == k]
+}
+
+/// Chooses among the components of packages.
+fn choose_among(known: KnownTargets, w: Selector, list: Vec<PlanTarget>, purpose: Purpose, multi: bool) -> Vec<PlanTarget> fails { NoTarget } {
+    let filtered = w.only().is_some()
+    let whole = match w { .Outside { name: _, only: _ } => false, _ => !filtered }
+    match purpose {
+        .Configure | .Build => {
+            // Packages as wholes don't stand for tests that aren't built by default.
+            let out = [x.clone() for x in list if x.can() && !(whole && x.state == .OnRequest)]
+            if !out.is_empty() { return out }
+            if !list.is_empty() { fail none_enabled(known, w, list, purpose) }
+        }
+        .Test | .Bench => {
+            let kind: Kind = if purpose == .Test { .Test } else { .Benchmark }
+            let mine = of_kind(list, .Some(kind))
+            let out = [x.clone() for x in mine if x.can()]
+            if !out.is_empty() { return out }
+            if !mine.is_empty() { fail none_enabled(known, w, mine, purpose) }
+            if !list.is_empty() {
+                let what = if purpose == .Test { "Cannot run tests" } else { "Cannot run benchmarks" }
+                fail NoTarget { text: "$what for the target '${known.written(w)}' which refers to ${known.describe(w)} because ${if w.is_plural() { "they do" } else { "it does" }} not contain any ${kind_text(kind, true)}.", idle: if purpose == .Test { .Some("No tests to run for ${known.describe(w)}") } else { .None } }
+            }
+        }
+        .Document => {
+            let out = [x.clone() for x in list if x.can()]
+            if !out.is_empty() { return out }
+            if !list.is_empty() { fail NoTarget { idle: .Some(NOTHING_TO_DOCUMENT), ..none_enabled(known, w, list, purpose) } }
+        }
+        .Run | .ListBin => {
+            let programs = of_kind(list, .Some(.Executable))
+            let ready = [x.clone() for x in programs if x.can()]
+            if ready.len() == 1 { return ready }
+            programs.append_move(of_kind(list, .Some(.Test)))
+            programs.append_move(of_kind(list, .Some(.Benchmark)))
+            ready = [x.clone() for x in programs if x.can()]
+            if ready.len() == 1 { return ready }
+            if !ready.is_empty() { fail several(known, w, ready, purpose) }
+            if !programs.is_empty() { fail none_enabled(known, w, programs, purpose) }
+            if !list.is_empty() {
+                let what = if purpose == .Run { "Cannot run the target" } else { "Cannot list-bin the target" }
+                let sort = if purpose == .Run { "executables" } else { "executables or foreign libraries" }
+                fail NoTarget { text: "$what '${known.written(w)}' which refers to ${known.describe(w)} because ${if w.is_plural() { "they do" } else { "it does" }} not contain any $sort." }
+            }
+        }
+        .Repl => {
+            let ready = [x.clone() for x in list if x.can() && !(whole && x.state == .OnRequest)]
+            if multi {
+                if !ready.is_empty() { return ready }
+            } else {
+                for kind in [Kind.Library, .Executable] {
+                    let mine = [x.clone() for x in of_kind(list, .Some(kind)) if x.can()]
+                    if mine.len() == 1 { return mine }
+                    if !mine.is_empty() { fail several(known, w, mine, purpose) }
+                }
+                if ready.len() == 1 { return ready }
+                if !ready.is_empty() { fail several(known, w, ready, purpose) }
+                if !list.is_empty() { fail none_enabled(known, w, list, purpose) }
+            }
+        }
+    }
+    fail no_targets(known, w, purpose)
+}
+
+/// Checks components that were named one by one.
+fn each_component(list: Vec<PlanTarget>, part: SelectedPart, purpose: Purpose) -> Vec<PlanTarget> fails { NoTarget } {
+    for x in list {
+        let right = match purpose {
+            .Configure | .Build | .Repl | .Document => true,
+            .Test => x.kind == .Test,
+            .Bench => x.kind == .Benchmark,
+            .Run => x.kind == .Executable || x.kind == .Test || x.kind == .Benchmark,
+            .ListBin => x.kind != .Library && x.kind != .SubLibrary,
+        }
+        let command = match purpose { .Bench => "bench", _ => purpose.verb() }
+        let about = match purpose { .Test => "running test suites", .Bench => "running benchmarks", .Run => "running executables", _ => "finding binaries" }
+        let whole = match purpose { .Test => "run test suites as a whole", .Bench => "run benchmarks as a whole", .Run => "run an executable as a whole", _ => "find a binary as a whole" }
+        let written = called(x.package, x.kind, x.name)
+        let short = if x.kind == .Library { x.package.clone() } else { x.name.clone() }
+        if part != .Whole && !(purpose is .Configure | .Build | .Repl | .Document) {
+            let inside = match part { .Whole => "", .Module { name } => "the module $name in ", .File { path } => "the file $path in " }
+            let word = match part { .Whole => short, .Module { name } => name.clone(), .File { path } => path.clone() }
+            fail NoTarget { text: "The $command command can only $whole, not files or modules within them, but the target '$word' refers to ${inside}the $written." }
+        }
+        if !right { fail NoTarget { text: "The $command command is for $about, but the target '$short' refers to the $written from the package ${x.id()}." } }
+        let what = shown_component(x.kind, x.name)
+        let kinds = kind_text(x.kind, true)
+        let verb = purpose.verb()
+        match x.state {
+            .Default | .OnRequest => (),
+            .DisabledByUser => fail NoTarget { text: "Cannot $verb the $what because building $kinds has been explicitly disabled in the configuration. You can adjust this configuration in the cabal.project{.local} file either for all packages in the project or on a per-package basis. Note that if you do not explicitly disable $kinds then the solver will merely try to make a plan with them available, so you may wish to explicitly enable them which will require the solver to find a plan with them available or to fail with an explanation." },
+            .DisabledBySolver => fail NoTarget { text: "Cannot $verb the $what because the solver did not find a plan that included the $kinds for ${x.id()}. It is probably worth trying again with $kinds explicitly enabled in the configuration in the cabal.project{.local} file. This will ask the solver to find a plan with the $kinds available. It will either fail with an explanation or find a different plan that uses different versions of some other packages. Use the '--dry-run' flag to see package versions and check that you are happy with the choices." },
+            .NotLocal => fail NoTarget { text: "Cannot $verb the $what because the package ${x.id()} is not local to the project, and cabal does not currently support building test suites or benchmarks of non-local dependencies. To run test suites or benchmarks from dependencies you can unpack the package locally and adjust the cabal.project file to include that package directory." },
+            .NotBuildable => fail NoTarget { text: "Cannot $verb the $what because it is marked as 'buildable: False' within the '${x.package}.cabal' file (at least for the current configuration). If you believe it should be buildable then check the .cabal file to see if the buildable property is conditional on flags. Alternatively you may simply have to edit the .cabal file to declare it as buildable and fix any resulting build problems." },
+        }
+    }
+    list.clone()
+}
+
+/// The error for a word that names several programs, for commands that need one.
+fn several(known: KnownTargets, w: Selector, list: Vec<PlanTarget>, purpose: Purpose) -> NoTarget {
+    let word = known.written(w)
+    let what = known.describe(w)
+    let head = match purpose {
+        .Run => "The run command is for running a single executable at once.",
+        .Repl => "Cannot open a repl for multiple components at once.",
+        _ => "The list-bin command is for finding a single binary at once.",
+    }
+    let text = "$head The target '$word' refers to $what which "
+    if purpose == .Repl {
+        let packages = w is .Packages { named: _, at: _, only: _ } | .Outside { name: _, only: _ } | .Everything { only: _ }
+        text.push(if packages && w.only().is_none() { "includes " } else { "are " })
+        let groups: Vec<str> = []
+        for kind in [Kind.Library, .ForeignLibrary, .Executable, .Test, .Benchmark] {
+            let names = [if x.name == "" { x.package.clone() } else { x.name.clone() } for x in of_kind(list, .Some(kind))]
+            if !names.is_empty() { groups.push("the ${kind_text(kind, true)} ${and_list(names, ", ", " and ")}") }
+        }
+        return NoTarget { text: "$text${and_list(groups, "; ", "; and ")}.\n\n$MULTI_REPL_OFF" }
+    }
+    if purpose == .ListBin {
+        let names: Vec<str> = []
+        for kind in [Kind.Executable, .Test, .Benchmark] { for x in of_kind(list, .Some(kind)) { names.push("the ${shown_component(x.kind, x.name)}") } }
+        return NoTarget { text: "${text}includes ${and_list(names, ", ", " and ")}." }
+    }
+    text.push("includes \n")
+    let found: Vec<Vec<str>> = []
+    for kind in [Kind.Executable, .Test, .Benchmark] {
+        let names = [x.name.clone() for x in of_kind(list, .Some(kind))]
+        names.sort()
+        drop_repeats(mut names)
+        if !names.is_empty() { found.push(names) }
+    }
+    // As cabal has it, the labels don't always fit: they are dealt out from the first.
+    let labels: [str; 3] = ["executables", "test-suites", "benchmarks"]
+    for i in 0..found.len() {
+        let names = found[i]
+        text.push("- ${labels[i]}: ${if names.len() > 5 { "\n${std.text.join(["| * $n\n" for n in names], "")}" } else { and_list(names, ", ", " and ") }}\n")
+    }
+    NoTarget { text }
+}
+
+const MULTI_REPL_OFF: str = "Your compiler supports a multiple component repl but support is not enabled.
+The experimental multi repl can be enabled by
+  * Globally: Setting multi-repl: True in your .cabal/config
+  * Project Wide: Setting multi-repl: True in your cabal.project file
+  * Per Invocation: By passing --enable-multi-repl when starting the repl"
+
+/// The error for words that name different programs, for commands that need one.
+pub fn different_targets(known: KnownTargets, chosen: Vec<Chosen>, purpose: Purpose) -> Failure {
+    let words: Vec<str> = []
+    let seen: Vec<Selector> = []
+    for c in chosen { for w in c.by { if !seen.contains(w) {
+        seen.push(w.clone())
+        words.push("'${known.written(w)}'")
+    } } }
+    let list = and_list(words, ", ", " and ")
+    let text = match purpose {
+        .Run => "The run command is for running a single executable at once. The targets $list refer to different executables.",
+        .Repl => "Cannot open a repl for multiple components at once. The targets $list refer to different components..\n\n$MULTI_REPL_OFF",
+        _ => "The list-bin command is for finding a single binary at once. The targets $list refer to different executables.",
+    }
+    Failure { code: purpose.code(), text: "$text\n" }
+}
+
+/// The error for packages whose components can't be built.
+fn none_enabled(known: KnownTargets, w: Selector, list: Vec<PlanTarget>, purpose: Purpose) -> NoTarget {
+    if list.any({ x: PlanTarget => x.state == .DisabledByUser && x.kind != .Test && x.kind != .Benchmark }) {
+        return NoTarget { text: "cabal: renderBuildTargetProblem: unexpected status (TargetDisabledByUser,Nothing)\nCallStack (from HasCallStack):\n  error, called at src/Distribution/Client/CmdErrorMessages.hs:433:11 in cabal-install-3.14.1.0-8L36k8NqEOc1Mv909KJFhD:Distribution.Client.CmdErrorMessages" }
+    }
+    let reasons: Vec<str> = []
+    for state in [TargetState.DisabledByUser, .DisabledBySolver, .NotBuildable, .NotLocal, .Default, .OnRequest] {
+        for kinds in [Kind.Test, .Benchmark] {
+            let split = state != .NotBuildable && state != .NotLocal
+            if !split && kinds == .Benchmark { continue }
+            let mine = [x.clone() for x in list if x.state == state && (!split || x.kind == kinds)]
+            if mine.is_empty() { continue }
+            let names = and_list(["the ${shown_component(x.kind, x.name)}" for x in mine], ", ", " and ")
+            let are = if mine.len() == 1 { " is " } else { " are " }
+            let sort = kind_text(kinds, true)
+            reasons.push("$names${match state {
+                .DisabledByUser => "$are not available because building $sort has been disabled in the configuration",
+                .DisabledBySolver => "${are}not available because the solver picked a plan that does not include the $sort, perhaps because no such plan exists. To see the error message explaining the problems with such plans, force the solver to include the $sort for all packages, by adding the line 'tests: True' to the 'cabal.project.local' file.",
+                .NotBuildable => "${if mine.len() == 1 { " is " } else { " are all " }}marked as 'buildable: False'",
+                .NotLocal => " cannot be built because cabal does not currently support building test suites or benchmarks of non-local dependencies",
+                _ => " will not be built because $sort are not built by default in the current configuration (but you can still build them specifically)",
+            }}")
+        }
+    }
+    NoTarget { text: "Cannot ${purpose.verb()} ${known.describe(w)} because none of the components are available to build: ${and_list(reasons, "; ", "; and ")}" }
+}
+
+/// The error for packages without components of the kind that is asked for.
+fn no_targets(known: KnownTargets, w: Selector, purpose: Purpose) -> NoTarget {
+    if w.only() is .Some(kind) {
+        let own: Option<Kind> = match purpose { .Test => .Some(.Test), .Bench => .Some(.Benchmark), .Run | .ListBin => .Some(.Executable), _ => .None }
+        if own is .Some(k) {
+            if k != kind {
+                let command = if purpose == .Bench { "bench" } else { purpose.verb() }
+                let about = match purpose { .Test => "running test suites", .Bench => "running benchmarks", .Run => "running executables", _ => "finding binaries" }
+                let shown = if purpose == .Test { "\n${known.haskell(w)}" } else { "" }
+                return NoTarget { text: "The $command command is for $about, but the target '${known.written(w)}' refers to ${known.describe(w)}.$shown" }
+            }
+        }
+    }
+    let all = w is .Everything { only: _ }
+    let reason = if w.only() is .Some(k) { "${if all { "none of the packages contain any" } else { "it does not contain any" }} ${kind_text(k, true)}" } else if all { "none of them contain any components at all" } else { "it does not contain any components at all" }
+    let check = if w.is_plural() { "files for the packages and make sure that they properly declare " } else { "file for the package and make sure that it properly declares " }
+    NoTarget { text: "Cannot ${purpose.verb()} ${known.describe(w)} because $reason. Check the .cabal ${check}the components that you expect." }
+}
+
+/// A word's meaning as Haskell shows it, which one of cabal's messages does.
+fn KnownTargets.haskell(k: KnownTargets, s: Selector) -> str {
+    let only = "Nothing"
+    if s.only() is .Some(f) { only = match f { .Library | .SubLibrary => "(Just LibKind)", .ForeignLibrary => "(Just FLibKind)", .Executable => "(Just ExeKind)", .Test => "(Just TestKind)", .Benchmark => "(Just BenchKind)" } }
+    match s {
+        .Packages { named, at, only: _ } => {
+            let ids = ["PackageIdentifier {pkgName = PackageName ${haskell_string(k.packages[i.to_u64()].name)}, pkgVersion = mkVersion [${std.text.join(["$n" for n in k.packages[i.to_u64()].numbers()], ",")}]}" for i in at]
+            "TargetPackage ${if named { "TargetExplicitNamed" } else { "TargetImplicitCwd" }} [${std.text.join(ids, ",")}] $only"
+        }
+        .Outside { name, only: _ } => "TargetPackageNamed (PackageName ${haskell_string(name)}) $only",
+        _ => "TargetAllPackages $only",
+    }
+}
+
+fn KnownPackage.numbers(p: KnownPackage) -> Vec<u64> { if p.version is .Some(v) { v.parts.clone() } else { [] } }
+
+/// The kind of components a word is about, if it names packages.
+fn Selector.only(s: Selector) -> Option<Kind> {
+    match s {
+        .Packages { named: _, at: _, only } | .Outside { name: _, only } | .Everything { only } => only,
+        _ => .None,
+    }
+}
+
+fn Selector.is_plural(s: Selector) -> bool { match s { .Everything { only: _ } => true, .Packages { named: _, at, only: _ } => at.len() != 1, _ => false } }
+
+/// What a word means, for messages.
+pub fn KnownTargets.describe(k: KnownTargets, s: Selector) -> str {
+    match s {
+        .Packages { named: _, at, only } => "the ${if only is .Some(f) { "${kind_text(f, true)} in the " } else { "" }}${if at.len() == 1 { "package" } else { "packages" }} ${and_list([k.packages[i.to_u64()].id() for i in at], ", ", " and ")}",
+        .Outside { name, only } => "the ${if only is .Some(f) { "${kind_text(f, true)} in the " } else { "" }}package $name",
+        .Everything { only } => if only is .Some(f) { "all the ${kind_text(f, true)} in the project" } else { "all the packages in the project" },
+        .Component { at, kind, name, part } => "${in_part(part)}the ${called(k.packages[at.to_u64()].name, kind, name)}",
+        .OutsideComponent { package, kind, name, part } => "${in_part(part)}the ${if kind is .Some(some) { called(package, some, name) } else { "component $name in the package $package" }}",
+    }
+}
+
+fn in_part(p: SelectedPart) -> str { match p { .Whole => "", .Module { name } => "the module $name in ", .File { path } => "the file $path in " } }
+
+/// `library foo`, `test suite bar`
+fn called(package: str, kind: Kind, name: str) -> str { "${kind_text(word_kind(kind), false)} ${if kind == .Library { package } else { name }}" }
+
+/// `library`, `library 'foo'`, `test suite 'bar'`
+pub fn shown_component(kind: Kind, name: str) -> str { if kind == .Library { "library" } else { "${kind_text(word_kind(kind), false)} '$name'" } }
+
+fn kind_text(kind: Kind, plural: bool) -> str {
+    let one = match kind { .Library | .SubLibrary => "library", .ForeignLibrary => "foreign library", .Executable => "executable", .Test => "test suite", .Benchmark => "benchmark" }
+    if !plural { return one }
+    if one.ends_with("y") { "${one[0..one.len() - 1]}ies" } else { "${one}s" }
+}
+
+/// Joins a list the way cabal's messages do: `a, b and c`.
+fn and_list(list: Vec<str>, comma: str, and: str) -> str {
+    let out = ""
+    for i in 0..list.len() {
+        if i > 0 { out.push(if i + 1 == list.len() { and } else { comma }) }
+        out.push(list[i])
+    }
+    out
+}

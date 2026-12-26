@@ -1,0 +1,558 @@
+// Brings the files of a repository's index up to date once `01-index.tar.gz` has changed: the archive
+// `01-index.tar`, its table of contents `01-index.tar.idx`, and the list of packages
+// `01-index.cache`. Port of cacheRemoteFile in Hackage.Security.Client.Repository.Cache
+// (hackage-security 0.6.2.6), of Codec.Archive.Tar.Index (tar 0.6.3.0), and of
+// updatePackageIndexCacheFile in Distribution.Client.IndexUtils (cabal-install 3.14.1.0), all
+// BSD-3-Clause.
+// The archive only grows, so new entries are added to all three files. The original makes the list
+// anew each time, and often the other two as well.
+namespace fhc.cabal
+
+// ---- The archive ----
+
+/// How much of the compressed archive is unpacked at once.
+const UNPACK_STEP: u64 = 131072
+
+/// Unpacks an archive while comparing it with the one from before, and keeps what comes after that.
+struct Unpacker {
+    decoder: std.compress.gzip.Decoder
+    /// How many bytes of the old archive have to be there again.
+    same: u64
+    fits: bool
+    /// How many bytes came out so far.
+    made: u64
+    tail: std.bytes.Bytes
+}
+
+fn Unpacker.new(old: std.os.Fd) -> Unpacker needs { std.sys.Fs } fails { std.sys.IoError } {
+    // An archive ends with two empty blocks. New entries take their place.
+    let size = std.sys.Fs.size(old)?
+    let end = std.bytes.Bytes.new()
+    if size > 1024 && size % 512 == 0 { std.sys.Fs.read_at(old, size - 1024, 1024, mut end)? }
+    let same: u64 = if end.len() == 1024 && only_zeros(end.view_of()) { size - 1024 } else { 0 }
+    Unpacker { decoder: new_decoder(), same, fits: same > 0, made: 0, tail: std.bytes.Bytes.new() }
+}
+
+fn new_decoder() -> std.compress.gzip.Decoder { std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }) }
+
+fn only_zeros(data: [u8]) -> bool {
+    for b in data { if b != 0 { return false } }
+    true
+}
+
+/// Unpacks the next part.
+fn Unpacker.feed(mut u: Unpacker, part: [u8], old: std.os.Fd) needs { std.sys.Fs } fails { std.compress.gzip.Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    let before = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < part.len && u.fits {
+        let to = std.num.min(at + UNPACK_STEP, part.len)
+        u.decoder.push_bounded(part[at..to], 0, mut out)?
+        at = to
+        u.take(out, old, mut before)?
+        out.clear()
+    }
+}
+
+/// Unpacks what is left once all parts were fed.
+fn Unpacker.finish(mut u: Unpacker, old: std.os.Fd) needs { std.sys.Fs } fails { std.compress.gzip.Error, std.sys.IoError } {
+    let out: Vec<u8> = []
+    u.decoder.finish(mut out)?
+    let before = std.bytes.Bytes.new()
+    u.take(out, old, mut before)?
+    if u.made < u.same { u.fits = false }
+}
+
+fn Unpacker.take(mut u: Unpacker, bytes: [u8], old: std.os.Fd, mut before: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let known = if u.made < u.same { std.num.min(u.same - u.made, bytes.len) } else { 0 }
+    before.clear()
+    if known > 0 { std.sys.Fs.read_at(old, u.made, known, mut before)? }
+    if bytes[0..known] != before.view_of() { u.fits = false }
+    if known < bytes.len { u.tail.push_bytes(bytes[known..bytes.len]) }
+    u.made += bytes.len
+}
+
+fn IndexError.of(path: str, e: std.sys.IoError) -> IndexError { IndexError { path: path.clone(), text: "${e}" } }
+
+/// Writes the archive that `first` and `second` are the two parts of, and returns how many bytes of
+/// the one from before stayed: none, if that wasn't its beginning.
+fn write_archive(tar: str, first: [u8], second: [u8]) -> u64 needs { std.sys.Fs, std.sys.Process } fails { IndexError } {
+    if is_file(tar) {
+        let fd = std.sys.Fs.open(tar, .ReadWriteCreate) catch { e => fail IndexError.of(tar, e) }
+        let got: Option<u64> = try add_to_archive(fd, first, second)
+        std.sys.Fs.close(move fd) catch { _ => () }
+        // If something is wrong with the old archive, a new one is written.
+        if got is .Some(same) && same > 0 { return same }
+    }
+    let temp = "$tar-${std.sys.Process.pid()}"
+    let fd = std.sys.Fs.open(temp, .Truncate) catch { e => fail IndexError.of(temp, e) }
+    let wrote = try unpack_to(fd, first, second, tar)
+    std.sys.Fs.close(move fd) catch { _ => () }
+    wrote?
+    std.sys.Fs.rename(temp, tar) catch { e => fail IndexError.of(tar, e) }
+    0
+}
+
+/// Writes what is new to the end of an archive, and returns how many bytes stayed.
+fn add_to_archive(fd: std.os.Fd, first: [u8], second: [u8]) -> u64 needs { std.sys.Fs } fails { std.compress.gzip.Error, std.sys.IoError } {
+    let u = Unpacker.new(fd)?
+    u.feed(first, fd)?
+    u.feed(second, fd)?
+    if u.fits { u.finish(fd)? }
+    if !u.fits { return 0 }
+    write_all_at(fd, u.same, u.tail.view_of())?
+    std.sys.Fs.truncate(fd, u.made)?
+    u.same
+}
+
+fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from: u64 = 0
+    while from < bytes.len { from += std.sys.Fs.write_at(fd, at + from, bytes[from..bytes.len])? }
+}
+
+fn unpack_to(fd: std.os.Fd, first: [u8], second: [u8], path: str) needs { std.sys.Fs } fails { IndexError } {
+    let d = new_decoder()
+    let out: Vec<u8> = []
+    for i in 0..2 {
+        let part = if i == 0 { first } else { second }
+        let at: u64 = 0
+        while at < part.len {
+            let to = std.num.min(at + UNPACK_STEP, part.len)
+            d.push_bounded(part[at..to], 0, mut out) catch { e => fail IndexError { path: "$path.gz", text: "${e}" } }
+            at = to
+            std.sys.Fs.write_all(fd, out) catch { e => fail IndexError.of(path, e) }
+            out.clear()
+        }
+    }
+    d.finish(mut out) catch { e => fail IndexError { path: "$path.gz", text: "${e}" } }
+    std.sys.Fs.write_all(fd, out) catch { e => fail IndexError.of(path, e) }
+}
+
+/// A file in an archive.
+struct ArchiveEntry {
+    block: u32
+    /// The names in its path.
+    path: Vec<str>
+    /// Seconds since 1970.
+    time: i64
+    /// Where its content is.
+    from: u64
+    to: u64
+}
+
+/// Reads the entry at `at` and moves on to the next one. Nothing at the end of the archive.
+fn next_entry(tar: [u8], mut at: u64) -> Option<ArchiveEntry> {
+    if at + 512 > tar.len || tar[at] == 0 { return .None }
+    let header = tar[at..at + 512]
+    let size = octal_number(header[124..136])
+    let kind = header[156]
+    // Links and directories have no content.
+    if kind >= '1' && kind <= '6' { size = 0 }
+    let path: Vec<str> = []
+    if header[257..262] == b"ustar" { add_names(header[345..500], mut path) }
+    add_names(header[0..100], mut path)
+    let from = at + 512
+    let to = std.num.min(from + size, tar.len)
+    let e = ArchiveEntry { block: (at / 512).to_u32(), path, time: octal_number(header[136..148]).cast_signed(), from, to }
+    at = from + (size + 511) / 512 * 512
+    .Some(e)
+}
+
+/// The number that a field of an archive's header has.
+fn octal_number(field: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in field {
+        if c >= '0' && c <= '7' { n = n * 8 + (c - '0').to_u64() } else if c != ' ' { break }
+    }
+    n
+}
+
+/// Adds the names in a path, which ends with a zero or with the field.
+fn add_names(field: [u8], mut path: Vec<str>) {
+    let from: u64 = 0
+    for i in 0..field.len + 1 {
+        let c = if i < field.len { field[i] } else { 0u8 }
+        if c != 0 && c != '/' { continue }
+        if i > from { path.push(std.text.from_utf8_lossy(field[from..i])) } else if i == 0 && c == '/' { path.push("/") }
+        from = i + 1
+        if c == 0 { break }
+    }
+}
+
+// ---- The table of contents ----
+
+/// A table of contents while entries are added to it. Directories of the old table go by their place
+/// in it, new ones have the top bit set.
+struct Contents {
+    old: TarIndex
+    /// The numbers of names that the old table doesn't have.
+    names: Map<str, u32>
+    /// What was added or replaced, by directory and key: a file's block, or a directory.
+    added: Map<u64, u32>
+    /// The keys of `added`, in one list for each directory, and which list a directory has.
+    keys: Vec<Vec<u32>>
+    lists: Map<u32, u64>
+    /// How many directories are new.
+    new_dirs: u32
+}
+
+/// The top bit marks directories among the keys of a table, and new directories here.
+const TOP_BIT: u32 = 0x80000000
+
+fn Contents.of(move old: TarIndex) -> Contents { Contents { old, names: Map.new(), added: Map.new(), keys: [], lists: Map.new(), new_dirs: 0 } }
+
+/// A table without entries.
+fn TarIndex.empty() -> TarIndex {
+    // Format 2, no blocks, no text, one offset; the offset; one word: a directory with nothing in it.
+    let data: Vec<u8> = Vec.filled(28, 0u8)
+    data[3] = 2
+    data[15] = 1
+    data[23] = 1
+    TarIndex { data, names: 16, offsets: 16, ids: 20, trie: 24, count: 0 }
+}
+
+/// The block after the archive's last entry.
+fn TarIndex.end(t: TarIndex) -> u32 { t.word(4) }
+
+fn Contents.name_id(mut c: Contents, name: str) -> u32 {
+    if c.names.index_of_str_opt(name) is .Some(i) { return c.names.values_view()[i] }
+    if c.old.count > 0 { if c.old.name_id(name) is .Some(id) { return id } }
+    let id = (c.old.count + c.names.len()).to_u32()
+    c.names.insert(name.clone(), id)
+    id
+}
+
+/// What a directory has for a key.
+fn Contents.entry(c: Contents, dir: u32, key: u32) -> Option<u32> {
+    if c.added.index_of_opt(dir.to_u64() << 32 | key.to_u64()) is .Some(i) { return .Some(c.added.values_view()[i]) }
+    if dir >= TOP_BIT { .None } else { c.old.entry(dir.to_u64(), key) }
+}
+
+fn Contents.set(mut c: Contents, dir: u32, key: u32, value: u32) {
+    let both = dir.to_u64() << 32 | key.to_u64()
+    let known = c.added.index_of_opt(both).is_some()
+    c.added.insert(both, value)
+    if known { return }
+    if c.lists.index_of_opt(dir) is .Some(i) { c.keys[c.lists.values_view()[i]].push(key) } else {
+        c.lists.insert(dir, c.keys.len())
+        c.keys.push([key])
+    }
+}
+
+/// Adds a file. A later file with the same path takes the place of an earlier one.
+fn Contents.add(mut c: Contents, path: Vec<str>, block: u32) {
+    let dir: u32 = 0
+    for i in 0..path.len() {
+        let id = c.name_id(path[i])
+        if i + 1 == path.len() { return c.set(dir, id, block) }
+        if c.entry(dir, id | TOP_BIT) is .Some(d) { dir = d } else {
+            let made = TOP_BIT | c.new_dirs
+            c.new_dirs += 1
+            c.set(dir, id | TOP_BIT, made)
+            dir = made
+        }
+    }
+}
+
+/// The keys of a directory with what they stand for, sorted.
+fn Contents.entries(c: Contents, dir: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if dir < TOP_BIT {
+        let base = c.old.trie + 4 * dir.to_u64()
+        let size = c.old.word(base).to_u64()
+        for i in 1..size + 1 { out.push((c.old.word(base + 4 * i), c.old.word(base + 4 * (i + size)))) }
+    }
+    let .Some(at) = c.lists.index_of_opt(dir) else { return out }
+    let old = out.len()
+    for key in c.keys[c.lists.values_view()[at]] {
+        let value = c.added.values_view()[c.added.index_of_opt(dir.to_u64() << 32 | key.to_u64()) ?? 0]
+        if dir < TOP_BIT && c.old.entry(dir.to_u64(), key).is_some() { for i in 0..old { if out[i].0 == key { out[i].1 = value } } } else { out.push((key, value)) }
+    }
+    out.sort_by({ (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) })
+    out
+}
+
+/// The table as `01-index.tar.idx` has it, for an archive whose entries end at block `end`.
+fn Contents.bytes(c: Contents, end: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    add_u32(mut out, 2)
+    add_u32(mut out, end)
+    c.write_names(mut out)
+    // The directories one after the other, each after those that were listed before it.
+    let count_at = out.len()
+    add_u32(mut out, 0)
+    let dirs: Vec<Vec<(u32, u32)>> = [c.entries(0)]
+    let words = 1 + 2 * dirs[0].len()
+    let next: u64 = 0
+    while next < dirs.len() {
+        let entries = dirs[next].clone()
+        dirs[next] = []
+        next += 1
+        add_u32(mut out, entries.len().to_u32())
+        for (key, _) in entries { add_u32(mut out, key) }
+        for (key, value) in entries {
+            if key < TOP_BIT { add_u32(mut out, value) } else {
+                add_u32(mut out, words.to_u32())
+                let inside = c.entries(value)
+                words += 1 + 2 * inside.len()
+                dirs.push(inside)
+            }
+        }
+    }
+    let done = out.view_of()
+    let whole = std.bytes.Bytes.with_capacity(done.len)
+    whole.push_bytes(done[0..count_at])
+    add_u32(mut whole, words.to_u32())
+    whole.push_bytes(done[count_at + 4..done.len])
+    whole
+}
+
+/// All names sorted, where each starts, their numbers, and their places by number.
+fn Contents.write_names(c: Contents, mut out: std.bytes.Bytes) {
+    let fresh = c.names.entries()
+    fresh.sort_by({ (a: (str, u32), b: (str, u32)) -> Ordering => a.0.cmp(b.0) })
+    let text = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = [0]
+    let ids: Vec<u32> = []
+    let next: u64 = 0
+    for i in 0..c.old.count + 1 {
+        let from = if i < c.old.count { c.old.names + c.old.word(c.old.offsets + 4 * i).to_u64() } else { 0 }
+        let to = if i < c.old.count { c.old.names + c.old.word(c.old.offsets + 4 * i + 4).to_u64() } else { 0 }
+        let name = c.old.data.view_of()[from..to]
+        while next < fresh.len() {
+            let ours: [u8] = fresh[next].0
+            if i < c.old.count && ours.cmp(name) != .Less { break }
+            text.push_str(fresh[next].0)
+            offsets.push(text.len().to_u32())
+            ids.push(fresh[next].1)
+            next += 1
+        }
+        if i == c.old.count { break }
+        text.push_bytes(name)
+        offsets.push(text.len().to_u32())
+        ids.push(c.old.word(c.old.ids + 4 * i))
+    }
+    let places: Vec<u32> = Vec.filled(ids.len(), 0u32)
+    for i in 0..ids.len() { places[ids[i].to_u64()] = i.to_u32() }
+    add_u32(mut out, text.len().to_u32())
+    add_u32(mut out, offsets.len().to_u32())
+    out.push_bytes(text.view_of())
+    for n in offsets { add_u32(mut out, n) }
+    for n in ids { add_u32(mut out, n) }
+    for n in places { add_u32(mut out, n) }
+}
+
+/// Appends a number, highest byte first.
+@inline
+fn add_u32(mut out: std.bytes.Bytes, n: u32) { for shift in [24u32, 16, 8, 0] { out.push_byte((n >> shift & 0xff).to_u8()) } }
+
+@inline
+fn add_u64(mut out: std.bytes.Bytes, n: u64) {
+    add_u32(mut out, (n >> 32).to_u32())
+    add_u32(mut out, (n & 0xffffffff).to_u32())
+}
+
+// ---- The list of packages ----
+
+/// How the list starts: 16 bytes for the layout that cabal 3.14 writes.
+const LIST_LAYOUT: [u8; 16] = [0xd7, 0xb5, 0x41, 0x3f, 0x51, 0xdd, 0x1b, 0xd8, 0xbe, 0xad, 0xad, 0x55, 0x84, 0xd2, 0x4c, 0xee]
+
+/// A list of packages while entries are added to it.
+struct PackageList {
+    /// The time of the latest entry, or 0.
+    newest: i64
+    count: u64
+    entries: std.bytes.Bytes
+}
+
+fn PackageList.empty() -> PackageList { PackageList { newest: 0, count: 0, entries: std.bytes.Bytes.new() } }
+
+/// Takes the list that `01-index.cache` has.
+fn PackageList.of(move data: Vec<u8>) -> PackageList fails { IndexError } {
+    let r = RepoIndex.of_cache("", "", .Signed, move data)?
+    let bytes = r.cache.view_of()
+    let entries = std.bytes.Bytes.with_capacity(bytes.len + 65536)
+    let start: u64 = if r.newest == 0 { 25 } else { 33 }
+    entries.push_bytes(bytes[start..r.end])
+    PackageList { newest: r.newest, count: (r.entries.len() + r.preferred.len()), entries }
+}
+
+/// Adds what an entry of the archive says about packages.
+fn PackageList.add(mut l: PackageList, e: ArchiveEntry, tar: [u8]) {
+    let n = e.path.len()
+    if n == 3 && extension(e.path[2]) == ".cabal" {
+        let .Some((name, version)) = package_of_path(e.path[0], e.path[1]) else { return }
+        l.add_package(name, version, e.block, e.time)
+    } else if n == 2 && e.path[1] == "preferred-versions" && is_package_name(e.path[0]) {
+        for line in std.text.lines(std.text.from_utf8_lossy(tar[e.from..e.to])) {
+            if line.starts_with("--") { continue }
+            let r = Reader.of(line, Spec.latest())
+            let d = r.whole_dependency() catch { _ => continue }
+            l.add_preference(d, e.block, e.time)
+        }
+    }
+}
+
+/// Adds a version of a package whose .cabal file is at `block`.
+fn PackageList.add_package(mut l: PackageList, name: str, version: Version, block: u32, time: i64) {
+    l.entries.push_byte(0)
+    add_text(mut l.entries, name)
+    add_version(mut l.entries, version)
+    l.finish_entry(block, time)
+}
+
+/// Adds the versions of a package that its maintainers prefer.
+fn PackageList.add_preference(mut l: PackageList, d: Dependency, block: u32, time: i64) {
+    l.entries.push_byte(1)
+    add_dependency(mut l.entries, d)
+    l.finish_entry(block, time)
+}
+
+/// The package that the directory `NAME/VERSION` is for.
+fn package_of_path(name: str, version: str) -> Option<(str, Version)> {
+    if is_package_name(name) { if parse_version(version) is .Some(v) { return .Some((name.clone(), v)) } }
+    // The original puts both together, and reads that.
+    let r = Reader.of("$name-$version", Spec.latest())
+    let got = r.package_id() catch { _ => return .None }
+    if !r.done() || !is_package_name(got.0) { return .None }
+    .Some((got.0, got.1 ?? Version.of([])))
+}
+
+fn PackageList.finish_entry(mut l: PackageList, block: u32, time: i64) {
+    add_u32(mut l.entries, block)
+    add_time(mut l.entries, time)
+    l.count += 1
+    if time > l.newest { l.newest = time }
+}
+
+/// The list as a file.
+fn PackageList.bytes(l: PackageList) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(l.entries.len() + 33)
+    out.push_bytes(LIST_LAYOUT)
+    add_time(mut out, l.newest)
+    add_u64(mut out, l.count)
+    out.push_bytes(l.entries.view_of())
+    out
+}
+
+fn Reader.whole_dependency(mut r: Reader) -> Dependency fails { SyntaxError } {
+    let d = r.dependency()?
+    r.finish()?
+    d
+}
+
+fn add_text(mut out: std.bytes.Bytes, text: str) {
+    add_u64(mut out, text.len())
+    out.push_str(text)
+}
+
+fn add_dependency(mut out: std.bytes.Bytes, d: Dependency) {
+    add_text(mut out, d.package)
+    add_range(mut out, d.range)
+    add_u64(mut out, d.libraries.len())
+    for name in d.libraries {
+        out.push_byte(if name == "" { 0 } else { 1 })
+        if name != "" { add_text(mut out, name) }
+    }
+}
+
+/// A time, where 0 stands for none.
+fn add_time(mut out: std.bytes.Bytes, time: i64) {
+    out.push_byte(if time == 0 { 0 } else { 1 })
+    if time != 0 { add_u64(mut out, time.cast_unsigned()) }
+}
+
+fn add_version(mut out: std.bytes.Bytes, v: Version) {
+    let small = v.parts.len() <= 4
+    for p in v.parts { if p >= 0xffff { small = false } }
+    if small {
+        let packed: u64 = 0
+        for i in 0..4u64 { packed = packed << 16 | (if i < v.parts.len() { v.parts[i] + 1 } else { 0 }) }
+        out.push_byte(0)
+        return add_u64(mut out, packed)
+    }
+    out.push_byte(1)
+    add_u64(mut out, v.parts[0])
+    add_u64(mut out, v.parts.len() - 1)
+    for i in 1..v.parts.len() { add_u64(mut out, v.parts[i]) }
+}
+
+fn add_range(mut out: std.bytes.Bytes, r: VersionRange) {
+    let (tag, v): (u8, Version) = match r {
+        .This { v } => (0, v.clone()),
+        .Later { v } => (1, v.clone()),
+        .OrLater { v } => (2, v.clone()),
+        .Earlier { v } => (3, v.clone()),
+        .OrEarlier { v } => (4, v.clone()),
+        .MajorBound { v } => (5, v.clone()),
+        .Union { a, b } => return add_both(mut out, 6, a, b),
+        .Intersect { a, b } => return add_both(mut out, 7, a, b),
+    }
+    out.push_byte(tag)
+    add_version(mut out, v)
+}
+
+fn add_both(mut out: std.bytes.Bytes, tag: u8, a: VersionRange, b: VersionRange) {
+    out.push_byte(tag)
+    add_range(mut out, a)
+    add_range(mut out, b)
+}
+
+// ---- All three ----
+
+/// Updates the files of the index in `dir` for a new `01-index.tar.gz`, of which `first` and `second`
+/// are the two parts. That file itself isn't touched.
+fn renew_index(dir: str, first: [u8], second: [u8]) needs { std.sys.Fs, std.sys.Process } fails { IndexError } {
+    let tar = "$dir/01-index.tar"
+    let list_file = "$dir/01-index.cache"
+    // What is as new as the archive goes with it.
+    let since = if stat_of(tar) is .Some(s) { s.modified.ns } else { std.i64.MAX }
+    let table: Option<TarIndex> = .None
+    if stat_of("$tar.idx") is .Some(s) && s.modified.ns >= since { if (try TarIndex.read(dir)) is .Ok(t) { table = .Some(t) } }
+    let list: Option<PackageList> = .None
+    if stat_of(list_file) is .Some(s) && s.modified.ns >= since { if (try std.sys.Fs.read(list_file)) is .Ok(data) { if (try PackageList.of(move data)) is .Ok(l) { list = .Some(l) } } }
+
+    let same = write_archive(tar, first, second)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(tar)) catch { e => fail IndexError.of(tar, e) }
+    if same == 0 || table.is_none() || list.is_none() { map.advise(.WillNeed) catch { _ => () } }
+    if table is .Some(t) && t.end().to_u64() * 512 != same { table = .None }
+    if same == 0 { list = .None }
+    let new_table = make_table(map.view_of(), table ?? TarIndex.empty())
+    let new_list = make_list(map.view_of(), if list.is_some() { same } else { 0 }, list ?? PackageList.empty())
+    std.ReadMap.close(move map) catch { _ => () }
+    std.sys.Fs.write_atomic("$tar.idx", new_table.view_of()) catch { e => fail IndexError.of("$tar.idx", e) }
+    std.sys.Fs.write_atomic(list_file, new_list.view_of()) catch { e => fail IndexError.of(list_file, e) }
+}
+
+/// Adds the entries that a table of contents doesn't have yet.
+fn make_table(tar: [u8], move old: TarIndex) -> std.bytes.Bytes {
+    let at = old.end().to_u64() * 512
+    let c = Contents.of(move old)
+    while next_entry(tar, mut at) is .Some(e) {
+        c.add(e.path, e.block)
+        continue()
+    }
+    c.bytes((at / 512).to_u32())
+}
+
+/// Adds the packages of the archive from `at` on to a list.
+fn make_list(tar: [u8], at: u64, move list: PackageList) -> std.bytes.Bytes {
+    let l = list
+    let next = at
+    while next_entry(tar, mut next) is .Some(e) {
+        l.add(e, tar)
+        continue()
+    }
+    l.bytes()
+}
+
+/// Makes the table of contents or the list of packages anew.
+fn remake(dir: str, table: bool) needs { std.sys.Fs } fails { IndexError } {
+    let tar = "$dir/01-index.tar"
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(tar)) catch { e => fail IndexError.of(tar, e) }
+    map.advise(.WillNeed) catch { _ => () }
+    let made = if table { make_table(map.view_of(), TarIndex.empty()) } else { make_list(map.view_of(), 0, PackageList.empty()) }
+    std.ReadMap.close(move map) catch { _ => () }
+    let file = if table { "$tar.idx" } else { "$dir/01-index.cache" }
+    std.sys.Fs.write_atomic(file, made.view_of()) catch { e => fail IndexError.of(file, e) }
+}

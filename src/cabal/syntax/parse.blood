@@ -1,0 +1,981 @@
+// Reads a .cabal file into a `GenericPackage`. Accepts what Cabal-syntax 3.14.1.0 (BSD-3-Clause)
+// accepts in Distribution.PackageDescription.{Parsec,FieldGrammar}.
+namespace fhc.cabal
+
+/// What a .cabal file says, and what's odd about how it says it.
+pub struct Parsed { pub package: GenericPackage, pub warnings: Vec<Warning> }
+
+struct Parser {
+    spec: Spec
+    warnings: Vec<Warning>
+    /// What is wrong with the file, as far as reading could go on after it.
+    errors: Vec<SyntaxError> = []
+    /// Common stanzas by name. Their component has no kind of its own.
+    common: Vec<CondTree>
+    /// Whether to read the fields in Cabal's own order, which is the order of its warnings.
+    careful: bool = false
+    /// What is odd about the file's layout.
+    layout: Vec<Warning> = []
+    /// The place of the first byte that isn't UTF-8.
+    not_utf8: Option<u64> = .None
+    /// Whether this is a file whose known mistakes Cabal corrects.
+    corrected: bool = false
+    /// Warnings and errors that come after the others about the section at hand.
+    late: Vec<Warning> = []
+    late_errors: Vec<SyntaxError> = []
+}
+
+pub fn parse_package(source: [u8]) -> Parsed fails { SyntaxError } {
+    let p = Parser { spec: Spec.of(1, 0), warnings: [], common: [] }
+    p.file(source)?
+}
+
+/// The same with all that Cabal warns about, in its order and words.
+pub fn parse_carefully(source: [u8]) -> Parsed fails { SyntaxError } {
+    let p = Parser { spec: Spec.of(1, 0), warnings: [], common: [], careful: true }
+    p.file(source)?
+}
+
+/// Only the warnings.
+pub fn parse_warnings(source: [u8]) -> Vec<Warning> fails { SyntaxError } { parse_carefully(source)?.warnings }
+
+/// Why a .cabal file is refused, and what Cabal warned about before that. What was found last comes first.
+pub struct Refusal { pub errors: Vec<SyntaxError>, pub warnings: Vec<Warning> }
+
+pub fn explain(source: [u8]) -> Refusal {
+    let p = Parser { spec: Spec.of(1, 0), warnings: [], common: [], careful: true }
+    if (try p.file(source)) is .Err(e) { if !p.errors.contains(e) { p.errors.push(e.clone()) } }
+    p.errors.reverse()
+    let warnings = p.all_warnings()
+    Refusal { errors: move p.errors, warnings: move warnings }
+}
+
+/// All warnings in Cabal's order: what it noticed last comes first, except for what's wrong with the layout.
+fn Parser.all_warnings(mut p: Parser) -> Vec<Warning> {
+    let out = std.mem.take(mut p.warnings)
+    out.reverse()
+    let top = Pos { row: 0, col: 0 }
+    if p.not_utf8 is .Some(at) { out.push(Warning { pos: top, text: "UTF8 encoding problem at byte offset $at", kind: .Other }) }
+    out.append_move(layout_warnings(p.layout))
+    if p.corrected { out.push(Warning { pos: top, text: "Legacy cabal file", kind: .Other }) }
+    out
+}
+
+/// Reads the fields of a program that stand alone, up to the first section. The warnings are in Cabal's
+/// order.
+pub fn parse_program(source: str, name: str) -> (Component, Vec<Warning>) fails { SyntaxError } {
+    let got = outline(std.bytes.of_str(source))?
+    let end: u64 = 0
+    while end < got.fields.len() && !got.fields[end].is_section { end += 1 }
+    let p = Parser { spec: Spec.latest(), warnings: [], common: [], careful: true }
+    let c = Component.new(.Executable, name)
+    let stated: Option<(str, Version)> = .None
+    let fields = p.in_order(got.fields[0..end], component_fields(.Executable, false))
+    for i in 0..fields.len() { if !p.replaced(fields, i) { p.component_field(fields[i], mut c, mut stated, false)? } }
+    let warnings = std.mem.take(mut p.warnings)
+    warnings.reverse()
+    (c, warnings)
+}
+
+fn Parser.file(mut p: Parser, source: [u8]) -> Parsed fails { SyntaxError } {
+    let better = patched(source)
+    let is_better = better.is_some()
+    let bytes = better ?? source.to_vec()
+    let scanned = scan_spec(bytes)?
+    let (text, wrong) = decoded(bytes)
+    let got = outline(std.bytes.of_str(text))?
+    let fields = move got.fields
+    p.layout = move got.warnings
+    p.not_utf8 = wrong
+    p.corrected = is_better
+    let old_syntax = true
+    for f in fields { if f.is_section { old_syntax = false } }
+    if old_syntax { fields = to_sections(fields) }
+    let head = fields.len()
+    for i in 0..fields.len() {
+        if fields[i].is_section {
+            head = i
+            break
+        }
+    }
+    p.spec = if scanned is .Some(s) { s } else { p.spec_from_fields(fields[0..head])? }
+    let g = GenericPackage { package: p.package_fields(fields[0..head])? }
+    if scanned is .Some(s) {
+        let again = [f.clone() for f in fields[0..head] if f.name == "cabal-version"]
+        if again.len() > 1 {
+            let last = p.spec_of_field(again[again.len() - 1])?
+            if last != s { p.refuse(NOWHERE, "Scanned and parsed cabal-versions don't match ${s.text()} /= ${last.text()}") }
+        }
+    }
+    if !old_syntax && p.spec < Spec.of(1, 2) { p.note(Pos { row: 0, col: 0 }, "A package using section syntax must specify at least\n'cabal-version: >= 1.2'.") }
+    if old_syntax && p.spec >= Spec.of(1, 2) {
+        let version = if p.spec >= Spec.of(1, 12) { p.spec.text() } else { ">=${p.spec.text()}" }
+        p.note(Pos { row: 0, col: 0 }, "A package using 'cabal-version: $version' must use section syntax. See the Cabal user guide for details.")
+    }
+    for f in fields[head..] {
+        if f.is_section { p.section(mut g, f)? } else { p.note(f.pos, "Ignoring trailing fields after sections: ${shown_name(f.name)}") }
+    }
+    if p.spec < Spec.of(3, 4) { g.point_to_own_libraries() }
+    p.check(g)
+    if !p.errors.is_empty() { fail p.errors[0].clone() }
+    g.trees.sort_by({ (a: CondTree, b: CondTree) -> Ordering => a.part.kind.cmp(b.part.kind) })
+    Parsed { package: move g, warnings: p.all_warnings() }
+}
+
+/// One warning for each kind of odd layout, with all its places.
+fn layout_warnings(found: [Warning]) -> Vec<Warning> {
+    let out: Vec<Warning> = []
+    let kinds: [WarningKind; 4] = [.NonBreakingSpace, .ByteOrderMark, .Tab, .Indentation]
+    for kind in kinds {
+        let places: Vec<str> = []
+        let first: Option<Pos> = .None
+        for w in found {
+            if w.kind != kind { continue }
+            if first.is_none() { first = .Some(w.pos) }
+            places.push(if kind == .Indentation { "${w.pos.row}" } else { "${w.pos.row}:${w.pos.col}" })
+        }
+        let .Some(pos) = first else { continue }
+        let all = std.text.join(places, ", ")
+        let text = match kind {
+            .NonBreakingSpace => "Non breaking spaces at $all",
+            .Tab => "Tabs used as indentation at $all",
+            .Indentation => "Inconsistent indentation. Indentation jumps at lines $all",
+            _ => "Byte-order mark found at the beginning of the file",
+        }
+        out.push(Warning { kind, pos, text })
+    }
+    out
+}
+
+// ---- The order of fields ----
+
+const PACKAGE_FIELDS: [str; 24] = [
+    "cabal-version", "name", "version", "license", "license-file", "license-files", "copyright", "maintainer", "author", "stability",
+    "tested-with", "homepage", "package-url", "bug-reports", "synopsis", "description", "category", "build-type", "data-files",
+    "data-dir", "extra-source-files", "extra-tmp-files", "extra-doc-files", "extra-files",
+]
+
+/// The fields of all components, in Cabal's order.
+const BUILD_FIELDS: [str; 50] = [
+    "buildable", "build-tools", "build-tool-depends", "cpp-options", "asm-options", "cmm-options", "cc-options", "cxx-options",
+    "ld-options", "hsc2hs-options", "pkgconfig-depends", "frameworks", "extra-framework-dirs", "asm-sources", "cmm-sources", "c-sources",
+    "cxx-sources", "js-sources", "hs-source-dirs", "hs-source-dir", "other-modules", "virtual-modules", "autogen-modules",
+    "default-language", "other-languages", "default-extensions", "other-extensions", "extensions", "extra-libraries",
+    "extra-libraries-static", "extra-ghci-libraries", "extra-bundled-libraries", "extra-library-flavours",
+    "extra-dynamic-library-flavours", "extra-lib-dirs", "extra-lib-dirs-static", "include-dirs", "includes", "autogen-includes",
+    "install-includes", "ghc-options", "ghcjs-options", "ghc-prof-options", "ghcjs-prof-options", "ghc-shared-options",
+    "ghcjs-shared-options", "ghc-prof-shared-options", "ghcjs-prof-shared-options", "build-depends", "mixins",
+]
+
+/// Fields that hold one value, so that a second field of the same name replaces the first.
+const SINGLE_FIELDS: [str; 34] = [
+    "cabal-version", "name", "version", "license", "copyright", "maintainer", "author", "stability", "homepage", "package-url",
+    "bug-reports", "synopsis", "description", "category", "build-type", "data-dir", "exposed", "visibility", "type", "lib-version-info",
+    "lib-version-linux", "main-is", "scope", "test-module", "benchmark-module", "buildable", "default-language", "default", "manual",
+    "location", "module", "branch", "tag", "subdir",
+]
+
+/// The names a component's fields have, in Cabal's order.
+fn component_fields(kind: Kind, is_common: bool) -> Vec<str> {
+    let first: Vec<str> = []
+    let last: Vec<str> = []
+    if !is_common {
+        match kind {
+            .Library => first = ["exposed-modules", "reexported-modules", "signatures", "exposed"],
+            .SubLibrary => first = ["exposed-modules", "reexported-modules", "signatures", "exposed", "visibility"],
+            .ForeignLibrary => {
+                first = ["type", "options"]
+                last = ["lib-version-info", "lib-version-linux", "mod-def-file"]
+            }
+            .Executable => first = ["main-is", "scope"],
+            .Test => {
+                first = ["type", "main-is", "test-module"]
+                last = ["code-generators"]
+            }
+            .Benchmark => first = ["type", "main-is", "benchmark-module"],
+        }
+    }
+    for f in BUILD_FIELDS { first.push(f.clone()) }
+    first.append_move(move last)
+    first
+}
+
+/// The plain fields of a section. If order matters, unknown ones come first, by name, and then the
+/// `known` ones in the order given.
+fn Parser.in_order(p: Parser, body: [Field], known: [str]) -> Vec<Field> {
+    let out: Vec<Field> = [f.clone() for f in body if !f.is_section]
+    if !p.careful { return out }
+    let places: Map<str, bool> = Map.new()
+    for k in known { places.insert(k.clone(), true) }
+    out.sort_by({ (a: Field, b: Field) -> Ordering => {
+        let x = if places.index_of_str_opt(a.name) is .Some(i) { i + 1 } else { 0 }
+        let y = if places.index_of_str_opt(b.name) is .Some(i) { i + 1 } else { 0 }
+        if x == 0 && y == 0 { a.name.cmp(b.name) } else { x.cmp(y) }
+    } })
+    out
+}
+
+/// Whether to skip `fields[i]`, because a field of the same name follows that replaces it. Notes the first such.
+fn Parser.replaced(mut p: Parser, fields: [Field], i: u64) -> bool {
+    if !p.careful || i + 1 >= fields.len() || fields[i + 1].name != fields[i].name || !is_among(SINGLE_FIELDS, fields[i].name) { return false }
+    if i > 0 && fields[i - 1].name == fields[i].name { return false }
+    let places = ["${f.pos.row}:${f.pos.col}" for f in fields[i..] if f.name == fields[i].name]
+    p.note(fields[i].pos, "The field \"${fields[i].name}\" is specified more than once at positions ${std.text.join(places, ", ")}")
+    true
+}
+
+fn Parser.note(mut p: Parser, pos: Pos, text: str) { p.warnings.push(Warning { kind: .Field, pos, text: text.clone() }) }
+
+fn wrong(pos: Pos, text: str) -> SyntaxError { SyntaxError { row: pos.row, col: pos.col, text: text.clone() } }
+
+/// The place of what is wrong with a file as a whole.
+const NOWHERE: Pos = Pos { row: 0, col: 0 }
+
+/// Keeps an error after which reading goes on.
+fn Parser.refuse(mut p: Parser, pos: Pos, text: str) { p.errors.push(wrong(pos, text)) }
+
+const KNOWN_VERSIONS: str = "Current cabal-version values are listed at https://cabal.readthedocs.io/en/stable/file-format-changelog.html."
+
+// ---- The format version ----
+
+/// The version on the first line, if it's written the new way: `cabal-version: 2.4`.
+fn scan_spec(source: [u8]) -> Option<Spec> fails { SyntaxError } {
+    let line: Vec<u8> = []
+    for b in source {
+        if b == '\n' { break }
+        if b != ' ' { line.push(b) }
+    }
+    let text = std.text.ascii_lower_str(std.text.from_utf8_lossy(line))
+    let key = "cabal-version:"
+    if !text.starts_with(key) || text[key.len()..].contains(":") { return .None }
+    let .Some(v) = parse_version(text[key.len()..].clone()) else { return .None }
+    if v.parts.len() != 2 && v.parts.len() != 3 { return .None }
+    let .Some(s) = Spec.from_version(v) else { fail wrong(NOWHERE, "Unsupported cabal format version in cabal-version field: ${v.text()}.\n$KNOWN_VERSIONS") }
+    .Some(s)
+}
+
+/// The format version a number stands for. Before 2.0, versions in between count as the next one up.
+pub fn Spec.from_version(v: Version) -> Option<Spec> {
+    for (major, minor) in [(3u64, 14u64), (3, 12), (3, 8), (3, 6), (3, 4), (3, 0), (2, 4), (2, 2), (2, 0)] {
+        if v.parts.len() == 2 && v.parts[0] == major && v.parts[1] == minor { return .Some(Spec.of(major, minor)) }
+    }
+    if v >= Version.of([1, 25]) { return .None }
+    for (from, minor) in [(23u64, 24u64), (21, 22), (19, 20), (17, 18), (11, 12), (9, 10), (7, 8), (5, 6), (3, 4), (1, 2)] {
+        if v >= Version.of([1, from]) { return .Some(Spec.of(1, minor)) }
+    }
+    .Some(Spec.of(1, 0))
+}
+
+/// The format version of a file that doesn't start with it.
+fn Parser.spec_from_fields(mut p: Parser, fields: [Field]) -> Spec fails { SyntaxError } {
+    let found: Option<Field> = .None
+    for f in fields { if f.name == "cabal-version" { found = .Some(f.clone()) } }
+    let .Some(f) = found else { return Spec.of(1, 0) }
+    let s = p.spec_of_field(f)?
+    if s >= Spec.of(2, 2) { p.refuse(f.pos, "cabal-version should be at the beginning of the file starting with spec version 2.2.\n$KNOWN_VERSIONS") }
+    s
+}
+
+fn Parser.spec_of_field(p: Parser, f: Field) -> Spec fails { SyntaxError } {
+    let ignored: Vec<Warning> = []
+    parsec_field(f.lines, f.pos, Spec.of(1, 24), mut ignored, { mut q => try q.spec_version() })?
+}
+
+/// The lowest version the range names, or 0.
+fn VersionRange.lowest(r: VersionRange) -> Version {
+    match r {
+        .This { v } | .Later { v } | .OrLater { v } | .MajorBound { v } => v.clone(),
+        .Union { a, b } => std.num.min(a.lowest(), b.lowest()),
+        .Intersect { a, b } => std.num.max(a.lowest(), b.lowest()),
+        _ => Version.of([0]),
+    }
+}
+
+// ---- Files without sections ----
+
+const LIBRARY_FIELDS: [str; 11] = [
+    "exposed-modules", "reexported-modules", "signatures", "exposed", "buildable", "build-tools", "build-tool-depends",
+    "pkgconfig-depends", "default-language", "build-depends", "mixins",
+]
+
+fn is_library_field(name: str) -> bool {
+    for f in LIBRARY_FIELDS { if f == name { return true } }
+    name == "hs-source-dir" || item_named(name).is_some() || is_forgotten(name)
+}
+
+/// Options for compilers that are gone. Files may still have them.
+fn is_forgotten(name: str) -> bool { name == "jhc-options" || name == "hugs-options" || name == "nhc98-options" }
+
+/// Gives a file from before sections existed a library and programs of its own.
+fn to_sections(fields: [Field]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let library: Vec<Field> = []
+    let depends: Vec<Field> = []
+    let programs: Vec<Field> = []
+    for f in fields {
+        if f.name == "executable" {
+            let name = std.text.join([l.text.clone() for l in f.lines], "\n").trim()
+            programs.push(Field { name: "executable", pos: f.pos, is_section: true, args: [SectionArg { kind: .Name, pos: f.pos, text: name }] })
+        } else if !programs.is_empty() {
+            let last = programs.len() - 1
+            programs[last].body.push(f.clone())
+        } else if f.name == "build-depends" { depends.push(f.clone()) } else if is_library_field(f.name) { library.push(f.clone()) } else { out.push(f.clone()) }
+    }
+    if !library.is_empty() {
+        let body = depends.clone()
+        let pos = library[0].pos
+        body.append_move(move library)
+        out.push(Field { name: "library", pos, is_section: true, body: move body })
+    }
+    for p in move programs {
+        let q = p
+        let body = depends.clone()
+        body.append_move(std.mem.take(mut q.body))
+        q.body = move body
+        out.push(move q)
+    }
+    out
+}
+
+// ---- Single values ----
+
+/// A field's text. A line with only a dot is an empty line, and since format 3.0 the indentation
+/// of the lines matters.
+pub fn free_text(f: Field, spec: Spec) -> str {
+    if f.lines.len() == 1 { return f.lines[0].text.clone() }
+    let out = ""
+    if spec < Spec.of(3, 0) {
+        for i in 0..f.lines.len() {
+            if i > 0 { out.push("\n") }
+            let line = f.lines[i].text.trim()
+            if line != "." { out.push(line) }
+        }
+        return out
+    }
+    let left = std.u64.MAX
+    for l in f.lines { left = std.num.min(left, l.pos.col) }
+    for i in 0..f.lines.len() {
+        let l = f.lines[i].clone()
+        if i > 0 { out.push(std.text.repeat("\n", l.pos.row - f.lines[i - 1].pos.row)) }
+        // The first line may follow the field's name, and then has no indentation of its own.
+        if i > 0 || l.pos.row != f.pos.row { out.push(std.text.repeat(" ", l.pos.col - left)) }
+        out.push(l.text)
+    }
+    out
+}
+
+fn Parser.reader(p: Parser, f: Field) -> Reader {
+    let r = Reader.of_lines(f.lines, f.pos, p.spec)
+    r.spaces()
+    r
+}
+
+/// Ends the reading of a field, and keeps what was odd about it.
+fn Parser.end(mut p: Parser, mut r: Reader) fails { SyntaxError } {
+    r.finish()?
+    // What a field holds is listed from first to last, whereas everything else is listed last first.
+    r.warnings.reverse()
+    p.warnings.append_move(std.mem.take(mut r.warnings))
+}
+
+/// A field with one value, read by one of the exact readers.
+fn Parser.value<T>(mut p: Parser, f: Field, read: |mut Parsec| -> Result<T, Refused>) -> T fails { SyntaxError } { parsec_field(f.lines, f.pos, p.spec, mut p.warnings, read)? }
+
+fn Parser.yes_no(mut p: Parser, f: Field) -> bool fails { SyntaxError } { p.value(f, { mut q => try q.yes_no() })? }
+fn Parser.one_word(mut p: Parser, f: Field) -> str fails { SyntaxError } { p.value(f, { mut q => try q.token() })? }
+fn Parser.one_path(mut p: Parser, f: Field) -> str fails { SyntaxError } { p.value(f, { mut q => try q.file_path() })? }
+
+// ---- Lists ----
+
+/// Entries with commas between them. Since format 2.2 a comma may also come first or last.
+struct Entries { r: Reader, count: u64, leading: bool, lax: bool }
+
+fn Parser.entries(p: Parser, f: Field) -> Entries {
+    let r = p.reader(f)
+    let lax = p.spec >= Spec.of(2, 2)
+    let leading = lax && r.eat(",")
+    if leading { r.spaces() }
+    Entries { r: move r, count: 0, leading, lax }
+}
+
+/// Whether another entry follows. Moves past the comma before it.
+fn Entries.more(mut e: Entries) -> bool {
+    e.count += 1
+    if e.count == 1 { return e.leading || !e.r.done() }
+    e.r.spaces()
+    if !e.r.eat(",") { return false }
+    e.r.spaces()
+    !(e.r.done() && e.lax && !e.leading)
+}
+
+/// Reads a list with commas. `item` reads an entry, and `exact` finds out what is wrong with one.
+fn Parser.list<T>(mut p: Parser, f: Field, mut out: Vec<T>, item: |mut Reader| -> Result<T, SyntaxError>, exact: |mut Parsec| -> Result<(), Refused>) fails { SyntaxError } {
+    let list = p.entries(f)
+    while list.more() {
+        match item(mut list.r) {
+            .Ok(v) => out.push(move v),
+            .Err(e) => fail p.explained(f, e, { mut q => try q.comma_items(exact) }),
+        }
+    }
+    if (try p.end(mut list.r)) is .Err(e) { fail p.explained(f, e, { mut q => try q.comma_items(exact) }) }
+}
+
+/// Reads words with optional commas between them. Since format 3.0 either all or none have commas.
+fn Parser.words(mut p: Parser, f: Field, shape: Shape, mut out: Vec<str>) fails { SyntaxError } {
+    if (try p.quick_words(f, shape, mut out)) is .Err(e) { fail p.explained(f, e, { mut q => try q.words_of(shape) }) }
+}
+
+fn Parser.quick_words(mut p: Parser, f: Field, shape: Shape, mut out: Vec<str>) fails { SyntaxError } {
+    if shape != .Options { return p.quick_list(f, mut out, { mut r => try read_word(mut r, shape) })? }
+    let r = p.reader(f)
+    while !r.done() {
+        out.push(r.word(true)?)
+        r.spaces()
+    }
+    p.end(mut r)?
+}
+
+fn Parser.quick_list<T>(mut p: Parser, f: Field, mut out: Vec<T>, item: |mut Reader| -> Result<T, SyntaxError>) fails { SyntaxError } {
+    let r = p.reader(f)
+    let strict = p.spec >= Spec.of(3, 0)
+    let first = strict && r.eat(",")
+    if first { r.spaces() }
+    let count: u64 = 0
+    let with_commas = first
+    while !r.done() || (first && count == 0) {
+        out.push(item(mut r)?)
+        count += 1
+        r.spaces()
+        let comma = r.eat(",")
+        if comma {
+            r.spaces()
+            if r.done() && (!strict || first) { fail r.expected("a word after the comma") }
+        }
+        if strict && count == 1 && !first { with_commas = comma } else if strict && comma != with_commas && (comma || !r.done()) {
+            fail r.error("either all words or none have a comma after them")
+        }
+    }
+    p.end(mut r)?
+}
+
+fn Parser.dependencies(mut p: Parser, f: Field, mut out: Vec<Dependency>) fails { SyntaxError } { p.list(f, mut out, { mut r => try r.dependency() }, { mut q => try q.dependency() })? }
+
+fn Parser.comma_words(mut p: Parser, f: Field, mut out: Vec<str>) fails { SyntaxError } { p.list(f, mut out, { mut r => try r.word(false) }, { mut q => try q.one_token() })? }
+
+fn read_word(mut r: Reader, shape: Shape) -> str fails { SyntaxError } {
+    match shape {
+        .Options => r.word(true)?,
+        .Tokens => r.word(false)?,
+        .Paths => {
+            let w = r.word(false)?
+            if w == "" { fail r.error("unexpected empty FilePath") }
+            w
+        }
+        .Modules | .Languages | .Extensions => {
+            let quoted = r.eat("\"")
+            let w = if shape == .Modules { r.module_name()? } else { r.alnum_word()? }
+            if quoted { r.need("\"")? }
+            w
+        }
+    }
+}
+
+/// The list field with this name.
+pub fn item_named(name: str) -> Option<u64> {
+    for i in 0..ITEMS.len() { if ITEMS[i].0 == name { return .Some(i) } }
+    .None
+}
+
+// ---- The package's own fields ----
+
+fn Parser.package_fields(mut p: Parser, fields: [Field]) -> Package fails { SyntaxError } {
+    let out = Package { spec: p.spec, name: "", version: Version.of([]) }
+    let more_licenses: Vec<str> = []
+    if p.careful {
+        let all = [f.clone() for f in fields]
+        for name in ["name", "version"] { if [true for f in fields if f.name == name].is_empty() { all.push(Field { name: name.clone(), pos: NOWHERE, is_section: false }) } }
+        let list = p.in_order(all, PACKAGE_FIELDS)
+        for i in 0..list.len() { if !p.replaced(list, i) { p.package_field(list[i], mut out, mut more_licenses)? } }
+    } else { for f in fields { p.package_field(f, mut out, mut more_licenses)? } }
+    if out.name == "" { fail wrong(NOWHERE, "\"name\" field missing") }
+    if out.version.is_null() { fail wrong(NOWHERE, "\"version\" field missing") }
+    out.license_files.append_move(move more_licenses)
+    out
+}
+
+fn Parser.package_field(mut p: Parser, f: Field, mut out: Package, mut more_licenses: Vec<str>) fails { SyntaxError } {
+    if f.pos == NOWHERE { fail wrong(NOWHERE, "${shown_name(f.name)} field missing") }
+    match f.name {
+        "cabal-version" => if p.careful && !f.lines.is_empty() {
+            let _ = p.value(f, { mut q => try q.spec_version() })?
+        },
+        "name" => out.name = p.value(f, { mut q => try q.name() })?,
+        "version" => out.version = p.value(f, { mut q => try q.version() })?,
+        "license" => if !f.lines.is_empty() {
+            if p.spec < Spec.of(2, 2) { out.license = p.value(f, { mut q => try q.old_license() })? } else {
+                p.value(f, { mut q => try q.licenses() })?
+                out.license = std.text.join(words_of(std.text.join([l.text.clone() for l in f.lines], " ")), " ")
+            }
+        },
+        "license-file" => if f.lines.is_empty() || f.lines[0].text != "\"\"" {
+            if (try p.quick_words(f, .Paths, mut out.license_files)) is .Err(e) { fail p.explained(f, e, { mut q => try q.license_paths() }) }
+        },
+        "license-files" => p.words(f, .Paths, mut more_licenses)?,
+        "copyright" => out.copyright = free_text(f, p.spec),
+        "maintainer" => out.maintainer = free_text(f, p.spec),
+        "author" => out.author = free_text(f, p.spec),
+        "stability" => out.stability = free_text(f, p.spec),
+        "homepage" => out.homepage = free_text(f, p.spec),
+        "package-url" => out.url = free_text(f, p.spec),
+        "bug-reports" => out.bug_reports = free_text(f, p.spec),
+        "synopsis" => out.synopsis = free_text(f, p.spec),
+        "description" => out.description = free_text(f, p.spec),
+        "category" => out.category = free_text(f, p.spec),
+        "tested-with" => p.tested_with(f, mut out)?,
+        "build-type" => if !f.lines.is_empty() { out.stated_build_type = .Some(p.value(f, { mut q => try q.build_type() })?) },
+        "data-files" => p.words(f, .Paths, mut out.data_files)?,
+        "data-dir" => if !f.lines.is_empty() { out.data_dir = p.value(f, { mut q => try q.data_dir() })? },
+        "extra-source-files" => p.words(f, .Paths, mut out.extra_source_files)?,
+        "extra-tmp-files" => p.words(f, .Paths, mut out.extra_tmp_files)?,
+        "extra-doc-files" => p.words(f, .Paths, mut out.extra_doc_files)?,
+        "extra-files" => if p.has(f, Spec.of(3, 14)) { p.words(f, .Paths, mut out.extra_files)? },
+        _ => if f.name.starts_with("x-") { out.custom.push((f.name.clone(), custom_text(f))) } else { p.unknown(f) },
+    }
+}
+
+fn custom_text(f: Field) -> str { std.text.join([l.text.clone() for l in f.lines], "\n").trim() }
+
+fn Parser.unknown(mut p: Parser, f: Field) { p.note(f.pos, "Unknown field: ${shown_name(f.name)}") }
+
+/// Notes a field that the file's format still has, but shouldn't use.
+fn Parser.outdated(mut p: Parser, f: Field, since: Spec, advice: str) {
+    if p.spec >= since { p.note(f.pos, "The field \"${f.name}\" is deprecated in the Cabal specification version ${since.text()}. $advice") }
+}
+
+/// Whether the file's format has this field; notes the field if not.
+fn Parser.has(mut p: Parser, f: Field, since: Spec) -> bool {
+    if p.spec >= since { return true }
+    p.note(f.pos, "The field \"${f.name}\" is available only since the Cabal specification version ${since.text()}. This field will be ignored.")
+    false
+}
+
+fn Parser.tested_with(mut p: Parser, f: Field, mut out: Package) fails { SyntaxError } {
+    if (try p.quick_list(f, mut out.tested_with, { mut r => try r.tested_compiler() })) is .Err(e) { fail p.explained(f, e, { mut q => try q.word_items({ mut r => try r.tested_compiler() }) }) }
+}
+
+// ---- Sections ----
+
+fn Parser.section_name(mut p: Parser, f: Field) -> str {
+    if f.args.len() == 1 && f.args[0].kind != .Other { return f.args[0].text.clone() }
+    p.refuse(f.pos, if f.args.is_empty() { "name required" } else { "Invalid name ${shown(f.args)}" })
+    ""
+}
+
+/// A word after a section's name. If it is refused, reading goes on without it.
+fn Parser.section_word(mut p: Parser, pos: Pos, text: str, read: |mut Parsec| -> Result<str, Refused>) -> str {
+    let word = Field { name: "", pos, is_section: false, lines: [FieldLine { pos, text: text.clone() }] }
+    p.value(word, read) catch { e => {
+        p.errors.push(e.clone())
+        ""
+    } }
+}
+
+/// The words after a section's name as Haskell shows them.
+fn shown(args: [SectionArg]) -> str {
+    let each = [a.shown() for a in args]
+    "[${std.text.join(each, ",")}]"
+}
+
+fn SectionArg.shown(a: SectionArg) -> str { "${match a.kind { .Name => "SecArgName", .Quoted => "SecArgStr", .Other => "SecArgOther" }} (Position ${a.pos.row} ${a.pos.col}) ${haskell_bytes(std.bytes.of_str(a.text))}" }
+
+/// Refuses blocks in a section that can only have fields.
+fn Parser.only_fields(mut p: Parser, f: Field) { for x in f.body { if x.is_section { p.refuse(x.pos, "invalid subsection ${haskell_string(x.name)}") } } }
+
+fn Parser.section(mut p: Parser, mut g: GenericPackage, f: Field) fails { SyntaxError } {
+    let kind: Kind = match f.name {
+        "library" => if f.args.is_empty() { Kind.Library } else { Kind.SubLibrary },
+        "foreign-library" => .ForeignLibrary,
+        "executable" => .Executable,
+        "test-suite" => .Test,
+        "benchmark" => .Benchmark,
+        "flag" => { return p.flag(mut g, f)? }
+        "source-repository" => { return p.source_repo(mut g, f)? }
+        "custom-setup" if f.args.is_empty() => {
+            let depends: Vec<Dependency> = []
+            p.only_fields(f)
+            for x in p.in_order(f.body, ["setup-depends"]) {
+                if x.name == "setup-depends" { p.dependencies(x, mut depends)? } else { p.unknown(x) }
+            }
+            g.package.setup_depends = .Some(move depends)
+            return
+        }
+        "common" => {
+            if p.spec < Spec.of(2, 2) { return p.note(f.pos, "Ignoring section: common. You should set cabal-version: 2.2 or larger to use common stanzas.") }
+            let name = p.section_name(f)
+            let tree = p.tree(f, Component.new(.Executable, name), true)?
+            for c in p.common { if c.part.name == name { return p.refuse(f.pos, "Duplicate common stanza: $name") } }
+            p.common.push(move tree)
+            return
+        }
+        _ => { return p.note(f.pos, "Ignoring section: ${shown_name(f.name)}") }
+    }
+    if kind == .Library { for t in g.trees { if t.part.kind == .Library { p.refuse(f.pos, "Multiple main libraries; have you forgotten to specify a name for an internal library?") } } }
+    let name = if kind == .Library { "" } else { p.section_name(f) }
+    let tree = p.tree(f, Component.new(kind, name), false)?
+    if kind == .ForeignLibrary && !tree.on_all_branches(false, { c => c.foreign_type != .Unknown }) {
+        p.refuse(f.pos, "Foreign library ${haskell_string(token_text(name))} is missing required field \"type\" or the field is not present in all conditional branches. The available test types are: native-shared, native-static")
+    }
+    if (kind == .Test || kind == .Benchmark) && !tree.on_all_branches(false, { c => c.interface is .Program { .. } | .Module { .. } }) {
+        let field = if p.spec >= Spec.of(3, 8) { "main-is" } else { "type" }
+        let known = if p.spec >= Spec.of(3, 8) { "" } else if kind == .Test { " The available test types are: exitcode-stdio-1.0, detailed-0.9" } else { " The available benchmark types are: exitcode-stdio-1.0" }
+        p.refuse(f.pos, "${if kind == .Test { "Test suite" } else { "Benchmark" }} ${haskell_string(token_text(name))} is missing required field \"$field\" or the field is not present in all conditional branches.$known")
+    }
+    g.trees.push(move tree)
+}
+
+/// Whether `has` is true of the component whichever way its conditions go.
+fn CondTree.on_all_branches(t: CondTree, before: bool, has: Component -> bool from { has }) -> bool {
+    if before || has(t.part) { return true }
+    for b in t.branches { if b.no.len() == 1 && b.yes.on_all_branches(false, has) && b.no[0].on_all_branches(false, has) { return true } }
+    false
+}
+
+fn Parser.flag(mut p: Parser, mut g: GenericPackage, f: Field) fails { SyntaxError } {
+    let name = p.section_word(f.pos, p.section_name(f), { mut q => try q.flag_name() })
+    p.only_fields(f)
+    let flag = Flag { name }
+    let fields = p.in_order(f.body, ["description", "default", "manual"])
+    for i in 0..fields.len() {
+        if p.replaced(fields, i) { continue }
+        let x = fields[i].clone()
+        match x.name {
+            "description" => flag.description = if p.spec < Spec.of(3, 0) && x.lines.len() == 1 { x.lines[0].text.trim() } else { free_text(x, p.spec) },
+            "default" => flag.default = p.yes_no(x)?,
+            "manual" => flag.manual = p.yes_no(x)?,
+            _ => p.unknown(x),
+        }
+    }
+    g.flags.push(move flag)
+}
+
+fn Parser.source_repo(mut p: Parser, mut g: GenericPackage, f: Field) fails { SyntaxError } {
+    let kind = "head"
+    if f.args.is_empty() { p.refuse(f.pos, "'source-repository' requires exactly one argument") } else if f.args.len() > 1 || f.args[0].kind != .Name {
+        p.refuse(f.pos, "Invalid source-repository kind ${shown(f.args)}")
+    } else { kind = p.section_word(f.args[0].pos, f.args[0].text, { mut q => try q.repository_word() }) }
+    p.only_fields(f)
+    let low = std.text.ascii_lower_str(kind)
+    let repo = SourceRepo { kind: if low == "head" || low == "this" { low } else { kind } }
+    let fields = p.in_order(f.body, ["type", "location", "module", "branch", "tag", "subdir"])
+    for i in 0..fields.len() {
+        if p.replaced(fields, i) { continue }
+        let x = fields[i].clone()
+        if x.lines.is_empty() { continue }
+        match x.name {
+            "type" => {
+                let word = p.value(x, { mut q => try q.repository_word() })?
+                let lower = std.text.ascii_lower_str(word)
+                repo.type_ = match lower { "bzr" => "bazaar", "hg" => "mercurial", "arch" => "gnuarch", _ => lower }
+            }
+            "location" => repo.location = free_text(x, p.spec),
+            "module" => repo.module_ = p.one_word(x)?,
+            "branch" => repo.branch = p.one_word(x)?,
+            "tag" => repo.tag = p.one_word(x)?,
+            "subdir" => repo.subdir = p.one_path(x)?,
+            _ => p.unknown(x),
+        }
+    }
+    g.package.repos.push(move repo)
+}
+
+// ---- Components ----
+
+/// A section's fields and the `if` blocks in it. `empty` is a component with nothing said yet.
+fn Parser.tree(mut p: Parser, f: Field, empty: Component, is_common: bool) -> CondTree fails { SyntaxError } {
+    let t = p.block(f.body, f.pos, empty, is_common, true)?
+    p.warnings.append_move(std.mem.take(mut p.late))
+    p.errors.append_move(std.mem.take(mut p.late_errors))
+    t
+}
+
+/// The condition of a block. One that can't be read counts as true.
+fn Parser.condition(mut p: Parser, f: Field) -> Condition {
+    read_condition(f.args, f.pos) catch { e => {
+        p.errors.push(condition_error(f.args) ?? e.clone())
+        .Always { yes: true }
+    } }
+}
+
+fn Parser.block(mut p: Parser, body: [Field], pos: Pos, empty: Component, is_common: bool, top: bool) -> CondTree fails { SyntaxError } {
+    let from: u64 = 0
+    let imports: Vec<CondTree> = []
+    let has_stanzas = p.spec >= Spec.of(2, 2)
+    let may_import = has_stanzas && (top || p.spec >= Spec.of(3, 0))
+    while may_import && from < body.len() && !body[from].is_section && body[from].name == "import" {
+        let names: Vec<str> = []
+        p.comma_words(body[from], mut names)?
+        for n in names {
+            let found = false
+            for c in p.common {
+                if c.part.name != n { continue }
+                found = true
+                imports.push(c.clone())
+            }
+            if !found { p.refuse(body[from].pos, "Undefined common stanza imported: $n") }
+        }
+        from += 1
+    }
+    for f in body[from..] {
+        if f.is_section || f.name != "import" { continue }
+        p.note(f.pos, "Unknown field: import. ${if has_stanzas { "Common stanza imports should be at the top of the enclosing section" } else { "You should set cabal-version: 2.2 or larger to use common stanzas" }}")
+    }
+    let t = CondTree { part: empty.clone() }
+    let stated: Option<(str, Version)> = .None
+    if p.careful {
+        let fields = p.in_order(body[from..], component_fields(empty.kind, is_common))
+        for i in 0..fields.len() { if !p.replaced(fields, i) { p.component_field(fields[i], mut t.part, mut stated, is_common)? } }
+    } else { for f in body[from..] { if !f.is_section { p.component_field(f, mut t.part, mut stated, is_common)? } } }
+    if !is_common { p.decide_interface(mut t.part, stated, pos) }
+    let i = from
+    while i < body.len() {
+        let f = body[i].clone()
+        i += 1
+        if !f.is_section { continue }
+        if f.name != "if" {
+            p.note(f.pos, "invalid subsection ${shown_name(f.name)}")
+            continue
+        }
+        let cond = p.condition(f)
+        let yes = p.block(f.body, pos, empty, is_common, false)?
+        // Each `elif` is an `if` inside the `else` before it, so the chain is built from its end.
+        let chain: Vec<(Condition, CondTree)> = [(cond, move yes)]
+        let last: Vec<CondTree> = []
+        while i < body.len() && body[i].is_section && last.is_empty() {
+            let next = body[i].clone()
+            if next.name == "elif" && p.spec >= Spec.of(2, 2) {
+                let c = p.condition(next)
+                chain.push((c, p.block(next.body, pos, empty, is_common, false)?))
+            } else if next.name == "else" {
+                if !next.args.is_empty() { p.refuse(next.pos, "`else` section has section arguments ${shown(next.args)}") }
+                last.push(p.block(next.body, pos, empty, is_common, false)?)
+            } else if next.name == "elif" {
+                p.note(next.pos, "invalid subsection \"elif\". You should set cabal-version: 2.2 or larger to use elif-conditionals.")
+                i += 1
+                break
+            } else { break }
+            i += 1
+        }
+        while chain.len() > 0 {
+            let (c, y) = chain.pop() catch { NotFound => { break } }
+            let b = Branch { cond: move c, yes: move y, no: std.mem.take(mut last) }
+            if chain.is_empty() { t.branches.push(move b) } else { last.push(CondTree { part: empty.clone(), branches: [move b] }) }
+        }
+    }
+    imports.reverse()
+    for c in move imports {
+        let stanza = c
+        let build = std.mem.replace(mut stanza.part.build, BuildInfo.new())
+        build.merge(t.part.build)
+        t.part.build = move build
+        let branches = std.mem.take(mut stanza.branches)
+        for b in mut branches { b.adopt(empty) }
+        branches.append_move(std.mem.take(mut t.branches))
+        t.branches = move branches
+    }
+    t
+}
+
+/// Makes a common stanza's block part of a component like `like`.
+fn Branch.adopt(mut b: Branch, like: Component) {
+    b.yes.adopt(like)
+    for n in mut b.no { n.adopt(like) }
+}
+
+fn CondTree.adopt(mut t: CondTree, like: Component) {
+    let build = std.mem.replace(mut t.part.build, BuildInfo.new())
+    t.part = Component { build: move build, ..like.clone() }
+    for b in mut t.branches { b.adopt(like) }
+}
+
+fn Parser.component_field(mut p: Parser, f: Field, mut c: Component, mut stated: Option<(str, Version)>, is_common: bool) fails { SyntaxError } {
+    if item_named(f.name) is .Some(i) {
+        let (_, shape, _, since) = ITEMS[i]
+        if f.name == "extensions" && p.spec >= Spec.of(3, 0) { fail wrong(f.pos, "The field \"extensions\" is removed in the Cabal specification version 3.0. Please use 'default-extensions' or 'other-extensions' fields.") }
+        if f.name == "extensions" { p.outdated(f, Spec.of(1, 12), "Please use 'default-extensions' or 'other-extensions' fields.") }
+        if f.name == "other-extensions" && p.spec < Spec.of(1, 10) { p.note(f.pos, "The field \"other-extensions\" is available only since the Cabal specification version 1.10.") }
+        if p.has(f, since) { p.words(f, shape, mut c.build.items[i])? }
+        return
+    }
+    let library = c.kind == .Library || c.kind == .SubLibrary
+    let tested = c.kind == .Test || c.kind == .Benchmark
+    let own = !is_common
+    match f.name {
+        "buildable" => c.build.buildable = p.yes_no(f)?,
+        "build-depends" => p.dependencies(f, mut c.build.depends)?,
+        "build-tool-depends" => p.list(f, mut c.build.build_tool_depends, { mut r => try r.tool_dependency() }, { mut q => try q.tool_dependency() })?,
+        "build-tools" => {
+            if p.spec >= Spec.of(3, 0) { fail wrong(f.pos, "The field \"build-tools\" is removed in the Cabal specification version 3.0. Please use 'build-tool-depends' field.") }
+            p.outdated(f, Spec.of(2, 0), "Please use 'build-tool-depends' field")
+            p.list(f, mut c.build.build_tools, { mut r => try r.old_tool_dependency() }, { mut q => try q.old_tool_dependency() })?
+        }
+        "pkgconfig-depends" => {
+            p.value(f, { mut q => try q.comma_items({ mut r => try r.pkgconfig() }) })?
+            // The ranges are kept as text.
+            p.list(f, mut c.build.pkgconfig, { mut r => try r.pkgconfig() }, { mut q => try q.pkgconfig() })?
+        }
+        "mixins" => if p.has(f, Spec.of(2, 0)) { p.list(f, mut c.build.mixins, { mut r => try r.mixin() }, { mut q => try q.mixin() })? },
+        "default-language" => if p.has(f, Spec.of(1, 10)) && !f.lines.is_empty() {
+            c.build.default_language = p.value(f, { mut q => try q.maybe_quoted({ mut r => try r.word { c => is_alnum(c) } }) })?
+        },
+        "hs-source-dir" => {
+            if p.spec >= Spec.of(3, 0) { fail wrong(f.pos, "The field \"hs-source-dir\" is removed in the Cabal specification version 3.0. Please use 'hs-source-dirs' field.") }
+            p.outdated(f, Spec.of(1, 2), "Please use 'hs-source-dirs'")
+            p.words(f, .Paths, mut c.build.items[Item.SourceDirs.at()])?
+        }
+        "exposed-modules" if library && own => p.words(f, .Modules, mut c.exposed_modules)?,
+        "reexported-modules" if library && own => p.list(f, mut c.reexports, { mut r => try r.reexport() }, { mut q => try q.reexport() })?,
+        "signatures" if library && own => if p.has(f, Spec.of(2, 0)) { p.words(f, .Modules, mut c.signatures)? },
+        "exposed" if library && own => c.exposed = p.yes_no(f)?,
+        "visibility" if c.kind == .SubLibrary && own => if p.has(f, Spec.of(3, 0)) && !f.lines.is_empty() { c.public = p.value(f, { mut q => try q.visibility() })? },
+        "main-is" if (c.kind == .Executable || tested) && own => if !f.lines.is_empty() { c.main_is = p.one_path(f)? },
+        "scope" if c.kind == .Executable && own => if p.has(f, Spec.of(2, 0)) && !f.lines.is_empty() { c.private_scope = !p.value(f, { mut q => try q.program_scope() })? },
+        "test-module" if c.kind == .Test && own => if !f.lines.is_empty() { c.test_module = p.value(f, { mut q => try q.module_name() })? },
+        "benchmark-module" if c.kind == .Benchmark && own => if !f.lines.is_empty() { c.test_module = p.value(f, { mut q => try q.module_name() })? },
+        "code-generators" if c.kind == .Test && own => if p.has(f, Spec.of(3, 8)) { p.comma_words(f, mut c.code_generators)? },
+        "type" if tested && own => if !f.lines.is_empty() { stated = .Some(p.value(f, { mut q => try q.standard() })?) },
+        "type" if c.kind == .ForeignLibrary && own => if !f.lines.is_empty() {
+            c.foreign_type = match p.value(f, { mut q => try q.dashed_word() })? { "native-shared" => .Shared, "native-static" => .Static, _ => .Unknown }
+        },
+        "options" if c.kind == .ForeignLibrary && own => {
+            p.value(f, { mut q => try q.word_items({ mut r => try r.foreign_option() }) })?
+            c.standalone = c.standalone || !f.lines.is_empty()
+        }
+        "lib-version-info" if c.kind == .ForeignLibrary && own => if !f.lines.is_empty() { c.version_info = .Some(p.value(f, { mut q => try q.version_info() })?) },
+        "lib-version-linux" if c.kind == .ForeignLibrary && own => if !f.lines.is_empty() { c.version_linux = .Some(p.value(f, { mut q => try q.version() })?) },
+        "mod-def-file" if c.kind == .ForeignLibrary && own => p.words(f, .Paths, mut c.mod_def_files)?,
+        "import" => {}
+        _ => if f.name.starts_with("x-") { c.build.custom.push((f.name.clone(), custom_text(f))) } else if !is_forgotten(f.name) { p.unknown(f) },
+    }
+}
+
+/// Works out how a test suite or benchmark runs. Since format 3.8 `main-is` alone says enough.
+fn Parser.decide_interface(mut p: Parser, mut c: Component, stated: Option<(str, Version)>, pos: Pos) {
+    if c.kind != .Test && c.kind != .Benchmark { return }
+    let what: Option<(str, Version)> = if stated is .Some(s) { .Some(s.clone()) } else if p.spec >= Spec.of(3, 8) && c.main_is != "" {
+        .Some(("exitcode-stdio", Version.of([1, 0])))
+    } else if c.kind == .Test && c.test_module != "" { .Some(("detailed", Version.of([0, 9]))) } else { .None }
+    let main_is = std.mem.take(mut c.main_is)
+    let module_ = std.mem.take(mut c.test_module)
+    let .Some((name, version)) = what else { return }
+    let describes = if c.kind == .Test { "test suite type" } else { "benchmark type" }
+    if name == "exitcode-stdio" && version == Version.of([1, 0]) {
+        if main_is == "" { return p.late_errors.push(wrong(pos, "The 'main-is' field is required for the exitcode-stdio-1.0 $describes.")) }
+        if module_ != "" {
+            let field = if c.kind == .Test { "test-module" } else { "benchmark-module" }
+            p.late.push(Warning { kind: .Field, pos, text: "The '$field' field is not used for the 'exitcode-stdio-1.0' $describes." })
+        }
+        c.interface = .Program { version }
+        c.main_is = move main_is
+    } else if name == "detailed" && version == Version.of([0, 9]) && c.kind == .Test {
+        if module_ == "" { return p.late_errors.push(wrong(pos, "The 'test-module' field is required for the detailed-0.9 $describes.")) }
+        if main_is != "" { p.late.push(Warning { kind: .Field, pos, text: "The 'main-is' field is not used for the 'detailed-0.9' $describes." }) }
+        c.interface = .Module { version }
+        c.test_module = move module_
+    } else { c.interface = .Unsupported { name, version } }
+}
+
+// ---- After reading ----
+
+/// Before format 3.4, a dependency on one of the package's own libraries was written with just the
+/// library's name.
+fn GenericPackage.point_to_own_libraries(mut g: GenericPackage) {
+    let own: Vec<str> = [t.part.name.clone() for t in g.trees if t.part.kind == .SubLibrary]
+    if own.is_empty() { return }
+    let package = g.package.name.clone()
+    for t in mut g.trees { t.point_to(own, package) }
+    if g.package.setup_depends is .Some(d) { g.package.setup_depends = .Some(point_to(d, own, package)) }
+}
+
+fn CondTree.point_to(mut t: CondTree, own: [str], package: str) {
+    t.part.build.depends = point_to(t.part.build.depends, own, package)
+    for m in mut t.part.build.mixins {
+        if m.library != "" || !is_among(own, m.package) { continue }
+        let name = std.mem.replace(mut m.package, package.clone())
+        // The package's main library has no name of its own.
+        m.library = if name == package { "" } else { name }
+    }
+    for b in mut t.branches {
+        b.yes.point_to(own, package)
+        for n in mut b.no { n.point_to(own, package) }
+    }
+}
+
+fn is_among(words: [str], w: str) -> bool {
+    for x in words { if x == w { return true } }
+    false
+}
+
+fn point_to(depends: [Dependency], own: [str], package: str) -> Vec<Dependency> {
+    let out: Vec<Dependency> = []
+    for d in depends {
+        if !is_among(own, d.package) || !d.libraries.contains("") {
+            out.push(d.clone())
+            continue
+        }
+        out.push(Dependency { package: package.clone(), range: d.range.clone(), libraries: [d.package.clone()] })
+        let rest = [l.clone() for l in d.libraries if l != ""]
+        if !rest.is_empty() { out.push(Dependency { package: d.package.clone(), range: d.range.clone(), libraries: move rest }) }
+    }
+    out
+}
+
+fn Parser.check(mut p: Parser, g: GenericPackage) {
+    let used: Vec<str> = []
+    for t in g.trees { t.flags_used(mut used) }
+    let missing: Vec<str> = []
+    for u in used {
+        let known = false
+        for f in g.flags { if f.name == u { known = true } }
+        if !known { missing.push(u.clone()) }
+    }
+    if !missing.is_empty() {
+        missing.sort()
+        drop_repeats(mut missing)
+        p.refuse(NOWHERE, "These flags are used without having been defined: ${std.text.join(missing, ", ")}")
+    }
+    if g.package.setup_depends.is_none() {
+        let t = g.package.build_type()
+        if t == .Custom && g.package.spec >= Spec.of(1, 24) { p.refuse(NOWHERE, "Since cabal-version: 1.24 specifying custom-setup section is mandatory") }
+        if t == .Hooks { p.refuse(NOWHERE, "Packages with build-type: Hooks require a custom-setup stanza") }
+    }
+}
+
+fn parsed(text: str) -> GenericPackage fails { SyntaxError } { parse_package(std.bytes.of_str(text))?.package }
+
+test "stanzas, elif and a test suite" {
+    let g = parsed("cabal-version: 3.0\nname: demo\nversion: 1.2\nflag fast\n  default: False\n  manual: True\ncommon base\n  build-depends: base >=4\n  if flag(fast)\n    ghc-options: -O2\nlibrary\n  import: base\n  exposed-modules: A, B.C\n  build-depends: text\n  if os(windows)\n    c-sources: w.c\n  elif os(osx)\n    c-sources: m.c\n  else\n    c-sources: u.c\ntest-suite t\n  import: base\n  type: exitcode-stdio-1.0\n  main-is: T.hs\n")?
+    assert g.package.id() == "demo-1.2" && g.package.build_type() == .Simple
+    assert g.flags.len() == 1 && !g.flags[0].default && g.flags[0].manual
+    let mac = Target { os: "osx", arch: "aarch64", compiler: "ghc", version: Version.of([9, 8, 4]) }
+    let lib = g.trees[0].resolve(mac, FlagChoice { flags: [("fast", true)] })
+    assert std.text.join(lib.exposed_modules, " ") == "A B.C"
+    assert std.text.join([d.text() for d in lib.build.depends], ", ") == "base >=4, text"
+    assert lib.build.of(.CSources).len() == 1 && lib.build.of(.CSources)[0] == "m.c"
+    assert lib.build.of(.GhcOptions).len() == 1
+    let t = g.trees[1].resolve(mac, FlagChoice { flags: [("fast", false)] })
+    assert t.kind == .Test && t.main_is == "T.hs" && t.build.of(.GhcOptions).is_empty()
+}
+
+test "old files" {
+    let flat = parsed("name: old\nversion: 0.1\nbuild-depends: base\nexposed-modules: Old\nexecutable: run\nmain-is: Run.hs\n")?
+    assert flat.trees.len() == 2 && flat.trees[1].part.name == "run" && flat.trees[1].part.main_is == "Run.hs"
+    assert flat.trees[1].part.build.depends.len() == 1 && flat.package.build_type() == .Custom
+    let inner = parsed("cabal-version: 2.4\nname: p\nversion: 1\nlibrary\n  build-depends: util, base\nlibrary util\n  exposed-modules: U\n")?
+    assert inner.trees[0].part.build.depends[0].text() == "p:util"
+}
+
+test "files that are refused" {
+    for text in ["name: x\n", "cabal-version: 3.0\nname: x\nversion: 1\nlibrary\n  extensions: CPP\n", "cabal-version: 2.0\nname: x\nversion: 1\nbuild-type: Simple\nlibrary\n  if flag(no)\n    buildable: False\n", "cabal-version: 9.9\nname: x\nversion: 1\n"] {
+        assert (try parsed(text)).is_err()
+    }
+}

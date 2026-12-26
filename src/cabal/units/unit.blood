@@ -1,0 +1,324 @@
+// Builds one unit of a plan. Port of Distribution.Client.ProjectBuilding.UnpackedPackage and of
+// rebuildTarget in Distribution.Client.ProjectBuilding (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// What was being done when the build of a unit failed.
+@derive(Copy, std.Eq, std.Show)
+pub enum Phase { Refused, Download, Unpack, Configure, Build, Document, Install, Test, Bench, Repl }
+
+/// A unit couldn't be built. What went wrong is in the log, or was printed if there is none.
+pub struct UnitFailed { pub phase: Phase, pub why: StepFailed, pub log: str = "" }
+
+/// Says what a step failed for, where the messages of the build go.
+fn Voice.failed(v: Voice, phase: Phase, why: StepFailed) -> UnitFailed needs { std.sys.Fs, std.sys.Stdio } {
+    if why.text != "" && !why.outside { v.put(Failure { code: why.code, text: why.text.clone() }.shown(), true) }
+    UnitFailed { phase, why: why.clone(), log: v.log.clone() }
+}
+
+/// What does the work for a unit once it's configured: this program, or the package's own `Setup`.
+pub enum Worker { Here { builds: Vec<ComponentBuild> }, Own { setup: OwnSetup } }
+
+/// Configures a unit, or gets ready to go on with one that is configured. `source` is the package's
+/// directory and `out` the one for the results.
+fn Workplace.worker(w: Workplace, at: u32, source: str, out: str, stanzas: Stanzas, voice: Voice, anew: bool, loaded: Vec<u32>) -> Worker needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { StepFailed } {
+    let .Some(package) = w.plan.package_of(w.plan.units[at.to_u64()]) else { return .Here { builds: [] } }
+    if !w.plan.packages[package.to_u64()].package.has_own_setup() { return .Here { builds: w.configure(at, source, out, stanzas, voice, anew)? } }
+    let setup = w.own_setup(at, source, out, voice)?
+    if anew { setup.run("configure", w.setup_flags(at, setup, stanzas, loaded))? }
+    .Own { setup }
+}
+
+/// Builds components of the package, and those of the package that they need.
+fn Worker.build(w: Worker, p: Plan, package: Package, targets: Vec<(Kind, str)>) needs { Programs } fails { StepFailed } {
+    match w { .Here { builds } => build_all(needed_builds(builds, targets), p)?, .Own { setup } => setup.run("build", package.target_words(targets))? }
+}
+
+/// Components as the arguments of a `Setup` name them.
+fn Package.target_words(p: Package, targets: Vec<(Kind, str)>) -> Vec<str> { [if kind == .Library { "lib:${p.name}" } else { component_text(kind, name) } for (kind, name) in targets] }
+
+/// The settings with which a unit's documentation is made once it's built. None if there is nothing to document.
+fn PlanPackage.documents(k: PlanPackage, job: Job, purpose: Purpose) -> Option<Options> {
+    let named = purpose == .Document && !job.targets.is_empty()
+    if job.in_memory || !k.documentation && !named { return .None }
+    let o = if named { k.settings.options.documenting(job.targets) } else { k.settings.options.clone() }
+    let all = job.build.clone()
+    if purpose != .Configure { all.append_cloned(job.targets) }
+    if k.package.has_documents(all, o) { .Some(o) } else { .None }
+}
+
+/// Makes a unit's documentation.
+fn Workplace.document(w: Workplace, worker: Worker, k: PlanPackage, job: Job, purpose: Purpose, o: Options) needs { Programs, std.tasks.Tasks } fails { StepFailed } {
+    let named: Vec<(Kind, str)> = if purpose == .Document { job.targets.clone() } else { [] }
+    let keeps_files = w.settings.options.switch_(.HaddockKeepTempFiles) == .Some(true)
+    // The original forgets the arguments that the settings have for haddock.
+    let haddock = w.tools.get("haddock")
+    match worker {
+        .Here { builds } => document_all(builds, named, w.plan, o, haddock, keeps_files)?,
+        .Own { setup } => {
+            let words = document_flags(o, haddock, keeps_files)
+            words.append_move(k.package.target_words(named))
+            setup.run("haddock", words)?
+        }
+    }
+}
+
+/// Packs documentation for Hackage, or opens it in the browser if that is wanted. `dir` is the unit's directory.
+fn Workplace.hand_over(w: Workplace, package: Package, o: Options, dir: str, open_pages: bool, voice: Voice) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { StepFailed } {
+    let name = package.document_dir(o.for_hackage())
+    if o.for_hackage() {
+        let to = "${w.plan.dist.dist}/$name.tar.gz"
+        let packed = pack_tree("$dir/doc/html", name) catch { e => fail outside(StepFailed { text: e.text }) }
+        std.sys.Fs.write_atomic(to, packed) catch { e => fail outside(io_failed(e)) }
+        return voice.notice("Documentation tarball created: $to")
+    }
+    if !open_pages { return }
+    let c = std.sys.command("open")
+    c.args = ["${o.text(.HaddockOutputDir) ?? "$dir/doc/html/$name"}/index.html"]
+    let _ = on_terminal(c) catch { e => fail outside(io_failed(e)) }
+}
+
+/// Whether the package's library is registered once these components of a unit are built.
+fn Plan.registers(p: Plan, u: Unit, targets: Vec<(Kind, str)>) -> bool {
+    if p.component(u) is .Some(c) { return c.0 == .Library || c.0 == .SubLibrary }
+    let .Some(at) = p.package_of(u) else { return false }
+    let k = p.packages[at.to_u64()]
+    for t in targets { if t.0 == .Library || t.0 == .SubLibrary { return true } }
+    for c in k.package.components {
+        if c.kind == .Library && !k.inplace { return true }
+        if !targets.contains((c.kind, c.name.clone())) { continue }
+        for d in c.build.depends { if d.package == k.package.name && d.libraries.contains("") { return true } }
+    }
+    false
+}
+
+/// Builds a unit of the project where its source is, and then does with it what the command is for.
+pub fn Workplace.build_inplace(w: Workplace, o: Overview, at: u32, work: Work, start: Start) needs { Programs, std.sys.Clock, std.tasks.Tasks } fails { UnitFailed } {
+    let p = w.plan
+    let u = p.units[at.to_u64()]
+    let job = work.jobs[at.to_u64()]
+    let .Some(k) = p.package_of(u) else { return }
+    let package = p.packages[k.to_u64()].package
+    let source = p.source_dir(p.packages[k.to_u64()])
+    let dir = p.dist_dir(u)
+    let voice = Voice { say: w.say }
+    std.sys.Fs.make_dir_all("$dir/cache") catch { e => fail voice.failed(.Configure, io_failed(e)) }
+    let out = build_dir_from(source, dir)
+    let loaded = [l for l in u.libs if work.jobs[l.to_u64()].in_memory]
+    let targets = [component_text(b.0, b.1) for b in job.build]
+    let builds = !targets.is_empty() || !job.targets.is_empty() && !(work.purpose is .Repl | .Configure | .Document)
+    // A change in the .cabal file that doesn't matter to the plan does matter to the package's setup,
+    // which only looks at the time. One of the package's own sees to that itself.
+    let stale = false
+    if !start.configure && !package.has_own_setup() && (builds || !job.targets.is_empty()) {
+        if changed_description(dir, source) is .Some(name) {
+            stale = true
+            voice.notice("$name has been changed. Re-configuring with most recently used options. If this fails, please run configure manually.")
+        }
+    }
+    let worker = w.worker(at, source, out, Stanzas { tests: job.tests, benchmarks: job.benchmarks }, voice, start.configure || stale, loaded) catch { e => {
+        // cabal finds out while it builds that something is wrong with how a unit was configured before.
+        if start.configure { fail voice.failed(.Configure, e) }
+        if !builds { fail voice.failed(.Repl, e) }
+        forget_registered(dir)
+        fail voice.failed(.Build, e)
+    } }
+    if start.configure || stale { note_config(dir, work.config(o, at)) catch { e => fail voice.failed(.Configure, e) } }
+    if start.configure { forget_registered(dir) }
+
+    if builds {
+        let since = std.sys.Clock.wall().ns
+        // Tests and benchmarks have to be built too, even if they are the only ones.
+        let wanted = job.build.clone()
+        if wanted.is_empty() { if worker is .Here { builds } { wanted = [(b.component.kind, b.component.name.clone()) for b in builds] } }
+        worker.build(p, package, wanted) catch { e => {
+            forget_registered(dir)
+            fail voice.failed(.Build, e)
+        } }
+        let watched: Vec<Watched> = []
+        if package.build_type() != .Simple { watched = source_files(source) }
+        if watched.is_empty() { watched = watched_files(package, worker.components(package, wanted), source) }
+        for d in p.direct_depends(u) { if p.is_inplace(d) { watched.push(Watched { path: "${p.dist_dir(p.units[d.to_u64()])}/cache/build", there: true }) } }
+        for b in start.built { if !targets.contains(b) { targets.push(b.clone()) } }
+        note_build(dir, source, targets, watched, since) catch { e => fail voice.failed(.Build, e) }
+    }
+    if p.packages[k.to_u64()].documents(job, work.purpose) is .Some(settings) {
+        w.document(worker, p.packages[k.to_u64()], job, work.purpose, settings) catch { e => fail voice.failed(.Document, e) }
+        w.hand_over(package, settings, dir, work.open_pages, voice) catch { e => fail voice.failed(.Document, e) }
+    }
+    w.register_inplace(u, job, start.registered, worker, dir, voice) catch { e => fail voice.failed(.Install, e) }
+    if work.purpose == .Repl && !job.targets.is_empty() { return w.open_unit(worker, package, job.targets, work.session) catch { e => fail voice.failed(.Repl, e) } }
+    let names = [name.clone() for (kind, name) in job.targets if kind == (if work.purpose == .Test { .Test } else { .Benchmark })]
+    if names.is_empty() { return }
+    match work.purpose {
+        .Test => match worker {
+            .Here { builds } => w.trials(u, builds, source, out, voice).test(names) catch { e => fail voice.failed(.Test, e) },
+            .Own { setup } => setup.test(names, w.plan.packages[k.to_u64()].settings.options) catch { e => fail voice.failed(.Test, e) },
+        },
+        .Bench => match worker {
+            .Here { builds } => w.trials(u, builds, source, out, voice).bench(names) catch { e => fail voice.failed(.Bench, e) },
+            .Own { setup } => setup.bench(names, w.plan.packages[k.to_u64()].settings.options) catch { e => fail voice.failed(.Bench, e) },
+        },
+        _ => (),
+    }
+}
+
+/// Opens an interactive session with a component of a unit.
+fn Workplace.open_unit(w: Workplace, worker: Worker, package: Package, targets: Vec<(Kind, str)>, s: SessionOptions) needs { Programs } fails { StepFailed } {
+    if targets.len() > 1 { fail StepFailed { code: 6091, text: "The 'repl' command does not support multiple targets at once." } }
+    match worker {
+        .Here { builds } => open_session(needed_builds(builds, targets), w.plan, s)?,
+        .Own { setup } => setup.open_session(package.target_words(targets), s)?,
+    }
+}
+
+/// Registers the libraries of a unit of the project, unless that is done.
+fn Workplace.register_inplace(w: Workplace, u: Unit, job: Job, done: bool, worker: Worker, dir: str, voice: Voice) needs { Programs } fails { StepFailed } {
+    if done { return voice.info("whenReRegister: previously registered") }
+    if job.build.is_empty() { return voice.info("whenReRegister: nothing to register") }
+    if w.plan.registers(u, job.build) {
+        match worker {
+            .Here { builds } => for b in builds { if b.component.kind == .Library || b.component.kind == .SubLibrary && !b.whole { w.update_registration(b.registration(true, "inplace"))? } },
+            .Own { setup } => w.update_registration(setup.registration(u.id, true, w.plan.dist.temp())?)?,
+        }
+    }
+    note_registered(dir)?
+}
+
+/// Gets ready to run the tests and benchmarks of a unit.
+fn Workplace.trials(w: Workplace, u: Unit, builds: Vec<ComponentBuild>, source: str, out: str, voice: Voice) -> Trials needs { std.sys.Fs } {
+    let p = w.plan
+    let first = builds[0]
+    let at = p.package_of(u) ?? 0
+    let k = p.packages[at.to_u64()]
+    let env = w.env.clone()
+    env.push("HASKELL_DIST_DIR=$out")
+    let path = w.program_path(k, u)
+    path.push(w.path.clone())
+    env.push("PATH=${std.text.join(path, ":")}")
+    let own_tools: Map<str, Vec<str>> = Map.new()
+    let library_dirs: Map<str, Vec<str>> = Map.new()
+    for b in builds {
+        own_tools.insert(b.component.name.clone(), b.tool_dirs.clone())
+        if b.options.dynamic_exe {
+            let dirs = w.shared_dirs(b, u.id, true)
+            if b.component.is_detailed() { dirs.insert(0, real_path(b.at(b.dir()))) catch { _ => () } }
+            library_dirs.insert(b.component.name.clone(), dirs)
+        }
+    }
+    let covered: Vec<Covered> = []
+    if first.options.coverage {
+        let ids = p.covered_with(u)
+        for b in builds { if b.is_library() { ids.push(b.unit.clone()) } }
+        drop_repeats(mut ids)
+        for id in ids { if p.covered(id) is .Some(c) { covered.push(c) } }
+    }
+    Trials {
+        package: k.package.clone(), compiler: p.compiler.clone(), options: first.options.clone(), settings: k.settings.options.clone(), source: source.clone(), out: out.clone(),
+        cwd: if w.parallel { source.clone() } else { "" }, env, program_dirs: k.settings.options.words(.ExtraProgPath), values: package_values(p.compiler, k.package.name, k.package.version, u.id), own_tools, library_dirs, covered,
+        hpc: first.tools.get("hpc"), tool_env: first.env.clone(), voice: voice.clone(),
+    }
+}
+
+/// Where a library of the project was built, and its modules.
+fn Plan.covered(p: Plan, unit: str) -> Option<Covered> {
+    for u in p.units {
+        if u.id != unit { continue }
+        let .Some(at) = p.package_of(u) else { return .None }
+        let k = p.packages[at.to_u64()]
+        let name = if p.component(u) is .Some(c) { c.1.clone() } else { "" }
+        for c in k.package.components {
+            if c.kind != .Library && c.kind != .SubLibrary || c.name != name { continue }
+            let modules = c.exposed_modules.clone()
+            for r in c.reexports { modules.push(r.name.clone()) }
+            return .Some(Covered { dir: "${p.dist_dir(u)}/build${if name == "" { "" } else { "/$name" }}", modules })
+        }
+    }
+    .None
+}
+
+/// The components that were built, as far as they are known.
+fn Worker.components(w: Worker, package: Package, targets: Vec<(Kind, str)>) -> Vec<Component> {
+    match w { .Here { builds } => [b.component.clone() for b in builds], .Own { setup: _ } => [c.clone() for c in package.components if targets.contains((c.kind, c.name.clone()))] }
+}
+
+/// The databases a library of the project is registered in, as cabal names them for that.
+fn Workplace.registration_databases(w: Workplace) -> Vec<str> {
+    let out = w.settings.databases()
+    out.push(w.plan.store.package_db())
+    out.push(w.plan.dist.package_db(w.plan.compiler.id()))
+    out
+}
+
+/// The databases as Haskell shows them.
+fn shown_stack(databases: Vec<str>) -> str {
+    let words = [if db == GLOBAL_DB { "GlobalPackageDB" } else if db == USER_DB { "UserPackageDB" } else { "SpecificPackageDB (SymbolicPath ${haskell_string(db)})" } for db in databases]
+    "[${std.text.join(words, ",")}]"
+}
+
+/// Tells the project's database about a library.
+fn Workplace.update_registration(w: Workplace, fields: Vec<ConfField>) needs { Programs } fails { StepFailed } {
+    let .Some(tool) = w.tools.get("ghc-pkg") else { fail StepFailed { code: 6666, text: "The program 'ghc-pkg' is required but it could not be found.", outside: true } }
+    let c = std.sys.command(tool.path)
+    let databases = w.registration_databases()
+    let with_user = databases[1] == USER_DB
+    c.args = ["update", "-", "--global", if with_user { "--user" } else { "--no-user-package-db" }]
+    for i in 0..databases.len() {
+        let db = databases[i]
+        // cabal can only name the global database first and the user's second.
+        if is_file_db(db) == (i == 0 || i == 1 && with_user) { fail StepFailed { code: BARE, text: called_from("internal error: unexpected package db stack: ${shown_stack(databases)}", "Distribution.Simple.Program.HcPkg", "576:14"), outside: true } }
+        if is_file_db(db) { c.args.push("--package-db=$db") }
+    }
+    c.args.append_move(database_level(w.say))
+    Voice { say: w.say }.running(c)
+    let text = conf_text(fields)
+    let answer = w.registering.with({ mut memory => ghc_pkg_inside(c, w.env, text, mut memory) })
+    let .Some(a) = answer else { return feed(c, text) catch { e => fail outside(e) } }
+    if a.code == 0 { return }
+    let errors = ""
+    for s in a.said { if s is .Err { text: line } { errors.push(line) } }
+    fail outside(exited_badly(c, errors))
+}
+
+/// The builds of some components and of those they need in the same package, in the order in which
+/// cabal goes through them: each after those it needs.
+fn needed_builds(builds: Vec<ComponentBuild>, targets: Vec<(Kind, str)>) -> Vec<ComponentBuild> {
+    if builds.len() < 2 { return builds.clone() }
+    // Those that need nothing from each other are in the order of their units' ids.
+    let all = builds.clone()
+    all.sort_by({ (a: ComponentBuild, b: ComponentBuild) -> Ordering => a.unit.cmp(b.unit) })
+    let needs: Vec<Vec<u32>> = []
+    for b in all {
+        let tools = b.package.tools_of(b.component)
+        let mine: Vec<u32> = []
+        for j in 0..all.len() {
+            let d = all[j]
+            let program = d.component.kind == .Executable && tools.contains((b.package.name.clone(), d.component.name.clone()))
+            if program || b.includes.any({ i: Include => i.unit == d.unit }) { mine.push(j.to_u32()) }
+        }
+        needs.push(mine)
+    }
+    let wanted = [targets.contains((b.component.kind, b.component.name.clone())) for b in all]
+    let next = [i.to_u32() for i in 0..all.len() if wanted[i]]
+    while next.try_pop() is .Some(at) {
+        for d in needs[at.to_u64()] {
+            if !wanted[d.to_u64()] { next.push(d) }
+            wanted[d.to_u64()] = true
+        }
+        continue()
+    }
+    // The order among some isn't always the one they have among all.
+    let kept = [i for i in 0..all.len() if wanted[i]]
+    let places = [0u32 for _ in all]
+    for k in 0..kept.len() { places[kept[k]] = k.to_u32() }
+    let order = needed_first([[places[d.to_u64()] for d in needs[i]] for i in kept]) catch { _ => [k.to_u32() for k in 0..kept.len()] }
+    [all[kept[k.to_u64()]].clone() for k in order]
+}
+
+/// The units that a unit depends on itself.
+pub fn Plan.direct_depends(p: Plan, u: Unit) -> Vec<u32> {
+    let out = u.libs.clone()
+    for t in u.tools { if !out.contains(t) { out.push(t) } }
+    out
+}
+
+pub fn Plan.is_inplace(p: Plan, at: u32) -> bool { if p.package_of(p.units[at.to_u64()]) is .Some(k) { p.packages[k.to_u64()].inplace } else { false } }

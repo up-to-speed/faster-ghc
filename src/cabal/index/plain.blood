@@ -1,0 +1,305 @@
+// The lists of packages of repositories that sign nothing: `00-index.tar` of old servers, and
+// directories of archives (`file+noindex`). Port of that half of Distribution.Client.IndexUtils
+// (cabal-install 3.14.1.0, BSD-3-Clause). Both are turned into the layout of `01-index.cache`, so
+// that all repositories are searched in the same way.
+namespace fhc.cabal
+
+/// How a repository keeps its list of packages.
+@derive(Copy, std.Eq)
+pub enum ListKind {
+    /// A server that signs its list, `01-index.tar`.
+    Signed,
+    /// A server that signs nothing. Its list is `00-index.tar`.
+    Plain,
+    /// A directory of archives. Its list, `noindex.cache`, has their .cabal files.
+    Directory,
+}
+
+/// How the list of a directory starts: 16 bytes for the layout that cabal 3.14 writes.
+const DIRECTORY_LAYOUT: [u8; 16] = [0x62, 0x3a, 0x32, 0x2c, 0x35, 0xec, 0x71, 0x36, 0xbd, 0x1e, 0xbe, 0x07, 0x64, 0x81, 0x94, 0xef]
+
+/// What the names of the list's files start with.
+fn ListKind.base(k: ListKind) -> str {
+    match k {
+        .Signed => "01-index",
+        .Plain => "00-index",
+        .Directory => "noindex",
+    }
+}
+
+/// The file that .cabal files are read from.
+fn ListKind.source(k: ListKind) -> str { if k == .Directory { "noindex.cache" } else { "${k.base()}.tar" } }
+
+/// What kind of list a repository has.
+pub fn Repository.kind(r: Repository) -> ListKind { if r.dir != "" { .Directory } else if r.secure == .Some(true) { .Signed } else { .Plain } }
+
+/// Where the files of a repository's list are. `cache` is the directory for all repositories' files.
+pub fn Repository.list_dir(r: Repository, cache: str) -> str {
+    if r.dir == "" { return "$cache/${r.name}" }
+    if r.shared_cache { "$cache/${r.name}-${hash_text(r.dir)[0..16]}" } else { r.dir.clone() }
+}
+
+/// The files that decide what a repository offers: its list, and the time that counts.
+pub fn Repository.list_files(r: Repository, cache: str) -> Vec<str> {
+    let base = "${r.list_dir(cache)}/${r.kind().base()}"
+    ["$base.cache", "$base.timestamp"]
+}
+
+/// Where the archive of a package is, or will be.
+pub fn Repository.archive(r: Repository, cache: str, name: str, version: Version) -> str {
+    let id = "$name-${version.text()}"
+    if r.dir != "" { "${r.dir}/$id.tar.gz" } else { "$cache/${r.name}/$name/${version.text()}/$id.tar.gz" }
+}
+
+/// The address of a package's archive. Hackage had them in other places once.
+fn Repository.archive_url(r: Repository, name: str, version: Version) -> str {
+    let id = "$name-${version.text()}"
+    let base = without_slash(r.url)
+    if host_of(r.url) == "hackage.haskell.org" && base.ends_with("hackage.haskell.org/packages/archive") { "$base/$name/${version.text()}/$id.tar.gz" } else { "$base/package/$id.tar.gz" }
+}
+
+/// The repositories in the order in which cabal looks at them: servers first.
+pub fn ProjectSettings.all_repositories(p: ProjectSettings) -> Vec<Repository> {
+    let out = [r.clone() for r in p.repositories if r.dir == ""]
+    for r in p.repositories { if r.dir != "" { out.push(r.clone()) } }
+    out
+}
+
+/// Warns about directories whose place depends on where the command runs.
+fn warn_of_relative(repos: Vec<Repository>, say: Say) needs { std.sys.Stdio } {
+    for r in repos { if r.dir != "" && !r.dir.starts_with("/") { say.warn("file+noindex ${r.name} repository path is not absolute; this is fragile, and not recommended") } }
+}
+
+/// Opens the list of a repository. If there is none, says so and gives nothing.
+fn Repository.open_list(r: Repository, cache: str, say: Say) -> Option<RepoIndex> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let dir = r.list_dir(cache)
+    let found: Option<RepoIndex> = match r.kind() {
+        .Signed => RepoIndex.open(r.name, dir, say)?,
+        .Plain => RepoIndex.read_plain(r.name, dir),
+        .Directory => return r.open_directory(cache, say)?,
+    }
+    if found.is_none() { say.warn("The package list for '${r.name}' does not exist. Run 'cabal update' to download it.") }
+    found
+}
+
+/// Reads the list of a server that signs nothing. Lines that aren't understood don't count.
+fn RepoIndex.read_plain(name: str, dir: str) -> Option<RepoIndex> needs { std.sys.Fs } {
+    if !is_file("$dir/00-index.tar") { return .None }
+    let data = std.sys.Fs.read("$dir/00-index.cache") catch { _ => return .None }
+    let l = PackageList.empty()
+    for line in std.text.lines(std.text.from_utf8_lossy(data)) {
+        let words = words_of(line)
+        if words.len() == 5 && words[0] == "pkg:" && words[3] == "b#" {
+            let .Some(version) = parse_version(words[2]) else { continue }
+            let block = std.num.parse_u32(words[4]) catch { _ => continue }
+            l.add_package(words[1], version, block, 0)
+        } else if words.len() > 1 && words[0] == "pref-ver:" {
+            let r = Reader.of(line[9..line.len()].trim().clone(), Spec.latest())
+            if (try r.whole_dependency()) is .Ok(d) { l.add_preference(d, 0, 0) }
+        }
+    }
+    .Some(RepoIndex.of_cache(name, dir, .Plain, l.bytes().view_of().to_vec()) catch { _ => return .None })
+}
+
+/// Fetches the list of a server that signs nothing, if there is a new one.
+fn Link.update_unsigned(l: Link) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let packed = "${l.dir}/00-index.tar.gz"
+    let tar = "${l.dir}/00-index.tar"
+    std.sys.Fs.make_dir_all(l.dir) catch { e => fail Failure { code: 0, text: "${e}" } }
+    if !download(l.curl, "${without_slash(l.url)}/00-index.tar.gz", packed, l.say)? {
+        // Its age counts from the last time that somebody asked.
+        std.sys.Fs.set_times(tar, .Omit, .At { value: std.sys.Clock.wall() }) catch { e => fail io_failure(tar, "setModificationTime:setFileTimes", e.kind) }
+        return
+    }
+    let bytes = std.sys.Fs.read(packed) catch { e => fail Failure { code: 0, text: "${e}" } }
+    let u = unpacked(move bytes)
+    if u.damage is .Some(d) { fail Failure { code: BARE, text: d.text() } }
+    std.sys.Fs.write_atomic(tar, u.data) catch { e => fail Failure { code: 0, text: "${e}" } }
+    let list = "${l.dir}/00-index.cache"
+    l.say.info("Updating index cache file $list ...")
+    let text = plain_list(TarReader.of(move u)) catch { e => fail Failure { code: BARE, text: "tarEntriesList: ${e.name()}" } }
+    std.sys.Fs.write_atomic(list, text) catch { e => fail Failure { code: 0, text: "${e}" } }
+    l.say.info("Index cache updated to index-state <NoTimestamp>")
+}
+
+/// The list of what is in `00-index.tar`, as cabal writes it.
+fn plain_list(move r: TarReader) -> str fails { TarFault } {
+    let out = ""
+    while r.next()? is .Some(e) {
+        if e.kind != .File { continue() }
+        let path = split_dirs(normalise(e.path))
+        let n = path.len()
+        if n == 3 && extension(path[2]) == ".cabal" {
+            if parse_version(path[1]) is .Some(v) { out.push("pkg: ${path[0]} ${v.text()} b# ${e.block}\n") }
+        }
+        if n > 0 && path[n - 1] == "preferred-versions" {
+            for line in std.text.lines(std.text.from_utf8_lossy(r.data[e.from..e.to])) {
+                if line.starts_with("--") { continue }
+                let r = Reader.of(line, Spec.latest())
+                if (try r.whole_dependency()) is .Ok(d) { out.push("pref-ver: ${d.text()}\n") }
+            }
+        }
+        continue()
+    }
+    out
+}
+
+/// Opens the list of a directory. It isn't made here if there is none: only `cabal update` does that.
+fn Repository.open_directory(r: Repository, cache: str, say: Say) -> Option<RepoIndex> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let dir = r.list_dir(cache)
+    let path = "$dir/noindex.cache"
+    let data = std.sys.Fs.read(path) catch { e => {
+        let text = read_failure(path, "openBinaryFile", e.kind).text
+        if e.kind != .NotFound { fail Failure { code: BARE, text } }
+        say.warn("Error during construction of local+noindex ${r.name} repository index: $text")
+        return .None
+    } }
+    match try RepoIndex.of_directory(r.name, dir, data) {
+        .Ok(i) => return .Some(i),
+        .Err(e) => say.warn("Parsing the index cache failed (${e.text}). Trying to regenerate the index cache..."),
+    }
+    let names = [e.name.clone() for e in std.sys.Fs.list(r.dir) catch { e => fail Failure { code: 0, text: "${e}" } }]
+    r.renew_directory(cache, names, say)?
+    let again = std.sys.Fs.read(path) catch { e => fail Failure { code: 0, text: "${e}" } }
+    .Some(RepoIndex.of_directory(r.name, dir, again) catch { e => fail Failure { code: 7158, text: e.text } })
+}
+
+/// Reads the list of a directory: the texts of .cabal files, and what versions are preferred.
+fn RepoIndex.of_directory(name: str, dir: str, list: Vec<u8>) -> RepoIndex fails { IndexError } {
+    let data = list.view_of()
+    if data.len < 16 { fail unreadable_at(data.len / 8 * 8, "not enough bytes") }
+    if data[0..16] != DIRECTORY_LAYOUT { fail unreadable_at(16, "Non-matching structured hashes: ${layout_name(data)}; expected: ${layout_name(DIRECTORY_LAYOUT)}") }
+    let c = Cursor { at: 16, ok: true }
+    let l = PackageList.empty()
+    let count = c.u64(data)
+    for _ in 0..count {
+        match c.u8(data) {
+            0 => {
+                let at = c.at.to_u32()
+                let (from, to) = c.text(data)
+                if c.ok {
+                    let p = parse_package(data[from..to].to_vec()) catch { _ => fail unreadable_at(c.at, "Failed to parse GPD") }
+                    l.add_package(p.package.package.name, p.package.package.version.clone(), at, 0)
+                }
+            }
+            1 => {
+                let many = c.u64(data)
+                for _ in 0..many {
+                    if !c.ok { break }
+                    l.add_preference(c.dependency(data), 0, 0)
+                }
+            }
+            _ => fail unreadable_at(c.at, "Failed to parse NoIndexCacheEntry"),
+        }
+        if !c.ok { fail unreadable_at(c.at, "not enough bytes") }
+    }
+    RepoIndex.of_cache(name, dir, .Directory, l.bytes().view_of().to_vec())?
+}
+
+/// Makes the list of a directory anew. `names` are those of the files in it. An archive
+/// `NAME-VERSION.tar.gz` counts with the .cabal file beside it, or else with the one it has inside.
+fn Repository.renew_directory(r: Repository, cache: str, names: Vec<str>, say: Say) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let path = "${r.list_dir(cache)}/noindex.cache"
+    say.info("Updating index cache file $path ...")
+    let entries = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let packages: Vec<str> = []
+    let preferred: Vec<str> = []
+    let has_preferred = false
+    for file in names {
+        if file == "preferred-versions" {
+            let good = r.preferred_in("${r.dir}/$file", say)?
+            has_preferred = true
+            entries.push_byte(1)
+            add_u64(mut entries, good.len())
+            for d in good {
+                add_dependency(mut entries, d)
+                preferred.push(d.text())
+            }
+            count += 1
+            continue
+        }
+        let .Some(name) = archived_package(file) else {
+            if file != "noindex.cache" && !file.ends_with(".cabal") { say.info("Skipping $file") }
+            continue
+        }
+        let id = file[0..file.len() - 7].clone()
+        let texts: Vec<Vec<u8>> = []
+        let beside = is_among(names, "$id.cabal")
+        if beside { texts.push(std.sys.Fs.read("${r.dir}/$id.cabal") catch { e => fail r.not_updated("$id.cabal", e.kind) }) } else {
+            let packed = std.sys.Fs.read("${r.dir}/$file") catch { e => fail r.not_updated(file, e.kind) }
+            let t = TarReader.of(gunzip(packed))
+            loop {
+                // What comes before a fault counts.
+                let e = match try t.next() {
+                    .Ok(.Some(e)) => e.clone(),
+                    .Err(.Damaged { by }) => fail Failure { code: BARE, text: by.text() },
+                    _ => break,
+                }
+                if e.kind == .File && e.path == "$id/$name.cabal" { texts.push(t.data[e.from..e.to].to_vec()) }
+            }
+            texts.reverse()
+        }
+        let found = false
+        for text in texts {
+            let p = parse_package(text) catch { _ => continue }
+            found = true
+            packages.push(p.package.package.id())
+            entries.push_byte(0)
+            add_u64(mut entries, text.len())
+            entries.push_bytes(text)
+            count += 1
+            break
+        }
+        if !found && !beside { fail Failure { code: 7046, text: "Cannot read .cabal file inside $file" } }
+    }
+    say.info("Entries in file+noindex repository ${r.name}")
+    for p in packages { say.info("- $p") }
+    if has_preferred {
+        say.info("Preferred versions in file+noindex repository ${r.name}")
+        for p in preferred { say.info("* $p") }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(DIRECTORY_LAYOUT)
+    add_u64(mut out, count)
+    out.push_bytes(entries.view_of())
+    say.info("creating ${dir_of(path)}")
+    std.sys.Fs.make_dir_all(dir_of(path)) catch { e => fail Failure { code: 0, text: "${e}" } }
+    std.sys.Fs.write_atomic(path, out.view_of()) catch { e => fail Failure { code: 0, text: "${e}" } }
+    say.info("Index cache updated")
+}
+
+/// The name of the package whose archive a file is, if it is called `NAME-VERSION.tar.gz`.
+fn archived_package(file: str) -> Option<str> {
+    if !file.ends_with(".tar.gz") { return .None }
+    let r = Reader.of(file[0..file.len() - 7].clone(), Spec.latest())
+    let (name, _) = r.package_id() catch { _ => return .None }
+    if r.done() { .Some(name) } else { .None }
+}
+
+fn Repository.not_updated(r: Repository, file: str, kind: std.sys.IoKind) -> Failure {
+    let why = read_failure("${r.dir}/$file", "openBinaryFile", kind).text
+    Failure { code: 7047, text: "Error while updating index for ${r.name} repository $why" }
+}
+
+/// What the file `preferred-versions` in a directory says. Lines that aren't understood are reported.
+fn Repository.preferred_in(r: Repository, path: str, say: Say) -> Vec<Dependency> needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { e => fail r.not_updated("preferred-versions", e.kind) })
+    let good: Vec<Dependency> = []
+    let bad: Vec<(str, str)> = []
+    for line in std.text.lines(text) {
+        if line.starts_with("--") { continue }
+        if (try either_parsec(line, Spec.latest(), { mut p => try p.dependency() })) is .Err(e) {
+            bad.push((line.clone(), e.text.clone()))
+            continue
+        }
+        let words = Reader.of(line, Spec.latest())
+        if (try words.whole_dependency()) is .Ok(d) { good.push(d) }
+    }
+    if !bad.is_empty() { say.warn("withIndexEntries: failed to parse some entries of \"preferred-versions\" found at: $path") }
+    for (line, why) in bad {
+        say.warn("* \"$line")
+        say.warn("Parser Error: $why")
+    }
+    good
+}

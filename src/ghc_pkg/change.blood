@@ -1,0 +1,117 @@
+// Changes package databases. Port of `changeDB` and `updateDBCache` in ghc-pkg's Main.hs and of
+// `writePackageDb` in GHC.Unit.Database (GHC 9.8.4, BSD-3-Clause).
+namespace fhc.ghc_pkg
+
+/// A change of a database. A unit that replaces one has the same id.
+enum Change { Remove { id: str }, Add { unit: Unit }, Replace { unit: Unit } }
+
+/// The units of a database after some changes. A unit that is new or changed comes first.
+fn after(units: Vec<Unit>, changes: Vec<Change>) -> Vec<Unit> {
+    let out = units.clone()
+    for c in changes {
+        match c {
+            .Remove { id } => out.retain { u => u.id() != id },
+            .Add { unit } => out.insert(0, unit.clone()) catch { NotFound => () },
+            .Replace { unit } => {
+                let id = unit.id()
+                out.retain { u => u.id() != id }
+                out.insert(0, unit.clone()) catch { NotFound => () }
+            }
+        }
+    }
+    out
+}
+
+/// Changes a database whose lock this run has, and writes its cache. `stack` is what its units may
+/// depend on, as it was before.
+fn Run.change(mut r: Run, d: Database, changes: Vec<Change>, stack: Vec<Database>) needs { std.sys.Fs } fails { Ended } {
+    r.apply(d, changes, stack) catch {
+        Unusable { text } => fail r.crash(text),
+        Ended { code } => fail Ended { code },
+    }
+    r.unlock()
+}
+
+fn Run.apply(mut r: Run, d: Database, changes: Vec<Change>, stack: Vec<Database>) needs { std.sys.Fs } fails { Unusable, Ended } {
+    let place = d.place.clone()
+    if fhc.cabal.is_file(r.at(place)) {
+        if !r.is_empty_file(place) { fail r.no_longer(place) }
+        place = "$place.d"
+    }
+    std.sys.Fs.make_dir_all(r.at(place)) catch { e => fail unusable(place, "createDirectory", e.kind) }
+    for c in changes {
+        let id = match c { .Remove { id } => id.clone(), .Add { unit } | .Replace { unit } => unit.id() }
+        let file = "${fhc.cabal.in_dir(place, id)}.conf"
+        match c {
+            .Remove { .. } => {
+                if r.verbosity > NORMAL { r.out_line("removing $file") }
+                std.sys.Fs.remove(r.at(file)) catch { e => if !(e.kind is .NotFound) { fail unusable(file, "removeFile:removeLink", e.kind) } }
+            }
+            .Add { unit } | .Replace { unit } => {
+                if r.verbosity > NORMAL { r.out_line("writing $file") }
+                r.write(file, std.bytes.of_str(unit.file()), false)?
+            }
+        }
+    }
+
+    let units = after(d.units, changes)
+    let known: Map<str, Option<str>> = Map.new()
+    let below = false
+    for db in stack {
+        if db.place == place { below = true }
+        // An id that several units have says nothing about any of them.
+        if below { for u in db.units { known.insert(u.id(), if known.contains(u.id()) { .None } else { .Some(u.text(ABI)) }) } }
+    }
+    let abis: Vec<Vec<(str, str)>> = []
+    let broken: Vec<str> = []
+    let risky: Vec<str> = []
+    for u in units {
+        let old = u.abi_depends()
+        let new: Vec<(str, str)> = []
+        for (id, _) in old { if known.get_view(id) is .Some(abi) && abi is .Some(hash) { new.push((id.clone(), hash.clone())) } }
+        if old != new { broken.push(u.package.clone()) }
+        if !old.is_empty() { risky.push(u.package.clone()) }
+        abis.push(new)
+    }
+    broken.sort()
+    broken.dedup()
+    risky.sort()
+    risky.dedup()
+    risky.retain { name => !broken.contains(name) }
+    if r.verbosity >= NORMAL && !broken.is_empty() {
+        r.warn("the following packages have broken abi-depends fields:")
+        for name in broken { r.warn("    $name") }
+    }
+    let cache = fhc.cabal.in_dir(place, CACHE)
+    if r.verbosity > NORMAL {
+        if !risky.is_empty() {
+            r.warn("the following packages have correct abi-depends, but may break in the future:")
+            for name in risky { r.warn("    $name") }
+        }
+        r.out_line("writing cache $cache")
+    }
+    r.write(cache, cache_of(units, abis), true)?
+}
+
+/// Writes a file under another name first, so that nobody sees half of it. With `for_all` everybody
+/// may read it, whatever the user's habits are.
+fn Run.write(mut r: Run, file: str, bytes: Vec<u8>, for_all: bool) needs { std.sys.Fs } fails { Unusable, Ended } {
+    let (process, count) = std.sys.Fs.temp_seed(file)
+    let temp = "$file$process-$count.tmp"
+    let path = r.at(temp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o666) catch { e => {
+        if for_all && e.kind is .Denied { fail r.die("$file: you don't have permission to modify this file") }
+        fail unusable("${fhc.cabal.dir_of(file)}/", "openBinaryTempFileWithDefaultPermissions", e.kind)
+    } }
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    if for_all && (try std.sys.Fs.stat_fd(fd)) is .Ok(s) && s.mode & 0o444 != 0o444 { std.sys.set_file_mode(fd, (s.mode & 0o777 | 0o444).to_u32()) catch { _ => () } }
+    std.sys.Fs.close(move fd) catch { _ => () }
+    if written is .Err(e) {
+        std.sys.Fs.remove(path) catch { _ => () }
+        fail unusable(temp, "hPutBuf", e.kind)
+    }
+    std.sys.Fs.rename(path, r.at(file)) catch { e => {
+        std.sys.Fs.remove(path) catch { _ => () }
+        fail unusable("$path to ${r.at(file)}", "renameFile:renamePath:rename", e.kind)
+    } }
+}

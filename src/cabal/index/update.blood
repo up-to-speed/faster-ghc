@@ -1,0 +1,386 @@
+// Asks a repository's server what is new, and fetches it. Port of checkForUpdates and bootstrap in
+// Hackage.Security.Client, and of Hackage.Security.Client.Repository.Remote (hackage-security
+// 0.6.2.6, BSD-3-Clause).
+// `timestamp.json` tells whether `snapshot.json` has changed, and that tells whether the index, the
+// list of mirrors or the keys have. Nothing is used before its signatures and hashes are checked.
+namespace fhc.cabal
+
+/// A repository whose files are kept in `dir`.
+struct Link {
+    dir: str
+    url: str
+    curl: str
+    say: Say
+}
+
+/// The keys that Hackage's own keys file has to be signed with, at least three of them.
+const HACKAGE_KEYS: [str; 6] = [
+    "fe331502606802feac15e514d9b9ea83fee8b6ffef71335479a2e68d84adc6b0", "1ea9ba32c526d1cc91ab5e5bd364ec5e9e8cb67179a471872f6e26f0ae773d42",
+    "0a5c7ea47cd1b15f01f5f51a33adda7e655bc0f0b0615baa8e271f4c3351e21d", "51f0161b906011b52c6613376b1ae937670da69322113a246a09f807c62f6921",
+    "be75553f3c7ba1dbe298da81f1d1b05c9d39dd8ed2616c9bddf1525ca8c03e48", "d26e46f3b631aae1433b89379a6c68bd417eb5d1c408f0643dcc07757fece522",
+]
+
+/// Where a repository comes from. `cache` is the directory for all repositories' files.
+fn Repository.link(r: Repository, cache: str, curl: str, say: Say) -> Link { Link { dir: "$cache/${r.name}", url: r.url.clone(), curl: curl.clone(), say } }
+
+/// Why nothing came of an attempt.
+enum Setback {
+    /// A file isn't what it should be.
+    Bad { text: str },
+    /// The keys have changed, so everything has to be looked at again.
+    NewKeys,
+    /// The server doesn't give a file, or can't be reached.
+    Unreachable { text: str },
+}
+
+/// The repository can't be updated.
+struct UpdateFailed { text: str }
+
+/// The files known from before.
+struct KnownFiles {
+    root: SignedFile
+    timestamp: Option<SignedFile>
+    snapshot: Option<SignedFile>
+    mirrors: Option<SignedFile>
+}
+
+/// How often an update starts again after a file was wrong.
+const MAX_ROUNDS: u64 = 5
+
+/// How much of the end of `01-index.tar.gz` is fetched again: that can have changed.
+const INDEX_TAIL: u64 = 65536
+
+const NEW_KEYS: str = "Root information updated"
+
+/// What a server is asked for.
+enum Errand {
+    /// Everything that has changed. `now` is the time if files may be too old.
+    News { now: Option<u64> },
+    /// The keys, for the first time. At least `threshold` of the `trusted` ones have to have signed them.
+    FirstKeys { trusted: Vec<str>, threshold: u64 },
+}
+
+/// Fetches what has changed. Returns whether anything has.
+fn Link.update(l: Link, now: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateFailed } { l.ask(.News { now }, mirrors_of(l.dir))? }
+
+/// Fetches the repository's keys if there are none yet.
+fn Link.bootstrap(l: Link, r: Repository) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { UpdateFailed } {
+    if is_file("${l.dir}/root.json") { return }
+    std.sys.Fs.make_dir_all(l.dir) catch { e => fail UpdateFailed { text: "${e}" } }
+    let trusted = if r.name == "hackage.haskell.org" && r.root_keys.is_empty() { HACKAGE_KEYS.to_vec() } else { r.root_keys.clone() }
+    l.say.info("Trying to locate mirrors via DNS for initial bootstrap of secure repository '${l.url}' ...")
+    let _ = l.ask(.FirstKeys { trusted, threshold: r.key_threshold }, mirrors_in_dns(l.url, l.say))?
+}
+
+/// Asks the repository's server, or if that fails its mirrors.
+fn Link.ask(l: Link, errand: Errand, mirrors: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateFailed } {
+    let bases: Vec<str> = [l.url.clone()]
+    for m in mirrors { if !is_among(bases, m) { bases.push(m.clone()) } }
+    for i in 0..bases.len() {
+        l.say.info("Selected mirror ${bases[i]}")
+        let got = match errand {
+            .News { now } => try l.update_from(bases[i], now),
+            .FirstKeys { trusted, threshold } => try l.first_keys_from(bases[i], trusted, threshold),
+        }
+        match got {
+            .Ok(news) => return news,
+            .Err(e) => {
+                if i + 1 == bases.len() { fail e.clone() }
+                l.say.info("Exception ${e.text} when using mirror ${bases[i]}")
+            }
+        }
+    }
+    false
+}
+
+/// The mirrors that DNS lists for a repository's server.
+fn mirrors_in_dns(url: str, say: Say) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let host = host_of(url)
+    if host == "" { return [] }
+    let out: Vec<str> = []
+    let .Some(program) = find_program("nslookup", search_path([])) else {
+        say.warn("'nslookup' tool missing - can't locate mirrors")
+        return []
+    }
+    let c = std.sys.command(program)
+    c.args = ["-query=TXT", "_mirrors.$host"]
+    let got = std.sys.Process.run_status(c) catch { _ => return [] }
+    if got.status is .Code { code: 0 } { out = read_dns_mirrors(got.stdout) } else { say.warn("Caught exception during _mirrors lookup:DnsHostNotFound") }
+    if out.is_empty() { say.warn("No mirrors found for $url") } else {
+        say.info("located ${out.len()} mirrors for $url :")
+        for m in out { say.info("- $m") }
+    }
+    out
+}
+
+/// The name of the computer in an address: what stands between `USER@` and `:PORT`.
+fn host_of(url: str) -> str {
+    let (from, to) = host_part(url)
+    for i in from..to { if url.byte(i) == '@' { from = i + 1 } }
+    let end = from
+    if end < to && url.byte(end) == '[' { while end < to && url.byte(end) != ']' { end += 1 } }
+    while end < to && url.byte(end) != ':' { end += 1 }
+    url[from..end].clone()
+}
+
+/// Reads `"0.urlbase=http://.."` and the like in what `nslookup` prints, sorted by number.
+fn read_dns_mirrors(text: str) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
+    for part in text.split("\"") {
+        let key = ".urlbase="
+        let at = part.find(key) catch { _ => continue }
+        let number = std.num.parse_u64(part[0..at]) catch { _ => continue }
+        found.push((number, part[at + key.len()..part.len()].clone()))
+    }
+    found.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) })
+    [url.clone() for (_, url) in found]
+}
+
+/// Keeps other programs from changing the files at the same time.
+fn Link.lock(l: Link) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Setback } {
+    let path = "${l.dir}/hackage-security-lock"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail .Unreachable { text: "${e}" } }
+    l.say.info("Waiting to acquire cache lock on $path")
+    std.sys.Fs.lock(fd, .Exclusive) catch { _ => () }
+    l.say.info("Acquired cache lock on $path")
+    fd
+}
+
+fn Link.unlock(l: Link, move fd: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.close(move fd) catch { _ => () }
+    l.say.info("Released cache lock on ${l.dir}/hackage-security-lock")
+}
+
+fn Link.update_from(l: Link, base: str, now: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateFailed } {
+    let history: Vec<str> = []
+    while history.len() < MAX_ROUNDS {
+        let known = l.known_files()?
+        let round = history.len()
+        let got = try l.look(base, known, round, now)
+        match got {
+            .Ok(news) => return news,
+            .Err(.NewKeys) => {
+                l.say.info("Root info updated")
+                history.push(NEW_KEYS.clone())
+            }
+            .Err(.Unreachable { text }) => fail UpdateFailed { text: text.clone() },
+            .Err(.Bad { text }) => {
+                l.say.info("Verification error: $text")
+                l.renew_root(base, known, .None, now) catch { e => fail UpdateFailed { text: e.text() } }
+                history.push(text.clone())
+            }
+        }
+    }
+    let lines = ["  $h" for h in history]
+    fail UpdateFailed { text: "Verification loop. Errors in order:\n${std.text.join(lines, "\n")}\n" }
+}
+
+fn Setback.text(s: Setback) -> str {
+    match s {
+        .Bad { text } | .Unreachable { text } => text.clone(),
+        .NewKeys => NEW_KEYS.clone(),
+    }
+}
+
+/// Reads the files known from before.
+fn Link.known_files(l: Link) -> KnownFiles needs { std.sys.Fs } fails { UpdateFailed } {
+    let root = l.known_file(.Root, [])?
+    let .Some(r) = root else { fail UpdateFailed { text: "Client missing root info" } }
+    KnownFiles { root: r, timestamp: l.known_file(.Timestamp, r.keys)?, snapshot: l.known_file(.Snapshot, r.keys)?, mirrors: l.known_file(.Mirrors, r.keys)? }
+}
+
+fn Link.known_file(l: Link, kind: SignedKind, keys: Vec<PublicKey>) -> Option<SignedFile> needs { std.sys.Fs } fails { UpdateFailed } {
+    let path = "${l.dir}/${kind.file()}"
+    if !is_file(path) { return .None }
+    let f = SignedFile.read(kind, text_of(path), keys) catch { e => fail UpdateFailed { text: "Local file corrupted: ${e.text}" } }
+    .Some(f)
+}
+
+/// What a round has fetched so far.
+struct Arrived {
+    /// Signed files, each with a temporary name.
+    files: Vec<SignedKind>
+    index: Option<NewIndex>
+}
+
+/// The new `01-index.tar.gz`: the first `kept` bytes of the old one, and `end`. `whole` if the server
+/// sent all of it instead of the end only.
+struct NewIndex { old: Vec<u8>, kept: u64, end: Vec<u8>, whole: bool }
+
+/// Does one round: looks at one file after the other, until one says that nothing else is new.
+/// Only then the files are put in place.
+fn Link.look(l: Link, base: str, known: KnownFiles, round: u64, now: Option<u64>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let got = Arrived { files: [], index: .None }
+    let news = try l.look_at_all(base, known, round, now, mut got)
+    let placed: Result<(), Setback> = if news is .Ok(_) { try l.place(got) } else { .Ok(()) }
+    for kind in got.files { std.sys.Fs.remove(l.temp(kind.file())) catch { _ => () } }
+    placed?
+    news?
+}
+
+fn Link.place(l: Link, got: Arrived) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let lock = l.lock()?
+    let done = try l.place_locked(got)
+    l.unlock(move lock)
+    done?
+}
+
+fn Link.place_locked(l: Link, got: Arrived) needs { std.sys.Fs, std.sys.Process } fails { Setback } {
+    if got.index is .Some(i) { l.place_index(i)? }
+    // The first file tells whether the others are up to date, so it comes last.
+    let last = got.files.len()
+    for n in 0..last {
+        let name = got.files[last - 1 - n].file()
+        std.sys.Fs.rename(l.temp(name), "${l.dir}/$name") catch { e => fail .Unreachable { text: "${e}" } }
+    }
+}
+
+fn Link.look_at_all(l: Link, base: str, known: KnownFiles, round: u64, now: Option<u64>, mut got: Arrived) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let time = l.fetch_signed(base, .Timestamp, .None, known, now, mut got)?
+    let about_snapshot = time.about("snapshot.json")
+    if known.timestamp is .Some(t) && t.about("snapshot.json") == about_snapshot { return false }
+    let snapshot = l.fetch_signed(base, .Snapshot, about_snapshot, known, now, mut got)?
+    // Without an earlier snapshot, only the keys count as unchanged.
+    let about_root = snapshot.about("root.json")
+    if known.snapshot is .Some(s) && s.about("root.json") != about_root {
+        l.renew_root(base, known, about_root, now)?
+        fail .NewKeys
+    }
+    let about_mirrors = snapshot.about("mirrors.json")
+    if !(known.snapshot is .Some(s) && s.about("mirrors.json") == about_mirrors) { l.fetch_signed(base, .Mirrors, about_mirrors, known, now, mut got)? }
+    let about_index = snapshot.about("01-index.tar.gz")
+    if known.snapshot is .Some(s) && s.about("01-index.tar.gz") == about_index { return true }
+    let .Some(facts) = about_index else { return true }
+    got.index = .Some(l.fetch_index(base, facts, round)?)
+    true
+}
+
+/// Fetches the keys. If they are new, the files signed with the old ones are forgotten.
+fn Link.renew_root(l: Link, base: str, known: KnownFiles, facts: Option<FileFacts>, now: Option<u64>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let got = Arrived { files: [], index: .None }
+    let read = try l.fetch_signed(base, .Root, facts, known, now, mut got)
+    if read is .Err(e) {
+        std.sys.Fs.remove(l.temp("root.json")) catch { _ => () }
+        fail e.clone()
+    }
+    let changed = facts.is_some() || text_of(l.temp("root.json")) != text_of("${l.dir}/root.json")
+    l.place(got)?
+    if changed { l.forget() }
+}
+
+/// Forgets which files the repository had.
+fn Link.forget(l: Link) needs { std.sys.Fs } {
+    std.sys.Fs.remove("${l.dir}/timestamp.json") catch { _ => return }
+    std.sys.Fs.remove("${l.dir}/snapshot.json") catch { _ => () }
+}
+
+/// Fetches the keys for the first time.
+fn Link.first_keys_from(l: Link, base: str, trusted: Vec<str>, threshold: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateFailed } {
+    let got = try l.fetch_first_root(base, trusted, threshold)
+    if got is .Err(e) {
+        std.sys.Fs.remove(l.temp("root.json")) catch { _ => () }
+        fail UpdateFailed { text: e.text() }
+    }
+    l.forget()
+    true
+}
+
+fn Link.fetch_first_root(l: Link, base: str, trusted: Vec<str>, threshold: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let text = l.fetch_text(base, .Root, .None)?
+    let root = SignedFile.read(.Root, text, []) catch { e => fail not_readable(.Root, e) }
+    root.check_signers(Role { keys: trusted.clone(), threshold: threshold.to_i64() }) catch { e => fail .Bad { text: e.text } }
+    l.place(Arrived { files: [.Root], index: .None })?
+}
+
+// ---- Fetching ----
+
+/// Where a file is until it is checked.
+fn Link.temp(l: Link, name: str) -> str needs { std.sys.Process } { "${l.dir}/$name-${std.sys.Process.pid()}" }
+
+fn not_readable(kind: SignedKind, e: Untrusted) -> Setback { .Bad { text: "Could not deserialize <repo>/${kind.file()}: ${e.text}" } }
+
+/// Fetches a signed file and checks it.
+fn Link.fetch_signed(l: Link, base: str, kind: SignedKind, facts: Option<FileFacts>, known: KnownFiles, now: Option<u64>, mut got: Arrived) -> SignedFile needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    got.files.push(kind)
+    let text = l.fetch_text(base, kind, facts)?
+    let file = SignedFile.read(kind, text, known.root.keys) catch { e => fail not_readable(kind, e) }
+    let previous: Option<i64> = match kind {
+        .Root => .Some(known.root.version),
+        .Timestamp => if known.timestamp is .Some(f) { .Some(f.version) } else { .None },
+        .Snapshot => if known.snapshot is .Some(f) { .Some(f.version) } else { .None },
+        .Mirrors => if known.mirrors is .Some(f) { .Some(f.version) } else { .None },
+    }
+    file.check(known.root.role(kind), previous, now) catch { e => fail .Bad { text: e.text } }
+    file
+}
+
+/// The largest size of files that nothing else describes.
+fn SignedKind.bound(k: SignedKind) -> u64 { if k == .Timestamp { 4096 } else { 2 * 1024 * 2014 } }
+
+fn Link.fetch_text(l: Link, base: str, kind: SignedKind, facts: Option<FileFacts>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let name = kind.file()
+    l.say.info("Downloading ${kind.role()}")
+    let temp = l.temp(name)
+    let url = "${without_slash(base)}/$name"
+    let status = curl_file(l.curl, url, "", temp, l.say) catch { e => fail .Unreachable { text: e.text } }
+    if status != "200" { fail .Unreachable { text: "Unexpected response $status for $url" } }
+    let data = std.sys.Fs.read(temp) catch { e => fail .Unreachable { text: "${e}" } }
+    if facts is .Some(f) {
+        if data.len() > f.length.cast_unsigned() { fail too_large(name, "exactly ${f.length}") }
+        f.check(name, data)?
+    } else if data.len() > kind.bound() { fail too_large(name, "at most ${kind.bound()}") }
+    std.text.from_utf8_lossy(data)
+}
+
+fn too_large(name: str, expected: str) -> Setback { .Unreachable { text: "file returned by server too large: <repo>/$name (expected $expected bytes)" } }
+
+fn FileFacts.check(f: FileFacts, name: str, data: [u8]) fails { Setback } { if data.len.to_i64() != f.length || hash_bytes(data) != f.sha256 { fail .Bad { text: "Invalid hash for <repo>/$name" } } }
+
+/// Fetches the end of the index, or all of it, and checks it.
+fn Link.fetch_index(l: Link, base: str, facts: FileFacts, round: u64) -> NewIndex needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Setback } {
+    let name = "01-index.tar.gz"
+    let size = facts.length.cast_unsigned()
+    let old: Vec<u8> = []
+    let range = ""
+    let kept: u64 = 0
+    if round < 2 && (try std.sys.Fs.read("${l.dir}/$name")) is .Ok(data) {
+        l.say.info("Updating index")
+        kept = if data.len() > INDEX_TAIL { data.len() - INDEX_TAIL } else { 0 }
+        range = if kept < size { "bytes=$kept-${size - 1}" } else { "" }
+        old = move data
+    } else {
+        l.say.info("Cannot update index (${if round < 2 { "no local copy" } else { "update failed twice" }})")
+        l.say.info("Downloading index")
+    }
+    let url = "${without_slash(base)}/$name"
+    let temp = l.temp(name)
+    let status = curl_file(l.curl, url, range, temp, l.say) catch { e => fail .Unreachable { text: e.text } }
+    let end = std.sys.Fs.read(temp) catch { e => fail .Unreachable { text: "${e}" } }
+    std.sys.Fs.remove(temp) catch { _ => () }
+    if status != "200" && status != "206" { fail .Unreachable { text: "Unexpected response $status for $url" } }
+    if status == "200" { kept = 0 }
+    let i = NewIndex { old, kept, end, whole: status == "200" }
+    if i.end.len() > size - kept { fail too_large(name, "exactly ${size - kept}") }
+    let h = std.crypto.Sha256.new()
+    h.update(i.old.view_of()[0..kept])
+    h.update(i.end)
+    if kept + i.end.len() != size || std.enc.hex_32(h.finish()) != facts.sha256 { fail .Bad { text: "Invalid hash for <repo>/$name" } }
+    i
+}
+
+fn Link.place_index(l: Link, i: NewIndex) needs { std.sys.Fs, std.sys.Process } fails { Setback } {
+    renew_index(l.dir, i.old.view_of()[0..i.kept], i.end) catch { e => fail .Unreachable { text: "${e.path}: ${e.text}" } }
+    // This file comes last: until it is there, the next update starts from the same point.
+    let file = "${l.dir}/01-index.tar.gz"
+    if i.whole { return std.sys.Fs.write_atomic(file, i.end) catch { e => fail .Unreachable { text: "${e}" } } }
+    let fd = std.sys.Fs.open(file, .ReadWriteCreate) catch { e => fail .Unreachable { text: "${e}" } }
+    // If the old file was longer, its end stays, as with the original.
+    let wrote = try write_all_at(fd, i.kept, i.end)
+    std.sys.Fs.close(move fd) catch { _ => () }
+    if wrote is .Err(e) { fail .Unreachable { text: "${e}" } }
+}
+
+test "mirrors in DNS" {
+    assert host_of("http://hackage.haskell.org/") == "hackage.haskell.org" && host_of("https://localhost:80/x") == "localhost" && host_of("x") == ""
+    assert read_dns_mirrors("_mirrors.x\ttext = \"1.urlbase=http://b/\" \"0.urlbase=http://a/\" \"x=1\"\n") == ["http://a/", "http://b/"]
+}

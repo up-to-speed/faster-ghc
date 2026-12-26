@@ -1,0 +1,159 @@
+// Decides a package's conditions: picks flags whose dependencies are available, then resolves
+// every component. Gives the answers of `finalizePD` in Cabal-syntax 3.14.1.0 (BSD-3-Clause).
+namespace fhc.cabal
+
+/// Which optional components take part. Libraries and programs always do, unless `only` names one.
+pub struct Requested { pub tests: bool = false, pub benchmarks: bool = false, pub only: Option<(Kind, str)> = .None }
+
+/// The package with its conditions decided, and the value of every flag.
+pub struct Finalized { pub package: Package, pub flags: FlagChoice }
+
+/// No choice of flags works: the dependencies that nothing provides.
+@derive(std.Eq)
+pub struct Unsatisfied { pub missing: Vec<Dependency> }
+
+pub fn Requested.has(r: Requested, kind: Kind, name: str) -> bool {
+    if r.only is .Some(one) { return one.0 == kind && one.1 == name }
+    match kind { .Test => r.tests, .Benchmark => r.benchmarks, _ => true }
+}
+
+/// Adds a dependency to a list that has at most one entry for each package. `newer_first` puts the
+/// new range on the left, which only shows when the range is printed.
+fn add_depend(mut into: Vec<Dependency>, d: Dependency, newer_first: bool) {
+    for i in 0..into.len() {
+        if into[i].package != d.package { continue }
+        let old = into[i].range.clone()
+        into[i].range = if newer_first { .Intersect { a: d.range.clone(), b: old } } else { .Intersect { a: old, b: d.range.clone() } }
+        for l in d.libraries { into[i].libraries.push(l.clone()) }
+        into[i].libraries.sort()
+        drop_repeats(mut into[i].libraries)
+        return
+    }
+    into.push(d.clone())
+}
+
+/// The dependencies of the blocks whose conditions hold, one entry for each package.
+fn CondTree.depends_under(tree: CondTree, t: Target, flags: FlagChoice) -> Vec<Dependency> {
+    let out: Vec<Dependency> = []
+    for d in tree.part.build.depends { add_depend(mut out, d, true) }
+    for b in tree.branches {
+        let .Some(yes) = b.cond.decide(t, flags) else { continue }
+        let more: Vec<Dependency> = []
+        if yes { more = b.yes.depends_under(t, flags) } else { for n in b.no { more = n.depends_under(t, flags) } }
+        for d in more { add_depend(mut out, d, false) }
+    }
+    out
+}
+
+/// Whether the component is buildable; nothing if that depends on a flag without a value.
+fn CondTree.buildable_under(tree: CondTree, t: Target, flags: FlagChoice) -> Option<bool> {
+    if !tree.part.build.buildable { return .Some(false) }
+    let sure = true
+    for b in tree.branches {
+        let yes = b.yes.buildable_under(t, flags)
+        let no: Option<bool> = .Some(true)
+        for n in b.no { no = n.buildable_under(t, flags) }
+        let here: Option<bool> = match b.cond.decide(t, flags) {
+            .Some(holds) => if holds { yes } else { no },
+            .None => if yes == no { yes } else { .None },
+        }
+        if here == .Some(false) { return here }
+        if here.is_none() { sure = false }
+    }
+    if sure { .Some(true) } else { .None }
+}
+
+/// What the requested components need with these flags, sorted by package. A component that isn't
+/// buildable, or may not be, needs nothing.
+fn GenericPackage.needs(g: GenericPackage, t: Target, requested: Requested, flags: FlagChoice) -> Vec<Dependency> {
+    let out: Vec<Dependency> = []
+    for tree in g.trees {
+        if !requested.has(tree.part.kind, tree.part.name) || tree.buildable_under(t, flags) != .Some(true) { continue }
+        for d in tree.depends_under(t, flags) { add_depend(mut out, d, false) }
+    }
+    out.sort_by({ (a: Dependency, b: Dependency) -> Ordering => a.package.cmp(b.package) })
+    out
+}
+
+/// Resolves the package. `chosen` flags are fixed; the others start at their default and, unless
+/// they are manual, change when that makes every dependency `available`.
+pub fn GenericPackage.finalize(g: GenericPackage, chosen: FlagChoice, requested: Requested, t: Target, available: Dependency -> bool from { available }) -> Finalized fails { Unsatisfied } {
+    let missing: Vec<Dependency> = []
+    // The flags given values so far, and whether each may still be changed.
+    let flags = FlagChoice { flags: [] }
+    let open: Vec<bool> = []
+    loop {
+        let bad = [d.clone() for d in g.needs(t, requested, flags) if !available(d)]
+        if bad.is_empty() {
+            let next = flags.flags.len()
+            if next == g.flags.len() { break }
+            let f = g.flags[next].clone()
+            let fixed = chosen.get(f.name)
+            flags.flags.push((f.name.clone(), fixed ?? f.default))
+            open.push(fixed.is_none() && !f.manual)
+            continue()
+        }
+        for d in bad { if !missing.contains(d) { missing.push(d.clone()) } }
+        while !open.is_empty() && !open[open.len() - 1] {
+            open.pop() catch { NotFound => false }
+            flags.flags.truncate(open.len())
+        }
+        if open.is_empty() { fail Unsatisfied { missing: move missing } }
+        let last = open.len() - 1
+        open[last] = false
+        flags.flags[last].1 = !flags.flags[last].1
+        continue()
+    }
+    let package = g.package.clone()
+    for tree in g.trees { package.components.push(tree.finished(t, flags)) }
+    Finalized { package: move package, flags: move flags }
+}
+
+/// A component with its conditions decided and its defaults filled in.
+fn CondTree.finished(tree: CondTree, t: Target, flags: FlagChoice) -> Component {
+    let c = tree.resolve(t, flags)
+    c.build.depends = if c.build.buildable { tree.depends_under(t, flags) } else { [] }
+    c.build.depends.sort_by({ (a: Dependency, b: Dependency) -> Ordering => a.package.cmp(b.package) })
+    if c.build.of(.SourceDirs).is_empty() { c.build.items[Item.SourceDirs.at()].push(".") }
+    if c.kind == .SubLibrary { c.exposed = false }
+    c
+}
+
+/// A component with the contents of all conditional blocks, whatever their conditions say.
+fn CondTree.everything(tree: CondTree) -> Component {
+    let c = tree.part.clone()
+    for b in tree.branches {
+        c.merge(b.yes.everything())
+        for n in b.no { c.merge(n.everything()) }
+    }
+    c
+}
+
+/// The components as if every condition held, and also didn't. Those of one kind are in the
+/// reverse order of the file, as cabal has them.
+pub fn GenericPackage.flattened(g: GenericPackage) -> Vec<Component> {
+    let out: Vec<Component> = []
+    for kind in [Kind.Library, .SubLibrary, .ForeignLibrary, .Executable, .Test, .Benchmark] {
+        for i in 0..g.trees.len() {
+            let tree = g.trees[g.trees.len() - 1 - i]
+            if tree.part.kind != kind { continue }
+            let c = tree.everything()
+            if c.build.of(.SourceDirs).is_empty() { c.build.items[Item.SourceDirs.at()].push(".") }
+            out.push(move c)
+        }
+    }
+    out
+}
+
+test "flags change until every dependency is there" {
+    let g = parsed("cabal-version: 2.4\nname: p\nversion: 1\nflag new\nflag extra\n  manual: True\nlibrary\n  build-depends: base >=4\n  if flag(new)\n    build-depends: base >=9, fancy\n  else\n    build-depends: plain <3\n  if !flag(extra)\n    buildable: False\n")?
+    let mac = Target { os: "osx", arch: "aarch64", compiler: "ghc", version: Version.of([9, 8, 4]) }
+    let all = g.finalize(FlagChoice { flags: [] }, Requested {}, mac, { d => true })?
+    assert all.flags.get("new") == .Some(true)
+    assert std.text.join([d.text() for d in all.package.components[0].build.depends], ", ") == "base >=4 && >=9, fancy"
+    let some = g.finalize(FlagChoice { flags: [] }, Requested {}, mac, { d => d.package != "fancy" })?
+    assert some.flags.get("new") == .Some(false) && some.package.components[0].build.depends[1].text() == "plain <3"
+    assert (try g.finalize(FlagChoice { flags: [("new", true)] }, Requested {}, mac, { d => d.package != "fancy" })).is_err()
+    let off = g.finalize(FlagChoice { flags: [("extra", false)] }, Requested {}, mac, { d => false })?
+    assert !off.package.components[0].build.buildable && off.package.components[0].build.depends.is_empty()
+}

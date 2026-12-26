@@ -1,0 +1,235 @@
+// Checks what the modules of a component's libraries are called. Port of the parts of
+// Distribution.Backpack.{ConfiguredComponent,LinkedComponent,UnifyM} that can fail without signatures (Cabal 3.14.1.0,
+// BSD-3-Clause).
+namespace fhc.cabal
+
+/// Where a module really is.
+@derive(std.Eq)
+struct Behind { unit: str, module: str }
+
+/// A module that a component can name, and what brings it in, in the words of a .cabal file.
+struct Visible { package: str, by: str, behind: Behind }
+
+/// A library in `build-depends`.
+struct UsedLibrary { place: LibraryPlace, package: str, library: str }
+
+/// `Own` is a component of the same package, which is built as a whole.
+@derive(Copy)
+enum LibraryPlace { Unit { at: u32 }, Own { part: u32 } }
+
+/// What a library passes on, by package and number of the component.
+struct PassedOn { package: u32, part: u32, modules: Vec<(str, Behind)> }
+
+/// An error about a component, with the names of the component and its package.
+fn Elaborator.wrong_part(e: Elaborator, package: u32, part: u32, text: str) -> Failure {
+    let k = e.plan.packages[package.to_u64()]
+    wrong_package(k.package.id(), k.inplace, "$text\nIn the stanza '${stanza_text(k.package.components[part.to_u64()])}'")
+}
+
+/// An error about a package, with its name.
+fn wrong_package(id: str, inplace: bool, text: str) -> Failure {
+    Failure { code: BARE, text: "Error:\n    ${text.replace("\n", "\n    ")}\n    In the ${if inplace { "inplace " } else { "" }}package '$id'\n" }
+}
+
+/// The modules that a library offers. `package` is the one whose component uses it.
+fn Elaborator.offered(e: Elaborator, package: u32, u: UsedLibrary) -> Vec<(str, Behind)> {
+    let at = match u.place { .Unit { at } => at, .Own { part } => return e.own_modules(package, part, "") }
+    let unit = e.plan.units[at.to_u64()]
+    match unit.kind {
+        .Installed { at } => {
+            let words = e.plan.installed[at.to_u64()].words("exposed-modules")
+            let out: Vec<(str, Behind)> = []
+            let i: u64 = 0
+            while i < words.len() {
+                let name = words[i].clone()
+                i += 1
+                if i + 1 >= words.len() || words[i] != "from" {
+                    out.push((name.clone(), Behind { unit: unit.id.clone(), module: name }))
+                    continue
+                }
+                // `NAME from UNIT:ORIGINAL`
+                let colon = words[i + 1].find(":") catch { _ => 0 }
+                out.push((name, Behind { unit: words[i + 1][0..colon].clone(), module: words[i + 1][colon + 1..words[i + 1].len()].clone() }))
+                i += 2
+            }
+            out
+        }
+        .Component { package: from, part } => e.own_modules(from, part, unit.id),
+        .Whole { package: from } => {
+            let all = e.plan.packages[from.to_u64()].package.components
+            for i in 0..all.len() { if all[i].kind == .Library { return e.own_modules(from, i.to_u32(), unit.id) } }
+            []
+        }
+    }
+}
+
+/// The same for a library of the project or of an archive.
+fn Elaborator.own_modules(e: Elaborator, package: u32, part: u32, unit: str) -> Vec<(str, Behind)> {
+    let out = [(m.clone(), Behind { unit: unit.clone(), module: m.clone() }) for m in e.plan.packages[package.to_u64()].package.components[part.to_u64()].exposed_modules]
+    for p in e.passed_on { if p.package == package && p.part == part { out.append_cloned(p.modules) } }
+    out
+}
+
+fn Elaborator.version_of(e: Elaborator, package: u32, u: UsedLibrary) -> Version {
+    let at = match u.place { .Unit { at } => at, .Own { part: _ } => return e.plan.packages[package.to_u64()].package.version.clone() }
+    let unit = e.plan.units[at.to_u64()]
+    if unit.kind is .Installed { at } { return e.plan.installed[at.to_u64()].version.clone() }
+    if e.plan.package_of(unit) is .Some(p) { e.plan.packages[p.to_u64()].package.version.clone() } else { Version.of([0]) }
+}
+
+/// Checks a component's mixins and re-exports, and notes what a library passes on. `used` are its libraries in the order of
+/// `build-depends`, and `id` is its own unit.
+fn Elaborator.link(mut e: Elaborator, package: u32, part: u32, used: Vec<UsedLibrary>, id: str) fails { Failure } {
+    let k = e.plan.packages[package.to_u64()].package
+    let c = k.components[part.to_u64()]
+    let is_library = c.kind == .Library || c.kind == .SubLibrary
+    if c.build.mixins.is_empty() && !(is_library && (!c.reexports.is_empty() || has_repeats(c.exposed_modules))) { return }
+    for m in c.build.mixins {
+        if !used.any({ u => u.package == m.package && u.library == m.library }) {
+            fail e.wrong_part(package, part, "Mix-in refers to non-existent library '${library_label(m.package, m.library)}'\n(did you forget to add the package to build-depends?)")
+        }
+    }
+    // The names that matter: those that are passed on.
+    let seen = Map.new<str, Vec<Visible>>()
+    if is_library { for r in c.reexports { seen.insert(r.original.clone(), []) } }
+    for m in c.exposed_modules { note_module(mut seen, m, Visible { package: k.name.clone(), by: "exposed-modules: $m", behind: Behind { unit: id.clone(), module: m.clone() } }) }
+    let wrong: Vec<str> = []
+    let named = Set.new<str>()
+    for m in c.build.mixins {
+        for u in used {
+            if u.package != m.package || u.library != m.library { continue }
+            let label = library_label(u.package, u.library)
+            named.insert(label)
+            let by = "mixins: ${m.text()}"
+            let what = "${u.package}-${e.version_of(package, u).text()}"
+            for text in wrong_requirements(m.requires_, u.library, what) { wrong.push("$text\nIn $by") }
+            let offered = e.offered(package, u)
+            match m.provides {
+                .All => for (name, b) in offered { note_module(mut seen, name, Visible { package: u.package.clone(), by: by.clone(), behind: b.clone() }) },
+                .Hiding { names } => for (name, b) in offered { if !names.contains(name) { note_module(mut seen, name, Visible { package: u.package.clone(), by: by.clone(), behind: b.clone() }) } },
+                .Only { names } => {
+                    let all = Map.new<str, u64>()
+                    for i in 0..offered.len() { all.insert(offered[i].0.clone(), i) }
+                    for (old, _) in names {
+                        if all.index_of_str_opt(old).is_none() {
+                            wrong.push("Package '$what' does not expose the module '$old'\nIn $by")
+                            fail e.wrong_part(package, part, listed_errors(wrong))
+                        }
+                    }
+                    // Of two modules with the same new name, the last one counts first.
+                    for i in 0..names.len() {
+                        let (old, new) = names[names.len() - 1 - i].clone()
+                        if all.index_of_str_opt(old) is .Some(at) { note_module(mut seen, new, Visible { package: u.package.clone(), by: by.clone(), behind: offered[all.values_view()[at]].1.clone() }) }
+                    }
+                }
+            }
+            break
+        }
+    }
+    if !wrong.is_empty() { fail e.wrong_part(package, part, listed_errors(wrong)) }
+    if !is_library { return }
+    if !c.reexports.is_empty() {
+        for u in used {
+            let label = library_label(u.package, u.library)
+            if named.contains(label) { continue }
+            for (name, b) in e.offered(package, u) { note_module(mut seen, name, Visible { package: u.package.clone(), by: "build-depends: $label", behind: b.clone() }) }
+        }
+    }
+    let modules: Vec<(str, Behind)> = []
+    for r in c.reexports {
+        let known: Vec<Visible> = if c.build.items[Item.OtherModules.at()].contains(r.original) { [] } else { seen.get(r.original) catch { _ => [] } }
+        let fitting = [v.clone() for v in known if r.package == "" || v.package == r.package]
+        if fitting.is_empty() { wrong.push(missing_export(r)) } else if fitting.any({ v => v.behind != fitting[0].behind }) { wrong.push(unclear_export(r, fitting)) } else { modules.push((r.name.clone(), fitting[0].behind.clone())) }
+    }
+    if !wrong.is_empty() { fail e.wrong_part(package, part, "Problem with module re-exports:\n${std.text.join([bullet(w, 2) for w in wrong], "\n")}") }
+    let names = Set.new<str>()
+    for m in c.exposed_modules { if !names.insert(m.clone()) { fail e.wrong_part(package, part, "Module name  $m  is exported multiple times.") } }
+    for (m, _) in modules { if !names.insert(m.clone()) { fail e.wrong_part(package, part, "Module name  $m  is exported multiple times.") } }
+    if !modules.is_empty() { e.passed_on.push(PassedOn { package, part, modules: move modules }) }
+}
+
+fn note_module(mut seen: Map<str, Vec<Visible>>, name: str, move v: Visible) {
+    let .Some(at) = seen.index_of_str_opt(name) else { return }
+    let all = seen.values_view()[at].clone()
+    all.push(move v)
+    seen.insert(name.clone(), move all)
+}
+
+fn has_repeats(words: Vec<str>) -> bool {
+    let seen = Set.new<str>()
+    for w in words { if !seen.insert(w.clone()) { return true } }
+    false
+}
+
+fn library_label(package: str, library: str) -> str { if library == "" { package.clone() } else { "$package:$library" } }
+
+/// What is wrong with the `requires` of a mixin when the library has no signatures.
+fn wrong_requirements(r: Renaming, library: str, what: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if r is .Hiding { names: _ } { out.push("Unsupported syntax 'requires hiding (...)'") }
+    if r is .Only { names } {
+        let keys = [old.clone() for (old, _) in names]
+        keys.sort()
+        keys.dedup()
+        for key in keys {
+            let news: Vec<str> = []
+            for i in 0..names.len() { if names[names.len() - 1 - i].0 == key { news.push(names[names.len() - 1 - i].1.clone()) } }
+            if news.len() > 1 { out.push("Conflicting renamings of requirement '$key'\nRenamed to:  ${std.text.join(news, "\n             ")}") }
+        }
+        if !keys.is_empty() { out.push(hung("The ${if library == "" { "library" } else { "library '$library'" }} from package '$what' does not require:", keys)) }
+    }
+    out
+}
+
+/// One error as it is, several with a dash each.
+fn listed_errors(all: Vec<str>) -> str { if all.len() == 1 { all[0].clone() } else { std.text.join([bullet(t, 0) for t in all], "\n\n") } }
+
+fn bullet(text: str, indent: u64) -> str {
+    let space = std.text.repeat(" ", indent)
+    "$space- ${text.replace("\n", "\n$space  ")}"
+}
+
+/// A first line and what belongs to it: behind it if that is one line and fits, else below, indented by four.
+fn hung(first: str, rest: Vec<str>) -> str {
+    if rest.len() == 1 && first.len() + 1 + rest[0].len() <= RIBBON { "$first ${rest[0]}" } else { "$first\n    ${std.text.join(rest, "\n    ")}" }
+}
+
+/// The width of a line's text for Haskell's Text.PrettyPrint, without the space before it.
+const RIBBON: u64 = 67
+
+/// A text and a list, with a new line where the next word doesn't fit, below the list's beginning.
+fn filled(first: str, items: Vec<str>) -> str {
+    let out = first.clone()
+    let width = first.len()
+    for i in 0..items.len() {
+        let word = if i + 1 < items.len() { "${items[i]}," } else { items[i].clone() }
+        if i == 0 || width + 1 + word.len() <= RIBBON {
+            out.push(" $word")
+            width += 1 + word.len()
+        } else {
+            out.push("\n${std.text.repeat(" ", first.len() + 1)}$word")
+            width = word.len()
+        }
+    }
+    out
+}
+
+fn missing_export(r: Reexport) -> str {
+    if r.package != "" { return "The package '${r.package}'\ndoes not export a module '${r.original}'" }
+    "The module '${r.original}'\nis not exported by any suitable package.\nIt occurs in neither the 'exposed-modules' of this package,\nnor any of its 'build-depends' dependencies."
+}
+
+fn unclear_export(r: Reexport, all: Vec<Visible>) -> str {
+    let out = "Ambiguous reexport '${r.original}'\nIt could refer to either:"
+    for i in 0..all.len() { out.push("\n  ${if i == 0 { "  " } else { "or" }} '${all[i].behind.unit}:${all[i].behind.module}'\n     brought into scope by ${all[i].by}") }
+    out.push(if r.package == "" { "\nThe ambiguity can be resolved by qualifying the\nre-export with a package name.\nThe syntax is 'packagename:ModuleName [as NewName]'." } else { "\nThe ambiguity can be resolved by using the\nmixins field to rename one of the module\nnames differently." })
+    out
+}
+
+test "lists that don't fit on a line" {
+    assert filled("because", ["a", "b"]) == "because a, b"
+    let long = std.text.repeat("x", 60)
+    assert filled("because", [long.clone(), "b"]) == "because $long,\n        b"
+    assert hung("does not require:", ["A"]) == "does not require: A"
+    assert hung("does not require:", ["A", "B"]) == "does not require:\n    A\n    B"
+}

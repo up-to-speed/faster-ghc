@@ -1,0 +1,304 @@
+// Fetches the archives of packages while units are built. Port of asyncDownloadPackages in
+// Distribution.Client.ProjectBuilding and of Distribution.Client.FetchUtils (cabal-install
+// 3.14.1.0), and of downloadPackage in Hackage.Security.Client and withMirror in
+// Hackage.Security.Client.Repository.Remote (hackage-security 0.6.2.6), all BSD-3-Clause.
+// The original runs one `curl` after the other. Here a single one fetches everything at once; an
+// archive for which that fails is fetched again in the original's way.
+namespace fhc.cabal
+
+/// Stands for a failure that `curl` has more to say about.
+const UNKNOWN: str = "?"
+
+const NO_CURL: str = "The program 'curl' is required to download packages, but it could not be found."
+
+/// How many archives are fetched at the same time.
+const FETCHES_AT_ONCE: u64 = 16
+
+/// An archive that units wait for.
+struct Fetch {
+    /// `NAME-VERSION`
+    id: str
+    /// Where it goes, and where it is until all of it is there.
+    file: str
+    temp: str
+    facts: ArchiveFacts
+    /// The addresses it can be fetched from: the repository's and those of its mirrors.
+    sources: Vec<str>
+    units: Vec<u32>
+}
+
+/// The archives that units have to wait for, in the order in which cabal fetches them.
+fn Workplace.fetches(w: Workplace, o: Overview, work: Work, statuses: Vec<Status>) -> Vec<Fetch> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<Fetch> = []
+    let known: Map<str, u64> = Map.new()
+    for at in w.plan.fetch_order(o, work) {
+        if statuses[at.to_u64()] != .Download { continue }
+        let k = w.plan.packages[o.units[at.to_u64()].package.to_u64()]
+        let file = o.packages[o.units[at.to_u64()].package.to_u64()].archive
+        if known.index_of_str_opt(file) is .Some(i) {
+            out[known.values_view()[i]].units.push(at)
+            continue
+        }
+        if w.fetch_of(k, file, at) is .Some(f) {
+            known.insert(file.clone(), out.len())
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+/// How to fetch the archive of a unit's package, if it comes from a repository.
+fn Workplace.fetch_of(w: Workplace, k: PlanPackage, file: str, unit: u32) -> Option<Fetch> needs { std.sys.Fs, std.sys.Process } {
+    let .Repo { url, secure: _, local: _ } = k.place else { return .None }
+    let id = k.package.id()
+    let cache = dir_of(dir_of(dir_of(file)))
+    let bases: Vec<str> = [url.clone()]
+    bases.append_move(mirrors_of(cache))
+    .Some(Fetch {
+        id: id.clone(), file: file.clone(), temp: "$cache/$id.tar.gz-${std.sys.Process.pid()}", facts: ArchiveFacts { hash: k.source_hash.clone(), size: k.source_size },
+        sources: ["${without_slash(b)}/package/$id.tar.gz" for b in bases], units: [unit],
+    })
+}
+
+/// The archive of a package. If it isn't the one that the repository describes, it is fetched again.
+fn Workplace.read_archive(w: Workplace, k: PlanPackage, file: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BadTar } {
+    let data = std.sys.Fs.read(file) catch { e => fail tar_failed(e) }
+    if k.source_hash == "" || hash_bytes(data) == k.source_hash { return data }
+    let .Some(f) = w.fetch_of(k, file, 0) else { return data }
+    w.say.warn(mismatch(file, "hash"))
+    let .Some(curl) = w.find("curl") else { fail BadTar { text: NO_CURL.clone() } }
+    if (try f.fetch_from(curl, f.sources[0], w.say)) is .Err(why) { f.fetch_alone(curl, why.text, w.say) catch { e => fail BadTar { text: e.text } } }
+    std.sys.Fs.read(file) catch { e => fail tar_failed(e) }
+}
+
+fn mismatch(file: str, what: str) -> str { "Fetched tarball $file does not match server, will redownload: file $what mismatch" }
+
+/// Warnings about archives that are there but don't have the right length.
+fn Overview.spoiled(o: Overview, statuses: Vec<Status>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for i in 0..o.units.len() {
+        if statuses[i] != .Download { continue }
+        let file = o.packages[o.units[i].package.to_u64()].archive
+        if is_file(file) { out.push(mismatch(file, "length")) }
+    }
+    drop_repeats(mut out)
+    out
+}
+
+/// The mirrors that a repository names.
+fn mirrors_of(cache: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("$cache/mirrors.json") catch { _ => return [] }
+    read_mirrors(text) catch { _ => [] }
+}
+
+fn read_mirrors(text: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = std.json.Cursor.new(text).field("signed")?.field("mirrors")?
+    while list.next_elem()? is .Some(m) {
+        out.push(m.field("urlbase")?.as_str()?)
+        continue()
+    }
+    out
+}
+
+/// The units that are needed, in the order in which cabal starts to fetch their archives: that of
+/// revTopSort in Distribution.Compat.Graph.
+fn Plan.fetch_order(p: Plan, o: Overview, w: Work) -> Vec<u32> {
+    let by_id: Map<str, u32> = Map.new()
+    for at in p.sorted { by_id.insert(p.units[at.to_u64()].id.clone(), at) }
+    // What the units that come with the compiler need counts too.
+    let needs: Vec<Vec<u32>> = [[] for _ in p.units]
+    let used = [j.used for j in w.jobs]
+    let next = [i.to_u32() for i in 0..used.len() if used[i]]
+    while next.try_pop() is .Some(at) {
+        if p.units[at.to_u64()].kind is .Installed { at: n } {
+            needs[at.to_u64()] = [by_id.values_view()[i] for id in p.installed[n.to_u64()].depends if by_id.index_of_str_opt(id) is .Some(i)]
+        } else { needs[at.to_u64()] = w.needs(o, at) }
+        for d in needs[at.to_u64()] {
+            if used[d.to_u64()] { continue }
+            used[d.to_u64()] = true
+            next.push(d)
+        }
+        continue()
+    }
+    let users: Vec<Vec<u32>> = [[] for _ in p.units]
+    let last_first = p.sorted.clone()
+    last_first.reverse()
+    for at in last_first { for d in needs[at.to_u64()] { users[d.to_u64()].push(at) } }
+    let seen = [false for _ in p.units]
+    let out: Vec<u32> = []
+    for at in p.sorted { if used[at.to_u64()] { after_users(at, users, mut seen, mut out) } }
+    out.reverse()
+    out
+}
+
+/// Lists all that need a unit and weren't seen yet, and then the unit.
+fn after_users(at: u32, users: Vec<Vec<u32>>, mut seen: Vec<bool>, mut out: Vec<u32>) {
+    if seen[at.to_u64()] { return }
+    seen[at.to_u64()] = true
+    for u in users[at.to_u64()] { after_users(u, users, mut seen, mut out) }
+    out.push(at)
+}
+
+/// How far the fetching is.
+struct Arrivals {
+    /// By archive, what went wrong with the first attempt, which is over: nothing, or `UNKNOWN`.
+    got: Vec<Option<str>>
+    /// The first archive that nothing was said about yet.
+    next: u64
+    /// Nothing waits for the rest any more.
+    over: bool
+}
+
+/// Fetches archives and hands them on to the units that wait for them. What is printed is in the
+/// order of the archives, as if they were fetched one after the other.
+fn Workplace.fetch_all(w: Workplace, curl: Option<str>, all: Vec<Fetch>, queue: std.sync.Channel<u32>, state: std.sync.Mutex<Progress>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    w.begin_fetch(all[0])
+    let .Some(program) = curl else {
+        for f in all { let _: bool = state.with({ p => p.arrived(f.units, NO_CURL, queue) }) }
+        return
+    }
+    let a = Arrivals { got: [.None for _ in all], next: 0, over: false }
+    w.fetch_at_once(program, all, mut a, queue, state) catch { _ => () }
+    while a.next < all.len() && !a.over { w.finish_fetch(program, all, mut a, queue, state) }
+}
+
+/// Fetches everything with one `curl`, and hands on what has arrived, in the order of the archives.
+fn Workplace.fetch_at_once(w: Workplace, curl: str, all: Vec<Fetch>, mut a: Arrivals, queue: std.sync.Channel<u32>, state: std.sync.Mutex<Progress>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let child = start_curl(curl, all)?
+    let text = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stderr_some(mut text) catch { _ => 0 }
+        if n == 0 { break }
+        for (i, status) in finished(mut text, all) { a.got[i] = .Some(all[i].check(all[i].sources[0], status)) }
+        while a.next < all.len() && !a.over && a.got[a.next].is_some() { w.finish_fetch(curl, all, mut a, queue, state) }
+        if a.next == all.len() || a.over { break }
+        continue()
+    }
+    if a.over {
+        child.abort()
+        for f in all { std.sys.Fs.remove(f.temp) catch { _ => () } }
+        return
+    }
+    let _ = child.close_exit()?
+}
+
+/// Starts to fetch all archives. For each that is done, `curl` prints the status and the file.
+fn start_curl(program: str, all: Vec<Fetch>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let config = ""
+    for f in all { config.push("url = ${curl_string(f.sources[0])}\noutput = ${curl_string(f.temp)}\n") }
+    std.sys.Fs.make_dir_all(dir_of(all[0].temp)) catch { _ => () }
+    let c = std.sys.command(program)
+    c.args = ["--parallel", "--parallel-max", "$FETCHES_AT_ONCE", "--silent", "--location", "--user-agent", AGENT.clone(), "--write-out", "%{stderr}%{http_code} %{filename_effective}\\n", "--config", "-"]
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(c, options)?
+    // A `curl` that doesn't know these options has ended by now.
+    child.write_all(config) catch { _ => () }
+    child.close_stdin()
+    child
+}
+
+/// A text as curl's configuration has it.
+fn curl_string(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Takes the whole lines out of what `curl` printed: which archives are done, and the server's
+/// answers, three digits each.
+fn finished(mut text: std.bytes.Bytes, all: Vec<Fetch>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let seen = std.text.from_utf8_lossy(text.view_of())
+    let from: u64 = 0
+    for i in 0..seen.len() {
+        if seen.byte(i) != '\n' { continue }
+        let line = seen[from..i]
+        from = i + 1
+        for n in 0..all.len() { if line.len() == all[n].temp.len() + 4 && line.ends_with(all[n].temp) { out.push((n, line[0..3].clone())) } }
+    }
+    let rest = seen[from..seen.len()].clone()
+    text.clear()
+    text.push_str(rest)
+    out
+}
+
+/// Looks at what a server sent, and says what is wrong if it isn't the archive that the repository describes.
+fn Fetch.check(f: Fetch, url: str, status: str) -> str needs { std.sys.Fs } {
+    let wrong = if status == "000" { UNKNOWN.clone() } else if status != "200" { "Unexpected response $status for $url" } else { f.wrong_with(f.temp) }
+    if wrong != "" { std.sys.Fs.remove(f.temp) catch { _ => () } }
+    wrong
+}
+
+/// Moves an archive to its place.
+fn Fetch.put(f: Fetch) needs { std.sys.Fs } fails { FetchFailed } {
+    std.sys.Fs.make_dir_all(dir_of(f.file)) catch { e => fail FetchFailed { text: "${e}" } }
+    std.sys.Fs.rename(f.temp, f.file) catch { e => fail FetchFailed { text: "${e}" } }
+}
+
+/// How a file differs from what the repository says about the archive.
+fn Fetch.wrong_with(f: Fetch, path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { e => return "${e}" }
+    let name = "<repo>/package/${f.id}.tar.gz"
+    if f.facts.size != 0 && data.len() > f.facts.size { return "file returned by server too large: $name (expected exactly ${f.facts.size} bytes)" }
+    if f.facts.size != 0 && data.len() != f.facts.size || f.facts.hash != "" && hash_bytes(data) != f.facts.hash { return "Invalid hash for $name" }
+    ""
+}
+
+/// Says that an archive is on its way.
+fn Workplace.begin_fetch(w: Workplace, f: Fetch) needs { std.sys.Fs, std.sys.Stdio } {
+    w.phase_line("Downloading", f.id)
+    std.sys.Fs.make_dir_all(dir_of(f.file)) catch { _ => () }
+}
+
+/// Says that the next archive is there, or fetches it once more if that failed, and lets the units
+/// that need it go on.
+fn Workplace.finish_fetch(w: Workplace, curl: str, all: Vec<Fetch>, mut a: Arrivals, queue: std.sync.Channel<u32>, state: std.sync.Mutex<Progress>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let f = all[a.next]
+    let why = ""
+    let known = a.got[a.next].clone() ?? UNKNOWN.clone()
+    if known == "" { f.put() catch { e => why = e.text } } else { f.fetch_alone(curl, known, w.say) catch { e => why = e.text } }
+    if why == "" { w.phase_line("Downloaded", f.id) }
+    a.next += 1
+    if a.next < all.len() { w.begin_fetch(all[a.next]) }
+    let over: bool = state.with({ p => p.arrived(f.units, why, queue) })
+    a.over = over
+}
+
+/// An archive can't be fetched from anywhere.
+struct FetchFailed { text: str }
+
+/// Tries one address after the other. The first has failed already, for the reason `known`. The last
+/// one decides what is said about the failure.
+fn Fetch.fetch_alone(f: Fetch, curl: str, known: str, say: Say) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { FetchFailed } {
+    let last = f.sources.len() - 1
+    if last == 0 && known != UNKNOWN { fail FetchFailed { text: known.clone() } }
+    for i in std.num.min(1, last)..f.sources.len() {
+        let got = try f.fetch_from(curl, f.sources[i], say)
+        let .Err(e) = got else { return }
+        if i == last { fail e.clone() }
+        say.info("Exception ${e.text} when using mirror ${f.sources[i]}")
+    }
+}
+
+fn Fetch.fetch_from(f: Fetch, curl: str, url: str, say: Say) needs { std.sys.Fs, std.sys.Process } fails { FetchFailed } {
+    let status = curl_file(curl, url, "", f.temp, say)?
+    let wrong = f.check(url, status)
+    if wrong != "" { fail FetchFailed { text: wrong } }
+    f.put()?
+}
+
+/// Fetches one file, or the part of it that `range` tells, and returns the server's status.
+fn curl_file(curl: str, url: str, range: str, into: str, say: Say) -> str needs { std.sys.Fs, std.sys.Process } fails { FetchFailed } {
+    let c = std.sys.command(curl)
+    c.args = [url.clone(), "--output", into.clone(), "--location", "--write-out", "%{http_code}", "--user-agent", AGENT.clone(), "--silent", "--show-error"]
+    if range != "" { c.args.append_cloned(["--header", "Range: $range"]) }
+    let out = std.sys.Process.run_status(c) catch { e => fail FetchFailed { text: "$curl: ${e}" } }
+    if !(out.status is .Code { code: 0 }) {
+        std.sys.Fs.remove(into) catch { _ => () }
+        fail FetchFailed { text: "dieVerbatim: user error (${say.shaped("Error: cabal: '$curl' exited with an error:\n${out.stderr}")})" }
+    }
+    out.stdout
+}
+
+/// What cabal calls itself when it asks a server.
+const AGENT: str = "cabal-install/3.14.1.0 (osx; aarch64)"
+
+/// Prints a line about the state of a package.
+fn Workplace.phase_line(w: Workplace, phase: str, what: str) needs { std.sys.Stdio } { w.say.plain("$phase${std.text.repeat(" ", 13 - phase.len())}$what") }

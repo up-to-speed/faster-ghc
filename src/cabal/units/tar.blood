@@ -1,0 +1,209 @@
+// Reads archives in the format tar as the library tar 0.5.1.1 does, which cabal 3.14.1.0 is built with:
+// what it can't read, ours refuses in the same words. Port of Codec.Archive.Tar.{Read,Check,Types}
+// (BSD-3-Clause).
+namespace fhc.cabal
+
+/// What can be wrong with an archive. `Damaged` means that the compressed file around it is.
+enum TarFault { TruncatedArchive, ShortTrailer, BadTrailer, TrailingJunk, ChecksumIncorrect, NotTarFormat, UnrecognisedTarFormat, HeaderBadNumericEncoding, Damaged { by: Damage } }
+
+/// The name of a fault.
+fn TarFault.name(f: TarFault) -> str { TAR_FAULTS[f.rank()].0.clone() }
+
+/// A fault in words.
+fn TarFault.text(f: TarFault) -> str { if f is .Damaged { by } { by.text() } else { TAR_FAULTS[f.rank()].1.clone() } }
+
+fn TarFault.rank(f: TarFault) -> u64 {
+    match f {
+        .TruncatedArchive | .Damaged { by: _ } => 0, .ShortTrailer => 1, .BadTrailer => 2, .TrailingJunk => 3,
+        .ChecksumIncorrect => 4, .NotTarFormat => 5, .UnrecognisedTarFormat => 6, .HeaderBadNumericEncoding => 7,
+    }
+}
+
+const TAR_FAULTS: [(str, str); 8] = [
+    ("TruncatedArchive", "truncated tar archive"),
+    ("ShortTrailer", "short tar trailer"),
+    ("BadTrailer", "bad tar trailer"),
+    ("TrailingJunk", "tar file has trailing junk"),
+    ("ChecksumIncorrect", "tar checksum error"),
+    ("NotTarFormat", "data is not in tar format"),
+    ("UnrecognisedTarFormat", "tar entry not in a recognised format"),
+    ("HeaderBadNumericEncoding", "tar header is malformed (bad numeric encoding)"),
+]
+
+/// What an entry is. `Extension` stands for entries that say more about the next one, which the
+/// library doesn't understand.
+@derive(std.Eq)
+enum TarKind { File, HardLink, SymbolicLink, Directory, Extension, Other }
+
+/// A file in an archive, or something else that has a name.
+struct TarEntry {
+    /// The number of its first block of 512 bytes.
+    block: u32
+    path: str
+    kind: TarKind
+    /// Where a link leads.
+    link: str
+    /// When it was changed, in seconds since 1970.
+    seconds: i64
+    /// Where its content is.
+    from: u64
+    to: u64
+}
+
+/// An archive while it is read, entry by entry.
+struct TarReader { data: Vec<u8>, damage: Option<Damage> = .None, at: u64 = 0 }
+
+fn TarReader.of(move u: Unpacked) -> TarReader { TarReader { data: u.data, damage: u.damage } }
+
+/// What to say if the archive ends too early.
+fn TarReader.cut(r: TarReader, fault: TarFault) -> TarFault { if r.damage is .Some(d) { .Damaged { by: d.clone() } } else { fault.clone() } }
+
+/// Moves on to the next entry. Nothing at the end.
+fn TarReader.next(mut r: TarReader) -> Option<TarEntry> fails { TarFault } {
+    let at = r.at
+    let len = r.data.len()
+    if at + 512 > len { fail r.cut(.TruncatedArchive) }
+    if r.data[at] == 0 {
+        if at + 1024 > len { fail r.cut(.ShortTrailer) }
+        for i in at..at + 1024 { if r.data[i] != 0 { fail .BadTrailer } }
+        for i in at + 1024..len { if r.data[i] != 0 { fail .TrailingJunk } }
+        if r.damage is .Some(d) { fail .Damaged { by: d.clone() } }
+        return .None
+    }
+    let h = r.data[at..at + 512]
+    let magic = h[257..265]
+    let old = magic == b"\0\0\0\0\0\0\0\0"
+    let known = old || magic == b"ustar\000" || magic == b"ustar  \0"
+    match try tar_number(h, 148, 8) {
+        .Ok(sum) => if sum != header_sum(h) {
+            if known { fail .ChecksumIncorrect }
+            fail .NotTarFormat
+        },
+        .Err(_) => fail .NotTarFormat,
+    }
+    if !known { fail .UnrecognisedTarFormat }
+    for (from, len) in [(100u64, 8u64), (108, 8), (116, 8)] { let _ = tar_number(h, from, len)? }
+    let size = tar_number(h, 124, 12)?
+    let seconds = tar_number(h, 136, 12)?
+    for from in [329u64, 337] { let _ = tar_number(h, from, 8)? }
+    if size < 0 { fail .HeaderBadNumericEncoding }
+    let kind: TarKind = match h[156] {
+        0 | '0' => .File,
+        '1' => .HardLink,
+        '2' => .SymbolicLink,
+        'g' | 'x' => .Extension,
+        '5' => if old { .Other } else { .Directory },
+        '7' => if old { .Other } else { .File },
+        _ => .Other,
+    }
+    let from = at + 512
+    let to = if size.cast_unsigned() > len - from { len } else { from + size.cast_unsigned() }
+    let e = TarEntry { block: (at / 512).to_u32(), path: joined_name(tar_text(h, 345, 155), tar_text(h, 0, 100)), kind, link: joined_name("", tar_text(h, 157, 100)), seconds, from, to }
+    r.at = std.num.min(to + (512 - (to - from) % 512) % 512, len)
+    .Some(e)
+}
+
+/// The sum of the bytes in a header. The sum's own field counts as spaces.
+fn header_sum(h: [u8]) -> i64 {
+    let sum: u64 = 8 * 32
+    for i in 0..148 { sum += h[i].to_u64() }
+    for i in 156..512 { sum += h[i].to_u64() }
+    sum.cast_signed()
+}
+
+/// A number in a header: in octal digits, or in bytes if the first one says so. A number in bytes
+/// ends at the first zero, too; the library reads it like that.
+fn tar_number(h: [u8], from: u64, len: u64) -> i64 fails { TarFault } {
+    let at = from
+    while at < from + len && h[at] == ' ' { at += 1 }
+    let to = at
+    while to < from + len && h[to] != 0 && h[to] != ' ' { to += 1 }
+    if at == to { return 0 }
+    let n: u64 = 0
+    if h[at] == 128 || h[at] == 255 {
+        for i in at + 1..to { n = (n & 0xff_ffff_ffff_ffff) << 8 | h[i].to_u64() }
+        return if h[at] == 128 { n.cast_signed() } else { (~n).cast_signed() + 1 }
+    }
+    for i in at..to {
+        if h[i] < '0' || h[i] > '9' { fail .HeaderBadNumericEncoding }
+        n = n * 8 + (h[i] - '0').to_u64()
+    }
+    n.cast_signed()
+}
+
+/// A text in a header ends at a zero, or with its field. Every byte is a character of its own.
+fn tar_text(h: [u8], from: u64, len: u64) -> str {
+    let out = ""
+    for i in from..from + len {
+        if h[i] == 0 { break }
+        std.text.push_scalar(mut out, h[i].to_u32())
+    }
+    out
+}
+
+/// A name that is in two fields.
+fn joined_name(prefix: str, name: str) -> str {
+    let out = ""
+    let parts = split_dirs(prefix)
+    parts.append_move(split_dirs(name))
+    for p in parts { out = in_dir(out, p) }
+    if name.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// Why an entry of a package's archive isn't unpacked. All that is in it must be in a directory `top`.
+fn TarEntry.refusal(e: TarEntry, top: str) -> Option<str> {
+    let parts = split_dirs(e.path)
+    if e.kind != .Extension && (parts.is_empty() || parts[0] != top) { return .Some("File in tar archive is not in the expected directory ${haskell_string(top)}") }
+    let names: Vec<str> = [e.path.clone()]
+    if e.kind == .HardLink || e.kind == .SymbolicLink { names.push(e.link.clone()) }
+    for n in names {
+        if n.starts_with("/") { return .Some("Absolute file name in tar archive: ${haskell_string(n)}") }
+        if n == "" || is_among(split_dirs(n), "..") { return .Some("Invalid file name in tar archive: ${haskell_string(n)}") }
+    }
+    .None
+}
+
+test "numbers and names in archives" {
+    let h: Vec<u8> = ['0', '0', '0', '6', '4', '4', ' ', 0, 0x80, 1, 2, 0, 3, 0, 1, 2, ' ', ' ', '1', '9', 0, 0, 0, 0, 0xff, 2, 'x', '1', 0]
+    assert tar_number(h, 0, 8)? == 0o644 && tar_number(h, 8, 8)? == 258 && tar_number(h, 16, 8)? == 17 && tar_number(h, 24, 2)? == -2
+    assert (try tar_number(h, 26, 2)).is_err() && tar_number(h, 28, 1)? == 0
+    assert joined_name("a//b", "./c/") == "a/b/./c/" && joined_name("a", "/c") == "/c" && joined_name("", "") == ""
+    let v: Vec<u8> = ['a', 0xc3, 0xbc, 0]
+    assert tar_text(v, 0, 4) == "a\u{c3}\u{bc}"
+}
+
+test "entries, and what can be wrong with them" {
+    let g = fhc.cabal.deflate.Gzip.new()
+    let content: Vec<u8> = ['t', 'e', 'x', 't']
+    put_entry(mut g, tar_path("a/b/")?, .None, 5, false)
+    put_entry(mut g, tar_path("a/b/c")?, .Some(content), 7, false)
+    g.push(Vec.filled(1024, 0u8))
+    let r = TarReader.of(gunzip((move g).finish()))
+    let first = r.next()?
+    assert first is .Some(e) && e.path == "a/b/" && e.kind == .Directory && e.seconds == 5 && e.block == 0
+    let second = r.next()?
+    assert second is .Some(e) && e.path == "a/b/c" && e.kind == .File && e.block == 1 && r.data[e.from..e.to] == b"text"
+    let v = r.data.clone()
+    assert r.next()?.is_none()
+    assert fault_at(v, 512, 100, 'x') == "ChecksumIncorrect"
+    assert fault_at(v, 0, 257, 'x') == "NotTarFormat" && fault_at(v, 0, 148, 'x') == "NotTarFormat"
+    assert fault_at(v, 1536, 9, 1) == "BadTrailer" && fault_at(v[0..2100].to_vec(), 1536, 9, 0) == "ShortTrailer" && fault_at(v[0..1536].to_vec(), 1536, 0, 0) == "TruncatedArchive"
+}
+
+/// What is said of the entry at `at` if its byte `where` is `c`.
+fn fault_at(v: Vec<u8>, at: u64, where: u64, c: u8) -> str {
+    let r = TarReader { data: v.clone(), at }
+    if at + where < v.len() { r.data[at + where] = c }
+    match try r.next() { .Ok(_) => "", .Err(e) => e.name() }
+}
+
+test "names that lead elsewhere" {
+    let e = TarEntry { block: 0, path: "a/b", kind: .SymbolicLink, link: "c", seconds: 0, from: 0, to: 0 }
+    assert e.refusal("a").is_none()
+    assert e.refusal("b") == .Some("File in tar archive is not in the expected directory \"b\"")
+    e.link = "../c"
+    assert e.refusal("a") == .Some("Invalid file name in tar archive: \"../c\"")
+    e.path = "a/../../c"
+    assert e.refusal("a") == .Some("Invalid file name in tar archive: \"a/../../c\"")
+}

@@ -1,0 +1,487 @@
+/// The mode for cross compilation, in which nothing that is compiled may be run. A value is found by asking the compiler many times
+/// whether a small program is right: an array's size is negative if a guess is wrong. With `--via-asm` it is read from assembly code.
+///
+/// Ported from CrossCodegen.hs and ATTParser.hs of hsc2hs 0.68.10.
+namespace fhc.hsc2hs
+
+priv struct Probe {
+    config: Config
+    to: Target
+    pieces: Vec<Piece>
+    /// How many programs have been tried
+    count: u64
+    /// How many steps the current one is part of, for the log
+    depth: u64
+    printer: Printer
+}
+
+/// Makes the module.
+pub fn convert_across(config: Config, name: str, to: Target, move pieces: Vec<Piece>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let p = Probe { config: config.clone(), to: to.clone(), pieces, count: 0, depth: 0, printer: Printer { columns: config.columns, into: .Module } }
+    write(to.output, "openFile", [])?
+    let done = try p.module_(name)
+    if done is .Err(_) { std.sys.Fs.remove(to.output) catch { _ => () } }
+    done?
+    // The original writes characters of Latin-1 as UTF-8.
+    let out: Vec<u8> = []
+    for t in p.printer.texts { for b in t {
+        if b < 0x80 { out.push(b) } else {
+            out.push(0xC0 | b >> 6)
+            out.push(0x80 | b & 0x3F)
+        }
+    } }
+    write(to.output, "openFile", out)?
+}
+
+priv fn Probe.module_(mut p: Probe, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    p.check_all()?
+    p.put(std.bytes.of_str("{-# LINE 1 \"$name\" #-}\n"))
+    let sync = Sync { line: true, column: true }
+    let i: u64 = 0
+    while i < p.pieces.len() {
+        let piece = p.pieces[i].clone()
+        if piece.is_text() {
+            let none: Vec<u8> = []
+            sync = p.printer.pieces(mut none, piece, sync)
+            i += 1
+        } else if piece.is_one_of(["if", "ifdef", "ifndef", "elif", "else"]) {
+            i = if p.holds(i)? { i + 1 } else { p.past_false(i + 1)? }
+        } else {
+            if !piece.is_one_of(["endif", "warning", "include", "define", "undef"]) { sync = Sync { line: false, column: false } }
+            p.directive(i)?
+            i += 1
+        }
+    }
+}
+
+priv fn Probe.put(mut p: Probe, text: Vec<u8>) { p.printer.texts.push(text.clone()) }
+
+/// Where a file goes on after a condition that doesn't hold: at the next `#elif` or `#else`, or after the `#endif`.
+priv fn Probe.past_false(p: Probe, from: u64) -> u64 fails { Ended } {
+    let i = from
+    let depth: u64 = 0
+    while i < p.pieces.len() {
+        let piece = p.pieces[i]
+        if piece.is_one_of(["if", "ifdef", "ifndef"]) { depth += 1 }
+        if depth == 0 && piece.is_one_of(["elif", "else"]) { return i }
+        i += 1
+        if !piece.is("endif") { continue }
+        if depth == 0 { return i }
+        depth -= 1
+    }
+    fail stop("unterminated endif\n")
+}
+
+/// Writes what stands for a directive.
+priv fn Probe.directive(mut p: Probe, i: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let piece = p.pieces[i].clone()
+    let value = std.text.from_utf8_lossy(piece.text)
+    let key = std.text.from_utf8_lossy(piece.key)
+    let text = match key {
+        "const" => p.value(i, value)?.shown(),
+        "offset" | "size" | "alignment" => {
+            let n = p.value(i, asked(key, value))?.shown()
+            if key == "alignment" { n } else { "($n)" }
+        }
+        "peek" => "(\\hsc_ptr -> peekByteOff hsc_ptr ${p.value(i, asked(key, value))?.shown()})",
+        "poke" => "(\\hsc_ptr -> pokeByteOff hsc_ptr ${p.value(i, asked(key, value))?.shown()})",
+        "ptr" => "(\\hsc_ptr -> hsc_ptr `plusPtr` ${p.value(i, asked(key, value))?.shown()})",
+        "type" => p.type_(i, value)?,
+        "enum" => p.enum_(i, piece.text)?,
+        "error" => fail wrong_at(piece.at, "#error $value"),
+        "warning" => {
+            std.sys.Stdio.write_out("${std.text.from_utf8_lossy(piece.at.name)}:${piece.at.line} warning: $value\n") catch { _ => () }
+            return
+        }
+        "endif" | "include" | "define" | "undef" => return,
+        _ => fail wrong_at(piece.at, "directive $key cannot be handled in cross-compilation mode"),
+    }
+    p.put(std.bytes.of_str(text))
+}
+
+priv fn wrong_at(at: Place, text: str) -> Ended { stop("${std.text.from_utf8_lossy(at.name)}:${at.line} $text\n") }
+
+/// The C expression whose value a directive wants.
+priv fn asked(key: str, value: str) -> str {
+    match key {
+        "const" => value.clone(),
+        "size" => "sizeof($value)",
+        "alignment" => "offsetof(struct {char x__; $value (y__); }, y__)",
+        _ => "offsetof($value)",
+    }
+}
+
+/// The parts of `type, constructor, names`; a name is what it is called in Haskell, if that is given, and in C.
+priv struct Names { type_: str, constructor: str, names: Vec<(Option<str>, str)> }
+
+priv fn names_in(text: [u8]) -> Option<Names> {
+    let parts = std.text.from_utf8_lossy(text).split(",")
+    if parts.len() < 2 { return .None }
+    let out = Names { type_: parts[0].clone(), constructor: parts[1].clone(), names: [] }
+    for part in parts[2..] {
+        let word = std.text.from_utf8_lossy(past_spaces(std.bytes.of_str(part)))
+        let at = word.find("=") catch { NotFound => word.len() }
+        out.names.push(if at < word.len() { (.Some(word[0..at].clone()), word[at + 1..word.len()].clone()) } else { (.None, word) })
+    }
+    .Some(out)
+}
+
+priv fn Probe.enum_(mut p: Probe, i: u64, text: [u8]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let .Some(e) = names_in(text) else { return "" }
+    let out = ""
+    for (haskell, c) in e.names {
+        let n = p.value(i, c)?
+        let name = if haskell is .Some(h) { h.clone() } else {
+            let made: Vec<u8> = []
+            push_haskell_name(mut made, std.bytes.of_str(c))
+            std.text.from_utf8_lossy(made)
+        }
+        out.push("$name :: ${one_line(e.type_)}\n$name = ${one_line(e.constructor)} ${if n.below { "(${n.shown()})" } else { n.shown() }}\n")
+    }
+    out
+}
+
+/// Words with one space between them.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for w in std.text.split_whitespace(text) {
+        if out != "" { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+
+priv fn Probe.type_(mut p: Probe, i: u64, t: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    p.log("${std.text.from_utf8_lossy(p.pieces[i].at.name)}:${p.pieces[i].at.line} computing type of $t")
+    p.depth += 1
+    let whole = p.asks(i, "checking if type $t is an integer", "($t)(int)($t)1.4 == ($t)1.4", "integer", "pointer or floating")?
+    let out = if whole {
+        let signed = p.asks(i, "checking if type $t is signed", "($t)(-1) < ($t)0", "signed", "unsigned")?
+        let size = p.value(i, "sizeof($t)")?
+        "${if signed { "Int" } else { "Word" }}${size.size * 8}"
+    } else {
+        p.log("checking if type $t is a pointer")
+        p.depth += 1
+        let pointer = p.compiles(p.around(i, "void *_hsc2hs_test($t val) {\n  return val;\n}\n"))?
+        p.log("result: ${if pointer { "pointer" } else { "floating" }}")
+        p.depth -= 1
+        if pointer { "CUIntPtr" }
+        else if p.asks(i, "checking if sizeof($t) > sizeof(double)", "sizeof($t) > sizeof(double)", "True", "False")? { "LDouble" }
+        else if p.asks(i, "checking if sizeof($t) == sizeof(double)", "sizeof($t) == sizeof(double)", "True", "False")? { "Double" }
+        else { "Float" }
+    }
+    p.log("result: $out")
+    p.depth -= 1
+    out
+}
+
+// ---- Values ----
+
+/// A whole number from -2^63 to 2^64-1.
+@derive(Copy)
+priv struct Whole { below: bool, size: u64 }
+
+priv fn Whole.shown(w: Whole) -> str { if w.below { "-${w.size}" } else { "${w.size}" } }
+
+/// The number as C can read it: the smallest one has no other way to be written.
+priv fn Whole.in_c(w: Whole, signed: bool) -> str { if w.below { "(${Whole { below: w.size > 1, size: w.size - 1 }.shown()}-1)" } else if signed { "${w.size}" } else { "${w.size}u" } }
+
+/// Finds the value of the C expression `value`, for the directive `i`.
+priv fn Probe.value(mut p: Probe, i: u64, value: str) -> Whole needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    p.log("${std.text.from_utf8_lossy(p.pieces[i].at.name)}:${p.pieces[i].at.line} computing $value")
+    p.depth += 1
+    let n = if p.config.via_asm { p.value_in_assembly(i, value)? } else { p.value_by_search(i, value)? }
+    p.log("result: ${n.shown()}")
+    p.depth -= 1
+    n
+}
+
+priv fn Probe.value_by_search(mut p: Probe, i: u64, value: str) -> Whole needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let positive = p.compare(i, value, true, true, Whole { below: false, size: 0 })?
+    let wide = if positive { "unsigned long long" } else { "long long" }
+    if !p.asks(i, "checking if $value is an integer", "($wide)($value) == ($value)", "integer", "floating")? { fail wrong_at(p.pieces[i].at, "$value is not an integer") }
+    // `low` and `high` are the sizes of the smallest and the largest number that is still possible.
+    let low: u64 = 0
+    let high: u64 = 0
+    let at: u64 = if positive { 0 } else { 1 }
+    loop {
+        if p.compare(i, value, !positive, !positive, Whole { below: !positive, size: at })? { break }
+        if positive {
+            low = at + 1
+            at = at * 2 + 1
+        } else {
+            high = at
+            at *= 2
+        }
+    }
+    if positive { high = at } else {
+        low = at
+        high += 1
+    }
+    while low != high {
+        let middle = if positive { low + (high - low + 1) / 2 } else { low - (low - high + 1) / 2 }
+        let above = p.compare(i, value, true, !positive, Whole { below: !positive, size: middle })?
+        if above { low = middle } else { high = if positive { middle - 1 } else { middle + 1 } }
+    }
+    Whole { below: !positive, size: low }
+}
+
+/// Whether the value is at least, or at most, `n`.
+priv fn Probe.compare(mut p: Probe, i: u64, value: str, least: bool, signed: bool, n: Whole) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let shown = "${if least { "`GreaterOrEqual`" } else { "`LessOrEqual`" }} ${if signed { "Signed" } else { "Unsigned" }} ${if n.below { "(${n.shown()})" } else { n.shown() }}"
+    p.asks(i, "checking $value $shown", "($value) ${if least { ">=" } else { "<=" }}${n.in_c(signed)}", "True", "False")?
+}
+
+/// Whether a constant condition holds. `yes` and `no` are for the log.
+priv fn Probe.asks(mut p: Probe, i: u64, doing: str, condition: str, yes: str, no: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    p.log(doing)
+    p.depth += 1
+    let good = p.compiles(p.around(i, "int _hsc2hs_test() {\n  static int test_array[1 - 2 * !($condition)];\n  return test_array[0];\n}\n"))?
+    p.log("result: ${if good { yes } else { no }}")
+    p.depth -= 1
+    good
+}
+
+/// Whether the `#if`, `#elif` or `#else` with the number `i` holds.
+priv fn Probe.holds(mut p: Probe, i: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let at = p.pieces[i].at.clone()
+    p.log("${std.text.from_utf8_lossy(at.name)}:${at.line} checking #${std.text.from_utf8_lossy(p.pieces[i].key)} ${std.text.from_utf8_lossy(p.pieces[i].text)}")
+    p.depth += 1
+    let holds = !p.compiles(p.around(i, "#error T\n"))?
+    p.log("result: ${if holds { "True" } else { "False" }}")
+    p.depth -= 1
+    holds
+}
+
+/// What the module includes and defines, with `middle` after the piece with the number `i`.
+priv fn Probe.around(p: Probe, i: u64, middle: str) -> Vec<u8> {
+    let out = p.start()
+    for k in 0..p.pieces.len() {
+        push_head_piece(mut out, p.pieces[k])
+        if k == i { out.push_str(middle) }
+    }
+    out
+}
+
+priv fn Probe.start(p: Probe) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if p.config.template == "" { out.push_str(TEMPLATE) } else { out.push_str("#include \"${p.config.template}\"\n") }
+    push_flags(mut out, p.config.flags)
+    out
+}
+
+/// Compiles a program that has mistakes only where the `.hsc` file has some. Later a program that can't be compiled is an answer.
+priv fn Probe.check_all(mut p: Probe) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let out = p.start()
+    for k in 0..p.pieces.len() {
+        let piece = p.pieces[k]
+        let value = std.text.from_utf8_lossy(piece.text)
+        let place: Vec<u8> = []
+        push_place(mut place, piece.at)
+        let line = std.text.from_utf8_lossy(place)
+        if piece.is_one_of(["const", "offset", "size", "alignment", "peek", "poke", "ptr"]) {
+            let v = asked(std.text.from_utf8_lossy(piece.key), value)
+            out.push_str(if p.config.via_asm { "${checked_in_assembly(line, "$k", v)}\n" } else { "void _hsc2hs_test$k()\n{\n${checked(line, v)}}\n" })
+        } else if piece.is("type") {
+            out.push_str("void _hsc2hs_test$k()\n{\n$line    (void)($value)1;\n}\n")
+        } else if piece.is("enum") {
+            let .Some(e) = names_in(piece.text) else { continue }
+            if p.config.via_asm {
+                for (haskell, c) in e.names { out.push_str(checked_in_assembly(line, "${if haskell is .Some(h) { trimmed_name(h) } else { "noKey" }}$k", c)) }
+            } else {
+                out.push_str("void _hsc2hs_test$k()\n{\n")
+                for (_, c) in e.names { out.push_str(checked(line, c)) }
+                out.push_str("}\n")
+            }
+        } else { push_head_piece(mut out, piece) }
+    }
+    p.log("checking for compilation errors")
+    p.depth += 1
+    let args: Vec<str> = if p.config.via_asm { ["-S"] } else { [] }
+    if !p.compile(out, args, ".o", false)?.0 { fail stop("compilation failed\n") }
+    p.depth -= 1
+    p.log("compilation is error-free")
+}
+
+priv fn checked(line: str, value: str) -> str { "$line    {\n        static int test_array[($value) > 0 ? 2 : 1];\n        (void)test_array;\n    }\n" }
+
+priv fn checked_in_assembly(line: str, name: str, value: str) -> str { "$line\nextern long long _hsc2hs_test_$name;\nlong long _hsc2hs_test_$name = ($value);\n" }
+
+priv fn trimmed_name(name: str) -> str {
+    let a: u64 = 0
+    let b = name.len()
+    while a < b && (name.byte(a) == ' ' || name.byte(a) == '\t') { a += 1 }
+    while b > a && (name.byte(b - 1) == ' ' || name.byte(b - 1) == '\t') { b -= 1 }
+    name[a..b].clone()
+}
+
+// ---- The compiler ----
+
+/// Says what is being done, if that is wanted.
+priv fn Probe.log(p: Probe, text: str) needs { std.sys.Stdio } {
+    if p.config.verbose { std.sys.Stdio.write_out("${std.text.repeat("    ", p.depth)}$text\n") catch { _ => () } }
+}
+
+priv fn Probe.compiles(mut p: Probe, program: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } { p.compile(program, [], ".o", true)?.0 }
+
+/// Whether the compiler takes `program`, and the file it makes if that ends in `.s`. If `quiet`, what it says goes to a file that isn't
+/// looked at.
+priv fn Probe.compile(mut p: Probe, program: Vec<u8>, before: Vec<str>, ending: str, quiet: bool) -> (bool, Vec<u8>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let base = "${p.to.dir}${p.to.base}_hsc_test${p.count}"
+    p.count += 1
+    let files = ["$base.c", "$base$ending", "$base.txt"].to_vec()
+    write(files[0], "withBinaryFile", program)?
+    let c = std.sys.command(p.config.compiler)
+    c.args = before.clone()
+    c.args.append_cloned(["-c", files[0].clone(), "-o", files[1].clone()].to_vec())
+    for f in p.config.flags { if f is .Compile { text } { c.args.push(std.text.from_utf8_lossy(text)) } }
+    let words: Vec<str> = [fhc.cabal.shell_word(c.program)]
+    for a in c.args { words.push(fhc.cabal.shell_word(a)) }
+    p.log("executing: ${std.text.join(words, " ")}")
+    c.stdout = if quiet { .File { path: files[2].clone(), append: false } } else { .Inherit }
+    c.stderr = if quiet { .MergeStdout } else { .Inherit }
+    let ended = try std.sys.Process.run_status(c)
+    let made = if ending == ".s" { std.sys.Fs.read(files[1]) catch { _ => [] } } else { [] }
+    if !p.config.keep { for f in files { std.sys.Fs.remove(f) catch { _ => () } } }
+    match move ended {
+        .Ok(o) => (o.status is .Code { code: 0 }, made),
+        .Err(e) => fail Ended { raised: true, text: fhc.haskell.io_message(std.bytes.of_str(p.config.compiler), "runProcess: posix_spawnp", e.kind) },
+    }
+}
+
+// ---- Assembly code ----
+
+/// What follows a label.
+priv enum Datum {
+    Short { value: u32 }
+    Long { value: u64 }
+    /// The value of another label
+    Same { name: str }
+    Letters { text: str }
+}
+
+const WANTED: str = "___hsc2hs_int_test"
+const ORDER: str = "___hsc2hs_BOM___"
+const SIGN: str = "___hsc2hs_sign___"
+
+priv fn Probe.value_in_assembly(mut p: Probe, i: u64, value: str) -> Whole needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Ended } {
+    let middle = ""
+    for (name, what) in [(ORDER, "0x100000000"), ("$WANTED$SIGN", "($value) < 0"), (WANTED, "($value)")] { middle.push("extern unsigned long long $name;\nunsigned long long $name = $what;\n") }
+    let (_, code) = p.compile(p.around(i, middle), ["-S"], ".s", true)?
+    let known = data_in(code)?
+    let .Some(n) = word_of(known, WANTED)? else { fail called_error("Failed to extract integer", "CrossCodegen", "629:27") }
+    // Some processors have the upper half of a number first.
+    let swapped = word_of(known, ORDER)? == .Some(1u64)
+    let turned = if swapped { n << 32 | n >> 32 } else { n }
+    let sign = word_of(known, "$WANTED$SIGN")? ?? 0
+    if swapped { sign = sign << 32 | sign >> 32 }
+    if sign == 1 && turned >> 63 == 1 { Whole { below: true, size: 0u64.wrapping_sub(turned) } } else { Whole { below: false, size: turned } }
+}
+
+/// What Haskell's `error` prints when it is called at `place` in one of the original's modules.
+priv fn called_error(text: str, module_: str, place: str) -> Ended {
+    Ended { raised: true, text: fhc.haskell.text("$text\nCallStack (from HasCallStack):\n  error, called at utils/hsc2hs/src/$module_.hs:$place in hsc2hs-$VERSION-inplace:$module_") }
+}
+
+/// The number at a label, which may have one more `_` than in C.
+priv fn word_of(known: Map<str, Datum>, name: str) -> Option<u64> fails { Ended } {
+    for n in [name.clone(), "_$name"] {
+        let .Some(d) = known.get_view(n) else { continue }
+        if d is .Long { value } { return .Some(value) }
+        if d is .Same { name: other } {
+            let .Some(there) = known.get_view(other) else { fail called_error("failed to find reference \"$other\"", "ATTParser", "134:43") }
+            if there is .Long { value } { return .Some(value) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// What is at each label.
+priv fn data_in(code: [u8]) -> Map<str, Datum> fails { Ended } {
+    let known: Map<str, Datum> = Map.new()
+    let name = ""
+    let data: Vec<Datum> = []
+    let text = std.text.from_utf8_lossy(code)
+    for line in std.text.lines(text) {
+        if line == "" { continue }
+        if line.byte(0) == '\t' {
+            if datum_in(line) is .Some(d) { data.push(d) }
+            continue
+        }
+        if is_space(line.byte(0)) { continue }
+        let label = line.split(":")[0].clone()
+        let zeros: Option<Datum> = .None
+        if line.starts_with(".zerofill ") {
+            let rest = line[10..].clone()
+            let words = [ w.clone() for w in rest.split(",") if w != "" ]
+            if words.len() < 4 { continue }
+            label = words[2].clone()
+            if words[3] == "4" { zeros = .Some(.Short { value: 0 }) } else if words[3] == "8" { zeros = .Some(.Long { value: 0 }) } else { continue }
+        }
+        keep(mut known, name, std.mem.take(mut data))?
+        name = label
+        if zeros is .Some(d) { data.push(d) }
+    }
+    keep(mut known, name, data)?
+    known
+}
+
+/// Notes the first thing that is said about a label.
+priv fn keep(mut known: Map<str, Datum>, name: str, move data: Vec<Datum>) fails { Ended } {
+    if data.is_empty() { return }
+    if name == "" { fail called_error("Invalid instructions", "ATTParser", "120:16") }
+    let one: Datum = if data.len() == 2 && data[0] is .Short { value: high } && data[1] is .Short { value: low } { .Long { value: high.to_u64() << 32 | low.to_u64() } }
+        else if data.len() == 1 { if data[0] is .Short { value } { .Long { value: value.to_u64() } } else { data[0].clone() } }
+        else {
+            let shown: Vec<str> = []
+            for d in data {
+                shown.push(match d {
+                    .Short { value } => "Long $value",
+                    .Long { value } => "Quad $value",
+                    .Same { name: other } => "Ref \"$other\"",
+                    .Letters { text } => "Ascii $text",
+                })
+            }
+            fail called_error("Cannot combine instructions: [${std.text.join(shown, ",")}]", "ATTParser", "129:18")
+        }
+    if !known.contains(name) { known.insert(name.clone(), move one) }
+}
+
+/// The number or text that an assembly line puts into the data.
+priv fn datum_in(line: str) -> Option<Datum> {
+    let end: u64 = 1
+    while end < line.len() && !is_space(line.byte(end)) { end += 1 }
+    let what = line[1..end].clone()
+    let rest = line[end..line.len()].clone()
+    let words = [ w.clone() for w in rest.split("\t") if w != "" ]
+    if words.is_empty() { return .None }
+    if what is ".ascii" | ".asciz" | ".string" | ".stringz" | "stringz" {
+        let text = std.text.trim(words[0])
+        return .Some(.Letters { text: if what == ".ascii" || !text.ends_with("\"") { text } else { "${text[0..text.len() - 1]}\\NUL\"" } })
+    }
+    let first = std.text.split_whitespace(words[0])
+    if first.is_empty() { return .None }
+    let word = first[0].clone()
+    if what is ".space" | ".skip" { return if word == "4" { .Some(.Short { value: 0 }) } else if word == "8" { .Some(.Long { value: 0 }) } else { .None } }
+    let long = what is ".quad" | ".xword" | ".8byte" | "data8"
+    if !long && !(what is ".long" | ".word" | ".4byte") { return .None }
+    let digits = if word.starts_with("-") || word.starts_with("+") { word[1..word.len()].clone() } else { word.clone() }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        if !is_digit(digits.byte(i)) {
+            let bare = if word.starts_with("(") && word.ends_with(")") && word.len() > 1 { word[1..word.len() - 1].clone() } else { word.clone() }
+            return .Some(.Same { name: bare })
+        }
+        n = n.wrapping_mul(10).wrapping_add((digits.byte(i) - '0').to_u64())
+    }
+    if word.starts_with("-") { n = 0u64.wrapping_sub(n) }
+    .Some(if long { .Long { value: n } } else { .Short { value: (n & 0xFFFF_FFFF).to_u32() } })
+}
+
+test "numbers in assembly code" {
+    let code = "\t.data\n\t.globl\t_a\n\t.p2align\t3\n_a:\n\t.quad\t-2                              ; 0xfffffffffffffffe\n\n_b:\n\t.long\t1\n\t.long\t2\n.zerofill __DATA,__common,_c,8,3\n_d:\n\t.xword\t(_a)\n"
+    let known = data_in(std.bytes.of_str(code))?
+    assert word_of(known, "a")? == .Some(0xFFFF_FFFF_FFFF_FFFEu64) && word_of(known, "b")? == .Some(0x1_0000_0002u64)
+    assert word_of(known, "c")? == .Some(0u64) && word_of(known, "d")? == .Some(0xFFFF_FFFF_FFFF_FFFEu64) && word_of(known, "e")?.is_none()
+}
