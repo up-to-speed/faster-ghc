@@ -1,10 +1,11 @@
 """Random edits to a generated project. After each of them, a build that continues from the last one must give what a build from nothing gives.
 
-    changes.py [--seed N] [--steps N] [--modules N] [--share] [--keep DIR] [--every N] [--write DIR]
+    changes.py [--seed N] [--steps N] [--modules N] [--share | --new] [--keep DIR] [--every N] [--write DIR]
 
 The project has three packages. Its modules use each other's functions, types, classes, instances, type families, operators, patterns and splices, so a change in one of
 them reaches others in many ways, often without a change in their text. Compared are the exit status, every interface and object file, and the warnings.
-Needs what run.sh needs. --every N compares with a build from nothing only after each Nth edit. What differs is kept in DIR (default: out/changes) with the project before
+Needs what run.sh needs. --share lets the builds that continue use shared modules. --new makes a new folder for each of them, as a new worktree is one: they only have the shared modules to continue from.
+--every N compares with a build from nothing only after each Nth edit. What differs is kept in DIR (default: out/changes) with the project before
 and after the edit. --write DIR only writes the project that a seed starts with.
 """
 import argparse, bisect, copy, os, random, re, shutil, struct, subprocess, sys, tempfile, time
@@ -529,10 +530,17 @@ class Tree:
         p = subprocess.run([self.fhc, "build", "all"], cwd=self.dir, env={**self.env, **env}, capture_output=True, text=True, errors="replace")
         return p.returncode, p.stdout + "\n" + p.stderr
 
-    def build(self):
+    def move(self, step):
+        """Goes on in an empty folder."""
+        subprocess.run([self.fhc, "clean"], cwd=self.dir, env=self.env, capture_output=True); shutil.rmtree(self.dir)
+        self.dir, self.text = os.path.join(self.tmp, f"tree{step}"), {}
+        os.makedirs(self.dir); self.env["PWD"] = self.dir
+
+    def build(self, new=False):
         code, out = self.run()
         if whole := re.search(r"^GHC compiles this project.*", out, re.M): raise SystemExit(whole[0])
         done = set(re.findall(r"\] Compiling (\S+)", out))
+        if new: self.said = {}
         new = warnings(out)
         gone = {f for f in self.said if f not in self.text}
         self.said = {f: w for f, w in self.said.items() if f not in gone and module_of(f) not in done and f not in new} | new
@@ -624,7 +632,7 @@ def differences(left, fresh):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--seed", type=int, default=1); p.add_argument("--steps", type=int, default=50); p.add_argument("--modules", type=int, default=24); p.add_argument("--every", type=int, default=1)
-    p.add_argument("--share", action="store_true"); p.add_argument("--keep", default=os.path.join(ROOT, "out/changes")); p.add_argument("--plant", action="store_true", help="damages a file after the last build, to see that the test notices")
+    p.add_argument("--share", action="store_true"); p.add_argument("--new", action="store_true"); p.add_argument("--keep", default=os.path.join(ROOT, "out/changes")); p.add_argument("--plant", action="store_true", help="damages a file after the last build, to see that the test notices")
     p.add_argument("--write", metavar="DIR", help="only writes the first project")
     a = p.parse_args()
     rnd = random.Random(a.seed)
@@ -635,10 +643,10 @@ def main():
     # A copy of its own, so that work on fhc can go on meanwhile
     place = tempfile.mkdtemp(); shutil.copytree(os.path.join(ROOT, "helper"), os.path.join(place, "helper"))
     fhc = shutil.copy(os.environ.get("FHC_PROGRAM", os.path.join(ROOT, "out/fhc")), place)
-    tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share), 0, 0, 0, 0, 0, time.time()
+    tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share or a.new), 0, 0, 0, 0, 0, time.time()
     try:
         for step in range(a.steps + 1):
-            before, old = copy.deepcopy(project), dict(tree.text)
+            old = dict(tree.text)
             did, touch = [], []
             if step:
                 want = rnd.choice([1, 1, 1, 2, 3])
@@ -646,11 +654,13 @@ def main():
                     if e := project.edit(): did.append(e)
                 if rnd.random() < 0.9: project.repair()
                 if "touch" in did: touch = [rnd.choice([f for f in tree.text if f.endswith(".hs")])]
+            if a.new and step: tree.move(step)
             tree.write(project.all_files(), touch)
-            code, out, done = tree.build()
+            code, out, done = tree.build(a.new)
             if a.plant and step == a.steps:
                 stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle/fhc/exact")) if f.endswith("M0.dyn_hi"))[0]
                 with open(os.path.join(tree.dir, "dist-newstyle/fhc/exact", stale), "r+b") as o: o.seek(-1, 2); last = o.read(1); o.seek(-1, 2); o.write(bytes([last[0] ^ 1]))
+            if os.environ.get("SAY"): print(f"step {step}: {'; '.join(did)}: status {code}, compiled {len(done)}" + ("" if code == 0 else "\n" + "\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:2])), flush=True)
             compiled += len(done); skipped += sum(not m.gone for m in project.mods) + 2 - len(done)
             if step == 0 or step % a.every == 0 or step == a.steps:
                 code2, out2 = tree.afresh()
@@ -685,10 +695,13 @@ def main():
                     # Go on from what is right, so that one mistake isn't reported at every step.
                     shutil.rmtree(os.path.join(tree.dir, "dist-newstyle"), ignore_errors=True); os.rename(os.path.join(tree.tmp, "fresh"), os.path.join(tree.dir, "dist-newstyle"))
                     tree.said = warnings(out2)
+                    if a.new: shutil.rmtree(os.path.join(tree.env["FHC_CACHE"], "modules"), ignore_errors=True)
             if code != 0:
                 if step == 0: print("\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:6])); print("the first build fails"); return 2
-                if rnd.random() < 0.5: project = before; project.rnd = rnd
+                if broken or rnd.random() < 0.5: project, broken = copy.deepcopy(good), False; project.rnd = rnd
+                else: broken = True
                 project.mend()
+            else: good, broken = copy.deepcopy(project), False
     finally:
         tree.close(); shutil.rmtree(place, ignore_errors=True)
     print(f"seed {a.seed}: {a.steps} edits, {failed} with errors on both sides; {bad} wrong; {compiled} modules compiled, {skipped} left alone; {files} files compared; {time.time() - start:.0f} s")
