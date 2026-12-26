@@ -137,12 +137,16 @@ def digest(path):
 def ghc_answer(test, m, words):
     """GHC's files for a module: the start of their names, or its message."""
     inputs = [digest(p) for n in m.imports for p in (n.iface, n.object)]
+    own_boot = next((n.iface for n in test.modules if n.name == m.name and n.boot and not m.boot), None)
+    if own_boot: inputs.append(digest(own_boot))
     key = hashlib.sha256(repr((GHC, words, test.dir, m.file, digest(m.file), inputs)).encode()).hexdigest()[:32]
     at = '%s/ghc/%s' % (OUT, key)
     if os.path.exists(at + '.bad'): return None, open(at + '.bad').read()
     if not os.path.exists(at + '.dyn_hi'):
         tmp = m.iface.replace('.dyn_hi', '.ghc')
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
+        # GHC looks for the interface of the module's hs-boot file beside the one that it writes, and goes on without if there is none.
+        if own_boot: shutil.copy(own_boot, tmp + '.dyn_hi-boot')
         r = quiet([GHC, '-c', '-v0', '-w', '@%s/words' % test.out, os.path.basename(m.file) if os.path.dirname(m.file) == test.dir else os.path.relpath(m.file, test.dir), '-o', tmp + '.dyn_o', '-ohi', tmp + '.dyn_hi'], cwd=test.dir, env=dict(os.environ, HOME=OUT, TMPDIR=OUT + '/tmp'))
         if r.returncode:
             open(at + '.bad', 'w').write(r.stderr or r.stdout or 'no message')
