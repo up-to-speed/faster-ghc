@@ -1,0 +1,698 @@
+"""Random edits to a generated project. After each of them, a build that continues from the last one must give what a build from nothing gives.
+
+    changes.py [--seed N] [--steps N] [--modules N] [--share] [--keep DIR] [--every N] [--write DIR]
+
+The project has three packages. Its modules use each other's functions, types, classes, instances, type families, operators, patterns and splices, so a change in one of
+them reaches others in many ways, often without a change in their text. Compared are the exit status, every interface and object file, and the warnings.
+Needs what run.sh needs. --every N compares with a build from nothing only after each Nth edit. What differs is kept in DIR (default: out/changes) with the project before
+and after the edit. --write DIR only writes the project that a seed starts with.
+"""
+import argparse, bisect, copy, os, random, re, shutil, struct, subprocess, sys, tempfile, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+PACKAGES = ["low", "mid", "top"]
+BASE = '''{-# LANGUAGE TemplateHaskell #-}
+module Low.Base where
+import Language.Haskell.TH
+import Language.Haskell.TH.Syntax (addDependentFile)
+
+class Conv a where conv :: a -> Int
+instance Conv Int where conv = id
+instance Conv Integer where conv = fromIntegral
+instance Conv Bool where conv b = if b then 1 else 2
+instance Conv a => Conv [a] where conv = sum . map conv
+instance Conv a => Conv (Maybe a) where conv = maybe 7 conv
+instance (Conv a, Conv b) => Conv (a, b) where conv (a, b) = conv a * 3 + conv b
+
+number :: Int -> Q Exp
+number = litE . integerL . fromIntegral
+
+-- | How long the description of a declaration is
+sizeOf :: Name -> Q Exp
+sizeOf n = reify n >>= number . length . show
+
+-- | Whether a type is an instance of a class
+hasInst :: Name -> Name -> Q Exp
+hasInst c t = isInstance c [ConT t] >>= \\b -> number (if b then 1 else 0)
+
+-- | An instance made from the declaration of a type, as a value's constructor and the number of its fields
+makeConv :: Name -> Q [Dec]
+makeConv t = do
+  cs <- constructors <$> reify t
+  pure [InstanceD Nothing [] (AppT (ConT ''Conv) (ConT t)) [FunD 'conv [Clause [RecP c []] (NormalB (LitE (IntegerL (k + 10 * fromIntegral n)))) [] | ((c, n), k) <- zip cs [1 ..]]]]
+
+-- | A type with as many constructors as another one, and a function to it
+makeTwin :: String -> Name -> Q [Dec]
+makeTwin new t = do
+  cs <- constructors <$> reify t
+  x <- newName "x"
+  let twin c = mkName (new ++ nameBase c)
+  pure [ DataD [] (mkName new) [] Nothing [NormalC (twin c) [] | (c, _) <- cs] [DerivClause Nothing [ConT ''Show]]
+       , SigD (mkName ("to" ++ new)) (AppT (AppT ArrowT (ConT t)) (ConT (mkName new)))
+       , FunD (mkName ("to" ++ new)) [Clause [VarP x] (NormalB (CaseE (VarE x) [Match (RecP c []) (NormalB (ConE (twin c))) [] | (c, _) <- cs])) []] ]
+
+constructors :: Info -> [(Name, Int)]
+constructors i = case i of
+  TyConI (DataD _ _ _ _ cs _) -> map one cs
+  TyConI (NewtypeD _ _ _ _ c _) -> [one c]
+  _ -> []
+  where one c = case c of { NormalC n fs -> (n, length fs); RecC n fs -> (n, length fs); _ -> error "another kind of constructor" }
+
+fileLen :: FilePath -> Q Exp
+fileLen p = addDependentFile p >> runIO (readFile p) >>= number . length
+'''
+# Types that `conv` takes, with a value for the number x
+TYPES = {"Int": "x", "Integer": "fromIntegral x", "Bool": "(x > 2)", "[Int]": "[x, 2]", "Maybe Int": "Just x", "(Int, Bool)": "(x, x > 3)"}
+SYMBOLS = "!#%&*+/<>?^|~"
+
+
+def fixity(r):
+    """Operators of one precedence get one associativity: an expression may hold any two of them."""
+    level = r.randint(4, 8)
+    return ("infixl", "infixr")[level % 2], level
+
+
+class Ent:
+    def __init__(self, id, kind, name, mod, **a): self.id, self.kind, self.name, self.mod, self.dead, self.a = id, kind, name, mod, False, a
+
+
+class Module:
+    def __init__(self, name, pkg):
+        self.name, self.pkg, self.imports, self.hides, self.passes, self.hidden = name, pkg, {}, {}, set(), set()
+        self.ents, self.listed, self.comments, self.th, self.bad, self.gone, self.warned = [], False, 0, False, None, False, None
+
+
+class Project:
+    """What the project is made of. Everything random comes from `rnd`."""
+
+    def __init__(self, rnd, count):
+        self.rnd, self.mods, self.ents, self.next = rnd, [], {}, 1
+        self.headers, self.files, self.options = {1: 3, 2: 5}, {1: "one", 2: "two words"}, {p: [] for p in PACKAGES}
+        for _ in range(count): self.new_module()
+
+    # -- What there is
+
+    def alive(self, kind=None, mod=None): return [e for e in self.ents.values() if not e.dead and (kind is None or e.kind == kind) and (mod is None or e.mod == mod)]
+    def explicit(self, i): m = self.mods[i]; return m.listed or bool(m.passes) or bool(m.hidden)
+    def exported(self, e): return not e.dead and not self.mods[e.mod].gone and (not self.explicit(e.mod) or e.id not in self.mods[e.mod].hidden)
+    def shows(self, j, e): return e.mod == j and self.exported(e) or any(self.shows(k, e) for k in self.mods[j].passes)
+
+    def provider(self, i, e):
+        """The import through which module i has e; i itself for its own."""
+        if e.mod == i: return i
+        for j in sorted(self.mods[i].imports):
+            if not self.mods[j].gone and self.shows(j, e) and not (self.mods[i].imports[j] == "hide" and e.id in self.mods[i].hides.get(j, ())): return j
+        return None
+
+    def sees(self, i, e): return not e.dead and self.provider(i, e) is not None
+
+    def has_field(self, e):
+        """Whether the first constructor is a record whose first field `conv` takes."""
+        return e.a["record"] and bool(e.a["cons"][0][1]) and isinstance(e.a["cons"][0][1][0][0], str)
+
+    def below(self, i):
+        out, todo = set(), [i]
+        while todo:
+            for j in self.mods[todo.pop()].imports:
+                if j not in out and not self.mods[j].gone: out.add(j); todo.append(j)
+        return out | {i}
+
+    def pick(self, i, kind, ok=lambda e: True):
+        found = [e for e in self.alive(kind) if self.sees(i, e) and ok(e)]
+        return self.rnd.choice(found) if found else None
+
+    def instance(self, i, c, t):
+        near = self.below(i)
+        return next((e for e in self.alive("inst") if e.a["cls"] == c and e.a["typ"] == t and e.mod in near), None)
+
+    # -- New things
+
+    def new_module(self):
+        r, i = self.rnd, len(self.mods)
+        pkg = min(2, i * 3 // 14) if i < 14 else r.choice([0, 1, 2])
+        m = Module(f"{PACKAGES[pkg].capitalize()}.M{i}", pkg)
+        self.mods.append(m)
+        under = [j for j in range(i) if self.mods[j].pkg <= pkg and not self.mods[j].gone]
+        for j in r.sample(under, min(len(under), r.choice([1, 2, 2, 3, 4]))): m.imports[j] = r.choice(["open", "open", "open", "qual", "list", "hide"])
+        m.passes = {j for j, s in m.imports.items() if s == "open" and r.random() < 0.2}
+        m.listed, m.th = r.random() < 0.6, r.random() < 0.3
+        for _ in range(r.randint(2, 5)): self.new_ent(i, r.choice(["data", "newt", "syn", "cls", "inst", "over", "fam", "faminst", "op", "th", "pat", "gen", "hasty", "derived", "twin", "datafam", "assoc"]))
+        for _ in range(r.randint(2, 4)): self.new_ent(i, "fun")
+        return i
+
+    def add(self, i, kind, name, **a):
+        e = Ent(self.next, kind, name, i, **a); self.next += 1
+        self.ents[e.id] = e; self.mods[i].ents.append(e.id)
+        return e
+
+    def new_ent(self, i, kind, name=None):
+        r, n = self.rnd, self.next
+        if kind == "fun": return self.add(i, "fun", name or f"f{n}", type=r.choice(["Int", "Int", "Integer"]), c=r.randint(1, 99), pragma=None, sig=r.random() < 0.9, terms=[t for t in (self.new_term(i) for _ in range(r.randint(1, 4))) if t])
+        if kind == "hasty": return self.add(i, "fun", "helper%d" % r.randint(1, 3), type="Int", c=r.randint(1, 99), pragma=None, sig=True, terms=[]) if self.free_helper(i) else None
+        if kind == "data":
+            other = self.pick(i, "data")
+            fields = lambda: [(r.choice([*TYPES, other.id if other else "Int"]), r.random() < 0.3) for _ in range(r.randint(0, 2))]
+            return self.add(i, "data", f"T{n}", cons=[("ABCDEFGH"[k], fields()) for k in range(r.randint(1, 3))], record=r.random() < 0.4, derives=["Show", "Eq"][: r.choice([1, 2])], abstract=False)
+        if kind == "newt": return self.add(i, "newt", f"N{n}", type=r.choice(["Int", "Integer"]))
+        if kind == "syn": return self.add(i, "syn", f"S{n}", type=r.choice([*TYPES]))
+        if kind == "cls": return self.add(i, "cls", f"C{n}", default=r.choice([None, 4]), extra=r.random() < 0.3, extra_default=r.random() < 0.5, show=r.random() < 0.3, c=r.randint(1, 9), minimal=False)
+        if kind == "inst":
+            c, t = self.pick(i, "cls"), self.pick(i, "data")
+            if not c or not t or any(e.a["cls"] == c.id and e.a["typ"] == t.id for e in self.alive("inst")): return None
+            return self.add(i, "inst", f"i{n}", cls=c.id, typ=t.id, c=r.choice([None, 5, 6]))
+        if kind == "over":
+            c = self.pick(i, "cls")
+            if not c or any(e.a["cls"] == c.id for e in self.alive("over")): return None
+            return self.add(i, "over", f"o{n}", cls=c.id, c=r.randint(1, 9))
+        if kind == "fam": return self.add(i, "fam", f"F{n}", closed=r.random() < 0.4, type=r.choice([*TYPES]))
+        if kind == "faminst":
+            f, t = self.pick(i, "fam", lambda e: not e.a["closed"]), self.pick(i, "data")
+            if not f or not t or any(e.a["fam"] == f.id and e.a["typ"] == t.id for e in self.alive("faminst")): return None
+            return self.add(i, "faminst", f"g{n}", fam=f.id, typ=t.id, type=r.choice([*TYPES]))
+        if kind == "op":
+            text = "".join(SYMBOLS[(n // 13 ** k) % 13] for k in (0, 1, 2)) + "+"
+            return self.add(i, "op", text, fix=fixity(r), c=r.randint(2, 9))
+        if kind == "th":
+            f = self.pick(i, "fun", lambda e: e.mod != i or True)
+            return self.add(i, "th", f"th{n}", how=r.choice(["lit", "quote"] + (["run", "refer"] if f else [])), fun=f.id if f else None, c=r.randint(1, 99))
+        if kind == "pat":
+            t = self.pick(i, "data")
+            return self.add(i, "pat", f"P{n}", typ=t.id, c=r.randint(1, 9), complete=r.random() < 0.5) if t else None
+        if kind in ("derived", "twin"):
+            # Top-level splices stand at the end, and what they ask about is in another module, as in most programs.
+            t = self.pick(i, "data", lambda e: e.mod != i)
+            if not t or kind == "derived" and any(e.a["typ"] == t.id for e in self.alive("derived")): return None
+            return self.add(i, kind, f"{'d' if kind == 'derived' else 'W'}{n}", typ=t.id)
+        if kind == "datafam": return self.add(i, "datafam", f"D{n}", cons=r.randint(1, 3), type=r.choice([*TYPES]))
+        if kind == "assoc": return self.add(i, "assoc", f"A{n}", type=r.choice([*TYPES]), default=r.random() < 0.5)
+        if kind == "gen":
+            c = self.pick(i, "cls")
+            return self.add(i, "gen", f"w{n}", cls=c.id, c=r.randint(1, 9), show=r.random() < 0.3) if c else None
+
+    def free_helper(self, i): return not any(self.ents[e].name.startswith("helper") and not self.ents[e].dead for e in self.mods[i].ents) and (self.mods[i].hidden.add(self.next) or True)
+
+    def new_term(self, i):
+        """An expression for a function in module i: what it is, and what it uses."""
+        r = self.rnd
+        for _ in range(8):
+            kind = r.choice(["call", "call", "call", "show", "match", "field", "dot", "method", "method", "mlist", "op", "op", "splice", "splice", "reify", "ask", "fam", "faminst", "syn", "synsig", "newt", "coerce", "pat", "gen",
+                             "macro", "file", "local", "boom", "helper", "derived", "derived", "twin", "datafam", "assoc", "wild"])
+            t = None
+            if kind == "call" and (f := self.pick(i, "fun", lambda e: not e.name.startswith(("helper", "y")) and e.mod != i)): t = (kind, f.id)
+            elif kind == "show" and (d := self.pick(i, "data")): t = (kind, d.id)
+            elif kind == "match" and (d := self.pick(i, "data", lambda e: not e.a["abstract"])): t = (kind, d.id, tuple(c for c, _ in d.a["cons"]))
+            elif kind in ("field", "dot", "wild") and (d := self.pick(i, "data", lambda e: not e.a["abstract"] and self.has_field(e))): t = (kind, d.id)
+            elif kind == "method" and (c := self.pick(i, "cls")) and (d := self.pick(i, "data", lambda e: self.instance(i, c.id, e.id))): t = (kind, c.id, d.id)
+            elif kind == "ask" and (c := self.pick(i, "cls", lambda e: e.mod != i)) and (d := self.pick(i, "data", lambda e: e.mod != i)): t = (kind, c.id, d.id)
+            elif kind == "mlist" and (c := self.pick(i, "cls")): t = (kind, c.id)
+            elif kind == "op" and (a := self.pick(i, "op")) and (b := self.pick(i, "op")): t = (kind, a.id, b.id)
+            elif kind == "splice" and (h := self.pick(i, "th", lambda e: e.mod != i)): t = (kind, h.id)
+            elif kind == "reify" and (d := self.pick(i, r.choice(["data", "newt", "cls", "syn"]), lambda e: e.mod != i)): t = (kind, d.id)
+            elif kind in ("fam", "faminst", "syn", "newt") and (d := self.pick(i, kind)): t = (kind, d.id)
+            elif kind in ("datafam", "assoc") and (d := self.pick(i, kind)): t = (kind, d.id)
+            elif kind == "derived" and (d := self.some("derived", lambda e: e.mod != i and e.mod in self.below(i) and self.sees(i, self.ents[e.a["typ"]]))): t = (kind, d.id)
+            elif kind == "twin" and (d := self.pick(i, "twin", lambda e: e.mod != i and self.sees(i, self.ents[e.a["typ"]]))): t = (kind, d.id)
+            elif kind == "synsig" and (d := self.pick(i, "syn")): t = (kind, d.id)
+            elif kind == "coerce" and (d := self.pick(i, "newt", lambda e: e.a["type"] == "Int")): t = (kind, d.id)
+            elif kind == "pat" and (p := self.pick(i, "pat", lambda e: self.sees(i, self.ents[e.a["typ"]]))): t = (kind, p.id)
+            elif kind == "gen" and (g := self.pick(i, "gen")) and (d := self.pick(i, "data", lambda e: self.instance(i, g.a["cls"], e.id))): t = (kind, g.id, d.id)
+            elif kind == "macro": t = (kind, r.choice([*self.headers]))
+            elif kind == "file": t = (kind, r.choice([*self.files]))
+            elif kind == "local": t = (kind, "y%d" % r.randint(1, 3))
+            elif kind == "boom": t = (kind,)
+            elif kind == "helper" and (own := [e for e in self.alive("fun", i) if e.name.startswith("helper")]): t = (kind, own[0].id)
+            if t: return t
+        return None
+
+    def valid(self, i, t):
+        """Whether a term still means something in module i."""
+        es = [self.ents[x] for x in t[1:] if isinstance(x, int)] if t[0] not in ("macro", "file") else []
+        if t[0] == "derived": return not es[0].dead and es[0].mod != i and es[0].mod in self.below(i) and self.sees(i, self.ents[es[0].a["typ"]])
+        if not all(self.sees(i, e) for e in es): return False
+        if t[0] == "match": return not (es[0].a["abstract"] and es[0].mod != i) and set(t[2]) <= {c for c, _ in es[0].a["cons"]}
+        if t[0] in ("field", "dot", "wild"): return not (es[0].a["abstract"] and es[0].mod != i) and self.has_field(es[0])
+        if t[0] == "method": return self.instance(i, t[1], t[2]) is not None
+        if t[0] == "gen": return self.instance(i, es[0].a["cls"], t[2]) is not None
+        if t[0] == "coerce": return es[0].a["type"] == "Int"
+        if t[0] in ("pat", "twin"): return self.sees(i, self.ents[es[0].a["typ"]]) and (t[0] == "pat" or es[0].mod != i)
+        # A splice sees nothing of its own module, since all of that is one group of declarations.
+        if t[0] in ("splice", "reify", "ask"): return all(e.mod != i for e in es)
+        return True
+
+    def repair(self):
+        """What a careful person does after an edit: takes out what has lost its meaning. Again and again, since one thing leads to another."""
+        while True:
+            changed = False
+            for i, m in enumerate(self.mods):
+                if m.gone: continue
+                for j in [j for j in m.imports if self.mods[j].gone]: del m.imports[j]; m.passes.discard(j); changed = True
+                for e in (self.ents[x] for x in m.ents):
+                    if e.dead: continue
+                    if e.kind == "fun":
+                        good = [t for t in e.a["terms"] if self.valid(i, t)]
+                        changed, e.a["terms"] = changed or good != e.a["terms"], good
+                        continue
+                    if e.kind == "data":
+                        for _, fields in e.a["cons"]:
+                            for k, (t, s) in enumerate(fields):
+                                if isinstance(t, int) and not self.sees(i, self.ents[t]): fields[k] = ("Int", s); changed = True
+                                elif isinstance(t, int) and "Eq" in e.a["derives"]: e.a["derives"] = ["Show"]; changed = True
+                    needs = [e.a[k] for k in ("cls", "typ", "fam", "fun") if e.a.get(k)]
+                    lost = [x for x in needs if not self.sees(i, self.ents[x])]
+                    if e.kind == "th" and lost: e.a["how"], e.a["fun"], changed = "lit", None, True
+                    elif lost or e.kind == "faminst" and self.ents[e.a["fam"]].a["closed"] or e.kind in ("derived", "twin") and self.ents[e.a["typ"]].mod == i: e.dead = changed = True
+            if not changed: return
+
+    # -- The text
+
+    def text(self, i):
+        m, used, lang, r = self.mods[i], {}, set(), []
+
+        def ref(e, name=None, item=None, op=False):
+            """How module i calls something of e, and a note for the import list."""
+            name, j = name or e.name, self.provider(i, e)
+            if j is None or j == i: return name if not op or name[0].isalpha() else name
+            used.setdefault(j, set()).add(item or name)
+            return f"Q{j}.{name}" if m.imports[j] == "qual" else name
+
+        E = self.ents.__getitem__
+        whole = lambda e: ("pattern " + e.name) if e.kind == "pat" else e.name + "(..)" if e.kind in ("data", "newt", "cls", "syn", "twin", "datafam", "assoc") and not (e.kind == "syn" or e.a.get("abstract")) else e.name if e.kind != "op" else f"({e.name})"
+        name = lambda e: ref(e, None, whole(e))
+        make = lambda e, x="x": f"{ref(e, 'mk' + e.name)} {x}"
+        method = lambda e: ref(e, "m" + e.name, whole(e))
+
+        def term(t):
+            kind = t[0]
+            if kind == "call": return f"fromIntegral ({ref(E(t[1]))} (fromIntegral x))"
+            if kind == "helper": return f"{E(t[1]).name} x"
+            if kind == "show": return f"length (show ({make(E(t[1]))}))"
+            if kind == "match":
+                e = E(t[1]); arms = " ".join(f"{ref(e, e.name + c, whole(e))} {{}} -> {k + 1};" for k, c in enumerate(t[2]))
+                return f"(case {make(e)} of {{ {arms} }})"
+            if kind == "wild": lang.add("RecordWildCards"); e = E(t[1]); c = ref(e, e.name + e.a["cons"][0][0], whole(e)); return f"(case {make(e, '0')} of {{ {c} {{..}} -> conv {'p' + e.name}{'; _ -> 3' if len(e.a['cons']) > 1 else ''} }})"
+            if kind == "derived": return f"conv ({make(E(E(t[1]).a['typ']))})"
+            if kind == "twin": e = E(t[1]); return f"length (show ({ref(e, 'to' + e.name)} ({make(E(e.a['typ']))})))"
+            if kind == "datafam": e = E(t[1]); return f"length (show ({ref(e, 'v' + e.name)} x))"
+            if kind == "assoc": e = E(t[1]); return f"conv ({ref(e, 'r' + e.name, whole(e))} x)"
+            if kind == "field": e = E(t[1]); return f"conv ({ref(e, 'p' + e.name, whole(e))} ({make(e, '0')}))"
+            if kind == "dot": lang.add("OverloadedRecordDot"); e = E(t[1]); ref(e, "p" + e.name, whole(e)); return f"conv ({make(e, '0')}).p{e.name}"
+            if kind == "method": return f"{method(E(t[1]))} ({make(E(t[2]))})"
+            if kind == "mlist": return f"{method(E(t[1]))} [x, 1]"
+            if kind == "op": a, b = E(t[1]), E(t[2]); return f"(x {ref(a, None, whole(a))} 2 {ref(b, None, whole(b))} 3)"
+            if kind == "splice": lang.add("TemplateHaskell"); return f"$({ref(E(t[1]))} 3)"
+            if kind == "reify": lang.add("TemplateHaskell"); return f"$(sizeOf ''{name(E(t[1]))})"
+            if kind == "ask": lang.add("TemplateHaskell"); return f"$(hasInst ''{name(E(t[1]))} ''{name(E(t[2]))})"
+            if kind in ("fam", "syn"): e = E(t[1]); return f"conv ({ref(e, 'v' + e.name)} x)"
+            if kind == "faminst": e = E(t[1]); return f"conv ({ref(e)} ({make(E(e.a['typ']))}))" if self.sees(i, E(e.a["typ"])) else f"length [{ref(e)}]"
+            if kind == "synsig": e = E(t[1]); return f"(let {{ z :: {name(e)}; z = {ref(e, 'v' + e.name)} x }} in conv z)"
+            if kind == "newt": e = E(t[1]); return f"conv ({ref(e, 'un' + e.name, whole(e))} ({make(e)}))"
+            if kind == "coerce": e = E(t[1]); ref(e, None, whole(e)); return f"sum (coerce [{make(e)}] :: [Int])"
+            if kind == "pat": e = E(t[1]); return f"(case {make(E(e.a['typ']))} of {{ {name(e)} v -> v + 1 }})"
+            if kind == "gen": return f"{ref(E(t[1]))} ({make(E(t[2]))})"
+            if kind == "macro": lang.add("CPP"); return f"H{t[1]}"
+            if kind == "file": lang.add("TemplateHaskell"); return f'$(fileLen "data/d{t[1]}.txt")'
+            if kind == "local": return f"(let {t[1]} = x + 1 in {t[1]} * 2)"
+            if kind == "boom": return '(if x > 1000 then error "no" else 1)'
+
+        def typ(t): return name(E(t)) if isinstance(t, int) else t
+        def value(t): return f"({make(E(t))})" if isinstance(t, int) else f"({TYPES[t]})"
+        macros = sorted({t[1] for x in m.ents if not E(x).dead and E(x).kind == "fun" for t in E(x).a["terms"] if t[0] == "macro"})
+        for e in (E(x) for x in m.ents):
+            if e.dead: continue
+            a, n, k = e.a, e.name, e.kind
+            if k == "fun":
+                if a["pragma"]: r.append(f'{{-# {a["pragma"]} {n}{" " + chr(34) + "old " + str(a["c"] % 5) + chr(34) if a["pragma"] == "DEPRECATED" else ""} #-}}')
+                if a["sig"]: r.append(f"{n} :: {a['type']} -> {a['type']}")
+                r.append(f"{n} x0 = fromIntegral (let {{ x :: Int; x = fromIntegral x0 }} in {' + '.join([str(a['c']), 'x'] + [term(t) for t in a['terms']])} :: Int)")
+            elif k == "data":
+                cons = []
+                for q, (c, fields) in enumerate(a["cons"]):
+                    ts = [("!" if s else "") + (typ(t) if isinstance(t, str) and " " not in t or isinstance(t, int) else f"({t})") for t, s in fields]
+                    cons.append(f"{n}{c} {{ p{n} :: {ts[0]}{''.join(f', p{n}{w} :: {x}' for w, x in enumerate(ts[1:]))} }}" if a["record"] and q == 0 and ts else " ".join([n + c] + ts))
+                r.append(f"data {n} = {' | '.join(cons)} deriving ({', '.join(a['derives'])})")
+                r.append(f"mk{n} :: Int -> {n}")
+                arms = [f"{q if q + 1 < len(cons) else '_'} -> {' '.join([n + c] + [value(t) for t, _ in fields])}" for q, (c, fields) in enumerate(a["cons"])]
+                r.append(f"mk{n} x = case x `mod` {len(cons) + 1} of {{ {'; '.join(arms)} }}")
+            elif k == "newt": r += [f"newtype {n} = {n} {{ un{n} :: {a['type']} }} deriving (Show)", f"mk{n} :: Int -> {n}", f"mk{n} x = {n} (fromIntegral x)"]
+            elif k == "syn": r += [f"type {n} = {a['type']}", f"v{n} :: Int -> {n}", f"v{n} x = {TYPES[a['type']]}"]
+            elif k == "cls":
+                r.append(f"class {'Show a => ' if a['show'] else ''}{n} a where")
+                r.append(f"  m{n} :: a -> Int")
+                if a["default"] is not None: r.append(f"  m{n} _ = {a['default']}")
+                if a["extra"]: r.append(f"  e{n} :: a -> Int")
+                if a["extra"] and a["extra_default"]: r.append(f"  e{n} v = m{n} v + 1")
+                if a["minimal"]: r.append(f"  {{-# MINIMAL m{n} #-}}")
+                r += [f"instance {n} Int where", f"  m{n} v = v + {a['c']}", f"instance {{-# OVERLAPPABLE #-}} {n} a => {n} [a] where", f"  m{n} = sum . map m{n}"]
+            elif k == "inst":
+                c = E(a["cls"]); r.append(f"instance {name(c)} {name(E(a['typ']))}{' where' if a['c'] is not None else ''}")
+                if a["c"] is not None: r.append(f"  m{c.name} _ = {a['c']}")
+            elif k == "over": c = E(a["cls"]); r += [f"instance {{-# OVERLAPPING #-}} {name(c)} [Int] where", f"  m{c.name} v = length v * {a['c']}"]
+            elif k == "fam":
+                if a["closed"]: r.append(f"type family {n} a where {{ {n} Int = {a['type']}; {n} a = Int }}")
+                else: r += [f"type family {n} a", f"type instance {n} Int = {a['type']}"]
+                r += [f"v{n} :: Int -> {n} Int", f"v{n} x = {TYPES[a['type']]}"]
+            elif k == "faminst":
+                f, t = name(E(a["fam"])), name(E(a["typ"]))
+                r += [f"type instance {f} {t} = {a['type']}", f"{n} :: {t} -> {f} {t}", f"{n} v = let x = length (show v) in {TYPES[a['type']]}"]
+            elif k == "datafam":
+                content = a["type"]
+                r += [f"data family {n} a", f"data instance {n} Int = {' | '.join(f'{n}{chr(65 + q)} ({content})' for q in range(a['cons']))} deriving (Show)", f"v{n} :: Int -> {n} Int"]
+                r.append(f"v{n} x = case x `mod` {a['cons'] + 1} of {{ " + "; ".join(f"{q if q + 1 < a['cons'] else '_'} -> {n}{chr(65 + q)} ({TYPES[a['type']]})" for q in range(a["cons"])) + " }")
+            elif k == "assoc":
+                r += [f"class {n} a where", f"  type R{n} a"] + ([f"  type R{n} a = {a['type']}"] if a["default"] else []) + [f"  r{n} :: a -> R{n} a"]
+                r += [f"instance {n} Int where"] + ([] if a["default"] else [f"  type R{n} Int = {a['type']}"]) + [f"  r{n} x = {TYPES[a['type']]}"]
+            elif k == "op": r += [f"{a['fix'][0]} {a['fix'][1]} {n}", f"({n}) :: Int -> Int -> Int", f"a {n} b = a * {a['c']} + b"]
+            elif k == "th":
+                lang.add("TemplateHaskell"); f = E(a["fun"]) if a["fun"] else None
+                call = f"fromIntegral ({ref(f)} (fromIntegral n))" if f and a["how"] in ("run", "refer") else ""
+                r += [f"{n} :: Int -> Q Exp", f"{n} n = " + {"lit": f"number (n + {a['c']})", "quote": f"[| n + {a['c']} :: Int |]", "run": f"number ({call} + {a['c']})", "refer": f"[| {call} + {a['c']} :: Int |]"}[a["how"]]]
+            elif k == "pat":
+                t = E(a["typ"]); tn = name(t)
+                if a["complete"]: r.append(f"{{-# COMPLETE {n} #-}}")
+                r += [f"pattern {n} :: Int -> {tn}", f"pattern {n} v <- (o{n} -> v) where {n} v = {make(t, 'v')}", f"o{n} :: {tn} -> Int", f"o{n} v = length (show v) + {a['c']}"]
+            elif k == "gen": c = E(a["cls"]); r += [f"{n} :: ({name(c)} a{', Show a' if a['show'] else ''}) => a -> Int", f"{n} v = {method(c)} v + {a['c']}"]
+        for e in (E(x) for x in m.ents if not E(x).dead and E(x).kind in ("derived", "twin")):
+            lang.add("TemplateHaskell"); t = name(E(e.a["typ"])); r.append(f"makeConv ''{t}" if e.kind == "derived" else f"makeTwin \"{e.name}\" ''{t}")
+        if m.bad == "type": r += ["wrong :: Int", "wrong = 'x'"]
+        if m.bad == "scope": r += ["wrong :: Int", "wrong = notThere"]
+        if m.bad == "parse": r += ["wrong :: Int", "wrong = (1"]
+        extra = lambda e: {"data": ["mk"], "newt": ["mk"], "syn": ["v"], "fam": ["v"], "datafam": ["v"], "twin": ["to"]}.get(e.kind, [])
+        shown = [whole(e) for e in (E(x) for x in m.ents) if not e.dead and e.id not in m.hidden and e.kind not in ("inst", "over", "derived")]
+        shown += [p + e.name for e in (E(x) for x in m.ents) if not e.dead and e.id not in m.hidden for p in extra(e)]
+        shown += [f"module {self.mods[j].name}" for j in sorted(m.passes)]
+        where = f" ({', '.join(shown)})" if self.explicit(i) else ""
+        head = [f"-- comment {c}" for c in range(m.comments)]
+        lang |= {"TemplateHaskell"} if m.th else set()
+        head += [f"{{-# LANGUAGE {x} #-}}" for x in sorted(lang)]
+        head.append(f"module {m.name}{f' {{-# DEPRECATED {chr(34)}{m.warned}{chr(34)} #-}}' if m.warned else ''}{where} where")
+        head += [f'#include "h{h}.h"' for h in macros]
+        head += ["import Data.Coerce (coerce)", "import Language.Haskell.TH (Q, Exp)", "import Low.Base"]
+        for j, style in sorted(m.imports.items()):
+            n = self.mods[j].name
+            if style == "open": head.append(f"import {n}")
+            elif style == "qual": head.append(f"import qualified {n} as Q{j}")
+            elif style == "list": head.append(f"import {n} ({', '.join(sorted(used.get(j, ())))})")
+            else: head.append(f"import {n} hiding ({', '.join(E(x).name if E(x).name[0].isalpha() else f'({E(x).name})' for x in sorted(m.hides.get(j, ())))})")
+        return "\n".join(head + [""] + r) + "\n"
+
+    def all_files(self):
+        out = {"cabal.project": "packages: low mid top\n", "low/src/Low/Base.hs": BASE}
+        for q, p in enumerate(PACKAGES):
+            own = [m.name for m in self.mods if m.pkg == q and not m.gone]
+            out[f"{p}/{p}.cabal"] = "\n".join([
+                "cabal-version: 3.0", f"name: {p}", "version: 1.0", "build-type: Simple", "extra-source-files: data/*.txt include/*.h", "library", "  default-language: GHC2021", "  hs-source-dirs: src",
+                "  default-extensions: TypeFamilies PatternSynonyms ViewPatterns UndecidableInstances", "  include-dirs: include", "  ghc-options: " + " ".join(["-Wall"] + self.options[p]),
+                "  build-depends: " + ", ".join(["base", "template-haskell"] + PACKAGES[:q]), "  exposed-modules: " + " ".join((["Low.Base"] if q == 0 else []) + own)] + ([
+                    "executable show-all", "  default-language: GHC2021", "  main-is: Main.hs", "  build-depends: base, " + ", ".join(PACKAGES)] if q == 2 else [])) + "\n"
+            for h, v in self.headers.items(): out[f"{p}/include/h{h}.h"] = f"#define H{h} {v}\n"
+            for d, v in self.files.items(): out[f"{p}/data/d{d}.txt"] = v
+        for i, m in enumerate(self.mods):
+            if not m.gone: out[f"{PACKAGES[m.pkg]}/src/{m.name.replace('.', '/')}.hs"] = self.text(i)
+        funs = [e for e in self.alive("fun") if self.exported(e) and e.name[0] == "f" and e.a["sig"]]
+        mods = sorted({e.mod for e in funs})
+        out["top/Main.hs"] = "module Main (main) where\n" + "".join(f"import qualified {self.mods[j].name} as Q{j}\n" for j in mods) + "main :: IO ()\nmain = do\n" + "".join(
+            f'  putStrLn ("{e.name} " ++ show (Q{e.mod}.{e.name} 2))\n' for e in funs) + '  putStrLn "done"\n'
+        return out
+
+    # -- Edits. Each says what it did, or None if there was nothing to do.
+
+    def some(self, kind, ok=lambda e: True): found = [e for e in self.alive(kind) if not self.mods[e.mod].gone and ok(e)]; return self.rnd.choice(found) if found else None
+    def spot(self): return self.rnd.choice([i for i, m in enumerate(self.mods) if not m.gone])
+    def called(self, e): return f"{e.name} in {self.mods[e.mod].name}"
+
+    def edit(self):
+        r = self.rnd
+        kind = r.choice(["body"] * 3 + ["type", "pragma", "sig", "term", "term", "unterm", "new", "new", "new", "drop", "drop", "cons", "cons", "field", "strict", "record", "derive", "abstract", "newt", "syn", "default", "extra", "minimal", "super",
+                         "clsbody", "inst", "over", "fam", "faminst", "fix", "fix", "op", "th", "th", "header", "file", "hide", "listed", "style", "style", "import", "unimport", "pass", "module", "unmodule", "comment", "touch", "option", "clash",
+                         "shadow", "complete", "pat", "gen", "warned", "bad", "move", "move", "datafam", "assoc", "derived", "derived"])
+        if kind == "body" and (e := self.some("fun")): e.a["c"] += r.randint(1, 5); return f"body of {self.called(e)}"
+        if kind == "type" and (e := self.some("fun")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of {self.called(e)}"
+        if kind == "pragma" and (e := self.some("fun")): e.a["pragma"] = r.choice([x for x in (None, "INLINE", "NOINLINE", "DEPRECATED") if x != e.a["pragma"]]); return f"{e.a['pragma']} for {self.called(e)}"
+        if kind == "sig" and (e := self.some("fun")): e.a["sig"] = not e.a["sig"]; return f"signature of {self.called(e)}: {e.a['sig']}"
+        if kind == "term" and (e := self.some("fun")) and (t := self.new_term(e.mod)): e.a["terms"].append(t); return f"{self.called(e)} uses {t}"
+        if kind == "unterm" and (e := self.some("fun", lambda e: e.a["terms"])): t = e.a["terms"].pop(r.randrange(len(e.a["terms"]))); return f"{self.called(e)} no longer uses {t}"
+        if kind == "new" and (e := self.new_ent(self.spot(), r.choice(["fun", "fun", "fun", "data", "newt", "syn", "cls", "inst", "inst", "over", "over", "fam", "faminst", "op", "th", "pat", "gen", "derived", "derived", "twin", "datafam", "assoc"]))): return f"new {e.kind} {self.called(e)}"
+        if kind == "drop" and (e := self.some(None)): e.dead = True; return f"{e.kind} {self.called(e)} is gone"
+        if kind == "cons" and (e := self.some("data")):
+            if r.random() < 0.6 and len(e.a["cons"]) < 8: e.a["cons"].append((next(c for c in "ABCDEFGHIJ" if c not in [x for x, _ in e.a["cons"]]), [("Int", False)][: r.randint(0, 1)])); return f"a constructor more in {self.called(e)}"
+            if len(e.a["cons"]) > 1: e.a["cons"].pop(r.randrange(len(e.a["cons"]))); return f"a constructor less in {self.called(e)}"
+        if kind == "field" and (e := self.some("data", lambda e: any(f for _, f in e.a["cons"]))):
+            fields = r.choice([f for _, f in e.a["cons"] if f]); k = r.randrange(len(fields)); fields[k] = (r.choice([*TYPES]), fields[k][1]); return f"a field's type in {self.called(e)}"
+        if kind == "strict" and (e := self.some("data", lambda e: any(f for _, f in e.a["cons"]))):
+            fields = r.choice([f for _, f in e.a["cons"] if f]); k = r.randrange(len(fields)); fields[k] = (fields[k][0], not fields[k][1]); return f"a field's strictness in {self.called(e)}"
+        if kind == "record" and (e := self.some("data")): e.a["record"] = not e.a["record"]; return f"{self.called(e)} is a record: {e.a['record']}"
+        if kind == "derive" and (e := self.some("data")): e.a["derives"] = ["Show"] if len(e.a["derives"]) > 1 else ["Show", "Eq"]; return f"{self.called(e)} derives {e.a['derives']}"
+        if kind == "abstract" and (e := self.some("data", lambda e: self.explicit(e.mod))): e.a["abstract"] = not e.a["abstract"]; return f"{self.called(e)} hides its constructors: {e.a['abstract']}"
+        if kind == "newt" and (e := self.some("newt")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of the newtype {self.called(e)}"
+        if kind in ("syn", "fam", "faminst", "datafam", "assoc") and (e := self.some(kind)): e.a["type"] = r.choice([t for t in TYPES if t != e.a["type"]]); return f"{kind} {self.called(e)} is {e.a['type']}"
+        if kind == "move" and (e := self.some("fun", lambda e: not e.name.startswith(("helper", "y")))):
+            old, new = e.mod, self.spot()
+            if new != old: self.mods[old].ents.remove(e.id); self.mods[new].ents.append(e.id); e.mod = new; return f"{e.name} moves from {self.mods[old].name} to {self.mods[new].name}"
+        if kind == "derived" and (e := self.some("derived")): self.ents[e.a["typ"]].a["cons"].append((next(c for c in "ABCDEFGHIJKLMNOP" if c not in [x for x, _ in self.ents[e.a["typ"]].a["cons"]]), [])); return f"a constructor more in {self.called(self.ents[e.a['typ']])}, from which {self.mods[e.mod].name} derives an instance"
+        if kind == "default" and (e := self.some("cls")): e.a["default"] = r.choice([x for x in (None, 4, 8) if x != e.a["default"]]); return f"default method of {self.called(e)}: {e.a['default']}"
+        if kind == "extra" and (e := self.some("cls")): e.a["extra"], e.a["extra_default"] = r.choice([x for x in ((True, True), (True, False), (False, False)) if x != (e.a["extra"], e.a["extra_default"])]); return f"another method of {self.called(e)}: {e.a['extra']}, {e.a['extra_default']}"
+        if kind == "minimal" and (e := self.some("cls")): e.a["minimal"] = not e.a["minimal"]; return f"MINIMAL for {self.called(e)}: {e.a['minimal']}"
+        if kind == "super" and (e := self.some("cls")): e.a["show"] = not e.a["show"]; return f"superclass of {self.called(e)}: {e.a['show']}"
+        if kind == "clsbody" and (e := self.some("cls")): e.a["c"] += 1; return f"instance of {self.called(e)} for Int"
+        if kind == "inst" and (e := self.some("inst")): e.a["c"] = r.choice([x for x in (None, 5, 6, 7) if x != e.a["c"]]); return f"method of the instance {self.called(e)}: {e.a['c']}"
+        if kind == "over" and (e := self.some("over")): e.a["c"] += 1; return f"method of the overlapping instance {self.called(e)}"
+        if kind == "fix" and (e := self.some("op")): e.a["fix"] = fixity(r); return f"fixity of {self.called(e)}: {e.a['fix']}"
+        if kind == "op" and (e := self.some("op")): e.a["c"] += 1; return f"body of {self.called(e)}"
+        if kind == "th" and (e := self.some("th")):
+            if r.random() < 0.6: e.a["c"] += 1; return f"body of the splice {self.called(e)}"
+            f = self.pick(e.mod, "fun"); e.a["how"], e.a["fun"] = (r.choice(["run", "refer"]), f.id) if f else ("lit", None); return f"the splice {self.called(e)} is made by {e.a['how']} {f.name if f else ''}"
+        if kind == "header": h = r.choice([*self.headers]); self.headers[h] += 1; return f"header h{h}.h"
+        if kind == "file": d = r.choice([*self.files]); self.files[d] += "x"; return f"file d{d}.txt"
+        if kind == "hide" and (e := self.some(None, lambda e: self.mods[e.mod].listed)): self.mods[e.mod].hidden ^= {e.id}; return f"{self.called(e)} is exported: {e.id not in self.mods[e.mod].hidden}"
+        if kind == "listed": m = self.mods[self.spot()]; m.listed = not m.listed; return f"export list of {m.name}: {m.listed}"
+        if kind == "style":
+            i = self.spot(); m = self.mods[i]
+            if m.imports:
+                j = r.choice([*m.imports]); m.imports[j] = r.choice([s for s in ("open", "qual", "list", "hide") if s != m.imports[j]]); m.passes.discard(j)
+                m.hides[j] = {e.id for e in self.alive() if self.shows(j, e) and e.kind in ("fun", "op") and r.random() < 0.3} if m.imports[j] == "hide" else set()
+                return f"{m.name} imports {self.mods[j].name}: {m.imports[j]}"
+        if kind == "import":
+            i = self.spot(); m = self.mods[i]; more = [j for j in range(i) if self.mods[j].pkg <= m.pkg and j not in m.imports and not self.mods[j].gone]
+            if more: j = r.choice(more); m.imports[j] = "open"; return f"{m.name} imports {self.mods[j].name}, too"
+        if kind == "unimport":
+            m = self.mods[self.spot()]
+            if m.imports: j = r.choice([*m.imports]); del m.imports[j]; m.passes.discard(j); return f"{m.name} no longer imports {self.mods[j].name}"
+        if kind == "pass":
+            m = self.mods[self.spot()]; able = [j for j, s in m.imports.items() if s == "open"]
+            if able: j = r.choice(able); m.passes ^= {j}; return f"{m.name} exports {self.mods[j].name}: {j in m.passes}"
+        if kind == "module" and r.random() < 0.6: return f"new module {self.mods[self.new_module()].name}"
+        if kind == "unmodule" and r.random() < 0.4: m = self.mods[self.spot()]; m.gone = True; return f"module {m.name} is gone"
+        if kind == "comment": m = self.mods[self.spot()]; m.comments = max(0, m.comments + r.choice([1, 1, 2, -1])); return f"comments in {m.name}: {m.comments}"
+        if kind == "touch": return "touch"
+        if kind == "option" and r.random() < 0.5: p = r.choice(PACKAGES); self.options[p] = [] if self.options[p] else [r.choice(["-Wno-name-shadowing", "-Wno-unused-imports", "-Widentities", "-Wmissing-export-lists"])]; return f"options of {p}: {self.options[p]}"
+        if kind == "clash" and (e := self.some("fun", lambda e: e.name.startswith("helper"))): self.mods[e.mod].hidden ^= {e.id}; return f"{self.called(e)} is exported: {e.id not in self.mods[e.mod].hidden}"
+        if kind == "shadow":
+            i = self.spot(); n = "y%d" % r.randint(1, 3); old = [e for e in self.alive("fun", i) if e.name == n]
+            if old: old[0].dead = True; return f"{n} in {self.mods[i].name} is gone"
+            return f"new fun {self.called(self.new_ent(i, 'fun', n))}"
+        if kind == "complete" and (e := self.some("pat")): e.a["complete"] = not e.a["complete"]; return f"COMPLETE for {self.called(e)}: {e.a['complete']}"
+        if kind == "pat" and (e := self.some("pat")): e.a["c"] += 1; return f"body of the pattern {self.called(e)}"
+        if kind == "gen" and (e := self.some("gen")): e.a["show"] = not e.a["show"]; return f"context of {self.called(e)}: {e.a['show']}"
+        if kind == "warned" and r.random() < 0.4: m = self.mods[self.spot()]; m.warned = None if m.warned else "use another"; return f"{m.name} is deprecated: {bool(m.warned)}"
+        if kind == "bad" and r.random() < 0.7: m = self.mods[self.spot()]; m.bad = r.choice(["type", "scope", "parse"]); return f"an error in {m.name}: {m.bad}"
+        return None
+
+    def mend(self):
+        """Takes back what makes builds fail."""
+        for m in self.mods: m.bad = None
+        for e in self.alive("fun"):
+            if e.name.startswith("helper"): self.mods[e.mod].hidden.add(e.id)
+        self.repair()
+
+
+# -- Building
+
+class Tree:
+    """The project on disk. `build` continues from the last build; `afresh` starts from nothing in the same place."""
+
+    def __init__(self, fhc, share):
+        self.fhc, self.tmp = fhc, os.path.realpath(tempfile.mkdtemp())
+        self.dir, self.said = os.path.join(self.tmp, "project"), {}
+        os.makedirs(self.dir); os.makedirs(os.path.join(self.tmp, "home"))
+        self.env = {**os.environ, "PWD": self.dir, "FHC_HOME": os.path.dirname(fhc), "FHC_COMPILER": "exact", "FHC_CACHE": os.environ.get("FHC_CACHE", os.path.join(self.tmp, "cache")), **({} if share else {"FHC_SHARE": "off"})}
+        self.text = {}
+
+    def write(self, files, touch=()):
+        for p in self.text.keys() - files.keys(): os.remove(os.path.join(self.dir, p))
+        for p, t in files.items():
+            if self.text.get(p) == t and p not in touch: continue
+            f = os.path.join(self.dir, p); os.makedirs(os.path.dirname(f), exist_ok=True)
+            with open(f, "w") as o: o.write(t)
+        self.text = dict(files)
+
+    def run(self, **env):
+        p = subprocess.run([self.fhc, "build", "all"], cwd=self.dir, env={**self.env, **env}, capture_output=True, text=True, errors="replace")
+        return p.returncode, p.stdout + "\n" + p.stderr
+
+    def build(self):
+        code, out = self.run()
+        if whole := re.search(r"^GHC compiles this project.*", out, re.M): raise SystemExit(whole[0])
+        done = set(re.findall(r"\] Compiling (\S+)", out))
+        new = warnings(out)
+        gone = {f for f in self.said if f not in self.text}
+        self.said = {f: w for f, w in self.said.items() if f not in gone and module_of(f) not in done and f not in new} | new
+        return code, out, done
+
+    def afresh(self):
+        dist, aside = os.path.join(self.dir, "dist-newstyle"), os.path.join(self.tmp, "aside")
+        os.rename(dist, aside)
+        try: code, out = self.run(FHC_SERVER="off", FHC_SHARE="off")
+        finally:
+            shutil.rmtree(os.path.join(self.tmp, "fresh"), ignore_errors=True)
+            if os.path.exists(dist): os.rename(dist, os.path.join(self.tmp, "fresh"))
+            os.rename(aside, dist)
+        return code, out
+
+    def close(self): subprocess.run([self.fhc, "clean"], cwd=self.dir, env=self.env, capture_output=True); shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def module_of(file): return re.sub(r"^\w+/(src/)?", "", file)[:-3].replace("/", ".")
+
+
+def warnings(text):
+    """The warnings by file, in a fixed order."""
+    out, at, block = {}, None, []
+    for line in text.split("\n") + [""]:
+        head = re.match(r"(\S+?\.hs):\S+ (warning|error):", line)
+        if head or not line.startswith(" "):
+            if at: out.setdefault(at, []).append("\n".join(block).rstrip())
+            at, block = (head[1], [line]) if head and head[2] == "warning" else (None, [])
+        elif at: block.append(line)
+    return {f: sorted(w) for f, w in out.items()}
+
+
+def outputs(top):
+    out = {}
+    for d, _, files in os.walk(top):
+        for f in files:
+            if f.endswith((".dyn_hi", ".dyn_o")): out[os.path.relpath(os.path.join(d, f), top)] = open(os.path.join(d, f), "rb").read()
+    return out
+
+
+def without_numbers(data):
+    """An object file as far as it means something: its sections, its symbols without the numbers in local labels, and its relocations, those of each SRT in a fixed order.
+    Both the numbers and that order depend on what else the compiler has read, so they stay as they were in a file that is left alone. (GHC's do, too.)"""
+    at, sections, symbols = 32, [], []
+    for _ in range(struct.unpack_from("<I", data, 16)[0]):
+        command, size = struct.unpack_from("<II", data, at)
+        if command == 0x19:
+            for k in range(struct.unpack_from("<I", data, at + 64)[0]):
+                address, length, start, _, relocations, count = struct.unpack_from("<QQIIII", data, at + 72 + 80 * k + 32)
+                sections.append((address, data[start:start + length], [struct.unpack_from("<II", data, relocations + 8 * r) for r in range(count)]))
+        if command == 2:
+            table, count, texts, _ = struct.unpack_from("<IIII", data, at + 8)
+            for k in range(count):
+                name, *more = struct.unpack_from("<IBBHQ", data, table + 16 * k)
+                text = data[texts + name:data.index(b"\0", texts + name)]
+                # Labels of this file such as _c2VO_str and _Lu22A_srt; all others name a package and a module.
+                symbols.append((re.sub(rb"^_L?[a-z][0-9A-Za-z]+(?=_[a-z_]+$)", b"_N", text) if more[1] else text, more))
+        at += size
+    here = sorted((more[3], name) for name, more in symbols if more[1])
+    out = []
+    for address, content, relocations in sections:
+        fixed, tables = [], {}
+        for place, what in relocations:
+            k = bisect.bisect_right(here, (address + place, b"\xff")) - 1
+            if k >= 0 and here[k][1].endswith(b"_srt"): tables.setdefault(here[k][0], []).append(what)
+            else: fixed.append((place, what))
+        out.append((content, fixed, {k: sorted(v) for k, v in tables.items()}))
+    return out, symbols
+
+
+def shown(file):
+    """An interface as GHC prints it, without the hashes of the object files that splices have loaded, and without the hash of the whole file, which depends on them."""
+    text = subprocess.run(["ghc", "--show-iface", file], capture_output=True, text=True, errors="replace").stdout
+    return re.sub(r'^(addDependentFile ".*dyn_o" \w+|  interface hash: .*)$', "", text, flags=re.M)
+
+
+def differences(left, fresh):
+    """The files in one folder that aren't what a build from nothing has made in the other."""
+    ours, theirs, out = outputs(left), outputs(fresh), []
+    for f in sorted(ours.keys() & theirs.keys()):
+        if ours[f] == theirs[f]: continue
+        if f.endswith("_o"): same = without_numbers(ours[f]) == without_numbers(theirs[f])
+        else: one = shown(os.path.join(left, f)); same = one != "" and one == shown(os.path.join(fresh, f))
+        if not same: out.append(f)
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--seed", type=int, default=1); p.add_argument("--steps", type=int, default=50); p.add_argument("--modules", type=int, default=24); p.add_argument("--every", type=int, default=1)
+    p.add_argument("--share", action="store_true"); p.add_argument("--keep", default=os.path.join(ROOT, "out/changes")); p.add_argument("--plant", action="store_true", help="damages a file after the last build, to see that the test notices")
+    p.add_argument("--write", metavar="DIR", help="only writes the first project")
+    a = p.parse_args()
+    rnd = random.Random(a.seed)
+    project = Project(rnd, a.modules); project.repair()
+    if a.write:
+        for f, t in project.all_files().items(): q = os.path.join(a.write, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
+        return 0
+    # A copy of its own, so that work on fhc can go on meanwhile
+    place = tempfile.mkdtemp(); shutil.copytree(os.path.join(ROOT, "helper"), os.path.join(place, "helper"))
+    fhc = shutil.copy(os.environ.get("FHC_PROGRAM", os.path.join(ROOT, "out/fhc")), place)
+    tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share), 0, 0, 0, 0, 0, time.time()
+    try:
+        for step in range(a.steps + 1):
+            before, old = copy.deepcopy(project), dict(tree.text)
+            did, touch = [], []
+            if step:
+                want = rnd.choice([1, 1, 1, 2, 3])
+                while len(did) < want:
+                    if e := project.edit(): did.append(e)
+                if rnd.random() < 0.9: project.repair()
+                if "touch" in did: touch = [rnd.choice([f for f in tree.text if f.endswith(".hs")])]
+            tree.write(project.all_files(), touch)
+            code, out, done = tree.build()
+            if a.plant and step == a.steps:
+                stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle/fhc/exact")) if f.endswith("M0.dyn_hi"))[0]
+                with open(os.path.join(tree.dir, "dist-newstyle/fhc/exact", stale), "r+b") as o: o.seek(-1, 2); last = o.read(1); o.seek(-1, 2); o.write(bytes([last[0] ^ 1]))
+            compiled += len(done); skipped += sum(not m.gone for m in project.mods) + 2 - len(done)
+            if step == 0 or step % a.every == 0 or step == a.steps:
+                code2, out2 = tree.afresh()
+                wrong = []
+                if code != code2: wrong.append(f"exit status {code}, from nothing {code2}")
+                elif code == 0:
+                    left, fresh = os.path.join(tree.dir, "dist-newstyle/fhc/exact"), os.path.join(tree.tmp, "fresh/fhc/exact")
+                    ours, theirs = outputs(left), outputs(fresh)
+                    files += len(theirs)
+                    now = {m.name for m in project.mods if not m.gone}
+                    if not theirs: wrong.append("no files to compare")
+                    for f in sorted(ours.keys() | theirs.keys()):
+                        if f not in theirs: wrong += [f"{f} is still there"] if os.path.splitext(f)[0].split("/", 1)[1].replace("/", ".") in now else []
+                        elif f not in ours: wrong.append(f"{f} is missing")
+                    wrong += [f"{f} differs" for f in differences(left, fresh)]
+                    said = warnings(out2)
+                    for f in sorted(tree.said.keys() | said.keys()):
+                        if tree.said.get(f) != said.get(f): wrong.append(f"warnings of {f}: {len(tree.said.get(f, []))}, from nothing {len(said.get(f, []))}")
+                else:
+                    failed += 1
+                if wrong:
+                    bad += 1
+                    print(f"FAILED  step {step} (seed {a.seed}): {'; '.join(did)}\n        compiled {' '.join(sorted(done)) or 'nothing'}")
+                    for w in wrong[:8]: print("        " + w)
+                    keep = os.path.join(a.keep, f"{a.seed}-{step}"); shutil.rmtree(keep, ignore_errors=True); os.makedirs(keep)
+                    for name, texts in (("before", old), ("after", tree.text)):
+                        for f, t in texts.items(): q = os.path.join(keep, name, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
+                    open(os.path.join(keep, "ours.txt"), "w").write(out); open(os.path.join(keep, "fresh.txt"), "w").write(out2)
+                    for name, d in (("ours", os.path.join(tree.dir, "dist-newstyle")), ("fresh", os.path.join(tree.tmp, "fresh"))):
+                        if os.path.exists(d): subprocess.run(["cp", "-cR", os.path.join(d, "fhc/exact"), os.path.join(keep, name)], capture_output=True)
+                    sys.stdout.flush()
+                    # Go on from what is right, so that one mistake isn't reported at every step.
+                    shutil.rmtree(os.path.join(tree.dir, "dist-newstyle"), ignore_errors=True); os.rename(os.path.join(tree.tmp, "fresh"), os.path.join(tree.dir, "dist-newstyle"))
+                    tree.said = warnings(out2)
+            if code != 0:
+                if step == 0: print("\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:6])); print("the first build fails"); return 2
+                if rnd.random() < 0.5: project = before; project.rnd = rnd
+                project.mend()
+    finally:
+        tree.close(); shutil.rmtree(place, ignore_errors=True)
+    print(f"seed {a.seed}: {a.steps} edits, {failed} with errors on both sides; {bad} wrong; {compiled} modules compiled, {skipped} left alone; {files} files compared; {time.time() - start:.0f} s")
+    return bad > 0
+
+
+sys.exit(main())
