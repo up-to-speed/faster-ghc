@@ -29,7 +29,7 @@ To make one part faster, use real modules and look at what else changes:
 | `fhc.speed.main DEPS LIST..` | each stage of fhc's own compiler: time, instructions, allocations. `-modules` prints them by module |
 | `fhc.speed.main DEPS -digest FILE LIST..` | nothing; it writes a digest of what every stage made of every module. Compare the files of two builds |
 | `linktool -again N WORDS..` | the linker, with the words for `ld` that `fhc build -v2` shows |
-| `fhc.speed.backend.main FILE.tidy..` | the exact back end, from Core to the object file, and each of its stages |
+| `fhc.speed.backend.main FILE.dsraw..` | the exact compiler from what the desugarer makes to the object file: time and instructions of each stage, `-modules` for each module. `-digest FILE` writes checksums of the objects. Files `.ds` start after the simple optimiser, `.tidy` with the back end |
 | `ncg --time FILE.rawcmm..` | the exact code generator |
 | `asmtool --time FILE.s..` | the assembler, and its builder without the reading |
 
