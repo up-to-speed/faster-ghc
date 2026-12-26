@@ -63,12 +63,10 @@ check "a second build has nothing to do" 0 "^Up to date$" "$fhc" build all
 echo "-- a comment" >>$internal
 check "a package compiles while another one that hides modules isn't wanted" 0 "!rror" "$fhc" build shapes
 check "test suites pass" 0 "Test suite app-test: PASS" "$fhc" test all
-if [ "$FHC_COMPILER" != ghc ]; then
-    edit $internal "Circle r -> circle r" "Circle r -> 'x'"
-    check "GHC words the first error" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
-    undo
-    check "GHC's server isn't needed" 1 "" test -e dist-newstyle/fhc/server
-fi
+edit $internal "Circle r -> circle r" "Circle r -> 'x'"
+check "GHC words the first error, and the file is named from the project's directory" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+undo
+[ "$FHC_COMPILER" = ghc ] || check "GHC's server isn't needed" 1 "" test -e dist-newstyle/fhc/server
 check "a program writes a suite's main module, and a splice finds its own file" 0 "^test/PlaceCase.hs has 11 lines" "$fhc" test found --test-show-details=streaming
 # GHC doesn't look for them either.
 if [ "$FHC_COMPILER" != ghc ]; then
@@ -102,6 +100,7 @@ if [ -z "$FHC_COMPILER" ]; then
     check "GHCi starts in the package's directory" 0 "/shapes$" ask ":!pwd" lib:shapes
     check "GHCi interprets the main module of a program" 0 "Main .*interpreted" ask ":show modules" shapely
     check "and runs it" 0 "^hello$" ask ":main hello" shapely
+    check "GHCi says nothing of modules if it gets none" 0 "!compiled module" ask ":quit" lib:shapes --repl-no-load
     check "GHCi gets options, and no modules if asked for none" 0 "^one$" ask 'putStrLn ((\case { 1 -> "one"; _ -> "more" }) 1)' lib:shapes --repl-options=-XLambdaCase --repl-no-load
     edit $internal "Circle r -> circle r" "Circle r -> 'x'"
     ghci_errors() { ask ":show modules" lib:shapes 2>&1 | grep -c "error: \[GHC-83865\]"; }
