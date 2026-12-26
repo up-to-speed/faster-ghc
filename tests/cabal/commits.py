@@ -141,7 +141,7 @@ def run(name, sections, depends, settings, home):
     whole = "tag: v1" not in sections and "tag: main" not in sections and "branch" not in sections and "tag" in sections and "command" not in sections
     for turn in (1, 2):
         builddir = f"{p}/dist-newstyle/fhc/{turn}/cabal"
-        order = {"root": p, "words": words + ["--builddir=" + builddir], "cabals": [p + "/app/app.cabal"], "checkouts": p + "/dist-newstyle/src", "kept": kept, "answers": "", "own": "", "names": ""}
+        order = {"root": p, "words": words + ["--builddir=" + builddir], "cabals": [p + "/app/app.cabal"], "checkouts": p + "/dist-newstyle/src", "kept": kept, "answers": "", "own": "", "names": "", "environment": builddir + "/environment-file"}
         write(TOP + "/order.json", json.dumps(order))
         now = {**env, "PATH": os.path.dirname(places.GHC) + ":" + TOP + "/nogit:/bin"} if turn == 2 and whole else env
         r = subprocess.run([FHC, "--planner", TOP + "/order.json"], cwd=p, env=now, capture_output=True, text=True)

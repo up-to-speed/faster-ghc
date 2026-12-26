@@ -15,12 +15,32 @@ from repository import Key, Repository, Server, canonical, facts, packed_archive
 DAY = 86400
 START = 1600000000
 
+def under_its_name(text):
+    """What the original says under its own name. nix runs it under a longer one, so that its lines break elsewhere."""
+    out, lines = [], text.split("\n")
+    while lines:
+        line = lines.pop(0)
+        if line.startswith("Error: .cabal-wrapped: "):
+            words = line.split(" ")
+            # The next line belongs to this one if there was no room for its first word.
+            while lines and lines[0] and len(line) + len(lines[0].split(" ")[0]) + 2 > 79:
+                line = lines.pop(0)
+                words += line.split(" ")
+            words[1], line = "cabal:", ""
+            for w in words:
+                if line and len(line) + len(w) + 2 > 79:
+                    out.append(line)
+                    line = w
+                else: line += " " * bool(line) + w
+        out.append(line)
+    return "\n".join(out)
+
 class World:
     """A home directory, a repository with three packages, and its server."""
 
     def __init__(self, program):
         self.program, self.server, self.steps, self.changes, self.addresses = program, Server(), [], 0, set()
-        self.home = tempfile.mkdtemp(prefix="fhc-", dir="/tmp")
+        self.home, self.language = tempfile.mkdtemp(prefix="fhc-", dir="/tmp"), None
         self.repo = r = Repository()
         self.cache = self.home + "/cache/test.repo"
         os.makedirs(self.home + "/empty")
@@ -98,6 +118,7 @@ class World:
         s = self.server
         s.files, s.requests = dict(self.repo.files), []
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin:" + os.path.dirname(GHC), "CABAL_CONFIG": self.home + "/config"}
+        if self.language: env["LANG"] = self.language
         t = time.time()
         p = subprocess.run([self.program, *args], cwd=self.home + "/" + where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         step = {"args": " ".join(args), "out": p.stdout, "err": p.stderr, "code": p.returncode, "requests": s.requests, "files": {}, "ms": round((time.time() - t) * 1000)}
@@ -105,7 +126,7 @@ class World:
             for n in files:
                 path = os.path.join(d, n)
                 data = open(path, "rb").read()
-                step["files"][os.path.relpath(path, self.home + "/cache")] = "as served" if data == s.files.get(n) else hashlib.sha256(data).hexdigest()[:16]
+                step["files"][os.path.relpath(path, self.home + "/cache")] = "as served" if data == s.files.get(n) else "there" if self.home.encode() in data else hashlib.sha256(data).hexdigest()[:16]
         if where == "p": step["files"].update(self.left())
         if silent: return
         if os.listdir(self.home + "/empty"): step["files"]["(current directory)"] = str(sorted(os.listdir(self.home + "/empty")))
@@ -119,8 +140,9 @@ class World:
         step["err"] = "".join(l for l in step["err"].splitlines(True) if "_mirrors lookup" not in l and "No mirrors found" not in l)
         # Where in its source a Haskell program gave up.
         step["err"] = re.sub(r"\nCallStack \(from HasCallStack\):(\n  .*)*", "", step["err"])
-        # nix runs the original under another name.
-        step["err"] = step["err"].replace("Error: .cabal-wrapped: ", "Error: cabal: ")
+        step["err"] = under_its_name(step["err"])
+        # How long curl tried.
+        step["err"] = re.sub(r"after \d+ ms", "after N ms", step["err"])
         self.steps.append(step)
 
     def cache_gone(self): shutil.rmtree(self.home + "/cache", ignore_errors=True)
@@ -491,8 +513,8 @@ def addresses(w):
 
 TRIED = [imports, addresses, downloads, downloads_from_mirrors, unsigned, unsigned_downloads, news, arguments, nothing_configured, first_keys, wrong_once, wrong_always, bad_json, signatures, new_keys, unsigned_new_keys, mirrors, no_ranges, damaged_files, another_index, too_old, reading, odd_entries, old_index_first]
 
-def play(what, program):
-    w = World(program)
+def play(what, program, world):
+    w = world(program)
     try: what(w)
     finally:
         w.server.http.shutdown()
@@ -510,27 +532,27 @@ def differences(want, got):
     a, b = want["files"], got["files"]
     return out + ["%s file: %s" % ("missing" if p not in b else "extra" if p not in a else "different", p) for p in sorted(set(a) | set(b)) if a.get(p) != b.get(p)]
 
-def main():
+def main(tried=TRIED, world=World, title="update"):
     args = sys.argv[1:]
     shown = int(args.pop(args.index("--shown") + 1)) if "--shown" in args else 10
     names = [a for a in args if not a.startswith("--")]
-    kept = HERE + "/update.json"
+    kept = "%s/%s.json" % (HERE, title)
     answers = json.load(open(kept)) if os.path.exists(kept) else {}
     good = total = theirs = ours = 0
-    for what in TRIED:
+    for what in tried:
         name = what.__name__
         if names and name not in names: continue
         if "--again" in args or name not in answers:
-            answers[name] = play(what, CABAL)
+            answers[name] = play(what, CABAL, world)
             json.dump(answers, open(kept, "w"), indent=0, sort_keys=True)
-        got = play(what, OURS)
+        got = play(what, OURS, world)
         for i, (a, b) in enumerate(zip(answers[name], got)):
             d = differences(a, b)
             total += 1
             theirs, ours = theirs + a["ms"], ours + b["ms"]
             if d: print("-- %s, step %d: %s\n%s" % (name, i + 1, a["args"], "\n".join("   " + x for x in d[:shown])))
             else: good += 1
-    print("update: %d of %d steps the same; cabal %.1f s, ours %.1f s" % (good, total, theirs / 1000, ours / 1000))
+    print("%s: %d of %d steps the same; cabal %.1f s, ours %.1f s" % (title, good, total, theirs / 1000, ours / 1000))
     sys.exit(0 if good == total else 1)
 
 if __name__ == "__main__": main()

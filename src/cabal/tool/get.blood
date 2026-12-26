@@ -1,0 +1,232 @@
+// The command `get`: makes a copy of a package here, from its archive or from its authors' repository. Port of
+// Distribution.Client.Get and of the cloning in Distribution.Client.VCS (cabal-install 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The options of `get`.
+pub struct GetSwitches {
+    /// Where the packages go; nothing means the current directory.
+    pub into: str = ""
+    /// Copy the authors' repository: one of this kind, or any if this is empty.
+    pub repository: Option<str> = .None
+    pub only_description: bool = false
+    /// Leave the .cabal file as it is in the archive.
+    pub pristine: bool = false
+}
+
+fn Invocation.get(v: Invocation, here: str) -> u8 needs { Machine } fails { Halt } {
+    let wanted = read_package_words(v.words, here)?
+    let config = v.configuration(here)?
+    v.meet_repositories(config)?
+    if wanted.is_empty() {
+        v.say.notice("No packages requested. Nothing to do.")
+        return 0
+    }
+    if v.get.repository.is_none() {
+        for w in wanted {
+            let path = match w {
+                .Directory { path } => path.clone(),
+                .CabalFile { path } => path.clone(),
+                _ => continue,
+            }
+            fail failed(7012, "The 'get' command is for tarball packages. The target '$path' is not a tarball.")
+        }
+    }
+    let c = v.catalogue(config)?
+    let words = resolve_words(wanted, c.sources, [], c.curl, here, v.say)?
+    let chosen = c.sources.choose(words)?
+    let into = v.get.into.clone()
+    if into != "" { std.sys.Fs.make_dir_all(in_dir(here, into)) catch { e => fail .Failed { failure: io_failure(into, "createDirectory", e.kind) } } }
+    if v.get.only_description {
+        if v.get.repository.is_some() { v.say.warn("Ignoring --source-repository for --only-package-description") }
+        for (name, at) in chosen { v.write_description(c, words, name, at, here)? }
+    } else if v.get.repository is .Some(kind) {
+        v.clone_repositories(mut c, chosen, kind, here)?
+    } else {
+        for (name, at) in chosen { v.unpack_here(c, words, name, at, here)? }
+    }
+    c.sources.close()
+    0
+}
+
+/// The package that a word gave, if this is one.
+fn Sources.given(s: Sources, at: u32, words: Resolved) -> Option<ProjectPackage> { if s.all[at.to_u64()].place is .Local { at: n } { .Some(words.given[n.to_u64()].clone()) } else { .None } }
+
+/// Writes the .cabal file of a package as `NAME-VERSION.cabal`.
+fn Invocation.write_description(v: Invocation, c: Catalogue, words: Resolved, name: str, chosen: Candidate, here: str) needs { Machine } fails { Halt } {
+    let shown = in_dir(v.get.into, "$name-${chosen.version.text()}.cabal")
+    let path = in_dir(here, shown)
+    if is_file(path) { fail failed(7016, "The file \"$shown\" already exists, not overwriting.") }
+    if is_dir(path) { fail failed(7017, "A directory \"$shown\" is in the way, not unpacking.") }
+    v.say.notice("Writing package description to $shown")
+    let text: Vec<u8> = []
+    if c.sources.given(chosen.at, words) is .Some(g) { text.push_str(g.description.text()) } else { text = c.sources.text(chosen.at) catch { e => fail failed(0, "${e.path}: ${e.text}") } }
+    std.sys.Fs.write_atomic(path, text) catch { e => fail .Failed { failure: io_failure(shown, "withBinaryFile", e.kind) } }
+}
+
+/// Unpacks a package in a directory `NAME-VERSION`, with the .cabal file that its repository has now.
+fn Invocation.unpack_here(v: Invocation, c: Catalogue, words: Resolved, name: str, chosen: Candidate, here: str) needs { Machine } fails { Halt } {
+    let id = "$name-${chosen.version.text()}"
+    let given = c.sources.given(chosen.at, words)
+    let archive = if given is .Some(g) { g.file.clone() } else { v.fetch_here(c, name, chosen)? }
+    let dir = in_dir(v.get.into, id)
+    let place = in_dir(here, dir)
+    if is_dir(place) && !(std.sys.Fs.list(place) catch { _ => [] }).is_empty() { fail failed(7014, "The directory \"$dir/\" already exists and is not empty, not unpacking.") }
+    if is_file(place) { fail failed(7015, "A file \"$dir\" is in the way, not unpacking.") }
+    v.say.notice("Unpacking to $dir/")
+    let packed = std.sys.Fs.read(archive) catch { e => fail .Failed { failure: read_failure(archive, "openBinaryFile", e.kind) } }
+    unpack_archive(packed, in_dir(here, v.get.into), id) catch { e => fail failed(BARE, e.text) }
+    if given.is_some() || v.get.pristine { return }
+    v.say.info("Updating ${in_dir(dir, "$name.cabal")} with the latest revision from the index.")
+    let text = c.sources.text(chosen.at) catch { e => fail failed(0, "${e.path}: ${e.text}") }
+    std.sys.Fs.write_atomic(in_dir(place, "$name.cabal"), text) catch { e => fail .Failed { failure: io_failure(in_dir(dir, "$name.cabal"), "withBinaryFile", e.kind) } }
+}
+
+/// Fetches the archive of a repository's package unless it's there, and tells where it is.
+fn Invocation.fetch_here(v: Invocation, c: Catalogue, name: str, chosen: Candidate) -> str needs { Machine } fails { Halt } {
+    let .Repo { repo, block: _ } = c.sources.all[chosen.at.to_u64()].place else { return "" }
+    let r = c.repos[repo.to_u64()].clone()
+    let id = "$name-${chosen.version.text()}"
+    let file = r.archive(c.cache, name, chosen.version)
+    if is_file(file) {
+        v.say.info("$id has already been downloaded.")
+        return file
+    }
+    v.say.plain("Downloading  $id")
+    if r.dir == "" { std.sys.Fs.make_dir_all(dir_of(file)) catch { e => fail failed(0, "${e}") } }
+    match r.kind() {
+        .Directory => (),
+        .Plain => {
+            let _ = download(c.curl, r.archive_url(name, chosen.version), file, v.say) catch { e => fail .Failed { failure: e } }
+        }
+        .Signed => {
+            v.say.info("Writing $file")
+            let index = TarIndex.open(c.sources.repos[repo.to_u64()].dir) catch { e => fail failed(0, "${e.path}: ${e.text}") }
+            let facts = c.sources.archive_facts(index, repo, name, chosen.version) catch { e => fail failed(0, "${e.path}: ${e.text}") }
+            let dir = "${c.cache}/${r.name}"
+            let bases: Vec<str> = [r.url.clone()]
+            bases.append_move(mirrors_of(dir))
+            let f = Fetch {
+                id: id.clone(), file: file.clone(), temp: "$dir/$id.tar.gz-${std.sys.Process.pid()}", facts: facts ?? ArchiveFacts {},
+                sources: ["${without_slash(b)}/package/$id.tar.gz" for b in bases], units: [],
+            }
+            if (try f.fetch_from(c.curl, f.sources[0], v.say)) is .Err(why) { f.fetch_alone(c.curl, why.text, v.say) catch { e => fail failed(BARE, e.text) } }
+        }
+    }
+    v.say.plain("Downloaded   $id")
+    file
+}
+
+// ---- The authors' repositories ----
+
+/// The programs for the kinds of repositories.
+const VERSIONERS: [(str, str); 5] = [("bazaar", "bzr"), ("darcs", "darcs"), ("git", "git"), ("mercurial", "hg"), ("svn", "svn")]
+
+/// A repository to copy into the directory `into`.
+struct Cloning { id: str, repo: SourceRepo, program: str, into: str }
+
+/// Copies the authors' repositories of packages into directories with the packages' names. Nothing is copied unless all can be.
+fn Invocation.clone_repositories(v: Invocation, mut c: Catalogue, chosen: Vec<(str, Candidate)>, kind: str, here: str) needs { Machine } fails { Halt } {
+    let all: Vec<Cloning> = []
+    for (name, at) in chosen {
+        let id = "$name-${at.version.text()}"
+        let g = c.sources.take(at.at) catch { _ => fail failed(0, "$id: unreadable") }
+        let .Some(repo) = g.package.to_clone(kind) else {
+            let which = if g.package.repos.is_empty() { "any source repositories." } else { "a source repository of the requested kind${if kind == "" { "." } else { " (kind $kind)." }}" }
+            fail failed(BARE, "Cannot fetch a source repository for package $id. The package does not specify $which")
+        }
+        let cannot = "Cannot fetch the source repository for package $id."
+        let missing = if repo.type_ == "" { "'type' field (e.g. git, darcs or hg)." } else if repo.location == "" { "'location' field (i.e. the URL)." } else { "" }
+        let program = ""
+        for (type_, p) in VERSIONERS { if type_ == repo.type_ { program = p.clone() } }
+        if missing != "" && (repo.type_ == "" || program != "") { fail failed(BARE, "$cannot The package's description specifies a source repository but does not specify the repository $missing") }
+        if program == "" { fail failed(BARE, "$cannot The repository type '${repo.type_}' is not yet supported.") }
+        let into = in_dir(v.get.into, name)
+        let place = in_dir(here, into)
+        if stat_of(place).is_some() { fail failed(BARE, "Not fetching the source repository for package $id. ${if is_dir(place) { "The destination directory $into already exists." } else { "A file $into is in the way." }}") }
+        all.push(Cloning { id, repo: repo.clone(), program, into })
+    }
+    let found: Map<str, (str, Version)> = Map.new()
+    for (_, program) in VERSIONERS {
+        if !all.any({ x: Cloning => x.program == program }) { continue }
+        let .Some(path) = find_program(program, c.dirs) else { fail failed(6666, "The program '$program' is required but it could not be found.") }
+        found.insert(program.clone(), (path.clone(), version_of_versioner(program, path, v.say)))
+    }
+    for x in all {
+        let (path, version) = found.get_cloned(x.program) ?? ("", Version.of([]))
+        for (args, inside) in x.steps(version, v.say.level < 1) {
+            v.say.info_plain("Running: ${shell_word(path)}${std.text.join([" ${shell_word(a)}" for a in args], "")}")
+            run_in(if inside { in_dir(here, x.into) } else { here.clone() }, path, args, Checkouts {}) catch { e => fail failed(BARE, "Failed to fetch the source repository for package ${x.id}, repository location ${x.repo.location} (${x.program} failed with ExitFailure ${e.status}).") }
+        }
+    }
+}
+
+/// The repository to copy: that of this version if there is one, or else that of the newest code. With a `kind` only those of that kind
+/// count.
+fn Package.to_clone(p: Package, kind: str) -> Option<SourceRepo> {
+    let best: Option<SourceRepo> = .None
+    let best_rank: u64 = 3
+    for r in p.repos {
+        if kind != "" && r.kind != kind { continue }
+        // Authors who give a tag for the newest code mean this version.
+        let rank: u64 = if r.kind == "this" || r.kind == "head" && r.tag != "" { 0 } else if r.kind == "head" { 1 } else { 2 }
+        if rank < best_rank {
+            best = .Some(r.clone())
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// The version of a program whose commands depend on it.
+fn version_of_versioner(program: str, path: str, say: Say) -> Version needs { std.sys.Process, std.sys.Stdio } {
+    say.info_plain("Running: ${shell_word(path)} --version")
+    let at: u64 = match program { "darcs" => 0, "bzr" => 2, _ => return Version.of([]) }
+    let c = std.sys.command(path)
+    c.args = ["--version"]
+    let out = std.sys.Process.run_status(c) catch { _ => return Version.of([]) }
+    let words = words_of(out.stdout)
+    if at < words.len() { parse_version(words[at]) ?? Version.of([]) } else { Version.of([]) }
+}
+
+/// The commands that copy the repository: the program's arguments, and whether it runs in the copy.
+fn Cloning.steps(c: Cloning, version: Version, quiet: bool) -> Vec<(Vec<str>, bool)> {
+    let less: Vec<str> = if quiet { ["--quiet"] } else { [] }
+    let branch: Vec<str> = if c.repo.branch != "" { ["--branch", c.repo.branch.clone()] } else { [] }
+    let tag = c.repo.tag.clone()
+    let first = match c.program {
+        "darcs" => if version >= Version.of([2, 8]) { "clone" } else { "get" },
+        "bzr" => if version >= Version.of([2, 4]) { "branch" } else { "get" },
+        "svn" => "checkout",
+        _ => "clone",
+    }
+    let copy: Vec<str> = [first.clone(), c.repo.location.clone(), c.into.clone()]
+    if c.program == "git" || c.program == "hg" { copy.append_move(branch) }
+    if tag != "" {
+        match c.program {
+            "darcs" => copy.append_cloned(["-t", tag.clone()]),
+            "bzr" => copy.append_cloned(["-r", "tag:$tag"]),
+            "hg" => copy.append_cloned(["--rev", tag.clone()]),
+            _ => (),
+        }
+    }
+    let out: Vec<(Vec<str>, bool)> = [(and_all(copy, less), false)]
+    if c.program == "git" {
+        if tag != "" { out.push((and_all(and_all(["reset"], less), ["--hard", tag, "--"]), true)) }
+        out.push((and_all(["submodule", "sync", "--recursive"], less), true))
+        out.push((and_all(["submodule", "update", "--init", "--force", "--recursive"], less), true))
+    }
+    out
+}
+
+test "which repository is copied" {
+    let source = "name: a\nversion: 1\ncabal-version: >=1.6\nsource-repository other\n  type: git\n  location: o\nsource-repository head\n  type: Darcs\n  location: h\nsource-repository This\n  type: git\n  location: t\n  tag: v1\n"
+    let p = parse_package(std.bytes.of_str(source))?.package.package.clone()
+    for (kind, location) in [("", "t"), ("head", "h"), ("other", "o"), ("this", "t")] {
+        let .Some(found) = p.to_clone(kind) else { assert false }
+        assert found.location == location
+    }
+    assert p.to_clone("none").is_none() && p.repos[1].type_ == "darcs"
+    let c = Cloning { id: "a-1", repo: p.repos[2].clone(), program: "git", into: "x/a" }
+    assert c.steps(Version.of([]), true)[1].0 == ["reset", "--quiet", "--hard", "v1", "--"]
+    assert Cloning { program: "bzr", ..c }.steps(Version.of([2, 6]), false)[0].0 == ["branch", "t", "x/a", "-r", "tag:v1"]
+}

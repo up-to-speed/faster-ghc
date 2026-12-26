@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compares our cabal with the original (3.14.1.0): sessions with stand-ins for GHC's tools, plans for 157 packages from Hackage, updates
-# from small repositories of our own, and damaged files. The original's answers are recorded, so it isn't needed unless a test is given
+# from small repositories of our own, commands that look packages up, and damaged files. The original's answers are recorded, so it isn't needed unless a test is given
 # --again. Then packages from git as the driver fetches them against the same as our cabal fetches them. About a minute.
 #
 # run.sh [--no-build]    status 0 if everything is the same
@@ -14,6 +14,6 @@ if [ "${1:-}" != --no-build ]; then
   done
 fi
 mkdir -p out; status=0
-for t in session plans update odd commits; do python3 "$here/$t.py" > "out/cabal-$t.txt" 2>&1 & eval "$t=\$!"; done
-for t in session plans update odd commits; do eval "wait \$$t" || status=1; cat "out/cabal-$t.txt"; rm "out/cabal-$t.txt"; done
+for t in session plans update lookup format odd commits; do python3 "$here/$t.py" > "out/cabal-$t.txt" 2>&1 & eval "$t=\$!"; done
+for t in session plans update lookup format odd commits; do eval "wait \$$t" || status=1; cat "out/cabal-$t.txt"; rm "out/cabal-$t.txt"; done
 exit $status

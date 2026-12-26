@@ -11,8 +11,9 @@ On a project of 253 units, with nothing changed, `cabal build all --dry-run` tak
 its constraints it takes 44 ms instead of 1680. The rest of a build is GHC's time.
 
 The commands are `build`, `install`, `haddock`, `test`, `bench`, `run`, `repl`, `list-bin`, `exec`, `configure`, `freeze`,
-`update`, `sdist`, `check`, `path` and `clean`, also for scripts (`cabal run x.hs`) and for sessions without a project. The
-other commands say that they aren't supported yet.
+`update`, `sdist`, `check`, `path` and `clean`, also for scripts (`cabal run x.hs`) and for sessions without a project, and
+those that need no plan: `get`, `list`, `info`, `outdated`, `gen-bounds` and `format`. The other commands say that they aren't
+supported yet.
 
 ## How it works
 
@@ -71,12 +72,15 @@ clones in `dist-newstyle/src` are part of the result.
 
 `tests/cabal/run.sh` takes 70 seconds on fast cores and doesn't need the original, whose answers are recorded:
 
-- `session.py` runs 1241 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
+- `session.py` runs 1250 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
   questions as the real ones do, note how they are called, and write small files.
 - `plans.py` plans 157 packages from Hackage and compares `plan.json`.
 - `update.py` runs `cabal update`, downloads, and projects with parts from the network against a server of its own, which
   also sends files that are damaged, too short, wrongly signed or missing.
+- `lookup.py` runs the commands without a plan in the same way, with small repositories, a user's own package database, archives and
+  addresses in the place of names, and git repositories of authors.
+- `format.py` writes the `.cabal` files of the 157 packages anew. `format.py --random SEED COUNT` asks the original about others.
 - `odd.py` damages `.cabal` files, project files, the user's configuration and options in 900 ways, and compares what is
   refused, in what words, and what is made of the rest. It also builds a package 60 times, each time with other fields and
   options. `odd.py --random SEED COUNT` asks the original about other files.
@@ -86,6 +90,8 @@ clones in `dist-newstyle/src` are part of the result.
 `session.py --real` builds seven more projects with the real GHC and Haddock and compares all files (4 minutes).
 `packages.py` asks the original, too: it builds 107 packages from Hackage with stand-ins, in one project, with `--tests`
 their test suites as well, or with `--store` from their archives into a store.
+`hackage.py` also asks the original: it lists all of Hackage in seven ways, describes 300 packages with `info`, and says
+how long both took.
 `session.py --again CASE` records what the original does; it has to be there then. Programs, index and homes are chosen in
 `places.py`. Nothing touches the user's own cabal directories, which are only read.
 
@@ -108,6 +114,8 @@ On purpose:
   needs doesn't come.
 - For a script, and for a package in the project's root when that isn't the current directory, the original leaves empty
   directories in the current one.
+- `list` and `info` print UTF-8 whatever `LANG` says. The original prints `?` for what the user's character set doesn't have.
+- `gen-bounds` ignores `nix: True` in the configuration. The original looks for a `shell.nix` then.
 - When a server that signs nothing is asked again for its list, it hears which version is at hand. The original sends the
   path of its note about the version instead, so such a server sends the list anew every time.
 - After a damaged `01-index.cache` or `01-index.tar.idx` the files are made anew. The original stops in some of these cases.
@@ -133,8 +141,7 @@ wrong directory when a test suite of the same package uses it.
 
 ## What is missing
 
-- the commands `haddock-project`, `init`, `list`, `info`, `get`, `outdated`, `gen-bounds`, `upload`, `report`,
-  `user-config`
+- the commands `haddock-project`, `init`, `fetch`, `upload`, `report`, `user-config`, and those whose names begin with `v1-`
 - packages with `signatures` (Backpack), and the build type `Make`
 - signed repositories at a `file:` address
 - checkouts with anything but git; downloads with anything but curl

@@ -1,0 +1,137 @@
+// What commands without a plan go by: the settings of the user and of a file `cabal.config`, the packages of the repositories, the compiler,
+// and what is installed. Port of loadConfigOrSandboxConfig (Distribution.Client.Sandbox), of userPackageEnvironment
+// (Distribution.Client.Sandbox.PackageEnvironment) and of configCompilerAuxEx (Distribution.Client.Setup) in cabal-install 3.14.1.0,
+// BSD-3-Clause.
+namespace fhc.cabal
+
+/// The packages that repositories have, for commands that make no plan.
+struct Catalogue {
+    /// The directory for all repositories' files.
+    cache: str
+    repos: Vec<Repository>
+    sources: Sources
+    /// Where programs are looked for, and the one that fetches files.
+    dirs: Vec<str>
+    curl: str
+}
+
+/// The settings of the user's configuration.
+fn Invocation.user_configuration(v: Invocation) -> ProjectSettings needs { Machine } fails { Halt } {
+    let warnings: Vec<str> = []
+    let p = UserDirs.find(v.config_file).settings(v.say, mut warnings) catch { e => fail .Failed { failure: e } }
+    for w in warnings { v.say.warn(w) }
+    p
+}
+
+/// The same with those of the file `cabal.config` in the current directory, or of the file that the configuration names for directories without
+/// one.
+fn Invocation.configuration(v: Invocation, here: str) -> ProjectSettings needs { Machine } fails { Halt } {
+    let p = v.user_configuration()?
+    let q = read_local_config(here, p.options.text(.LocalConfig), v.say) catch { e => fail .Failed { failure: e } }
+    // What `cabal.config` says about a list replaces the whole list.
+    for opt in [Opt.PackageDbs] { if q.options.has(opt) { p.options.forget(opt) } }
+    p.options.add(q.options)
+    if q.repositories.any({ r: Repository => r.dir == "" }) { p.repositories.retain { r: Repository => r.dir != "" } }
+    if q.repositories.any({ r: Repository => r.dir != "" }) { p.repositories.retain { r: Repository => r.dir == "" } }
+    p.repositories.append_cloned(q.repositories)
+    if q.all.options.has(.ExtraProgPath) { p.all.options.forget(.ExtraProgPath) }
+    p.all.options.add(q.all.options)
+    if q.all.program_paths.len() > 0 { p.all.program_paths = q.all.program_paths.clone() }
+    p
+}
+
+/// The same with what the command line says.
+fn Invocation.whole_configuration(v: Invocation, here: str) -> ProjectSettings needs { Machine } fails { Halt } {
+    let p = v.configuration(here)?
+    p.options.add(v.settings.options)
+    for r in v.settings.repositories { if !p.repositories.contains(r) { p.repositories.push(r.clone()) } }
+    p
+}
+
+/// Reads `cabal.config` in the directory `here`, or else the file `or_else`. One that can't be understood only makes a warning.
+fn read_local_config(here: str, or_else: Option<str>, say: Say) -> ProjectSettings needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let path = in_dir(here, "cabal.config")
+    if stat_of(path).is_none() {
+        let .Some(other) = or_else else { return ProjectSettings.new() }
+        path = other.clone()
+    }
+    let source = std.sys.Fs.read(path) catch { e => {
+        if e.kind != .NotFound { fail read_failure(path, "withBinaryFile", e.kind) }
+        say.warn("no constraints file found at $path")
+        return ProjectSettings.new()
+    } }
+    let warnings: Vec<str> = []
+    let p = ProjectSettings.new()
+    p.read_config_text(.Local, path, lenient_text(source), "user config $path", mut warnings) catch { e => {
+        say.warn("Error parsing package environment file $path${line_text(e.row)}:\n${e.text}")
+        return ProjectSettings.new()
+    } }
+    for w in warnings { say.warn(w) }
+    p
+}
+
+/// Makes sure of the repositories in `config`: says which have relative paths, and fetches the keys of new ones.
+fn Invocation.meet_repositories(v: Invocation, config: ProjectSettings) needs { Machine } fails { Halt } {
+    warn_of_relative(config.all_repositories(), v.say)
+    config.trust_repos(UserDirs.find(v.config_file), v.say) catch { e => fail .Failed { failure: e } }
+}
+
+/// Opens the lists of the repositories in `config`. What the configuration says about their state doesn't count, but `v` can say it.
+fn Invocation.catalogue(v: Invocation, config: ProjectSettings) -> Catalogue needs { Machine } fails { Halt } {
+    let p = ProjectSettings.new()
+    p.repositories = config.repositories.clone()
+    if config.options.text(.CacheDir) is .Some(dir) { p.options.set(.CacheDir, .Text { text: dir }, false) }
+    if v.settings.options.text(.IndexState) is .Some(state) { p.options.set(.IndexState, .Text { text: state }, false) }
+    p.options.set(.SharedProgPath, .Words { list: config.options.words(.SharedProgPath) }, true)
+    let user = UserDirs.find(v.config_file)
+    let state = IndexState {}
+    let active = ActiveRepos.default()
+    let repos: Vec<Repository> = []
+    let inputs: Vec<str> = []
+    let sources = p.open_repos(user, mut state, mut active, mut repos, mut inputs, v.say) catch { e => fail .Failed { failure: e } }
+    Catalogue { cache: p.options.text(.CacheDir) ?? user.packages, repos, sources: move sources, curl: p.curl(), dirs: search_path(p.options.words(.SharedProgPath)) }
+}
+
+/// The compiler that a configuration chooses.
+fn Invocation.compiler(v: Invocation, config: ProjectSettings, here: str) -> Compiler needs { Machine } fails { Halt } {
+    let s = ProjectSettings.new()
+    for opt in [Opt.WithCompiler, .WithHcPkg, .CompilerFlavor] { if config.options.text(opt) is .Some(text) { s.options.set(opt, .Text { text }, false) } }
+    s.local.program_paths = config.all.program_paths.clone()
+    s.local.options.set(.ExtraProgPath, .Words { list: config.all.options.words(.ExtraProgPath) }, true)
+    let user = UserDirs.find(v.config_file)
+    let inputs: Vec<str> = []
+    let c = find_compiler(s, DistLayout { root: here.clone(), dist: user.notes.clone(), shared: user.notes }, mut inputs) catch { e => fail .Failed { failure: e } }
+    // The questions to the compiler are told as loudly as the configuration says, whatever `-v` says. All but `info` take that down a step (`configCompilerAux'`).
+    if config.options.text(.ConfigVerbose) is .Some(text) {
+        let say = read_verbosity(.Some(text)) catch { _ => Say {} }
+        c.tell_questions(if v.command == "info" { say } else { say.less() }, s.options.text(.WithHcPkg))
+    }
+    c
+}
+
+/// Says how GHC and ghc-pkg are asked about themselves.
+priv fn Compiler.tell_questions(c: Compiler, say: Say, package_tool: Option<str>) needs { Machine } {
+    if say.level < 2 { return }
+    say.info_plain("Running: ${c.path} --numeric-version")
+    let tool = (package_tool ?? "").clone()
+    if tool == "" {
+        say.info("looking for tool ghc-pkg near compiler in ${dir_of(c.path)}")
+        tool = tool_near(c.path, "ghc-pkg") ?? "ghc-pkg"
+        say.info("found ghc-pkg in $tool")
+    }
+    say.info_plain("Running: $tool --version")
+    say.info_plain("Running: ${c.path} --supported-languages")
+    say.info_plain("Running: ${c.path} --info")
+}
+
+/// What is installed in the databases that a configuration names.
+fn Invocation.installed(v: Invocation, config: ProjectSettings, compiler: Compiler) -> Installed needs { Machine } fails { Halt } {
+    let names: Vec<str> = [GLOBAL_DB.clone()]
+    if config.options.switch_(.UserInstall) != .Some(false) { names.push(USER_DB.clone()) }
+    for word in config.options.words(.PackageDbs) { if word == "clear" { names.clear() } else { names.push(word.clone()) } }
+    let missing: Vec<str> = []
+    let got = try compiler.read_databases(names, UserDirs.find(v.config_file).home, mut missing)
+    if v.say.level >= 2 { for db in missing { v.say.warn("Package db $db does not exist yet") } }
+    check_package_path() catch { e => fail .Failed { failure: e } }
+    match got { .Ok(i) => i, .Err(e) => fail .Failed { failure: e } }
+}

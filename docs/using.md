@@ -143,7 +143,7 @@ fhc says so on standard error, then cabal gets the same words:
   or `-prof`. fhc still builds the others when you name them.
 
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). The real one is
-only started for commands that the port lacks, such as `get`, `init` and `list`, and always with `FHC_PLANNER=cabal`.
+only started for commands that the port lacks, such as `init`, `fetch` and `upload`, and always with `FHC_PLANNER=cabal`.
 
 fhc chooses the versions of the packages you depend on itself, the way cabal 3.14.1.0 does. If your cabal is another
 version, or the project has something fhc's planner lacks, cabal chooses them and also builds the missing ones: `-v2` says
