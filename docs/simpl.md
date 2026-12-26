@@ -112,6 +112,13 @@ the round before if nothing about them has changed. Steps of the four rounds on 
 
 Templates of unfoldings that were read from interface files are analysed when somebody asks for them (`s.unfolding_template(u)`), as GHC does: most never are.
 
+**What GHC works out from a type is remembered by the type's number** (`Store.number_of`, `core/numbers.blood`: equal types have the same one). `type_arity` does so from the simplifier to
+the end of tidying, and CoreToStg for how values of a type are held. GHC looks through newtypes for both each time; a parser made by happy has ten thousand functions of a few types. A number
+doesn't tell the kind of a variable, nor a type of this module from the one in its `hs-boot` file: `is_told_by_number` says when that matters.
+
+**Tidying keeps the top level in two arrays** (`TidiedTop`, `core/tidy.blood`): which names are taken, and what became of each function. Only what is bound inside a function goes into
+persistent maps.
+
 **Coercions are optimised once.** In data types à la carte (Cubix, `KnownNat (Position f fs)`) a coercion can have hundreds of nodes, and GHC optimises it in each round and
 each time its unfolding is used. `opt_coercion` remembers what became of a coercion whose variables all stay as they are, and answers with the coercion itself if nothing changed. The types on
 both sides are remembered as well (`coercion_l_kind`, `coercion_r_kind`). Both hold only for coercions that nothing can change later (`is_lasting_co`): no unification variable, no role or
