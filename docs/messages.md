@@ -1,10 +1,11 @@
 # What the compiler tells the user
 
 A module with warnings doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus of
-Hackage packages. Errors still go to GHC, which compiles the module again and words them. So does a warning that `-Werror` makes an error, and one that nobody has
-ported yet: nothing is ever compiled silently.
+Hackage packages, and those that `-Werror` makes errors. Other errors still go to GHC, which compiles the module again and words them. So does a warning that nobody
+has ported yet: nothing is ever compiled silently.
 
-    let made = finish_module(mut m)?                 // fails with `NotCompiled { stage: "warnings", .. }` if `-Werror` makes one of the warnings an error
+    let made = finish_module(mut m)?                 // fails with `NotCompiled { messages, .. }` if the module is refused: `messages` is all that GHC says about it, or
+                                                     // empty if GHC has to say it (always, unless it is refused for `-Werror` alone)
     if made.warned != "" { .. }                      // `FILE:LINE:COL: FLAG` of a warning without a text: GHC must compile the module if somebody reads warnings
     for x in shown_with_source(made.messages) { .. } // each warning with its excerpt; reads the files that the places name
 
@@ -63,10 +64,17 @@ The driver itself warns about modules that are missing from the `.cabal` file (`
 `ModuleSource.colours` says whether messages go to a terminal that shows colours; `-fdiagnostics-color=always` and `=never` beat it. The colours are GHC's own. If the user has chosen others
 (`GHC_COLORS`, `GHC_COLOURS`), a module with warnings must go to GHC, and so it does with `-fno-diagnostics-show-caret`, `-freverse-errors`, `-fmax-errors=N`, `-dsuppress-*` and `-ddump-*`.
 
+## Errors
+
+**An error with a text ends the module without GHC:** `NotCompiled.messages` has the whole output, the driver prints it and doesn't ask GHC. Until now only `-Werror` gives such errors
+(`Told.error`). GHC's type checker and desugarer never see `-Werror`: they go on, and all messages come at the end of the desugarer, warnings and errors together by place. Only in the
+first three groups above a fatal warning ends the run after its own group.
+
 ## Tests
 
 | What | How |
 |---|---|
+| Small modules that GHC refuses: the whole output and the exit code of our `ghc -c` against GHC's | `tests/errors/run.sh` |
 | Small modules that bring each kind of warning: the whole output against that of `ghc -c`, byte for byte | `tests/compile/run.sh warnings options colours` |
 | Whole packages with `-Wall`, against `ghc --make` | `python3 -I tests/rn/warnings.py --texts PACKAGE..` |
 | The modules of GHC's test suite that it accepts with warnings, against GHC's own functions | `python3 -I tests/rn/suite/run.py --texts` |
