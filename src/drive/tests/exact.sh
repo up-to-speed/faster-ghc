@@ -187,6 +187,36 @@ done
 printf 'module Ropes.Long where\nlong7 :: Int -> Int\nlong7 = (* 7)\n' >ropes/src/Ropes/Long.hs
 check "then the build is good again" 0 "Compiling Ropes.Short" "$fhc" build all
 
+# The splices of two packages run at the same time, each in the directory of its package: they wait for each other, and read a file that only that directory has.
+# If they do input or output, their threads are there, too; then they take turns.
+meeting() { # MODULE ME THE-OTHER PACKAGE
+    cat <<END
+{-# LANGUAGE TemplateHaskell #-}
+module $1 (met, read') where
+import Control.Concurrent
+import Control.Exception
+import Language.Haskell.TH.Syntax (lift, runIO)
+import System.IO.Unsafe (unsafePerformIO)
+met, read' :: String
+met = \$(
+  let wait :: Int -> IO String
+      wait n = try (readFile "$tmp/meet/$3") >>= \r -> case r of
+        Right _ -> pure "together in "
+        Left e | n == 0 -> pure (const "alone in " (e :: IOException))
+               | otherwise -> threadDelay 10000 >> wait (n - 1)
+  in lift (unsafePerformIO (writeFile "$tmp/meet/$2" "" >> ((++) <\$> wait 1000 <*> ((!! 1) . lines <\$> readFile "$4.cabal")))))
+read' = \$(lift =<< runIO (do
+  v <- newEmptyMVar
+  _ <- forkIO (readFile "$4.cabal" >>= \s -> putMVar v ("read by a thread: " ++ lines s !! 2))
+  takeMVar v))
+END
+}
+mkdir "$tmp/meet"; meeting Ropes.Here a b ropes >ropes/src/Ropes/Here.hs; meeting Here b a climb >climb/src/Here.hs
+sed -i '' 's/^import Ropes.End/import Ropes.Here (); &/' ropes/src/Ropes.hs; sed -i '' 's/^import Ropes.Strand$/&; import Here ()/' climb/src/Climb.hs
+check "splices of two packages" 0 "!^GHC compiles .*Here.hs" "$fhc" build all
+check "run at the same time, each in its own directory" 0 "^together in name: +climb;together in name: +ropes;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao '[a-z]* in name: *[a-z]*' | sort -u | tr '\n' ';'"
+check "and so do threads that they start" 0 "^read by a thread: version: +0.3;read by a thread: version: +1;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao 'read by a thread: version: *[0-9.]*' | sort -u | tr '\n' ';'"
+
 sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
 check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

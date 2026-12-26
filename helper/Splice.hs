@@ -57,6 +57,7 @@ import System.IO.Unsafe (unsafeInterleaveIO, unsafePerformIO)
 import System.Mem (performMajorGC)
 import System.Posix.DynamicLinker (RTLDFlags (..), dlopen, undl)
 import System.Posix.Env (getEnvironment, setEnvironment)
+import System.Posix.Internals (withFilePath)
 import System.Posix.Files (fileSize, getFdStatus, setFdSize)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, fdReadBuf, fdSeek, fdWriteBuf, openFd, stdError, stdOutput)
 import System.Posix.Process (exitImmediately, getProcessID)
@@ -139,27 +140,31 @@ main = do
   busy <- newTVarIO (0 :: Int)
   clients <- newTVarIO (0 :: Int)
   _ <- forkIO (watch shared)
-  let serve = do
-        next <- timeout (read idle * 1000000) $
-          throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr)
-        case next of
+  let next within = timeout within (throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr))
+      serve = do
+        came <- next (read idle * 1000000)
+        case came of
           Just fd -> do
-            atomically (modifyTVar' busy (+ 1) >> modifyTVar' clients (+ 1))
-            _ <- forkFinally (client shared (Fd fd)) $ \end -> do
-              either (ignoringIO . hPutStrLn diary . displayException) pure end
-              ignoringIO (closeFd (Fd fd))
-              atomically (modifyTVar' busy (subtract 1))
-              n <- readTVarIO busy
-              -- Nobody is waiting: a good time to tidy up, unless somebody comes back at once.
-              when (n == 0) $ void $ forkIO $ do
-                ignoringIO (remember shared notes')
-                came <- readTVarIO clients
-                threadDelay 300000
-                now <- readTVarIO clients
-                when (now == came) performMajorGC
+            begin fd
             grown <- readIORef (leaked shared)
             unless (grown > enough) serve
           Nothing -> readTVarIO busy >>= \n -> when (n > 0) serve
+      -- Who has connected before the socket was removed doesn't look for another server.
+      rest = next 20000 >>= mapM_ (\fd -> begin fd >> rest)
+      begin fd = do
+        atomically (modifyTVar' busy (+ 1) >> modifyTVar' clients (+ 1))
+        forkOwn (client shared (Fd fd)) $ \end -> do
+          either (ignoringIO . hPutStrLn diary . displayException) pure end
+          ignoringIO (closeFd (Fd fd))
+          atomically (modifyTVar' busy (subtract 1))
+          n <- readTVarIO busy
+          -- Nobody is waiting: a good time to tidy up, unless somebody comes back at once.
+          when (n == 0) $ void $ forkIO $ do
+            ignoringIO (remember shared notes')
+            before' <- readTVarIO clients
+            threadDelay 300000
+            now <- readTVarIO clients
+            when (now == before') performMajorGC
       -- GHC's runtime system tells the main thread when memory runs out, and nobody else.
       wait over = takeMVar over `catch` \e -> do
         unless (e == HeapOverflow) (throwIO e)
@@ -170,11 +175,15 @@ main = do
         wait over
       enough = 2000000000
   served <- newEmptyMVar
-  _ <- forkFinally serve (\_ -> ignoringIO (removeFile socket) >> putMVar served ())
+  _ <- forkFinally (serve `finally` ignoringIO (removeFile socket) `finally` rest) (\_ -> putMVar served ())
   wait served
   -- A new client starts a new server; the ones still here are served to the end.
   atomically (readTVar busy >>= check . (== 0))
   exitImmediately ExitSuccess
+
+-- | As `forkFinally`, in a thread of the operating system that does nothing else, which can have a directory of its own.
+forkOwn :: IO a -> (Either SomeException a -> IO ()) -> IO ()
+forkOwn act end = void $ mask $ \restore -> forkOS (try (restore act) >>= end)
 
 ignoringIO :: IO () -> IO ()
 ignoringIO act = act `catch` \e -> const (pure ()) (e :: IOException)
@@ -301,9 +310,9 @@ data Shared = Shared
     -- ^ What `remember` wrote last.
   , compiler :: HscEnv
     -- ^ GHC's own state, made when something asks for it.
-  , standing :: TVar (Place, Int)
-    -- ^ The directory and environment in force and how many batches rely on them; -1 while they
-    -- change.
+  , whereabouts :: Turn FilePath
+    -- ^ The process's current directory.
+  , environment :: Turn [(String, String)]
   , stdouts :: Captured
   , serving :: TVar (Map.Map ThreadId (Fd, Unique))
     -- ^ Threads that run splices, and the batch each is at.
@@ -315,7 +324,8 @@ data Shared = Shared
     -- ^ How many object files the exact compiler's splices have had.
   }
 
-type Place = (FilePath, [(String, String)])
+-- | Something that there is only once in the process: what it is now, and how many splices rely on that; -1 while it changes.
+type Turn a = TVar (a, Int)
 
 newShared :: FilePath -> Captured -> IO Shared
 newShared libdir heard = do
@@ -327,25 +337,35 @@ newShared libdir heard = do
   env <- unsafeInterleaveIO (runGhc (Just libdir) getSession)
   dir <- getCurrentDirectory
   vars <- getEnvironment
-  at <- newTVarIO ((dir, vars), 0)
-  Shared linked symbols opened free' blank env at heard <$> newTVarIO Map.empty <*> newIORef Map.empty <*> newIORef 0 <*> newIORef 0
+  at <- newTVarIO (dir, 0)
+  with <- newTVarIO (vars, 0)
+  Shared linked symbols opened free' blank env at with heard <$> newTVarIO Map.empty <*> newIORef Map.empty <*> newIORef 0 <*> newIORef 0
 
--- | Run with the directory and environment of the module's package. Modules of one package run at
--- the same time; those of another wait.
-inPlace :: Shared -> Place -> IO a -> IO a
-inPlace s place act = bracket_ enter leave act
-  where
-    enter = do
-      change <- atomically $ do
-        (now, n) <- readTVar (standing s)
-        if n >= 0 && now == place then False <$ writeTVar (standing s) (now, n + 1)
-        else if n == 0 then True <$ writeTVar (standing s) (now, -1)
-        else retry
-      when change $ do
-        r <- try (setCurrentDirectory (fst place) >> setEnvironment (snd place)) :: IO (Either IOException ())
-        atomically (writeTVar (standing s) (place, 1))
-        either throwIO pure r `onException` leave
-    leave = atomically (modifyTVar' (standing s) (fmap (subtract 1)))
+-- | Make something what a splice needs, and keep it so until `leave`. Splices that need the same rely on it at the same time; others wait.
+enter :: Eq a => Turn a -> (a -> IO ()) -> a -> IO ()
+enter turn set wanted = do
+  change <- atomically $ do
+    (now, n) <- readTVar turn
+    if n >= 0 && now == wanted then False <$ writeTVar turn (now, n + 1)
+    else if n == 0 then True <$ writeTVar turn (now, -1)
+    else retry
+  when change $ do
+    r <- try (set wanted) :: IO (Either IOException ())
+    atomically (writeTVar turn (wanted, 1))
+    either throwIO pure r `onException` leave turn
+
+leave :: Turn a -> IO ()
+leave turn = atomically (modifyTVar' turn (fmap (subtract 1)))
+
+-- | Give this thread of the operating system a current directory of its own. The processes that it starts have it, too, but not other threads. Whether that works.
+ownDirectory :: FilePath -> IO Bool
+#if defined(darwin_HOST_OS)
+ownDirectory dir = (== 0) <$> withFilePath dir c_pthread_chdir_np
+
+foreign import ccall unsafe "pthread_chdir_np" c_pthread_chdir_np :: CString -> IO CInt
+#else
+ownDirectory _ = pure False
+#endif
 
 -- | Standard output and error of the process go to a file without a name, for what splices print.
 -- It holds the bytes from the last `drain` on.
@@ -596,7 +616,14 @@ data Conn = Conn
   , unit :: String
   , modul :: String
   , source :: String
-  , place :: Place
+  , folder :: FilePath
+    -- ^ The package's directory.
+  , variables :: [(String, String)]
+    -- ^ The environment for the splices. That of two modules can differ, by directories of build tools in `PATH`.
+  , own :: Bool
+    -- ^ Whether its thread has the package's directory for itself. Then its splices need the process's only if they do input or output, because they can do that in other threads.
+  , settled :: IORef Bool
+    -- ^ Whether the running splice relies on the process's directory.
   , extensions :: [Extension]
   , homes :: IORef Table
     -- ^ The object files of the project's modules. Those that aren't there yet have the stamp 0.
@@ -669,7 +696,9 @@ openingWith whole getExtensions s fd = do
   liftIO $ do
     made <- newIORef False
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
-    Conn s whole fd u m file (dir, vars) on
+    mine <- ownDirectory dir
+    free' <- newIORef False
+    Conn s whole fd u m file dir vars mine free' on
       <$> newIORef (Map.fromList objs) <*> pure which
       <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
@@ -838,12 +867,22 @@ conns = unsafePerformIO (newIORef Map.empty)
 
 -- | Run splices for `c` in this thread.
 running :: Conn -> IO a -> IO a
-running c act = inPlace (common c) (place c) $ do
+running c act = do
   me <- myThreadId
-  bracket_
-    (atomicModifyIORef' conns (\m -> (Map.insert me c m, ())))
-    (atomicModifyIORef' conns (\m -> (Map.delete me m, ())))
-    act
+  bracket_ (enter (environment s) setEnvironment (variables c)) (leave (environment s)) $
+    bracket_
+      (atomicModifyIORef' conns (\m -> (Map.insert me c m, ())))
+      (atomicModifyIORef' conns (\m -> (Map.delete me m, ())) >> unsettle)
+      (unless (own c) (settle c) >> act)
+  where
+    s = common c
+    unsettle = atomicModifyIORef' (settled c) (\b -> (False, b)) >>= \held -> when held (leave (whereabouts s))
+
+-- | Let the running splice rely on the process's directory. Who holds that one waits for nobody here, so nobody waits for ever.
+settle :: Conn -> IO ()
+settle c = do
+  held <- readIORef (settled c)
+  unless held (mask_ (enter (whereabouts (common c)) setCurrentDirectory (folder c) >> writeIORef (settled c) True))
 
 -- | Write a splice's result: 0 and the syntax, or 1 when it failed. The syntax is lazy, so the
 -- splice's code may still fail while it is written.
@@ -989,7 +1028,7 @@ instance Quasi S where
   qGetPackageRoot = pure "."
   qRunIO act = liftIO $ do
     me <- myThreadId
-    readIORef conns >>= maybe (pure ()) (\c -> writeIORef (didIO c) True) . Map.lookup me
+    readIORef conns >>= maybe (pure ()) (\c -> writeIORef (didIO c) True >> settle c) . Map.lookup me
     act
   qAddDependentFile f = conn $ \c -> modifyIORef' (files c) (f :)
   qAddTempFile suffix = liftIO $ do

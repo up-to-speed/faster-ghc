@@ -120,9 +120,10 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
   A change in a function of `Cubix.Language.Info` concerns the splices of 26 modules. They give the same as before, so none of these modules is compiled.
 - **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
   project's splices needed last time.
-- **Modules of a package run their splices at the same time.** They share that process's directory and environment, so both must be the
-  same for all of them. `fhc.limit.environment` leaves out the only variable that differs between our processes: with it, the modules of cubix
-  took turns, and 1.1 s of splices kept them waiting for 5 s.
+- **All modules run their splices at the same time**, each in the directory of its package. The thread that serves a module has a current directory of its own
+  (`ownDirectory` in `helper/Splice.hs`). Only a splice that does input or output needs the directory of the whole process, because it may start other threads, and then packages
+  take turns. When they always did, Cubix's four `Modularized` modules waited for each other, and all of Cubix took 3.8 s instead of 3.4.
+- **All modules have the same environment**, because there is only one for the process. `fhc.limit.environment` leaves out the only variable that differs between our processes.
 - **Each package that is built gets such a process of its own**, which starts as soon as the libraries that it needs are there (`Step.Serve`).
 - **It has 16 MB for new data for each of its 8 threads**, in pieces of 4 MB that a busy thread can take from an idle one. With GHC's usual
   4 MB, collecting garbage took a third of a splice's time.
