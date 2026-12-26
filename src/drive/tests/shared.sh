@@ -45,8 +45,13 @@ sed 's/Ropes.Word/Ropes.Secret/; s/addDependentFile "word.txt" >> //' ropes/src/
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import qualified Ropes.Word; import qualified Ropes.Secret/' ropes/src/Ropes.hs
 sed -i '' 's/^module Ropes (/module Ropes (words2, /' ropes/src/Ropes.hs
 sed -i '' 's/^report = \[/report = [words2, /; s/^import Ropes (total)/import Ropes (total, words2)/' climb/src/Climb.hs
-printf '\nwords2 :: String\nwords2 = Ropes.Word.word ++ " " ++ Ropes.Secret.word\n' >>ropes/src/Ropes.hs
+printf '\nwords2 :: String\nwords2 = Ropes.Word.word ++ " " ++ Ropes.Secret.word ++ " " ++ show (deep 1)\nforeign import ccall "deep" deep :: Int -> Int\n' >>ropes/src/Ropes.hs
 sed -i '' 's/^\( *\)Ropes.Table$/&\n\1Ropes.Word\n\1Ropes.Secret/' ropes/ropes.cabal
+# C code with a header that isn't in one of the package's `include-dirs` itself.
+mkdir -p ropes/cbits/inner
+echo '#define DEPTH 40' >ropes/cbits/inner/deep.h
+printf '#include "inner/deep.h"\nlong deep(long n) { return DEPTH + n; }\n' >ropes/cbits/deep.c
+sed -i '' 's|^  other-modules:|  c-sources:          cbits/deep.c\n&|' ropes/ropes.cabal
 
 # Another folder with the same sources.
 folder() { mkdir -p "$tmp/other"; rsync -a --exclude dist-newstyle "$tmp/one/" "$tmp/other/$1"; cd "$tmp/other/$1" || exit 1; }
@@ -62,8 +67,15 @@ cp -R dist-newstyle/fhc/exact "$tmp/alone"; rm -rf dist-newstyle
 check "with it, only what can't be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
 same() { (cd "$tmp/alone" && find . -name '*.dyn_*' -type f | sort) >"$tmp/files"; [ -s "$tmp/files" ] && while read -r f; do cmp "$tmp/alone/$f" "dist-newstyle/fhc/exact/$f" || return 1; done <"$tmp/files"; }
 check "all files are the same as without" 0 "" same
-check "the program runs" 0 "^first first$" "$fhc" run climb
+check "the program runs" 0 "^first first 41$" "$fhc" run climb
 check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
+
+c_code() { rm -rf dist-newstyle; "$fhc" build all -v2; }
+check "an object file of C code serves here, too" 0 "Compiling cbits/deep.c: done before" c_code
+echo '#define DEPTH 41' >ropes/cbits/inner/deep.h
+check "a changed header reaches C code" 0 "^first first 42$" "$fhc" run climb
+echo '#define DEPTH 40' >ropes/cbits/inner/deep.h
+check "what comes back needs no C compiler" 0 "Compiling cbits/deep.c: done before" "$fhc" build all -v2
 
 echo "waste x = ()" >>ropes/strands/Ropes/Strand.hs
 sed -i '' '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Strand.hs
@@ -83,9 +95,9 @@ check "elsewhere neither is compiled again: the splices are kept with the code t
 
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled
-check "and get its content" 0 "^second second$" "$fhc" run climb
+check "and get its content" 0 "^second second 41$" "$fhc" run climb
 for f in "$FHC_CACHE"/modules/*/*/*.o; do echo damaged >"$f"; done
 folder four
 check "damaged files are of no use" 0 "Ropes.Table" compiled
-check "nor do they reach a program" 0 "^first first$" "$fhc" run climb
+check "nor do they reach a program" 0 "^first first 41$" "$fhc" run climb
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

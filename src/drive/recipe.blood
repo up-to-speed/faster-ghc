@@ -1,0 +1,205 @@
+/// What a tool makes of a file: a module from a grammar or an `.hsc` file, an object file from a C source.
+namespace fhc.drive
+
+struct Recipe {
+    command: std.sys.Command
+    to: str
+    /// The files it reads, and other files for which it has to run again.
+    from: Vec<str>
+    doing: str
+    /// Where the command writes which files it has read, as a rule for `make`. Empty if it doesn't.
+    reads: str = ""
+}
+
+/// What a file was made from. It lies beside the file.
+@derive(std.Json)
+struct MadeFrom {
+    /// Stands for the command.
+    how: str
+    /// Those of `Recipe.from`, then the others that the command has read.
+    files: Vec<Stamp>
+}
+
+/// Whether the file is there and up to date.
+fn Recipe.is_done(r: Recipe) -> bool needs { std.sys.Fs } {
+    if !exists(r.to) { return false }
+    let m: MadeFrom = std.json.decode(std.sys.Fs.read_text("${r.to}.key") catch { _ => { return false } }) catch { _ => { return false } }
+    if m.how != r.how() || m.files.len() < r.from.len() { return false }
+    for i in 0..r.from.len() { if m.files[i].path != r.from[i] { return false } }
+    let before = m.files.clone()
+    for f in mut m.files { if !f.holds() { return false } }
+    // Only times have changed. With them, nothing has to be read the next time.
+    if m.files != before { std.sys.Fs.write_atomic("${r.to}.key", std.json.encode(m)) catch { _ => () } }
+    true
+}
+
+/// All files that a file was made from, if a recipe made it.
+fn sources_of(to: str) -> Vec<str> needs { std.sys.Fs } {
+    let m: MadeFrom = std.json.decode(std.sys.Fs.read_text("$to.key") ?? "") catch { _ => { return [] } }
+    [ f.path.clone() for f in m.files ]
+}
+
+fn Recipe.how(r: Recipe) -> str { digest("${r.command.program}\n${std.text.join(r.command.args, "\n")}") }
+
+/// Makes the file. Gives what the tool said, which has been shown then.
+fn Recipe.run(r: Recipe, report: Report) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Broken, std.sys.IoError } {
+    let since = std.sys.Clock.wall().ns
+    // As they are before the command reads them.
+    let made = MadeFrom { how: r.how(), files: [Stamp.take(f) for f in r.from] }
+    std.sys.Fs.make_dir_all(std.path.parent(r.to) catch { NotFound => "/" })?
+    report.detail(r.doing)
+    report.command(r.command)
+    let inside: Option<Vec<fhc.hsc2hs.NewFile>> = if r.command.program.ends_with("/hsc2hs") { fhc.cabal.hsc2hs_inside([r.command.clone()])[0].clone() } else { .None }
+    let said = ""
+    if inside is .Some(files) { for f in files { std.sys.Fs.write_atomic(within(r.command.cwd, f.path), f.bytes)? } } else {
+        let out = std.sys.Process.run_status(r.command) catch { std.sys.IoError { .. } => fail Broken { text: "Error: ${r.doing} needs `${r.command.program}`, which can't be started." } }
+        said = "${out.stdout}${out.stderr}".trim().clone()
+        if !(out.status is .Code { code: 0 }) { fail Broken { text: "$said\nError: ${r.doing} failed." } }
+        if said != "" { complain(said) }
+    }
+    if r.reads != "" {
+        for f in files_of_rule(std.sys.Fs.read_text(r.reads) ?? "") {
+            let s = Stamp.take(within(r.command.cwd, f))
+            if r.from.contains(s.path) { continue }
+            // The command may have read an older version of a file that has changed since. Without a hash, it runs again the next time.
+            if s.time >= since { s.hash = "" }
+            made.files.push(move s)
+        }
+        std.sys.Fs.remove(r.reads) catch { _ => () }
+    }
+    std.sys.Fs.write_atomic("${r.to}.key", std.json.encode(made))?
+    said
+}
+
+/// The files that a rule for `make` names behind the colon: `a.o: a.c \` and more lines, where a backslash stands before a space in a name.
+fn files_of_rule(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = (text.find(": ") catch { NotFound => return out }) + 1
+    let bytes = std.bytes.of_str(text)
+    let name: Vec<u8> = []
+    let i = start
+    while i <= bytes.len() {
+        let b = if i < bytes.len() { bytes[i] } else { '\n' }
+        let next = if i + 1 < bytes.len() { bytes[i + 1] } else { '\n' }
+        if b == '\\' && (next == ' ' || next == '#') || b == '$' && next == '$' {
+            name.push(next)
+            i += 2
+            continue
+        }
+        if b == ' ' || b == '\n' || b == '\\' && next == '\n' {
+            if !name.is_empty() { out.push(std.text.from_utf8_lossy(name)) }
+            name.clear()
+        } else { name.push(b) }
+        i += 1
+    }
+    out
+}
+
+/// Object files of C sources for all folders, beside the shared modules (`SharedModules`). The name of an entry stands for the command, the source and the names of
+/// the headers in the project; its variants differ in what was in the files that the C compiler read.
+struct SharedCode {
+    /// Their folder, or nothing if they aren't wanted.
+    dir: str
+    folders: Folders
+    /// Stands for the C compiler, and for what in the environment changes its results.
+    compiler: str
+}
+
+/// What is known about such an object file: its hash, what the C compiler said, and what that read besides the source.
+@derive(std.Json)
+struct SharedObject { hash: str, said: str, files: Vec<SharedFile> }
+
+/// Variables that C compilers look at, besides those of Nix's wrapper, which start with `NIX_`.
+const C_VARIABLES: [str; 8] = ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", "CCC_OVERRIDE_OPTIONS"]
+
+fn SharedCode.none() -> SharedCode { SharedCode { dir: "", folders: Folders { places: [] }, compiler: "" } }
+
+fn SharedCode.of(job: Job) -> SharedCode needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if job.foreign.is_empty() || job.root.len() < 2 || shared_dir() == "" { return SharedCode.none() }
+    let cc = job.tools.c_compiler()
+    let about = "$cc"
+    // macOS updates its compiler in place.
+    for f in [cc.clone(), "/var/db/xcode_select_link/usr/bin/clang", "/Library/Developer/CommandLineTools/usr/bin/clang"] { if look(f) is .Some(s) { about.push(" ${s.modified.ns} ${s.len}") } }
+    for v in job.tools.environment([]) { if v.starts_with("NIX_") || C_VARIABLES.any({ name: str => v.starts_with("$name=") }) { about.push("\n$v") } }
+    SharedCode { dir: shared_dir(), folders: Folders.of(job.root, job.state), compiler: digest(about) }
+}
+
+fn SharedCode.entry(c: SharedCode, r: Recipe, source: str) -> str {
+    let command = std.text.join(r.command.args, "\n")
+    let key = digest(c.folders.hide("$SHARED_VERSION ${c.compiler} $source\n${r.command.cwd}\n${r.command.program}\n$command\n\n${std.text.join(r.from, "\n")}"))
+    "${c.dir}/${key[..2]}/${key[2..]}"
+}
+
+/// Puts the object file in place if somebody made it of the same things before. Whether that was so.
+fn SharedCode.find(c: SharedCode, r: Recipe, report: Report) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if c.dir == "" || r.reads == "" { return false }
+    let made = MadeFrom { how: r.how(), files: [Stamp.take(f) for f in r.from] }
+    let entry = c.entry(r, made.files[0].hash)
+    for e in std.sys.Fs.list(entry) catch { _ => { return false } } {
+        if !e.name.ends_with(".json") { continue }
+        let file = "$entry/${e.name}"
+        let x: SharedObject = std.json.decode(std.sys.Fs.read_text(file) catch { _ => { continue } }) catch { _ => { continue } }
+        let others = [ Stamp.take(c.folders.show(f.name)) for f in x.files ]
+        let same = true
+        for i in 0..others.len() { same = same && others[i].hash == x.files[i].hash }
+        if !same { continue }
+        let placed = try {
+            std.sys.Fs.make_dir_all(std.path.parent(r.to) catch { NotFound => "/" })?
+            let _ = std.sys.Fs.copy_file("${file[..file.len() - 5]}.o", r.to)?
+            if Stamp.take(r.to).hash != x.hash { continue }
+            for s in others { if !r.from.contains(s.path) { made.files.push(s.clone()) } }
+            std.sys.Fs.write_atomic("${r.to}.key", std.json.encode(made))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !placed { continue }
+        report.detail("${r.doing}: done before, here or in another folder")
+        if x.said != "" { complain(c.folders.show(x.said)) }
+        if is_older_than_a_day(file) { std.sys.Fs.set_times(file, .Omit, .Now) catch { _ => () } }
+        return true
+    }
+    false
+}
+
+/// Keeps an object file that was just made. Says why that can't be, or nothing.
+fn SharedCode.keep(c: SharedCode, r: Recipe, said: str) -> str needs { std.sys.Fs } {
+    if c.dir == "" { return "nothing is shared" }
+    if r.reads == "" { return "nobody knows what it was made from" }
+    let made: MadeFrom = std.json.decode(std.sys.Fs.read_text("${r.to}.key") ?? "") catch { _ => { return "nobody knows what it was made from" } }
+    let x = SharedObject { hash: Stamp.take(r.to).hash, said: c.folders.hide(said), files: [] }
+    for f in made.files {
+        if f.hash == "" { return "${f.path} has changed" }
+        if f.path != r.from[0] { x.files.push(SharedFile { name: c.folders.hide(f.path), hash: f.hash.clone() }) }
+    }
+    let entry = c.entry(r, made.files[0].hash)
+    try {
+        if c.folders.are_in(std.sys.Fs.read(r.to)?) { return "it contains the name of the project's folder" }
+        if (std.sys.Fs.list(entry) catch { _ => [] }).len() >= 2 * MAX_VARIANTS { std.sys.Fs.remove_tree(entry)? }
+        std.sys.Fs.make_dir_all(entry)?
+        let stem = "$entry/${digest(std.json.encode(x.files))[..12]}"
+        let _ = std.sys.Fs.copy_file(r.to, "$stem.o")?
+        // Without this file the other doesn't count.
+        std.sys.Fs.write_atomic("$stem.json", std.json.encode(x))?
+        ""
+    } catch { std.sys.IoError { path, .. } => "$path can't be written" }
+}
+
+/// Makes the file if it isn't up to date. False if that fails; that has been reported then.
+fn Recipe.follow(r: Recipe, shared: SharedCode, report: Report) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if r.is_done() || shared.find(r, report) { return true }
+    let why = ""
+    try {
+        let said = r.run(report)?
+        let not_kept = shared.keep(r, said)
+        if not_kept != "" { report.detail("${r.to} isn't kept for other folders: $not_kept") }
+    } catch {
+        Broken { text } => why = move text,
+        std.sys.IoError { path, .. } => why = "Error: $path can't be read or written.",
+    }
+    if why != "" { complain(why) }
+    why == ""
+}
+
+test "the files that a C compiler has read" {
+    assert files_of_rule("out/a.o: a.c \\\n  /x/b.h c\\ d.h \\\n  e$$$$f.h\n") == ["a.c", "/x/b.h", "c d.h", "e$$f.h"]
+    assert files_of_rule("a.o: a.c") == ["a.c"] && files_of_rule("") == []
+}
