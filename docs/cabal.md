@@ -1,0 +1,130 @@
+# cabal
+
+`src/cabal` does what cabal 3.14.1.0 does, 10 to 40 times faster where cabal itself is the slow part: the same install
+plan and `plan.json`, the same unit ids, the same calls of GHC and its tools, the same files in `dist-newstyle` and in the
+store, the same first configuration file, the same messages.
+
+    blood build fhc.cabal.main.main -o cabal
+    cabal build all
+
+On a project of 253 units, with nothing changed, `cabal build all --dry-run` takes 4 ms instead of 160. After a change to
+its constraints it takes 44 ms instead of 1680. The rest of a build is GHC's time.
+
+The commands are `build`, `install`, `haddock`, `test`, `bench`, `run`, `repl`, `list-bin`, `exec`, `configure`, `freeze`,
+`update`, `sdist`, `check`, `path` and `clean`, also for scripts (`cabal run x.hs`) and for sessions without a project. The
+other commands say that they aren't supported yet.
+
+## How it works
+
+A command goes through these parts from top to bottom, but for the solver's log and the messages nothing goes back up.
+
+| Folder | What it does | From the original |
+|---|---|---|
+| `tool` | command line, targets, messages, one file for each command | `Distribution.Client.Cmd*`, `Setup`, `TargetSelector` |
+| `project` | user's and project's settings, packages in the project, git checkouts, scripts | `ProjectConfig`, `ParseUtils`, `ScriptUtils`, `VCS` |
+| `syntax` | versions, `.cabal` files, conditions, the way Cabal prints all of these | `Cabal-syntax` |
+| `check` | the 139 checks of a package, for `cabal check` and before a package is built | `PackageDescription.Check` |
+| `index` | the package index: cache, revisions, directories of archives, `cabal update` with its signatures | `IndexUtils`, `hackage-security` |
+| `installed` | GHC's package databases | `InstalledPackageInfo`, `ghc-boot` |
+| `solve` | the solver | `cabal-install-solver` |
+| `plan` | units, their ids and hashes, `plan.json`, what has to be built | `ProjectPlanning`, `PackageHash`, `ProjectPlanOutput` |
+| `units` | downloads, unpacks and builds units, several at once, and puts them into the store | `ProjectBuilding`, `Store`, `FetchUtils` |
+| `setup` | configures and builds one component as `Setup.hs` would | the library `Cabal`, `Distribution.Simple` |
+
+The first comment of each file names the modules that it comes from.
+
+**An unchanged project isn't planned again.** `dist-newstyle/cache/fhc-plan` has the last plan with the time and size of
+every file that it depends on. If all are as they were, the command starts from there. Next to it, `fhc-settings` has what
+the settings were read from: like cabal, the program only says what is odd about them when they have changed.
+
+**A program is asked once about itself, not once in each project.** `ghc --info` and the versions of `ar`, `ld`, `haddock`
+and so on take longer than planning. The answers are in `~/.cache/cabal/fhc`, each with the time and size of the program's
+file. An answer that also depends on where one asks stays in the project's `dist-newstyle/cache`: that of `/usr/bin/cc` and
+its like, which pass the question on to the selected Xcode, and that of links to version managers such as mise and asdf.
+
+**The order of things is part of the result.** The solver takes the first plan that it finds, so goals, versions and flags
+are tried in the original's order. Hashes depend on the order of fields. Where the original's order comes from a Haskell
+`Map` or from a walk over a graph, the code says so.
+
+**`setup` replaces the process that runs `Setup.hs`.** Only packages with build type `Custom` still have their own one
+compiled. The driver (`src/drive`) uses `plan_project` of this folder to plan, and `units` to build what is missing in
+the store. A program that wants a whole command calls `fhc.cabal.main.run`; `fhc.cabal.has_command` says whether there is
+one for these words.
+
+**GHC's own ghc-pkg and hsc2hs run inside this program** (`src/ghc_pkg`, `src/hsc2hs`), which saves 50 ms for each unit and 230 ms
+for each `.hsc` file. A component's `.hsc` files are converted at the same time. `setup/inside.blood` recognises both programs by the
+scripts that GHC installs. Any other program in their place is started, and so is hsc2hs itself for a file with a mistake in it.
+
+**Checkouts are packed as `cabal sdist` packs them.** The archive's hash goes into the unit id, so `units/deflate.blood`
+gives the same bytes as zlib 1.3.1 at its default level.
+
+## Tests
+
+`tests/cabal/run.sh` takes 50 seconds on fast cores and doesn't need the original, whose answers are recorded:
+
+- `session.py` runs 1241 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
+  of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
+  questions as the real ones do, note how they are called, and write small files.
+- `plans.py` plans 157 packages from Hackage and compares `plan.json`.
+- `update.py` runs `cabal update`, downloads, and projects with parts from the network against a server of its own, which
+  also sends files that are damaged, too short, wrongly signed or missing.
+- `odd.py` damages `.cabal` files, project files, the user's configuration and options in 900 ways, and compares what is
+  refused, in what words, and what is made of the rest. It also builds a package 60 times, each time with other fields and
+  options. `odd.py --random SEED COUNT` asks the original about other files.
+
+`session.py --real` builds seven more projects with the real GHC and Haddock and compares all files (4 minutes).
+`packages.py` asks the original, too: it builds 107 packages from Hackage with stand-ins, in one project, with `--tests`
+their test suites as well, or with `--store` from their archives into a store.
+`session.py --again CASE` records what the original does; it has to be there then. Programs, index and homes are chosen in
+`places.py`. Nothing touches the user's own cabal directories, which are only read.
+
+A new behaviour is best tested by a line in a case's `session`: record it, and see what differs.
+
+## What is different
+
+On purpose:
+
+- Downloads run at the same time, after a failed one too. The messages are in the original's order.
+- A git repository that was just fetched isn't fetched a second time, and checkouts at the right commits not at all. An
+  archive that `packages:` names by its address is downloaded once. The original asks for it again in the next run, and in
+  each one if the server doesn't name versions.
+- An archive in the cache that doesn't match the index is downloaded again. The original says that it will do so, and then
+  uses the damaged file.
+- `Setup.hs` is compiled once and then kept until something it depends on changes. The original compiles it before each
+  step.
+- pkg-config and other tools are only looked for when a package needs them, so a warning about a broken one that nobody
+  needs doesn't come.
+- For a script, and for a package in the project's root when that isn't the current directory, the original leaves empty
+  directories in the current one.
+- When a server that signs nothing is asked again for its list, it hears which version is at hand. The original sends the
+  path of its note about the version instead, so such a server sends the list anew every time.
+- After a damaged `01-index.cache` or `01-index.tar.idx` the files are made anew. The original stops in some of these cases.
+- The solver gives up after 400 million steps instead of running for hours.
+- A change in a file that a project file imports counts at once. The original goes on with what the file said before, until
+  another file of the project changes. In the same way a change of `package-dbs` makes it solve anew, and
+  `install --ignore-project` always ignores the project.
+- If a library was built again at another optimization level and the program that uses it wasn't, the program's search
+  path names the directory that the library is in now.
+- `setup-config` isn't written, because only `Setup.hs` reads it.
+
+Because it matters little:
+
+- `-v2` and `-v3` say less than the original. The solver's log at `-v3` is the same.
+- Errors about files that can't be read or written have other words than GHC's exceptions.
+- If a session has several components, they come in the order of their names; the original leaves it to the file system.
+- Archives with documentation have their files in the order of names, for the same reason.
+- curl fetches everything. The original asks for `http:` addresses itself, and so has other words when it can't connect.
+
+As the original does, although it looks wrong: `clean --save-config` saves nothing, `--haddock-options` has no effect,
+`install` never finds the programs in an archive that is given by its address, and a code generator is looked for in the
+wrong directory when a test suite of the same package uses it.
+
+## What is missing
+
+- the commands `haddock-project`, `init`, `list`, `info`, `get`, `outdated`, `gen-bounds`, `upload`, `report`,
+  `user-config`
+- packages with `signatures` (Backpack), and the build type `Make`
+- signed repositories at a `file:` address
+- checkouts with anything but git; downloads with anything but curl
+- `--semaphore`, `build-info.json`, `--report-planning-failure`, and the solver without backjumping
+- anything but macOS on arm64, and other compilers than GHC

@@ -1,0 +1,149 @@
+# Using fhc in a project
+
+`fhc` builds Haskell projects that use cabal. Put its `bin` directory first on PATH, and everyone
+who types `cabal build` or `cabal test` there, agents included, waits a second instead of minutes.
+
+Building all of our second project (74 modules, six programs) on a 16-core Mac:
+
+| | cabal, as the project is set up | cabal with `-O0` | fhc |
+|---|---|---|---|
+| First build of the project's own packages | 511 s | 59 s | 0.3 s |
+| Type changed in a module most others use | 206 to 270 s | not measured | 0.18 s |
+| Function added in one module | 12.1 s | 10.7 s | 0.05 s |
+| Nothing changed | 0.2 s | 0.2 s | 0.004 s |
+| First start of a program after a build | 0.9 s | 1.0 s | 0.02 to 0.2 s |
+
+A new worktree builds as fast, because fhc remembers the packages that come from git. cabal clones them again.
+
+The very first build takes about 5 s more, once: fhc compiles its helper programs. It also takes 2 s to read the interfaces of
+all packages. When packages change later, fhc reads only the new ones, which takes 0.1 to 0.5 s.
+
+## Build fhc
+
+```sh
+cd ~/faster-ghc
+. tools/env.sh
+blood build fhc.main -o out/fhc
+```
+
+`bin/cabal` and `bin/fhc` start the program you just built. Nothing gets installed.
+
+## Switch it on for one project
+
+`bin/cabal` stands in for cabal. It gives `build`, `test`, `run`, `bench`, `list-bin` and `clean` to
+fhc, and every other command to fhc's own port of cabal or to the real one, which it finds further along PATH.
+
+**With devenv**, create `devenv.local.nix` next to `devenv.nix`. devenv reads it by itself, and
+projects made by `devenv init` keep it out of git:
+
+```nix
+{ ... }: {
+  enterShell = ''
+    export PATH="$HOME/faster-ghc/bin:$PATH"
+  '';
+}
+```
+
+**Without devenv**, put the same `export` line in the project's `.envrc`, or type it in the shell
+that starts the agent.
+
+To check, run `devenv shell -- which cabal`: it should print the path of `faster-ghc/bin/cabal`.
+
+## Switch it off
+
+Delete the `export` line. To use the real cabal for a single command, set `FHC=off`:
+
+```sh
+FHC=off cabal build all
+```
+
+The two don't disturb each other. fhc keeps everything in `dist-newstyle/fhc` and never touches what
+cabal built, so the first real `cabal build` after a switch continues where cabal left off.
+
+## What changes for you
+
+- **Programs aren't optimized** unless you pass `-O1`. fhc ignores `-O` settings in `.cabal` and
+  project files, because optimizing takes most of a build's time. Results for `-O0` and `-O1` are
+  kept side by side.
+- **Packages that aren't built yet aren't optimized either**, for example those of a new commit in `cabal.project`.
+  Even a package that asks for `-O2`, in its `.cabal` file or in a source file, doesn't get it. fhc keeps what it builds in
+  `~/.cache/fhc/store`. It uses the optimized packages in cabal's store too, but never writes there. If your
+  program runs too slowly that way, build once with `-O1` or with `FHC_PACKAGES=cabal`: the real cabal then builds the missing
+  packages into its own store, and fhc uses those from then on.
+- **Programs are somewhere else.** `cabal run` and `cabal list-bin NAME` find them. A script that
+  spells out `dist-newstyle/build/…/NAME` gets the program cabal built last, which may be old.
+- **Programs load all their packages as one library**, which another process makes after a project's
+  first build. The next build that links something uses it. Until then programs take 0.2 s to start, and
+  from then on 0.02 s. The library is in `~/.cache/fhc/bundles` and takes 100 MB, or 280 MB if a package needs GHC's own
+  library, once with `-threaded` and once without. Copies of a program need it too, so they work on this machine
+  only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
+  A new program's first start takes 0.1 to 0.4 s longer, because macOS examines it.
+- **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
+  the same; `cabal check` stays what it was.)
+- **The fast compiler prints no warnings.** `FHC_COMPILER=ghc cabal typecheck` shows GHC's.
+- **A process stays behind** after a build, so the next one can start where it left off. It belongs to
+  the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB.
+  GHC, if the project needed it, takes 0.6 to 4 GB while it works and half of that afterwards. At most
+  three GHC processes run at once. `FHC_SERVER=off` does without them.
+- **A build has a limit on memory**: half of what the machine has, and at most 16 GB. A splice that allocates
+  for ever ends with an error that names its module, and doesn't freeze your Mac. `FHC_MEMORY=32` allows
+  32 GB. Programs you run have no limit, and neither do packages that the real cabal builds.
+
+Messages, exit codes and test logs follow cabal's and GHC's format. `-v2` adds the commands fhc runs
+and how long each step takes.
+
+## Which compiler compiles your project
+
+fhc has two Haskell compilers of its own. Both read the packages GHC compiled, and their programs link with
+them. fhc takes the first that can do the job, and `-v2` says why it passed one over:
+
+1. **The fast one** compiles a whole project or nothing of it, because its object files don't mix with those of others. One module that
+   needs something it lacks, such as arrow notation, `-Werror`, an hs-boot file or a C header of a package, rules it out.
+2. **The exact one** makes the same files as `ghc -O0`. GHC compiles the modules that this one can't, and fhc names them:
+   `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
+   such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the
+   few warnings that fhc can't word. All other warnings it prints itself, as GHC does.
+3. **GHC** compiles everything if the project uses another GHC than 9.8.4, or all of a component asks for optimization, profiling, a
+   preprocessor (`-F`) or a plugin, or if it has to compile a module whose splices run code of another library of the project.
+
+**GHC has the last word on errors.** If fhc finds one, GHC decides whether it is real, and you read GHC's message. After the fast
+compiler that takes 1.4 s for the first error and 0.2 s for the next ones.
+
+**A module that takes fhc's compiler too much memory goes to GHC too.** Its processes, one for each processor, share the limit.
+
+`FHC_COMPILER` picks one: `own` (the fast one), `exact`, `ghc`, or `ghc-modules`, which has GHC compile every module in a process of its own.
+
+## What fhc leaves to cabal
+
+fhc says so on standard error, then cabal gets the same words:
+
+- **Commands**: `repl`, `haddock`, `install`, `exec`, `update` and the rest.
+- **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
+- **Packages** with a custom `Setup.hs`, or a `cabal-version` newer than the Cabal library that
+  comes with the project's GHC.
+- **Components** that are foreign libraries or `detailed` test suites, or that use Backpack, `c2hs`
+  or `-prof`. fhc still builds the others when you name them.
+
+If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). The real one is
+only started for commands that the port lacks, such as `get`, `init` and `list`, and always with `FHC_PLANNER=cabal`.
+
+fhc chooses the versions of the packages you depend on itself, the way cabal 3.14.1.0 does. If your cabal is another
+version, or the project has something fhc's planner lacks, cabal chooses them and also builds the missing ones: `-v2` says
+why, and `FHC_PLANNER=cabal` always has cabal do it.
+
+## If something looks wrong
+
+- `fhc clean` deletes `dist-newstyle/fhc` and stops the project's GHC process.
+- `FHC_COMPILER=ghc cabal build` compiles with GHC. If that behaves differently, one of fhc's own compilers is
+  at fault: `FHC_COMPILER=exact` and `FHC_COMPILER=own` tell which.
+- `FHC_SERVER=off FHC_COMPILER=ghc cabal build` compiles with a fresh `ghc --make`. If only that behaves
+  differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`.
+- `FHC_PLANNER=cabal cabal build` has cabal choose the packages.
+- `FHC_PACKAGES=ghc cabal build` has GHC compile the missing packages, which fhc's exact compiler otherwise does as far as it can. To
+  build all of them again, delete `~/.cache/fhc/store`.
+- `FHC=off cabal build` shows what cabal does.
+
+fhc compiles a few small helper programs with your GHC the first time it meets a GHC version, and
+keeps them in `~/.cache/fhc` (or in `$FHC_CACHE`), together with what it read from the packages you use: 30 MB for each set of packages,
+and, once the exact compiler has worked, a copy of each package's interface files. For a project with 240 packages those are 160 MB.
+All projects share them, and fhc deletes what nothing has used for 30 days.

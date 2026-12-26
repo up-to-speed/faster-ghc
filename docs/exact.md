@@ -1,0 +1,186 @@
+# The exact compiler
+
+`src/exact` compiles a module to the same bytes as `ghc -O0` (GHC 9.8.4, arm64 macOS): the same `.o`, the same `.hi`.
+It is a port of GHC's own pipeline, one stage at a time. Every stage takes and returns plain data, and for every boundary
+there is a program that asks GHC for the real data, so each stage is written and tested on its own.
+
+## Stages
+
+| Stage | Files in `src/exact/` | Ported from (`compiler/GHC/`) | In → out |
+|---|---|---|---|
+| Flags | `flags` | `Driver/{Session,Flags}` | command line and pragmas → what is on |
+| Parser | `parse`; `src/{lex,cpp,parse}` (shared with v1) | `Parser`, `SysTools/Cpp` | text → parsed tree |
+| Interfaces, reading | `hi` | `Iface/{Binary,Syntax,Type}`, `IfaceToCore` | `.hi` → declarations |
+| Renamer | `rn` | `Rename` | parsed tree → renamed tree |
+| Type checker | `tc` | `Tc` | renamed tree → checked tree with evidence |
+| Desugarer | `ds` | `HsToCore` | checked tree → Core |
+| Core passes | `simpl` | `Core/{SimpleOpt,Opt/*}`, `Iface/Tidy` | Core → Core |
+| Core to STG | `tostg` | `CoreToStg/Prep`, `CoreToStg`, `Stg` | tidied Core → STG |
+| STG to Cmm | `stgcmm` | `StgToCmm` | STG → Cmm |
+| Cmm passes | `cmm` | `Cmm/{Pipeline,LayoutStack,ProcPoint,Info,Info/Build,...}` | Cmm → raw Cmm |
+| Native code | `ncg` | `CmmToAsm`, `Cmm/Opt` | raw Cmm → instructions |
+| Assembler | `asm` | clang's assembler | instructions → `.o` |
+| Interfaces, writing | `hi` | `Iface/{Make,Recomp}` | tidied module → `.hi` |
+
+`src/exact/backend` runs the stages from Core to STG to the assembler as one function. **`src/exact/compile` runs all of them**: `start_module` reads the options and
+the source, `finish_module` gives the object and the interface.
+
+**Everything from the renamer to CorePrep shares the namespace `fhc.exact.core`**, with files in different folders, because it all works on one
+`Store` and Blood has no relative names. Names must be unique in it, so functions are methods: of `Store` if they only need types and names, of
+`Tc` in the renamer, the type checker and the desugarer ([typecheck.md](typecheck.md)), and of a struct of its own for each Core pass. The back
+end's namespaces are `fhc.exact.{stg,stgcmm,cmm,ncg,asm}`.
+
+Where the stages stand:
+
+| Stage | State |
+|---|---|
+| Assembler | done: 1,326 of 1,326 objects are clang's ([asm.md](asm.md)) |
+| Native code | done: 2,578 of 2,578 objects are GHC's when it starts from GHC's raw Cmm ([ncg.md](ncg.md)) |
+| Cmm passes | done for `-O0`: 888,768 of 888,768 groups are GHC's, with all their unique numbers ([cmm.md](cmm.md)) |
+| Core to STG | done for `-O0`, CorePrep included: 425,948 of 425,951 bindings after CorePrep and 433,256 of 434,015 of the final STG are GHC's, uniques included, in GHC's own packages (`ghc` too) and Hackage; 757 of the others are in modules that switch `-O` on themselves ([tostg.md](tostg.md)) |
+| STG to Cmm | done for `-O0`: 655,518 of 655,518 groups of GHC's own packages are GHC's, with all their unique numbers. From GHC's STG on to the object file, 3,498 of 3,498 objects are GHC's ([stgcmm.md](stgcmm.md)) |
+| The whole back end | `fhc.exact.backend.compile`, from the tidied program to the object file: 3,030 of 3,081 object files are GHC's; the other 51 differ only in numbers of local labels ([tostg.md](tostg.md), "Numbers"). `Data.Map.Internal` takes 23 ms; GHC takes 190 ms for the same stages without the assembler |
+| Desugarer | done: 3,132 of 3,146 modules of Hackage and GHC's own packages are GHC's (names without unique numbers), none differs ([ds.md](ds.md)) |
+| Core passes | done for `-O0`: after each of the three passes, 3,126 of 3,146 modules of GHC's own packages and Hackage are GHC's, uniques included; the others switch `-O` on themselves, but for one that imports such a module ([simpl.md](simpl.md)) |
+| Types and coercions | done: GHC's functions on them, which all stages before STG use ([core.md](core.md)) |
+| Deriving | done: on 627 of 627 groups of declarations of Hackage and GHC's own packages the instances, their code and all unique numbers are GHC's ([deriving.md](deriving.md)) |
+| State of the front end | done: `Tc`, constraints, evidence, origins, for the renamer, the type checker and the desugarer ([typecheck.md](typecheck.md)) |
+| Syntax tree | done: read and printed at all three stages, for every module of the corpus and of GHC ([syntax.md](syntax.md)) |
+| Reading interfaces | done: what we load from GHC's own files and a cabal store's is what GHC loads ([hi.md](hi.md)) |
+| Writing interfaces | done: from GHC's own inputs, whole files come out byte for byte, with all fingerprints: 1,288 modules of 126 Hackage packages and GHC's `base`, `containers`, `template-haskell` ([hi.md](hi.md)) |
+| Parser | done: GHC's tree for every module of the corpus and of GHC's own packages |
+| Renamer | done: 3,225 of 3,226 modules of Hackage and GHC's own packages are GHC's |
+| Type checker | done: 1,347 of 1,348 modules of Hackage are GHC's; the last one has a splice, which the tool for this comparison doesn't run ([typecheck.md](typecheck.md)) |
+| Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 379 come out as GHC's, 186 of them but for numbers in local labels; 105 are refused by both; 74 go to GHC, 47 of which it refuses and 22 of which ask for options such as `-ddump-splices`; 6 have GHC's interface and an object that differs in the order of a reference table or the number of a quoted name |
+| Whole modules, from the source to both files | of 1,348 Hackage modules, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 aren't ported: 4 ask for `-O` themselves, 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,066 interfaces and 1,042 objects are GHC's; 6 modules ask for `-O2` or `-fspec-constr` and aren't ported |
+
+`-O0` still runs several passes over Core: the simple optimiser after desugaring, one run of the simplifier with
+occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfaces, except the compulsory ones.
+
+## What "the same bytes" means
+
+- Measured: `ghc -O0` gives the same `.o` for a module every time it is run the same way. Between `--make` and one-shot `-c`,
+  only the numbers inside local label names (`_Lc1WQ_info`) differ: they are GHC's unique numbers, taken from one counter that runs
+  through the whole compilation. Code, data and relocations are the same.
+- So we aim in three steps: (1) `.o` equal apart from the numbers in local label names; (2) `.hi` equal; (3) the numbers too, against
+  one-shot `ghc -O0 -c`, which is how GHC's own build compiles.
+- **The order of a static reference table is the order of its names' numbers**, and imported names get theirs when their interface file is opened. So step 1 needs
+  files opened in GHC's order, which needs GHC's laziness ([hi.md](hi.md)). With `--make` the tables also depend on the modules compiled before in the same process.
+- Modules that switch on `-O` themselves are outside this goal (13 in GHC's source, 5 in the corpus): GHC compiles them.
+- For step 3 a port must take unique numbers from the supply exactly where GHC does, including laziness: `fhc.exact.Uniques`
+  behaves like GHC's `UniqSupply`, whose nodes get a number when first looked at. Keep the calls in place even where it seems pointless.
+  Where GHC takes a unique without looking at it, call `take_later`; the stage that first looks at it calls `look`.
+- Where GHC iterates over a map or set keyed by uniques (`LabelMap`, `UniqFM`, `UniqSet`, `VarEnv`), the order is that of the unique numbers.
+  Where it uses the deterministic versions (`UniqDFM`, `DVarSet`), it is insertion order. The port must do the same.
+
+## How to port
+
+- One GHC module becomes one file (or a few) with a first line `/// Ported from GHC.X.Y.` and the same function names in snake_case.
+  A reader should be able to hold both side by side. Leave out what `-O0` on arm64 macOS can never reach (profiling, ticky, other
+  platforms, `-g`, debug assertions) and say so in one line where it is cut.
+- Laziness, knots and closures become explicit state: a `mut` struct for the monad, ids instead of recursive values, enums instead of
+  stored functions. Data structures may be faster ones, if the order of iteration is preserved.
+- Shared types are in `src/exact/base.blood`, `src/exact/cmm/cmm.blood`, `src/exact/stg/stg.blood`, `src/exact/core/*.blood`, `src/exact/hs/tree.blood`. The track that needs a change to one
+  makes it, keeps it small, pushes it at once and writes a line to `$W/share/notes/exact-types.md`.
+- What we can't do yet is reported as `fhc.diag.Diag` with code `fhc.diag.UNSUPPORTED`, never a trap: that module then goes to GHC.
+
+## How the driver runs it
+
+`fhc.exact.core.Session` (`src/exact/compile/session.blood`) is a compiler that stays for many modules. It starts with the packs of all packages and an
+image of what GHC knows without reading a file (`helper/builtin-9.8.4.txt`, which `out/stages --builtin FILE` writes), finds each module's imports itself, and
+takes the interface files of the project's own modules as they are made. `src/drive/exact_worker.blood` is the process around it.
+
+**The process answers twice**: when the interface file is there, so that others can go on with it, and when the object file is. The code generator can still refuse a
+module after the first answer. GHC then compiles it, and if its interface were another one, the build would start again without the exact compiler.
+
+**A module may not depend on those compiled before it in the same process.** Strings, names and the places of declarations stay in the store; unique numbers,
+declarations and which files are open start anew (`src/exact/hi/reuse.blood`). `compilespeed --one-store --digest FILE` compares: its checksums must be
+those of a run without `--one-store`. `src/drive/tests/exact.sh` builds a project with this compiler and with `ghc -c` alone and compares the files.
+`tests/packages/compilers.sh PROJECT` does the same with all packages that a project lacks, and lists the modules that GHC still had to compile, with the reasons.
+
+## How splices run
+
+**A splice becomes an object file, and a process with GHC's libraries runs it** (`helper/Splice.hs`). GHC interprets the same expression as byte code. The
+renamer stops at a splice; `Tc.run_splice` (`src/exact/th/run.blood`) type checks the expression, takes it through all later stages, and sends the object
+file with its one symbol. The process loads it with the code it needs, runs it, and sends the syntax back, which `src/exact/th/convert*.blood` turns into a
+parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
+
+- **The process asks when a splice wants to know something.** `reify`, `lookupName` and the like become questions, and the compiler answers from its
+  `Store` (`src/exact/th/reify*.blood`).
+- **New names have GHC's numbers.** Each message has the next free number, because `newName` in the process and the compiler take numbers from one counter.
+  Before GHC runs an expression, the simplifier and CorePrep go over it and take numbers. We do the same (`Tc.compile_splice`); the code that we make from the result
+  takes none, because GHC makes byte code from it.
+- **The code that a splice needs decides about recompilation.** GHC writes into the interface which object files and libraries it loaded for a splice, with
+  their hashes. `src/exact/th/needed.blood` finds the same ones, from the external names in the splice's code.
+- **Typed splices run after type checking**, when their types are known (`src/exact/th/typed.blood`), then the finalizers of all splices, then the module's
+  exports are checked. Annotations are expressions that run in the same way (`src/exact/th/annotation.blood`), except for strings, which need no process.
+- **The process starts with the first splice that runs.** `SpliceServer` gives its address; the driver keeps one process for each project,
+  and one for each package while it builds it.
+- **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So do splices that fail
+  or report an error, `addTopDecls`, `reifyAnnotations`, `addForeignSource` and `addCorePlugin`.
+
+What can differ from GHC's files: numbers in local labels, where GHC opens interface files while it links byte code, and sometimes the order of a reference table,
+which follows from those numbers.
+
+    tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`
+
+## Testing whole modules
+
+    tests/compile/run.sh [CASE..]     # from the source to the `.hi` and the `.o`, against `ghc -O0 -c`
+
+A case is a folder of Haskell files, with `options` for flags of GHC. `boot` has modules that import each other through `hs-boot` files, `quotes` has quotations of
+every kind of syntax, `lines` has files that generators leave, `cheap` has options that change something even without optimization, `annotations` has annotations that
+are strings, `stubs` has foreign declarations that need C code, and `static` has static pointers. GHC compiles each module in a process of its own, because with
+`--make` the order of reference tables depends on the modules before.
+
+## Testing a stage alone
+
+`tools/oracle/stages/` is a Haskell program built with the GHC API. `build.sh` there makes `out/stages`, which compiles as `ghc` would, with
+the same command line, the same `.o` and `.hi` files, and also writes the data at the boundaries it is asked for:
+
+    out/stages --stage cmm,rawcmm --dump DIR -O0 -c M.hs      # writes DIR/M.cmm and DIR/M.rawcmm
+    tools/oracle/stages/export.py async-2.2.6                 # whole packages; -h lists the options
+
+`tools/oracle/stages/ghc_source.py TREE OUT` prepares GHC's own compiler and libraries, and `export.py --args OUT/args base-4.19.2.0` takes them.
+
+| Stage | What it is | Reader |
+|---|---|---|
+| `ps`, `rn`, `tc` | the parsed, renamed and type-checked module ([syntax.md](syntax.md)) | `fhc.exact.core.SyntaxDump` |
+| `solve` | each group of constraints that the solver gets, and what it makes of it | `fhc.exact.core.SolveDump` |
+| `deriving` | each group of derived instances | `fhc.exact.core.DerivingDump` |
+| `lookups` | GHC's answers to look-ups of instances and to reductions of type families | `fhc.exact.core.Dump` |
+| `iface` | what goes into a new interface file | `fhc.exact.core.NewIfaceDump` |
+| `dsraw` | the program that the desugarer makes (`ModGuts`), before the simple optimiser | `fhc.exact.core.Dump` |
+| `ds` | the same after the simple optimiser, as the Core passes get it | `fhc.exact.core.Dump` |
+| `checks` | answers of GHC's functions on the types and coercions of a program | `fhc.exact.core.Dump` |
+| `simpl` | the program after the Core passes | `fhc.exact.core.Dump` |
+| `tidy` | the program after tidying (`CgGuts`) | `fhc.exact.core.Dump` |
+| `prep` | the program after CorePrep | `fhc.exact.core.Dump` |
+| `stg0` | the STG program that CoreToStg makes, before unarisation | `fhc.exact.stg.Dump` |
+| `stg` | the final STG program that STG to Cmm gets, and what it asks about types | `fhc.exact.stg.Dump` |
+| `cmm` | the groups that `cmmPipeline` gets, of Haskell modules and of `.cmm` files | `fhc.exact.cmm.Dump` |
+| `rawcmm` | the raw groups that the native code generator gets | `fhc.exact.cmm.Dump` |
+
+Each boundary has one Haskell file there and one reader in Blood next to the types it fills, built on `fhc.exact.DumpReader`;
+the track that consumes the data owns both. The text format follows the Blood declarations mechanically:
+
+- A value is its variant's name followed by its fields in declared order, separated by spaces or newlines. A struct is just its fields.
+- A list is its length, then its items. A `bool` is `0` or `1`. Numbers and uniques are decimal.
+- A string is in double quotes; every byte outside printable ASCII, and `"` and `\`, is written `\xx` in hex.
+- Things referred to by id are written once, in tables at the front, in id order from 1: `strings N`, `modules N` (unit, name), `names N`
+  (unique, module, occurrence, space, sort; `ps`, `rn` and `tc` add the place where it is defined), then the stage's own, such as `labels N`. The first line is `stage NAME`, the last `end`.
+- A Core dump writes the declarations of type constructors, classes, ... in full if they are at most 5 steps from the program; those further away are
+  `Unloaded`: name and kind only.
+- Each Cmm group starts with `Group BEFORE AFTER`: GHC's unique counter when the next stage got the group, and when it was done with it.
+- Dumps from `tc` to `prep` have a line `counter N`: GHC's unique counter when the next stage got the program. In `tidy` and `prep` two more
+  numbers follow: if GHC read an interface in the middle of CorePrep, where the counter was then and how many numbers that took. These two
+  end with `things`: what the next stage looks up by key.
+- `dsraw`, `ds` and `simpl` dumps have two more parts before `counter`: `knownfaminsts`, the instances of the families in the dump, also those of other
+  modules, and `flags`, what the module's options change in the Core passes: GHC's names of flags with `+` or `-`, then `simplPhases`, `maxSimplIterations`
+  and `simplTickFactor`.
+- A `cmm` dump also has the table `supply N`: the nodes of STG to Cmm's supply of uniques that GHC looked at, by number. Each is its number, that
+  of the node above it (0 for none), and 1 if it is that node's right branch. `Dump.open_later` uses it to give the uniques without numbers.
+
+Two programs are compared as text: `out/core --print FILE` prints a dump of any stage from `ps` to `prep` so that only real differences show
+([syntax.md](syntax.md)). Cmm is compared after renaming uniques in order of first appearance. The last check is always the real one: whole object files
+from the port fed with GHC's data, against GHC's object files (`$W/share/cmpobj.py` shows where two differ).

@@ -1,0 +1,168 @@
+# Speed
+
+fhc is fast because nothing is done twice and nobody waits for what they don't need. Every point on this page was a measured
+gain, so measure before you undo one.
+
+Building our second project (74 modules, 155 packages, six programs) on a 16-core Mac:
+
+| | cabal with `-O0` | fhc | fhc with GHC behind it |
+|---|---|---|---|
+| First build | 59 s | 0.30 s | 4.3 s |
+| Function changed in one module | 10.7 s | 0.05 s | 1.1 s |
+| Type changed in a module that 32 others need | not measured | 0.18 s | 4.2 s |
+| Nothing changed | 0.2 s | 0.004 s | 0.004 s |
+| First start of a program after a build | 1.0 s | 0.2 s; 0.02 s after a pause | 0.2 s; 0.02 s after a pause |
+| Later starts | 0.03 s | 0.02 s | 0.02 s |
+
+## Measure before and after
+
+`tests/speed/run.sh DEPS` prints one line for each measurement and how far it is from the saved numbers. It takes 40 s on a
+project it generates itself. Times differ by 10% between runs, instruction counts by 0.2%, so look at those first. A laptop with an
+empty battery runs at a third of its speed even when it is plugged in; the first line shows it. If a new feature costs time for good
+reason, save the new numbers with `--save`.
+
+To make one part faster, use real modules and look at what else changes:
+
+| Program | Measures |
+|---|---|
+| `fhc build -v2` | each step of a build |
+| `fhc.speed.main DEPS LIST..` | each stage of fhc's own compiler: time, instructions, allocations. `-modules` prints them by module |
+| `fhc.speed.main DEPS -digest FILE LIST..` | nothing; it writes a digest of what every stage made of every module. Compare the files of two builds |
+| `linktool -again N WORDS..` | the linker, with the words for `ld` that `fhc build -v2` shows |
+| `fhc.speed.backend.main FILE.tidy..` | the exact back end, from Core to the object file, and each of its stages |
+| `ncg --time FILE.rawcmm..` | the exact code generator |
+| `asmtool --time FILE.s..` | the assembler, and its builder without the reading |
+
+Look for modules that cost far more per line than others: generated tables, long instance lists and huge tuples find every
+loop inside a loop.
+
+## The driver finds out as little as it can
+
+- **A build with nothing to do starts no process.** It compares times and sizes of files.
+- **fhc chooses the packages itself** (`src/drive/planner.blood`) in 35 ms, and only when a file that matters has changed. cabal
+  takes 0.1 s with its caches and 2.2 s without.
+- **Packages from git are fetched once.** fhc keeps their descriptions by commit (`Checkouts` in `src/cabal/project/packages.blood`),
+  so the first build of a new worktree takes 0.3 s. cabal clones them for each worktree.
+- **Only new packages' interfaces are read.** fhc's compiler needs what all packages declare in one database (`helper/Export.hs`). When
+  one package changes, a new database starts from the last one: 0.4 s for a new version of cubix (100 modules) instead of 2 s for all 220 packages.
+- **What GHC and the C compiler say about themselves is kept** as long as their files stay the same (`answers` in the cache).
+  Asking takes 0.14 s.
+- **The module graph needs only the start of each file.** fhc reads the files side by side, each down to its last import: 2 ms for
+  75 modules.
+- **Files are written with `std.sys.Fs.write_atomic`, never with `write`.** `write` waits for the disk twice, 9 ms for each
+  file, and makes files that others can't read.
+
+## Programs link in milliseconds and start at once
+
+- **fhc links programs itself** (`src/link`): 10 MB in 5 ms, where Apple's `ld` takes 110 ms, most of it to read the names in 150
+  libraries. fhc looks up only the names it needs, first in the library that a Haskell name starts with, and fills the file on
+  all processors.
+- **A program loads one library instead of a hundred** (`src/link/bundle.blood`). macOS takes more than a millisecond for each,
+  mostly to read its list of names, 0.2 s in all. This one exports a single name. Another process makes it, so no build waits.
+- **That library has one path, in the cache.** macOS searches a library for malware when it is new, a second for 280 MB, and again
+  when it gets another name. A hard link counts as one.
+
+## Missing packages are built module by module
+
+- **The modules of all packages wait in one queue** (`src/packages/site.blood`). A module starts as soon as the interfaces of its imports are
+  there, before their code is. cabal starts a package when all packages it needs are finished, and `ghc --make` then compiles its modules one after another.
+- **fhc's exact compiler compiles nearly all modules** (`src/packages/exact.blood`): all but 11 of the 1,636 modules in the 159 packages of
+  our second project. The build takes 9 s this way, and 26 s when GHC compiles everything.
+- **GHC compiles the others in processes that stay alive** (`helper/Compile.hs`), of any package. Each starts once and reads each interface once.
+  For modules without optimization, fhc generates the code from the program that GHC has before its own code generation (`helper/Program.hs`,
+  `src/packages/object.blood`), which saves a fifth of the work.
+- **Only splices wait for libraries.** A library is linked when its last module is done, and all other modules need only its interfaces.
+- **Type families over long lists reduce in one step** (`helper/Families.hs`). GHC proves each step, and each proof repeats what is left of the
+  list. A module that looks up types in a list of 300 made 57 million nodes of proofs: 36 s and 9.5 GB. Now it takes 5 s and 1.5 GB.
+- **macOS searches the libraries while modules are being compiled** (`src/packages/examine.blood`). It does that when a program first loads
+  a library, for 50 to 300 ms, so the first splice would wait 2 s for lens and the 31 packages it needs. For programs this is too dangerous
+  (see the end of this page), but nobody deletes a library that is in the store.
+- **fhc runs its own `happy` and `alex`** (`Plan.port`), in a hundredth of the time that theirs take without optimization.
+- **Nothing is built that nobody asked for**: no static or profiling libraries, no documentation, no `Setup` program.
+
+GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garbage instead of 12%, but the whole build takes as long.
+
+## With fhc's own compilers, a module waits only for the interfaces of its imports
+
+- **Each processor gets one process that compiles modules one after another**, whatever package they are in. The process says when a
+  module's interface is there (`tell_early` in `src/drive/own_worker.blood`), and then makes the code while other modules go on. Only a module with splices waits
+  for object files.
+- **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
+- **The hash of an interface decides who is compiled again.** After a change inside a function nobody is. Modules with splices also
+  depend on the object files that their splices ran.
+- **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
+  project's splices needed last time.
+- **Modules of a package run their splices at the same time.** They share that process's directory and environment, so both must be the
+  same for all of them. `fhc.limit.environment` leaves out the only variable that differs between our processes: with it, the modules of cubix
+  took turns, and 1.1 s of splices kept them waiting for 5 s.
+- **Each package that is built gets such a process of its own**, which starts as soon as the libraries that it needs are there (`Step.Serve`).
+- **It has 16 MB for new data for each of its 8 threads**, in pieces of 4 MB that a busy thread can take from an idle one. With GHC's usual
+  4 MB, collecting garbage took a third of a splice's time.
+- **It tells GHC's linker which library a symbol is in.** GHC would search one library after another.
+- **GHC compiles only the modules with errors**, to confirm them: 1.4 s for the first error, 0.2 s for the next ones.
+
+## With GHC behind the driver, one process does it all
+
+- **One GHC process stays alive for each project** (`helper/Server.hs`). It has read the packages' interfaces, and it remembers
+  the hashes of the libraries that splices load. GHC alone would compute those again on every build.
+- **All packages are built in one load.** Here too a module starts as soon as its imports are done.
+- **Importers don't wait for object files.** They need the interface, which doesn't depend on the code at `-O0`. The object file
+  is written beside them (`writeObject`). Only a splice waits, and only for the object files it loads.
+- **A large module's assembly is made in parts side by side** (`translate`). A part holds 200 basic blocks. A module of
+  2,500 lines spent a third of its time in this step.
+- **`fhc --assemble` takes the place of clang.** Starting clang for each module cost 3 s of a first build.
+- **`fhc --link` takes the place of the C compiler** when GHC links or asks where a library is.
+- **`fhc --cpp` takes its place for modules with CPP**: 4 ms for each instead of 52 ms, while the whole build waits for the module
+  graph. It leaves to the compiler what needs a message or an answer only the compiler has (`Result.unsure` in `fhc.cpp`).
+  `tests/cpp/run.sh` compares the two.
+
+- **A new process starts where the last one stopped.** An interface doesn't list the modules and libraries of packages that its module depends
+  on (`withoutPackages`), because GHC would read and hash all of them to see whether they have changed. The interfaces in `check` hold the
+  modules' programs too, so splices get their byte code without compiling anything again. And while the process starts, it reads the packages'
+  interfaces that the last one needed, on all processors (`readAhead`).
+
+The server runs with `-N12 -A64m -n4m -I0` and a limit on its memory (`src/drive/memory.blood`). `-A64m` keeps garbage collections rare. `-n4m` lets one busy thread use the memory
+set aside for idle ones. `-I0` stops GHC from collecting when it has nothing to do for a moment; the server does that itself
+two seconds after a request.
+
+## fhc's own compiler makes one pass over arrays
+
+It compiles about 0.9 million lines a second on one core. These are its stages on 1,603 Hackage modules:
+
+| Stage | Lines per second |
+|---|---|
+| lex | 7.3 million |
+| parse, lexing included | 5.5 million |
+| cpp | 5.7 million |
+| rename | 8.5 million |
+| check | 2.6 million |
+| lower | 5.3 million |
+| gen | 4.4 million |
+
+- **Trees are arrays of small records, and names are numbers.** Nothing is allocated node by node or compared as text.
+- **CPP reads what modules share once.** `fhc.cpp.prepare` reads the command line and `cabal_macros.h`, which costs more than
+  most modules. Keep one `Prepared` for each set of flags and call `run` on it for each module.
+- **The checker tries only instances that can match.** While an argument's type isn't known, only instances with a variable
+  there can (`Tc.may_match`). Walking over all instances of `Num` for every number took a sixth of its time.
+- **Pattern matches group their rows once** (`group` in `src/lower/match.blood`). Generated tables have thousands of rows, and
+  a loop over rows for each constructor or literal took 60% of this stage's time.
+- **Columns are counted from the last place asked for**, forward only, and eight bytes at a time when it is far.
+
+## The assembler's builder takes 15 ns for each line GHC would print
+
+- **The section being written lies outside the list of sections**, so a word is added without looking anything up.
+- **An instruction is matched once.** Operands aren't checked one by one: a wrong one sets a bit above the 32 of the word, and one
+  test at the end finds it.
+- **Names are sorted eight characters at a time.** The names of a module begin alike for dozens of characters, so comparing
+  two at a time reads the same bytes again and again.
+
+## What didn't help
+
+- **For the GHC server:** the non-moving and the compacting collector (slower), `-A128m` and more (1 GB of memory for 2%), `-N16`,
+  splices that wait for all object files, and a directory of its own for each thread (splices run in other threads).
+- **For programs' first starts:** splitting them into libraries. macOS examines every new file, whatever its size. Having it
+  examine a program right after the build does help, 0.02 s instead of 0.2 s, but is dangerous. When a program is deleted at that
+  moment, the daemon that examines it (`syspolicyd`) crashes, and until it is back no new program can start on the Mac.
+- **For the Blood code:** `--opt 3` (nothing) and `--lto thin` (1%). `--pgo` gives 8%, but every build would need a recorded
+  profile first.
+- **For the builder:** reserving memory for sections ahead of time.

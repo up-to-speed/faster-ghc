@@ -1,0 +1,134 @@
+# Design
+
+fhc is a Haskell compiler and build tool that trades fast generated code for fast builds. It
+replaces GHC for the code you are editing and reuses everything GHC already built: the packages in
+the cabal store, GHC's runtime system and its C libraries.
+
+## Why it can be much faster
+
+GHC spent 89.5% of a 200-second build of one real component in its optimizer. Turning the
+optimizer off leaves GHC at about 8 seconds, where most of the time goes to reading interfaces,
+type checking and a general-purpose code generator. fhc avoids that work:
+
+- **Dependencies cost nothing to load.** GHC's interface files are exported once into one
+  database, which fhc maps into memory and reads in place.
+- **Nothing is optimized.** One pass turns each checked declaration into machine code.
+- **Every core is used.** Modules compile in parallel as soon as their imports are checked. Object
+  code is not needed to compile an importing module, so code generation never holds anything up.
+- **Unchanged modules are skipped**, and so are the importers of a module whose interface did not
+  change.
+
+## Binary compatibility
+
+fhc's object files follow GHC's calling convention, closure layout and symbol names for the exact
+compiler version the project uses. They link with GHC's runtime system and with any package GHC
+compiled. Packages that cabal has built are used as they are.
+
+When fhc meets something it does not support, it says so and builds the project with GHC, tuned to
+be as fast as GHC gets (no optimization, dynamic objects only, parallel modules).
+
+## How the driver uses the compilers
+
+**fhc has two compilers, and the first that can compiles the project.** The fast one (`fhc --compiler`,
+`src/drive/own_worker.blood`) compiles all modules or none: a function that GHC compiled and the same function
+compiled by it can take different numbers of arguments, so their object files don't mix. The exact one
+(`fhc --exact-compiler`, `src/drive/exact_worker.blood`) makes the files that `ghc -O0` makes ([exact.md](exact.md)), so
+GHC only has to compile the modules that this one can't. If neither works, for example because the project asks for
+optimization, GHC compiles everything.
+
+**One queue serves both** (`src/drive/own.blood`). Each processor gets a process that compiles modules. The driver sends it one
+line of JSON for each module and reads one back. If the process crashes, or takes more memory than its share, only that module's
+work is lost. fhc remembers the sources that a compiler couldn't compile by their hashes and tries again once they have changed.
+
+**GHC compiles single modules with `ghc -c`** (`src/drive/exact.blood`), which starts in 0.1 s. A package database in
+`dist-newstyle/fhc/exact` tells it where the interface files of the project's other libraries are. A splice that runs code of
+another library of the project needs that library itself in GHC, which isn't there: then GHC compiles the whole project. The exact
+compiler needs only the object files.
+
+**Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
+module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,
+`src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and
+declarations start anew for each module, so that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
+
+**GHC has the last word on errors.** If one of fhc's compilers finds one, GHC checks the same modules, and its
+messages are the ones shown. If GHC finds nothing wrong, it takes over: the whole project from the fast compiler, the module from
+the exact one.
+
+**A module is compiled again when its key changes.** The key stands for its options, its source, and the
+interfaces of all modules it reaches through imports, and for the object files of the modules whose code its
+splices ran. Files that CPP and splices read are checked by time and size, then by hash.
+
+**Splices run in one process for each project** (`helper/Splice.hs`). It stays between builds, with the
+packages' libraries loaded. A package that is being built has a process of its own, which ends with the build.
+
+## How the driver builds missing packages
+
+**Packages go into a store of fhc's own**, on top of cabal's. Their names contain a hash of everything they are made from, as in cabal's store,
+and fhc builds them without optimization, so they get other names there. A package that cabal's store has is used from there.
+
+**The exact compiler compiles their modules, and GHC the few that it can't** (`src/packages/exact.blood`). Both write the
+same interface files, so any mix of them works. Each processor gets a process of the exact compiler, as in a project, which hears of packages and
+modules when it needs them. `helper/Compile.hs` is a GHC that stays alive too and compiles one module at a time, of any package. Of modules
+without optimization it only does the first half: it hands over the program that is left before code generation (`helper/Program.hs`), and
+`fhc.exact.backend` makes the object file, byte for byte what GHC would make. `Yard.hand` in `src/packages/yard.blood` is the only function that
+knows who compiles a module.
+
+**One queue holds the steps of all packages**: unpack, configure, find the modules, compile each, link, register. A step waits only for the
+steps it needs, whatever package they belong to, and the one with the longest chain of work behind it comes first
+(`src/packages/board.blood`, `site.blood`).
+
+**A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. If a package can't
+be built at all, that also gives the user cabal's message.
+
+## Pipeline
+
+| Stage | Source | From → to |
+|---|---|---|
+| Driver | `src/drive` | `cabal.project` → components, module graph, link |
+| Packages | `src/packages` | the packages that no store has → fhc's store |
+| One module | `src/compile` | runs the stages below for one module |
+| Preprocessor | `src/cpp` | `CPP` modules → plain source with the same line numbers |
+| Lexer | `src/lex` | bytes → tokens |
+| Parser | `src/parse` | tokens → `fhc.ast` |
+| Renamer | `src/rename` | names → references, fixities, dependency order |
+| Type checker | `src/tc` | `fhc.ast` → `fhc.core`, with class evidence made explicit |
+| Deriving | `src/tc/derive` | `deriving` clauses → instances as syntax, checked like written ones |
+| Template Haskell | `src/th` | splices → syntax, by asking the helper process |
+| Lowering | `src/lower` | `fhc.core` → `fhc.stg` |
+| Code generator | `src/gen` | `fhc.stg` → Mach-O object |
+| Linker | `src/link` | object files and shared libraries → program. What it doesn't know it leaves to Apple's `ld` |
+| Interfaces | `src/db` | reads and writes the format in `docs/interfaces.md` |
+| Haskell helpers | `helper` | built with the project's own GHC: export interfaces, run Template Haskell, compile packages |
+
+## Decisions
+
+**Types are checked, then forgotten.** Generated code depends on types only through how values are
+held (pointer, integer, double) and which dictionaries are passed. The checker emits an untyped
+core language directly, with class evidence filled in once its constraints are solved. There are no
+coercions to carry around.
+
+**Kinds are checked separately.** Kind arguments are left out of types everywhere, so the type
+checker's work is about the types the user wrote. A separate pass infers kinds for declarations
+and signatures.
+
+**One interface format.** Dependencies and home modules use the same tables, so there is one way
+to look anything up.
+
+**Every node is a small value in an array.** Syntax, types and code are named by `u32` indexes
+into arrays of their kind; index 0 means "none". A module is a handful of growing arrays, with
+nothing to trace or free.
+
+**Haskell runs in GHC's runtime.** Template Haskell needs to run arbitrary code, so a helper
+process loads the packages' dynamic libraries and our object files and runs splices on request.
+fhc answers its questions (`reify`) from the interface tables.
+
+## Conventions
+
+- Namespaces are `fhc.<directory>`; `fhc.ast`, `fhc.ext`, `fhc.stg`, `fhc.core` and `fhc.diag` hold
+  the shared definitions.
+- Internal errors never trap: report a `Diag` saying what isn't supported, so the driver can fall
+  back to GHC.
+- Error text and codes follow GHC's (`[GHC-83865]`), because people and agents know them.
+- Hot paths index arrays; they don't clone, build strings or use `Map` where an array will do.
+- Every stage is tested against GHC: the same tokens, the same syntax tree, the same programs
+  accepted, the same output when run.
