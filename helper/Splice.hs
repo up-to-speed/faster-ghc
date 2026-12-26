@@ -1002,9 +1002,10 @@ instance Quasi S where
   qPutQ x = conn $ \c -> modifyIORef' (saved c) (Map.insert (typeOf x) (toDyn x))
   qIsExtEnabled e = conn (pure . elem e . extensions)
   qExtsEnabled = conn (pure . extensions)
-  -- fhc writes no documentation.
-  qPutDoc _ _ = pure ()
-  qGetDoc _ = pure Nothing
+  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters.
+  qPutDoc _ _ = conn (pure . exact) >>= \e -> when e (asking 10 mempty (pure ()))
+  -- Installed packages can have some.
+  qGetDoc _ = lacks "getDoc"
 
 -- | Something only GHC can do. fhc then leaves the module to GHC.
 lacks :: String -> S a

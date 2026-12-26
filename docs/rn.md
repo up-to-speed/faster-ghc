@@ -31,7 +31,7 @@ tree of every module we tried is GHC's: 1,347 of 1,348 of Hackage, 1,072 of 1,07
 - **Each function stops at the first token it can't use.** Whoever opened a layout block closes it there. That is GHC's rule that a syntax error ends a block.
 - **A position is one number:** file, line and column in 64 bits, so places are compared and copied like integers.
 - **Pragmas without a meaning still count for layout.** GHC's lexer applies the layout rule to `{-# HLINT .. #-}` and to a `LANGUAGE` pragma below the head before it skips them (`Lexed.skipped`).
-- **Haddock comments are skipped.** A module compiled with `-haddock` needs GHC.
+- **Comments for Haddock aren't in the tree.** With `-haddock` tables beside it say what each is about ([haddock.md](haddock.md)).
 
 ## The renamer
 
@@ -71,4 +71,4 @@ unless finding them costs time; ask `tc.gbl.warnings.has_name(flag)` before you 
 ## What is missing
 
 - **`-fdefer-type-errors`** and its relatives, because GHC puts the texts of its messages into the program.
-- **`OverloadedRecordUpdate`, `signature` files and `-haddock`.**
+- **`OverloadedRecordUpdate` and `signature` files.**

@@ -1,0 +1,767 @@
+/// Gives each comment for Haddock to the thing that it stands before or behind.
+///
+/// GHC puts the comments into the tree. Here the tree stays as it is, and tables say by the places of things which comments are about them: the
+/// renamer and the type checker keep those places.
+///
+/// Each part of a module may only take comments from its range, which goes from the end of the part before it to the start of the part after it.
+///
+/// Ported from GHC.Parser.PostProcess.Haddock.
+namespace fhc.exact.core
+
+/// A piece of a comment's text (`LHsDocStringChunk`), by its bytes in `ModuleDocs.src`
+@derive(Copy)
+pub struct DocChunk { pub span: Span, pub from: u32, pub to: u32 }
+
+/// `HsDocString`
+pub struct DocString {
+    /// `|`, `^`, `*` or `$`
+    pub sign: u8
+    /// The number of stars
+    pub level: u32
+    /// The name after `$`
+    pub name: str
+    /// `{- .. -}`, which has one piece
+    pub nested: bool
+    /// Where the comment stands, and its first byte
+    pub span: Span
+    pub start: u32
+    pub chunks: Vec<DocChunk>
+}
+
+/// The comments of a module, and what they are about. A comment is its number in `docs`, plus 1 where 0 stands for none.
+pub struct ModuleDocs {
+    /// With `-haddock`; otherwise there is nothing here.
+    pub on: bool
+    /// The text that was parsed
+    pub src: Vec<u8>
+    pub docs: Vec<DocString>
+    /// `hsmodHaddockModHeader`, plus 1
+    pub header: u32
+    /// Those between the items of the export list, each with the number of the item after it
+    pub exports: Vec<(u32, u32)>
+    /// Those that stand for themselves (`DocD`), in the source's order
+    pub top: Vec<u32>
+    /// The same in the bodies of classes, by the class's place
+    pub classes: Map<u32, Vec<u32>>
+    /// The comments on types, constructors and fields by their places, plus 1
+    pub types: Map<u32, u32>
+    pub cons: Map<u32, u32>
+    pub fields: Map<u32, u32>
+    /// The first bytes of the declaration splices, except quasi-quotes
+    pub splices: Vec<u32>
+    /// The texts that GHC has made when it has parsed the module, in order (`Parser.source_texts`)
+    pub texts: Vec<Str>
+}
+
+pub fn ModuleDocs.new() -> ModuleDocs {
+    ModuleDocs {
+        on: false, src: [], docs: [], header: 0, exports: [], top: [], classes: Map.new(), types: Map.new(), cons: Map.new(), fields: Map.new(), splices: [], texts: []
+    }
+}
+
+/// `isEmptyDocString`
+pub fn DocString.is_empty(d: DocString) -> bool {
+    for c in d.chunks { if c.to > c.from { return false } }
+    true
+}
+
+/// What the parser notes about comments besides the tree, and where the pass below is.
+struct DocNotes {
+    on: bool = false
+    /// Of the lexer
+    comments: Vec<fhc.lex.DocComment> = []
+    /// The column where the last block opened: 0 for one between braces.
+    opened: u32 = 0
+    /// The same for the module, and for each class with a body, by its place
+    top: u32 = 0
+    classes: Vec<(u32, u32)> = []
+    /// The export list's first byte and the one after it
+    exports_from: u32 = 0
+    exports_to: u32 = 0
+    /// The number of the first token after the imports
+    after_imports: u64 = 0
+    /// The first and the last token of each declaration, by number. A function's equations count one by one.
+    declared: Vec<(u64, u64)> = []
+
+    pending: Vec<PendingDoc> = []
+    segments: Vec<TokenSegment> = []
+    /// Whether a comment is of no use, which `-Winvalid-haddock` warns of
+    idle: bool = false
+    /// Whether a place wasn't found
+    lost: bool = false
+    /// Whether two tokens have the place that was looked for last
+    twice: bool = false
+    /// Where to look for places: from the end of the declaration before to the start of the next one
+    within: Extent = Extent { from: 0, to: 0xffff_ffff }
+}
+
+/// For `DocNotes.opened`: the block opened at the end of the file.
+const AT_THE_END: u32 = 0xffff_fffe
+
+/// No byte
+priv const NOWHERE: u32 = 0xffff_ffff
+
+/// A comment on its way: its first byte, its column, and whether something has taken it.
+@derive(Copy)
+struct PendingDoc { start: u32, col: u32, sign: u8, empty: bool, taken: bool }
+
+/// Tokens between two line markers: their file and what the marker adds to line numbers
+@derive(Copy)
+struct TokenSegment { from: u64, to: u64, file: u64, shift: u32 }
+
+/// Where a thing starts and ends (`BufSpan`). A thing without a place starts at `NOWHERE` and ends at 0, so that it limits nothing.
+@derive(Copy)
+priv struct Extent { from: u32, to: u32 }
+
+priv fn Extent.none() -> Extent { Extent { from: NOWHERE, to: 0 } }
+
+priv fn Extent.and(a: Extent, b: Extent) -> Extent { Extent { from: std.num.min(a.from, b.from), to: std.num.max(a.to, b.to) } }
+
+/// `LocRange`: the bytes where a comment may start, and its least column
+@derive(Copy)
+priv struct DocRange { from: u32, to: u32, col: u32 }
+
+/// `locRangeTo` and `locRangeFrom`
+priv fn DocRange.before(r: DocRange, x: Extent) -> DocRange { DocRange { from: r.from, to: std.num.min(r.to, x.from), col: r.col } }
+priv fn DocRange.after(r: DocRange, x: Extent) -> DocRange { DocRange { from: std.num.max(r.from, x.to), to: r.to, col: r.col } }
+
+@derive(Copy)
+priv enum DocWant { Next, Previous, Decl { column: u32 }, Export }
+
+/// Whose items comments stand between
+@derive(Copy)
+priv enum DocHolder { Exports, Top, Class { span: Span } }
+
+/// A part of an export list, a module or a class
+@derive(Copy)
+priv struct DocItem { place: Extent, what: DocItemKind }
+
+@derive(Copy)
+priv enum DocItemKind { Decl { d: HsDecl }, Sig { x: Sig }, Other }
+
+/// A part of a constructor's declaration
+@derive(Copy)
+priv struct DocPart { place: Extent, what: DocPartKind }
+
+@derive(Copy)
+priv enum DocPartKind {
+    Name
+    /// The argument of a constructor in Haskell 98's form, which only has a comment as a whole
+    Arg { ty: HsType }
+    Field { f: ConDeclField }
+    Type { ty: HsType }
+}
+
+// ---- Comments ----
+
+/// `takeHdkComments`: takes the comments of a range that something can use. The range ends at the first comment too far left.
+priv fn DocNotes.take(mut n: DocNotes, r: DocRange, want: DocWant) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let i = 0u64
+    let hi = n.pending.len()
+    while i < hi {
+        let mid = i + (hi - i) / 2
+        if n.pending[mid].start < r.from { i = mid + 1 } else { hi = mid }
+    }
+    while i < n.pending.len() {
+        let c = n.pending[i]
+        if !c.taken {
+            if c.start > r.to || c.col < r.col { break }
+            let fits = match want { .Next => c.sign == '|', .Previous => c.sign == '^', .Decl { column } => column == 0 || column == c.col, .Export => c.sign != '^' }
+            if fits {
+                n.pending[i].taken = true
+                found.push(i.to_u32())
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// `selectDocString`: the first of them that isn't empty, plus 1.
+priv fn DocNotes.select(mut n: DocNotes, found: Vec<u32>) -> u32 {
+    let first = 0u32
+    for i in found { if !n.pending[i.to_u64()].empty { if first == 0 { first = i + 1 } else { n.idle = true } } }
+    first
+}
+
+/// `getPrevNextDoc`: the comment right before a thing or right behind it, plus 1
+priv fn DocNotes.near(mut n: DocNotes, r: DocRange, x: Extent) -> u32 {
+    let found = n.take(r.before(x), .Next)
+    for i in n.take(r.after(x), .Previous) { found.push(i) }
+    n.select(found)
+}
+
+// ---- Places ----
+
+priv fn Parser.note_segments(mut p: Parser) {
+    let last = p.toks.len() - 1
+    let from = 0u64
+    let file = 0u64
+    let shift = 0u32
+    for m in 0..p.marks.len() + 1 {
+        let to = from
+        if m == p.marks.len() { to = last } else { while to < last && p.toks[to].start < p.marks[m].at { to += 1 } }
+        if to > from { p.notes.segments.push(TokenSegment { from, to, file, shift }) }
+        from = to
+        if m < p.marks.len() {
+            file = p.marks[m].file.to_u64() << 52
+            shift = p.shift_of(p.marks[m])
+        }
+    }
+}
+
+/// The position where a token starts, or ends
+priv fn Parser.edge_of(p: Parser, i: u64, s: TokenSegment, end: bool) -> u64 {
+    let e = p.ends[i]
+    s.file | (if end { e.end_line } else { e.line }).wrapping_add(s.shift).to_u64() << 24 | (if end { e.end_col } else { p.toks[i].col }).to_u64()
+}
+
+/// The byte where the token starts or ends that does so at a position
+priv fn Parser.byte_at(mut p: Parser, at: u64, end: bool) -> u32 {
+    let found = NOWHERE
+    for k in 0..p.notes.segments.len() {
+        let s = p.notes.segments[k]
+        if s.file != at >> 52 << 52 { continue }
+        let i = s.from
+        let hi = s.to
+        while i < hi {
+            let mid = i + (hi - i) / 2
+            if p.edge_of(mid, s, end) < at { i = mid + 1 } else { hi = mid }
+        }
+        if i == s.to || p.edge_of(i, s, end) != at { continue }
+        let byte = if end { p.toks[i].end } else { p.toks[i].start }
+        if byte < p.notes.within.from || byte > p.notes.within.to { continue }
+        // A file that is included twice has two such tokens, and so has a macro call over several lines.
+        if found != NOWHERE { p.notes.twice = true }
+        found = byte
+    }
+    if found == NOWHERE { p.notes.lost = true }
+    found
+}
+
+/// `getBufSpan`
+priv fn Parser.extent(mut p: Parser, span: Span) -> Extent {
+    p.notes.twice = false
+    let x = p.found_extent(span)
+    if p.notes.twice { p.notes.lost = true }
+    x
+}
+
+/// The same for a declaration of the module, the first after byte `least`.
+priv fn Parser.extent_of_decl(mut p: Parser, d: HsDecl, span: Span, least: u32) -> Extent {
+    // A function whose equations come from two files has no place, and nothing in it takes comments.
+    if span.id != 0 && p.s.spans[span.id.to_u64()].file.id == 0 && p.s.hs.decl(d) is .Val { .. } { return Extent.none() }
+    p.notes.twice = false
+    let x = p.found_extent(span)
+    if !p.notes.twice { return x }
+    let place = p.s.spans[span.id.to_u64()]
+    let starts = place.line.to_u64() << 24 | place.col.to_u64()
+    let ends = place.end_line.to_u64() << 24 | place.end_col.to_u64()
+    let from: Option<u32> = .None
+    for (first, last) in p.notes.declared {
+        if p.toks[first].start < least { continue }
+        if from is .None && p.edge_of(first, p.segment_of(first), false) & 0xF_FFFF_FFFF_FFFF == starts { from = .Some(p.toks[first].start) }
+        if from is .Some(at) && p.edge_of(last, p.segment_of(last), true) & 0xF_FFFF_FFFF_FFFF == ends { return Extent { from: at, to: p.toks[last].end } }
+    }
+    p.notes.lost = true
+    x
+}
+
+/// The line markers around a token
+priv fn Parser.segment_of(p: Parser, token: u64) -> TokenSegment {
+    let k = 0u64
+    while k + 1 < p.notes.segments.len() && p.notes.segments[k].to <= token { k += 1 }
+    p.notes.segments[k]
+}
+
+priv fn Parser.found_extent(mut p: Parser, span: Span) -> Extent {
+    if span.id == 0 { return Extent.none() }
+    for k in 0..p.widened.len() {
+        let w = p.widened[k]
+        if w.span == span { return Extent { from: p.byte_at(w.from, false), to: p.byte_at(w.to, true) } }
+    }
+    let x = p.s.spans[span.id.to_u64()]
+    let file = 0u64
+    while file < p.files.len() && p.files[file] != x.file { file += 1 }
+    if file == p.files.len() {
+        // It starts in one file and ends in another.
+        p.notes.lost = true
+        return Extent.none()
+    }
+    let from = file << 52 | x.line.to_u64() << 24 | x.col.to_u64()
+    let to = file << 52 | x.end_line.to_u64() << 24 | x.end_col.to_u64()
+    Extent { from: p.byte_at(from, false), to: p.byte_at(to, true) }
+}
+
+priv fn Parser.extent_of_names(mut p: Parser, names: Seq<LId>) -> Extent {
+    let all = Extent.none()
+    for i in 0..names.len {
+        let span = p.s.hs.at(names, i).span
+        all = all.and(p.extent(span))
+    }
+    all
+}
+
+/// `getLHsTyVarBndrsLoc`
+priv fn Parser.extent_of_binders(mut p: Parser, binders: Seq<TyVarBndr>) -> Extent {
+    let all = Extent.none()
+    for i in 0..binders.len {
+        let span = p.s.hs.ty_var_bndr_span(p.s.hs.at(binders, i))
+        all = all.and(p.extent(span))
+    }
+    all
+}
+
+/// The place between two positions as it is written, without a look at line markers between them (`mkPsSpan`)
+priv fn Parser.span_as_is(mut p: Parser, from: u64, to: u64) -> Span {
+    p.s.spans.push(SpanData { file: p.files[from >> 52], line: line_at(from), col: column_at(from), end_line: line_at(to), end_col: column_at(to) })
+    Span { id: (p.s.spans.len() - 1).to_u32() }
+}
+
+// ---- The module ----
+
+/// `addHaddockToModule`
+fn Parser.attach_docs(mut p: Parser, m: HsModule) -> ModuleDocs {
+    let out = ModuleDocs.new()
+    out.on = true
+    p.note_segments()
+    let texts: Vec<fhc.lex.DocText> = []
+    for i in 0..p.notes.comments.len() {
+        let c = p.notes.comments[i]
+        let t = fhc.lex.doc_text(p.src, c)
+        let empty = true
+        for x in t.pieces { if x.to > x.from { empty = false } }
+        let col = fhc.lex.place(p.src, p.lines, p.marks, c.start).col
+        p.notes.pending.push(PendingDoc { start: c.start, col, sign: t.sign, empty, taken: false })
+        texts.push(move t)
+    }
+
+    let x = p.s.hs.module(m)
+    let all = DocRange { from: 0, to: NOWHERE, col: 1 }
+    let name = p.extent(x.name.span)
+    let exports = if x.exports.given() { Extent { from: p.notes.exports_from, to: p.notes.exports_to } } else { Extent.none() }
+    let imports = Extent.none()
+    for i in 0..x.imports.len {
+        let span = p.s.hs.import_decl_span(p.s.hs.at(x.imports, i))
+        imports = imports.and(p.extent(span))
+    }
+    let items: Vec<DocItem> = []
+    let decls = Extent.none()
+    for i in 0..x.decls.len {
+        let d = p.s.hs.at(x.decls, i)
+        let span = p.s.hs.decl_span(d)
+        let place = p.extent_of_decl(d, span, decls.to)
+        items.push(DocItem { place, what: .Decl { d } })
+        decls = decls.and(place)
+        if p.s.hs.decl(d) is .Splice { d } {
+            let splice = p.s.hs.splice_decl(d).splice
+            if !(p.s.hs.splice(splice) is .Quasi { .. }) { out.splices.push(place.from) }
+        }
+    }
+
+    if x.name.s.id != 0 {
+        let found = p.notes.take(all.before(name).before(exports).before(imports).before(decls), .Next)
+        out.header = p.notes.select(found)
+    }
+    if x.exports.given() {
+        let listed: Vec<DocItem> = []
+        for i in 0..x.exports.len {
+            let span = p.s.hs.ie_span(p.s.hs.at(x.exports, i))
+            listed.push(DocItem { place: p.extent(span), what: .Other })
+        }
+        let inside = all.after(name).before(imports).before(decls).before(Extent { from: exports.to, to: 0 })
+        p.docs_between(mut out, inside, 0, listed, .Exports)
+    }
+    let column = if p.notes.top == AT_THE_END { p.last_column() } else { p.notes.top }
+    p.docs_between(mut out, all.after(name).after(exports).after(imports), column, items, .Top)
+
+    for c in p.notes.pending { if !c.taken { p.notes.idle = true } }
+    if p.notes.lost { p.lacks("the place of something near a comment for Haddock") }
+    out.src.push_bytes(p.src)
+    for i in 0..texts.len() {
+        let c = p.notes.comments[i]
+        let t = texts[i]
+        let chunks: Vec<DocChunk> = []
+        let place = Span {}
+        if p.notes.pending[i].taken {
+            let from = p.position_of(c.start)
+            let to = p.position_of(c.end)
+            place = p.span_as_is(from, to)
+            for x in t.pieces {
+                let from = p.position_of(x.from)
+                let to = p.position_of(if t.nested { c.end } else { x.to })
+                chunks.push(DocChunk { span: p.span_as_is(from, to), from: x.from, to: x.to })
+            }
+        }
+        let name = std.text.from_utf8_lossy(p.src[t.name_from.to_u64()..t.name_to.to_u64()])
+        out.docs.push(DocString { sign: t.sign, level: t.level, name: move name, nested: t.nested, span: place, start: c.start, chunks: move chunks })
+    }
+    out
+}
+
+/// The column of the end of the file
+priv fn Parser.last_column(p: Parser) -> u32 { fhc.lex.place(p.src, p.lines, p.marks, p.src.len().to_u32()).col }
+
+/// `addHaddockInterleaveItems`: items of a block that opened at a column (0 if there is no such thing), with the comments between them. Inside an item
+/// comments stand further right.
+priv fn Parser.docs_between(mut p: Parser, mut out: ModuleDocs, r: DocRange, column: u32, items: Vec<DocItem>, holder: DocHolder) {
+    let n = items.len()
+    // The least start of an item and those after it
+    let starts: Vec<u32> = Vec.filled(n + 1, NOWHERE)
+    for k in 0..n {
+        let i = n - 1 - k
+        starts[i] = std.num.min(starts[i + 1], items[i].place.from)
+    }
+    let want: DocWant = if holder is .Exports { .Export } else { .Decl { column } }
+    let from = r.from
+    for i in 0..n + 1 {
+        for d in p.notes.take(DocRange { from, to: std.num.min(r.to, starts[i]), col: r.col }, want) {
+            match holder {
+                .Exports => out.exports.push((i.to_u32(), d))
+                .Top => out.top.push(d)
+                .Class { span } => {
+                    let l = out.classes.get_cloned(span.id) ?? []
+                    l.push(d)
+                    out.classes.insert(span.id, move l)
+                }
+            }
+        }
+        if i == n { break }
+        let inside = DocRange { from, to: std.num.min(r.to, starts[i + 1]), col: if column > 0 { std.num.max(r.col, column + 1) } else { r.col } }
+        let within = p.notes.within
+        if holder is .Top { p.notes.within = Extent { from: inside.from, to: inside.to } }
+        match items[i].what {
+            .Decl { d } => p.docs_of_decl(mut out, inside, d)
+            .Sig { x } => p.docs_of_sig(mut out, inside, x)
+            .Other => {}
+        }
+        p.notes.within = within
+        from = std.num.max(from, items[i].place.to)
+    }
+}
+
+// ---- Declarations ----
+
+priv fn Parser.docs_of_decl(mut p: Parser, mut out: ModuleDocs, r: DocRange, decl: HsDecl) {
+    match p.s.hs.decl(decl) {
+        .Sig { d } => p.docs_of_sig(mut out, r, d)
+        .TyCl { d } => {
+            match p.s.hs.ty_cl_decl(d) {
+                .Data { d } => {
+                    let x = p.s.hs.data_decl(d)
+                    let name = p.extent(x.name.span)
+                    p.docs_of_defn(mut out, r.after(name), x.defn)
+                }
+                .Syn { d } => {
+                    let x = p.s.hs.syn_decl(d)
+                    let name = p.extent(x.name.span)
+                    p.docs_of_type(mut out, r.after(name), x.rhs)
+                }
+                .Class { d } => {
+                    let span = p.s.hs.decl_span(decl)
+                    let x = p.s.hs.class_decl(d)
+                    p.docs_of_class(mut out, r, span, x)
+                }
+                _ => {}
+            }
+        }
+        .Inst { d } => {
+            if p.s.hs.inst_decl(d) is .DataFam { d } {
+                let x = p.s.hs.data_fam_inst(d)
+                let name = p.extent(x.tycon.span)
+                p.docs_of_defn(mut out, r.after(name), x.defn)
+            }
+        }
+        .Foreign { d } => {
+            match p.s.hs.foreign_decl(d) {
+                .Import { name, ty, .. } | .Export { name, ty, .. } => {
+                    let at = p.extent(name.span)
+                    p.docs_of_sig_type(mut out, r.after(at), ty)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Parser.docs_of_sig(mut p: Parser, mut out: ModuleDocs, r: DocRange, sig: Sig) {
+    match p.s.hs.sig(sig) {
+        .Type { names, ty } => {
+            let at = p.extent_of_names(names)
+            let ty = p.s.hs.sig_wc_type(ty).body
+            p.docs_of_sig_type(mut out, r.after(at), ty)
+        }
+        .PatSyn { names, ty } | .ClassOp { names, ty, .. } => {
+            let at = p.extent_of_names(names)
+            p.docs_of_sig_type(mut out, r.after(at), ty)
+        }
+        _ => {}
+    }
+}
+
+priv fn Parser.docs_of_class(mut p: Parser, mut out: ModuleDocs, r: DocRange, span: Span, x: ClassDeclData) {
+    let name = p.extent(x.name.span)
+    // `flattenBindsAndSigs`
+    let items: Vec<DocItem> = []
+    for i in 0..x.sigs.len {
+        let s = p.s.hs.at(x.sigs, i)
+        let at = p.s.hs.sig_span(s)
+        items.push(DocItem { place: p.extent(at), what: .Sig { x: s } })
+    }
+    let others: Vec<Span> = []
+    for i in 0..x.methods.len { others.push(p.s.hs.bind_span(p.s.hs.at(x.methods, i))) }
+    for i in 0..x.ats.len { others.push(p.s.hs.family_decl_span(p.s.hs.at(x.ats, i))) }
+    for i in 0..x.at_defaults.len { others.push(p.s.hs.ty_fam_inst_span(p.s.hs.at(x.at_defaults, i))) }
+    for at in others { items.push(DocItem { place: p.extent(at), what: .Other }) }
+    items.sort_by_key(|x: DocItem| x.place.from)
+    let column = 0u32
+    for (id, c) in p.notes.classes { if id == span.id { column = c } }
+    if column == AT_THE_END { column = p.last_column() }
+    p.docs_between(mut out, r.after(name), column, items, .Class { span })
+}
+
+priv fn Parser.docs_of_defn(mut p: Parser, mut out: ModuleDocs, r: DocRange, defn: HsDataDefn) {
+    let x = p.s.hs.data_defn(defn)
+    let from = r
+    if x.kind.id != 0 {
+        let span = p.s.hs.type__span(x.kind)
+        from = from.after(p.extent(span))
+    }
+    let clauses: Vec<Extent> = []
+    let derivs = Extent.none()
+    for i in 0..x.derivs.len {
+        let span = p.s.hs.deriv_clause_span(p.s.hs.at(x.derivs, i))
+        let place = p.extent(span)
+        clauses.push(place)
+        derivs = derivs.and(place)
+    }
+    let cons: Vec<ConDecl> = []
+    match x.cons {
+        .Data { cons: all, .. } => for i in 0..all.len { cons.push(p.s.hs.at(all, i)) }
+        .New { con } => cons.push(con)
+    }
+    let places: Vec<Extent> = []
+    for c in cons {
+        let span = p.s.hs.con_decl_span(c)
+        places.push(p.extent(span))
+    }
+    for i in 0..cons.len() {
+        let here = from.before(derivs)
+        for k in i + 1..cons.len() { here = here.before(places[k]) }
+        p.docs_of_con(mut out, here, cons[i], places[i])
+        from = from.after(places[i])
+    }
+    for i in 0..clauses.len() {
+        let here = from
+        for k in i + 1..clauses.len() { here = here.before(clauses[k]) }
+        let clause = p.s.hs.deriv_clause(p.s.hs.at(x.derivs, i.to_u32()))
+        p.docs_of_deriving(mut out, here, clause)
+        from = from.after(clauses[i])
+    }
+}
+
+/// `HsDerivingClause`
+priv fn Parser.docs_of_deriving(mut p: Parser, mut out: ModuleDocs, r: DocRange, x: DerivClauseData) {
+    let here = r
+    if x.strategy.id != 0 {
+        let span = p.s.hs.deriv_strategy_span(x.strategy)
+        let place = p.extent(span)
+        here = if p.s.hs.deriv_strategy(x.strategy) is .Via { .. } { here.before(place) } else { here.after(place) }
+    }
+    match x.tys {
+        .Single { ty } => p.docs_of_sig_type(mut out, here, ty)
+        .Multi { tys } => {
+            let places: Vec<Extent> = []
+            for i in 0..tys.len {
+                let span = p.s.hs.sig_type_span(p.s.hs.at(tys, i))
+                places.push(p.extent(span))
+            }
+            for i in 0..places.len() {
+                let part = here
+                for k in i + 1..places.len() { part = part.before(places[k]) }
+                let ty = p.s.hs.at(tys, i.to_u32())
+                p.docs_of_sig_type(mut out, part, ty)
+                here = here.after(places[i])
+            }
+        }
+    }
+}
+
+// ---- Constructors ----
+
+priv fn Parser.docs_of_con(mut p: Parser, mut out: ModuleDocs, r: DocRange, con: ConDecl, place: Extent) {
+    let parts: Vec<DocPart> = []
+    let doc = 0u32
+    match p.s.hs.con_decl(con) {
+        .Gadt { d } => {
+            let x = p.s.hs.gadt_con_decl(d)
+            let name = p.s.hs.at(x.names, 0).span
+            parts.push(DocPart { place: p.extent(name), what: .Name })
+            match x.args {
+                .Prefix { args } => p.push_args(mut parts, args, false)
+                .Rec { fields } => p.push_fields(mut parts, fields)
+                _ => {}
+            }
+            let res = p.s.hs.type__span(x.res)
+            parts.push(DocPart { place: p.extent(res), what: .Type { ty: x.res } })
+            let (found, _) = p.docs_of_parts(mut out, r, parts)
+            doc = found
+        }
+        .H98 { d } => {
+            let x = p.s.hs.h98_con_decl(d)
+            let name = DocPart { place: p.extent(x.name.span), what: .Name }
+            match x.args {
+                .Prefix { args } => {
+                    parts.push(name)
+                    p.push_args(mut parts, args, true)
+                }
+                .Infix { left, right } => {
+                    p.push_arg(mut parts, left, true)
+                    parts.push(name)
+                    p.push_arg(mut parts, right, true)
+                }
+                .Rec { fields } => {
+                    parts.push(name)
+                    p.push_fields(mut parts, fields)
+                }
+            }
+            // `addConTrailingDoc`
+            let (found, inner) = p.docs_of_parts(mut out, DocRange { from: r.from, to: std.num.min(r.to, place.to), col: r.col }, parts)
+            doc = found
+            let trailing = p.notes.take(r.after(place), .Previous)
+            if trailing.len() > 0 {
+                if inner { p.doc_of_last(mut out, parts[parts.len() - 1].what, trailing) } else { doc = p.notes.select(trailing) }
+            }
+        }
+        _ => {}
+    }
+    if doc != 0 { out.cons.insert(p.s.hs.con_decl_span(con).id, doc) }
+}
+
+priv fn Parser.push_arg(mut p: Parser, mut parts: Vec<DocPart>, x: HsScaled, h98: bool) {
+    let ty = p.s.hs.scaled(x).ty
+    let span = p.s.hs.type__span(ty)
+    let place = p.extent(span)
+    parts.push(DocPart { place, what: if h98 { .Arg { ty } } else { .Type { ty } } })
+}
+
+priv fn Parser.push_args(mut p: Parser, mut parts: Vec<DocPart>, args: Seq<HsScaled>, h98: bool) {
+    for i in 0..args.len {
+        let x = p.s.hs.at(args, i)
+        p.push_arg(mut parts, x, h98)
+    }
+}
+
+priv fn Parser.push_fields(mut p: Parser, mut parts: Vec<DocPart>, fields: Seq<ConDeclField>) {
+    for i in 0..fields.len {
+        let f = p.s.hs.at(fields, i)
+        let span = p.s.hs.con_decl_field_span(f)
+        parts.push(DocPart { place: p.extent(span), what: .Field { f } })
+    }
+}
+
+/// The constructor's own comment, and whether anything here has one
+priv fn Parser.docs_of_parts(mut p: Parser, mut out: ModuleDocs, r: DocRange, parts: Vec<DocPart>) -> (u32, bool) {
+    let doc = 0u32
+    let inner = false
+    let n = parts.len()
+    let starts: Vec<u32> = Vec.filled(n + 1, NOWHERE)
+    for k in 0..n {
+        let i = n - 1 - k
+        starts[i] = std.num.min(starts[i + 1], parts[i].place.from)
+    }
+    let from = r.from
+    for i in 0..n {
+        let x = parts[i]
+        let here = DocRange { from, to: std.num.min(r.to, starts[i + 1]), col: r.col }
+        if x.what is .Type { ty } { p.docs_of_type(mut out, here, ty) } else {
+            let found = p.notes.near(here, x.place)
+            if found != 0 {
+                inner = true
+                match x.what {
+                    .Arg { ty } => out.types.insert(p.s.hs.type__span(ty).id, found)
+                    .Field { f } => out.fields.insert(p.s.hs.con_decl_field_span(f).id, found)
+                    _ => doc = found
+                }
+            }
+        }
+        from = std.num.max(from, x.place.to)
+    }
+    (doc, inner)
+}
+
+/// Gives the comments behind a constructor to its last argument or field, unless that has one or there is none.
+priv fn Parser.doc_of_last(mut p: Parser, mut out: ModuleDocs, last: DocPartKind, trailing: Vec<u32>) {
+    match last {
+        .Arg { ty } => {
+            let id = p.s.hs.type__span(ty).id
+            if !out.types.contains(id) {
+                let doc = p.notes.select(trailing)
+                if doc != 0 { out.types.insert(id, doc) }
+                return
+            }
+        }
+        .Field { f } => {
+            let id = p.s.hs.con_decl_field_span(f).id
+            if !out.fields.contains(id) {
+                let doc = p.notes.select(trailing)
+                if doc != 0 { out.fields.insert(id, doc) }
+                return
+            }
+        }
+        _ => {}
+    }
+    p.notes.idle = true
+}
+
+// ---- Types ----
+
+priv fn Parser.docs_of_sig_type(mut p: Parser, mut out: ModuleDocs, r: DocRange, ty: HsSigType) {
+    let x = p.s.hs.sig_type(ty)
+    let from = if x.outer is .Explicit { bndrs } { p.extent_of_binders(bndrs) } else { Extent.none() }
+    p.docs_of_type(mut out, r.after(from), x.body)
+}
+
+priv fn Parser.docs_of_type(mut p: Parser, mut out: ModuleDocs, r: DocRange, ty: HsType) {
+    match p.s.hs.type_(ty) {
+        .ForAll { tele, body } => {
+            let bndrs = match tele { .Vis { bndrs } | .Invis { bndrs } => bndrs }
+            let from = p.extent_of_binders(bndrs)
+            p.docs_of_type(mut out, r.after(from), body)
+        }
+        .Qual { body, .. } => {
+            let from = p.end_of_context(body)
+            p.docs_of_type(mut out, r.after(from), body)
+        }
+        .Fun { arg, res, .. } => {
+            let span = p.s.hs.type__span(res)
+            let right = p.extent(span)
+            let span = p.s.hs.type__span(arg)
+            let left = p.extent(span)
+            p.docs_of_type(mut out, r.before(right), arg)
+            p.docs_of_type(mut out, r.after(left), res)
+        }
+        _ => {
+            let span = p.s.hs.type__span(ty)
+            let place = p.extent(span)
+            let found = p.notes.near(r, place)
+            if found != 0 { out.types.insert(span.id, found) }
+        }
+    }
+}
+
+/// Where the context ends that stands before this type: the arrow and the end of the context are the two tokens before the type.
+priv fn Parser.end_of_context(mut p: Parser, body: HsType) -> Extent {
+    let span = p.s.hs.type__span(body)
+    let start = p.extent(span).from
+    let i = 0u64
+    let hi = p.toks.len()
+    while i < hi {
+        let mid = i + (hi - i) / 2
+        if p.toks[mid].start < start { i = mid + 1 } else { hi = mid }
+    }
+    if i < 2 { return Extent.none() }
+    Extent { from: NOWHERE, to: p.toks[i - 2].end }
+}

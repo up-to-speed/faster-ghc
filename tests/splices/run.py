@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """run.py [OPTIONS] [TEST..]: compiles the modules of GHC's test suite that have splices with fhc's exact compiler and compares the files with those of `ghc -c`.
 
-A TEST is a piece of a test's name (`th/T59`); without one all are run that name TemplateHaskell or QuasiQuotes. Prints a line for each module that isn't as GHC has
-it, and a summary. GHC's answers stay in out/splices/ghc; the first run needs some minutes for them, the next ones half a minute.
+A TEST is a piece of a test's name (`th/T59`); without one all are run that name TemplateHaskell or QuasiQuotes. Those in the folder `own` aren't GHC's: each is one
+module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and a summary. GHC's answers stay in out/splices/ghc; the first run needs some minutes for them, the next ones half a minute.
 
   -j N        processes at once (default 4); run this through dev/slot.py -n N
   --fhc FILE  the compiler (default out/fhc)
   --lacks     also names what fhc leaves to GHC
+  --flags F   more options for GHC and fhc, such as "-haddock"
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
   --tests DIR `testsuite/tests` of GHC's source"""
@@ -24,7 +25,7 @@ spec.loader.exec_module(each)
 # fhc's and cabal's caches and logs belong there and not in the user's folders.
 HERE_ONLY = {'HOME': OUT + '/home', 'FHC_CACHE': OUT + '/cache', 'FHC_HOME': ROOT}
 
-o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '4', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
+o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '4', 'flags': '', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
 lacks, keep, wanted, args = False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
@@ -94,9 +95,13 @@ def tests():
         t = out.setdefault(name, Test(name))
         t.flags = flags
         t.modules.append(Module(header.group(1) if header else 'Main', file, file.endswith('-boot')))
+    for file in sorted(glob.glob(HERE + '/own/*.hs')):
+        t = out['own/' + os.path.basename(file)[:-3]] = Test('own/' + os.path.basename(file)[:-3])
+        t.modules.append(Module(os.path.basename(file)[:-3], file, False))
     for t in out.values():
         if t.name.startswith('th/'): t.flags = ['-XTemplateHaskell'] + t.flags
         if t.name.startswith('quotes/'): t.flags = ['-XTemplateHaskellQuotes'] + t.flags
+        t.flags = t.flags + o['flags'].split()
         t.dir = os.path.commonpath([os.path.dirname(m.file) for m in t.modules])
         t.close()
     chosen = [t for t in out.values() if any(w in t.name for w in wanted) or not wanted and any(re.search(r'TemplateHaskell\b|QuasiQuotes|\{-# *ANN\b', m.text + ' '.join(t.flags)) for m in t.modules)]

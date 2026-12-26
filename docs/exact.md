@@ -52,6 +52,7 @@ Where the stages stand:
 | Renamer | done: 3,225 of 3,226 modules of Hackage and GHC's own packages are GHC's |
 | Type checker | done: 1,347 of 1,348 modules of Hackage are GHC's; the last one has a splice, which the tool for this comparison doesn't run ([typecheck.md](typecheck.md)) |
 | Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 364 come out as GHC's in every byte, 20 more but for numbers in local labels; 104 are refused by both; 75 go to GHC, 48 of which it refuses and 26 of which ask for options such as `-ddump-splices`; 1 has GHC's interface and an object that differs in the order of a reference table |
+| Documentation comments (`-haddock`) | done but for `putDoc` and `getDoc` in splices: 2,149 of 2,164 modules of Hackage and GHC's own package are GHC's, none differs ([haddock.md](haddock.md)) |
 | Whole modules, from the source to both files | of 1,348 Hackage modules, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 aren't ported: 4 ask for `-O` themselves, 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,066 interfaces and 1,042 objects are GHC's; 6 modules ask for `-O2` or `-fspec-constr` and aren't ported. Of `ghc` itself, all 804 interfaces and 744 objects are GHC's; 8 modules ask for `-O2` |
 
 `-O0` still runs several passes over Core: the simple optimiser after desugaring, one run of the simplifier with
@@ -123,6 +124,7 @@ What can differ from GHC's files: numbers in local labels, where GHC opens inter
 which follows from those numbers.
 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`
+    tests/splices/run.py own/         # our own ones: comments around splices, names that only splices have
 
 ## Testing whole modules
 
