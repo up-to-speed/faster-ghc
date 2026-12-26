@@ -39,6 +39,8 @@ for o in 0 1 2; do
     for f in main other; do /usr/bin/cc -target arm64-apple-macos14 -O$o -fcommon -c -o $f$o.o "$here/$f.c"; done
     both c-O$o main$o.o other$o.o -lSystem
 done
+/usr/bin/cc -target arm64-apple-macos14 -c -o distances0.o "$here/distances.s"; /usr/bin/cc -target arm64-apple-macos14 -c -o distances1.o "$here/distances.c"
+both distances distances1.o distances0.o -lSystem
 for f in weak thread missing twice; do /usr/bin/cc -target arm64-apple-macos14 -fno-common -c -o $f.o "$here/$f.c"; done
 printf '#include <stdexcept>\nint main() { throw std::runtime_error("x"); }\n' > throws.cc
 /usr/bin/c++ -target arm64-apple-macos14 -c -o throws.o throws.cc
