@@ -7,6 +7,6 @@ if [ -d "$_fhc_root/.toolchain" ]; then
     export BLOOD_TOOLCHAIN=local
     export PATH="$_fhc_root/.toolchain/blood-0.0.22:$PATH"
 elif ! command -v blood >/dev/null; then
-    echo "tools/env.sh: no Blood toolchain here; source it in the repository first" >&2
+    echo "tools/env.sh: no Blood toolchain here; run tools/get-blood.sh in the repository first" >&2
 fi
 unset _fhc_root

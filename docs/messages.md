@@ -59,7 +59,8 @@ Two options have a warning of their own, but always leave the module to GHC: `-f
 
 Typed holes (`-Wtyped-holes`) and other errors that wait until the program runs (`-fdefer-type-errors`) go to GHC as a whole, not only for their texts.
 
-The driver itself warns about modules that are missing from the `.cabal` file (`-Wmissing-home-modules`). Nobody checks for packages that no module needs (`-Wunused-packages`).
+The driver itself warns about modules that are missing from the `.cabal` file (`-Wmissing-home-modules`). It also warns about packages that no module needs
+(`-Wunused-packages`), but counts a package as used if only a branch of an `#if` needs it.
 
 ## Colours
 

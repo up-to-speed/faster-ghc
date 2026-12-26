@@ -54,8 +54,8 @@ plan >"$tmp/plan"
 other=ghc
 case "$FHC_COMPILER" in
     ghc) other=own object=o0/shapes-0.2.1-inplace/Data/Shape/Internal.o;;
-    exact|ghc-modules) object=exact/shapes-0.2.1-inplace/Data/Shape/Internal.dyn_o;;
-    *) object=o0/shapes-0.2.1-inplace/own/Data.Shape.Internal.o;;
+    own) object=o0/shapes-0.2.1-inplace/own/Data.Shape.Internal.o;;
+    *) object=exact/shapes-0.2.1-inplace/Data/Shape/Internal.dyn_o;;
 esac
 check "object files get the usual permissions" 0 "^-rw-r--r--" ls -l dist-newstyle/fhc/$object
 check "a second build has nothing to do" 0 "^Up to date$" "$fhc" build all
@@ -83,6 +83,29 @@ check "a program runs with arguments" 0 "^hello$" "$fhc" run shapely -- hello
 check "C files find the headers of other packages in the project" 0 "^twice 18.0$" "$fhc" run shapely
 check "-v0 prints only the program's output" 0 "!Up to date" "$fhc" run -v0 shapely -- hello
 check "list-bin names the program" 0 "/shapely$" "$fhc" list-bin shapely
+# GHCi loads GHC's own kind of files, and only the exact compiler makes those.
+ask() { local words=$1; shift; printf '%s\n' "$words" | "$fhc" repl "$@"; }
+if [ -z "$FHC_COMPILER" ]; then
+    check "GHCi loads the object files that are there" 0 "^Data.Shape.Internal .*Internal.dyn_o" ask ":show modules" lib:shapes
+    check "and compiles nothing again" 0 "!Compiling|interpreted" ask ":show modules" lib:shapes
+    check "GHCi starts in the package's directory" 0 "/shapes$" ask ":!pwd" lib:shapes
+    check "GHCi interprets the main module of a program" 0 "Main .*interpreted" ask ":show modules" shapely
+    check "and runs it" 0 "^hello$" ask ":main hello" shapely
+    check "GHCi gets options, and no modules if asked for none" 0 "^one$" ask 'putStrLn ((\case { 1 -> "one"; _ -> "more" }) 1)' lib:shapes --repl-options=-XLambdaCase --repl-no-load
+    edit $internal "Circle r -> circle r" "Circle r -> 'x'"
+    ghci_errors() { ask ":show modules" lib:shapes 2>&1 | grep -c "error: \[GHC-83865\]"; }
+    check "only GHCi shows the errors of its modules" 0 "^1$" ghci_errors
+    check "GHCi doesn't start if something below doesn't compile" 1 "Failed to build shapes" ask ":show modules" shapely
+    undo
+    check "GHCi loads everything once the error is fixed" 0 "!rror|interpreted" ask ":show modules" lib:shapes
+    check "GHCi runs code of the project's other libraries, and C code" 0 "^Circle 1.0: 3" ask "putStr (report [Data.Shape.Circle 1])" shapes:lib:extras
+    echo "write-ghc-environment-files: always" >cabal.project.local
+    "$fhc" build all >/dev/null 2>&1
+    check "a project can ask for a file that tells GHC about its packages" 0 "^package-id shapes-0.2.1-inplace-extras$" cat .ghc.environment.*
+    check "with it GHC loads the project's libraries" 0 "^Circle 1.0: 3" ghc -e 'putStr (Data.Shape.Extras.report [Data.Shape.Circle 1])'
+    rm cabal.project.local .ghc.environment.*
+    "$fhc" build all >/dev/null 2>&1
+fi
 check "an unknown target is an error" 1 "Cannot build the package nonsense, it is not in this project" "$fhc" build nonsense
 
 echo "-- a comment" >>$internal
@@ -158,6 +181,7 @@ check "a module that isn't listed is compiled with a warning" 0 "^ +These module
 undo; rm shapes/extras/Data/Shape/More.hs
 check "a removed module is forgotten" 0 "!rror" "$fhc" build all
 
+check "packages that no module needs are named" 0 "^      - text-[0-9.]+ .exposed by flag -package-id text-" "$fhc" build lib:shapes --ghc-options=-Wunused-packages
 check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all --ghc-options=-fforce-recomp
 check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" build all
 check "-O1 works" 0 "area: ok" "$fhc" test shapes-test -O1
@@ -196,6 +220,7 @@ printf '\nforeign-library ffi\n  type: native-shared\n  build-depends: base\n  o
 mkdir app/ffi; echo "module Ffi where" >app/ffi/Ffi.hs
 check "cabal builds a foreign library" 0 "^cabal gets: build all$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all
 check "fhc still builds the rest" 0 "!cabal gets" env "PATH=$tmp/gnu:$PATH" "$fhc" build shapes shapely
+check "cabal gets the sessions that editors ask for" 0 "^cabal gets: --builddir=x v2-repl --with-compiler ghc --with-hc-pkg ghc-pkg lib:shapes$" env "PATH=$tmp/gnu:$PATH" "$fhc" --builddir=x v2-repl --with-compiler ghc --with-hc-pkg ghc-pkg lib:shapes
 check "cabal gets options fhc lacks" 0 "^cabal gets: build all --enable-profiling$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all --enable-profiling
 
 # Packages that no store has. One is a dependency of the other and has a loop of modules, C code, a splice, a program that the other

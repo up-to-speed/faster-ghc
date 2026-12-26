@@ -29,16 +29,20 @@ be as fast as GHC gets (no optimization, dynamic objects only, parallel modules)
 
 ## How the driver uses the compilers
 
-**fhc has two compilers, and the first that can compiles the project.** The fast one (`fhc --compiler`,
-`src/drive/own_worker.blood`) compiles all modules or none: a function that GHC compiled and the same function
-compiled by it can take different numbers of arguments, so their object files don't mix. The exact one
+**fhc has two compilers, and the exact one compiles unless you ask for the other.** The exact one
 (`fhc --exact-compiler`, `src/drive/exact_worker.blood`) makes the files that `ghc -O0` makes ([exact.md](exact.md)), so
-GHC only has to compile the modules that this one can't. If neither works, for example because the project asks for
+GHC only has to compile the modules that this one can't. The fast one (`fhc --compiler`,
+`src/drive/own_worker.blood`) is for `FHC_COMPILER=own`. It compiles all modules or none: a function that GHC compiled and the same function
+compiled by it can take different numbers of arguments, so their object files don't mix. It is three times as fast, but on a project of 70 modules that is half a
+second, and agents need the warnings that it doesn't print. If neither works, for example because the project asks for
 optimization, GHC compiles everything.
 
 **One queue serves both** (`src/drive/own.blood`). Each processor gets a process that compiles modules. The driver sends it one
-line of JSON for each module and reads one back. If the process crashes, or takes more memory than its share, only that module's
-work is lost. fhc remembers the sources that a compiler couldn't compile by their hashes and tries again once they have changed.
+line of JSON for each module and reads one back. If the process crashes, only that module's work is lost.
+
+**All processes share one limit on memory** (`src/drive/memory.blood`), because a generated parser can need ten times as much as other modules. Together they may
+take half of the machine's memory, at most 16 GB (`FHC_MEMORY`). If they take more, the largest one ends, and its module is compiled again with nothing beside it. The notes
+remember that for the next build. fhc remembers the sources that a compiler couldn't compile by their hashes and tries again once they have changed.
 
 **GHC compiles single modules with `ghc -c`** (`src/drive/exact.blood`), which starts in 0.1 s. A package database in
 `dist-newstyle/fhc/exact` tells it where the interface files of the project's other libraries are. A splice that runs code of
@@ -57,9 +61,9 @@ module which ones it needs. They are in packs, one file for each package, which 
 `src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and
 declarations start anew for each module, so that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
 
-**GHC has the last word on errors.** If one of fhc's compilers finds one, GHC checks the same modules, and its
-messages are the ones shown. If GHC finds nothing wrong, it takes over: the whole project from the fast compiler, the module from
-the exact one.
+**GHC has the last word on errors that fhc can't word.** The exact compiler prints most type errors itself, in GHC's words. After any other error, and any
+error of the fast compiler, GHC checks the same modules, and its messages are the ones shown. If GHC finds nothing wrong, it takes over: the whole
+project from the fast compiler, the module from the exact one.
 
 **A module is compiled again when its key changes.** The key stands for its options, its source, and the
 interfaces of all modules it reaches through imports, and for the object files of the modules whose code its
@@ -69,6 +73,13 @@ splices ran. Files that CPP and splices read are checked by time and size, then 
 that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
 same, the compiler would do the same as before, so if all of them are, the module's files stay, but for the hashes of that code in its interface. Otherwise the
 module is compiled.
+
+**GHCi gets these files as they are.** `cabal repl` (`src/drive/repl.blood`) brings the component and all below it up to date, then starts `ghc --interactive` with the
+component's modules as targets. GHCi takes a module's files only if it has the same options that the compiler had, and if the object file isn't older than the interface. fhc
+leaves an object file alone that comes out the same again, so it sets the interface's time back (`trust`). Errors are left to GHCi, which compiles again what failed.
+
+**The project's other libraries are linked and registered only for processes that aren't fhc's** (`src/drive/libraries.blood`): for GHCi, and for whoever reads the environment
+file that `write-ghc-environment-files` asks for. fhc's own programs contain the object files, and its splices load them.
 
 **Splices run in one process for each project** (`helper/Splice.hs`). It stays between builds, with the
 packages' libraries loaded. A package that is being built has a process of its own, which ends with the build.

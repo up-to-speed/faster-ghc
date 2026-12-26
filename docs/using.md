@@ -25,6 +25,7 @@ all packages. When packages change later, fhc reads only the new ones, which tak
 
 ```sh
 cd ~/faster-ghc
+tools/get-blood.sh   # once: fetches the Blood compiler into .toolchain
 . tools/env.sh
 blood build fhc.main -o out/fhc
 ```
@@ -33,7 +34,7 @@ blood build fhc.main -o out/fhc
 
 ## Switch it on for one project
 
-`bin/cabal` stands in for cabal. It gives `build`, `test`, `run`, `bench`, `list-bin` and `clean` to
+`bin/cabal` stands in for cabal. It gives `build`, `test`, `run`, `bench`, `repl`, `list-bin` and `clean` to
 fhc, and every other command to fhc's own port of cabal or to the real one, which it finds further along PATH.
 
 **With devenv**, add this to `devenv.local.nix` next to `devenv.nix`, or create that file. devenv reads it by itself:
@@ -91,9 +92,12 @@ cabal built, so the first real `cabal build` after a switch continues where caba
   and imports. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
   what the disk has free. A splice that reads a file and doesn't tell GHC so (`addDependentFile`) runs in every worktree. `FHC_SHARE=off`
   does without all this.
+- **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
+  exports: `:load *Module` interprets that module and shows all of it. The real cabal opens the sessions of editors, and those with several components.
+- **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
+  build, as they do after cabal's.
 - **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
   the same; `cabal check` stays what it was.)
-- **The fast compiler prints no warnings.** `FHC_COMPILER=ghc cabal typecheck` shows GHC's.
 - **A process stays behind** after a build, so the next one can start where it left off. It belongs to
   the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB.
   GHC, if the project needed it, takes 0.6 to 4 GB while it works and half of that afterwards. At most
@@ -107,30 +111,31 @@ and how long each step takes.
 
 ## Which compiler compiles your project
 
-fhc has two Haskell compilers of its own. Both read the packages GHC compiled, and their programs link with
-them. fhc takes the first that can do the job, and `-v2` says why it passed one over:
+**fhc's own compiler compiles nearly everything, and nobody can tell its files from GHC's.** It is a port of GHC 9.8.4 without optimization: the same object and
+interface files, the same warnings, and the same words for most type errors. What it can't do, GHC does:
 
-1. **The fast one** compiles a whole project or nothing of it, because its object files don't mix with those of others. One module that
-   needs something it lacks, such as arrow notation, `-Werror`, an hs-boot file or a C header of a package, rules it out.
-2. **The exact one** makes the same files as `ghc -O0`. GHC compiles the modules that this one can't, and fhc names them:
-   `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
-   such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the
-   few warnings that fhc can't word. All other warnings it prints itself, as GHC does.
-3. **GHC** compiles everything if the project uses another GHC than 9.8.4, or all of a component asks for optimization, profiling, a
-   preprocessor (`-F`) or a plugin, or if it has to compile a module whose splices run code of another library of the project.
+- **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
+  such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the few warnings that fhc can't word.
+- **Modules with errors that fhc has no words for**, such as parse errors. GHC then decides whether the error is real, and you read its message.
+- **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for optimization, profiling, a preprocessor (`-F`) or a plugin, or if GHC
+  has to compile a module whose splices run code of another library of the project. `-v2` says why.
 
-**GHC has the last word on errors.** If fhc finds one, GHC decides whether it is real, and you read GHC's message. After the fast
-compiler that takes 1.4 s for the first error and 0.2 s for the next ones.
+The compiler's processes, one for each processor, share one limit on memory. A module that needs too much beside others is compiled alone, and the next build
+does that at once.
 
-**A module that takes fhc's compiler too much memory goes to GHC too.** Its processes, one for each processor, share the limit.
+`FHC_COMPILER` chooses something else:
 
-`FHC_COMPILER` picks one: `own` (the fast one), `exact`, `ghc`, or `ghc-modules`, which has GHC compile every module in a process of its own.
+| `FHC_COMPILER=` | Who compiles |
+|---|---|
+| `own` | fhc's other compiler, which is three times as fast but prints no warnings, and compiles a whole project or nothing of it. If it lacks something, the one above takes over |
+| `ghc` | GHC, all modules in one process |
+| `ghc-modules` | GHC, every module in a process of its own |
 
 ## What fhc leaves to cabal
 
 fhc says so on standard error, then cabal gets the same words:
 
-- **Commands**: `repl`, `haddock`, `install`, `exec`, `update` and the rest.
+- **Commands**: `haddock`, `install`, `exec`, `update` and the rest.
 - **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
 - **Packages** with a custom `Setup.hs`, or a `cabal-version` newer than the Cabal library that
   comes with the project's GHC.
@@ -147,8 +152,7 @@ why, and `FHC_PLANNER=cabal` always has cabal do it.
 ## If something looks wrong
 
 - `fhc clean` deletes `dist-newstyle/fhc` and stops the project's GHC process.
-- `FHC_COMPILER=ghc cabal build` compiles with GHC. If that behaves differently, one of fhc's own compilers is
-  at fault: `FHC_COMPILER=exact` and `FHC_COMPILER=own` tell which.
+- `FHC_COMPILER=ghc cabal build` compiles with GHC. If that behaves differently, fhc's compiler is at fault.
 - `FHC_SERVER=off FHC_COMPILER=ghc cabal build` compiles with a fresh `ghc --make`. If only that behaves
   differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`.
 - `FHC_PLANNER=cabal cabal build` has cabal choose the packages.

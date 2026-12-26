@@ -1,0 +1,148 @@
+/// The project's libraries for others than fhc: for GHCi, and for what reads GHC's environment file, such as `doctest`. GHC finds a library in a package database and
+/// loads it as a shared library. fhc itself needs neither, so both are made only when somebody asks for them.
+namespace fhc.drive
+
+/// A shared library to link from what fhc has compiled.
+struct Shared {
+    objects: Vec<str>
+    /// The libraries that it needs, in Apple's linker's words. GHC hides the libraries that it loads from each other, so each has to name its own.
+    needs: Vec<str>
+    /// Those that are linked here too
+    after: Vec<str>
+    to: str
+    key: str
+}
+
+/// Links the libraries among `units`, those that have changed, and describes all of them in the package database `to`.
+fn Build.offer_libraries(b: Build, units: Vec<u64>, to: str) needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let made = "${b.project.state}/exact"
+    let built = b.setup.built("built")
+    let sources: Vec<Source> = []
+    let unused: Vec<Recipe> = []
+    let work: Vec<Shared> = []
+    let code = Map.new<str, str>()
+    let dir = "${b.project.state}/libraries"
+    let place = fhc.cabal.haskell_string(dir)
+    let confs = b.plan.confs([b.plan.units[i].id.clone() for i in units])
+    for i in units {
+        let u = b.plan.units[i]
+        if u.about.kind != "library" { continue }
+        let source = b.setup.prepare(b.plan, u, Report { verbosity: 0 }, mut unused)?
+        let objects: Vec<str> = []
+        for x in built { if x.unit == u.id { objects.append_cloned(x.objects) } }
+        for o in objects { if !o.starts_with("$made/") && !source.objects.contains(o) { fail Unsupported { why: "GHC compiled ${u.full_name()} in one process" } } }
+        sources.push(move source)
+        if objects.is_empty() { continue }
+        code.insert(u.id.clone(), "hs-libraries: HS${u.id}\nlibrary-dirs: $place\ndynamic-library-dirs: $place\n")
+        let l = Shared { objects: move objects, needs: b.libraries_below(i, confs)?, after: [], to: "$dir/${b.plan.library_file(u.id)}", key: "" }
+        let parts = l.needs.clone()
+        for o in l.objects { parts.push(if look(o) is .Some(s) { "$o ${s.modified.ns} ${s.len}" } else { o.clone() }) }
+        l.key = digest(std.text.join(parts, "\n"))
+        if exists(l.to) && (std.sys.Fs.read_text("${l.to}.key") ?? "") == l.key { continue }
+        for k in b.plan.reach(u.id).units { if k != i { l.after.push("$dir/${b.plan.library_file(b.plan.units[k].id)}") } }
+        work.push(move l)
+    }
+    if !work.is_empty() {
+        let kit = linker_kit(b.plan.tools)?
+        std.sys.Fs.make_dir_all(dir)?
+        loop {
+            // The linker reads the libraries that a library needs.
+            let left = [l.to.clone() for l in work]
+            let (now, later) = (Vec.new<Shared>(), Vec.new<Shared>())
+            for l in work { if [x.clone() for x in l.after if left.contains(x)].is_empty() { now.push(l.clone()) } else { later.push(l.clone()) } }
+            if now.is_empty() { break }
+            for says in std.tasks.par_map_dynamic(now.view_of(), 1, { l => l.link(kit, dir) }) { if says != "" { fail Broken { text: "$says\nError: linking a library for GHC failed." } } }
+            work = move later
+        }
+    }
+    b.job_on(move sources).write_database(made, to, code)?
+}
+
+/// Returns what the linker says if it fails.
+fn Shared.link(l: Shared, kit: Vec<str>, dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let aside = "${l.to}.${std.sys.Process.pid()}"
+    std.sys.Fs.write_atomic("$aside.objects", "${std.text.join(l.objects, "\n")}\n") catch { _ => { return "$aside.objects can't be written." } }
+    let c = std.sys.command(kit[0])
+    for n in 1..kit.len() { c.args.push(kit[n].clone()) }
+    // The runtime system is in the program that loads the library.
+    c.args.append_move(["-dylib", "-undefined", "dynamic_lookup", "-install_name", "@rpath/${std.path.file_name(l.to) ?? ""}", "-filelist", "$aside.objects"])
+    for x in l.after { if exists(x) { c.args.push(x.clone()) } }
+    c.args.append_move(["-rpath", dir.clone()])
+    c.args.append_cloned(l.needs)
+    c.args.append_move(["-lSystem", "-o", aside.clone()])
+    let says = what_it_says(c)
+    std.sys.Fs.remove("$aside.objects") catch { _ => () }
+    if says != "" { return says }
+    try {
+        std.sys.Fs.rename(aside, l.to)?
+        std.sys.Fs.write_atomic("${l.to}.key", l.key)?
+        ""
+    } catch { _ => "${l.to} can't be written." }
+}
+
+fn Plan.library_file(p: Plan, id: str) -> str { "libHS$id-ghc${p.tools.version}.dylib" }
+
+/// What the library of a unit needs that isn't the project's, in the words of Apple's linker.
+fn Build.libraries_below(b: Build, i: u64, confs: Vec<Conf>) -> Vec<str> needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let l = Libraries { words: b.c_libraries([i])?, main: "", plain: true, ghc_options: [] }
+    let sought = Sought { dirs: [], names: [] }
+    for k in b.plan.reach(b.plan.units[i].id).installed {
+        let p = b.plan.installed[k]
+        if p.name != "rts" { l.add_package(confs[k], p.name, "", b.plan.tools.version, mut sought)? }
+    }
+    if !l.plain { fail Unsupported { why: "a package has options for the C compiler" } }
+    l.look_for(sought)
+    move l.words
+}
+
+/// The C libraries that units name, in the words of Apple's linker.
+fn Build.c_libraries(b: Build, units: Vec<u64>) -> Vec<str> needs { Machine } fails { Broken, std.sys.IoError } {
+    let out: Vec<str> = []
+    for k in units {
+        let other = b.plan.units[k]
+        for d in other.about.extra_lib_dirs { out.push("-L${within(other.package.dir, d)}") }
+        for d in b.setup.extras_of(other.package.name).lib_dirs { out.push("-L$d") }
+        for x in other.about.extra_libs { out.push("-l$x") }
+        for d in other.about.framework_dirs { out.push("-F${within(other.package.dir, d)}") }
+        for f in other.about.frameworks { out.append_move(["-framework", f.clone()]) }
+        if !other.about.pkgconfig.is_empty() { for o in b.plan.tools.pkg_config(other.about.pkgconfig, "--libs")? { if o.starts_with("-l") || o.starts_with("-L") { out.push(o.clone()) } } }
+    }
+    out
+}
+
+/// A job that only knows the units: for describing them to GHC.
+fn Build.job_on(b: Build, move units: Vec<Source>) -> Job {
+    Job {
+        units: move units, others: [], types_only: false, suspects: [], force: false, headers_changed: false, foreign: [], jobs: 1, root: b.project.root.clone(), state: b.project.state.clone(),
+        tools: b.plan.tools.clone(), tool_dirs: [], installed: b.plan.installed.clone(), databases: b.plan.databases(), report: b.report,
+    }
+}
+
+/// Writes the environment file that a project asks for with `write-ghc-environment-files: always`: with it `ghc`, `ghci` and `doctest` find the packages that the project
+/// is built with. Of the project's own it names those that are up to date.
+fn Build.offer_environment(b: Build) needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    let how = b.fingerprint()
+    let built = b.setup.built("built")
+    let good: Vec<u64> = []
+    let parts: Vec<str> = []
+    // Units come after what they need.
+    for i in 0..b.plan.units.len() {
+        let u = b.plan.units[i]
+        if u.about.kind != "library" || b.reason(u, built, how) != "" { continue }
+        let whole = true
+        for d in u.depends { if b.plan.unit(d) is .Some(k) { whole = whole && good.contains(k) } }
+        if !whole { continue }
+        good.push(i)
+        for x in built { if x.unit == u.id { parts.push(std.json.encode(x)) } }
+    }
+    let database = "${b.project.state}/libraries/package.db"
+    let names = [ n.clone() for n in b.plan.environment.units if if b.plan.unit(n) is .Some(k) { good.contains(k) } else { true } ]
+    let text = fhc.cabal.environment_for(b.project.root, b.plan.databases(), database, names)
+    let file = "${b.project.root}/${b.plan.environment.name}"
+    parts.push(text.clone())
+    let key = digest(std.text.join(parts, "\n"))
+    if (std.sys.Fs.read_text("$database/key") ?? "") == key && (std.sys.Fs.read_text(file) ?? "") == text { return }
+    b.offer_libraries(good, database)?
+    std.sys.Fs.write_atomic(file, text)?
+    std.sys.Fs.write_atomic("$database/key", key)?
+}
