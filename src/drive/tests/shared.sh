@@ -10,7 +10,7 @@ export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home
-finish() { for d in one other/two other/three other/four; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
+finish() { for d in one other/two other/three other/four other/five other/six; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
 
@@ -65,8 +65,8 @@ unset FHC_SHARE
 cp -R dist-newstyle/fhc/exact "$tmp/alone"; rm -rf dist-newstyle
 # GHC compiles Fast. Calls has a C header, and nobody knows what Secret reads.
 check "with it, only what can't be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
-same() { (cd "$tmp/alone" && find . -name '*.dyn_*' -type f | sort) >"$tmp/files"; [ -s "$tmp/files" ] && while read -r f; do cmp "$tmp/alone/$f" "dist-newstyle/fhc/exact/$f" || return 1; done <"$tmp/files"; }
-check "all files are the same as without" 0 "" same
+same() { (cd "$1" && find . -name "${2:-*.dyn_*}" -type f | sort) >"$tmp/files"; [ -s "$tmp/files" ] && while read -r f; do cmp "$1/$f" "dist-newstyle/fhc/exact/$f" || return 1; done <"$tmp/files"; }
+check "all files are the same as without" 0 "" same "$tmp/alone"
 check "the program runs" 0 "^first first 41$" "$fhc" run climb
 check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
 
@@ -92,6 +92,19 @@ sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
 check "changed code reaches the splices that run it" 0 "Ropes.Spliced" compiled
 cp ropes/src/Ropes/Table.hs "$tmp/one/ropes/src/Ropes/Table.hs"
 check "elsewhere neither is compiled again: the splices are kept with the code that they ran" 0 "" elsewhere
+
+folder five
+check "a further folder gets all that can be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
+sed -i '' 's/i \* i \* i/i * i * i + 0/' ropes/src/Ropes/Table.hs
+check "splices that came from another folder run again with changed code, and their module isn't compiled" 0 "^compiled: Ropes.Table $" compiled
+cp ropes/src/Ropes/Table.hs "$tmp/one/ropes/src/Ropes/Table.hs"
+cp -R dist-newstyle/fhc/exact "$tmp/changed"
+folder six
+check "that module is kept with the changed code, too" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
+check "with the same object files" 0 "" same "$tmp/changed" '*.dyn_o'
+check "and the same records of splices" 0 "" same "$tmp/changed" '*.splices'
+sed -i '' 's/i \* i + 0/i * i + 0 + 0/' ropes/src/Ropes/Table.hs
+check "and its splices can run again there" 0 "^compiled: Ropes.Table $" compiled
 
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled

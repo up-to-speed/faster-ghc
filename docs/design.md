@@ -53,8 +53,9 @@ compiler needs only the object files.
 that is known before compiling: this fhc, the packages, options, text, and the hashes of the interfaces that it reaches. It lists what only compiling
 showed: the files that CPP and splices read, and the modules whose code splices ran, with their hashes. If those are the same here, the module is taken. Object files don't depend
 on the folder and are copied as clones, which take no space. Interface files name headers and object files by their full paths and have a hash of the
-options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. A module stays where it is if its splices do input
-or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), or if GHC compiled it.
+options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. The record of its splices comes along, so
+they can run again alone here, too, and a module whose splices gave the same with changed code is kept once more, with the hashes of that code. A module
+stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), or if GHC compiled it.
 
 **Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
 module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,

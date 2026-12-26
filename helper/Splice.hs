@@ -137,23 +137,26 @@ main = do
   writeIORef (noted shared) before
   _ <- forkIO (mapM_ (ignoringIO . openLibrary shared . BC.unpack) (BC.lines before))
   busy <- newTVarIO (0 :: Int)
+  clients <- newTVarIO (0 :: Int)
   _ <- forkIO (watch shared)
   let serve = do
         next <- timeout (read idle * 1000000) $
           throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr)
         case next of
           Just fd -> do
-            atomically (modifyTVar' busy (+ 1))
+            atomically (modifyTVar' busy (+ 1) >> modifyTVar' clients (+ 1))
             _ <- forkFinally (client shared (Fd fd)) $ \end -> do
               either (ignoringIO . hPutStrLn diary . displayException) pure end
               ignoringIO (closeFd (Fd fd))
               atomically (modifyTVar' busy (subtract 1))
               n <- readTVarIO busy
-              -- Nobody is waiting: a good time to tidy up.
+              -- Nobody is waiting: a good time to tidy up, unless somebody comes back at once.
               when (n == 0) $ void $ forkIO $ do
                 ignoringIO (remember shared notes')
+                came <- readTVarIO clients
                 threadDelay 300000
-                performMajorGC
+                now <- readTVarIO clients
+                when (now == came) performMajorGC
             grown <- readIORef (leaked shared)
             unless (grown > enough) serve
           Nothing -> readTVarIO busy >>= \n -> when (n > 0) serve
@@ -430,7 +433,7 @@ loadCode c table batch symbols next = do
             reach (Map.insert (path code) (code', us, names) seen) (us ++ more)
   roots <- if null batch then pure [] else undefinedSymbols batch
   (libs, objs) <- Map.partition (\(code, _, _) -> isLibrary code) <$> reach Map.empty (owner (roots ++ symbols))
-  modifyIORef' (ran c) (Set.union (Map.keysSet objs))
+  modifyIORef' (ran c) (Set.union (Set.fromList [prefix code | (code, _, _) <- Map.elems objs]))
   -- This can take long, so others may use the linker meanwhile.
   mapM_ (openLibrary s) (Map.keys libs)
   -- Stopped halfway, this would leave objects in memory that nobody knows of.
@@ -618,8 +621,8 @@ data Conn = Conn
     -- ^ Latest first.
   , tops :: IORef [[Dec]]
   , files :: IORef [FilePath]
-  , ran :: IORef (Set.Set FilePath)
-    -- ^ The object files of home modules that splices needed.
+  , ran :: IORef (Set.Set B.ByteString)
+    -- ^ The object files of home modules that splices needed, by prefix. Their paths are others in another worktree, where the answer has to be the same.
   , saved :: IORef (Map.Map TypeRep Dynamic)
   , finals :: IORef [(Spot, Q ())]
   , kept :: IORef (Map.Map Int [Q ()])
@@ -879,7 +882,7 @@ trailer c o = do
   ls <- takeAll (lacking c)
   listOut string ls o
   os <- atomicModifyIORef' (ran c) (\r -> (Set.empty, Set.toList r))
-  listOut string os o
+  listOut bytesOf os o
   atomicModifyIORef' (didIO c) (\b -> (False, b)) >>= \b -> boolOut b o
   where
     takeAll r = reverse <$> atomicModifyIORef' r (\xs -> ([], xs))

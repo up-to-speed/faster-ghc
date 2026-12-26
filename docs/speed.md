@@ -189,6 +189,8 @@ It compiles about 0.9 million lines a second on one core. These are its stages o
 - **For programs' first starts:** splitting them into libraries. macOS examines every new file, whatever its size. Having it
   examine a program right after the build does help, 0.02 s instead of 0.2 s, but is dangerous. When a program is deleted at that
   moment, the daemon that examines it (`syspolicyd`) crashes, and until it is back no new program can start on the Mac.
+- **For splices:** larger buffers for the sockets, looking for the next message before a thread sleeps, and a processor for each module that runs splices. Those of Cubix
+  ask 8,100 questions, and the answers take 0.2 s in all to arrive.
 - **For the Blood code:** `--opt 3` (nothing) and `--lto thin` (1%). `--pgo` gives 8%, but every build would need a recorded
   profile first.
 - **For the builder:** reserving memory for sections ahead of time.
