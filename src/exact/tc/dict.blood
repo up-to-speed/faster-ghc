@@ -1,6 +1,6 @@
 /// Class constraints in the solver, and quantified constraints that are used like instances.
 ///
-/// Ported from GHC.Tc.Solver.Dict, with `evCallStack` of GHC.Tc.Types.EvTerm. `shortCutSolver` isn't there: it only runs with `-O`.
+/// Ported from GHC.Tc.Solver.Dict, with `evCallStack` of GHC.Tc.Types.EvTerm.
 namespace fhc.exact.core
 
 /// `solveDictNC`
@@ -13,7 +13,7 @@ pub fn Tc.solve_dict_nc(mut tc: Tc, ev: Ev, c: Class, tys: Tys) -> Progress fail
 pub fn Tc.solve_dict(mut tc: Tc, c: Ct) -> Progress fails { Stop } {
     let d = tc.dict_ct(c)
     if tc.s.is_equality_class(d.class_) { return tc.solve_equality_dict(d) }
-    if tc.try_inert_dicts(c) { return .Done }
+    if tc.try_inert_dicts(c)? { return .Done }
     if tc.try_instances(c)? { return .Done }
     if tc.local_fun_dep_improvement(d) || tc.top_fun_dep_improvement(d) { return .Again { c } }
     if tc.solve_loopy_superclass(d) { return .Done }
@@ -93,12 +93,13 @@ priv fn Tc.solve_equality_dict(mut tc: Tc, d: DictCt) -> Progress {
 // ---- Constraints that are known already ----
 
 /// `tryInertDicts`: whether an inert constraint solves this one.
-priv fn Tc.try_inert_dicts(mut tc: Tc, c: Ct) -> bool {
+priv fn Tc.try_inert_dicts(mut tc: Tc, c: Ct) -> bool fails { Stop } {
     let d = tc.dict_ct(c)
     let loc = tc.ev(d.ev).loc
     let inert = tc.lookup_inert_dict(loc, d.class_, d.tys)
     if inert.id == 0 { return false }
     let old = tc.ct_ev(inert)
+    if tc.short_cut_solver(d.ev, old)? { return true }
     if tc.prohibited_superclass_solve(tc.ev(old).loc, loc) { return false }
     if tc.keep_inert(inert, c) {
         tc.set_ev_bind_if_wanted(d.ev, true, tc.ev_term(old))
@@ -108,6 +109,71 @@ priv fn Tc.try_inert_dicts(mut tc: Tc, c: Ct) -> bool {
     let dicts = tc.inert_dicts()
     tc.tcs.inerts.cans.dict_map = tc.del_dict(dicts, d)
     false
+}
+
+/// `shortCutSolver`: whether instances alone solve the constraint `w`, for which there is the given constraint `i`. Optimised code then doesn't look into the
+/// dictionary that a caller hands over. `-fsolve-constant-dicts` asks for it.
+priv fn Tc.short_cut_solver(mut tc: Tc, w: Ev, i: Ev) -> bool fails { Stop } {
+    if !tc.gbl.solve_constant_dicts || tc.is_given(w) || !tc.is_given(i) { return false }
+    if tc.s.is_ip_like_pred(tc.ev(w).pred) || tc.xopt(.IncoherentInstances) { return false }
+    let at = tc.ev(w).loc
+    // Nobody sees the evidence and the solved constraints unless every goal can be solved.
+    let solved = tc.solved_dicts()
+    let found: Vec<(Ev, bool, EvTerm)> = []
+    // `try_solve_from_instance`; the last goal comes next.
+    let goals: Vec<Ev> = [w]
+    while goals.try_pop() is .Some(goal) {
+        let work = tc.ev(goal)
+        let (c, tys) = match tc.s.classify_pred_type(work.pred) { .Class { class_, tys } => (class_, tys), _ => return false }
+        let (theta, how, canonical, what) = match tc.match_global_inst(true, c, tys)? {
+            .One { theta, how, canonical, what } => (theta, how, canonical, what)
+            _ => return false
+        }
+        // `safeOverlap`
+        if what is .TopLevel { dfun: _, safe } && !safe { return false }
+        for k in 0..theta.len { if !tc.s.is_ty_fam_free(tc.s.ty_at(theta, k)) { return false } }
+        // The goal is known before it is solved, for dictionaries that need themselves.
+        let known = tc.add_ct(.Dict { d: DictCt { ev: goal, class_: c, tys, fuel: 0 } })
+        solved = tc.add_dict(solved, known)
+        let loc = tc.check_instance_ok(goal, what)?
+        tc.check_reduction_depth(loc)?
+        let args: Vec<Expr> = []
+        let fresh: Vec<Ev> = []
+        for k in 0..theta.len {
+            // `new_wanted_cached`
+            let pred = tc.s.ty_at(theta, k)
+            let (sub, sub_tys) = match tc.s.classify_pred_type(pred) { .Class { class_, tys: x } => (class_, x), _ => return false }
+            let old = tc.find_dict(solved, at, sub, sub_tys)
+            if old.id != 0 { args.push(tc.ev_expr(tc.ct_ev(old))) } else {
+                let new = tc.new_solver_wanted_nc(loc, work.rewriters, pred)
+                fresh.push(new)
+                args.push(tc.ev_expr(new))
+            }
+        }
+        found.push((goal, canonical, tc.mk_ev(how, args[..])))
+        while fresh.try_pop() is .Some(x) { goals.push(x) }
+    }
+    for (ev, canonical, term) in found { tc.set_ev_bind_if_wanted(ev, canonical, term) }
+    tc.tcs.inerts.solved_map = solved
+    true
+}
+
+/// `isTyFamFree`: whether a type has no application of a type family.
+priv fn Store.is_ty_fam_free(mut s: Store, t: Ty) -> bool {
+    let view = s.core_view(t)
+    if view.id != 0 { return s.is_ty_fam_free(view) }
+    match s.ty(t) {
+        .Missing | .Later { .. } | .Var { .. } | .Num { .. } | .Str { .. } | .Char { .. } | .Coercion { .. } => true
+        .ConApp { tc, args } => {
+            if s.is_type_family_tycon(tc) { return false }
+            for i in 0..args.len { if !s.is_ty_fam_free(s.ty_at(args, i)) { return false } }
+            true
+        }
+        .ForAll { v, body, .. } => s.is_ty_fam_free(s.var_type(v)) && s.is_ty_fam_free(body)
+        .Fun { mult, arg, res, .. } => s.is_ty_fam_free(mult) && s.is_ty_fam_free(arg) && s.is_ty_fam_free(res)
+        .App { fun, arg } => s.is_ty_fam_free(fun) && s.is_ty_fam_free(arg)
+        .Cast { ty, .. } => s.is_ty_fam_free(ty)
+    }
 }
 
 /// `tryLastResortProhibitedSuperClass`: whether a superclass of an instance declaration is solved by a given constraint that GHC only takes with a
@@ -146,10 +212,7 @@ priv fn Tc.try_instances(mut tc: Tc, c: Ct) -> bool fails { Stop } {
 /// `chooseInstance`, for an instance that matches: solves the constraint with new ones for the instance's context. The result is always `Done`.
 pub fn Tc.choose_instance(mut tc: Tc, ev: Ev, theta: Tys, how: MkEv, canonical: bool, what: InstanceWhat) -> Progress fails { Stop } {
     let work = tc.ev(ev)
-    // `checkInstanceOK`
-    tc.check_well_staged_dfun(work.loc, what, work.pred)?
-    let loc = tc.bump_loc_depth(work.loc)
-    if tc.origin(tc.loc(loc).origin) is .Sc { qc, naked } && naked { loc = tc.set_loc_origin(loc, tc.add_origin(.Sc { qc, naked: false })) }
+    let loc = tc.check_instance_ok(ev, what)?
     tc.check_reduction_depth(loc)?
     let args: Vec<Expr> = []
     let fresh: Vec<Ev> = []
@@ -164,11 +227,20 @@ pub fn Tc.choose_instance(mut tc: Tc, ev: Ev, theta: Tys, how: MkEv, canonical: 
     .Done
 }
 
+/// `checkInstanceOK`: the location of the constraints that the instance needs.
+priv fn Tc.check_instance_ok(mut tc: Tc, ev: Ev, what: InstanceWhat) -> Loc fails { Stop } {
+    let work = tc.ev(ev)
+    tc.check_well_staged_dfun(work.loc, what, work.pred)?
+    let loc = tc.bump_loc_depth(work.loc)
+    if tc.origin(tc.loc(loc).origin) is .Sc { qc, naked } && naked { return tc.set_loc_origin(loc, tc.add_origin(.Sc { qc, naked: false })) }
+    loc
+}
+
 /// `matchClassInst`
 priv fn Tc.match_class_inst(mut tc: Tc, c: Class, tys: Tys, loc: Loc) -> ClsInstResult fails { Stop } {
     if !tc.xopt(.IncoherentInstances) && !tc.s.is_c_tuple_class(c) && !tc.no_matchable_given_dicts(loc, c, tys) { return .NotSure }
     let local = tc.match_local_inst(tc.s.mk_class_pred(c, tys), loc)
-    if local is .None { tc.match_global_inst(c, tys)? } else { local }
+    if local is .None { tc.match_global_inst(false, c, tys)? } else { local }
 }
 
 /// `InstDFun`: a quantified constraint, instantiated.
