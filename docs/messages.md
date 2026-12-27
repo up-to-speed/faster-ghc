@@ -19,6 +19,7 @@ wrong is ever compiled silently.
 | `msg/{text,renamer,checker,desugarer}` | `Tc/Errors/Ppr`, `Parser/Errors/Ppr`, `HsToCore/Errors/Ppr`, `Types/Hint/Ppr`, `Types/Error/Codes` | the words and the code of each message |
 | `msg/unsolved` | `Tc/Errors` | which of the constraints that can't be solved are told, and in which order |
 | `msg/{mismatch,no_instance,unbound,holes}` | `Tc/Errors`, `Tc/Errors/Ppr`, `Rename/Unbound` | the reports about them: types that don't match, missing or ambiguous instances, names that aren't in scope and what GHC suggests, holes in types |
+| `msg/hole_fits` | `Tc/Errors/Hole` | the values in scope that fit into a typed hole |
 | `tc/attempt` | `Tc/Utils/Monad` (`recoverM`, `checkNoErrs`, ..) | going on with the next declaration after an error |
 | `msg/report` | `Types/Error`, `Utils/Error`, `Driver/Errors` | order, first line, bullets, excerpt of the source |
 | `ppr/*` | `Utils/Ppr`, `Hs/*`, `Iface/Type`, `Core/Ppr`, `Types/Name/Ppr` | documents, and how types, expressions, patterns, declarations and Core are printed |
@@ -58,7 +59,7 @@ GHC prints four groups, one after the other. Within a group it sorts by place.
 
 Two options have a warning of their own, but always leave the module to GHC: `-fpackage-trust` without a Safe Haskell flag, and the old names of extensions (`-fffi`, `-farrows`).
 
-Typed holes (`-Wtyped-holes`) and other errors that wait until the program runs (`-fdefer-type-errors`) go to GHC as a whole, not only for their texts.
+Errors that wait until the program runs (`-fdefer-type-errors`, `-fdefer-typed-holes`) go to GHC as a whole, not only for their texts: the program would have to contain the messages.
 
 The driver itself warns about modules that are missing from the `.cabal` file (`-Wmissing-home-modules`). It also warns about packages that no module needs
 (`-Wunused-packages`), but counts a package as used if only a branch of an `#if` needs it.
@@ -76,6 +77,9 @@ module are of these kinds:
 - **What the solver can't solve** (`reportUnsolved`): types that don't match, too many or too few arguments, missing, ambiguous and overlapping instances, type families without
   an equation, `TypeError` and `Unsatisfiable`, implicit parameters, representations that aren't fixed. Variables and constructors that aren't in scope in an expression belong
   here, too, because GHC takes them for holes.
+- **Typed holes** (`_`, `_x`) with their type, the variables around them and the values that fit (`msg/hole_fits.blood`). fhc tries every value in scope as GHC does, by checking
+  the hole's type against its type. Options that change this list (`-frefinement-level-hole-fits`, `-fmax-valid-hole-fits`, `-fsort-by-subsumption-hole-fits`, ..) leave the module
+  to GHC.
 - **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
   without a binding, extensions that aren't on, operators without a clear precedence, `do` blocks with a wrong last statement, names used at the wrong stage of a splice. The texts are
   in `msg/rn_errors.blood`, "Perhaps you meant .." and the other suggestions in `msg/unbound.blood`.
@@ -90,7 +94,7 @@ module are of these kinds:
   `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. An unknown option still goes to GHC, because fhc has no list of all options.
 - **Warnings that `-Werror` makes errors.**
 
-Still with GHC: wrong declarations of types, classes and instances, typed holes (`_`), modules that import themselves, and what the C preprocessor refuses.
+Still with GHC: wrong declarations of types, classes and instances, modules that import themselves, and what the C preprocessor refuses.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
