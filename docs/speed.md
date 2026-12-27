@@ -5,9 +5,9 @@ gain, so measure before you undo one.
 
 Building our second project (74 modules, 155 packages, six programs) on a 16-core Mac:
 
-| | cabal with `-O0` | fhc | fhc with GHC behind it |
+| | cabal with `-O0` | fhc's fast compiler | fhc with GHC behind it |
 |---|---|---|---|
-| First build | 59 s | 0.30 s | 4.3 s |
+| First build | 59 s | 0.30 s; the exact compiler, the default, 1.2 s | 4.3 s |
 | Function changed in one module | 10.7 s | 0.05 s | 1.1 s |
 | Type changed in a module that 32 others need | not measured | 0.18 s | 4.2 s |
 | Nothing changed | 0.2 s | 0.004 s | 0.004 s |

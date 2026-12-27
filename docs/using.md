@@ -3,25 +3,26 @@
 `fhc` builds Haskell projects that use cabal. Put its `bin` directory first on PATH, and everyone
 who types `cabal build` or `cabal test` there, agents included, waits a second instead of minutes.
 
-Building all of our second project (74 modules, six programs) on a 16-core Mac:
+Cubix, with the commands its agents use (138 modules, without optimization, on a 16-core Mac):
 
-| | cabal, as the project is set up | cabal with `-O0` | fhc |
-|---|---|---|---|
-| First build of the project's own packages | 511 s | 59 s | 0.3 s |
-| Type changed in a module most others use | 206 to 270 s | not measured | 0.18 s |
-| Function added in one module | 12.1 s | 10.7 s | 0.05 s |
-| Nothing changed | 0.2 s | 0.2 s | 0.004 s |
-| First start of a program after a build | 0.9 s | 1.0 s | 0.02 to 0.2 s |
+| | cabal and GHC 9.8.4 | fhc |
+|---|---|---|
+| First build in a new checkout | 168 s | 5.7 s |
+| The same in a new worktree, once another one is built | 168 s | 1 s |
+| Function changed in its core module, which most others need | 111 s | 1.4 s |
+| Function added to a module that no other one imports | 7.2 s | 0.2 s |
+| Nothing changed | 0.19 s | 0.01 s |
 
-A new worktree builds as fast, because fhc remembers the packages that come from git. cabal clones them again.
-
-Cubix's library takes 5.7 s instead of 168 s for the first build, and 1.4 s instead of 111 s after a change to a function in its core module.
-[speed.md](speed.md) has the times of all its commands.
+**A project that asks for optimization gains more.** Another one of ours, 74 modules with `-O2`, takes 511 s with cabal, 59 s with cabal and `-O0`, and 1.2 s with fhc, which ignores
+`-O2`. The times of all commands are in [speed.md](speed.md).
 
 The very first build takes about 5 s more, once: fhc compiles its helper programs. It also takes 2 s to read the interfaces of
 all packages. When packages change later, fhc reads only the new ones, which takes 0.1 to 0.5 s.
 
 ## Build fhc
+
+You need a Mac with Apple silicon, Apple's Command Line Tools, and GHC 9.8.4 with its libraries, from Nix, ghcup or anywhere else. With another GHC, that one compiles
+([below](#which-compiler-compiles-your-project)).
 
 ```sh
 cd ~/faster-ghc
@@ -57,6 +58,12 @@ On a machine without fhc they do nothing.
 that starts the agent.
 
 To check, run `devenv shell -- which cabal`: it should print the path of `faster-ghc/bin/cabal`.
+
+**Tell the agents**, or they go on as if builds were slow: with builds in the background, `sleep`, and as few builds as possible. One line in `CLAUDE.md` or `AGENTS.md` does it:
+
+```
+`cabal build` takes 1 to 3 seconds here. Run it in the foreground after every change; never sleep or poll for it.
+```
 
 ## Switch it off
 
@@ -106,7 +113,7 @@ fhc puts links to its own in their places.
   the same; `cabal check` stays what it was.)
 - **A process stays behind** after a build, so the next one can start where it left off. It belongs to
   the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB, and up to
-  2 GB in a big project after many edits of a module that all others need; then a new one takes its place.
+  2 GB in a big project after many edits of a module that all others need; then a new one takes its place. At most eight of these run at once, for all worktrees together.
   GHC, if the project needed it, takes 0.6 to 4 GB while it works and half of that afterwards. At most
   three GHC processes run at once. `FHC_SERVER=off` does without them.
 - **A build has a limit on memory**: half of what the machine has, and at most 16 GB. A splice that allocates

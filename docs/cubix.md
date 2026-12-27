@@ -46,7 +46,8 @@ The tests of `cubix-sui-move` take 0.3 s instead of 2.7 s. No example changes it
 
 ## Switch it on
 
-Cubix tracks its `devenv.local.nix`, so the lines that [using.md](using.md) shows go there, in a commit. Every worktree has fhc from then on.
+Cubix tracks its `devenv.local.nix`, so the lines that [using.md](using.md) shows go there, in a commit. Every worktree has fhc from then on. `CLAUDE.md` lists the build commands: a
+line there that they take 1 to 3 seconds keeps agents from waiting out of habit.
 
 ## In a new worktree, take the environment of another one
 
@@ -60,3 +61,12 @@ cd path/to/cubix && devenv shell -- sh -c 'cd path/to/new-worktree && cabal buil
 ```
 
 Only Cubix's own scripts, such as `gen-sui-mod`, need the worktree's environment: they write to the folder that `DEVENV_ROOT` names.
+
+## On macOS 27, the tests of C need Apple's gcc
+
+Inside `devenv shell` on macOS 27.3, `cubix:unit-tests` stops at its first C file, and 18 of the 76 tests in `cubix:cfg-test` fail. That has nothing to do with the compiler: the tests start
+`gcc`, `devenv.nix` asks for version 11, and macOS doesn't let that one start (`dyld: duplicate LC_RPATH`). With Apple's `gcc` all tests pass:
+
+```sh
+devenv shell -- sh -c 'env -u DEVELOPER_DIR -u SDKROOT PATH=/usr/bin:$PATH cabal test cubix:unit-tests cubix:cfg-test'
+```
