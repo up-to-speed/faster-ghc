@@ -264,6 +264,11 @@ undo; rm shapes/extras/Data/Shape/More.hs
 check "a removed module is forgotten" 0 "!rror" "$fhc" build all
 
 check "packages that no module needs are named" 0 "^      - text-[0-9.]+ .exposed by flag -package-id text-" "$fhc" build lib:shapes --ghc-options=-Wunused-packages
+if [ "$FHC_COMPILER" != own ]; then
+    echo "unused = 'x'" >>$internal
+    check "a warning names its own flag, and no group of flags" 0 "warning: \[GHC-40910\] \[-Wunused-top-binds\]$" "$fhc" build lib:shapes --ghc-options=-Wunused-top-binds
+    sed -i '' '$d' $internal
+fi
 check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all --ghc-options=-fforce-recomp
 check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" build all
 check "-O1 works" 0 "area: ok" "$fhc" test shapes-test -O1

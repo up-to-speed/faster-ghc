@@ -260,7 +260,7 @@ logTo root files ref flags cls loc msg = do
     MCDiagnostic SevIgnore _ _ -> pure ()
     MCDiagnostic {} -> do
       caret <- getCaretDiagnostic cls (at id)
-      sayErr h ("\n" ++ text' (mkLocMessage cls (at (under root)) msg $+$ caret))
+      sayErr h ("\n" ++ text' (mkLocMessageWarningGroups (log_show_warn_groups flags) cls (at (under root)) msg $+$ caret))
     MCFatal -> sayErr h (text' msg)
     _ -> forM_ (lines (text' msg)) (say h)
 
