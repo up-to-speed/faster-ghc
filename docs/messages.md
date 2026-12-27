@@ -24,7 +24,7 @@ ever compiled silently.
 | `tc/deriv_errors` | `Tc/Errors/Ppr`, `Tc/Deriv/Utils` | why an instance can't be derived |
 | `tc/attempt` | `Tc/Utils/Monad` (`recoverM`, `checkNoErrs`, ..) | going on with the next declaration after an error |
 | `msg/report` | `Types/Error`, `Utils/Error`, `Driver/Errors` | order, first line, bullets, excerpt of the source |
-| `ppr/*` | `Utils/Ppr`, `Hs/*`, `Iface/Type`, `Core/Ppr`, `Types/Name/Ppr` | documents, and how types, expressions, patterns, declarations and Core are printed |
+| `ppr/*` | `Utils/Ppr`, `Hs/*`, `Iface/{Type,Syntax}`, `Core/Ppr`, `Types/Name/Ppr` | documents, and how types, expressions, patterns, declarations and Core are printed |
 | `flags/{warnings,remarks}` | `Driver/Flags`, `Driver/Session` | which warnings are on, and what GHC says about the options themselves |
 
 - **A warning is a value until the module is done.** `tc.warn_of(flag, place, msg)` notes it without contexts, `warn_here` and `warn_at` with those of the place. GHC has the same two kinds
@@ -35,7 +35,8 @@ ever compiled silently.
 - **A message that nobody has ported is `.Unported`,** and a document that can't be printed like GHC's sets `p.is_partial`. Then the text is empty. Never print a guess.
 - **Names are printed as the module sees them:** `NameStyle.InScope { gres }` is GHC's `NamePprCtx`. A name that isn't in scope gets its module in front. If the user couldn't import that
   module by its name alone, because no package or several offer it, GHC puts the package before it: `containers-0.6.8:Data.Map.Internal.Map`. The compiler doesn't know the packages, so
-  `tell_warnings` notes the modules it named (`tc.shown_modules`), and `finish_early` asks its caller about each (`package_of`; `Session.package_shown` in the driver).
+  `tell_warnings` notes the modules it named (`tc.shown_modules`), and `finish_early` asks its caller about each (`package_of`; `Session.package_shown` in the driver). The same call
+  gives the names of the packages of two types that are called alike (`tc.shown_units`): "‘Map’ is defined in ‘Data.Map.Internal’ in package ‘containers-0.6.8’".
 
 ## Order
 
@@ -56,7 +57,6 @@ GHC prints five groups, one after the other. Within a group it sorts by place.
 | Warning | What it needs |
 |---|---|
 | Orphan rules and rules with a wrong left side, if a coercion stands in them (a newtype's constructor, for example) | the printer of coercions |
-| Two types of the same name from different packages in one message | the versions of the packages |
 | `-Wunsafe`, if an overlapping instance was used | the reasons that the solver gives |
 | What the C preprocessor says | clang's own words: fhc's preprocessor only knows that there is something to say |
 
@@ -108,7 +108,10 @@ module are of these kinds:
 - **What the desugarer refuses** (`Tc.ds_err`): strict and unlifted bindings at the top level, syntax that a quotation can't contain. The desugarer goes on to the end of the module and
   then tells all its errors; warnings are lost.
 
-Still with GHC: differences between a module and its hs-boot file, modules that import themselves, and what the C preprocessor refuses.
+- **Differences between a module and its `hs-boot` file** (`tc/boot.blood`), if the module is compiled with `ghc -c`. With `ghc --make`, cabal and fhc's driver GHC also names the
+  places in the `hs-boot` file, which fhc doesn't know, so GHC words them.
+
+Still with GHC: modules that import themselves, what the C preprocessor refuses, and wrong syntax in `proc` expressions and in `ANN` and `RULES` pragmas.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
@@ -121,6 +124,9 @@ Two rules keep a list of errors complete:
 - **Where GHC catches an error and goes on, do so too** (`begin_attempt`, `recover`, `end_attempt`; `begin_check` and `end_check` for `checkNoErrs`), **or make the stop untold:**
   `catch { e => fail e.untold() }`. Otherwise the user would see the first error and miss the others.
 - **An error that is noted is never forgotten.** `tc_rn_module` ends with `fail_if_errs_since(0, false)`: if a noted error reached the end after all, GHC looks at the module.
+
+Some constraints stay unsolved without a report, because GHC expects that something else is wrong with the module. `report_unsolved` keeps the reason in `tc.unsure`, and the module goes
+to GHC only if it has no error in the end.
 
 **With `-Werror`** GHC's type checker and desugarer see no difference: they go on, and all messages come at the end of the desugarer, warnings and errors together by place. Only
 in the first three groups above a fatal warning ends the run after its own group.
