@@ -80,6 +80,7 @@ ask for a password. `out/cabal`, this program without fhc, clones everything: th
 - `plans.py` plans 157 packages from Hackage and compares `plan.json`. They have to lie in the folder `$HACKAGE`, unpacked as `NAME-VERSION/NAME-VERSION`.
 - `update.py` runs `cabal update`, downloads, and projects with parts from the network against a server of its own, which
   also sends files that are damaged, too short, wrongly signed or missing.
+- `proxy.py` fetches the same without a proxy, through one that passes only https, and through one that passes only http.
 - `lookup.py` runs the commands without a plan in the same way, with small repositories, a user's own package database, archives and
   addresses in the place of names, and git repositories of authors.
 - `format.py` writes the `.cabal` files of the 157 packages anew. `format.py --random SEED COUNT` asks the original about others.
@@ -104,6 +105,8 @@ A new behaviour is best tested by a line in a case's `session`: record it, and s
 On purpose:
 
 - Downloads run at the same time, after a failed one too. The messages are in the original's order.
+- **Behind a proxy that passes only https, downloads work.** The original asks Hackage at `http://hackage.haskell.org/`, which such a proxy refuses. If the environment names
+  proxies (`http_proxy` and so on), ours asks for the same address with `https://` first. That also goes for project files, archives and git repositories.
 - C files are compiled at the same time. The original compiles them one after another, whatever `-j` says.
 - git never works on another repository than the checkout. The original resets the project's own one if a checkout in `dist-newstyle/src` has lost its `.git`, and
   whatever `GIT_DIR` names in a hook of git.

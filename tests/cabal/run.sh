@@ -14,6 +14,6 @@ if [ "${1:-}" != --no-build ]; then
   done
 fi
 mkdir -p out; status=0
-for t in session plans update lookup format odd commits; do python3 "$here/$t.py" > "out/cabal-$t.txt" 2>&1 & eval "$t=\$!"; done
-for t in session plans update lookup format odd commits; do eval "wait \$$t" || status=1; cat "out/cabal-$t.txt"; rm "out/cabal-$t.txt"; done
+for t in session plans update proxy lookup format odd commits; do python3 "$here/$t.py" > "out/cabal-$t.txt" 2>&1 & eval "$t=\$!"; done
+for t in session plans update proxy lookup format odd commits; do eval "wait \$$t" || status=1; cat "out/cabal-$t.txt"; rm "out/cabal-$t.txt"; done
 exit $status

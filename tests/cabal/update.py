@@ -40,7 +40,7 @@ class World:
 
     def __init__(self, program):
         self.program, self.server, self.steps, self.changes, self.addresses = program, Server(), [], 0, set()
-        self.home, self.language = tempfile.mkdtemp(prefix="fhc-", dir="/tmp"), None
+        self.home, self.language, self.more = tempfile.mkdtemp(prefix="fhc-", dir="/tmp"), None, {}
         self.repo = r = Repository()
         self.cache = self.home + "/cache/test.repo"
         os.makedirs(self.home + "/empty")
@@ -104,12 +104,14 @@ class World:
             self.addresses |= {a for a in open(self.home + "/p/cabal.project").read().split() if "://" in a}
         self.run(["build", *args], "p", **how)
 
+    def host(self): return self.server.url.split("/")[2]
+
     def left(self):
         """The files in the project's directory for what comes from the network, and the plan."""
         d = self.home + "/p/dist-newstyle/"
         out = {"src/" + n.replace("fhc-" + self.home[9:], "HOME"): "there" for n in (os.listdir(d + "src") if os.path.isdir(d + "src") else [])}
         if os.path.exists(d + "cache/plan.json"):
-            text = open(d + "cache/plan.json").read().replace(self.home, "").replace("localhost:%d" % self.server.port, "localhost")
+            text = open(d + "cache/plan.json").read().replace(self.home, "").replace(self.host(), "localhost")
             out["plan.json"] = hashlib.sha256(text.encode()).hexdigest()[:16]
         return out
 
@@ -117,7 +119,7 @@ class World:
         """Runs the program and notes what came of it, unless `silent`."""
         s = self.server
         s.files, s.requests = dict(self.repo.files), []
-        env = {"HOME": self.home, "PATH": "/usr/bin:/bin:" + os.path.dirname(GHC), "CABAL_CONFIG": self.home + "/config"}
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin:" + os.path.dirname(GHC), "CABAL_CONFIG": self.home + "/config", **self.more}
         if self.language: env["LANG"] = self.language
         t = time.time()
         p = subprocess.run([self.program, *args], cwd=self.home + "/" + where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
@@ -132,7 +134,7 @@ class World:
         if os.listdir(self.home + "/empty"): step["files"]["(current directory)"] = str(sorted(os.listdir(self.home + "/empty")))
         # Our cabal downloads several packages at once.
         if args[0] == "build": s.requests.sort()
-        text = json.dumps(step).replace(self.home, "@HOME@").replace("localhost:%d" % s.port, "localhost:PORT")
+        text = json.dumps(step).replace(self.home, "@HOME@").replace(self.host(), "localhost:PORT")
         # The names of archives have a hash of the address.
         for a in self.addresses: text = text.replace(hashlib.sha256(a.encode()).hexdigest(), "HASH")
         step = json.loads(text)

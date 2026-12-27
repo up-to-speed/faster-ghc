@@ -4,7 +4,7 @@ A Repository writes the files that Hackage has: `root.json`, `timestamp.json`, `
 `mirrors.json`, `01-index.tar.gz` and `package/NAME-VERSION.tar.gz`. Keys are made from names, so the
 files are the same every time.
 """
-import base64, gzip, hashlib, http.server, io, json, os, re, tarfile, threading, time, zlib
+import base64, gzip, hashlib, http.server, io, json, os, re, select, socket, ssl, subprocess, tarfile, threading, time, zlib
 
 # ---- Signatures: Ed25519 (RFC 8032) ----
 
@@ -165,10 +165,23 @@ class Server:
             # Those who ask may go away before they have read the answer.
             def handle_error(self, *_): pass
 
+        self.kind, self.handler = Quiet, Handler
         self.http = Quiet(("127.0.0.1", 0), Handler)
         self.port = self.http.server_address[1]
         self.url = "http://localhost:%d/" % self.port
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def encrypt(self, name, folder):
+        """Serves the same with TLS too, as the computer NAME. Returns the port, and the file with the certificate."""
+        about, key, certificate = [folder + "/" + n for n in ("request", "key.pem", "certificate.pem")]
+        open(about, "w").write("[req]\ndistinguished_name=who\nx509_extensions=more\nprompt=no\n[who]\nCN=%s\n[more]\nsubjectAltName=DNS:%s\n" % (name, name))
+        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", about, "-keyout", key, "-out", certificate], check=True, capture_output=True)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        server = self.kind(("127.0.0.1", 0), self.handler)
+        server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server.server_address[1], certificate
 
     def answer(self, h):
         path = h.path.lstrip("/")
@@ -202,3 +215,39 @@ class Server:
         h.end_headers()
         try: h.wfile.write(data)
         except OSError: pass
+
+class Proxy:
+    """Passes requests on to a server, whatever computer they name. It passes either only `https`, for which it gets the server's encrypted PORT, or else only `http`.
+    `seen` has the methods of all requests."""
+
+    def __init__(self, server, port=None):
+        self.seen = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_): pass
+            def refuse(self, why):
+                self.send_response(405, why)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            def do_GET(self):
+                outer.seen.append("GET")
+                if port: return self.refuse("CONNECT required")
+                self.path = "/" + self.path.split("/", 3)[3]
+                server.answer(self)
+            def do_CONNECT(self):
+                outer.seen.append("CONNECT")
+                if not port: return self.refuse("no CONNECT")
+                self.send_response(200, "Connection established")
+                self.end_headers()
+                with socket.create_connection(("127.0.0.1", port)) as far:
+                    both = {self.connection: far, far: self.connection}
+                    while True:
+                        for s in select.select(list(both), [], [], 30)[0] or [None]:
+                            data = s.recv(65536) if s else b""
+                            if not data: return
+                            both[s].sendall(data)
+
+        self.http = server.kind(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.http.server_address[1]
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
