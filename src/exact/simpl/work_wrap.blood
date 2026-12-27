@@ -1,0 +1,518 @@
+/// The worker/wrapper pass. A function that takes its arguments apart, or returns what it has just built, is divided: the worker gets and returns the parts, and
+/// the wrapper, which is inlined wherever it can be, takes the arguments apart and builds the result.
+///
+/// Ported from GHC.Core.Opt.WorkWrap and GHC.Core.Opt.WorkWrap.Utils. What the latter asks about types is in unbox.blood.
+namespace fhc.exact.core
+
+/// `WwOpts`
+@derive(Copy)
+pub struct WwOpts {
+    /// Messages name it.
+    pub module_: ModId
+    /// `-fcpr-anal`
+    pub cpr: bool = true
+    /// `-fworker-wrapper-cbv`: evaluate strict arguments before a call, even if that is all there is to gain.
+    pub unlift_strict: bool = false
+}
+
+struct WorkWrap {
+    opts: WwOpts
+    uniques: fhc.exact.Supply
+    d: Dmds
+    c: Cprs
+    /// `ww_prefix`
+    ww: Str
+    depth: u32 = 0
+}
+
+/// `wwTopBinds`
+pub fn Store.worker_wrapper_program(mut s: Store, opts: WwOpts, binds: [Bind]) -> Vec<Bind> {
+    let w = WorkWrap { opts, uniques: s.uniques.supply('s'), d: Dmds.new(), c: Cprs.new(), ww: s.intern("ww") }
+    let out: Vec<Bind> = []
+    for b in binds { w.bind(mut s, b, mut out) }
+    move out
+}
+
+// ---- Every binding ----
+
+/// `wwBind`: a binding, or two in its place.
+priv fn WorkWrap.bind(mut w: WorkWrap, mut s: Store, b: Bind, mut out: Vec<Bind>) {
+    let new: Vec<Pair> = []
+    for p in s.pairs_of(b) {
+        let rhs = w.expr(mut s, p.rhs)
+        new.append_move(w.pair(mut s, b.rec, p.v, rhs))
+    }
+    if b.rec { return out.push(s.rec(new)) }
+    for p in new { out.push(s.non_rec(p.v, p.rhs)) }
+}
+
+/// `wwExpr`: the same in an expression.
+priv fn WorkWrap.expr(mut w: WorkWrap, mut s: Store, e: Expr) -> Expr {
+    if w.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    w.depth += 1
+    let out = w.expr_in(mut s, e)
+    w.depth -= 1
+    out
+}
+
+priv fn WorkWrap.expr_in(mut w: WorkWrap, mut s: Store, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Missing | .Type { .. } | .Coercion { .. } | .Lit { .. } | .Var { .. } => e
+        .Lam { v, body } => {
+            let new = if s.is_id(v) { s.zap_id_used_once_info(v) } else { v }
+            let inner = w.expr(mut s, body)
+            if new == v && inner == body { e } else { s.add_expr(.Lam { v: new, body: inner }) }
+        }
+        .App { .. } => {
+            let (fun, args) = s.collect_args(e)
+            let new = w.expr(mut s, fun)
+            let same = new == fun
+            let all: Vec<Expr> = []
+            for a in args {
+                let made = w.expr(mut s, a)
+                same = same && made == a
+                all.push(made)
+            }
+            if same { e } else { s.mk_apps(new, all) }
+        }
+        .Tick { tick, e: inner } => {
+            let new = w.expr(mut s, inner)
+            if new == inner { e } else { s.add_expr(.Tick { tick, e: new }) }
+        }
+        .Cast { e: inner, co } => {
+            let new = w.expr(mut s, inner)
+            if new == inner { e } else { s.add_expr(.Cast { e: new, co }) }
+        }
+        .Let { bind, body } => {
+            let binds: Vec<Bind> = []
+            w.bind(mut s, bind, mut binds)
+            let new = w.expr(mut s, body)
+            s.mk_lets(binds, new)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new = w.expr(mut s, scrut)
+            let out: Vec<Alt> = []
+            for a in s.alts_of(alts) {
+                let rhs = w.expr(mut s, a.rhs)
+                let vars = s.vars_of(a.vars).to_vec()
+                for i in 0..vars.len() { if s.is_id(vars[i]) { vars[i] = s.zap_id_used_once_info(vars[i]) } }
+                out.push(Alt { con: a.con, vars: s.add_vars(vars), rhs })
+            }
+            let shown = s.zap_id_used_once_info(binder)
+            s.add_expr(.Case { scrut: new, binder: shown, ty, alts: s.add_alts(out) })
+        }
+    }
+}
+
+/// `tryWW`
+priv fn WorkWrap.pair(mut w: WorkWrap, mut s: Store, rec: bool, v: Var, rhs: Expr) -> Vec<Pair> {
+    let info = s.id_info(v)
+    let join = s.is_join_id(v)
+    // `zap_join_cpr $ zap_usage fn_id`
+    let zapped = info
+    zapped.dmd_sig = s.zap_dmd_env_sig(info.dmd_sig)
+    if join { zapped.cpr = 0 }
+    let new = s.zap_id_used_once_info(if zapped.dmd_sig == info.dmd_sig && zapped.cpr == info.cpr { v } else { s.set_id_info(v, zapped) })
+    // Nobody uses it, or nobody looks at it.
+    if s.is_abs_dmd(info.demand) && !join { if w.absent_filler(mut s, v, false) is .Some(filler) { return [Pair { v: new, rhs: filler }] } }
+    let plain = Pair { v: new, rhs }
+    if s.is_inline_unfolding(s.id_unfolding(v)) || s.id_details(v) is .RecSel { .. } || s.id_inline_pragma(v).spec is .Opaque { return [plain] }
+    if join || s.sig_depth(info.dmd_sig) > 0 { return w.split_fun(mut s, new, rhs) }
+    if !rec && !s.expr_is_hnf(rhs) && !s.is_unlifted_type(s.var_type(v)) { return w.split_thunk(mut s, new, rhs) }
+    [plain]
+}
+
+/// `splitThunk`: a thunk that is used strictly is evaluated where it is bound, and what its box holds is bound to variables.
+priv fn WorkWrap.split_thunk(mut w: WorkWrap, mut s: Store, v: Var, rhs: Expr) -> Vec<Pair> {
+    let here = s.localise_id(v)
+    let parts = WwParts { args: [], unpacks: [] }
+    let (useful, value) = w.one_arg(mut s, here, false, mut parts)
+    if !useful { return [Pair { v, rhs }] }
+    let body = s.unpack_all(parts.unpacks, value)
+    [Pair { v, rhs: s.mk_let(s.non_rec(here, rhs), body) }]
+}
+
+// ---- Functions ----
+
+/// `splitFun`
+priv fn WorkWrap.split_fun(mut w: WorkWrap, mut s: Store, v: Var, rhs: Expr) -> Vec<Pair> {
+    let whole = Pair { v, rhs }
+    let (dmds, div) = s.split_dmd_sig(s.id_info(v).dmd_sig)
+    let (vars, body) = s.collect_n_val_binders(dmds.len(), rhs) ?? return [whole]
+    let cpr = w.c.sig_of(s, v).cpr
+    let res = s.expr_type(body)
+    let x = w.bodies(mut s, v, vars, res, dmds, cpr) ?? return [whole]
+    if s.certainly_will_inline(v, rhs) is .Some(u) { return [Pair { v: s.set_id_unfolding(v, s.add_unfolding(u)), rhs }] }
+    let unique = s.uniques.take(mut w.uniques)
+    s.worker_and_wrapper(x, v, rhs, div, unique)
+}
+
+/// `collectNValBinders_maybe`
+priv fn Store.collect_n_val_binders(s: Store, n: u64, from: Expr) -> Option<(Vec<Var>, Expr)> {
+    let vars: Vec<Var> = []
+    let left = n
+    let e = from
+    while left > 0 {
+        let .Lam { v, body } = s.expr(e) else { return .None }
+        if s.is_id(v) { left -= 1 }
+        vars.push(v)
+        e = body
+    }
+    .Some((move vars, e))
+}
+
+/// `WwResult`: all that the wrapper and the worker are made of.
+struct WwBodies {
+    /// The variables that the wrapper binds
+    vars: Vec<Var>
+    /// How it takes them apart
+    unpacks: Vec<Unpack>
+    /// What the worker binds
+    lams: Vec<Var>
+    /// What it is given: the same, but for an argument that says nothing.
+    args: Vec<Var>
+    /// Which of these the wrapper has evaluated
+    marks: Vec<bool>
+    /// The wrapper's arguments, built again from what the worker gets
+    values: Vec<Expr>
+    result: Option<WwResult>
+}
+
+/// How the worker returns its result in parts. What it returns is `v`, `unpacks` takes that apart, `transit` goes to the wrapper, and that builds `value`.
+struct WwResult { v: Var, unpacks: Vec<Unpack>, transit: Vec<Var>, value: Expr }
+
+/// `mkUnpackCase`, waiting for what is done with the fields: takes the value of a variable apart.
+@derive(Copy)
+struct Unpack { v: Var, co: Co, mult: Ty, con: DataCon, fields: Vars }
+
+/// What a worker gets, with the marks of what is evaluated, and how the wrapper finds it.
+struct WwParts { args: Vec<(Var, bool)>, unpacks: Vec<Unpack> }
+
+/// `mkWwBodies`: nothing if the worker would gain nothing.
+priv fn WorkWrap.bodies(mut w: WorkWrap, mut s: Store, fun: Var, old: [Var], res: Ty, dmds: [u32], cpr: Cpr) -> Option<WwBodies> {
+    let tys: Vec<Ty> = [res]
+    for v in old { tys.push(s.var_type(v)) }
+    let free = s.ty_co_vars_of_types(s.add_tys(tys))
+    let u = Subst { in_scope: Scope.of(free) }
+    let uniques = w.get_uniques(mut s, old.len())
+    let vars: Vec<Var> = []
+    for i in 0..old.len() {
+        let v = if s.is_id(old[i]) { s.set_id_occ(old[i], NO_OCC) } else { old[i] }
+        let (next, new) = s.clone_bndr(u, v, uniques[i])
+        u = next
+        vars.push(new)
+    }
+    let res_ty = s.subst_ty(u, res)
+    let parts = WwParts { args: [], unpacks: [] }
+    let (useful, values) = w.all_args(mut s, vars, Vec.filled<bool>(vars.len(), false), mut parts)
+    let result = w.result(mut s, res_ty, cpr)
+    // A single argument that is as good as nothing already stays.
+    let ids = [v for v in old if s.is_id(v)]
+    if dmds.len() == 1 && ids.len() == 1 && s.is_abs_dmd(dmds[0]) && s.is_zero_bit_ty(s.var_type(ids[0])) { useful = false }
+    if !useful && result is .None { return .None }
+    let lams: Vec<Var> = []
+    let marks: Vec<bool> = []
+    for (v, strict) in parts.args {
+        lams.push(v)
+        marks.push(strict)
+    }
+    let args = lams.clone()
+    if s.needs_void_arg(fun, old, lams) {
+        // `addVoidWorkerArg`
+        lams.push(s.void_arg_id())
+        args.push(s.known_id(fhc.exact.builtin.VOID_PRIM_ID_KEY))
+        marks.push(false)
+    }
+    .Some(WwBodies { vars: move vars, unpacks: move parts.unpacks, lams: move lams, args: move args, marks: move marks, values: move values, result: move result })
+}
+
+/// `needsVoidWorkerArg`: a worker without arguments would be a thunk, and one whose lambdas all say that they are entered once could be inlined into a lambda that is
+/// entered more often, where its wrapper couldn't.
+fn Store.needs_void_arg(s: Store, fun: Var, old: [Var], new: [Var]) -> bool {
+    let no_value = !new.any(|v| s.is_id(v))
+    if no_value && (!s.is_join_id(fun) || new.len() > 0) { return true }
+    old.any(|v| s.is_id(v) && !s.id_info(v).one_shot) && !new.any(|v| s.is_id(v) && !s.id_info(v).one_shot)
+}
+
+/// The wrapper, which calls `work`.
+priv fn Store.wrapper(mut s: Store, x: WwBodies, work: Var) -> Expr {
+    let call = s.mk_var_apps(s.mk_var(work), s.add_vars(x.args))
+    let e = s.unpack_all(x.unpacks, call)
+    if x.result is .Some(r) {
+        // `move_transit_vars`
+        e = if s.goes_alone(r.transit) { s.mk_default_case(e, r.transit[0], r.value) } else {
+            let ty = s.expr_type(s.transit_tuple(r.transit))
+            let con = s.tuple_data_con(.Unboxed, r.transit.len().to_u32())
+            s.mk_single_alt_case(e, s.mk_wild_val_binder(s.wired.one_ty, ty), .Data { con }, s.add_vars(r.transit), r.value)
+        }
+    }
+    s.mk_lams_of(x.vars, e)
+}
+
+/// The worker of a function with this right side.
+priv fn Store.worker(mut s: Store, x: WwBodies, rhs: Expr) -> Expr {
+    let e = s.mk_apps_beta(rhs, x.values)
+    if x.result is .Some(r) {
+        let out = if s.goes_alone(r.transit) { s.var_to_core_expr(r.transit[0]) } else { s.transit_tuple(r.transit) }
+        e = s.mk_default_case(e, r.v, s.unpack_all(r.unpacks, out))
+    }
+    let marked: Vec<(Var, bool)> = []
+    for i in 0..x.lams.len() { marked.push((x.lams[i], x.marks[i])) }
+    s.mk_lams_of(x.lams, s.mk_strict_field_seqs(marked, e))
+}
+
+/// Whether the worker returns this without an unboxed tuple around it.
+priv fn Store.goes_alone(mut s: Store, transit: [Var]) -> bool { transit.len() == 1 && (s.is_unlifted_type(s.var_type(transit[0])) || s.expr_is_hnf(s.mk_var(transit[0]))) }
+
+priv fn Store.transit_tuple(mut s: Store, transit: [Var]) -> Expr {
+    let parts: Vec<Expr> = []
+    for v in transit { parts.push(s.var_to_core_expr(v)) }
+    s.mk_core_unboxed_tuple(parts)
+}
+
+/// `mkAppsBeta`: lambdas become `let`s.
+priv fn Store.mk_apps_beta(mut s: Store, fun: Expr, args: [Expr]) -> Expr {
+    let vars: Vec<Var> = []
+    let e = fun
+    while vars.len() < args.len() {
+        let .Lam { v, body } = s.expr(e) else { break }
+        vars.push(v)
+        e = body
+    }
+    e = s.mk_apps(e, args[vars.len()..])
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        e = s.bind_non_rec(vars[i], args[i], e)
+    }
+    e
+}
+
+/// `foldr`ed `mkUnpackCase`s
+priv fn Store.unpack_all(mut s: Store, l: [Unpack], body: Expr) -> Expr {
+    let e = body
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        let x = l[i]
+        let scrut = s.mk_cast(s.mk_var(x.v), x.co)
+        let binder = s.mk_wild_val_binder(x.mult, s.expr_type(scrut))
+        e = s.mk_single_alt_case(scrut, binder, .Data { con: x.con }, x.fields, e)
+    }
+    e
+}
+
+/// `mkWWBindPair`
+priv fn Store.worker_and_wrapper(mut s: Store, x: WwBodies, fun: Var, rhs: Expr, div: u8, unique: u64) -> Vec<Pair> {
+    let info = s.id_info(fun)
+    let prag = s.id_inline_pragma(fun)
+    let source = s.intern("{-# INLINE")
+    // `mkStrWrapperInlinePrag`: the wrapper is inlined after the first round of the simplifier, and after the rules of the function had their turn.
+    let phase = prag.act.begin_phase().later(Phase.Initial.next())
+    for r in s.items(info.rules) {
+        let act: Activation = match s.rules[r.to_u64()] { .Rule { act, .. } => act, .Builtin { .. } => .Always }
+        phase = act.begin_phase().next().later(phase)
+    }
+    let wrap_act = phase.active_after()
+
+    let work_rhs = s.worker(x, rhs)
+    let demands: Vec<u32> = []
+    for v in x.args { if s.is_id(v) { demands.push(s.id_info(v).demand) } }
+    let arity = demands.len().to_u32()
+    let work = s.mk_worker_id(unique, fun, s.expr_type(work_rhs))
+    if s.is_join_id(fun) { work = s.as_join_id(work, x.args.len().to_u32()) }
+    work = s.as_worker_like_id(work)
+    let new = s.id_info(work)
+    new.occ = info.occ
+    new.inline = s.add_inline(InlinePragma { spec: prag.spec, sat: -1, act: if prag.spec is .NoInline { prag.act } else { wrap_act }, conlike: false, text: source, spec_text: prag.spec_text })
+    new.unfolding = s.worker_unfolding(x, info.unfolding)
+    new.dmd_sig = s.closed_dmd_sig(demands, div)
+    new.demand = if s.saturated_by_one_shots(info.arity, info.demand) { s.worker_demand(arity) } else { 0 }
+    new.arity = arity
+    work = s.set_id_info(work, new)
+
+    let wrap_rhs = s.wrapper(x, work)
+    let wrap = info
+    wrap.unfolding = s.add_unfolding(s.mk_wrapper_unfolding(wrap_rhs, info.arity))
+    wrap.inline = s.add_inline(InlinePragma { spec: prag.spec, sat: -1, act: wrap_act, conlike: prag.conlike, text: source, spec_text: prag.spec_text })
+    wrap.occ = NO_OCC
+    [Pair { v: work, rhs: work_rhs }, Pair { v: s.set_id_info(fun, wrap), rhs: wrap_rhs }]
+}
+
+/// `mkWorkerUnfolding`: what a pragma has in store for the function is meant for its worker.
+priv fn Store.worker_unfolding(mut s: Store, x: WwBodies, at: u32) -> u32 {
+    let old = s.unfolding(at)
+    let .Core { source, top, .. } = old else { return 0 }
+    if !source.is_stable() { return 0 }
+    let new = s.simple_opt_expr(SIMPLE_OPTS, s.worker(x, s.unfolding_template(old)))
+    let guidance = s.calc_unfolding_guidance(false, new)
+    s.add_unfolding(s.mk_core_unfolding(source, top, new, .None, guidance))
+}
+
+// ---- Arguments ----
+
+/// `getUniquesM`
+priv fn WorkWrap.get_uniques(mut w: WorkWrap, mut s: Store, n: u64) -> Vec<u64> {
+    let (mine, rest) = s.uniques.split(w.uniques)
+    w.uniques = rest
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(s.uniques.take(mut mine)) }
+    out
+}
+
+/// `idDemandInfo`
+priv fn WorkWrap.demand_of(mut w: WorkWrap, s: Store, v: Var) -> Dmd {
+    let at = s.id_info(v).demand
+    if at == 0 { TOP_D } else { w.d.read(s.demand_bytes(at)) }
+}
+
+/// `mkWWstr`: whether one of the arguments gains, and all of them built again.
+priv fn WorkWrap.all_args(mut w: WorkWrap, mut s: Store, vars: [Var], marks: [bool], mut out: WwParts) -> (bool, Vec<Expr>) {
+    let useful = false
+    let values: Vec<Expr> = []
+    for i in 0..vars.len() {
+        let (gains, value) = w.one_arg(mut s, vars[i], marks[i], mut out)
+        useful = useful || gains
+        values.push(value)
+    }
+    (useful, values)
+}
+
+/// `mkWWstr_one`: whether the worker gains by getting less than `v`, or its parts, and `v` built again from what it gets. `strict` says that `v` is evaluated.
+priv fn WorkWrap.one_arg(mut w: WorkWrap, mut s: Store, v: Var, strict: bool, mut out: WwParts) -> (bool, Expr) {
+    if s.is_ty_var(v) {
+        out.args.push((v, false))
+        return (false, s.var_to_core_expr(v))
+    }
+    let ty = s.var_type(v)
+    let dmd = w.demand_of(s, v)
+    let gains = false
+    match w.d.can_unbox_arg(mut s, ty, dmd) {
+        .DropAbsent => if w.absent_filler(mut s, v, strict) is .Some(filler) { return (true, filler) }
+        .DoUnbox { con, args, co, dmds } => return w.unbox_arg(mut s, v, con, args, co, dmds, mut out)
+        .DontUnbox => gains = (card_is_strict(dmd.card()) || strict) && w.opts.unlift_strict && !s.is_fun_ty(ty) && !s.is_unlifted_type(ty)
+    }
+    out.args.push((v, strict || gains))
+    (gains, s.var_to_core_expr(v))
+}
+
+/// `unbox_one_arg`
+priv fn WorkWrap.unbox_arg(mut w: WorkWrap, mut s: Store, v: Var, con: DataCon, tys: Tys, co: Co, dmds: [Dmd], mut out: WwParts) -> (bool, Expr) {
+    let mult = s.var(v).mult
+    let ex = s.datacon_header(con).ex_tcvs
+    let texts: Vec<Str> = []
+    for i in 0..ex.len { texts.push(s.occ_fs(s.var_name(s.var_at(ex, i)))) }
+    for _ in dmds { texts.push(w.ww) }
+    let uniques = w.get_uniques(mut s, texts.len())
+    let fields = s.vars_of(s.data_con_inst_pat(texts, uniques, mult, con, tys)).to_vec()
+    let marks = Vec.filled<bool>(ex.len.to_u64(), false)
+    marks.append_move(s.data_con_rep_strictness(con))
+    for i in 0..dmds.len() {
+        let bytes: Vec<u8> = []
+        w.d.write(dmds[i], mut bytes)
+        let k = ex.len.to_u64() + i
+        fields[k] = s.zap_id_unfolding(s.set_id_demand(fields[k], s.add_demand(bytes)))
+    }
+    let (args, unpacks) = (out.args.len(), out.unpacks.len())
+    out.unpacks.push(Unpack { v, co, mult, con, fields: s.add_vars(fields) })
+    let (nested, values) = w.all_args(mut s, fields, marks, mut out)
+    if !nested && s.is_unboxed_tuple_tycon(s.datacon_header(con).rep_tycon) {
+        out.args.truncate(args)
+        out.unpacks.truncate(unpacks)
+        out.args.push((v, false))
+        return (false, s.var_to_core_expr(v))
+    }
+    (true, s.con_app_under(con, tys, values, co))
+}
+
+/// A constructor with these arguments, cast from the constructor's type to the one that `co` starts from.
+priv fn Store.con_app_under(mut s: Store, con: DataCon, tys: Tys, values: [Expr], co: Co) -> Expr {
+    let e = s.mk_apps(s.mk_ty_apps(s.mk_var(s.data_con_work_id(con)), tys), values)
+    s.mk_cast(e, s.mk_sym_co(co))
+}
+
+// ---- Results ----
+
+/// `mkWWcpr_entry`: how the result is returned in parts, or nothing.
+priv fn WorkWrap.result(mut w: WorkWrap, mut s: Store, ty: Ty, cpr: Cpr) -> Option<WwResult> {
+    if !w.opts.cpr { return .None }
+    let v = s.set_evaluated(s.mk_sys_local_or_co_var("ww", s.uniques.take(mut w.uniques), s.wired.one_ty, ty))
+    let out = WwResult { v, unpacks: [], transit: [], value: Expr {} }
+    let (useful, value) = w.one_result(mut s, v, cpr, mut out)
+    out.value = value
+    if useful { .Some(move out) } else { .None }
+}
+
+/// `mkWWcpr`
+priv fn WorkWrap.all_results(mut w: WorkWrap, mut s: Store, vars: [Var], cprs: [Cpr], mut out: WwResult) -> (bool, Vec<Expr>) {
+    let useful = false
+    let values: Vec<Expr> = []
+    for i in 0..vars.len() {
+        let (gains, value) = w.one_result(mut s, vars[i], if cprs.is_empty() { TOP_CPR } else { cprs[i] }, mut out)
+        useful = useful || gains
+        values.push(value)
+    }
+    (useful, values)
+}
+
+/// `mkWWcpr_one`, `canUnboxResult`, `unbox_one_result`: whether it is worth to take `v` apart, and `v` built again from its parts.
+priv fn WorkWrap.one_result(mut w: WorkWrap, mut s: Store, v: Var, cpr: Cpr, mut out: WwResult) -> (bool, Expr) {
+    let whole = (false, s.var_to_core_expr(v))
+    let (tag, known) = w.c.as_con(cpr) ?? {
+        out.transit.push(v)
+        return whole
+    }
+    let (tc, tys, co) = s.norm_split_ty_con_app(s.var_type(v)) ?? (TyCon {}, Tys {}, Co {})
+    let cons: Vec<DataCon> = if tc.id == 0 || s.is_new_tycon(tc) { [] } else { s.data_cons(tc) }
+    if cons.len() < tag.to_u64() || s.datacon_header(cons[tag.to_u64() - 1]).ex_tcvs.len > 0 || s.data_con_theta(cons[tag.to_u64() - 1]).len > 0 {
+        out.transit.push(v)
+        return whole
+    }
+    let con = cons[tag.to_u64() - 1]
+    let n = s.data_con_rep_arg_tys(con).len.to_u64()
+    let uniques = w.get_uniques(mut s, n)
+    let fields = s.data_con_inst_pat(Vec.filled<Str>(n, w.ww), uniques, s.wired.one_ty, con, tys)
+    let (transit, unpacks) = (out.transit.len(), out.unpacks.len())
+    out.unpacks.push(Unpack { v, co, mult: s.wired.one_ty, con, fields })
+    let (nested, values) = w.all_results(mut s, s.vars_of(fields).to_vec(), known, mut out)
+    if !nested && s.is_unboxed_tuple_tycon(tc) {
+        out.transit.truncate(transit)
+        out.unpacks.truncate(unpacks)
+        out.transit.push(v)
+        return whole
+    }
+    (true, s.con_app_under(con, tys, values, co))
+}
+
+// ---- What nobody uses ----
+
+/// `mkAbsentFiller`: something to give a function for an argument that it doesn't use.
+priv fn WorkWrap.absent_filler(mut w: WorkWrap, mut s: Store, v: Var, strict: bool) -> Option<Expr> {
+    let ty = s.var_type(v)
+    if s.might_be_lifted_type(ty) && !card_is_strict(s.demand_card(s.id_info(v).demand)) && !strict {
+        let text = s.absent_message(w.opts.module_, v)
+        return .Some(s.mk_absent_error_app(ty, text))
+    }
+    let e = s.mk_lit_rubbish(ty)
+    if e.id == 0 { .None } else { .Some(e) }
+}
+
+/// What a program says that uses an absent argument after all
+priv fn Store.absent_message(mut s: Store, module_: ModId, v: Var) -> Str {
+    let store = Store.new()
+    std.mem.swap(mut s, mut store)
+    let tc = Tc.new(move store, module_, fhc.ext.Exts {})
+    let p = fhc.exact.ppr.Ppr.new()
+    p.unicode = false
+    p.names = .Dump
+    let name = tc.ppr_name(mut p, tc.s.var_name(v))
+    let ty = tc.ppr_dump_type(mut p, tc.s.var_type(v))
+    let home = tc.ppr_module(mut p, module_)
+    let doc = p.vcat([p.beside_space(p.word("Arg:"), name), p.beside_space(p.word("Type:"), ty), p.beside_space(p.word("In module"), p.quotes(home))])
+    let text = p.render(doc, 100)
+    std.mem.swap(mut s, mut tc.s)
+    s.str(text)
+}
