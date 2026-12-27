@@ -6,8 +6,13 @@
 # PLACE    a directory of its own for what this keeps: the tools' caches, the commands (commands.jsonl), Hadrian's output (build.log)
 # ARGS     targets and options for Hadrian, such as `-j8 --flavour=quickest _build/stage0/bin/ghc`
 #
-# GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS the directory with our programs `ghc` and `ghc-pkg`. With ORIGINAL=1 the real GHC does all the work.
+# GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS the directory with our programs `ghc`, `ghc-pkg` and `hsc2hs`. With ORIGINAL=1 the real GHC does all the work.
 # WITHOUT is an option that no `ghc` gets to see, such as -haddock.
+#
+# STAGE1 says who does the work of the programs that Hadrian makes in `_build/stage0/bin` and then builds with:
+#   ours       our programs. What our `ghc` leaves to the real one goes to the compiler that was made.
+#   installed  $GHC, with the settings of the compiler that was made. That is the same compiler, but faster, because it was built with optimization.
+#   (nothing)  these programs themselves
 set -e
 tree=$(cd "$1" && pwd -P); hadrian=$2; place=$3; shift 3
 mkdir -p "$place/home" "$place/bin"
@@ -17,9 +22,33 @@ config=$tree/hadrian/cfg/system.config
 printf '#!/bin/sh\nexec %s/ghc-pkg --global-package-db %s/lib/ghc-9.8.4/lib/package.conf.d "$@"\n' "$OURS" "$real" > "$place/bin/ghc-pkg"
 program=$OURS/ghc; pkg=$place/bin/ghc-pkg
 if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/bin/ghc-pkg; fi
-if [ -n "$WITHOUT" ]; then
-    printf '#!/bin/sh\nfor a; do shift; [ "$a" = "%s" ] || set -- "$@" "$a"; done\nexec %s "$@"\n' "$WITHOUT" "$program" > "$place/bin/ghc"
-    chmod +x "$place/bin/ghc"
+if [ -n "$WITHOUT$STAGE1" ]; then
+    WITHOUT=${WITHOUT:--without-nothing}
+    cat > "$place/bin/ghc" <<END
+#!/bin/sh
+for a; do shift; [ "\$a" = "$WITHOUT" ] || set -- "\$@" "\$a"; done
+case "$STAGE1 \$* " in
+"ours "*" -o _build/stage0/bin/ghc "* | "installed "*" -o _build/stage0/bin/ghc "*) made=_build/stage0/bin/ghc ;;
+"ours "*" -o _build/stage0/bin/ghc-pkg "*) made=_build/stage0/bin/ghc-pkg ;;
+"ours "*" -o _build/stageBoot/bin/hsc2hs "*) made=_build/stageBoot/bin/hsc2hs ;;
+*) exec $program "\$@" ;;
+esac
+$program "\$@" || exit
+mv \$made \$made.real
+"$place/bin/stand-in" \$made > \$made
+chmod +x \$made
+END
+    cat > "$place/bin/stand-in" <<END
+#!/bin/sh
+# stand-in PROGRAM: prints a script that does the work of a program that Hadrian has made
+case $STAGE1:\$1 in
+ours:*/ghc) run="FHC_GHC=$tree/\$1.real exec $OURS/ghc" ;;
+ours:*) run="exec $OURS/\${1##*/}" ;;
+installed:*) run="exec $GHC -B$tree/_build/stage0/lib" ;;
+esac
+printf '#!/bin/sh\nfor a; do shift; [ "\$a" = "$WITHOUT" ] || set -- "\$@" "\$a"; done\n%s "\$@"\n' "\$run"
+END
+    chmod +x "$place/bin/ghc" "$place/bin/stand-in"
     program=$place/bin/ghc
 fi
 chmod +x "$place/bin/ghc-pkg"
