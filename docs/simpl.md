@@ -16,11 +16,27 @@ Whatever GHC would panic on, and what isn't ported, is noted in `s.refused`.
 | `simplify` | `Core.Opt.Simplify`, `.Monad` | the rounds of the simplifier, and its limit of steps |
 | `iteration` | `Core.Opt.Simplify.Iteration` | one round |
 | `env`, `cont`, `simpl_utils`, `inline` | `Core.Opt.Simplify.{Env,Utils,Inline}` | its substitution and floating bindings, its continuations, single bindings and cases, inlining |
-| `constant_fold` | `Core.Opt.ConstantFold` | the rules GHC has built in |
-| `rules` | `Core.Rules` | the `RULES` of the program |
-| `float_out` | `Core.Opt.SetLevels`, `.FloatOut` | moves static forms and constants to the top level, for `StaticPointers` |
+| `constant_fold`, `num_folding`, `case_folding` | `Core.Opt.ConstantFold` | the rules GHC has built in; with `-O` also `x + 1 + 2` and `case x +# 1# of` |
+| `rules` | `Core.Rules` | the `RULES` of the program and of the modules below it |
+| `float_out` | `Core.Opt.SetLevels`, `.FloatOut` | moves what is the same in each call out of functions, and constants to the top level; without `-O` only for `StaticPointers` |
 | `static_ptr` | `Iface.Tidy.StaticPtrTable` | the values of static forms, and the C code that registers them |
 | `tidy_program`, `tidy_core` | `Iface.Tidy`, `Core.Tidy` | which functions other modules see, final names, and what is said about each variable |
+
+Only with `-O` or `-O2`:
+
+| File | From `compiler/GHC/Core/Opt/` | What it does |
+|---|---|---|
+| `specialise` | `Specialise` | copies overloaded functions for the types they are called at, and makes rules that use the copies |
+| `float_in` | `FloatIn` | moves bindings to where they are used |
+| `call_arity` | `CallArity` | finds functions that all callers give more arguments than they have lambdas |
+| `dmd_anal`, `dmds`, `unbox` | `DmdAnal`, `../../Types/Demand`, `WorkWrap.Utils` | how often each variable is evaluated, and which parts of it |
+| `cpr_anal` | `CprAnal`, `../../Types/Cpr` | which functions always build their result anew |
+| `work_wrap` | `WorkWrap`, `WorkWrap.Utils` | splits a function into a worker with unboxed arguments and results, and a wrapper that is inlined |
+| `exitify` | `Exitify` | moves what a loop does at its end out of the loop |
+| `cse` | `CSE` | computes the same thing once |
+| `liberate_case` | `LiberateCase` | unrolls a recursive function once if it looks at a variable from outside |
+| `spec_constr` | `SpecConstr` | copies recursive functions for arguments whose constructor is known |
+| `free_sets` | | the free variables of each part of an expression, for `float_in` and `exitify` |
 
 What other passes need as well is in `src/exact/core` ([core.md](core.md)): `Core.{FVs,Subst,Utils,Make,Unfold,Opt.Arity,Unify}` and so on.
 
@@ -43,8 +59,28 @@ rules: arithmetic with literals, `seq`, class methods of known instances, `unpac
 **Off:** everything that looks into imported functions, folding with variables (`x + 1 + 2`), `caseRules`, merging nested cases. Functions of other modules
 have arity 0 here and no unfoldings, apart from constructors, class methods, primitive operations and what GHC knows by heart.
 
+## What runs at `-O` and `-O2`
+
+`CoreFlags.core_to_do()` lists the passes, and `s.core_pass(mut guts, pass)` runs one. Those of `-O2` alone are marked:
+
+1. simplifier (`simpl_gently`), Specialise, FloatOut, simplifier in the phases 2, 1 and 0, FloatIn, CallArity, simplifier
+2. demand analysis, CPR analysis, worker/wrapper, simplifier
+3. Exitify, FloatOut (now calls with more arguments than the function's arity, too), CSE, FloatIn, simplifier
+4. LiberateCase\*, simplifier\*, SpecConstr\*, simplifier\*, CSE\*, simplifier\*, demand analysis
+
+**No module is compiled with them yet**: a module that asks for `-O` goes to GHC until the later stages can do it, too. Its interface would also need what the code generator finds out.
+
+**With `-O` the simplifier sees what interface files say about functions**: unfoldings, rules, arities, strictness (`s.hi.pragmas`). Each is read when something first
+looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: every pass that goes through a stable one must use it.
+
+**Nothing may loop.** Each pass counts how deeply it is nested, SpecConstr and Specialise also their steps, and all give up with `s.panic`.
+
 ## What GHC does in an unexpected way
 
+- **CSE misses some expressions.** `CoreMap` finds an expression with a `let` in it only if somewhere above that `let` it holds a single key
+  (`Store.lookup_core_map` does the same).
+- **Joining two ordered maps puts the shorter one into the longer one**, so the order of joined bags in Specialise depends on their sizes (`Maps.dplus`).
+- **A join point's `let` ends the continuation without `-fcase-of-case`**, as in the first run of the simplifier: what comes after it is done outside.
 - **Rules of the module count even if they are never used**: a function that has some gets its arguments simplified as if a rule might match.
 - **`uniqAway` depends on everything in scope**: it takes the number after the greatest one below the end of tag `X`. A scope with one variable too many gives other names.
 - **Tidying numbers functions in the order in which they are found** from the exported ones on, those sorted by name. Local functions are visible from outside only if an
@@ -77,6 +113,7 @@ The simple optimiser itself is lazy in GHC. `coreBindsSize` is the first to look
     tests/simpl/run.sh --programs FILE.hs..            # single programs, compiled with GHC
     tests/simpl/run.sh --ghc async-2.2.6               # packages
     tests/simpl/run.sh --literals primops.txt.pp       # every primitive operation on many literals
+    tests/simpl/run.sh --passes FILE.hs..              # all passes of `-O2` on single programs
 
 All compare the whole program after each pass, with types, all that is known about each variable, and unique numbers. By hand:
 
@@ -85,6 +122,8 @@ All compare the whole program after each pass, with types, all that is known abo
 
 `--ours` and `--theirs` print a program. `tests/simpl/Corners.hs` has the forms that real packages hardly use.
 
+With `-O0`:
+
 | Programs | Modules the same after each pass |
 |---|---|
 | `ghc` | 744 of 752 |
@@ -92,7 +131,15 @@ All compare the whole program after each pass, with types, all that is known abo
 | 134 packages from Hackage | 1,340 of 1,346 |
 | 6,695 programs of GHC's test suite | all but one |
 
-The 8, 6 and 5 of the others switch on `-O` or one of its passes. The last one of Hackage and that of the test suite import such a module.
+8 modules of `ghc`, 6 of the other packages and 5 from Hackage switch on `-O` or one of its passes themselves. The last one from Hackage and the one of the test suite import such a module.
+
+**The passes of `-O2`, one after another, make GHC's program of all 14 modules** in GHC's own packages that ask for `-O` or one of its passes. Only unique numbers aren't compared yet,
+because the exporter itself looks at things that GHC would look at later. Its stage `passes` writes the program before each pass (`M.p00`, `M.p01`, ..). `--in-turn` starts with `M.p00` and
+gives each pass what ours made before; without it each pass gets GHC's program. `tests/simpl/Passes.hs` gives each of them something to do. By hand (`--join` names the interface files that
+the programs may use, HOMES is a list of those of their own package):
+
+    out/stages --stage passes --dump DIR -O2 -c M.hs
+    out/simpl --join out/hi/builtin.things out/hi/index.txt HOMES --in-turn DIR/M.p*
 
 ## Speed
 
@@ -131,5 +178,6 @@ and before two sides are compared, a look at their type constructors tells most 
 
 ## Missing
 
-- The passes that only `-O` runs. A module that asks for one is refused.
+- What the stages after the passes of `-O` do for such a module. GHC compiles it until they can.
+- `-fspecialise-aggressively`, `-fpolymorphic-specialisation`, and `SpecConstr`'s annotations (`ForceSpecConstr`).
 - Ticks of `-g`, `-prof` and `-fhpc`: only those of `SCC` are there.

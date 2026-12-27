@@ -1,0 +1,974 @@
+/// Copies of overloaded functions for the dictionaries that they are called with, with rules that lead the calls there. A function of another module gets a copy
+/// too if its interface file has its right side because of an `INLINABLE` pragma.
+///
+/// Ported from GHC.Core.Opt.Specialise. Cut: `-fspecialise-aggressively`, `-fpolymorphic-specialisation` and the warnings, which are off by default.
+namespace fhc.exact.core
+
+/// `specProgram`
+pub fn Store.specialise_program(mut s: Store, mut g: ModGuts) {
+    let z = Specialise {
+        module_: g.module_, opts: g.flags.simple_opts(), num_folding: g.flags.num_folding, uniques: s.uniques.supply('s'), rules: Map.new(), calls: [], bags: [SpecBag.Both { first: 0, second: 0 }]
+        sets: [SpecCalls { fun: Var {}, bag: 0 }]
+    }
+    for at in g.rules { z.add_rule(s, at) }
+    let set = fhc.exact.Map64 {}
+    for b in g.binds { set = s.add_all_to_set(set, s.bind_vars(b)) }
+    let env = Subst { in_scope: Scope.of(set) }
+    let waiting: Vec<SpecWaiting> = []
+    for b in g.binds {
+        let (_, w) = z.begin(mut s, true, env, b)
+        waiting.push(move w)
+    }
+    let uses = SpecUses.none()
+    // The last group first
+    let groups: Vec<Vec<Bind>> = []
+    loop {
+        let w = waiting.pop() catch { _ => break }
+        let (done, more) = z.finish(mut s, move w, move uses)
+        uses = move more
+        groups.push(move done)
+    }
+    let rules: Vec<u32> = []
+    let binds = [d.bind for d in uses.binds]
+    if g.flags.cross_specialise {
+        let (more, all) = z.imported_functions(mut s, env, move uses)
+        rules = move more
+        binds = move all
+    }
+    for i in 0..groups.len() { binds.append_copy(groups[groups.len() - 1 - i]) }
+    g.binds = move binds
+    rules.append_copy(g.rules)
+    g.rules = move rules
+}
+
+priv struct Specialise {
+    module_: ModId
+    opts: SimpleOpts
+    num_folding: bool
+    uniques: fhc.exact.Supply
+    /// `se_rules`: the rules of this module for functions of other ones, by the function's unique, the newest first
+    rules: Map<u64, Vec<u32>>
+    calls: Vec<SpecCall>
+    /// The first is the empty one.
+    bags: Vec<SpecBag>
+    /// The first stands for none.
+    sets: Vec<SpecCalls>
+    depth: u32 = 0
+}
+
+/// `SpecArg`
+@derive(Copy)
+priv enum SpecArg {
+    /// `UnspecType`
+    AnyType
+    /// `SpecType`: a type that a dictionary depends on
+    Type { ty: Ty }
+    /// `UnspecArg`
+    Any
+    /// `SpecDict`
+    Dict { e: Expr }
+}
+
+/// `CallInfo`: a call's arguments up to the last dictionary, and the variables in them.
+priv struct SpecCall { args: Vec<SpecArg>, free: fhc.exact.Map64 }
+
+/// A `Bag` of calls: indexes into `Specialise.calls`, or into `Specialise.bags`.
+@derive(Copy)
+priv enum SpecBag { One { call: u32 }, Both { first: u32, second: u32 } }
+
+/// `CallInfoSet`
+@derive(Copy)
+priv struct SpecCalls { fun: Var, bag: u32 }
+
+/// `DictBind`: a binding on its way out, and the variables in it.
+@derive(Copy)
+priv struct DictBind { bind: Bind, free: fhc.exact.Map64 }
+
+/// `UsageDetails`: bindings for dictionaries on their way out with the variables that they bind, and calls: indexes into `Specialise.sets` by function.
+priv struct SpecUses { binds: Vec<DictBind>, bound: fhc.exact.Map64, calls: fhc.exact.DMap }
+
+/// `emptyUDs`
+priv fn SpecUses.none() -> SpecUses { SpecUses { binds: [], bound: fhc.exact.Map64 {}, calls: fhc.exact.DMap {} } }
+
+priv fn SpecUses.is_none(u: SpecUses) -> bool { u.binds.len() == 0 && u.calls.map.is_empty() && u.calls.next == 0 }
+
+/// What is left to do with a binding when all that follows it is done. `rhs` is the right side as it was, `new` the finished one, and `uses` belongs to that.
+priv enum SpecWaiting {
+    One { env: Subst, v: Var, rhs: Expr, new: Expr, uses: SpecUses, can_leave: bool }
+    Group { env: Subst, vars: Vec<Var>, rhss: Vec<Expr>, new: Vec<Expr>, uses: SpecUses }
+}
+
+// ---- Usage ----
+
+/// `thenUDs`
+priv fn Specialise.then(mut z: Specialise, mut s: Store, mut a: SpecUses, move b: SpecUses) {
+    if b.is_none() { return }
+    let SpecUses { binds, bound, calls } = move b
+    a.binds.append_move(move binds)
+    a.bound = s.maps.plus(a.bound, bound)
+    // `unionCalls`: what has fewer calls is added to the other.
+    let (into, from) = if a.calls.next > calls.next { (a.calls, calls) } else { (calls, a.calls) }
+    for (key, set) in s.maps.dentries(from) {
+        let old = s.maps.dget(into, key)
+        let both = set
+        if old != 0 {
+            let (x, y) = (z.sets[old.to_u64()], z.sets[set.to_u64()])
+            both = z.add_set(x.fun, z.join_bags(x.bag, y.bag))
+        }
+        into = s.maps.dinsert(into, key, both)
+    }
+    a.calls = into
+}
+
+/// What these use, one after the other. GHC adds them up from the last to the first.
+priv fn Specialise.all_uses(mut z: Specialise, mut s: Store, move l: Vec<SpecUses>) -> SpecUses {
+    let out = SpecUses.none()
+    loop {
+        let u = l.pop() catch { _ => break }
+        z.then(mut s, mut u, move out)
+        out = move u
+    }
+    move out
+}
+
+priv fn Specialise.add_set(mut z: Specialise, fun: Var, bag: u32) -> u32 {
+    z.sets.push(SpecCalls { fun, bag })
+    (z.sets.len() - 1).to_u32()
+}
+
+priv fn Specialise.join_bags(mut z: Specialise, a: u32, b: u32) -> u32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    z.bags.push(.Both { first: a, second: b })
+    (z.bags.len() - 1).to_u32()
+}
+
+/// The calls of a bag in order
+priv fn Specialise.calls_in(z: Specialise, bag: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = []
+    if bag != 0 { todo.push(bag) }
+    while todo.try_pop() is .Some(x) { match z.bags[x.to_u64()] {
+        .One { call } => out.push(call)
+        .Both { first, second } => {
+            todo.push(second)
+            todo.push(first)
+        }
+    } }
+    move out
+}
+
+/// `mkDB`
+priv fn Store.dict_bind(mut s: Store, b: Bind) -> DictBind {
+    let pairs = s.pairs_of(b)
+    let free = fhc.exact.Map64 {}
+    for p in pairs {
+        let more = s.maps.plus(s.expr_free_vars_and_dfuns(p.rhs), s.id_free_vars(p.v))
+        free = s.maps.plus(free, more)
+    }
+    if b.rec { for p in pairs { free = s.maps.delete(free, s.unique(p.v)) } }
+    DictBind { bind: b, free }
+}
+
+/// `recWithDumpedDicts`: one recursive group of these pairs and the bindings.
+priv fn Store.joined_dict_bind(mut s: Store, pairs: [Pair], binds: [DictBind]) -> DictBind {
+    let own = s.dict_bind(s.rec(pairs))
+    let free = own.free
+    let all: Vec<Pair> = []
+    for d in binds {
+        all.append_move(s.pairs_of(d.bind))
+        free = s.maps.plus(free, d.free)
+    }
+    for p in pairs { all.push(p) }
+    for p in all { free = s.maps.delete(free, s.unique(p.v)) }
+    DictBind { bind: s.rec(all), free }
+}
+
+/// `snocDictBinds`
+priv fn SpecUses.add_binds(mut u: SpecUses, mut s: Store, binds: [DictBind]) {
+    for d in binds {
+        u.binds.push(d)
+        u.bound = s.add_all_to_set(u.bound, s.bind_vars(d.bind))
+    }
+}
+
+/// `consDictBinds`
+priv fn SpecUses.add_binds_before(mut u: SpecUses, mut s: Store, binds: [DictBind]) {
+    if binds.len() == 0 { return }
+    let all = binds.to_vec()
+    for d in binds { u.bound = s.add_all_to_set(u.bound, s.bind_vars(d.bind)) }
+    all.append_move(std.mem.take(mut u.binds))
+    u.binds = move all
+}
+
+/// `wrapDictBindsE`
+priv fn Store.wrap_dict_binds(mut s: Store, binds: [DictBind], e: Expr) -> Expr {
+    let out = e
+    for i in 0..binds.len() { out = s.add_expr(.Let { bind: binds[binds.len() - 1 - i].bind, body: out }) }
+    out
+}
+
+/// `splitDictBinds`: takes out the bindings that mention one of these variables, or something bound by a binding that does. The set gets what they bind.
+priv fn SpecUses.take_binds(mut u: SpecUses, mut s: Store, mut set: fhc.exact.Map64) -> Vec<DictBind> {
+    let out: Vec<DictBind> = []
+    let left: Vec<DictBind> = []
+    for d in std.mem.take(mut u.binds) {
+        if s.maps.disjoint(d.free, set) { left.push(d) } else {
+            set = s.add_all_to_set(set, s.bind_vars(d.bind))
+            out.push(d)
+        }
+    }
+    u.binds = move left
+    if out.len() > 0 { u.bound = s.maps.minus(u.bound, set) }
+    move out
+}
+
+/// `deleteCallsFor`
+priv fn SpecUses.forget_calls_of(mut u: SpecUses, mut s: Store, vars: [Var]) {
+    if u.calls.map.is_empty() { return }
+    for v in vars { u.calls = s.maps.ddelete(u.calls, s.unique(v)) }
+}
+
+/// `dumpUDs`: what may not leave the scope of these variables. The bindings must go around the expression inside.
+priv fn Specialise.dump(mut z: Specialise, mut s: Store, vars: [Var], mut u: SpecUses) -> Vec<DictBind> {
+    if vars.len() == 0 || u.is_none() { return [] }
+    let set = s.add_all_to_set(fhc.exact.Map64 {}, vars)
+    let out = u.take_binds(mut s, mut set)
+    u.forget_calls_of(mut s, vars)
+    // `deleteCallsMentioning`
+    let calls = u.calls
+    for (key, at) in s.maps.dentries(calls) {
+        let x = z.sets[at.to_u64()]
+        let all = z.calls_in(x.bag)
+        let keep: Vec<u32> = []
+        for c in all { if s.maps.disjoint(z.calls[c.to_u64()].free, set) { keep.push(c) } }
+        if keep.len() == all.len() { continue }
+        let bag = 0u32
+        for c in keep {
+            z.bags.push(.One { call: c })
+            let last = (z.bags.len() - 1).to_u32()
+            bag = z.join_bags(bag, last)
+        }
+        calls = s.maps.dinsert(calls, key, z.add_set(x.fun, bag))
+    }
+    u.calls = fhc.exact.DMap { map: calls.map, next: u.calls.next }
+    move out
+}
+
+/// `dumpBindUDs`: the same for the variables of a binding. Calls that mention what is taken out stay; then the binding must leave with them, as the second result says.
+priv fn Specialise.dump_for_bind(z: Specialise, mut s: Store, vars: [Var], mut u: SpecUses) -> (Vec<DictBind>, bool) {
+    let set = s.add_all_to_set(fhc.exact.Map64 {}, vars)
+    let out = u.take_binds(mut s, mut set)
+    u.forget_calls_of(mut s, vars)
+    for (_, at) in s.maps.dentries(u.calls) {
+        for c in z.calls_in(z.sets[at.to_u64()].bag) { if !s.maps.disjoint(z.calls[c.to_u64()].free, set) { return (move out, true) } }
+    }
+    (move out, false)
+}
+
+// ---- Expressions ----
+
+/// `specExpr`
+priv fn Specialise.expr(mut z: Specialise, mut s: Store, env: Subst, e: Expr) -> (Expr, SpecUses) {
+    if z.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return (e, SpecUses.none())
+    }
+    z.depth += 1
+    let out = z.node(mut s, env, e)
+    z.depth -= 1
+    move out
+}
+
+priv fn Specialise.node(mut z: Specialise, mut s: Store, env: Subst, e: Expr) -> (Expr, SpecUses) {
+    match s.expr(e) {
+        .Lit { .. } | .Missing => (e, SpecUses.none())
+        .Type { ty } => (s.add_expr(.Type { ty: s.subst_ty(env, ty) }), SpecUses.none())
+        .Coercion { co } => (s.add_expr(.Coercion { co: s.subst_co(env, co) }), SpecUses.none())
+        .Var { v } => {
+            // `specVar`
+            if !s.is_local_id(v) { return (e, SpecUses.none()) }
+            let to = s.lookup_id_subst_maybe(env, v)
+            if to.id != 0 { return z.expr(mut s, env.zap(), to) }
+            (s.lookup_id_subst(env, v), SpecUses.none())
+        }
+        .Cast { e: inner, co } => {
+            let (new, uses) = z.expr(mut s, env, inner)
+            let to = s.subst_co(env, co)
+            (s.mk_cast(new, to), move uses)
+        }
+        .Tick { tick, e: inner } => {
+            let (new, uses) = z.expr(mut s, env, inner)
+            (s.add_expr(.Tick { tick, e: new }), move uses)
+        }
+        .App { .. } => z.app(mut s, env, e)
+        .Lam { .. } => {
+            // `specLam`
+            let (vars, body) = s.collect_binders(e)
+            let (inner, new) = s.subst_bndrs(env, s.add_vars(vars))
+            let (out, uses) = z.expr(mut s, inner, body)
+            let dumped = z.dump(mut s, s.vars_of(new).to_vec(), mut uses)
+            (s.mk_lams(new, s.wrap_dict_binds(dumped, out)), move uses)
+        }
+        .Let { bind, body } => {
+            let (inner, w) = z.begin(mut s, false, env, bind)
+            let (new, uses) = z.expr(mut s, inner, body)
+            let (binds, all) = z.finish(mut s, move w, move uses)
+            let out = new
+            for i in 0..binds.len() { out = s.add_expr(.Let { bind: binds[binds.len() - 1 - i], body: out }) }
+            (out, move all)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let (new, uses) = z.expr(mut s, env, scrut)
+            let l = s.alts_of(alts)
+            let (at, b, more) = z.case_of(mut s, env, new, binder, mut l)
+            z.then(mut s, mut uses, move more)
+            (s.add_expr(.Case { scrut: at, binder: b, ty: s.subst_ty(env, ty), alts: s.add_alts(l) }), move uses)
+        }
+    }
+}
+
+priv fn Specialise.app(mut z: Specialise, mut s: Store, env: Subst, e: Expr) -> (Expr, SpecUses) {
+    let (fun, args) = s.collect_args(e)
+    let each: Vec<SpecUses> = []
+    for i in 0..args.len() {
+        let (new, uses) = z.expr(mut s, env, args[i])
+        args[i] = new
+        each.push(move uses)
+    }
+    let args_uses = z.all_uses(mut s, move each)
+    // `fireRewriteRules`: a method of a known dictionary is that function, which may get a copy.
+    let around = s.extend_in_scope_set(env, args_uses.bound)
+    let rounds = 0u32
+    while s.expr(fun) is .Var { v } {
+        let rules = z.rules_of(mut s, v)
+        let how = RuleChoice { scope: InScopeEnv { in_scope: around.in_scope, phase: .Some(.Initial) }, phase: .Initial, num_folding: z.num_folding, bignums: true }
+        let .Some((new, used)) = s.find_rule(how, v, args, rules) else { break }
+        let (head, first) = s.collect_args(s.simple_opt_expr_with(SIMPLE_OPTS, around.zap(), new))
+        for i in used..args.len() { first.push(args[i]) }
+        fun = head
+        args = move first
+        rounds += 1
+        if rounds == MOST_NESTED {
+            s.panic("too many steps")
+            break
+        }
+    }
+    let (out, uses) = z.expr(mut s, env, fun)
+    let own = z.call_uses(mut s, out, args)
+    z.then(mut s, mut uses, move own)
+    z.then(mut s, mut uses, move args_uses)
+    (s.mk_apps(out, args), move uses)
+}
+
+/// `getRules`, without those that are built in
+priv fn Specialise.rules_of(z: Specialise, mut s: Store, fun: Var) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if s.id_details(fun) is .DataConWork { .. } | .DataConWrap { .. } { return out }
+    if !s.is_local_id(fun) {
+        out = z.rules.get_cloned(s.unique(fun)) ?? []
+        if s.hi.pragmas { out.append_move(s.imported_rules(s.var_name(fun))) }
+    }
+    for at in s.items(s.id_info(fun).rules) { if !(s.rules[at.to_u64()] is .Builtin { .. }) { out.push(at) } }
+    move out
+}
+
+/// `addLocalRules` for one rule
+priv fn Specialise.add_rule(mut z: Specialise, s: Store, at: u32) {
+    let .Rule { fun, .. } = s.rules[at.to_u64()] else { return }
+    let key = s.name_unique(fun)
+    let all: Vec<u32> = [at]
+    all.append_move(z.rules.get_cloned(key) ?? [])
+    z.rules.insert(key, move all)
+}
+
+/// `mkCallUDs`
+priv fn Specialise.call_uses(mut z: Specialise, mut s: Store, from: Expr, args: [Expr]) -> SpecUses {
+    let none = SpecUses.none()
+    if !(s.expr(s.without_ticks_on_top(from)) is .Var { .. }) { return none }
+    let .Var { v: fun } = s.expr(s.without_ticks_on_top(from)) else { return none }
+    let (pis, _) = s.split_pi_tys(s.var_type(fun))
+    let known: Vec<SpecArg> = []
+    let last = 0u64
+    let constrained = fhc.exact.Map64 {}
+    for b in pis { if b is .Anon { ty, af } { if !af.is_visible() { constrained = s.maps.plus(constrained, s.ty_co_vars_of_type(ty.ty)) } } }
+    for i in 0..std.num.min(args.len(), pis.len()) { match pis[i] {
+        .Named { v, .. } => {
+            if !s.in_set(constrained, v) { known.push(.AnyType) } else if s.expr(args[i]) is .Type { ty } { known.push(.Type { ty }) } else {
+                s.panic("ci_key")
+                known.push(.AnyType)
+            }
+        }
+        .Anon { ty, af } => {
+            if !af.is_visible() && s.is_interesting_dict(args[i], ty.ty) {
+                known.push(.Dict { e: args[i] })
+                last = known.len()
+            } else { known.push(.Any) }
+        }
+    } }
+    if last == 0 { return none }
+    known.truncate(last)
+    // `singleCall`
+    let free = fhc.exact.Map64 {}
+    for a in known {
+        let more = match a { .Type { ty } => s.ty_co_vars_of_type(ty), .Dict { e } => s.expr_free_vars(e), _ => fhc.exact.Map64 {} }
+        free = s.maps.plus(free, more)
+    }
+    z.calls.push(SpecCall { args: move known, free })
+    z.bags.push(.One { call: (z.calls.len() - 1).to_u32() })
+    let set = z.add_set(fun, (z.bags.len() - 1).to_u32())
+    none.calls = s.maps.dinsert(none.calls, s.unique(fun), set)
+    none
+}
+
+/// `stripTicksTop tickishFloatable`
+priv fn Store.without_ticks_on_top(s: Store, from: Expr) -> Expr {
+    let e = from
+    while true { match s.expr(e) {
+        .Tick { tick, e: inner } if tickish_floatable(tick) => e = inner
+        _ => break
+    } }
+    e
+}
+
+/// `interestingDict`: whether something is known of a dictionary.
+priv fn Store.is_interesting_dict(mut s: Store, from: Expr, ty: Ty) -> bool {
+    if !s.type_determines_value(ty) { return false }
+    let e = from
+    while true { match s.expr(e) {
+        .Var { v } => return s.id_details(v) is .DataConWork { .. } || has_some_unfolding(s.id_unfolding(v))
+        .Type { .. } | .Coercion { .. } => return false
+        .App { fun, arg } => {
+            if !(s.expr(arg) is .Type { .. } | .Coercion { .. }) { return true }
+            e = fun
+        }
+        .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+        _ => return true
+    } }
+    true
+}
+
+/// `specCase`. The alternatives change in place.
+priv fn Specialise.case_of(mut z: Specialise, mut s: Store, env: Subst, scrut: Expr, binder: Var, mut l: Vec<Alt>) -> (Expr, Var, SpecUses) {
+    let (around, b) = s.subst_bndr(env, binder)
+    if l.len() == 1 && s.is_interesting_dict(scrut, s.var_type(binder)) {
+        let (inner, args) = s.subst_bndrs(around, l[0].vars)
+        let own = s.add_all_to_set(fhc.exact.Map64 {}, s.vars_of(args).to_vec())
+        // `sc_args'`: superclasses
+        let supers: Vec<u32> = []
+        for i in 0..args.len {
+            let v = s.var_at(args, i)
+            if s.is_id(v) && !s.is_dead_binder(v) && s.is_dict_ty(s.var_type(v)) && s.maps.disjoint(s.ty_co_vars_of_type(s.var_type(v)), own) { supers.push(i) }
+        }
+        if !s.is_dead_binder(binder) || supers.len() > 0 {
+            // The dictionary and its superclasses get names further out.
+            let plain = z.clone_dict(mut s, b)
+            let new: Vec<Var> = []
+            for i in supers { new.push(z.clone_dict(mut s, s.var_at(args, i))) }
+            let whole = s.with_dict_unfolding(plain, scrut)
+            let binds = [s.dict_bind(s.non_rec(plain, scrut))].to_vec()
+            let subst = s.extend_in_scope(inner, whole)
+            let pairs: Vec<(Var, Var)> = []
+            for k in 0..supers.len() {
+                let v = s.var_at(args, supers[k])
+                let alts = s.add_alts([Alt { con: l[0].con, vars: args, rhs: s.mk_var(v) }])
+                let rhs = s.add_expr(.Case { scrut: s.mk_var(whole), binder: b, ty: s.var_type(v), alts })
+                let w = s.with_dict_unfolding(new[k], rhs)
+                binds.push(DictBind { bind: s.non_rec(w, rhs), free: s.add_to_set(fhc.exact.Map64 {}, whole) })
+                subst = s.extend_in_scope(subst, w)
+                pairs.push((s.var_at(l[0].vars, supers[k]), w))
+            }
+            subst = s.extend_id_subst(subst, binder, s.mk_var(plain))
+            for (v, w) in pairs { subst = s.extend_id_subst(subst, v, s.mk_var(w)) }
+            let (rhs, uses) = z.expr(mut s, subst, l[0].rhs)
+            let vars: Vec<Var> = [b]
+            for v in s.vars_of(args) { vars.push(v) }
+            let dumped = z.dump(mut s, vars, mut uses)
+            uses.add_binds_before(mut s, binds)
+            l[0] = Alt { con: l[0].con, vars: args, rhs: s.wrap_dict_binds(dumped, rhs) }
+            return (s.mk_var(plain), b, move uses)
+        }
+    }
+    let each: Vec<SpecUses> = []
+    for i in 0..l.len() {
+        let (inner, args) = s.subst_bndrs(around, l[i].vars)
+        let (rhs, uses) = z.expr(mut s, inner, l[i].rhs)
+        let vars: Vec<Var> = [b]
+        for v in s.vars_of(args) { vars.push(v) }
+        let dumped = z.dump(mut s, vars, mut uses)
+        l[i] = Alt { con: l[i].con, vars: args, rhs: s.wrap_dict_binds(dumped, rhs) }
+        each.push(move uses)
+    }
+    (scrut, b, z.all_uses(mut s, move each))
+}
+
+/// `clone_me`
+priv fn Specialise.clone_dict(mut z: Specialise, mut s: Store, v: Var) -> Var {
+    let unique = s.uniques.take(mut z.uniques)
+    let name = s.same_text(unique, s.var_name(v))
+    s.mk_local_id_or_co_var(name, s.var(v).mult, s.var_type(v))
+}
+
+/// The name of `mkUserLocal`: the text and the place of another one.
+priv fn Store.same_text(mut s: Store, unique: u64, name: NameId) -> NameId {
+    s.mk_internal_name(unique, OccName { space: .Var, text: s.occ_fs(name) }, s.name_span(name))
+}
+
+/// `addDictUnfolding`
+priv fn Store.with_dict_unfolding(mut s: Store, v: Var, rhs: Expr) -> Var { s.set_id_unfolding(v, s.add_unfolding(.Later { of: .Rhs { top: false, bottoming: false, e: rhs } })) }
+
+// ---- Bindings ----
+
+/// The first half of `specBind`: what is in scope after a binding, and what waits.
+priv fn Specialise.begin(mut z: Specialise, mut s: Store, top: bool, env: Subst, b: Bind) -> (Subst, SpecWaiting) {
+    let pairs = s.pairs_of(b)
+    if !b.rec {
+        let Pair { v, rhs } = pairs[0]
+        let (new, uses) = z.expr(mut s, env, rhs)
+        let (inner, w) = if top { (env, v) } else { z.clone_one(mut s, env, v) }
+        if !is_stable_unfolding(s.real_id_unfolding(w)) { w = s.with_dict_unfolding(w, new) }
+        w = s.zap_id_demand(w)
+        let body = s.extend_in_scope(s.extend_in_scope_set(inner, uses.bound), w)
+        let can_leave = s.expr_is_top_level_bindable(rhs, s.var_type(v))
+        return (body, .One { env, v: w, rhs, new, uses: move uses, can_leave })
+    }
+    let (inner, vars) = if top { (env, s.bind_vars(b)) } else { z.clone_group(mut s, env, s.bind_vars(b)) }
+    let rhss = [p.rhs for p in pairs]
+    let new: Vec<Expr> = []
+    let each: Vec<SpecUses> = []
+    for e in rhss {
+        let (out, uses) = z.expr(mut s, inner, e)
+        new.push(out)
+        each.push(move uses)
+    }
+    (inner, .Group { env: inner, vars: move vars, rhss: move rhss, new: move new, uses: z.all_uses(mut s, move each) })
+}
+
+/// `cloneBndrSM`
+priv fn Specialise.clone_one(mut z: Specialise, mut s: Store, env: Subst, v: Var) -> (Subst, Var) {
+    let (mine, rest) = s.uniques.split(z.uniques)
+    z.uniques = rest
+    let unique = s.uniques.take(mut mine)
+    s.clone_bndr(env, v, unique)
+}
+
+/// `cloneRecBndrsSM`
+priv fn Specialise.clone_group(mut z: Specialise, mut s: Store, env: Subst, vars: [Var]) -> (Subst, Vec<Var>) {
+    let (mine, rest) = s.uniques.split(z.uniques)
+    z.uniques = rest
+    let uniques: Vec<u64> = []
+    for _ in vars { uniques.push(s.uniques.take(mut mine)) }
+    s.clone_rec_id_bndrs(env, vars, uniques)
+}
+
+/// The second half of `specBind`: the bindings in the place of one, and what it uses together with all that follows it. None are left if the binding must leave
+/// for the sake of a call further out.
+priv fn Specialise.finish(mut z: Specialise, mut s: Store, move w: SpecWaiting, move body: SpecUses) -> (Vec<Bind>, SpecUses) {
+    match move w {
+        .One { env, v, rhs, new, uses, can_leave } => {
+            let all = move body
+            let (fun, more) = z.definition(mut s, env, mut all, v, rhs)
+            let (dumped, leave) = z.dump_for_bind(mut s, [fun], mut all)
+            z.then(mut s, mut all, move uses)
+            let copies = more.len()
+            more.push(Pair { v: fun, rhs: new })
+            let binds: Vec<DictBind> = []
+            if dumped.len() > 0 && copies > 0 { binds.push(s.joined_dict_bind(more, dumped)) } else {
+                for p in more { binds.push(s.dict_bind(s.non_rec(p.v, p.rhs))) }
+                binds.append_move(move dumped)
+            }
+            if leave && can_leave {
+                all.add_binds(mut s, binds)
+                return ([], move all)
+            }
+            ([d.bind for d in binds], move all)
+        }
+        .Group { env, vars, rhss, new, uses } => {
+            let all = move body
+            z.then(mut s, mut all, move uses)
+            let funs = vars.clone()
+            let copies = z.definitions(mut s, env, mut all, mut funs, rhss)
+            if copies.len() > 0 {
+                // The copies may call the functions again.
+                let more = z.definitions(mut s, env, mut all, mut funs, rhss)
+                more.append_move(move copies)
+                copies = move more
+            }
+            let (dumped, leave) = z.dump_for_bind(mut s, vars, mut all)
+            for i in 0..funs.len() { copies.push(Pair { v: funs[i], rhs: new[i] }) }
+            let one = s.joined_dict_bind(copies, dumped)
+            if leave {
+                all.add_binds(mut s, [one])
+                return ([], move all)
+            }
+            ([one.bind], move all)
+        }
+    }
+}
+
+/// `specDefns`: from the last to the first
+priv fn Specialise.definitions(mut z: Specialise, mut s: Store, env: Subst, mut uses: SpecUses, mut funs: Vec<Var>, rhss: [Expr]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let i = funs.len()
+    while i > 0 {
+        i -= 1
+        let (fun, copies) = z.definition(mut s, env, mut uses, funs[i], rhss[i])
+        funs[i] = fun
+        out.append_move(move copies)
+    }
+    move out
+}
+
+/// `specDefn`: the function with the rules for its copies, and these. `uses` are those of all that may call it.
+priv fn Specialise.definition(mut z: Specialise, mut s: Store, env: Subst, mut uses: SpecUses, fun: Var, rhs: Expr) -> (Var, Vec<Pair>) {
+    // `callsForMe`
+    let key = s.unique(fun)
+    let set = s.maps.dget(uses.calls, key)
+    if set == 0 { return (fun, []) }
+    uses.calls = s.maps.ddelete(uses.calls, key)
+    let calls = z.good_calls(mut s, set, uses.binds)
+    if calls.len() == 0 || s.id_activation(fun) is .Never { return (fun, []) }
+    let around = s.extend_in_scope_set(env, uses.bound)
+    let own: Vec<u32> = []
+    for at in s.items(s.id_info(fun).rules) { if !(s.rules[at.to_u64()] is .Builtin { .. }) { own.push(at) } }
+    let (rules, copies, more) = z.copies_for(mut s, false, around, own, calls, fun, rhs)
+    // `body_uds_without_me thenUDs spec_uds`
+    z.then(mut s, mut uses, move more)
+    (s.add_id_specialisations(fun, rules), move copies)
+}
+
+/// `filterCalls`: without those for which there is a better one, and without loops through an instance.
+priv fn Specialise.good_calls(z: Specialise, mut s: Store, set: u32, binds: [DictBind]) -> Vec<u32> {
+    let x = z.sets[set.to_u64()]
+    // `remove_dups`
+    let out: Vec<u32> = []
+    let all = z.calls_in(x.bag)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let new = all[i]
+        let at = 0u64
+        let done = false
+        while at < out.len() && !done {
+            if z.beats(mut s, out[at], new) { done = true } else if z.beats(mut s, new, out[at]) {
+                out[at] = new
+                done = true
+            } else { at += 1 }
+        }
+        if !done { out.push(new) }
+    }
+    if out.len() == 0 || !(s.id_details(x.fun) is .DFun { .. }) { return out }
+    let around = s.add_to_set(fhc.exact.Map64 {}, x.fun)
+    for d in binds { if !s.maps.disjoint(d.free, around) { around = s.add_all_to_set(around, s.bind_vars(d.bind)) } }
+    [c for c in out if s.maps.disjoint(z.calls[c.to_u64()].free, around)]
+}
+
+/// `beats_or_same`: whether a copy for the first call is one for the second, too.
+priv fn Specialise.beats(z: Specialise, mut s: Store, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let (x, y) = (z.calls[a.to_u64()].args.clone(), z.calls[b.to_u64()].args.clone())
+    if x.len() > y.len() { return false }
+    for i in 0..x.len() {
+        let same = match (x[i], y[i]) {
+            (.Type { ty: t1 }, .Type { ty: t2 }) => s.tc_match_ty(t1, t2) is .Some(_)
+            (.AnyType, .AnyType) | (.Any, .Any) | (.Dict { .. }, .Dict { .. }) => true
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+// ---- Copies ----
+
+/// What `specHeader` finds: how a call's arguments become those of a copy.
+priv struct SpecHeader {
+    /// Whether a dictionary is known
+    useful: bool
+    env: Subst
+    /// The function's own variables behind those of the call
+    leftover: Vec<Var>
+    rule_vars: Vec<Var>
+    rule_args: Vec<Expr>
+    /// What the copy binds first
+    vars: Vec<Var>
+    /// Dictionaries that the copy binds itself
+    dicts: Vec<DictBind>
+    /// What the function's variables stand for in the copy
+    args: Vec<Expr>
+}
+
+/// `specCalls`: rules and copies for these calls, the last one first. `existing` are the function's rules.
+priv fn Specialise.copies_for(mut z: Specialise, mut s: Store, imported: bool, env: Subst, existing: [u32], calls: [u32], fun: Var, rhs: Expr) -> (Vec<u32>, Vec<Pair>, SpecUses) {
+    let rules: Vec<u32> = []
+    let copies: Vec<Pair> = []
+    let all = SpecUses.none()
+    let info = s.id_info(fun)
+    let act = s.id_activation(fun)
+    let old = s.real_id_unfolding(fun)
+    let (vars, body) = s.collect_binders_pushing_co(rhs)
+    for c in calls {
+        let given = z.calls[c.to_u64()].args.clone()
+        if s.id_details(fun) is .DFun { .. } { for i in given.len()..vars.len() { given.push(if s.is_ty_var(vars[i]) { .AnyType } else { .Any }) } }
+        let h = z.header(mut s, env, vars, given)
+        if !h.useful { continue }
+        // `already_covered`
+        let known = rules.clone()
+        for at in existing { known.push(at) }
+        let phase = act.begin_phase()
+        if s.lookup_rule(InScopeEnv { in_scope: h.env.in_scope, phase: .Some(phase) }, phase, h.rule_args, known) is .Some(_) { continue }
+
+        let (new_body, uses) = z.expr(mut s, h.env, body)
+        uses.add_binds_before(mut s, h.dicts)
+        let binders = h.vars.clone()
+        for v in h.leftover { binders.push(v) }
+        let dumped = z.dump(mut s, binders, mut uses)
+        let new = s.mk_lams_of(binders, s.wrap_dict_binds(dumped, new_body))
+        let ty = s.expr_type(new)
+        let (first, given_vars) = (h.vars.clone(), h.vars.clone())
+        if s.is_unlifted_type(ty) && !s.is_join_id(fun) {
+            // Not a thunk, which couldn't be unlifted
+            let void = s.known_id(fhc.exact.builtin.VOID_PRIM_ID_KEY)
+            first = [void].to_vec()
+            first.append_move(move given_vars)
+            given_vars = first.clone()
+            new = s.add_expr(.Lam { v: s.void_arg_id(), body: new })
+            ty = s.mk_vis_fun_ty_many(s.var_type(void), ty)
+        }
+        let ids = 0u32
+        for v in first { if s.is_id(v) { ids += 1 } }
+        let values = 0u32
+        for a in h.rule_args { if !(s.expr(a) is .Type { .. }) { values += 1 } }
+        let new_info = IdInfo {}
+        new_info.arity = if info.arity + ids > values { info.arity + ids - values } else { 0 }
+        new_info.inline = if !s.is_local_id(fun) && info.occ.is_strong_loop_breaker() { s.never_inline_pragma() } else { info.inline }
+        new_info.unfolding = s.copied_unfolding(z.opts, first, h, old, values.to_i32() - ids.to_i32())
+        let details: IdDetails = match s.id_details(fun) {
+            .Join { arity, .. } => .Join { arity: arity + first.len().to_u32() - h.rule_args.len().to_u32(), marks: fhc.exact.List {}, has_marks: false }
+            .DFun { newtype_ } => .DFun { newtype_ }
+            _ => .Vanilla
+        }
+        // `newSpecIdSM`
+        let unique = s.uniques.take(mut z.uniques)
+        let name = s.var_name(fun)
+        let text: Vec<u8> = ['$', 's']
+        text.push_bytes(s.names.text_of(s.occ_fs(name).id))
+        let v = s.mk_local_id(s.mk_internal_name(unique, OccName { space: .Var, text: s.str(text) }, s.name_span(name)), s.wired.many_ty, ty)
+        v = s.set_id_info(s.set_id_details(v, details), new_info)
+
+        let herald = if imported { "SPEC/${s.shown_module(z.module_)}" } else { "SPEC" }
+        let title = s.spec_rule_name(z.module_, herald, fun, h.rule_args)
+        let call = s.mk_var_apps(s.mk_var(v), s.add_vars(first))
+        let rule = s.add_rule(s.mk_rule(z.module_, true, s.is_local_id(fun), title, act, name, s.add_vars(h.rule_vars), h.rule_args, call))
+        if s.id_details(fun) is .Join { arity, .. } { rule = s.eta_expand_to_join_point_rule(arity, rule) }
+        let newer: Vec<u32> = [rule]
+        newer.append_move(move rules)
+        rules = move newer
+        copies.push(Pair { v, rhs: new })
+        z.then(mut s, mut uses, move all)
+        all = move uses
+    }
+    copies.reverse()
+    (move rules, move copies, move all)
+}
+
+/// `mkSpecRuleName`
+priv fn Store.spec_rule_name(mut s: Store, module_: ModId, herald: str, fun: Var, args: [Expr]) -> Str {
+    let store = Store.new()
+    std.mem.swap(mut s, mut store)
+    let tc = Tc.new(move store, module_, fhc.ext.Exts {})
+    let name = tc.mk_spec_rule_name(herald, fun, args) catch { _ => Str {} }
+    std.mem.swap(mut s, mut tc.s)
+    name
+}
+
+/// `specUnfolding`: what a pragma has in store for a function is there for its copy, too. `fewer`: by how much the copy has fewer value arguments.
+priv fn Store.copied_unfolding(mut s: Store, opts: SimpleOpts, vars: [Var], h: SpecHeader, u: Unfolding, fewer: i32) -> u32 {
+    match u {
+        .DFun { binders, .. } => {
+            let (con, args) = s.dfun_parts(u)
+            let l: Vec<u32> = []
+            for i in 0..args.len {
+                let arg = Expr { id: s.words[(args.from + i).to_u64()] }
+                let e = s.simple_opt_expr(opts, s.applied_copy(h, s.mk_lams(binders, arg)))
+                l.push(s.occur_analyse_expr(e).id)
+            }
+            s.add_unfolding(.DFun { binders: s.add_vars(vars), con, args: s.add_words(l) })
+        }
+        .Core { source, top, .. } => {
+            if !source.is_stable() { return 0 }
+            let .When { arity, unsat_ok, boring_ok } = s.guidance(u) else { return 0 }
+            let template = s.unfolding_template(u)
+            let e = s.simple_opt_expr(opts, s.mk_lams_of(vars, s.applied_copy(h, template)))
+            s.add_unfolding(s.mk_core_unfolding(source, top, e, .None, .When { arity: (arity.to_i32() - fewer).to_u32(), unsat_ok, boring_ok }))
+        }
+        _ => 0
+    }
+}
+
+/// `wrap_unf_body`
+priv fn Store.applied_copy(mut s: Store, h: SpecHeader, e: Expr) -> Expr { s.wrap_dict_binds(h.dicts, s.mk_apps(e, h.args)) }
+
+/// `specHeader`
+priv fn Specialise.header(mut z: Specialise, mut s: Store, from: Subst, vars: [Var], given: [SpecArg]) -> SpecHeader {
+    let h = SpecHeader { useful: false, env: from, leftover: [], rule_vars: [], rule_args: [], vars: [], dicts: [], args: [] }
+    let n = std.num.min(vars.len(), given.len())
+    for i in 0..n {
+        let v = vars[i]
+        match given[i] {
+            .Type { ty } => {
+                // Type variables that aren't in scope become arguments of the copy.
+                let scope = s.force(h.env.in_scope)
+                let free = [w for w in s.vars_of(s.ty_co_vars_of_type_list(ty)).to_vec() if !s.in_set(scope, w)]
+                let (inner, new) = s.subst_bndrs(h.env, s.scoped_sort(s.add_vars(free)))
+                let to = s.subst_ty(inner, ty)
+                h.env = s.extend_tv_subst(inner, v, to)
+                for w in s.vars_of(new) {
+                    h.rule_vars.push(w)
+                    h.vars.push(w)
+                }
+                let e = s.add_expr(.Type { ty: to })
+                h.rule_args.push(e)
+                h.args.push(e)
+                continue
+            }
+            .AnyType => {
+                let (inner, w) = s.subst_bndr(h.env, v)
+                h.env = inner
+                h.add_same(mut s, w)
+                continue
+            }
+            .Dict { e } => {
+                let scope = s.force(h.env.in_scope)
+                if !s.is_dead_binder(v) && s.maps.within(s.expr_free_vars(e), scope) {
+                    // `newDictBndr`
+                    let unique = s.uniques.take(mut z.uniques)
+                    let ty = s.subst_ty(h.env, s.var_type(v))
+                    let w = s.mk_local_id(s.same_text(unique, s.var_name(v)), s.wired.many_ty, ty)
+                    h.env = s.extend_in_scope(h.env, w)
+                    h.useful = true
+                    h.rule_vars.push(w)
+                    h.rule_args.push(s.var_to_core_expr(w))
+                    // `bindAuxiliaryDict`
+                    if s.expr_is_trivial(e) {
+                        h.env = s.extend_subst(h.env, v, e)
+                        h.args.push(e)
+                    } else {
+                        let named = s.with_dict_unfolding(w, e)
+                        h.dicts.push(s.dict_bind(s.non_rec(named, e)))
+                        let to = s.mk_var(named)
+                        h.env = s.extend_in_scope(s.extend_subst(h.env, v, to), named)
+                        h.args.push(to)
+                    }
+                    continue
+                }
+            }
+            .Any => {}
+        }
+        let (inner, w) = s.subst_bndr(h.env, if s.is_id(v) { s.set_id_occ(v, NO_OCC) } else { v })
+        h.env = inner
+        if s.is_dead_binder(v) {
+            let filler = s.mk_lit_rubbish(s.var_type(w))
+            if filler.id != 0 {
+                // The copy doesn't get what nobody uses.
+                h.rule_vars.push(w)
+                h.rule_args.push(s.var_to_core_expr(w))
+                h.args.push(filler)
+                continue
+            }
+        }
+        h.add_same(mut s, w)
+    }
+    let rest: Vec<Var> = []
+    for i in n..vars.len() { rest.push(vars[i]) }
+    let (inner, left) = s.subst_bndrs(h.env, s.add_vars(rest))
+    h.env = inner
+    h.leftover = s.vars_of(left).to_vec()
+    h
+}
+
+/// An argument that the copy gets as it is
+priv fn SpecHeader.add_same(mut h: SpecHeader, mut s: Store, w: Var) {
+    let e = s.var_to_core_expr(w)
+    h.rule_vars.push(w)
+    h.rule_args.push(e)
+    h.vars.push(w)
+    h.args.push(e)
+}
+
+// ---- Functions of other modules ----
+
+/// `specImports`: rules for functions of other modules, and the bindings for the top level: the dictionaries that have come so far, and the copies.
+priv fn Specialise.imported_functions(mut z: Specialise, mut s: Store, env: Subst, move uses: SpecUses) -> (Vec<u32>, Vec<Bind>) {
+    let around = s.extend_in_scope_set(env, uses.bound)
+    let callers: Vec<Var> = []
+    let (_, rules, binds) = z.imports(mut s, around, mut callers, uses.binds, uses.calls)
+    if binds.len() == 0 { return (move rules, [d.bind for d in uses.binds]) }
+    let pairs: Vec<Pair> = []
+    for d in uses.binds { pairs.append_move(s.pairs_of(d.bind)) }
+    for b in binds { pairs.append_move(s.pairs_of(b)) }
+    // Rules for functions of this module belong to the functions.
+    let foreign: Vec<u32> = []
+    let local: Map<u64, Vec<u32>> = Map.new()
+    for at in rules {
+        let .Rule { fun, local: here, .. } = s.rules[at.to_u64()] else { continue }
+        if !here {
+            foreign.push(at)
+            continue
+        }
+        let all: Vec<u32> = [at]
+        all.append_move(local.get_cloned(s.name_unique(fun)) ?? [])
+        local.insert(s.name_unique(fun), move all)
+    }
+    for i in 0..pairs.len() { if local.get_cloned(s.unique(pairs[i].v)) is .Some(l) { pairs[i].v = s.add_id_specialisations(pairs[i].v, l) } }
+    (move foreign, [s.rec(pairs)])
+}
+
+/// `spec_imports`: for all functions in `calls`. `callers` are those whose copies made them.
+priv fn Specialise.imports(mut z: Specialise, mut s: Store, from: Subst, mut callers: Vec<Var>, dicts: [DictBind], calls: fhc.exact.DMap) -> (Subst, Vec<u32>, Vec<Bind>) {
+    let env = from
+    let rules: Vec<u32> = []
+    let binds: Vec<Bind> = []
+    for (_, set) in s.maps.dentries(calls) {
+        let (inner, more, copies) = z.import(mut s, env, mut callers, dicts, set)
+        env = inner
+        rules.append_move(move more)
+        binds.append_move(move copies)
+    }
+    (env, move rules, move binds)
+}
+
+/// `spec_import`
+priv fn Specialise.import(mut z: Specialise, mut s: Store, env: Subst, mut callers: Vec<Var>, dicts: [DictBind], set: u32) -> (Subst, Vec<u32>, Vec<Bind>) {
+    let fun = z.sets[set.to_u64()].fun
+    let nothing: (Subst, Vec<u32>, Vec<Bind>) = (env, [], [])
+    if callers.any(|v| s.same_var(v, fun)) { return nothing }
+    let calls = z.good_calls(mut s, set, dicts)
+    if calls.len() == 0 { return nothing }
+    // `canSpecImport`
+    if s.id_details(fun) is .DataConWrap { .. } || !s.id_inline_pragma(fun).is_any_inline() || s.id_activation(fun) is .Never { return nothing }
+    let u = s.real_id_unfolding(fun)
+    if !(u is .Core { .. }) { return nothing }
+    let rhs = s.unfolding_template(u)
+    z.uniques = s.uniques.supply('s')
+    let known = z.rules_of(mut s, fun)
+    let (rules, copies, uses) = z.copies_for(mut s, true, env, known, calls, fun, rhs)
+    let inner = env
+    for p in copies { inner = s.extend_in_scope(inner, p.v) }
+    let k = rules.len()
+    while k > 0 {
+        k -= 1
+        z.add_rule(s, rules[k])
+    }
+    inner = s.extend_in_scope_set(inner, uses.bound)
+    callers.push(fun)
+    let all = dicts.to_vec()
+    for d in uses.binds { all.push(d) }
+    let (out, more, inner_binds) = z.imports(mut s, inner, mut callers, all, uses.calls)
+    callers.truncate(callers.len() - 1)
+    more.append_move(move rules)
+    let binds = [d.bind for d in uses.binds]
+    binds.append_move(move inner_binds)
+    for p in copies { binds.push(s.non_rec(p.v, p.rhs)) }
+    (out, move more, move binds)
+}
