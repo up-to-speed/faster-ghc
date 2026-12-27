@@ -363,9 +363,9 @@ stop -KILL "$server"
 echo "-- another comment" >>$internal
 check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" build all
 echo "-- one more comment" >>$internal
-check "GHC works without a server" 0 "Compiling .*Data.Shape.Internal" env FHC_SERVER=off "$fhc" build all
+check "GHC works without a server" 0 "Compiling .*Data.Shape.Internal" env FHC_SERVER=off "$fhc" build shapes
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
-check "GHC reports a type error without a server" 1 "error: \[GHC-83865\]" env FHC_SERVER=off "$fhc" build all
+check "GHC reports a type error without a server" 1 "error: \[GHC-83865\]" env FHC_SERVER=off "$fhc" build shapes
 undo
 echo "-- the last comment" >>$internal
 both() { "$fhc" build all & "$fhc" build all; local first=$?; wait $! && return $first; }
@@ -506,6 +506,34 @@ printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot 
 sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
 # GHC names its copy of the text that the module's own preprocessor made.
 check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error: \[GHC-39999\]" "$fhc" build all
+
+if [ "$FHC_COMPILER" = ghc ]; then
+# fhc's helpers don't compile with every GHC there will be. Then cabal and GHC do what fhc can't do without them: build missing packages, read
+# package descriptions, and go from one package's folder to the next for splices that read files.
+mkdir -p "$tmp/unknown/project/"{first,second} "$tmp/unknown/lone-1.0"; cp -R "${FHC_HOME:-$(dirname "$fhc")/..}/helper" "$tmp/unknown/helper"; cd "$tmp/unknown" || exit 1
+for h in Server Compile Describe; do echo 'newer = 1 + "x"' >>helper/$h.hs; done
+unknown() { env FHC_HOME="$tmp/unknown" "$fhc" "$@"; }
+printf 'BSD\n' >lone-1.0/LICENSE; printf 'module Lone where\nlone :: Int\nlone = 3\n' >lone-1.0/Lone.hs
+printf 'cabal-version: 2.4\nname: lone\nversion: 1.0\nlicense: BSD-3-Clause\nlicense-file: LICENSE\nlibrary\n  exposed-modules: Lone\n  build-depends: base\n  default-language: Haskell2010\n' >lone-1.0/lone.cabal
+pack lone-1.0; cd project || exit 1
+printf 'packages: first, second, ../lone-1.0.tar.gz\n' >cabal.project
+printf 'cabal-version: 2.4\nname: first\nversion: 1\nlibrary\n  exposed-modules: First\n  build-depends: base, template-haskell\n  default-language: Haskell2010\n' >first/first.cabal
+printf 'cabal-version: 2.4\nname: second\nversion: 1\nexecutable second\n  main-is: Second.hs\n  build-depends: base, template-haskell, first, lone\n  default-language: Haskell2010\n' >second/second.cabal
+named() { printf '{-# LANGUAGE TemplateHaskell #-}\nmodule %s where\nimport Language.Haskell.TH\nimport Language.Haskell.TH.Syntax\n%s\nname :: String\nname = $(addDependentFile "name.txt" >> runIO (readFile "name.txt") >>= stringE . head . lines)\n' "$@"; }
+named First '' >first/First.hs; echo one >first/name.txt
+named Main 'import qualified First
+import Lone
+main :: IO ()
+main = print (First.name, name, lone)' >second/Second.hs; echo two >second/name.txt
+check "GHC compiles a package without fhc's helpers" 0 "Compiling First" unknown build first
+check "then there is nothing to do" 0 "^Up to date$" unknown build first
+unknown build all >log 2>&1; code=$?
+check "cabal builds missing packages if fhc's program for them doesn't compile" 0 "^Building 1 packages .* with cabal: lone-1.0$" cat log
+check "cabal compiles what reads files in several folders" 0 "^fhc: leaving this to cabal: splices of several packages read files" cat log
+check "and gets it right" 0 "exit 0 ..one.,.two.,3.$" echo "exit $code $(dist-newstyle/build/*/*/second-1/x/second/build/second/second)"
+rm dist-newstyle/fhc/plan.json
+check "cabal builds everything if fhc can't read the package descriptions" 0 "leaving this to cabal: fhc's program that reads package descriptions" env FHC_PLANNER=cabal FHC_HOME="$tmp/unknown" "$fhc" build all
+fi
 cd "$tmp/project" || exit 1
 
 # A build must not take the whole machine. Here it gets 1 GB: one module has a splice that never stops, and one has more white space
