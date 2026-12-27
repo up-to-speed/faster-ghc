@@ -1,0 +1,169 @@
+/// Unrolls a recursive function once where it looks at a variable from outside of itself. In
+///
+///     f = \t -> case v of V a b -> a : f t
+///
+/// the call of `f` gets a copy of the whole function around it. There `v` has been looked at already, and the simplifier removes the second `case`.
+///
+/// Ported from GHC.Core.Opt.LiberateCase.
+namespace fhc.exact.core
+
+/// `liberateCase`. `threshold`: how big a function may be (`-fliberate-case-threshold`).
+pub fn Store.liberate_case(mut s: Store, threshold: Option<u32>, binds: [Bind]) -> Vec<Bind> {
+    let z = Liberate { threshold, copies: [], scruts: [ScrutedVar { bound: 0, at: 0, rest: 0 }], depth: 0 }
+    let env = LiberateEnv {}
+    let out: Vec<Bind> = []
+    for b in binds {
+        let (inner, new) = z.bind(mut s, env, b)
+        env = inner
+        out.push(new)
+    }
+    move out
+}
+
+/// `LibCaseEnv`
+@derive(Copy)
+priv struct LiberateEnv {
+    /// `lc_lvl`: how many recursive functions are around
+    level: u32 = 0
+    /// `lc_lvl_env`: at which level a variable is bound, plus one
+    levels: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `lc_rec_env`: the group of each recursive function around, as an index into `Liberate.copies` plus one
+    recs: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `lc_scruts`: the variables that were looked at, the last first: an index into `Liberate.scruts`, or 0
+    scruts: u32 = 0
+}
+
+/// A variable bound at the level `bound` that was looked at when the level was `at`.
+@derive(Copy)
+priv struct ScrutedVar { bound: u32, at: u32, rest: u32 }
+
+priv struct Liberate { threshold: Option<u32>, copies: Vec<Bind>, scruts: Vec<ScrutedVar>, depth: u32 }
+
+/// `libCaseBind`
+priv fn Liberate.bind(mut z: Liberate, mut s: Store, env: LiberateEnv, b: Bind) -> (LiberateEnv, Bind) {
+    let pairs = s.pairs_of(b)
+    let inner = s.add_liberate_vars(env, s.bind_vars(b), env.level)
+    if !b.rec { return (inner, s.non_rec(pairs[0].v, z.expr(mut s, env, pairs[0].rhs))) }
+    let around = env
+    // `ok_pair`
+    if !pairs.any(|p| s.id_info(p.v).arity == 0 || s.is_dead_end_id(p.v)) {
+        let copies: Vec<Pair> = []
+        for p in pairs { copies.push(Pair { v: s.localise_id(p.v), rhs: z.expr(mut s, inner, p.rhs) }) }
+        let copy = s.rec(copies)
+        if z.is_small(mut s, copy) {
+            // `addRecBinds`
+            z.copies.push(copy)
+            around = s.add_liberate_vars(env, s.bind_vars(copy), env.level)
+            around.level = env.level + 1
+            for p in copies { around.recs = s.maps.insert(around.recs, s.unique(p.v), z.copies.len().to_u32()) }
+        }
+    }
+    for i in 0..pairs.len() { pairs[i].rhs = z.expr(mut s, around, pairs[i].rhs) }
+    (inner, s.rec(pairs))
+}
+
+/// `small_enough`
+priv fn Liberate.is_small(z: Liberate, mut s: Store, copy: Bind) -> bool {
+    let .Some(most) = z.threshold else { return true }
+    let unit = s.mk_core_tup([])
+    let whole = s.mk_let(copy, unit)
+    s.could_be_small_enough(most, whole)
+}
+
+/// `addBinders`
+priv fn Store.add_liberate_vars(mut s: Store, env: LiberateEnv, vars: [Var], level: u32) -> LiberateEnv {
+    let out = env
+    for v in vars { out.levels = s.maps.insert(out.levels, s.unique(v), level + 1) }
+    out
+}
+
+/// `lookupLevel`
+priv fn Store.liberate_level(s: Store, env: LiberateEnv, v: Var) -> u32 {
+    let at = s.maps.get(env.levels, s.unique(v))
+    if at == 0 { 0 } else { at - 1 }
+}
+
+/// `libCase`
+priv fn Liberate.expr(mut z: Liberate, mut s: Store, env: LiberateEnv, e: Expr) -> Expr {
+    if z.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    z.depth += 1
+    let out = z.node(mut s, env, e)
+    z.depth -= 1
+    out
+}
+
+priv fn Liberate.node(mut z: Liberate, mut s: Store, env: LiberateEnv, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Lit { .. } | .Type { .. } | .Coercion { .. } | .Missing => e
+        .Var { v } => z.around_call(mut s, env, v, e)
+        .App { fun, arg } => {
+            // `libCaseApp`: the copy goes around the whole call.
+            let (head, args) = s.collect_args(e)
+            if s.expr(head) is .Var { v } {
+                for i in 0..args.len() { args[i] = z.expr(mut s, env, args[i]) }
+                let call = s.mk_apps(head, args)
+                return z.around_call(mut s, env, v, call)
+            }
+            let f = z.expr(mut s, env, fun)
+            let a = z.expr(mut s, env, arg)
+            s.add_expr(.App { fun: f, arg: a })
+        }
+        .Tick { tick, e: inner } => {
+            let new = z.expr(mut s, env, inner)
+            s.add_expr(.Tick { tick, e: new })
+        }
+        .Cast { e: inner, co } => {
+            let new = z.expr(mut s, env, inner)
+            s.add_expr(.Cast { e: new, co })
+        }
+        .Lam { v, body } => {
+            let inside = s.add_liberate_vars(env, [v], env.level)
+            let new = z.expr(mut s, inside, body)
+            s.add_expr(.Lam { v, body: new })
+        }
+        .Let { bind, body } => {
+            let (inside, b) = z.bind(mut s, env, bind)
+            let new = z.expr(mut s, inside, body)
+            s.add_expr(.Let { bind: b, body: new })
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new = z.expr(mut s, env, scrut)
+            // `mk_alt_env`
+            let at = scrut
+            while s.expr(at) is .Cast { e: inner, .. } { at = inner }
+            let seen = if s.expr(at) is .Var { v } { z.add_scruted(s, env, v) } else { env }
+            let around = s.add_liberate_vars(seen, [binder], env.level)
+            let l = s.alts_of(alts)
+            for i in 0..l.len() {
+                let inside = s.add_liberate_vars(around, s.vars_of(l[i].vars).to_vec(), env.level)
+                l[i].rhs = z.expr(mut s, inside, l[i].rhs)
+            }
+            s.add_expr(.Case { scrut: new, binder, ty, alts: s.add_alts(l) })
+        }
+    }
+}
+
+/// `addScrutedVar`
+priv fn Liberate.add_scruted(mut z: Liberate, s: Store, env: LiberateEnv, v: Var) -> LiberateEnv {
+    let bound = s.liberate_level(env, v)
+    if bound >= env.level { return env }
+    z.scruts.push(ScrutedVar { bound, at: env.level, rest: env.scruts })
+    LiberateEnv { scruts: (z.scruts.len() - 1).to_u32(), ..env }
+}
+
+/// The last step of `libCaseApp`: `call`, a call of `v`, with a copy of the function around it if something from outside was looked at on the way (`freeScruts`).
+priv fn Liberate.around_call(z: Liberate, mut s: Store, env: LiberateEnv, v: Var, call: Expr) -> Expr {
+    let copy = s.maps.get(env.recs, s.unique(v))
+    if copy == 0 { return call }
+    let level = s.liberate_level(env, v)
+    let at = env.scruts
+    while at != 0 {
+        let x = z.scruts[at.to_u64()]
+        if x.bound <= level && x.at > level { return s.mk_let(z.copies[copy.to_u64() - 1], call) }
+        at = x.rest
+    }
+    call
+}
