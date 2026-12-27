@@ -105,7 +105,8 @@ fhc puts links to its own in their places.
 - **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
   the same; `cabal check` stays what it was.)
 - **A process stays behind** after a build, so the next one can start where it left off. It belongs to
-  the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB.
+  the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB, and up to
+  2 GB in a big project after many edits of a module that all others need; then a new one takes its place.
   GHC, if the project needed it, takes 0.6 to 4 GB while it works and half of that afterwards. At most
   three GHC processes run at once. `FHC_SERVER=off` does without them.
 - **A build has a limit on memory**: half of what the machine has, and at most 16 GB. A splice that allocates
@@ -118,11 +119,12 @@ and how long each step takes.
 ## Which compiler compiles your project
 
 **fhc's own compiler compiles nearly everything, and nobody can tell its files from GHC's.** It is a port of GHC 9.8.4 without optimization: the same object and
-interface files, the same warnings, and the same words for most type errors. What it can't do, GHC does:
+interface files, the same warnings, and the same words for most errors. What it can't do, GHC does:
 
 - **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
   such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the few warnings that fhc can't word.
-- **Modules with errors that fhc has no words for**, such as parse errors. GHC then decides whether the error is real, and you read its message.
+- **Modules with errors that fhc has no words for**, such as a wrong `instance` or `deriving` clause. GHC then decides whether the error is real, and you read its message. fhc words
+  parse errors, missing modules, names that aren't in scope and most type errors itself, as GHC does.
 - **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for optimization, profiling, a preprocessor (`-F`) or a plugin, or if GHC
   has to compile a module whose splices run code of another library of the project. fhc says so: `GHC compiles this project: …`
 

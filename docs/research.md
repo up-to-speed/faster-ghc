@@ -84,6 +84,7 @@ What needed care:
 - **Projects on other GHC versions:** fhc's compilers read the files of GHC 9.8.4 only. For others it drives GHC, which builds our second project in 4 s instead
   of the 59 s that cabal and GHC take without optimization.
 - **Modules that switch optimization on for themselves**, 8 in GHC's own compiler. GHC compiles those.
-- **The last messages:** some errors, such as parse errors, and a few rare warnings have no words in fhc yet ([messages.md](messages.md)). A module with one of these goes to GHC,
+- **The last messages:** some errors, such as a wrong `instance` or `deriving` clause, and a few rare warnings have no words in fhc yet ([messages.md](messages.md)). A module with one of these goes to GHC,
   which takes 0.2 to 1.4 s.
-- **The time that tests run.** Unoptimized code is as slow as GHC's own: Cubix's unit tests take 13 to 18 s.
+- **The time that tests run.** Unoptimized code is as slow as GHC's own: Cubix's unit tests take 21 s. There the cure was in the tests, not in the compiler: 27 lines bring them to 2.5 s
+  ([cubix.md](cubix.md)).
