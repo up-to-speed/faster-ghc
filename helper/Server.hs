@@ -80,7 +80,6 @@ import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.Backend (DefunctionalizedPostHscPipeline (..), backendPostHscPipeline)
 import GHC.Driver.Monad (modifySession, reflectGhc, reifyGhc)
 import GHC.Data.FastString (mkFastString, mkFastStringByteString, unpackFS)
-import GHC.Data.Stream (Stream)
 import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Stream as Stream
 import GHC.Driver.Hooks
@@ -105,25 +104,53 @@ import GHC.Tc.Gen.Splice (defaultRunMeta)
 import GHC.Tc.Types (FrontendResult (..), TcGblEnv (..))
 import GHC.Tc.Utils.Monad (initIfaceCheck, updTopEnv)
 import GHC.Types.Name (nameModule_maybe)
-import GHC.Types.Unique.Supply (mkSplitUniqSupply)
 import GHC.Types.Var (varName)
 import GHC.Platform (platformHsSOName)
 import GHC.Unit (GenWithIsBoot (..), UnitId, moduleUnitId, stringToUnit, unitIdString, unitString)
 import GHC.Unit.Env
 import GHC.Unit.Finder (initFinderCache)
 import GHC.Unit.Finder.Types (FinderCache (..))
-import GHC.Unit.Home.ModInfo (HomeModInfo (..), HomeModLinkable, emptyHomeModInfoLinkable, emptyHomePackageTable, homeModInfoByteCode, homeModInfoObject, lookupHpt)
+#if __GLASGOW_HASKELL__ >= 912
+import GHC.StgToCmm.CgUtils (CgStream)
+import GHC.Types.ForeignStubs (ForeignStubs (NoStubs))
+import GHC.Types.Unique.DSM (initDUniqSupply, runUDSMT)
+#else
+import GHC.Data.Stream (Stream)
+import GHC.Types.Unique.Supply (mkSplitUniqSupply)
+#endif
+import GHC.Unit.Home.ModInfo (HomeModInfo (..), HomeModLinkable, emptyHomeModInfoLinkable, homeModInfoByteCode, homeModInfoObject)
+#if __GLASGOW_HASKELL__ >= 914
+import GHC.Unit.Home.Graph (UnitEnvGraph (..), unitEnv_keys, unitEnv_lookup, unitEnv_lookup_maybe, unitEnv_new)
+import GHC.Unit.Home.PackageTable (emptyHomePackageTable, lookupHpt)
+#else
+import GHC.Unit.Home.ModInfo (emptyHomePackageTable, lookupHpt)
+#endif
 import GHC.Unit.Info (collectLibraryDirs, unitHsLibs)
 import GHC.Unit.Module.Deps (Usage (..))
+#if __GLASGOW_HASKELL__ >= 914
+import GHC.Types.Unique.Set (emptyUniqSet)
+import GHC.Unit.Module.ModIface (IfaceSelfRecomp (..), mi_usages, set_mi_self_recomp)
+#elif __GLASGOW_HASKELL__ >= 912
+import GHC.Unit.Module.ModIface (set_mi_usages)
+#endif
 import GHC.Unit.External (eps_PIT, eucEPS)
 import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvKeys)
+#if __GLASGOW_HASKELL__ >= 914
+import GHC.Unit.Module.Graph (ModuleGraphNode (..), ModuleNodeInfo (..), NodeKey (..), mgModSummaries', mgReachable)
+#else
 import GHC.Unit.Module.Graph (ModuleGraphNode (..), NodeKey (..), mgModSummaries', mgTransDeps)
+#endif
 import GHC.Unit.Module.ModGuts (CgGuts (..))
 import GHC.Unit.Module.ModSummary (isBootSummary, msHsFilePath, ms_unitid)
 import GHC.Unit.Module.Status (HscBackendAction (..))
 import qualified GHC.Unit.State as State
 import GHC.Fingerprint (Fingerprint, fingerprint0, getFileHash)
 import GHC.Settings (ToolSettings (..))
+#if __GLASGOW_HASKELL__ >= 908
+import GHC.Iface.Load (WhereFrom (..))
+#else
+import GHC.Tc.Types (WhereFrom (..))
+#endif
 import GHC.Iface.Recomp (CompileReason (..), RecompileRequired (..))
 import GHC.Types.SourceError
 import GHC.Types.SrcLoc
@@ -133,7 +160,6 @@ import GHC.Utils.Logger
 import GHC.Utils.Outputable
 import GHC.Utils.TmpFs (TempFileLifetime (..), cleanCurrentModuleTempFiles, forkTmpFsFrom, newTempName)
 
-import Compat (WhereFrom (..))
 
 -- ---------------------------------------------------------------------------------------------
 -- Sockets, by hand: GHC's own packages have no socket library.
@@ -332,30 +358,42 @@ openUnits jobs units = do
     pure (flags' {ldInputs = map (FileOption "") objs ++ ldInputs flags'}, map fst hs)
   hsc_env <- getSession
   let logger = hsc_logger hsc_env
-      flagsOf = map fst parsed
-      graph0 = unitEnv_new (Map.fromList [(homeUnitId_ f, mkHomeUnitEnv f emptyHomePackageTable Nothing) | f <- flagsOf])
-      home = unitEnv_keys graph0
+      home = Set.fromList (map (homeUnitId_ . fst) parsed)
   -- fhc gives every unit the same package databases, so read them once.
+#if __GLASGOW_HASKELL__ < 914
   databases <- liftIO (newIORef Nothing)
-  graph <- forM graph0 $ \hue -> do
-    let flags = homeUnitEnv_dflags hue
+#endif
+  units' <- forM (map fst parsed) $ \flags -> do
+#if __GLASGOW_HASKELL__ >= 914
+    (state, homeUnit, constants) <- liftIO $ State.initUnits logger flags (hscUIC hsc_env) home
+    nothing <- liftIO emptyHomePackageTable
+#else
     known <- liftIO (readIORef databases)
     (dbs, state, homeUnit, constants) <- liftIO $ State.initUnits logger flags known home
     liftIO (writeIORef databases (Just dbs))
+    let nothing = emptyHomePackageTable
+#endif
     updated <- liftIO (updatePlatformConstants flags constants)
-    pure HomeUnitEnv
+    pure (homeUnitId_ flags, HomeUnitEnv
       { homeUnitEnv_units = state
+#if __GLASGOW_HASKELL__ < 914
       , homeUnitEnv_unit_dbs = Just dbs
+#endif
       , homeUnitEnv_dflags = updated
-      , homeUnitEnv_hpt = emptyHomePackageTable
+      , homeUnitEnv_hpt = nothing
       , homeUnitEnv_home_unit = Just homeUnit
-      }
+      })
+  let graph = unitEnv_new (Map.fromList units')
   let active = case unitEnv_keys graph of
         us | u : _ <- Set.toList us -> u
            | otherwise -> homeUnitId_ initial
       flags = homeUnitEnv_dflags (unitEnv_lookup active graph)
   env <- liftIO $ initUnitEnv active graph (ghcNameVersion flags) (targetPlatform flags)
+#if __GLASGOW_HASKELL__ >= 914
+  setSession hsc_env {hsc_unit_env = env {ue_uic = hscUIC hsc_env}}
+#else
   setSession hsc_env {hsc_unit_env = env}
+#endif
   targets <- forM parsed $ \(f, srcs) -> do
     ts <- forM srcs $ \src -> guessTarget src (Just (homeUnitId_ f)) Nothing
     pure (homeUnitId_ f, ts)
@@ -390,7 +428,7 @@ withoutCode env = do
 withFlags :: (DynFlags -> DynFlags) -> HscEnv -> HscEnv
 withFlags f env = env
   { hsc_dflags = f (hsc_dflags env)
-  , hsc_unit_env = unitEnv {ue_home_unit_graph = unitEnv_map unit (ue_home_unit_graph unitEnv)}
+  , hsc_unit_env = unitEnv {ue_home_unit_graph = fmap unit (ue_home_unit_graph unitEnv)}
   }
   where
     unitEnv = hsc_unit_env env
@@ -410,7 +448,7 @@ data Side = Side
   }
 
 newSide :: IORef (Map.Map FilePath FilePath) -> Work -> HscEnv -> IO Side
-newSide names work env = Side <$> newIORef env <*> newCache <*> newIORef Map.empty <*> pure names <*> newIORef Map.empty <*> pure work
+newSide names work env = Side <$> newIORef (withOurHashes work env) <*> newCache <*> newIORef Map.empty <*> pure names <*> newIORef Map.empty <*> pure work
 
 -- | How to carry out one request.
 data How = How
@@ -426,11 +464,16 @@ request memory root how targets wanted = do
   started <- liftIO getCurrentTime
   current <- liftIO (currentTexts memory)
   when (splices how) $ () <$ liftIO (forkIO (openLibraries before))
-  setSession (if force how then forcing gopt_set before else before {hsc_mod_graph = remembered current (hsc_mod_graph before)})
+  setSession (if force how then forcing gopt_set before else setModuleGraph (remembered current (hsc_mod_graph before)) before)
   setTargets (concat chosen)
   r <- tryGhc $ do
     -- `depanalE` also checks that the units have the modules they list, which some modules can't tell.
-    (errs, graph) <- if any (':' `elem`) wanted then depanalPartial [] False else hidingOnly wanted (depanalE [] False)
+#if __GLASGOW_HASKELL__ >= 914
+    let look how' = how' mkUnknownDiagnostic Nothing [] False
+#else
+    let look how' = how' [] False
+#endif
+    (errs, graph) <- if any (':' `elem`) wanted then look depanalPartial else hidingOnly wanted (look depanalE)
     if not (isEmptyMessages errs)
       then throwErrors (fmap GhcDriverMessage errs)
       else do
@@ -438,10 +481,10 @@ request memory root how targets wanted = do
         located <- liftIO (relativeLocations memory graph)
         env <- getSession
         liftIO (startWriting (work memory) graph)
-        liftIO (recallHashes memory (fcFileCache (hsc_FC env)))
+        liftIO (recallHashes memory (hashesIn (work memory) env))
         ok <- loadModules located
         liftIO (objectsWritten (work memory) (const True))
-        liftIO (keepHashes memory (fcFileCache (hsc_FC env)))
+        liftIO (keepHashes memory (hashesIn (work memory) env))
         when (succeeded ok) $ getSession >>= \e -> liftIO (whatWasRead (tell how) e graph)
         pure (succeeded ok)
   liftIO (stopWriting (work memory))
@@ -462,13 +505,13 @@ request memory root how targets wanted = do
       pure False
   where
     -- GHC keeps the flags it saw a module with, so make it look again.
-    forcing change env = (withFlags (`change` Opt_ForceRecomp) env) {hsc_mod_graph = emptyMG}
+    forcing change env = setModuleGraph emptyMG (withFlags (`change` Opt_ForceRecomp) env)
     -- Drop modules whose text isn't simply their file, if what it is made from may differ now:
     -- GHC would reuse the old text. A preprocessor such as hspec-discover can always differ.
     remembered current graph = mkModuleGraph (filter (same current) (mgModSummaries' graph))
-    same current = \case
-      ModuleNode _ ms -> isOwnText ms || ms_hspp_file ms `Set.member` current && not (gopt Opt_Pp (ms_hspp_opts ms))
-      _ -> True
+    same current node = case summaryOf node of
+      Just ms -> isOwnText ms || ms_hspp_file ms `Set.member` current && not (gopt Opt_Pp (ms_hspp_opts ms))
+      Nothing -> True
     loadModules = load' (Just (modules memory)) LoadAllTargets
 #if __GLASGOW_HASKELL__ >= 908
       mkUnknownDiagnostic
@@ -493,9 +536,14 @@ hidingOnly wanted act = do
   graph <- ue_home_unit_graph . hsc_unit_env <$> getSession
   let set g = modifySession (\e -> e {hsc_unit_env = (hsc_unit_env e) {ue_home_unit_graph = g}})
       open u | unitIdString (homeUnitId_ flags) `elem` wanted = u
-             | otherwise = u {homeUnitEnv_dflags = flags {hiddenModules = Set.empty}}
+             | otherwise = u {homeUnitEnv_dflags = flags {hiddenModules = none}}
         where flags = homeUnitEnv_dflags u
-  set (unitEnv_map open graph)
+#if __GLASGOW_HASKELL__ >= 914
+      none = emptyUniqSet
+#else
+      none = Set.empty
+#endif
+  set (fmap open graph)
   act `MC.finally` set graph
 
 -- | Reads the interfaces of packages that the last process needed, many side by side. GHC reads one when a name leads to it, and then the module
@@ -521,7 +569,7 @@ noteRead env list = do
 -- | Opens the packages' libraries, the topmost first: each brings all it needs. GHC does it for the first
 -- splice, one by one from the bottom, which takes longer, and every thread waits for it.
 openLibraries :: HscEnv -> IO ()
-openLibraries env = forM_ (reverse (unitEnv_elts (hsc_HUG env))) $ \(_, home) -> do
+openLibraries env = forM_ (reverse (Map.elems (unitEnv_graph (hsc_HUG env)))) $ \home -> do
   let state = homeUnitEnv_units home
       flags = homeUnitEnv_dflags home
       names u = map (platformHsSOName (targetPlatform flags)) (unitHsLibs (ghcNameVersion flags) (ways flags) u)
@@ -547,6 +595,8 @@ data Work = Work
     -- ^ For code generation. A module's own logger doesn't last that long.
   , dropping :: MVar ()
     -- ^ Held by 'dropOldCode'.
+  , fileHashes :: IORef (Map.Map FilePath Fingerprint)
+    -- ^ See 'withOurHashes'.
   }
 
 -- | An object file being written: its module, the thread at work, and how it ended.
@@ -560,7 +610,7 @@ newWork :: Map.Map UnitId FilePath -> Ghc Work
 newWork dirs = do
   logger <- liftIO . makeThreadSafe =<< getLogger
   here <- liftIO getCurrentDirectory
-  liftIO $ Work <$> newIORef [] <*> newIORef True <*> newIORef [] <*> pure dirs <*> newTVarIO (Current here 0 False) <*> pure logger <*> newMVar ()
+  liftIO $ Work <$> newIORef [] <*> newIORef True <*> newIORef [] <*> pure dirs <*> newTVarIO (Current here 0 False) <*> pure logger <*> newMVar () <*> newIORef Map.empty
 
 -- | Two differences from what GHC does by itself. Importers don't wait for a module's object file: they
 -- need only its interface, which without optimization doesn't depend on the code. And Template
@@ -621,11 +671,25 @@ hooks work = emptyHooks
       NcgPostHscPipeline -> True
       _ -> False
 
+-- | What a module depends on, as its interface has it.
+usagesOf :: ModIface -> [Usage]
+#if __GLASGOW_HASKELL__ >= 914
+usagesOf = concat . mi_usages
+#else
+usagesOf = mi_usages
+#endif
+
 -- | An interface that doesn't say which modules and libraries of packages the module depends on. A package's id stands for all that is in it,
 -- and GHC notices when a module's imports come from another one. A new process would otherwise read hundreds of interfaces and compute the
 -- hashes of a hundred libraries to find out that they are the same as before.
 withoutPackages :: ModIface_ stage -> ModIface_ stage
+#if __GLASGOW_HASKELL__ >= 914
+withoutPackages interface = set_mi_self_recomp (fmap (\r -> r {mi_sr_usages = filter (not . ofPackage) (mi_sr_usages r)}) (mi_self_recomp_info interface)) interface
+#elif __GLASGOW_HASKELL__ >= 912
+withoutPackages interface = set_mi_usages (filter (not . ofPackage) (mi_usages interface)) interface
+#else
 withoutPackages interface = interface {mi_usages = filter (not . ofPackage) (mi_usages interface)}
+#endif
   where
     ofPackage = \case
       UsagePackageModule {} -> True
@@ -644,7 +708,11 @@ pathOf = usg_file_path
 -- @runHscBackendPhase@ and @hscGenBackendPipeline@ do the same things one after another.
 writeObject :: Work -> PipeEnv -> HscEnv -> ModLocation -> HscBackendAction -> IO ([FilePath], ModIface, HomeModLinkable, FilePath)
 writeObject work pipe env place made = do
+#if __GLASGOW_HASKELL__ >= 912
+  interface <- mkFullIface env (hscs_partial_iface made) Nothing Nothing NoStubs []
+#else
   interface <- mkFullIface env (hscs_partial_iface made) Nothing Nothing
+#endif
   hscMaybeWriteIface (hsc_logger env) (hsc_dflags env) False interface (hscs_old_iface_hash made) (hscs_mod_location made)
   -- GHC deletes a module's temporary files when it is done with it, so keep a list of our own.
   files <- forkTmpFsFrom (hsc_tmpfs env)
@@ -668,8 +736,12 @@ writeObject work pipe env place made = do
   -- A module whose splices ran this code is compiled again if the object file's hash has changed. So whoever wants to know the hash waits for the new
   -- file: GHC would take that of the old one, which is still there.
   let hash = unsafePerformIO (readMVar ended >>= either (const (pure fingerprint0)) (const (getFileHash (ml_obj_file place))))
-  atomicModifyIORef' (fcFileCache (hsc_FC env)) (\known -> (Lazy.insert (ml_obj_file place) hash known, ()))
+  atomicModifyIORef' (hashesIn work env) (\known -> (Lazy.insert (ml_obj_file place) hash known, ()))
   pure ([], interface, emptyHomeModInfoLinkable, ml_obj_file place)
+
+#if __GLASGOW_HASKELL__ < 912
+type CgStream = Stream IO
+#endif
 
 -- | A piece of a module's assembly: its file, and the thread that writes it.
 data Part = Part {file :: FilePath, worker :: ThreadId, done :: MVar (Either SomeException ())}
@@ -677,30 +749,43 @@ data Part = Part {file :: FilePath, worker :: ThreadId, done :: MVar (Either Som
 -- | Turns the functions of a module into assembly, many side by side: that is half of the work of
 -- generating code, and no function's text depends on another's. What GHC gets to see is the end of
 -- the module, or all of a small one.
-translate :: HscEnv -> ModLocation -> IORef [Part] -> DynFlags -> Maybe Module -> Stream IO CmmGroupSRTs a -> IO (Stream IO RawCmmGroup a)
+translate :: HscEnv -> ModLocation -> IORef [Part] -> DynFlags -> Maybe Module -> CgStream CmmGroupSRTs a -> IO (CgStream RawCmmGroup a)
 translate env place parts flags home groups = do
   raw <- cmmToRawCmm logger (targetProfile flags) groups
   waiting <- newIORef (0, [])
-  end <- Stream.consume raw id $ mapM_ $ \piece -> do
-    (n, before) <- readIORef waiting
-    let now = n + size piece
-    if now < 200 then writeIORef waiting (now, piece : before) else do
-      writeIORef waiting (0, [])
-      start (reverse (piece : before))
-  (_, rest) <- readIORef waiting
-  pure (Stream.yield (reverse rest) >> pure end)
+  pure $ do
+    end <- Stream.consume raw step $ mapM_ $ \piece -> liftIO $ do
+      (n, before) <- readIORef waiting
+      let now = n + size piece
+      if now < 200 then writeIORef waiting (now, piece : before) else do
+        writeIORef waiting (0, [])
+        start (reverse (piece : before))
+    (_, rest) <- liftIO (readIORef waiting)
+    Stream.yield (reverse rest)
+    pure end
   where
     logger = hsc_logger env
+#if __GLASGOW_HASKELL__ >= 912
+    step = Stream.liftEff
+#else
+    step = liftIO
+#endif
     size = \case
       CmmProc _ _ _ graph -> 1 + length (toBlockList graph)
       CmmData {} -> 1
     start some = forM_ home $ \m -> do
       to <- newTempName logger (hsc_tmpfs env) (tmpDir flags) TFL_CurrentModule "s"
-      names <- mkSplitUniqSupply 'n'
       ended <- newEmptyMVar
+#if __GLASGOW_HASKELL__ >= 912
+      -- Local labels need numbers that no other part has. GHC counts those of the module's end from 0.
+      before <- length <$> readIORef parts
+      let native h code = () <$ runUDSMT (initDUniqSupply 'n' (fromIntegral (before + 1) `shiftL` 32)) (nativeCodeGen logger (toolSettings flags) (initNCGConfig flags m) place h code)
+#else
+      names <- mkSplitUniqSupply 'n'
+      let native h = nativeCodeGen logger (toolSettings flags) (initNCGConfig flags m) place h names
+#endif
       mask_ $ do
-        thread <- forkIOWithUnmask $ \unmask -> putMVar ended =<< try (unmask (withFile to WriteMode $ \h ->
-          nativeCodeGen logger (toolSettings flags) (initNCGConfig flags m) place h names (Stream.yield some)))
+        thread <- forkIOWithUnmask $ \unmask -> putMVar ended =<< try (unmask (withFile to WriteMode $ \h -> native h (Stream.yield some)))
         modifyIORef' parts (Part to thread ended :)
 
 -- | Puts the parts of a module's assembly before the end that GHC wrote.
@@ -739,11 +824,44 @@ loadedWith graph = go Set.empty . map nodeOf
       n : rest
         | n `Set.member` seen -> go seen rest
         | otherwise -> go (Set.insert n (Set.union seen below)) ([real k | k <- Set.toList below, k /= real k] ++ rest)
-        where below = Map.findWithDefault Set.empty n (mgTransDeps graph)
+        where below = nodesBelow graph n
     -- An hs-boot file stands for a module that has to be loaded too.
     real = \case
       NodeKey_Module (ModNodeKeyWithUid (GWIB m _) unit) -> NodeKey_Module (ModNodeKeyWithUid (GWIB m NotBoot) unit)
       other -> other
+
+#if __GLASGOW_HASKELL__ < 914
+setModuleGraph :: ModuleGraph -> HscEnv -> HscEnv
+setModuleGraph graph env = env {hsc_mod_graph = graph}
+#endif
+
+-- | All that a module depends on.
+nodesBelow :: ModuleGraph -> NodeKey -> Set.Set NodeKey
+#if __GLASGOW_HASKELL__ >= 914
+nodesBelow graph n = Set.fromList (map mkNodeKey (concat (mgReachable graph n)))
+#else
+nodesBelow graph n = Map.findWithDefault Set.empty n (mgTransDeps graph)
+#endif
+
+-- | The module of a node in the graph, if it is one that has to be compiled.
+summaryOf :: ModuleGraphNode -> Maybe ModSummary
+summaryOf = \case
+#if __GLASGOW_HASKELL__ >= 914
+  ModuleNode _ (ModuleNodeCompile ms) -> Just ms
+#else
+  ModuleNode _ ms -> Just ms
+#endif
+  _ -> Nothing
+
+-- | What a session knows about one of the project's modules once it is compiled.
+compiledModule :: HscEnv -> UnitId -> ModuleName -> IO (Maybe HomeModInfo)
+compiledModule env unit m = case unitEnv_lookup_maybe unit (hsc_HUG env) of
+  Nothing -> pure Nothing
+#if __GLASGOW_HASKELL__ >= 914
+  Just home -> lookupHpt (homeUnitEnv_hpt home) m
+#else
+  Just home -> pure (lookupHpt (homeUnitEnv_hpt home) m)
+#endif
 
 nodeOf :: Module -> NodeKey
 nodeOf m = NodeKey_Module (ModNodeKeyWithUid (GWIB (moduleName m) NotBoot) (moduleUnitId m))
@@ -753,15 +871,14 @@ nodeOf m = NodeKey_Module (ModNodeKeyWithUid (GWIB (moduleName m) NotBoot) (modu
 dropOldCode :: Work -> HscEnv -> Set.Set NodeKey -> IO ()
 dropOldCode work env needed = withMVar (dropping work) $ \_ -> do
   state <- getLoaderState (hscInterp env)
-  forM_ state $ \s -> when (any (isOld s) (Set.toList needed)) (unload (hscInterp env) env [])
+  forM_ state $ \s -> do
+    infos <- sequence [compiledModule env unit m | NodeKey_Module (ModNodeKeyWithUid (GWIB m _) unit) <- Set.toList needed]
+    when (any (isOld s) (catMaybes infos)) (unload (hscInterp env) env [])
   where
-    isOld s = \case
-      NodeKey_Module (ModNodeKeyWithUid (GWIB m _) unit)
-        | Just home <- unitEnv_lookup_maybe unit (hsc_HUG env), Just info <- lookupHpt (homeUnitEnv_hpt home) m ->
-            let loaded = mapMaybe (`lookupModuleEnv` mi_module (hm_iface info)) [objs_loaded s, bcos_loaded s]
-                now = catMaybes [homeModInfoObject info, homeModInfoByteCode info]
-            in any ((`notElem` map linkableTime now) . linkableTime) loaded
-      _ -> False
+    isOld s info =
+      let loaded = mapMaybe (`lookupModuleEnv` mi_module (hm_iface info)) [objs_loaded s, bcos_loaded s]
+          now = catMaybes [homeModInfoObject info, homeModInfoByteCode info]
+      in any ((`notElem` map linkableTime now) . linkableTime) loaded
 
 directoryOf :: Work -> HscEnv -> Maybe FilePath
 directoryOf work env = Map.lookup (homeUnitId_ (hsc_dflags env)) (directories work)
@@ -817,18 +934,18 @@ whatWasRead send env graph = forM_ (mgModSummaries graph) $ \ms -> do
   let unit = ms_unitid ms
       record kind rest = send ("\SOH" ++ kind : intercalate "\t" (unitIdString unit : rest))
       file = maybe "" id (ml_hs_file (ms_location ms))
-      home = homeUnitEnv_hpt (unitEnv_lookup unit (hsc_HUG env))
   if isBootSummary ms == IsBoot
     then record 'f' [file]
     else record 'm' [moduleNameString (ms_mod_name ms), file, ml_obj_file (ms_location ms)]
-  forM_ (lookupHpt home (ms_mod_name ms)) $ \info ->
-    forM_ [pathOf u | u@UsageFile {} <- mi_usages (hm_iface info)] $ \f ->
+  compiled <- compiledModule env unit (ms_mod_name ms)
+  forM_ compiled $ \info ->
+    forM_ [pathOf u | u@UsageFile {} <- usagesOf (hm_iface info)] $ \f ->
       unless (any (`isSuffixOf` f) [".dylib", ".so", ".a", ".o", ".hi"]) (record 'f' [f])
 
 -- | @[ 3 of 74] Compiling Data.Shape  ( geometry/src/Data/Shape.hs ) [Source file changed]@
 progress :: FilePath -> Messager
-progress root env (n, total) recomp node = case (recomp, node) of
-  (NeedsRecompile why, ModuleNode _ ms) ->
+progress root env (n, total) recomp node = case (recomp, summaryOf node) of
+  (NeedsRecompile why, Just ms) ->
     logInfo (hsc_logger env) $ withPprStyle defaultUserStyle $
       brackets (text (pad (show n)) <+> text "of" <+> int total) <+> text "Compiling"
         <+> text (padRight (moduleNameString (ms_mod_name ms)))
@@ -894,6 +1011,25 @@ keepHashes memory cache = do
       s <- stamp file
       pure [(file, (t, hash)) | Just t <- [s]]
   modifyIORef' (hashes memory) (Map.union (Map.fromList added))
+
+-- | The hashes of files that GHC has computed since the last load.
+hashesIn :: Work -> HscEnv -> IORef (Map.Map FilePath Fingerprint)
+-- | GHC 9.12 keeps that table to itself, so there it gets one of ours.
+withOurHashes :: Work -> HscEnv -> HscEnv
+#if __GLASGOW_HASKELL__ >= 912
+hashesIn work _ = fileHashes work
+withOurHashes work env = env {hsc_FC = (hsc_FC env) {lookupFileCache = look, flushFinderCaches = \units -> flushFinderCaches (hsc_FC env) units >> writeIORef (fileHashes work) Map.empty}}
+  where
+    look file = Map.lookup file <$> readIORef (fileHashes work) >>= \case
+      Just hash -> pure hash
+      Nothing -> do
+        hash <- getFileHash file
+        atomicModifyIORef' (fileHashes work) (\known -> (Map.insert file hash known, ()))
+        pure hash
+#else
+hashesIn _ = fcFileCache . hsc_FC
+withOurHashes _ = id
+#endif
 
 stamp :: FilePath -> IO (Maybe (UTCTime, Integer))
 stamp file = (Just <$> ((,) <$> getModificationTime file <*> getFileSize file))

@@ -65,6 +65,9 @@ import GHC.Iface.Make (mkFullIface)
 import GHC.Linker.Types (uninitializedLoader)
 import GHC.Runtime.Interpreter (Interp (..), InterpInstance (..))
 import GHC.Settings (ToolSettings (..))
+#if __GLASGOW_HASKELL__ >= 912
+import GHC.Types.ForeignStubs (ForeignStubs (NoStubs))
+#endif
 import GHC.Types.SourceError
 #if __GLASGOW_HASKELL__ >= 908
 import GHC.Types.Unique.FM (emptyUFM)
@@ -73,9 +76,23 @@ import GHC.Unit
 import GHC.Unit.Env
 import GHC.Unit.External (ExternalUnitCache (..), initExternalUnitCache)
 import GHC.Unit.Finder (flushFinderCaches, initFinderCache)
-import GHC.Unit.Home.ModInfo (emptyHomeModInfoLinkable, emptyHomePackageTable)
+import GHC.Unit.Home.ModInfo (emptyHomeModInfoLinkable)
+#if __GLASGOW_HASKELL__ >= 914
+import GHC.Data.FastString.Env (emptyFsEnv)
+import GHC.Data.OsPath (unsafeEncodeUtf)
+import GHC.Runtime.Interpreter.Types.SymbolCache (mkInterpSymbolCache)
+import GHC.Unit.External.Index (UnitIndexCache, cacheExternalUnitDatabase)
+import GHC.Unit.Home.Graph (unitEnv_singleton)
+import GHC.Unit.Home.PackageTable (emptyHomePackageTable)
+#else
+import GHC.Unit.Home.ModInfo (emptyHomePackageTable)
+#endif
 import GHC.Unit.Module.ModGuts (CgGuts)
+#if __GLASGOW_HASKELL__ >= 914
+import GHC.Unit.Module.ModIface (mi_mod_hash)
+#else
 import GHC.Unit.Module.ModIface (ModIfaceBackend (..))
+#endif
 import GHC.Unit.Module.Status (HscBackendAction (..))
 import qualified GHC.Unit.State as State
 import GHC.Utils.Logger
@@ -138,7 +155,7 @@ explain say base e = do
 -- | What all units share.
 data Base = Base
   { start :: HscEnv
-  , own :: [State.UnitDatabase UnitId]
+  , own :: Databases
     -- ^ GHC's own database.
   , plain, exposing, optimizing :: ExternalUnitCache
     -- ^ What was read from interfaces, of all units: for modules that are compiled without optimization, for those of them that nevertheless
@@ -156,6 +173,13 @@ data Base = Base
     -- ^ Whether what modules say about optimization doesn't count.
   }
 
+-- | Where the packages of GHC itself are described: the databases as they were read, or what GHC 9.14 remembers them in.
+#if __GLASGOW_HASKELL__ >= 914
+type Databases = UnitIndexCache
+#else
+type Databases = [State.UnitDatabase UnitId]
+#endif
+
 -- | How a module's program gets to fhc, if fhc can generate its code. Then the result is what fhc has to know besides the program.
 type Way = HscEnv -> CgGuts -> ModLocation -> Maybe (IO Word64)
 
@@ -168,7 +192,11 @@ openBase say = do
   let mine = maybe id callFhc fhc flags {ghcMode = OneShot, ghcLink = NoLink, backend = ncgBackend, verbosity = 0}
   setTopSessionDynFlags mine
   pushLogHookM (const (logTo say))
+#if __GLASGOW_HASKELL__ >= 914
+  databases <- hscUIC <$> getSession
+#else
   (databases, _, _, _) <- liftIO (State.initUnits logger mine Nothing Set.empty)
+#endif
   way <- liftIO (lookupEnv "FHC_CODE" >>= maybe (pure Nothing) (programTo mine))
   simple <- liftIO (isJust <$> lookupEnv "FHC_PLAIN")
   let cache = liftIO initExternalUnitCache
@@ -239,20 +267,33 @@ openUnit base (Told dir path arguments others) = do
   -- Parts of an interface are read when they are needed. By then GHC may work in another unit's directory.
   let flags = said {hiDir = fmap (dir </>) (hiDir said)}
   infos <- liftIO (mapM (describe base) others)
+#if __GLASGOW_HASKELL__ >= 914
+  -- GHC takes a database that it remembers for the one in the file of that name. The arguments name others, for whoever has nothing else to go by.
+  let name = unsafeEncodeUtf ("/fhc/" ++ unitIdString (homeUnitId_ flags))
+  liftIO (cacheExternalUnitDatabase (own base) (State.UnitDatabase name infos))
+  (state, home, constants) <- liftIO (State.initUnits logger flags {packageDBFlags = PackageDB (PkgDbPath name) : packageDBFlags (hsc_dflags env)} (own base) Set.empty)
+  nothing <- liftIO emptyHomePackageTable
+#else
   (databases, state, home, constants) <- liftIO (State.initUnits logger flags (Just (own base ++ [State.UnitDatabase "fhc" infos])) Set.empty)
+  let nothing = emptyHomePackageTable
+#endif
   mine <- liftIO (updatePlatformConstants flags constants)
   let unit = homeUnitId_ mine
       graph = unitEnv_singleton unit HomeUnitEnv
         { homeUnitEnv_units = state
+#if __GLASGOW_HASKELL__ < 914
         , homeUnitEnv_unit_dbs = Just databases
+#endif
         , homeUnitEnv_dflags = mine
-        , homeUnitEnv_hpt = emptyHomePackageTable
+        , homeUnitEnv_hpt = nothing
         , homeUnitEnv_home_unit = Just home
         }
   units <- liftIO (initUnitEnv unit graph (ghcNameVersion mine) (targetPlatform mine))
   finder <- liftIO initFinderCache
   loader <- liftIO uninitializedLoader
-#if __GLASGOW_HASKELL__ >= 908
+#if __GLASGOW_HASKELL__ >= 914
+  interpreter <- Interp InternalInterp loader <$> liftIO mkInterpSymbolCache <*> liftIO (newMVar emptyFsEnv)
+#elif __GLASGOW_HASKELL__ >= 908
   interpreter <- Interp InternalInterp loader <$> liftIO (newMVar emptyUFM)
 #else
   let interpreter = Interp InternalInterp loader
@@ -357,7 +398,11 @@ hooks say base = emptyHooks {runPhaseHook = Just (PhaseHook phase)}
     backend' = \case
       T_HscBackend pipe env _ _ place made@HscRecomp {} | gopt Opt_OmitInterfacePragmas (hsc_dflags env) -> do
         -- Without optimization the interface doesn't depend on the code.
+#if __GLASGOW_HASKELL__ >= 912
+        interface <- mkFullIface env (hscs_partial_iface made) Nothing Nothing NoStubs []
+#else
         interface <- mkFullIface env (hscs_partial_iface made) Nothing Nothing
+#endif
         hscMaybeWriteIface (hsc_logger env) (hsc_dflags env) False interface (hscs_old_iface_hash made) (hscs_mod_location made)
         tell interface
         self <- readIORef (whose base)
@@ -388,7 +433,11 @@ hooks say base = emptyHooks {runPhaseHook = Just (PhaseHook phase)}
     -- What takes the place of the assembly's file when fhc makes the object file.
     noAssembly = ""
     tell :: ModIface -> IO ()
+#if __GLASGOW_HASKELL__ >= 914
+    tell interface = say ("i\t" ++ show (mi_mod_hash interface))
+#else
     tell interface = say ("i\t" ++ show (mi_mod_hash (mi_final_exts interface)))
+#endif
 
 -- | The options of a module without optimization and files for editors, as @Flags.keep_plain@ in @src/exact/flags/flags.blood@ has them.
 keepPlain :: DynFlags -> DynFlags
@@ -399,7 +448,7 @@ keepPlain flags = (if optimizes then plain else flags) `gopt_unset` Opt_WriteHie
     optimizes = not (all (`EnumSet.member` generalFlags plain) (EnumSet.toList (generalFlags flags)))
 
 withoutPreload :: HscEnv -> HscEnv
-withoutPreload env = env {hsc_unit_env = units {ue_home_unit_graph = unitEnv_map without (ue_home_unit_graph units)}}
+withoutPreload env = env {hsc_unit_env = units {ue_home_unit_graph = fmap without (ue_home_unit_graph units)}}
   where
     units = hsc_unit_env env
     without u = u {homeUnitEnv_units = (homeUnitEnv_units u) {State.preloadUnits = []}}

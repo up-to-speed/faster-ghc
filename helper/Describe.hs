@@ -29,6 +29,9 @@ import Distribution.Pretty (Pretty, prettyShow)
 import Distribution.Simple.Glob (matchDirFileGlob)
 import Distribution.System
 import Distribution.Types.ComponentRequestedSpec
+#if MIN_VERSION_Cabal(3,15,0)
+import Distribution.Types.DependencySatisfaction (DependencySatisfaction (..))
+#endif
 import Distribution.Utils.Path
 import Distribution.Utils.ShortText (fromShortText)
 import Distribution.Verbosity (silent)
@@ -118,7 +121,12 @@ load cabal flags tests benches = do
       requested = ComponentRequestedSpec {testsRequested = tests, benchmarksRequested = benches}
       compiler = unknownCompilerInfo (CompilerId GHC (mkVersion' fullCompilerVersion)) NoAbiTag
       platform = Platform (classifyArch Permissive arch) (classifyOS Permissive os)
-  case finalizePD assignment requested (const True) platform compiler [] gpd of
+#if MIN_VERSION_Cabal(3,15,0)
+      any' = const Satisfied
+#else
+      any' = const True
+#endif
+  case finalizePD assignment requested any' platform compiler [] gpd of
     Left missing -> fail ("unresolved dependencies: " ++ intercalate ", " (map prettyShow missing))
     Right (pd, _) -> describe cabal pd
 
