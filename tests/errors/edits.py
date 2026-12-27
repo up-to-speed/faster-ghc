@@ -7,7 +7,7 @@ its parser finds; for the others, take modules that GHC accepts alone (`--plain`
 
   -n N         how many modules (default 300)
   --seed N     for other mistakes (default 1)
-  --kinds K,.. only these kinds of mistakes, see `KINDS` below; `text` and `names` are those that the parser sees and the others
+  --kinds K,.. only these kinds of mistakes, see `KINDS` below; `text` are those that the parser sees, `names` those with names, `decls` those in declarations, types and patterns
   --max N      only modules of at most N lines (default 250)
   --plain      no mistakes: every module that imports only modules of GHC's own packages (needs `out/suite/packages.txt` of a run of run.py)"""
 import os, random, re, sys
@@ -168,13 +168,91 @@ def no_equation(m):
     while j < len(m.lines) and (m.lines[j][:1] in (' ', '\t') or not m.lines[j]): j += 1
     return m.with_lines(m.lines[:i] + m.lines[j:])
 
+def block(m, start):
+    """The lines of one of the top-level declarations that begin with `start`: from, to."""
+    starts = [i for i, l in enumerate(m.lines) if re.match(start, l)]
+    if not starts: return None
+    i = m.rnd.choice(starts)
+    j = i + 1
+    while j < len(m.lines) and (m.lines[j][:1] in (' ', '\t') or not m.lines[j]): j += 1
+    return i, j
+def without(m, start):
+    at = block(m, start)
+    return at and m.with_lines(m.lines[:at[0]] + m.lines[at[1]:])
+def no_instance(m): return without(m, r'(deriving .*)?instance\b')
+def no_type(m): return without(m, r'(data|newtype|type|class)\b')
+def in_text(m, pattern, new, comments=False):
+    """Puts `new(match)` in the place of one match of the pattern, outside of comments unless they are asked for."""
+    hidden = [] if comments else [(t[2], t[2] + len(t[1])) for t in m.all if t[0] == 'comment']
+    found = [x for x in re.finditer(pattern, m.text, re.M) if not any(a <= x.start() < b for a, b in hidden)]
+    x = m.rnd.choice(found) if found else None
+    made = x and new(x)
+    return None if made is None else m.text[:x.start()] + made + m.text[x.end():]
+def retyped(m):
+    """Another type in a signature."""
+    names = sorted({x[1] for x in m.body if x[0] == 'name' and x[1].split('.')[-1][0].isupper()})
+    if not names: return None
+    def other(x):
+        found = [t for t in tokens(x[0]) if t[0] == 'name' and t[2] > x[0].index('::') and t[1].split('.')[-1][0].isupper()]
+        if not found: return None
+        t = m.rnd.choice(found)
+        return x[0][:t[2]] + m.rnd.choice(names + ['Int', 'String', 'Bool', '()']) + x[0][t[2] + len(t[1]):]
+    return in_text(m, r"^[ \t]*[a-z_][\w']* *::.*(\n[ \t]+->.*)*", other)
+def no_type_argument(m):
+    """A type with an argument less."""
+    def less(x):
+        found = [t for t in tokens(x[0]) if t[0] == 'name' and t[2] > x[0].index('::') and x[0][t[2] - 1] == ' ' and x[0][:t[2] - 1].rstrip()[-1:].isalnum()]
+        if not found: return None
+        t = m.rnd.choice(found)
+        return x[0][:t[2] - 1] + x[0][t[2] + len(t[1]):]
+    return in_text(m, r"^[ \t]*[a-z_][\w']* *::.*", less)
+def pattern_arguments(m):
+    """A constructor pattern with an argument less or more."""
+    return in_text(m, r"\(([A-Z][\w']*)((?: [a-z_][\w']*)+)\)(?=.*(=|->))", lambda x: '(' + x[1] + (x[2] + ' _' if m.rnd.random() < 0.5 else ' '.join(x[2].split(' ')[:-1])) + ')')
+def method(m):
+    """Another name for a method in an instance."""
+    at = block(m, r'instance\b')
+    found = at and [i for i in range(at[0] + 1, at[1]) if re.match(r"[ \t]+[a-z][\w']*\b.*=", m.lines[i])]
+    if not found: return None
+    i = m.rnd.choice(found)
+    return m.with_lines(m.lines[:i] + [re.sub(r"^([ \t]+[a-z][\w']*)", r'\1s', m.lines[i])] + m.lines[i + 1:])
+def no_constructor(m): return in_text(m, r"^[ \t]*[|=] *[A-Z][\w']*\b[^|=\n]*(?=\n[ \t]*\|)|(?<= )\| *[A-Z][\w']*[^|=\n]*", lambda x: ('=' if x[0].lstrip().startswith('=') else ''))
+def no_field(m): return in_text(m, r"(?<=[{,] )[a-z][\w']* *:: *[^,{}\n]*(, *|(?=\n))", lambda x: '')
+def header(m): return in_text(m, r'^module +[\w.]+', lambda x: x[0] + m.rnd.choice(['s', '.New', "'"]))
+def export(m):
+    end = m.text.find('where')
+    found = [t for t in m.solid if t[0] == 'name' and t[2] < end and t[1] != 'module' and len(t[1]) > 2]
+    if m.text.find('module') < 0 or len(found) < 2: return None
+    t = m.rnd.choice(found[1:])
+    return m.put(t, t[1][:-1])
+def swapped(m):
+    """Two arguments in the wrong order."""
+    return in_text(m, r"(?<=[\w'] )([a-z][\w']*|\([^()\n]*\)) ([a-z][\w']*|\([^()\n]*\)|\d+)(?=[ )\n,])", lambda x: x[2] + ' ' + x[1] if x[1] not in KEYWORDS and x[2] not in KEYWORDS and x[1] != x[2] else None)
+def more_deriving(m): return in_text(m, r'\bderiving *\(([^()\n]*)\)', lambda x: 'deriving (%s%s)' % (x[1] + ', ' if x[1].strip() else '', m.rnd.choice(['Functor', 'Num', 'Ix', 'Enum', 'Bounded', 'Generic', 'NFData', 'Monoid', 'Traversable', 'Lift'])))
+def no_extension(m):
+    def less(x):
+        names = [n.strip() for n in x[1].split(',')]
+        del names[m.rnd.randrange(len(names))]
+        return '{-# LANGUAGE ' + ', '.join(names) + ' #-}' if names else ''
+    return in_text(m, r'\{-# *LANGUAGE +([\w, \n]*?) *#-\}', less, comments=True)
+def field(m): return in_text(m, r"(?<=[{,]) *[a-z][\w']* *(?== )", lambda x: x[0].rstrip() + 's ')
+def no_alternative(m): return in_text(m, r'^[ \t]+[^\n=]*->[^\n]*\n', lambda x: '')
+def two_declarations(m):
+    at = block(m, r"[a-zA-Z][\w']*\b(?! *::)(?!.*\bimport\b)")
+    return at and not re.match(r'(import|module)\b', m.lines[at[0]]) and m.with_lines(m.lines[:at[1]] + m.lines[at[0]:at[1]] + m.lines[at[1]:]) or None
+
 TEXT = {'drop': drop, 'double': double, 'insert': insert, 'swap': swap, 'indent': indent, 'outdent': outdent, 'no-line': no_line, 'two-lines': two_lines, 'joined': joined, 'cut': cut, 'quote': quote}
 NAMES = {'misspell': misspell, 'capital': capital, 'unimport': unimport, 'unlisted': unlisted, 'unqualified': unqualified, 'no-argument': no_argument, 'more-arguments': more_arguments,
          'other-name': other_name, 'literal': literal, 'underived': underived, 'no-context': no_context, 'no-equation': no_equation}
-KINDS = {**TEXT, **NAMES, 'wrong-import': wrong_import}
+DECLS = {'no-instance': no_instance, 'no-type': no_type, 'retyped': retyped, 'no-type-argument': no_type_argument, 'pattern-arguments': pattern_arguments, 'method': method, 'no-constructor': no_constructor,
+         'no-field': no_field, 'header': header, 'export': export, 'swapped': swapped, 'more-deriving': more_deriving, 'no-extension': no_extension, 'field': field, 'no-alternative': no_alternative,
+         'two-declarations': two_declarations}
+KINDS = {**TEXT, **NAMES, **DECLS, 'wrong-import': wrong_import}
+GROUPS = {'text': TEXT, 'names': NAMES, 'decls': DECLS}
+def kinds_of(words): return [k for x in words.split(',') for k in GROUPS.get(x, [x])]
 
 def main():
-    o, sources, args, plain = {'n': '300', 'seed': '1', 'kinds': 'text,names', 'max': '250'}, [], sys.argv[1:], False
+    o, sources, args, plain = {'n': '300', 'seed': '1', 'kinds': 'text,names,decls', 'max': '250'}, [], sys.argv[1:], False
     while args:
         a = args.pop(0)
         if a == '--plain': plain = True
@@ -201,7 +279,7 @@ def main():
     if plain:
         lines = ['\t'.join(m) for m in modules[:int(o['n'])]]
     else:
-        kinds = [k for x in o['kinds'].split(',') for k in (TEXT if x == 'text' else NAMES if x == 'names' else [x])]
+        kinds = kinds_of(o['kinds'])
         rnd, tries = random.Random(int(o['seed'])), 0
         while len(lines) < int(o['n']) and tries < 20 * int(o['n']):
             tries += 1

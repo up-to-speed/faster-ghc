@@ -25,7 +25,7 @@ spec = importlib.util.spec_from_file_location('edits', HERE + '/edits.py')
 edits = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(edits)
 
-o = {'n': '100', 'seed': '1', 'kinds': 'text,names,wrong-import', 'max': '400', 'only': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12'}
+o = {'n': '100', 'seed': '1', 'kinds': 'text,names,decls,wrong-import', 'max': '400', 'only': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12'}
 splices, plain, files, args = False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
@@ -122,7 +122,7 @@ def main():
     texts = {m['number']: read(m['file']) for m in modules}
     modules = [m for m in modules if texts[m['number']].count('\n') <= int(o['max']) and (not splices or may_splice(m, texts[m['number']]))]
     if not modules: sys.exit('no such modules')
-    kinds = [k for x in o['kinds'].split(',') for k in (edits.TEXT if x == 'text' else edits.NAMES if x == 'names' else [x])]
+    kinds = edits.kinds_of(o['kinds'])
     rnd, tries, cases = random.Random(int(o['seed'])), 0, []
     while len(cases) < int(o['n']) and tries < 20 * int(o['n']):
         if plain and tries == len(modules): break
