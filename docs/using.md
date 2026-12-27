@@ -91,7 +91,9 @@ fhc puts links to its own in their places.
   from then on 0.02 s. The library is in `~/.cache/fhc/bundles` and takes 100 MB, or 280 MB if a package needs GHC's own
   library, once with `-threaded` and once without. Copies of a program need it too, so they work on this machine
   only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
-  A new program's first start takes 0.1 to 0.4 s longer, because macOS examines it.
+  A new program's first start takes 0.1 to 0.4 s longer, because macOS searches it for malware. According to
+  [nextest's guide](https://nexte.st/docs/installation/macos/), macOS leaves that out for programs that your terminal starts, if you allow the terminal
+  under System Settings > Privacy & Security > Developer Tools. fhc never changes that setting: whether you trust all that you start there is up to you.
 - **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
   fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
 - **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
