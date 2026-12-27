@@ -1,0 +1,191 @@
+/// What a recursive join point does when it leaves its loop moves out of the loop, into a join point of its own: there the simplifier may inline it, and
+/// inline into it.
+///
+/// Ported from GHC.Core.Opt.Exitify.
+namespace fhc.exact.core
+
+/// `initExitJoinUnique`
+const EXIT_JOIN_UNIQUE: u64 = 0x7300_0000_0000_0000
+
+/// `exitifyProgram`
+pub fn Store.exitify_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
+    let top = fhc.exact.Map64 {}
+    for b in binds { top = s.add_all_to_set(top, s.bind_vars(b)) }
+    let x = Exitify { free: FreeSets.new(), depth: 0 }
+    let out: Vec<Bind> = []
+    for b in binds {
+        let pairs = s.pairs_of(b)
+        for i in 0..pairs.len() { pairs[i].rhs = x.expr(mut s, top, pairs[i].rhs) }
+        out.push(Bind { rec: b.rec, pairs: s.add_pairs(pairs) })
+    }
+    move out
+}
+
+struct Exitify { free: FreeSets, depth: u32 }
+
+/// A recursive group of join points that is searched for ways out.
+struct ExitGroup {
+    /// What is in scope in the group's right sides
+    in_scope: fhc.exact.Map64
+    /// `recursive_calls`
+    calls: fhc.exact.Map64
+    /// `ExitifyM`: the join points made so far, in order
+    exits: Vec<Pair>
+}
+
+/// `go` of `exitifyProgram`: innermost groups first.
+priv fn Exitify.expr(mut x: Exitify, mut s: Store, scope: fhc.exact.Map64, e: Expr) -> Expr {
+    if x.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    x.depth += 1
+    let out = x.node(mut s, scope, e)
+    x.depth -= 1
+    out
+}
+
+priv fn Exitify.node(mut x: Exitify, mut s: Store, scope: fhc.exact.Map64, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Var { .. } | .Lit { .. } | .Type { .. } | .Coercion { .. } | .Missing => e
+        .Cast { e: inner, co } => {
+            let new = x.expr(mut s, scope, inner)
+            s.add_expr(.Cast { e: new, co })
+        }
+        .Tick { tick, e: inner } => {
+            let new = x.expr(mut s, scope, inner)
+            s.add_expr(.Tick { tick, e: new })
+        }
+        .App { fun, arg } => {
+            let f = x.expr(mut s, scope, fun)
+            let a = x.expr(mut s, scope, arg)
+            s.add_expr(.App { fun: f, arg: a })
+        }
+        .Lam { v, body } => {
+            let inside = s.add_to_set(scope, v)
+            let new = x.expr(mut s, inside, body)
+            s.add_expr(.Lam { v, body: new })
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new = x.expr(mut s, scope, scrut)
+            let around = s.add_to_set(scope, binder)
+            let l = s.alts_of(alts)
+            for i in 0..l.len() {
+                let inside = s.add_all_to_set(around, s.vars_of(l[i].vars).to_vec())
+                l[i].rhs = x.expr(mut s, inside, l[i].rhs)
+            }
+            s.add_expr(.Case { scrut: new, binder, ty, alts: s.add_alts(l) })
+        }
+        .Let { bind, body } => {
+            let pairs = s.pairs_of(bind)
+            let inside = s.add_all_to_set(scope, s.bind_vars(bind))
+            for i in 0..pairs.len() { pairs[i].rhs = x.expr(mut s, if bind.rec { inside } else { scope }, pairs[i].rhs) }
+            let new = x.expr(mut s, inside, body)
+            let is_join = bind.rec && pairs.any(|p| s.is_join_id(p.v))
+            if is_join { return s.mk_lets(x.group(mut s, inside, move pairs), new) }
+            s.add_expr(.Let { bind: Bind { rec: bind.rec, pairs: s.add_pairs(pairs) }, body: new })
+        }
+    }
+}
+
+/// `exitifyRec`: the group again, with the new join points before it.
+priv fn Exitify.group(mut x: Exitify, mut s: Store, in_scope: fhc.exact.Map64, move pairs: Vec<Pair>) -> Vec<Bind> {
+    let g = ExitGroup { in_scope, calls: fhc.exact.Map64 {}, exits: [] }
+    for p in pairs { g.calls = s.add_to_set(g.calls, p.v) }
+    for i in 0..pairs.len() { pairs[i].rhs = x.join_rhs(mut s, mut g, [], pairs[i]) }
+    let out: Vec<Bind> = []
+    // GHC adds new ones at the front.
+    while g.exits.try_pop() is .Some(p) { out.push(s.non_rec(p.v, p.rhs)) }
+    out.push(s.rec(pairs))
+    move out
+}
+
+/// The right side of a join point, whose body is in tail position. `captured`: what is bound around it, inside of the group.
+priv fn Exitify.join_rhs(mut x: Exitify, mut s: Store, mut g: ExitGroup, captured: [Var], p: Pair) -> Expr {
+    let (vars, body) = s.collect_n_binders(s.join_arity(p.v) ?? 0, p.rhs)
+    let all = captured.to_vec()
+    for v in vars { all.push(v) }
+    let new = x.tail(mut s, mut g, all, body)
+    s.mk_lams_of(vars, new)
+}
+
+/// `go` of `exitifyRec`: an expression in tail position.
+priv fn Exitify.tail(mut x: Exitify, mut s: Store, mut g: ExitGroup, captured: [Var], e: Expr) -> Expr {
+    let free = x.free.of(mut s, e)
+    // What comes back to the loop nowhere is a way out.
+    if s.maps.disjoint(free, g.calls) { return s.make_exit(mut g, captured, e, free) }
+    if x.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    x.depth += 1
+    let out = match s.expr(e) {
+        .Case { scrut, binder, ty, alts } => {
+            let l = s.alts_of(alts)
+            for i in 0..l.len() {
+                let all = captured.to_vec()
+                all.push(binder)
+                for v in s.vars_of(l[i].vars) { all.push(v) }
+                l[i].rhs = x.tail(mut s, mut g, all, l[i].rhs)
+            }
+            s.add_expr(.Case { scrut, binder, ty, alts: s.add_alts(l) })
+        }
+        .Let { bind, body } => {
+            let pairs = s.pairs_of(bind)
+            let all = captured.to_vec()
+            if s.is_join_id(pairs[0].v) {
+                if bind.rec { for p in pairs { all.push(p.v) } }
+                for i in 0..pairs.len() { pairs[i].rhs = x.join_rhs(mut s, mut g, all, pairs[i]) }
+                if !bind.rec { all.push(pairs[0].v) }
+            } else { for p in pairs { all.push(p.v) } }
+            let new = x.tail(mut s, mut g, all, body)
+            s.add_expr(.Let { bind: Bind { rec: bind.rec, pairs: s.add_pairs(pairs) }, body: new })
+        }
+        // What isn't in tail position stays.
+        _ => e
+    }
+    x.depth -= 1
+    out
+}
+
+/// `go_exit`: a jump to a new join point that does what `e` does, if that is worth one.
+priv fn Store.make_exit(mut s: Store, mut g: ExitGroup, captured: [Var], e: Expr, free: fhc.exact.Map64) -> Expr {
+    let (fun, args) = s.collect_args(e)
+    if s.expr(fun) is .Var { v } {
+        // It is a jump already.
+        if s.is_join_id(v) && !args.any(|a| !s.is_one_of(a, captured)) { return e }
+    }
+    // Something from outside of the loop must be in it, else nothing is gained.
+    let rest = free
+    for v in captured { rest = s.drop_from_set(rest, v) }
+    let left: Vec<u32> = []
+    s.maps.values(rest, mut left)
+    if !left.any(|id| s.is_local_id(Var { id })) { return e }
+    // Of variables with the same name only the innermost counts.
+    let vars: Vec<Var> = []
+    let open = free
+    for i in 0..captured.len() {
+        let v = captured[captured.len() - 1 - i]
+        if !s.in_set(open, v) { continue }
+        open = s.drop_from_set(open, v)
+        vars.push(if s.is_id(v) { s.set_id_info(v, IdInfo {}) } else { v })
+    }
+    vars.reverse()
+    if vars.any(|v| s.is_join_id(v)) { return e }
+    let rhs = s.mk_lams_of(vars, e)
+    let avoid = s.add_all_to_set(g.in_scope, captured)
+    // `mkExitJoinId`
+    for p in g.exits { avoid = s.add_to_set(avoid, p.v) }
+    let first = s.mk_sys_local("exit", EXIT_JOIN_UNIQUE, s.wired.many_ty, s.expr_type(rhs))
+    let template = s.as_join_id(first, vars.len().to_u32())
+    avoid = s.add_to_set(avoid, template)
+    let v = s.uniq_away(avoid, template)
+    g.exits.push(Pair { v, rhs })
+    s.mk_var_apps(s.mk_var(v), s.add_vars(vars))
+}
+
+/// `isCapturedVarArg`
+priv fn Store.is_one_of(s: Store, e: Expr, vars: [Var]) -> bool {
+    let .Var { v } = s.expr(e) else { return false }
+    vars.any(|w| s.same_var(v, w))
+}
