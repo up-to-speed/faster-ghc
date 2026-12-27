@@ -2,7 +2,7 @@
 
 **Each part of fhc is compared with the program whose place it takes, byte for byte where files come out.** What the originals say is recorded, so most tests run without them.
 
-Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, say `. tools/env.sh` in bash or zsh, and run `blood check src`. Then test what you changed:
+Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, or into `tools/local.sh`, which git ignores and `tools/env.sh` reads. Say `. tools/env.sh` in bash or zsh, and run `blood check src`. Then test what you changed, or everything with `tests/all.sh`:
 
 | Changed | Run |
 |---|---|
@@ -17,6 +17,8 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, say `. tools/env.sh` in bash or zsh, a
 | `src/packages` | `tests/packages/run.sh PROJECT`, which builds the packages of a project with cabal and with fhc |
 | `src/alex`, `src/cpp`, `src/ghc`, `src/ghc_pkg`, `src/happy`, `src/hsc2hs`, `src/link`, `src/shake` | `tests/NAME/run.sh` |
 | Anything that should be faster | `tests/speed/run.sh` before and after ([speed.md](speed.md#measure-before-and-after)) |
+
+The tests start servers of fhc and end them again, but no other program: on a Mac `tests/all.sh` runs each test in a sandbox that allows signals only to its own processes.
 
 `FHC_PROGRAM=FILE` has the driver's tests use another build than `out/fhc`. The first lines of each script say what else it can do.
 

@@ -51,8 +51,17 @@ def files(top, loose=False):
     return out
 
 def plain(data, top):
-    for place, name in [(top, "@CASE@")] + [(p, "@%s@" % w) for w, p in PLACES]: data = data.replace(place.encode(), name.encode())
+    for place, name in [(top, "@CASE@")] + [(p, "@%s@" % w) for w, p in PLACES]:
+        place, name = place.encode(), name.encode()
+        # GHC's package.cache has the length of each text before it.
+        if data[:8] == b"\0ghcpkg\0": data = re.sub(b"(?s)(.{8})" + re.escape(place), lambda m: resized(m[1], len(name) - len(place)) + place, data)
+        data = data.replace(place, name)
     return tidy(data)
+
+def resized(length, more):
+    """A length for a text that begins here with a name of another length, if it is one."""
+    n = int.from_bytes(length, "big")
+    return (n + more).to_bytes(8, "big") if -more <= n < 1 << 16 else length
 
 def play(source, top, name, program):
     shutil.rmtree(top, ignore_errors=True)
