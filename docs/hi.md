@@ -61,19 +61,25 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 | each superclass | that superclass: `s.imm_super_class(c, tys, i)`, `s.next_super_class` |
 | the type of an instance's dictionary function | the instance, when a lookup considers it |
 | a whole pattern synonym | anything about it, even its name |
-| the variables of a pattern in an unfolding | the pattern, or any variable in its arm: then the patterns around it come first |
+| the variables of a pattern in an unfolding, and with them the arguments of its constructor (`HiPattern`) | the pattern, or any local variable in its arm: then those of the patterns around it come first. Existential ones come as soon as something in the arm looks up a type variable |
+| the type of the variable of a `case` or a lambda in an unfolding, and what a synonym at its head means | the same: GHC asks whether the variable is a coercion (`s.look_at_local`) |
 | the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't |
 | whether the arrow in a coercion between functions is `->` or `=>` (`FunFlag.Later`) | the finished coercion, in the simplifier: `s.look_at_co` (`seqCo`) |
 
 **The first look at any name that comes with a declaration** (a constructor, a method, a selector) makes `dcRep` for all constructors of the type.
 
-**Passes stop looking where GHC's do,** and look where GHC's look. Nine places where that matters:
+**Passes stop looking where GHC's do,** and look where GHC's look. Eleven places where that matters:
 
 - `lookupId` opens a function's file at once, but reads its declaration only when something uses it: `tc.lookup_id_later(name)` gives the name back, and
   `s.looked_up_id(x)` the variable.
 - A lookup among instances reads them one after another, the module's own first, and stops when the answer is known. `s.lookup_inst_env` gives those that
   match; `s.inst_unifiers`, for callers that need to know, whether others may match later.
 - `s.can_unfold_id(v)`, `s.id_discounts(v)` and `s.is_compulsory_at(i)` answer questions about an unfolding without working it out.
+- With `-O`, the passes work out much of what they know about a function only if they need it: the simplifier its rules and unfolding (`ArgInfo.is_full`), the demand analyser the types
+  of the parts of a dictionary (`s.field_tys(con, args)`), the CPR analyser the results of arguments (`CprScope`), FloatOut whether an expression surely fails (`BotStr`), and all of them
+  whether a lambda is called only once (`ShotAsk`).
+- `s.occur_analyse_template(e)` goes through an unfolding as it was read, and looks at each variable that it comes to. Right sides of dead bindings aren't analysed: patterns in them
+  never get their numbers.
 - A new instance of a type family opens all interfaces with family instances that the imports reach (`tc.load_dependent_fam_inst_modules`). Each `deriving Generic`
   is one.
 - The check that imported equations of type families don't contradict each other asks for each argument of an equation whether its type constructor is a data family, as long as

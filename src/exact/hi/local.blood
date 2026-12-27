@@ -13,41 +13,76 @@ pub struct IfLcl {
     /// `if_tv_env` and `if_id_env`: of several with the same text the last one counts.
     priv tvs: Vec<IfLocal>
     priv ids: Vec<IfLocal>
-    /// The alternatives around this place whose variables may still wait for their numbers (core/late.blood).
-    waits: Vec<GroupRef>
+    /// What is in scope that nobody has looked at yet, from the outside in, and how many came before that somebody has looked at
+    waits: Vec<IfWait>
+    seen: u64
 }
 
+/// A name in scope and its variable. Those of a pattern may not be made yet: `v` is 0, and `index` says which of the pattern's variables it is.
 @derive(Copy)
-priv struct IfLocal { text: Str, v: Var }
+priv struct IfLocal { text: Str, v: Var = Var {}, pattern: u32 = 0, index: u32 = 0 }
+
+/// Something in scope that GHC looks at when it first looks for a local variable (`extendIfaceIdEnv` with an environment that nobody has looked at).
+@derive(Copy)
+enum IfWait {
+    /// The variable of a lambda or a `case`
+    Var { v: Var }
+    /// The variables of a pattern, a place in `Hi.patterns`
+    Pattern { at: u32 }
+}
 
 /// How many names were in scope at some point.
 @derive(Copy)
 pub struct IfMark { tvs: u64, ids: u64, waits: u64 }
 
-pub fn IfLcl.new(r: HiAt, module_: ModId, file: u32) -> IfLcl { IfLcl { r, module_, file, tvs: [], ids: [], waits: [] } }
+pub fn IfLcl.new(r: HiAt, module_: ModId, file: u32) -> IfLcl { IfLcl { r, module_, file, tvs: [], ids: [], waits: [], seen: 0 } }
 
 /// Whether nothing is in scope.
 fn IfLcl.is_empty(l: IfLcl) -> bool { l.tvs.is_empty() && l.ids.is_empty() }
 
-fn IfLcl.mark(l: IfLcl) -> IfMark { IfMark { tvs: l.tvs.len(), ids: l.ids.len(), waits: l.waits.len() } }
+fn IfLcl.mark(l: IfLcl) -> IfMark { IfMark { tvs: l.tvs.len(), ids: l.ids.len(), waits: l.seen + l.waits.len() } }
 
 /// Forgets the names that came into scope since.
 fn IfLcl.back(mut l: IfLcl, m: IfMark) {
     l.tvs.truncate(m.tvs)
     l.ids.truncate(m.ids)
-    l.waits.truncate(m.waits)
+    l.waits.truncate(if m.waits > l.seen { m.waits - l.seen } else { 0 })
 }
 
 /// The type variable with this text, or 0.
-fn IfLcl.ty_var(l: IfLcl, text: Str) -> Var { last_local(l.tvs, text) }
+fn Store.hi_local_ty_var(mut s: Store, l: IfLcl, text: Str) -> Var {
+    for w in l.waits { if w is .Pattern { at } { s.hi_begin_pattern(at) } }
+    s.last_local(l.tvs, text, true)
+}
 
-fn IfLcl.id(l: IfLcl, text: Str) -> Var { last_local(l.ids, text) }
+/// The other variable with this text, or 0. This is GHC's first look at the names of the variables in scope.
+fn Store.hi_local_id(mut s: Store, mut l: IfLcl, text: Str) -> Var {
+    for w in l.waits { match w {
+        .Var { v } => s.look_at_local(v)
+        .Pattern { at } => s.hi_make_pattern(at)
+    } }
+    l.seen += l.waits.len()
+    l.waits.clear()
+    s.last_local(l.ids, text, false)
+}
 
-priv fn last_local(l: [IfLocal], text: Str) -> Var {
+/// The first look at a variable of a lambda or a `case` (`mkLocalIdOrCoVar`): GHC asks whether its type is one of coercions, and reads what a synonym means for that.
+pub fn Store.look_at_local(mut s: Store, v: Var) {
+    let ty = s.var_type(v)
+    let _ = s.ty(ty)
+    s.look_through_synonym(ty)
+}
+
+priv fn Store.last_local(s: Store, l: [IfLocal], text: Str, is_ty: bool) -> Var {
     let i = l.len()
     while i > 0 {
         i -= 1
-        if l[i].text == text { return l[i].v }
+        let x = l[i]
+        if x.text != text { continue }
+        if x.v.id != 0 { return x.v }
+        // A pattern's variables are in both lists, because nobody knows before which of them are type variables.
+        let p = s.hi.patterns[x.pattern.to_u64()].vars[..]
+        if x.index.to_u64() < p.len() && s.is_ty_var(p[x.index.to_u64()]) == is_ty { return p[x.index.to_u64()] }
     }
     Var {}
 }
@@ -58,21 +93,28 @@ fn Store.hi_extend(mut s: Store, mut l: IfLcl, v: Var) {
     if s.is_ty_var(v) { l.tvs.push(local) } else { l.ids.push(local) }
 }
 
+/// The same for a variable whose type may be something that is still to be read: looking for a local variable reads it.
+fn Store.hi_extend_later(mut s: Store, mut l: IfLcl, v: Var) {
+    s.hi_extend(mut l, v)
+    let ty = s.var_type(v)
+    if s.is_later(ty) || s.is_unread_synonym(ty) { l.waits.push(.Var { v }) }
+}
+
 /// `newIfaceName`
 fn Store.new_iface_name(mut s: Store, space: fhc.exact.Space, text: Str) -> NameId { s.mk_internal_name(s.uniques.next('a'), OccName { space, text }, Span {}) }
 
 /// `tcIfaceTyVar`
 fn Store.hi_ty_var_occ(mut s: Store, mut l: IfLcl) -> Var {
-    let v = l.ty_var(s.hi.fs(mut l.r))
+    let text = s.hi.fs(mut l.r)
+    let v = s.hi_local_ty_var(l, text)
     if v.id == 0 { l.r.bad = true }
     v
 }
 
-/// `tcIfaceLclId`. This is GHC's first look at the names of the variables in scope.
+/// `tcIfaceLclId`
 fn Store.hi_id_occ(mut s: Store, mut l: IfLcl) -> Var {
-    for g in l.waits { s.look_at_group_ref(g) }
-    l.waits.clear()
-    let v = l.id(s.hi.fs(mut l.r))
+    let text = s.hi.fs(mut l.r)
+    let v = s.hi_local_id(mut l, text)
     if v.id == 0 { l.r.bad = true }
     v
 }
@@ -102,7 +144,7 @@ fn Store.hi_id_bndr(mut s: Store, mut l: IfLcl) -> Var {
     let mult = s.hi_type(mut l)
     l.r.at = end
     let v = s.mk_local_id_or_co_var(name, mult, ty)
-    l.ids.push(IfLocal { text, v })
+    s.hi_extend_later(mut l, v)
     v
 }
 
@@ -150,10 +192,160 @@ fn Store.hi_ty_con_bndrs(mut s: Store, mut l: IfLcl) -> Binders {
 /// `lookupIfaceVar`: the variable in scope with the text of the binder here, whose bytes are then skipped, or 0.
 fn Store.hi_bndr_in_scope(mut s: Store, mut l: IfLcl) -> Var {
     let r = l.r
-    let v = if s.hi.byte(mut r) == 1 { l.ty_var(s.hi.fs(mut r)) } else {
-        s.hi.skip_iface_type(mut r)
-        l.id(s.hi.fs(mut r))
-    }
+    let is_ty = s.hi.byte(mut r) == 1
+    if !is_ty { s.hi.skip_iface_type(mut r) }
+    let text = s.hi.fs(mut r)
+    let v = if is_ty { s.hi_local_ty_var(l, text) } else { s.hi_local_id(mut l, text) }
     if v.id != 0 { s.hi.skip_iface_bndr(mut l.r) }
     v
+}
+
+// ---- Patterns ----
+
+/// The variables of a pattern (`tcIfaceDataAlt`). GHC makes them when something first looks at them: the right side, if it looks for a local variable, or else the occurrence analyser, which
+/// goes through an expression when somebody wants more of it than its size. Only then it reads the constructor's parts, and each variable takes its number just before.
+pub struct HiPattern {
+    con: DataCon
+    texts: Vec<Str>
+    /// The type of what is matched
+    of: Ty
+    uniques: fhc.exact.Supply
+    /// Whether the existential variables are made, how many there are, and whether all variables are made
+    begun: bool = false
+    ex: u64 = 0
+    made: bool = false
+    /// Whether the right side is read
+    ended: bool = false
+    /// Existential ones first. Once the right side is read there is an entry of `Store.vars` for each. Those that aren't made yet are filled in later, and have a placeholder instead of a number.
+    vars: Vec<Var> = []
+}
+
+/// The key of such a placeholder is this and the pattern's place in `Hi.patterns`. Those of core/late.blood have lower keys.
+const IN_FILE: u64 = 0x100_0000_0000
+
+/// A pattern comes into scope.
+fn Store.hi_begin_alt(mut s: Store, mut l: IfLcl, con: DataCon, texts: [Str], of: Ty) -> u32 {
+    // The first one isn't used.
+    if s.hi.patterns.is_empty() { s.hi.patterns.push(HiPattern { con: DataCon {}, texts: [], of: Ty {}, uniques: fhc.exact.Supply.none(), made: true }) }
+    let at = s.hi.patterns.len().to_u32()
+    let uniques = s.uniques.supply('a')
+    s.hi.patterns.push(HiPattern { con, texts: texts.to_vec(), of, uniques })
+    for i in 0..texts.len() {
+        let local = IfLocal { text: texts[i], pattern: at, index: i.to_u32() }
+        l.tvs.push(local)
+        l.ids.push(local)
+    }
+    l.waits.push(.Pattern { at })
+    at
+}
+
+/// Somebody looks for a type variable: `ex_tvs`.
+fn Store.hi_begin_pattern(mut s: Store, at: u32) {
+    let i = at.to_u64()
+    if s.hi.patterns[i].begun { return }
+    s.hi.patterns[i].begun = true
+    let d = s.datacon_header(s.hi.patterns[i].con)
+    if d.ex_tcvs.len == 0 { return }
+    let u = s.hi_pattern_subst(at)
+    let uniques = s.hi.patterns[i].uniques
+    for k in 0..d.ex_tcvs.len {
+        if k.to_u64() == s.hi.patterns[i].texts.len() { break }
+        let tv = s.var_at(d.ex_tcvs, k)
+        let unique = s.uniques.take(mut uniques)
+        let made = s.inst_ex_var(tv, unique, s.hi.patterns[i].texts[k.to_u64()], u)
+        let v = s.hi_fill(at, k.to_u64(), made)
+        u = s.extend_tcv_subst_with_clone(u, tv, v)
+        s.hi.patterns[i].ex += 1
+    }
+    s.hi.patterns[i].uniques = uniques
+}
+
+/// What the constructor's type variables stand for: the arguments of the type that is matched, and the existential variables that are made.
+priv fn Store.hi_pattern_subst(mut s: Store, at: u32) -> Subst {
+    let i = at.to_u64()
+    let d = s.datacon_header(s.hi.patterns[i].con)
+    let of = s.hi.patterns[i].of
+    let inst_tys = match s.split_ty_con_app(of) { .Some((_, tys)) => tys, .None => Tys {} }
+    let u = s.zip_tv_subst(d.univ_tvs, inst_tys)
+    for k in 0..s.hi.patterns[i].ex {
+        let v = s.hi.patterns[i].vars[k]
+        let tv = s.var_at(d.ex_tcvs, k.to_u32())
+        u = s.extend_tcv_subst_with_clone(u, tv, v)
+    }
+    u
+}
+
+/// A variable of a pattern is made: it goes to its place, if it has one.
+priv fn Store.hi_fill(mut s: Store, at: u32, k: u64, made: Var) -> Var {
+    let i = at.to_u64()
+    if k == s.hi.patterns[i].vars.len() {
+        s.hi.patterns[i].vars.push(made)
+        return made
+    }
+    let v = s.hi.patterns[i].vars[k]
+    let data = s.vars[made.id.to_u64()]
+    s.vars[v.id.to_u64()] = data
+    v
+}
+
+/// Somebody looks for another variable, or at the pattern.
+fn Store.hi_make_pattern(mut s: Store, at: u32) {
+    let i = at.to_u64()
+    if s.hi.patterns[i].made { return }
+    s.hi_begin_pattern(at)
+    s.hi.patterns[i].made = true
+    if s.hi.patterns[i].ended { s.hi.unmade -= 1 }
+    let uniques = s.hi.patterns[i].uniques
+    let unique = s.uniques.take(mut uniques)
+    let ex = s.hi.patterns[i].ex
+    if ex == s.hi.patterns[i].texts.len() { return }
+    let u = s.hi_pattern_subst(at)
+    for k in ex..s.hi.patterns[i].texts.len() {
+        let v = s.hi_pattern_id(at, u, (k - ex).to_u32(), unique)
+        if v.id == 0 { return }
+        let _ = s.hi_fill(at, k, v)
+        unique = s.uniques.take(mut uniques)
+    }
+}
+
+/// The variable for a field of the constructor.
+priv fn Store.hi_pattern_id(mut s: Store, at: u32, u: Subst, field: u32, unique: u64) -> Var {
+    let i = at.to_u64()
+    let con = s.hi.patterns[i].con
+    let (mults, tys) = s.data_con_rep_scaled_tys(con)
+    if tys.len.to_u64() + s.datacon_header(con).ex_tcvs.len.to_u64() != s.hi.patterns[i].texts.len() {
+        s.panic("a damaged pattern in an interface")
+        return Var {}
+    }
+    let ty = s.subst_ty(u, s.ty_at(tys, field))
+    s.look_through_synonym(ty)
+    let text = s.hi.patterns[i].texts[s.hi.patterns[i].texts.len() - (tys.len - field).to_u64()]
+    let name = s.mk_internal_name(unique, OccName { space: .Var, text }, Span {})
+    let v = s.mk_local_id_or_co_var(name, s.mk_mult_mul(s.wired.many_ty, s.ty_at(mults, field)), ty)
+    if s.data_con_arg_is_strict(con, field) { s.set_evaluated(v) } else { v }
+}
+
+/// The right side is read. Variables that nobody has looked at get their places now.
+fn Store.hi_end_alt(mut s: Store, at: u32) {
+    let i = at.to_u64()
+    s.hi.patterns[i].ended = true
+    if s.hi.patterns[i].made { return }
+    s.hi.unmade += 1
+    while s.hi.patterns[i].vars.len() < s.hi.patterns[i].texts.len() {
+        let v = s.add_var(VarData { name: NameId {}, unique: fhc.exact.later(IN_FILE + i), ty: Ty {}, mult: s.wired.many_ty, sort: .Id { scope: .NotExported, details: .Vanilla } })
+        s.hi.patterns[i].vars.push(v)
+    }
+}
+
+/// The alternative at this place in `Store.alts` has this pattern. GHC takes a number when it comes to the end of the variables. If none of them has a placeholder, because there are none or
+/// because they are existential and made, this says that somebody has to look here, too.
+fn Store.hi_note_bare_alt(mut s: Store, alt: u32, at: u32) {
+    let i = at.to_u64()
+    if !s.hi.patterns[i].made && s.hi.patterns[i].ex == s.hi.patterns[i].texts.len() { s.hi.bare_alts.insert(alt, at) }
+}
+
+/// Somebody looks at the variables of an alternative, and none of them has a placeholder.
+fn Store.hi_look_at_bare_alt(mut s: Store, alt: u32) {
+    if s.hi.bare_alts.is_empty() { return }
+    if s.hi.bare_alts.remove(alt) is .Some(at) { s.hi_make_pattern(at) }
 }

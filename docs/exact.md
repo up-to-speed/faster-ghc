@@ -67,7 +67,7 @@ occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfac
   one-shot `ghc -O0 -c`, which is how GHC's own build compiles.
 - **The order of a static reference table is the order of its names' numbers**, and imported names get theirs when their interface file is opened. So step 1 needs
   files opened in GHC's order, which needs GHC's laziness ([hi.md](hi.md)). With `--make` the tables also depend on the modules compiled before in the same process.
-- GHC compiles modules that switch on `-O` themselves (14 in its own packages, 5 in the corpus) until they come out in every byte, too: 3 of the 14 do ([simpl.md](simpl.md)).
+- GHC compiles modules that switch on `-O` themselves (14 in its own packages, 5 in the corpus). The 14 already come out in every byte, but whole packages with `-O` aren't compared yet ([simpl.md](simpl.md)).
 - For step 3 a port must take unique numbers from the supply exactly where GHC does, including laziness: `fhc.exact.Uniques`
   behaves like GHC's `UniqSupply`, whose nodes get a number when first looked at. Keep the calls in place even where it seems pointless.
   Where GHC takes a unique without looking at it, call `take_later`; the stage that first looks at it calls `look`.
