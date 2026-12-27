@@ -96,6 +96,8 @@ fhc puts links to its own in their places.
 - **Programs, test logs and sources are where cabal puts them**, so scripts that look there find them: links to the programs and the logs of test suites in
   `dist-newstyle/build/…`, the plan in `dist-newstyle/cache/plan.json`, and what comes from git in `dist-newstyle/src`. There the folders are called
   `cubix-0.8.0`; cabal's own names end in a hash.
+- **The output of each test suite stays in one piece.** Suites run at the same time, as with cabal, but cabal mixes their lines. In a terminal fhc runs them one after another, so that
+  each has it to itself; `| cat` makes them run at once there, too.
 - **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
   exports: `:load *Module` interprets that module and shows all of it. The real cabal opens the sessions of editors, and those with several components.
 - **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a

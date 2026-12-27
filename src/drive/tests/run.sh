@@ -78,6 +78,52 @@ fi
 check "test options reach the suite" 1 'arguments: ."fail"' "$fhc" test shapes-test --test-options=fail
 check "a failing suite is named" 1 "Tests failed for test:shapes-test from shapes-0.2.1" "$fhc" test shapes-test --test-options=fail
 check "a suite's output can be left out" 0 "!data files: ok" "$fhc" test shapes-test --test-show-details=failures
+# Two suites that wait for each other: only if both run at once does either pass.
+mkdir "$tmp/pair"
+cat >"$tmp/pair/pair.cabal" <<'END'
+cabal-version: 2.4
+name: pair
+version: 0.1
+test-suite ping
+  type: exitcode-stdio-1.0
+  main-is: Meet.hs
+  build-depends: base, directory
+  default-language: Haskell2010
+test-suite pong
+  type: exitcode-stdio-1.0
+  main-is: Meet.hs
+  build-depends: base, directory
+  default-language: Haskell2010
+END
+cat >"$tmp/pair/Meet.hs" <<'END'
+module Main where
+import Control.Concurrent (threadDelay)
+import Control.Monad (unless)
+import System.Directory (doesFileExist)
+import System.Environment (getProgName)
+import System.Exit (exitFailure)
+import System.IO
+main :: IO ()
+main = do
+  me <- getProgName
+  putStrLn (me ++ " starts")
+  hFlush stdout
+  writeFile (me ++ ".here") ""
+  let other = if me == "ping" then "pong" else "ping"
+      wait :: Int -> IO Bool
+      wait 0 = pure False
+      wait n = do { there <- doesFileExist (other ++ ".here"); if there then pure True else threadDelay 100000 >> wait (n - 1) }
+  met <- wait 100
+  hPutStrLn stderr (me ++ (if met then " meets " else " misses ") ++ other)
+  putStrLn (me ++ " ends")
+  unless met exitFailure
+END
+pair() { (cd "$tmp/pair" && rm -f ./*.here && "$fhc" "$@" 2>&1; echo "exit $?") | tr '\n' ' '; }
+"$fhc" build all --enable-tests --project-dir="$tmp/pair" >/dev/null 2>&1
+meeting="Test suite ping: RUNNING... ping starts ping meets pong ping ends Test suite ping: PASS .*Test suite pong: RUNNING... pong starts pong meets ping pong ends Test suite pong: PASS .*exit 0"
+check "suites run at the same time, and what they print doesn't mix" 0 "$meeting" pair test all
+check "also if it is shown as it comes" 0 "$meeting" pair test all --test-show-details=streaming
+(cd "$tmp/pair" && "$fhc" clean)
 check "a program runs with arguments" 0 "^hello$" "$fhc" run shapely -- hello
 check "C files find the headers of other packages in the project" 0 "^twice 18.0$" "$fhc" run shapely
 check "-v0 prints only the program's output" 0 "!Up to date" "$fhc" run -v0 shapely -- hello

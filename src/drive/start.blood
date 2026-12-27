@@ -62,50 +62,140 @@ pub fn stand_in(c: std.sys.Command) -> u8 needs { Machine } fails { Broken } {
     }
 }
 
-/// Runs test suites or benchmarks one after another, from their packages' directories. False if
-/// one fails.
-pub fn Build.run_suites(b: Build, suites: Vec<u64>) -> bool needs { Machine } fails { Broken, std.sys.IoError } {
-    let failed: Vec<str> = []
+/// Runs test suites or benchmarks from their packages' directories. False if one fails.
+///
+/// Suites run at the same time, as with cabal. What they print doesn't mix, though: it looks as if they had run one after another. Those that get the terminal
+/// itself do run one after another, and so do benchmarks, because they would disturb each other.
+pub fn Build.run_suites(b: Build, suites: Vec<u64>) -> bool needs { Machine } fails { Broken } {
     let is_test = b.request.verb == .Test
-    for i in suites {
-        let u = b.plan.units[i]
-        b.report.say(if is_test { "Running 1 test suites..." } else { "Running 1 benchmarks..." })
-        let begins = "${if is_test { "Test suite" } else { "Benchmark" }} ${u.name()}: RUNNING..."
-        b.report.say(begins)
-        let c = std.sys.command(b.setup.program(u))
-        c.args = b.request.args.clone()
-        c.cwd = u.package.dir.clone()
-        c.env = .Some(b.surroundings(u))
-        b.report.command(c)
-        let details: Details = if is_test { b.request.details } else { .Direct }
-        let (end, said) = details.run(c) catch { std.sys.IoError { .. } => fail Broken { text: "Error: ${c.program} can't be started." } }
-        let ok = end is .Code { code: 0 }
-        if is_test {
-            let log = u.cabal_log()
-            let ends = "Test suite ${u.name()}: ${if ok { "PASS" } else { "FAIL" }}\nTest suite logged to: $log"
-            std.sys.Fs.make_dir_all(std.path.parent(log) catch { NotFound => "/" })?
-            std.sys.Fs.write_atomic(log, "$begins\n$said$ends\n")?
-            if details == .Always || details == .Failures && !ok { std.sys.Stdio.write_out("$said\n")? }
-            b.report.say(fhc.cabal.wrap_text(ends))
-            b.report.say(if ok { "1 of 1 test suites (1 of 1 test cases) passed." } else { "0 of 1 test suites (0 of 1 test cases) passed." })
-        } else { b.report.say("Benchmark ${u.name()}: ${if ok { "FINISH" } else { "ERROR" }}") }
-        if !ok {
-            if end is .Signal { number } { complain("${u.name()} was killed by signal $number.") }
-            failed.push(u.full_name())
-        }
+    let on_terminal = b.request.details == .Direct && (std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2))
+    let lanes = if is_test && !on_terminal { std.num.min(b.jobs(), suites.len()) } else { 1 }
+    let commands = [ b.suite_command(b.plan.units[i]) for i in suites ]
+    let ends: Vec<Ended> = [ Ended { ok: false, why: "" } for _ in suites ]
+    if lanes < 2 {
+        for k in 0..suites.len() { ends[k] = b.run_suite(b.plan.units[suites[k]], commands[k], true, { text => std.sys.Stdio.write_out(text) catch { _ => () } }) }
+    } else {
+        let turns = std.sync.Mutex.new(Turns.new(suites.len()))
+        let done = std.tasks.run_workers(lanes, { _ => b.run_in_turn(suites, commands, turns) })
+        for list in done { for (k, end) in list { ends[k] = end.clone() } }
+        let _ = std.sync.Mutex.into_inner(move turns)
     }
-    for name in failed { complain("Error: [Cabal-7125]\n${if is_test { "Tests" } else { "Benchmarks" }} failed for $name.\n") }
-    failed.is_empty()
+    for e in ends { if e.why != "" { complain(e.why) } }
+    for k in 0..suites.len() {
+        if !ends[k].ok { complain("Error: [Cabal-7125]\n${if is_test { "Tests" } else { "Benchmarks" }} failed for ${b.plan.units[suites[k]].full_name()}.\n") }
+    }
+    ends.all({ e => e.ok })
 }
 
-/// Runs a test suite. Returns what it printed, too, unless that went to the terminal.
-fn Details.run(d: Details, c: std.sys.Command) -> (std.sys.Exit, str) needs { Machine } fails { std.sys.IoError } {
-    if d != .Direct {
-        let (end, said) = fhc.cabal.recorded(c, d == .Streaming)?
-        return (end, std.text.from_utf8_lossy(said.view_of()))
+/// Runs suites as long as there are some that nobody has begun. Returns how these ended, with their places in `suites`.
+fn Build.run_in_turn(
+    b: Build, suites: Vec<u64>, commands: Vec<std.sys.Command>, turns: std.sync.Mutex<Turns>
+) -> Vec<(u64, Ended)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mine: Vec<(u64, Ended)> = []
+    loop {
+        let k = turns.with({ t => t.take() })
+        if k == suites.len() { break }
+        mine.push((k, b.run_suite(b.plan.units[suites[k]], commands[k], false, { text => hear(turns, k, text) })))
+        turns.with({ t => t.end(k) })
     }
-    let c = c.clone()
-    c.stdout = .Inherit
-    c.stderr = .Inherit
-    (std.sys.Process.run_status(c)?.status, "")
+    mine
+}
+
+/// How a suite ended, and what there is to say about it at the end of everything.
+struct Ended { ok: bool, why: str }
+
+/// What several suites say at the same time. The first of those that haven't ended prints as it goes; what the others say waits for their turn.
+struct Turns { taken: u64, first: u64, kept: Vec<std.bytes.Bytes>, ended: Vec<bool> }
+
+fn Turns.new(count: u64) -> Turns { Turns { taken: 0, first: 0, kept: [ std.bytes.Bytes.new() for _ in 0..count ], ended: Vec.filled(count, false) } }
+
+/// The next suite to run, or how many there are if none is left.
+fn Turns.take(mut t: Turns) -> u64 {
+    let next = t.taken
+    if next < t.ended.len() { t.taken = next + 1 }
+    next
+}
+
+fn Turns.say(mut t: Turns, k: u64, text: [u8]) needs { std.sys.Stdio } {
+    if k == t.first { std.sys.Stdio.write_out(text) catch { _ => () } } else { t.kept[k].push_bytes(text) }
+}
+
+fn hear(turns: std.sync.Mutex<Turns>, k: u64, text: [u8]) needs { std.sys.Stdio } { turns.with({ t => t.say(k, text) }) }
+
+fn Turns.end(mut t: Turns, k: u64) needs { std.sys.Stdio } {
+    t.ended[k] = true
+    while t.first < t.ended.len() && t.ended[t.first] {
+        t.first = t.first + 1
+        if t.first == t.ended.len() { break }
+        std.sys.Stdio.write_out(t.kept[t.first].view_of()) catch { _ => () }
+        t.kept[t.first].clear()
+    }
+}
+
+fn Build.suite_command(b: Build, u: Unit) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(b.setup.program(u))
+    c.args = b.request.args.clone()
+    c.cwd = u.package.dir.clone()
+    c.env = .Some(b.surroundings(u))
+    c
+}
+
+/// Runs a suite or a benchmark, and keeps a suite's log. If it is `alone`, it may have the terminal.
+fn Build.run_suite(b: Build, u: Unit, c: std.sys.Command, alone: bool, say: |[u8]| -> ()) -> Ended needs { std.sys.Fs, std.sys.Process } {
+    let is_test = b.request.verb == .Test
+    let begins = "${if is_test { "Test suite" } else { "Benchmark" }} ${u.name()}: RUNNING..."
+    b.report.tell("${if is_test { "Running 1 test suites..." } else { "Running 1 benchmarks..." }}\n$begins", say)
+    if b.report.verbosity > 1 { b.report.tell("Running: ${c.program} ${std.text.join(c.args, " ")}", say) }
+    let details: Details = if is_test { b.request.details } else { .Direct }
+    let (end, said) = details.run(c, alone, say) catch { std.sys.IoError { .. } => { return Ended { ok: false, why: "Error: ${c.program} can't be started." } } }
+    let ok = end is .Code { code: 0 }
+    if is_test {
+        let log = u.cabal_log()
+        let ends = "Test suite ${u.name()}: ${if ok { "PASS" } else { "FAIL" }}\nTest suite logged to: $log"
+        try {
+            std.sys.Fs.make_dir_all(std.path.parent(log) catch { NotFound => "/" })?
+            std.sys.Fs.write_atomic(log, "$begins\n$said$ends\n")?
+        } catch { std.sys.IoError { .. } => { return Ended { ok: false, why: "Error: $log can't be written." } } }
+        if details == .Always || details == .Failures && !ok { say(std.bytes.of_str("$said\n")) }
+        b.report.tell(fhc.cabal.wrap_text(ends), say)
+        b.report.tell(if ok { "1 of 1 test suites (1 of 1 test cases) passed." } else { "0 of 1 test suites (0 of 1 test cases) passed." }, say)
+    } else { b.report.tell("Benchmark ${u.name()}: ${if ok { "FINISH" } else { "ERROR" }}", say) }
+    Ended { ok, why: if end is .Signal { number } { "${u.name()} was killed by signal $number." } else { "" } }
+}
+
+/// Runs a test suite. Returns what it printed, too, unless it had the terminal or this program's output to itself.
+fn Details.run(d: Details, c: std.sys.Command, alone: bool, say: |[u8]| -> ()) -> (std.sys.Exit, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if d == .Direct && alone {
+        let c = c.clone()
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+        return (std.sys.Process.run_status(c)?.status, "")
+    }
+    // What goes to a place of its own needs no order.
+    let errors: std.sys.Stream = if d == .Direct && !same_outputs() { .Inherit } else { .MergeStdout }
+    let (end, said) = fhc.cabal.heard(c, errors, { text => if d == .Direct || d == .Streaming { say(text) } })?
+    (end, if d == .Direct { "" } else { std.text.from_utf8_lossy(said.view_of()) })
+}
+
+/// Whether this program's stdout and stderr are the same file or pipe, as after `2>&1`.
+fn same_outputs() -> bool needs { std.sys.Fs } {
+    let one = std.sys.Fs.stat("/dev/fd/1") catch { _ => { return false } }
+    let two = std.sys.Fs.stat("/dev/fd/2") catch { _ => { return false } }
+    one.file_id() is .Some(id) && two.file_id() == .Some(id)
+}
+
+test "what suites say at the same time comes out one after another" {
+    provide { std.sys.Stdio.Capture } {
+        let t = Turns.new(3)
+        assert [t.take(), t.take(), t.take(), t.take()] == [0, 1, 2, 3]
+        t.say(1, std.bytes.of_str("b1 "))
+        t.say(0, std.bytes.of_str("a1 "))
+        t.say(2, std.bytes.of_str("c1 "))
+        t.end(1)
+        t.say(0, std.bytes.of_str("a2 "))
+        t.end(0)
+        t.say(2, std.bytes.of_str("c2 "))
+        t.end(2)
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "a1 a2 b1 c1 c2 "
+    }
 }
