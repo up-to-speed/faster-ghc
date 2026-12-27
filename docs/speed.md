@@ -87,6 +87,9 @@ loop inside a loop.
 - **A program gets only the object files that it needs** (`src/link/choose.blood`), as if the project's libraries were archives, which they are
   with cabal. Programs that are linked together share what was read of each file. Cubix's 25 programs take 0.14 s; with all object files of
   each library, 17 of them took 0.53 s, and the linker needed 2.3 GB instead of 1.0.
+- **Names that GHC makes from numbers stay out of programs** (`is_number` in `src/link/tail.blood`). Nobody looks for `_Lc1aB_info`, and such names
+  took a fifth of a program of 50 MB.
+- **At most three programs are written at once.** Twelve files of 43 MB took 98 ms with three writers, 170 ms with six and 188 ms with one, on battery.
 - **A program loads one library instead of a hundred** (`src/link/bundle.blood`). macOS takes more than a millisecond for each,
   mostly to read its list of names, 0.2 s in all. This one exports a single name. Another process makes it, so no build waits.
 - **That library has one path, in the cache.** macOS searches a library for malware when it is new, a second for 280 MB, and again
@@ -232,3 +235,14 @@ enough of it (`src/exact/backend/threads.blood`). The file is the same with any 
 - **For the Blood code:** `--opt 3` (nothing) and `--lto thin` (1%). `--pgo` gives 8%, but every build would need a recorded
   profile first.
 - **For the builder:** reserving memory for sections ahead of time.
+
+## What might still help
+
+What these two would gain is not measured:
+
+- **A higher priority for the module that everybody waits for.** `Cubix.Language.Haskell.Modularized` ends a build of all of Cubix from nothing. It takes 1.5 s if
+  it is compiled alone and 3.4 s beside eleven others, both at 2.5 GHz. `Schedule` knows which modules hold up the most, so the process that compiles them could
+  ask macOS for a fast processor (`pthread_set_qos_class_self_np`).
+- **Fewer page faults.** The same build has 1.15 million of them, for 19 GB, and macOS needs 4.4 to 6 of the 37 to 44 s of processor time for them. A compiler
+  process with more than 600 MB returns what it has freed after each module (`ENOUGH` in `src/drive/exact_worker.blood`), and gets it again for the next one.
+  A vector that grows moves to new pages, too.
