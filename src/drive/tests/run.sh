@@ -194,6 +194,9 @@ mv "$tmp/library" "$FHC_CACHE/bundles/$library"
 export FHC_BUNDLE=off
 check "programs can do without it" 0 "Linking" relink
 check "then they load each package's own library" 0 "libHSbase" otool -L "$shapely"
+# A devenv shell points DEVELOPER_DIR to a folder of Nix without a compiler, and the first clang on PATH doesn't find its own headers.
+in_devenv() { rm -rf "$FHC_CACHE/start"; cp "$tmp/gnu/cp" "$tmp/gnu/clang"; DEVELOPER_DIR=$tmp/gnu PATH=$tmp/gnu:$PATH relink; }
+check "in a devenv shell a program links that is the first with its runtime options" 0 "Linking" in_devenv
 unset FHC_BUNDLE
 
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
