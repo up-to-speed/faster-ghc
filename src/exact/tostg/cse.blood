@@ -1,0 +1,295 @@
+/// Common constructor applications: what is there already isn't made again. A `case` whose branches all give back what it looked at goes away, too.
+///
+/// Ported from GHC.Stg.CSE. CorePrep and unarisation have given each local variable a name of its own, so `substBndr` has something to rename only in `enter_params`.
+namespace fhc.exact.tostg
+
+/// `CseEnv`
+@derive(Copy)
+priv struct CseScope {
+    /// `ce_conAppMap`: the newest of `StgCse.apps` with each hash
+    apps: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `ce_subst`: rows of `m.vars` by names
+    subst: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `ce_bndrMap`: the same for binders of a `case` that only looks at a variable
+    same: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// See `enter_params`.
+    low: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+/// A constructor application with normalised arguments, the variable that has it, and an older one with the same hash.
+@derive(Copy)
+priv struct SeenApp { con: u32, args: fhc.exact.List, var: u32, before: u32 }
+
+priv struct StgCse {
+    /// The first is a dummy.
+    apps: Vec<SeenApp>
+    depth: u32
+}
+
+/// How deeply expressions may nest, chains of `let` not counted.
+const MOST_STG_NESTED: u32 = 12000
+
+/// `stgCse`
+pub fn ToStg.stg_cse(mut t: ToStg) {
+    let c = StgCse { apps: [SeenApp { con: 0, args: fhc.exact.List {}, var: 0, before: 0 }], depth: 0 }
+    let low = fhc.exact.Map64 {}
+    for i in 0..t.m.tops.len() {
+        let .Bind { bind } = t.m.tops[i] else { continue }
+        let b = t.m.binds[bind.to_u64()]
+        let l = b.items
+        let before = low
+        for k in l.from..l.from + l.len { low = t.with_low(low, t.m.rhss[k.to_u64()].var) }
+        let mark = t.s.maps.mark()
+        for k in l.from..l.from + l.len {
+            if t.m.rhss[k.to_u64()].rhs is .Closure { free, update, params, body } {
+                // GHC doesn't take note of these parameters, nor of the variable itself unless the binding is recursive.
+                let new = c.expr(mut t, CseScope { low: if b.rec { low } else { before } }, body)
+                t.m.rhss[k.to_u64()].rhs = .Closure { free, update, params, body: new }
+            }
+        }
+        c.apps.truncate(1)
+        t.s.maps.release(mark)
+    }
+}
+
+/// `stgCseExpr`: changes an expression where it is, and says which place has the result.
+priv fn StgCse.expr(mut c: StgCse, mut t: ToStg, scope: CseScope, start: u32) -> u32 {
+    if c.depth == MOST_STG_NESTED {
+        t.s.panic("STG expressions nested too deeply for -O")
+        return start
+    }
+    c.depth += 1
+    let env = scope
+    let e = start
+    // The first and the last `let` of a chain that are still there
+    let (first, last) = (0u32, 0u32)
+    loop {
+        let (bind, body) = match t.m.exprs[e.to_u64()] { .Let { bind, body } | .LetNoEscape { bind, body } => (bind, body), _ => break }
+        if c.bind(mut t, mut env, bind) {
+            if last == 0 { first = e } else { t.set_body(last, e) }
+            last = e
+        }
+        e = body
+    }
+    let end = c.node(mut t, env, e)
+    c.depth -= 1
+    if last == 0 { return end }
+    t.set_body(last, end)
+    first
+}
+
+/// Gives a `let` another body.
+fn ToStg.set_body(mut t: ToStg, at: u32, new: u32) {
+    match t.m.exprs[at.to_u64()] {
+        .Let { bind, .. } => t.m.exprs[at.to_u64()] = .Let { bind, body: new }
+        .LetNoEscape { bind, .. } => t.m.exprs[at.to_u64()] = .LetNoEscape { bind, body: new }
+        _ => {}
+    }
+}
+
+priv fn StgCse.node(mut c: StgCse, mut t: ToStg, env: CseScope, e: u32) -> u32 {
+    let at = e.to_u64()
+    match t.m.exprs[at] {
+        .App { fun, args } => {
+            let new = t.renamed_args(env.subst, args)
+            t.m.exprs[at] = .App { fun: t.renamed_var(env.subst, fun), args: new }
+            e
+        }
+        .OpApp { op, args, results, tycon } => {
+            let new = t.renamed_args(env.subst, args)
+            t.m.exprs[at] = .OpApp { op, args: new, results, tycon }
+            e
+        }
+        .ConApp { con, args, slots } => {
+            let new = t.renamed_args(env.subst, args)
+            let other = c.find(mut t, env, con, new)
+            t.m.exprs[at] = if other != 0 { .App { fun: other, args: fhc.exact.List {} } } else { .ConApp { con, args: new, slots } }
+            e
+        }
+        .Case { scrut, binder, type_, alts } => {
+            let looked = c.expr(mut t, env, scrut)
+            let inner = env
+            if t.m.exprs[looked.to_u64()] is .App { fun, args } && args.len == 0 {
+                // `addTrivCaseBndr`
+                let same = t.renamed_var(env.same, fun)
+                inner.same = t.s.maps.insert(inner.same, t.name_key(binder), same)
+            }
+            // `stgCaseBndrInScope`
+            let has_binder = !(type_ is .MultiVal { .. })
+            let all = true
+            for i in alts.from.to_u64()..alts.from.to_u64() + alts.len.to_u64() {
+                let a = t.m.alts[i]
+                let within = inner
+                if has_binder && a.con is .Data { con } {
+                    let args = t.args_of(a.vars)
+                    within = c.add(mut t, inner, binder, con, args)
+                }
+                let body = c.expr(mut t, within, a.body)
+                t.m.alts[i].body = body
+                let gives_back = t.m.exprs[body.to_u64()] is .App { fun, args } && args.len == 0 && t.name_key(fun) == t.name_key(binder)
+                all = all && gives_back
+            }
+            // `mkStgCase`
+            if all { return looked }
+            t.m.exprs[at] = .Case { scrut: looked, binder, type_, alts }
+            e
+        }
+        _ => e
+    }
+}
+
+/// `stgCseBind`: changes a binding where it is, and what is in scope after it. The result says whether anything is left of the binding.
+priv fn StgCse.bind(mut c: StgCse, mut t: ToStg, mut env: CseScope, bind: u32) -> bool {
+    let l = t.m.binds[bind.to_u64()].items
+    let kept = l.from
+    for k in l.from..l.from + l.len {
+        let x = t.m.rhss[k.to_u64()]
+        match x.rhs {
+            .Con { con, args } => {
+                let new = t.renamed_args(env.subst, args)
+                let other = c.find(mut t, env, con, new)
+                let v = t.of[x.var.to_u64()]
+                if other != 0 && !(v.id != 0 && t.s.id_occ(v) is .LoopBreaker { .. }) {
+                    env.subst = t.s.maps.insert(env.subst, t.name_key(x.var), other)
+                    continue
+                }
+                env = c.add(mut t, env, x.var, con, new)
+                x.rhs = .Con { con, args: new }
+            }
+            .Closure { free, update, params, body } => {
+                let low = env.low
+                t.enter_params(mut low, params)
+                let new = c.expr(mut t, CseScope { apps: fhc.exact.Map64 {}, low, ..env }, body)
+                x.rhs = .Closure { free, update, params, body: new }
+            }
+        }
+        t.m.rhss[kept.to_u64()] = x
+        kept += 1
+    }
+    t.m.binds[bind.to_u64()].items.len = kept - l.from
+    kept > l.from
+}
+
+// ---- Constructor applications ----
+
+/// `addDataCon`
+priv fn StgCse.add(mut c: StgCse, mut t: ToStg, env: CseScope, var: u32, con: u32, args: fhc.exact.List) -> CseScope {
+    if args.len == 0 { return env }
+    let normal = t.renamed_args(env.same, args)
+    let hash = t.hash_of_app(con, normal)
+    c.apps.push(SeenApp { con, args: normal, var, before: t.s.maps.get(env.apps, hash) })
+    CseScope { apps: t.s.maps.insert(env.apps, hash, (c.apps.len() - 1).to_u32()), ..env }
+}
+
+/// `envLookup`, or 0
+priv fn StgCse.find(c: StgCse, mut t: ToStg, env: CseScope, con: u32, args: fhc.exact.List) -> u32 {
+    if args.len == 0 || env.apps.is_empty() { return 0 }
+    let normal = t.renamed_args(env.same, args)
+    let at = t.s.maps.get(env.apps, t.hash_of_app(con, normal))
+    while at != 0 {
+        let x = c.apps[at.to_u64()]
+        if x.args.len == normal.len && t.m.cons[x.con.to_u64()].name == t.m.cons[con.to_u64()].name {
+            let same = true
+            for i in 0..normal.len { same = same && t.is_same_arg(t.m.args[(x.args.from + i).to_u64()], t.m.args[(normal.from + i).to_u64()]) }
+            if same { return x.var }
+        }
+        at = x.before
+    }
+    0
+}
+
+priv fn ToStg.hash_of_app(t: ToStg, con: u32, args: fhc.exact.List) -> u64 {
+    let h = t.m.cons[con.to_u64()].name.to_u64()
+    for i in args.from..args.from + args.len {
+        let x = match t.m.args[i.to_u64()] {
+            .Var { id } => t.name_key(id)
+            .Lit { lit: .Char { value } } => value.to_u64()
+            .Lit { lit: .Number { value, .. } } => value.lo
+            .Lit { .. } => 1
+        }
+        h = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        h = h ^ h >> 29
+    }
+    h
+}
+
+/// Whether two arguments are equal. Of floating point literals this knows only the bits: two that differ in the source and not in the machine count as one.
+priv fn ToStg.is_same_arg(t: ToStg, a: fhc.exact.stg.Arg, b: fhc.exact.stg.Arg) -> bool {
+    match (a, b) {
+        (.Var { id: x }, .Var { id: y }) => t.name_key(x) == t.name_key(y)
+        (.Lit { lit: x }, .Lit { lit: y }) => is_same_lit(x, y)
+        _ => false
+    }
+}
+
+priv fn is_same_lit(a: fhc.exact.stg.Lit, b: fhc.exact.stg.Lit) -> bool {
+    match (a, b) {
+        (.Char { value: x }, .Char { value: y }) => x == y
+        (.Number { kind: k, value: x }, .Number { kind: l, value: y }) => k == l && x == y
+        (.String { text: x }, .String { text: y }) => x == y
+        (.NullAddr, .NullAddr) => true
+        (.Rubbish { rep: x }, .Rubbish { rep: y }) => x == y
+        (.Float { bits: x, .. }, .Float { bits: y, .. }) => x == y
+        (.Double { bits: x, .. }, .Double { bits: y, .. }) => x == y
+        (.Label { text: x, suffix: m, function: f }, .Label { text: y, suffix: n, function: g }) => x == y && m == n && f == g
+        _ => false
+    }
+}
+
+// ---- Variables ----
+
+/// `substBndrs` for the parameters of a function. Only one name can be in scope already: `void`, the parameter of all functions that would have none without it. Then it gets a
+/// number with the tag `X` (`uniqAway`). Nothing refers to it. `low` holds the uniques in scope up to those: the number depends on the greatest of them.
+fn ToStg.enter_params(mut t: ToStg, mut low: fhc.exact.Map64, params: fhc.exact.List) {
+    for i in params.from.to_u64()..params.from.to_u64() + params.len.to_u64() {
+        let var = t.m.words[i]
+        let row = t.m.vars[var.to_u64()]
+        let name = t.s.names.names[row.name.to_u64()]
+        if t.s.maps.has(low, name.unique) {
+            name.unique = t.s.fresh_local_unique(low)
+            row.name = t.s.names.add(name)
+            var = t.add_var(row, t.of[var.to_u64()])
+            t.m.words[i] = var
+        }
+        low = t.with_low(low, var)
+    }
+}
+
+/// See `enter_params`.
+fn ToStg.with_low(mut t: ToStg, low: fhc.exact.Map64, var: u32) -> fhc.exact.Map64 {
+    let unique = t.s.names.names[t.m.vars[var.to_u64()].name.to_u64()].unique
+    if fhc.exact.unique_tag(unique) > 'X' { low } else { t.s.maps.insert(low, unique, 1) }
+}
+
+/// What maps of variables have as keys: the name.
+fn ToStg.name_key(t: ToStg, var: u32) -> u64 { t.m.vars[var.to_u64()].name.to_u64() }
+
+/// A list of variables as arguments
+priv fn ToStg.args_of(mut t: ToStg, vars: fhc.exact.List) -> fhc.exact.List {
+    let args: Vec<fhc.exact.stg.Arg> = [.Var(t.m.words[k.to_u64()]) for k in vars.from..vars.from + vars.len]
+    t.add_args(args)
+}
+
+/// `substVar`, `normaliseId`
+fn ToStg.renamed_var(t: ToStg, map: fhc.exact.Map64, var: u32) -> u32 {
+    if map.is_empty() { return var }
+    let new = t.s.maps.get(map, t.name_key(var))
+    if new == 0 { var } else { new }
+}
+
+/// `substArgs`, `normaliseConArgs`
+fn ToStg.renamed_args(mut t: ToStg, map: fhc.exact.Map64, args: fhc.exact.List) -> fhc.exact.List {
+    if map.is_empty() { return args }
+    let new: Vec<fhc.exact.stg.Arg> = []
+    let same = true
+    for i in args.from..args.from + args.len {
+        let a = t.m.args[i.to_u64()]
+        if a is .Var { id } {
+            let to = t.renamed_var(map, id)
+            same = same && to == id
+            a = .Var(to)
+        }
+        new.push(a)
+    }
+    if same { args } else { t.add_args(new) }
+}
