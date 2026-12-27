@@ -143,5 +143,6 @@ that is accepted always follow the pragmas.
 | The modules of GHC's test suite that it accepts with warnings, against GHC's own functions | `python3 -I tests/rn/suite/run.py --texts` |
 | The modules of GHC's test suite that it refuses: each message against GHC's | `python3 -I tests/rn/suite/run.py --refused` |
 | Real modules with one typical mistake each, such as a lost bracket or a misspelt name | `python3 -I tests/errors/edits.py OUT -n 600 --kinds text FOLDER..` makes them, `run.py --list OUT/list.txt --refused` compares |
+| The same in a project that fhc has built, modules with splices too, and how long the user waits for the message | `python3 -I tests/errors/project.py dist-newstyle/fhc/exact/order.json OUT` |
 
 `--make` knows where the names of the package's other modules are defined and says so ("originally defined in ‘M’ at src/M.hs:3:1"); `ghc -c` and fhc don't. `warnings.py` leaves that out.
