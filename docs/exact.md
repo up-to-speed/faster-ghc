@@ -36,12 +36,12 @@ Where the stages stand:
 |---|---|
 | Assembler | done: 1,326 of 1,326 objects are clang's ([asm.md](asm.md)) |
 | Native code | done: 2,578 of 2,578 objects are GHC's when it starts from GHC's raw Cmm ([ncg.md](ncg.md)) |
-| Cmm passes | done for `-O0`: 888,768 of 888,768 groups are GHC's, with all their unique numbers ([cmm.md](cmm.md)) |
-| Core to STG | done for `-O0`, CorePrep included: 425,948 of 425,951 bindings after CorePrep and 433,256 of 434,015 of the final STG are GHC's, uniques included, in GHC's own packages (`ghc` too) and Hackage; 757 of the others are in modules that switch `-O` on themselves ([tostg.md](tostg.md)) |
-| STG to Cmm | done for `-O0`: 655,518 of 655,518 groups of GHC's own packages are GHC's, with all their unique numbers. From GHC's STG on to the object file, 3,498 of 3,498 objects are GHC's ([stgcmm.md](stgcmm.md)) |
+| Cmm passes | done: 888,768 of 888,768 groups at `-O0` and 1,853 of 1,853 at `-O2` are GHC's, with all their unique numbers ([cmm.md](cmm.md)) |
+| Core to STG | done for `-O0`, CorePrep included: 425,948 of 425,951 bindings after CorePrep and 433,256 of 434,015 of the final STG are GHC's, uniques included, in GHC's own packages (`ghc` too) and Hackage; 757 of the others are in modules that switch `-O` on themselves. The passes that `-O` adds are there, too ([tostg.md](tostg.md)) |
+| STG to Cmm | done: 655,518 of 655,518 groups of GHC's own packages at `-O0` and 1,839 of 1,839 at `-O2` are GHC's, with all their unique numbers. From GHC's STG on to the object file, 3,498 of 3,498 objects are GHC's ([stgcmm.md](stgcmm.md)) |
 | The whole back end | `fhc.exact.backend.compile`, from the tidied program to the object file: 3,030 of 3,081 object files are GHC's; the other 51 differ only in numbers of local labels ([tostg.md](tostg.md), "Numbers"). `Data.Map.Internal` takes 23 ms; GHC takes 190 ms for the same stages without the assembler |
 | Desugarer | done: 3,132 of 3,146 modules of Hackage and GHC's own packages are GHC's (names without unique numbers), none differs ([ds.md](ds.md)) |
-| Core passes | done for `-O0`: after each of the three passes, 3,126 of 3,146 modules of GHC's own packages and Hackage are GHC's, uniques included; the others switch `-O` on themselves, but for one that imports such a module ([simpl.md](simpl.md)) |
+| Core passes | done for `-O0`: after each of the three passes, 3,126 of 3,146 modules of GHC's own packages and Hackage are GHC's, uniques included; the others switch `-O` on themselves, but for one that imports such a module. All 25 passes of `-O2` make GHC's program of the 14 modules in GHC's own packages that ask for `-O`, unique numbers aside ([simpl.md](simpl.md)) |
 | Types and coercions | done: GHC's functions on them, which all stages before STG use ([core.md](core.md)) |
 | Deriving | done: on 627 of 627 groups of declarations of Hackage and GHC's own packages the instances, their code and all unique numbers are GHC's ([deriving.md](deriving.md)) |
 | State of the front end | done: `Tc`, constraints, evidence, origins, for the renamer, the type checker and the desugarer ([typecheck.md](typecheck.md)) |
@@ -67,7 +67,7 @@ occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfac
   one-shot `ghc -O0 -c`, which is how GHC's own build compiles.
 - **The order of a static reference table is the order of its names' numbers**, and imported names get theirs when their interface file is opened. So step 1 needs
   files opened in GHC's order, which needs GHC's laziness ([hi.md](hi.md)). With `--make` the tables also depend on the modules compiled before in the same process.
-- Modules that switch on `-O` themselves are outside this goal (13 in GHC's source, 5 in the corpus): GHC compiles them.
+- GHC compiles modules that switch on `-O` themselves (14 in its own packages, 5 in the corpus) until they come out in every byte, too: 3 of the 14 do ([simpl.md](simpl.md)).
 - For step 3 a port must take unique numbers from the supply exactly where GHC does, including laziness: `fhc.exact.Uniques`
   behaves like GHC's `UniqSupply`, whose nodes get a number when first looked at. Keep the calls in place even where it seems pointless.
   Where GHC takes a unique without looking at it, call `take_later`; the stage that first looks at it calls `look`.

@@ -10,7 +10,7 @@ cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export tmp
-blood build fhc.exact.ncg.tool.main -o "$tmp/ncg" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.ncg.tool.main "$tmp/ncg" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 mkdir -p "$tmp"/{stored,ghc,static,dynamic}/{dump,o}
 gunzip -c tests/ncg/Forms.rawcmm.gz > "$tmp/stored/dump/Forms.rawcmm"
 cp tests/ncg/Forms.object "$tmp/stored/o/Forms.o"

@@ -31,7 +31,8 @@ such instructions; clang refuses them then.
 | `layout.blood` | puts the blocks in their final order, drops jumps to the next block, helps branches over more than a megabyte (`makeFarBranches`) | `BlockLayout.hs`, `AArch64/CodeGen.hs` |
 | `emit.blood` | prints into the assembler | `AArch64/Ppr.hs` |
 
-Constant folding is shared with the Cmm passes: `fhc.exact.cmm.Group.fold` in `src/exact/cmm/opt.blood` (`GHC.Cmm.Opt`).
+Constant folding is shared with the Cmm passes: `fhc.exact.cmm.Group.fold` in `src/exact/cmm/opt.blood` (`GHC.Cmm.Opt`). With `-O` those have done it already, and
+`Config.constant_folding` is off.
 
 ## Uniques
 

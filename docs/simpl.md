@@ -68,7 +68,9 @@ have arity 0 here and no unfoldings, apart from constructors, class methods, pri
 3. Exitify, FloatOut (now calls with more arguments than the function's arity, too), CSE, FloatIn, simplifier
 4. LiberateCase\*, simplifier\*, SpecConstr\*, simplifier\*, CSE\*, simplifier\*, demand analysis
 
-**No module is compiled with them yet**: a module that asks for `-O` goes to GHC until the later stages can do it, too. Its interface would also need what the code generator finds out.
+**fhc still gives a module that asks for `-O` to GHC.** The passes and all later stages are there, and of the 14 modules in GHC's own packages that ask for `-O` or one of its passes,
+`GHC.Prelude`, `GHC.Prelude.Basic` and `Distribution.Compat.CharParsing` come out as GHC's in every byte. In the others some unique numbers are missing, and those are in the names of
+local labels. The tools `out/compile` and `out/whole` compile such modules with `--unfinished`.
 
 **With `-O` the simplifier sees what interface files say about functions**: unfoldings, rules, arities, strictness (`s.hi.pragmas`). Each is read when something first
 looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: every pass that goes through a stable one must use it.
@@ -133,8 +135,8 @@ With `-O0`:
 
 8 modules of `ghc`, 6 of the other packages and 5 from Hackage switch on `-O` or one of its passes themselves. The last one from Hackage and the one of the test suite import such a module.
 
-**The passes of `-O2`, one after another, make GHC's program of all 14 modules** in GHC's own packages that ask for `-O` or one of its passes. Only unique numbers aren't compared yet,
-because the exporter itself looks at things that GHC would look at later. Its stage `passes` writes the program before each pass (`M.p00`, `M.p01`, ..). `--in-turn` starts with `M.p00` and
+**The passes of `-O2`, one after another, make GHC's program of all 14 modules** in GHC's own packages that ask for `-O` or one of its passes. Unique numbers aren't compared there,
+because the exporter itself looks at things that GHC would look at later; its stage `counts` only writes how many GHC has taken before each step. Its stage `passes` writes the program before each pass (`M.p00`, `M.p01`, ..). `--in-turn` starts with `M.p00` and
 gives each pass what ours made before; without it each pass gets GHC's program. `tests/simpl/Passes.hs` gives each of them something to do. By hand (`--join` names the interface files that
 the programs may use, HOMES is a list of those of their own package):
 
@@ -178,6 +180,6 @@ and before two sides are compared, a look at their type constructors tells most 
 
 ## Missing
 
-- What the stages after the passes of `-O` do for such a module. GHC compiles it until they can.
+- Some of GHC's unique numbers with `-O`, above all in worker/wrapper. GHC compiles such a module until they are there.
 - `-fspecialise-aggressively`, `-fpolymorphic-specialisation`, and `SpecConstr`'s annotations (`ForceSpecConstr`).
 - Ticks of `-g`, `-prof` and `-fhpc`: only those of `SCC` are there.

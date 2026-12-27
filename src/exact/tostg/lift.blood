@@ -1,0 +1,470 @@
+/// Lambda lifting: a local function becomes one of the top level, with its free variables as more parameters, if the program then allocates less.
+///
+/// Ported from GHC.Stg.Lift and GHC.Stg.Lift.{Analysis, Monad, Types, Config}. CorePrep and unarisation have given each local variable a name of
+/// its own, so `substBndr` has something to rename only in `enter_params`.
+namespace fhc.exact.tostg
+
+/// `Skeleton`: which closures an expression allocates.
+@derive(Copy)
+priv enum Skeleton {
+    /// `NilSk`
+    Nothing
+    /// `ClosureSk`
+    Closure { free: fhc.exact.DMap, inside: u32 }
+    /// `RhsSk`: how often a function is called
+    Function { card: u8, inside: u32 }
+    /// `AltSk`
+    Either { a: u32, b: u32 }
+    /// `BothSk`
+    Both { a: u32, b: u32 }
+}
+
+/// `FloatLang`
+@derive(Copy)
+priv enum Lifted { Start, End, Top { top: fhc.exact.stg.Top }, Bind { bind: u32 } }
+
+/// What is in scope: rows of the lifted functions, and 1 + the place in `Lifter.free` of what each gets as more arguments, by the old names (`e_subst`, `e_expansions`).
+@derive(Copy)
+priv struct LiftScope {
+    new: fhc.exact.Map64 = fhc.exact.Map64 {}
+    more: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// See `enter_params`.
+    low: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+priv struct Lifter {
+    us: fhc.exact.Supply
+    /// The most parameters that a lifted function may have
+    rec_args: Option<u32>
+    non_rec_args: Option<u32>
+    d: fhc.exact.core.Dmds
+    /// The first is `Nothing`.
+    skeletons: Vec<Skeleton>
+    /// By entries of `m.rhss`: free variables; then those that lifted functions get
+    free: Vec<fhc.exact.DMap>
+    /// By places in `m.exprs`: for a `let`, the skeleton of what its variables are used in
+    scopes: Vec<u32>
+    /// By entries of `m.rhss`: whether the variable is an argument somewhere (`BindsClosure`)
+    is_argument: Vec<bool>
+    out: Vec<Lifted>
+    depth: u32
+}
+
+/// `infinity`
+const ENDLESS: i64 = 0x100_0000_0000
+
+/// `stgLiftLams`
+pub fn ToStg.lift_lambdas(mut t: ToStg, o: fhc.exact.stg.Options) {
+    let l = Lifter {
+        us: t.s.uniques.supply('g'), rec_args: o.lift_rec_args, non_rec_args: o.lift_non_rec_args, d: fhc.exact.core.Dmds.new(), skeletons: [], free: [], scopes: [], is_argument: []
+        out: [], depth: 0
+    }
+    t.note_tops()
+    let low = fhc.exact.Map64 {}
+    for i in 0..t.m.tops.len() {
+        let top = t.m.tops[i]
+        // `liftTopLvl`
+        let bind = match top {
+            .Bind { bind } => bind
+            .String { var, .. } => {
+                low = t.with_low(low, var)
+                l.out.push(.Top(top))
+                continue
+            }
+        }
+        let items = t.m.binds[bind.to_u64()].items
+        for k in items.from..items.from + items.len { low = t.with_low(low, t.m.rhss[k.to_u64()].var) }
+        let mark = t.s.maps.mark()
+        l.free = t.annotate_bind(bind)
+        fhc.exact.refill(mut l.scopes, t.m.exprs.len(), 0)
+        fhc.exact.refill(mut l.is_argument, t.m.rhss.len(), false)
+        l.skeletons.clear()
+        l.skeletons.push(.Nothing)
+        let b = t.m.binds[bind.to_u64()]
+        for k in b.items.from..b.items.from + b.items.len { let _ = l.skeleton_of_rhs(mut t, k) }
+        if b.rec { l.out.push(.Start) }
+        for k in b.items.from..b.items.from + b.items.len { l.rhs(mut t, LiftScope { low }, k, .None) }
+        l.out.push(.Bind(bind))
+        if b.rec { l.out.push(.End) }
+        t.s.maps.release(mark)
+    }
+    t.m.tops = t.collect_lifted(l.out)
+}
+
+/// `collectFloats`: what comes from inside a recursive group becomes part of it.
+priv fn ToStg.collect_lifted(mut t: ToStg, l: [Lifted]) -> Vec<fhc.exact.stg.Top> {
+    let tops: Vec<fhc.exact.stg.Top> = []
+    let group: Vec<u32> = []
+    let level = 0u32
+    for x in l { match x {
+        .Start => level += 1
+        .End => {
+            level -= 1
+            if level > 0 { continue }
+            let from = t.m.rhss.len().to_u32()
+            while group.try_pop() is .Some(b) {
+                let items = t.m.binds[b.to_u64()].items
+                for k in items.from..items.from + items.len { t.m.rhss.push(t.m.rhss[k.to_u64()]) }
+            }
+            t.m.binds.push(fhc.exact.stg.Bind { rec: true, items: fhc.exact.List { from, len: t.m.rhss.len().to_u32() - from } })
+            tops.push(.Bind((t.m.binds.len() - 1).to_u32()))
+        }
+        .Top { top } => tops.push(top)
+        .Bind { bind } => if level == 0 { tops.push(.Bind(bind)) } else { group.push(bind) }
+    } }
+    move tops
+}
+
+// ---- Skeletons ----
+
+priv fn Lifter.sk(mut l: Lifter, x: Skeleton) -> u32 {
+    l.skeletons.push(x)
+    (l.skeletons.len() - 1).to_u32()
+}
+
+/// `bothSk`
+priv fn Lifter.both(mut l: Lifter, a: u32, b: u32) -> u32 { if a == 0 { b } else if b == 0 { a } else { l.sk(.Both { a, b }) } }
+
+/// `altSk`
+priv fn Lifter.either(mut l: Lifter, a: u32, b: u32) -> u32 { if a == 0 { b } else if b == 0 { a } else { l.sk(.Either { a, b }) } }
+
+/// `mkArgOccs`: a set of names
+priv fn ToStg.names_in(mut t: ToStg, args: fhc.exact.List) -> fhc.exact.Map64 {
+    let set = fhc.exact.Map64 {}
+    for i in args.from..args.from + args.len { if t.m.args[i.to_u64()] is .Var { id } { set = t.s.maps.insert(set, t.name_key(id), 1) } }
+    set
+}
+
+priv fn ToStg.without_names(mut t: ToStg, set: fhc.exact.Map64, vars: fhc.exact.List) -> fhc.exact.Map64 {
+    let out = set
+    for i in vars.from..vars.from + vars.len { out = t.s.maps.delete(out, t.name_key(t.m.words[i.to_u64()])) }
+    out
+}
+
+/// `tagSkeletonExpr`: the skeleton, and the names of variables that are arguments or stand alone.
+priv fn Lifter.skeleton(mut l: Lifter, mut t: ToStg, start: u32) -> (u32, fhc.exact.Map64) {
+    if l.depth == MOST_STG_NESTED {
+        t.s.panic("STG expressions nested too deeply for -O")
+        return (0, fhc.exact.Map64 {})
+    }
+    l.depth += 1
+    let lets: Vec<u32> = []
+    let e = start
+    loop { match t.m.exprs[e.to_u64()] {
+        .Let { body, .. } | .LetNoEscape { body, .. } => {
+            lets.push(e)
+            e = body
+        }
+        _ => break
+    } }
+    let (sk, names) = (0u32, fhc.exact.Map64 {})
+    match t.m.exprs[e.to_u64()] {
+        .App { fun, args } => names = if args.len == 0 { t.s.maps.one(t.name_key(fun), 1) } else { t.names_in(args) }
+        .ConApp { args, .. } | .OpApp { args, .. } => names = t.names_in(args)
+        .Case { scrut, binder, alts, .. } => {
+            let (first, used) = l.skeleton(mut t, scrut)
+            names = used
+            let branches: Vec<u32> = []
+            for i in alts.from..alts.from + alts.len {
+                let a = t.m.alts[i.to_u64()]
+                let (branch, inside) = l.skeleton(mut t, a.body)
+                branches.push(branch)
+                let outside = t.without_names(inside, a.vars)
+                names = t.s.maps.plus(names, outside)
+            }
+            let all = 0u32
+            while branches.try_pop() is .Some(b) { all = l.either(b, all) }
+            sk = l.both(first, all)
+            names = t.s.maps.delete(names, t.name_key(binder))
+        }
+        _ => {}
+    }
+    while lets.try_pop() is .Some(at) {
+        let (bind, closures) = match t.m.exprs[at.to_u64()] { .Let { bind, .. } => (bind, true), .LetNoEscape { bind, .. } => (bind, false), _ => break }
+        let (new, used, scope) = l.skeleton_of_let(mut t, closures, sk, names, bind)
+        sk = new
+        names = used
+        l.scopes[at.to_u64()] = scope
+    }
+    l.depth -= 1
+    (sk, names)
+}
+
+/// `tagSkeletonBinding`: the skeleton of the whole `let`, the names, and the skeleton of what its variables are used in. `closures`: whether it allocates any.
+priv fn Lifter.skeleton_of_let(mut l: Lifter, mut t: ToStg, closures: bool, body: u32, in_body: fhc.exact.Map64, bind: u32) -> (u32, fhc.exact.Map64, u32) {
+    let b = t.m.binds[bind.to_u64()]
+    let own = fhc.exact.Map64 {}
+    for k in b.items.from..b.items.from + b.items.len { own = t.s.maps.insert(own, t.name_key(t.m.rhss[k.to_u64()].var), 1) }
+    let inside: Vec<u32> = []
+    let names = in_body
+    for k in b.items.from..b.items.from + b.items.len {
+        let (sk, used) = l.skeleton_of_rhs(mut t, k)
+        inside.push(sk)
+        names = t.s.maps.plus(names, used)
+    }
+    let seen = if b.rec { names } else { in_body }
+    let (whole, scope) = (body, body)
+    for j in 0..b.items.len {
+        let k = b.items.from + b.items.len - 1 - j
+        let sk = inside[(b.items.len - 1 - j).to_u64()]
+        l.is_argument[k.to_u64()] = t.s.maps.has(seen, t.name_key(t.m.rhss[k.to_u64()].var))
+        if b.rec { scope = l.both(sk, scope) }
+        if closures {
+            let free = l.free_of(mut t, k)
+            if b.rec { free = t.s.maps.dminus(free, fhc.exact.DMap { map: own }) }
+            sk = l.sk(.Closure { free, inside: sk })
+        }
+        whole = if b.rec { l.both(sk, whole) } else { l.both(whole, sk) }
+    }
+    (whole, t.s.maps.minus(names, own), scope)
+}
+
+/// `tagSkeletonRhs`
+priv fn Lifter.skeleton_of_rhs(mut l: Lifter, mut t: ToStg, item: u32) -> (u32, fhc.exact.Map64) {
+    let x = t.m.rhss[item.to_u64()]
+    match x.rhs {
+        .Con { args, .. } => (0, t.names_in(args))
+        .Closure { body, .. } => {
+            let (sk, names) = l.skeleton(mut t, body)
+            // `rhsSk`
+            if sk == 0 { return (0, names) }
+            (l.sk(.Function { card: l.calls_of(t, x.var), inside: sk }), names)
+        }
+    }
+}
+
+/// `rhsCard`: how often the right side of this variable is evaluated.
+priv fn Lifter.calls_of(mut l: Lifter, t: ToStg, var: u32) -> u8 {
+    let info = t.s.id_info(t.of[var.to_u64()])
+    let d = l.d.read(t.s.demand_bytes(info.demand))
+    if info.arity == 0 { return fhc.exact.core.glb_card(fhc.exact.core.C_01, d.card()) }
+    let (calls, _) = l.d.peel_calls(info.arity, d.sub())
+    fhc.exact.core.mult_card(d.card(), calls)
+}
+
+/// `freeVarsOfRhs`. Global variables of a constructor's arguments aren't there: nobody asks for them.
+priv fn Lifter.free_of(l: Lifter, mut t: ToStg, item: u32) -> fhc.exact.DMap {
+    let .Con { args, .. } = t.m.rhss[item.to_u64()].rhs else { return l.free[item.to_u64()] }
+    let set = fhc.exact.DMap {}
+    for i in args.from..args.from + args.len { if t.m.args[i.to_u64()] is .Var { id } && t.is_local(id) { set = t.s.maps.dinsert(set, t.name_key(id), id) } }
+    set
+}
+
+// ---- Which functions to lift ----
+
+/// `liftedIdsExpander`: the free variables, with what lifted functions among them need in their place. Always a new set: how many numbers it has given
+/// out decides about the order when it is joined with another.
+priv fn Lifter.expand(l: Lifter, mut t: ToStg, env: LiftScope, set: fhc.exact.DMap) -> fhc.exact.DMap {
+    let out = fhc.exact.DMap {}
+    for (key, var) in t.s.maps.dentries(set) {
+        let more = t.s.maps.get(env.more, key)
+        out = if more == 0 { t.s.maps.dinsert(out, key, var) } else { t.s.maps.dplus(out, l.free[(more - 1).to_u64()]) }
+    }
+    out
+}
+
+/// `goodToLift`: the variables that these functions get as arguments, if they are to be lifted.
+priv fn Lifter.good_to_lift(mut l: Lifter, mut t: ToStg, env: LiftScope, bind: u32, scope: u32) -> Option<fhc.exact.DMap> {
+    let b = t.m.binds[bind.to_u64()]
+    let own = fhc.exact.Map64 {}
+    let free = fhc.exact.DMap {}
+    for k in b.items.from..b.items.from + b.items.len {
+        let x = t.m.rhss[k.to_u64()]
+        // "memoized", "argument occurrences", "join point"
+        let .Closure { update, .. } = x.rhs else { return .None }
+        if update is .Updatable || l.is_argument[k.to_u64()] || t.is_join_point(x.var) { return .None }
+        own = t.s.maps.insert(own, t.name_key(x.var), 1)
+        free = if k == b.items.from { l.free[k.to_u64()] } else { t.s.maps.dplus(free, l.free[k.to_u64()]) }
+    }
+    let others = t.s.maps.dminus(free, fhc.exact.DMap { map: own })
+    let more = l.expand(mut t, env, others)
+    let extra = 0u64
+    for (_, var) in t.s.maps.dentries(more) {
+        // "abstracts join points", "abstracts known local function"
+        if t.is_join_point(var) || t.m.vars[var.to_u64()].arity > 0 { return .None }
+        if !(t.m.vars[var.to_u64()].rep is .Void) { extra += 1 }
+    }
+    // "args spill on stack"
+    let closures = 0i64
+    for k in b.items.from..b.items.from + b.items.len {
+        let .Closure { params, .. } = t.m.rhss[k.to_u64()].rhs else { continue }
+        let n = extra
+        for i in params.from..params.from + params.len { if !(t.m.vars[t.m.words[i.to_u64()].to_u64()].rep is .Void) { n += 1 } }
+        if (if b.rec { l.rec_args } else { l.non_rec_args }) is .Some(most) && n > most.to_u64() { return .None }
+        let its = t.s.maps.dminus(l.free[k.to_u64()], fhc.exact.DMap { map: own })
+        let set = l.expand(mut t, env, its)
+        closures += t.closure_size(set)
+    }
+    // "increases allocation"
+    if l.growth(mut t, env, own, more, scope) - closures > 0 { .None } else { .Some(more) }
+}
+
+priv fn ToStg.is_join_point(t: ToStg, var: u32) -> bool {
+    let v = t.of[var.to_u64()]
+    v.id != 0 && t.s.is_join_id(v)
+}
+
+/// `closureSize`, in words: a header, the pointers, and then the other values, each at a multiple of its size.
+priv fn ToStg.closure_size(t: ToStg, set: fhc.exact.DMap) -> i64 {
+    let (pointers, bytes) = (0i64, 0i64)
+    for (_, var) in t.s.maps.dentries(set) {
+        let rep = t.m.vars[var.to_u64()].rep
+        if rep is .Boxed | .Lifted | .Unlifted { pointers += 1 }
+    }
+    for (_, var) in t.s.maps.dentries(set) {
+        let rep = t.m.vars[var.to_u64()].rep
+        if rep is .Void | .Boxed | .Lifted | .Unlifted { continue }
+        let size = fhc.exact.stgcmm.rep_bytes(rep)
+        let align = std.num.min(size, 8)
+        bytes = (bytes + align - 1) / align * align + size
+    }
+    1 + pointers + (bytes + 7) / 8
+}
+
+/// `closureGrowth`: by how many words the closures in a skeleton grow if these functions are lifted and get `more` as arguments.
+priv fn Lifter.growth(mut l: Lifter, mut t: ToStg, env: LiftScope, own: fhc.exact.Map64, more: fhc.exact.DMap, start: u32) -> i64 {
+    if l.depth == MOST_STG_NESTED {
+        t.s.panic("STG expressions nested too deeply for -O")
+        return ENDLESS
+    }
+    l.depth += 1
+    let total = 0i64
+    let todo: Vec<u32> = [start]
+    while todo.try_pop() is .Some(at) { match l.skeletons[at.to_u64()] {
+        .Nothing => {}
+        .Both { a, b } => {
+            todo.push(b)
+            todo.push(a)
+        }
+        .Either { a, b } => {
+            let x = l.growth(mut t, env, own, more, a)
+            let y = l.growth(mut t, env, own, more, b)
+            total += std.num.max(x, y)
+        }
+        .Closure { free, inside } => {
+            let set = l.expand(mut t, env, free)
+            let uses = 0i64
+            for (key, _) in t.s.maps.dentries(set) { if t.s.maps.has(own, key) { uses += 1 } }
+            if uses == 0 { continue }
+            for (key, var) in t.s.maps.dentries(more) { if t.s.maps.dget(set, key) == 0 { total += (fhc.exact.stgcmm.rep_bytes(t.m.vars[var.to_u64()].rep) + 7) / 8 } }
+            total -= uses
+            todo.push(inside)
+        }
+        .Function { card, inside } => {
+            if fhc.exact.core.card_is_abs(card) { continue }
+            let g = l.growth(mut t, env, own, more, inside)
+            if g <= 0 {
+                if fhc.exact.core.card_is_strict(card) { total += g }
+            } else { total += if fhc.exact.core.card_is_used_once(card) { g } else { ENDLESS } }
+        }
+    } }
+    l.depth -= 1
+    // Nothing takes back what is endless.
+    if total > ENDLESS / 2 { ENDLESS } else { total }
+}
+
+// ---- Lifting ----
+
+/// `liftExpr`: changes an expression where it is, and says which place has the result.
+priv fn Lifter.expr(mut l: Lifter, mut t: ToStg, scope: LiftScope, start: u32) -> u32 {
+    if l.depth == MOST_STG_NESTED {
+        t.s.panic("STG expressions nested too deeply for -O")
+        return start
+    }
+    l.depth += 1
+    let env = scope
+    let e = start
+    // The first and the last `let` of a chain that are still there
+    let (first, last) = (0u32, 0u32)
+    loop {
+        let (bind, body) = match t.m.exprs[e.to_u64()] { .Let { bind, body } | .LetNoEscape { bind, body } => (bind, body), _ => break }
+        if l.bind(mut t, mut env, bind, l.scopes[e.to_u64()]) {
+            if last == 0 { first = e } else { t.set_body(last, e) }
+            last = e
+        }
+        e = body
+    }
+    let at = e.to_u64()
+    match t.m.exprs[at] {
+        .App { fun, args } => {
+            let more = t.s.maps.get(env.more, t.name_key(fun))
+            if more != 0 {
+                let all: Vec<fhc.exact.stg.Arg> = []
+                for (_, var) in t.s.maps.dentries(l.free[(more - 1).to_u64()]) { all.push(.Var(var)) }
+                for i in args.from..args.from + args.len { all.push(t.m.args[i.to_u64()]) }
+                t.m.exprs[at] = .App { fun: t.renamed_var(env.new, fun), args: t.add_args(all) }
+            }
+        }
+        .Case { scrut, binder, type_, alts } => {
+            let new = l.expr(mut t, env, scrut)
+            t.m.exprs[at] = .Case { scrut: new, binder, type_, alts }
+            for i in alts.from.to_u64()..alts.from.to_u64() + alts.len.to_u64() {
+                let body = l.expr(mut t, env, t.m.alts[i].body)
+                t.m.alts[i].body = body
+            }
+        }
+        _ => {}
+    }
+    l.depth -= 1
+    if last == 0 { return e }
+    t.set_body(last, e)
+    first
+}
+
+/// `withLiftedBind`: does a binding, and says whether it stays where it is.
+priv fn Lifter.bind(mut l: Lifter, mut t: ToStg, mut env: LiftScope, bind: u32, scope: u32) -> bool {
+    let b = t.m.binds[bind.to_u64()]
+    let .Some(more) = l.good_to_lift(mut t, env, bind, scope) else {
+        for k in b.items.from..b.items.from + b.items.len { l.rhs(mut t, env, k, .None) }
+        return true
+    }
+    l.free.push(more)
+    let place = l.free.len().to_u32()
+    // `withLiftedBndrs`
+    for k in b.items.from.to_u64()..b.items.from.to_u64() + b.items.len.to_u64() {
+        let old = t.m.rhss[k].var
+        let new = l.lifted_var(mut t, more, old)
+        t.m.rhss[k].var = new
+        let key = t.name_key(old)
+        env.new = t.s.maps.insert(env.new, key, new)
+        env.more = t.s.maps.insert(env.more, key, place)
+    }
+    if b.rec { l.out.push(.Start) }
+    for k in b.items.from..b.items.from + b.items.len { l.rhs(mut t, env, k, .Some(more)) }
+    l.out.push(.Bind(bind))
+    if b.rec { l.out.push(.End) }
+    false
+}
+
+/// `withLiftedBndr`: the variable of a lifted function.
+priv fn Lifter.lifted_var(mut l: Lifter, mut t: ToStg, more: fhc.exact.DMap, old: u32) -> u32 {
+    let v = t.of[old.to_u64()]
+    let text = "$$l${std.text.from_utf8_lossy(t.s.names.text_of(t.s.occ_fs(t.s.var_name(v)).id))}"
+    let vars: Vec<fhc.exact.core.Var> = []
+    for (_, var) in t.s.maps.dentries(more) {
+        let w = t.of[var.to_u64()]
+        // The parts of an unboxed tuple have no type. That of the function only has to be one of a function.
+        if w.id == 0 { w = t.s.void_arg_id() }
+        vars.push(w)
+    }
+    let ty = t.s.mk_lam_types(t.s.add_vars(vars), t.s.var_type(v))
+    let unique = t.s.uniques.take(mut l.us)
+    let new = t.s.mk_sys_local(text, unique, t.s.wired.many_ty, ty)
+    t.var(t.s.transfer_poly_id_info(v, vars, new))
+}
+
+/// `liftRhs`. `more`: what a lifted function gets as new parameters.
+priv fn Lifter.rhs(mut l: Lifter, mut t: ToStg, env: LiftScope, item: u32, more: Option<fhc.exact.DMap>) {
+    let .Closure { free, update, params, body } = t.m.rhss[item.to_u64()].rhs else { return }
+    let inner = env
+    t.enter_params(mut inner.low, params)
+    let all = params
+    if more is .Some(set) {
+        let base = t.stack.len()
+        for (_, var) in t.s.maps.dentries(set) { t.stack.push(var) }
+        for i in params.from..params.from + params.len { t.stack.push(t.m.words[i.to_u64()]) }
+        all = t.pop(base)
+    }
+    let new = l.expr(mut t, inner, body)
+    t.m.rhss[item.to_u64()].rhs = .Closure { free, update, params: all, body: new }
+}

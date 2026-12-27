@@ -9,7 +9,7 @@ set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-build() { blood build "$1" -o "$2" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }; }
+build() { sh tests/build-tool.sh "$1" "$2" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }; }
 build fhc.exact.tostg.tool.main "$tmp/tostg"
 build fhc.exact.backend.tool.main "$tmp/backend"
 [ $# = 0 ] || tools/oracle/stages/build.sh

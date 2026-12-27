@@ -131,7 +131,11 @@ only notes the names.
 
 **Declarations are written straight from Core data into the format** (`put_type.blood`, `put_expr.blood`, `put_decl.blood`; GHC goes through its `Iface`
 types). `s.put_decl(thing, mut o)`, `s.put_inst` and `s.put_fam_inst` are what `tyThingToIfaceDecl`, `instanceToIfaceInst` and `famInstToIfaceFamInst`
-followed by `put_` are in GHC. Rules have no writer: there are none at `-O0`.
+followed by `put_` are in GHC. `s.put_rules` writes rules, which only `-O` puts into a file.
+
+**With `-O` the code generator has the last word about functions.** The interface is made before the code; then `s.add_code_facts(mut x)` (`code_facts.blood`, GHC's `updateDecl`) adds
+to each function whether it refers to anything that is evaluated at most once (`HsNoCafRefs`), what callers may know about its closure (`HsLFInfo`), and which of its results are
+evaluated already (`HsTagSig`).
 
 - `tests/hi/write.sh` loads all declarations of existing files and writes them again. The few that differ do so because reading simplifies types, as
   GHC's reading does (`TYPE LiftedRep` becomes `Type`).

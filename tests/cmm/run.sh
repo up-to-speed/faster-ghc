@@ -9,7 +9,7 @@ set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.cmm.tool.main -o "$tmp/cmm" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.cmm.tool.main "$tmp/cmm" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 
 if [ "$1" = --store ]; then
     tools/oracle/stages/build.sh

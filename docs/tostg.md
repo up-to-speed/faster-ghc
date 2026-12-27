@@ -7,6 +7,8 @@
 | `prep` | `CoreToStg.Prep` | brings Core into the shape of STG: arguments become variables or literals, constructors and primitive operations get all their arguments, every local variable gets a number of its own |
 | `core_to_stg` | `CoreToStg` | translates expressions; types, casts and type arguments go away |
 | `unarise` | `Stg.Unarise` | takes unboxed tuples and sums apart, so that every variable is one value |
+| `cse` | `Stg.CSE` | with `-O`: a constructor application that is there already isn't made again |
+| `lift` | `Stg.Lift` and below | with `-O2`: a local function becomes one of the top level, with its free variables as more parameters, if the program then allocates less |
 | `fvs` | `Stg.FVs` | sorts the top-level bindings by dependency; lists each closure's free variables |
 | `infer_tags`, `rewrite_tags` | `Stg.InferTags` | finds out which pointers are known to be tagged, and evaluates what strict fields want tagged |
 | `rows` | ours | the tables of `fhc.exact.stg.Module`: what later stages ask about a variable, a constructor or a type, worked out once |
@@ -17,7 +19,7 @@
     let prepared = fhc.exact.tostg.core_prep(mut store, binds, tycons)   // `store` is a `fhc.exact.core.Store`
     let t = fhc.exact.tostg.ToStg.new(move store)
     t.program(prepared, tycons)                     // now `t.m` is a `fhc.exact.stg.Module`, `t.s` the store
-    t.stg_to_stg()                                  // the passes that run without optimization
+    t.stg_to_stg(options)                           // `options`, a `fhc.exact.stg.Options`, says which of the passes of `-O` run
     t.exported_tags()                               // what the interface file says about tags, if it is made with `-O`
 
 `t.of` gives the Core variable behind each row of `t.m.vars`. What GHC would panic on, and what isn't ported, is noted in `t.s.refused`.
@@ -41,6 +43,8 @@ Programs have long chains of `let`s, in bodies and in right-hand sides, so every
   real one is a matter of the module's imports ([hi.md](hi.md)). The exporter gives such types rows of their own.
 - **Unariser.** Each unboxed tuple or sum that is built takes one unique, which nothing uses. Casts of a sum's fields take theirs only when
   something looks at them: the free variable pass, for all but the outermost ones. `look_at_casts` has the order.
+- **Many functions have the same parameter.** A function whose arguments all have no value gets the parameter `void`, always the same one. Inside another such function the two passes
+  of `-O` rename it (`enter_params`), each by its own idea of what is in scope.
 - **Tags.** The rewriting pass takes two uniques for each variable it makes and uses the second. Of a recursive group, GHC puts only functions
   about which it knows *nothing* into the interface (`collectRec` tests the wrong way round).
 - `(# #)` counts as an enumeration type.
@@ -99,5 +103,5 @@ From GHC's tidied program on:
 
 ## Missing
 
-- Ticks of `-g`, `-prof` and `-fhpc`, and the passes that only `-O` runs (`StgCse`, `StgLiftLams`).
+- Ticks of `-g`, `-prof` and `-fhpc`.
 - `-fcatch-nonexhaustive-cases`.

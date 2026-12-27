@@ -10,7 +10,7 @@ set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-blood build fhc.exact.stgcmm.tool.main -o "$tmp/stgcmm" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
+sh tests/build-tool.sh fhc.exact.stgcmm.tool.main "$tmp/stgcmm" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 [ $# = 0 ] || tools/oracle/stages/build.sh
 stages=$PWD/out/stages
 

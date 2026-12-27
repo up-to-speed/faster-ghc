@@ -92,6 +92,9 @@ From GHC's STG on, with all of GHC's unique numbers:
 | the 35 in GHC's own source, `ghc` and `base` among them | 655,518 of 655,518 | 3,498 of 3,498 |
 | the 140 of the corpus that compile without a configure step | 233,250 of 233,250 | 2,570 of 2,570 |
 
+`Options.loopification` and `Options.fast_pap_calls` are what `-O` changes here. With them, 1,839 of 1,839 groups of Cmm are GHC's in the 14 modules of GHC's own packages that
+ask for `-O` or one of its passes themselves.
+
 Not compared are 86 objects into which GHC links a C part (`"wrapper"`, `capi`, `foreign export`).
 
 ## What is missing
