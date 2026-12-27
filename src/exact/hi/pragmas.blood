@@ -1,0 +1,330 @@
+/// Unfoldings and rules in interface files, which are read when something first looks at them.
+///
+/// GHC reads the expression of an unfolding, and all of a rule but its head, each in a `forkM` of its own. What it needs to decide whether it wants them is
+/// there at once: where an unfolding comes from and what kind of expression it is, and which function a rule is for and how its arguments start.
+///
+/// Ported from GHC.IfaceToCore (`tcUnfolding`, `tcIfaceRules`) and GHC.Core.Rules (`RuleBase`).
+namespace fhc.exact.core
+
+/// Something in a file that is left for later: the expression of an unfolding, the operations of a dictionary function, or the parts of a rule.
+@derive(Copy)
+pub struct HiUnfolding {
+    r: HiAt
+    module_: ModId
+    file: u32
+    of: NameId
+    /// What is in scope there: a place in `Hi.scopes`, or 0 for nothing
+    scope: u32 = 0
+    /// Of a dictionary function
+    ty: Ty = Ty {}
+    bottoming: bool = false
+    /// Whether it was read, and then the expression as the file has it, or the constructor and the operations
+    read: bool = false
+    e: Expr = Expr {}
+    con: DataCon = DataCon {}
+    args: fhc.exact.List = fhc.exact.List {}
+    guidance: Option<Guidance> = .None
+    /// The groups of variables (core/late.blood) that reading it made
+    late_from: u64 = 0
+    late_to: u64 = 0
+}
+
+/// Leaves what comes here for later.
+priv fn Store.hi_later(mut s: Store, l: IfLcl, of: NameId, ty: Ty, bottoming: bool) -> u32 {
+    let scope = 0u32
+    if !l.is_empty() {
+        if s.hi.scopes.is_empty() { s.hi.scopes.push(IfLcl.new(l.r, l.module_, l.file)) }
+        scope = s.hi.scopes.len().to_u32()
+        s.hi.scopes.push(l.clone())
+    }
+    s.hi.unfoldings.push(HiUnfolding { r: l.r, module_: l.module_, file: l.file, of, scope, ty, bottoming })
+    (s.hi.unfoldings.len() - 1).to_u32() | UNREAD
+}
+
+/// Starts reading something that was left for later. Nothing if it can't be read now.
+priv fn Store.hi_begin(mut s: Store, at: u32, kind: ForkKind) -> Option<IfLcl> {
+    if s.hi.frozen != 0 {
+        s.hi.missed = true
+        return .None
+    }
+    let x = s.hi.unfoldings[at.to_u64()]
+    s.hi.unfoldings[at.to_u64()].read = true
+    s.hi.unfoldings[at.to_u64()].late_from = s.late.groups.len()
+    s.begin_fork(Fork { kind, name: x.of })
+    if x.scope == 0 { return .Some(IfLcl.new(x.r, x.module_, x.file)) }
+    let l = s.hi.scopes[x.scope.to_u64()].clone()
+    l.r = x.r
+    .Some(move l)
+}
+
+priv fn Store.hi_end(mut s: Store, at: u32, l: IfLcl) {
+    s.hi.unfoldings[at.to_u64()].late_to = s.late.groups.len()
+    s.end_reading_late(s.hi.unfoldings[at.to_u64()].late_from)
+    if l.r.bad { s.panic("a damaged unfolding or rule in ${s.shown_module(l.module_)}") }
+}
+
+/// The occurrence analyser was here: the variables that still wait for numbers get them.
+priv fn Store.hi_analysed(mut s: Store, at: u32) {
+    let x = s.hi.unfoldings[at.to_u64()]
+    if x.late_to == s.late.groups.len() { s.end_late_since(x.late_from) }
+}
+
+// ---- Unfoldings ----
+
+/// `tcUnfolding`, for the Id `of` with this type.
+fn Store.hi_unfolding(mut s: Store, mut l: IfLcl, of: NameId, ty: Ty, bottoming: bool) -> Unfolding {
+    if s.hi.byte(mut l.r) == 1 {
+        let m = l.mark()
+        let binders = s.hi_bndrs(mut l)
+        let from = s.hi_later(l, of, ty, false)
+        l.back(m)
+        let len = s.hi.count(mut l.r)
+        for _ in 0..len { s.hi.skip_iface_expr(mut l.r) }
+        return .DFun { binders, con: DataCon {}, args: fhc.exact.List { from, len } }
+    }
+    let source: UnfoldingSource = match s.hi.byte(mut l.r) { 0 => .Compulsory, 1 => .StableUser, 2 => .StableSystem, _ => .Vanilla }
+    let bits = s.hi.byte(mut l.r)
+    let cache = UnfoldingCache { is_value: bits & 8 != 0, is_conlike: bits & 4 != 0, is_work_free: bits & 2 != 0, is_expandable: bits & 1 != 0 }
+    let known: Option<Guidance> = if s.hi.byte(mut l.r) == 1 { .Some(.When { arity: s.hi.int(mut l.r).to_u32(), unsat_ok: s.hi.bool(mut l.r), boring_ok: s.hi.bool(mut l.r) }) } else { .None }
+    let template = Expr { id: s.hi_later(l, of, ty, bottoming) }
+    let guidance = known ?? .Later { at: template.id & ~UNREAD }
+    s.hi.skip_iface_expr(mut l.r)
+    .Core { template, source, top: true, cache, guidance, raw: true }
+}
+
+/// `tcUnfoldingRhs`: the expression as the file has it.
+priv fn Store.hi_unfolding_rhs(mut s: Store, at: u32) -> Expr {
+    if !s.hi.unfoldings[at.to_u64()].read {
+        let .Some(l) = s.hi_begin(at, .Unfolding) else { return Expr {} }
+        let e = s.hi_expr(mut l)
+        s.hi.unfoldings[at.to_u64()].e = e
+        s.hi_end(at, l)
+    }
+    s.hi.unfoldings[at.to_u64()].e
+}
+
+/// `uf_tmpl`
+fn Store.hi_template(mut s: Store, at: u32) -> Expr {
+    let e = s.hi_unfolding_rhs(at)
+    if e.id == 0 { return e }
+    let made = if s.hi.as_written { e } else { s.occur_analyse_expr(e) }
+    s.hi_analysed(at)
+    made
+}
+
+/// `calcUnfoldingGuidance` for `IfNoGuidance`
+fn Store.hi_guidance(mut s: Store, at: u32) -> Guidance {
+    if s.hi.unfoldings[at.to_u64()].guidance is .Some(known) { return known }
+    let e = s.hi_unfolding_rhs(at)
+    if e.id == 0 { return .Never }
+    let made = s.calc_unfolding_guidance(s.hi.unfoldings[at.to_u64()].bottoming, e)
+    s.hi.unfoldings[at.to_u64()].guidance = .Some(made)
+    made
+}
+
+/// `mkDFunUnfolding`: the constructor of the class, and the operations.
+fn Store.hi_dfun_parts(mut s: Store, at: u32) -> (DataCon, fhc.exact.List) {
+    if !s.hi.unfoldings[at.to_u64()].read {
+        let con = s.class_data_con(s.dfun_class(s.hi.unfoldings[at.to_u64()].ty))
+        let .Some(l) = s.hi_begin(at, .Ops) else { return (DataCon {}, fhc.exact.List {}) }
+        let ops: Vec<Expr> = []
+        for _ in 0..s.hi.count(mut l.r) { ops.push(s.hi_expr(mut l)) }
+        let items: Vec<u32> = []
+        for e in ops { items.push((if s.hi.as_written { e } else { s.occur_analyse_expr(e) }).id) }
+        let args = s.add_words(items)
+        s.hi.unfoldings[at.to_u64()].con = con
+        s.hi.unfoldings[at.to_u64()].args = args
+        s.hi_end(at, l)
+        s.hi_analysed(at)
+    }
+    let x = s.hi.unfoldings[at.to_u64()]
+    (x.con, x.args)
+}
+
+/// The class at the end of a dictionary function's type (`tcSplitDFunTy`).
+pub fn Store.dfun_class(mut s: Store, ty: Ty) -> Class {
+    let t = ty
+    while true { match s.ty(t) {
+        .ForAll { body, .. } => { t = body }
+        .Fun { res, .. } => { t = res }
+        _ => break
+    } }
+    match s.split_ty_con_app(t) { .Some((tc, _)) => s.tycon_class(tc), .None => Class {} }
+}
+
+// ---- Unfoldings that are made late ----
+
+/// `realIdUnfolding`: an unfolding, made now if nothing asked for it before.
+pub fn Store.unfolding(mut s: Store, at: u32) -> Unfolding {
+    let of = match s.unfoldings[at.to_u64()] { .Later { of: x } => x, u => return u }
+    if s.hi.frozen != 0 {
+        s.hi.missed = true
+        return .None
+    }
+    // Meanwhile there is none: GHC would loop if making it needed it.
+    s.unfoldings[at.to_u64()] = .None
+    let u: Unfolding = match of {
+        .Newtype { con } => s.mk_compulsory_unfolding(s.newtype_con_rhs(con))
+        .Wrapper { con, numbers } => {
+            let e = s.mk_data_con_wrap_rhs(con, numbers)
+            if s.is_new_tycon(s.datacon_header(con).rep_tycon) { s.mk_compulsory_unfolding(e) } else { s.mk_data_con_unfolding(e) }
+        }
+        .Selector { class_, index } => {
+            // `mkInlineUnfoldingWithArity`
+            let e = s.simple_opt_expr(DEFAULT_SIMPLE_OPTS, s.mk_dict_sel_rhs(class_, index))
+            s.mk_core_unfolding(.StableSystem, true, e, .None, .When { arity: 1, unsat_ok: false, boring_ok: s.inline_boring_ok(e) })
+        }
+        // `mkUnfolding`
+        .Rhs { top, bottoming, e } => {
+            let guidance = s.calc_unfolding_guidance(top && bottoming, e)
+            .Core { template: e, source: .Vanilla, top, cache: s.unfolding_cache(e), guidance, raw: true }
+        }
+        .Written { how, source, opts, e } => match how {
+            .Compulsory => s.mk_compulsory_unfolding(s.simple_opt_expr(opts, e))
+            .Inlinable => s.mk_inlinable_unfolding(opts, source, e)
+            .Arity { arity } => s.mk_inline_unfolding_with_arity(opts, source, arity, e)
+            .NoArity => s.mk_inline_unfolding_no_arity(opts, source, e)
+        }
+    }
+    s.unfoldings[at.to_u64()] = u
+    u
+}
+
+/// Makes all unfoldings that are still to be made, and what synonyms say about their right sides, for printing. Nobody prints those of imported functions
+/// if there are more of them than the compulsory ones.
+pub fn Store.force_unfoldings(mut s: Store) {
+    for i in 0..s.pairs.len() {
+        let rhs = s.right_side(s.pairs[i])
+        s.pairs[i].rhs = rhs
+    }
+    let at = 1u32
+    while at.to_u64() < s.tycons.len() {
+        if s.tycons[at.to_u64()].details is .Synonym { .. } { s.syn_facts(TyCon { id: at }) }
+        at += 1
+    }
+    let i = 0u32
+    while i.to_u64() < s.unfoldings.len() {
+        let u = s.unfolding(i)
+        i += 1
+        if u is .Core { template: from, source, top, cache, raw: true, .. } {
+            if from.id & UNREAD != 0 && s.hi.pragmas { continue }
+            let (template, guidance) = (s.unfolding_template(u), s.guidance(u))
+            s.unfoldings[i.to_u64() - 1] = .Core { template, source, top, cache, guidance, raw: false }
+        }
+        if u is .DFun { binders, args: from, .. } {
+            if from.from & UNREAD == 0 || s.hi.pragmas { continue }
+            let (con, args) = s.dfun_parts(u)
+            s.unfoldings[i.to_u64() - 1] = .DFun { binders, con, args }
+        }
+    }
+}
+
+// ---- Rules ----
+
+/// A rule of an open file for the function `fun`, by where it is, and the one before it for the same function. `made` is its place in `Store.rules`, once
+/// something asked for it.
+@derive(Copy)
+struct HiRuleRow { file: u32, at: u32, fun: u32, before: u32, made: u32 = 0 }
+
+/// `extendRuleBaseList` for a file that was just opened.
+fn Store.note_rules(mut s: Store, file: u32) {
+    let r = s.hi.files[file.to_u64()].payload
+    r.at = s.hi.files[file.to_u64()].rules
+    if s.hi.rule_rows.is_empty() { s.hi.rule_rows.push(HiRuleRow { file: 0, at: 0, fun: 0, before: 0 }) }
+    for _ in 0..s.hi.count(mut r) {
+        let at = r.at
+        s.hi.skip_number(mut r)
+        s.hi.skip_activation(mut r)
+        for _ in 0..s.hi.count(mut r) { s.hi.skip_iface_bndr(mut r) }
+        let fun = s.hi_name(mut r).id
+        for _ in 0..s.hi.count(mut r) + 1 { s.hi.skip_iface_expr(mut r) }
+        let _ = s.hi.bool(mut r)
+        s.hi.skip_is_orphan(mut r)
+        if r.bad { return s.panic("a damaged rule in ${s.shown_module(s.hi.files[file.to_u64()].module_)}") }
+        let before = s.hi.rules_of.get_cloned(fun) ?? 0
+        s.hi.rules_of.insert(fun, s.hi.rule_rows.len().to_u32())
+        s.hi.rule_rows.push(HiRuleRow { file, at, fun, before })
+    }
+}
+
+/// `getRules` for the rules in interface files: those for this function, the newest first. An orphan only counts if its module is one of those whose
+/// instances count, too (`ruleIsVisible`).
+pub fn Store.imported_rules(mut s: Store, fun: NameId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let row = s.hi.rules_of.get_cloned(fun.id) ?? 0
+    while row != 0 {
+        let at = s.imported_rule(row)
+        if s.rules[at.to_u64()] is .Rule { orphan, origin, .. } { if orphan.text.id != 0 || s.orphans_count(origin) { out.push(at) } }
+        row = s.hi.rule_rows[row.to_u64()].before
+    }
+    out
+}
+
+/// `tcIfaceRule`
+priv fn Store.imported_rule(mut s: Store, row: u32) -> u32 {
+    let x = s.hi.rule_rows[row.to_u64()]
+    if x.made != 0 { return x.made }
+    let l = s.hi_at(x.file, x.at, Vars {})
+    let name = s.hi.fs(mut l.r)
+    let act = s.hi_activation(mut l)
+    let fun = NameId { id: x.fun }
+    let from = s.hi_later(l, fun, Ty {}, false)
+    for _ in 0..s.hi.count(mut l.r) { s.hi.skip_iface_bndr(mut l.r) }
+    let _ = s.hi_name(mut l.r)
+    let rough: Vec<u32> = []
+    for _ in 0..s.hi.count(mut l.r) {
+        rough.push(s.hi_top_free_name(l).id)
+        s.hi.skip_iface_expr(mut l.r)
+    }
+    s.hi.skip_iface_expr(mut l.r)
+    let auto = s.hi.bool(mut l.r)
+    let orphan = s.hi_orphan(mut l.r)
+    let args = fhc.exact.List { from, len: rough.len().to_u32() }
+    let at = s.add_rule(.Rule { name, act, fun, rough: s.add_words(rough), binders: Vars {}, args, rhs: Expr {}, auto, origin: l.module_, orphan, local: false })
+    s.hi.rule_rows[row.to_u64()].made = at
+    at
+}
+
+/// `ifTopFreeName`: the name at the head of the argument here, or 0.
+priv fn Store.hi_top_free_name(mut s: Store, from: IfLcl) -> NameId {
+    let r = from.r
+    loop { match s.hi.byte(mut r) {
+        1 => return match s.hi.byte(mut r) {
+            5 => s.hi_ty_con_name(mut r)
+            8 => {
+                let sort: TupleSort = match s.hi.byte(mut r) { 0 => .Boxed, 1 => .Unboxed, _ => .Constraint }
+                let _ = s.hi.byte(mut r)
+                // An unboxed tuple's arguments start with the representations of its parts, and GHC counts them too.
+                let n = 0u32
+                while s.hi.byte(mut r) == 0 {
+                    s.hi.skip_iface_type(mut r)
+                    r.at += 1
+                    n += 1
+                }
+                s.tycons[s.tuple_tycon(sort, n).id.to_u64()].name
+            }
+            _ => NameId {}
+        }
+        5 => {}
+        11 => return s.hi_name(mut r)
+        _ => return NameId {}
+    } }
+}
+
+/// A rule with all its parts. Read its right side with `template_of`.
+pub fn Store.rule(mut s: Store, at: u32) -> Rule {
+    let r = s.rules[at.to_u64()]
+    let .Rule { name, act, fun, rough, args: from, auto, origin, orphan, local, .. } = r else { return r }
+    if from.from & UNREAD == 0 { return r }
+    let i = from.from & ~UNREAD
+    let .Some(l) = s.hi_begin(i, .Rule) else { return r }
+    let binders = s.hi_bndrs(mut l)
+    let _ = s.hi_name(mut l.r)
+    let items: Vec<u32> = []
+    for _ in 0..s.hi.count(mut l.r) { items.push(s.hi_expr(mut l).id) }
+    s.hi.unfoldings[i.to_u64()].e = s.hi_expr(mut l)
+    s.hi_end(i, l)
+    let new = Rule.Rule { name, act, fun, rough, binders, args: s.add_words(items), rhs: Expr { id: from.from }, auto, origin, orphan, local }
+    s.rules[at.to_u64()] = new
+    new
+}

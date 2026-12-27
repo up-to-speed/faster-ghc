@@ -1,0 +1,177 @@
+/// A `case` whose default looks at the same variable again takes over the alternatives of that `case` (`-fcase-merge`), and one that looks at the result of a simple
+/// operation looks at its argument instead (`-fcase-folding`): `case x +# 10# of { 20# -> .. }` is `case x of { 10# -> .. }`.
+///
+/// Ported from GHC.Core.Opt.Simplify.Utils (`mkCase`, `mkCase2`) and GHC.Core.Opt.ConstantFold (`caseRules`).
+namespace fhc.exact.core
+
+/// `tx_con`: what the pattern of an alternative becomes.
+@derive(Copy)
+priv enum PatternChange {
+    /// `pattern + n`
+    Plus { n: fhc.exact.Int }
+    /// `n - pattern`
+    Minus { n: fhc.exact.Int }
+    Xor { n: fhc.exact.Int }
+    /// `complement`
+    Not
+    /// `tx_con_tte`: the constructor's number
+    Tag
+    /// `tx_con_dtt`: the constructor with this number. `cons` is a range of `Store.words`.
+    Con { cons: fhc.exact.List }
+}
+
+/// What `caseRules` finds: `args[hole]` is looked at instead of the result of `op`.
+@derive(Copy)
+priv struct CaseRule { op: fhc.exact.builtin.PrimOp, args: [Expr; 2], count: u64, hole: u64, change: PatternChange }
+
+/// `mkCase`
+fn Simplifier.mk_case(mut z: Simplifier, mut s: Store, mode: SimplMode, scrut: Expr, binder: Var, ty: Ty, alts: [Alt]) -> Expr {
+    if mode.case_merge && alts.len() > 0 && alts[0].con is .Default {
+        // `stripTicksTop`
+        let ticks: Vec<Tick> = []
+        let e = alts[0].rhs
+        while s.expr(e) is .Tick { tick, e: x } {
+            if !tickish_floatable(tick) { break }
+            ticks.push(tick)
+            e = x
+        }
+        if s.expr(e) is .Case { scrut: of, binder: inner, alts: more, .. } { if s.expr(of) is .Var { v } { if s.same_var(v, binder) {
+            z.ticks += 1
+            let dead = s.is_dead_binder(inner)
+            let wrapped: Vec<Alt> = []
+            for a in s.alts_of(more) {
+                if dead {
+                    wrapped.push(a)
+                    continue
+                }
+                let bind = s.non_rec(inner, s.mk_var(binder))
+                wrapped.push(Alt { rhs: s.add_expr(.Let { bind, body: a.rhs }), ..a })
+            }
+            let merged = s.merge_alts(alts[1..], wrapped)
+            let whole = z.mk_plain_case(mut s, mode, scrut, binder, ty, merged)
+            return s.mk_ticks(ticks, whole)
+        } } }
+    }
+    z.mk_plain_case(mut s, mode, scrut, binder, ty, alts)
+}
+
+/// `mkCase1` and what comes after it.
+priv fn Simplifier.mk_plain_case(mut z: Simplifier, mut s: Store, mode: SimplMode, scrut: Expr, binder: Var, ty: Ty, alts: [Alt]) -> Expr {
+    if alts.len() > 0 && s.is_identity_case(binder, alts) {
+        z.ticks += 1
+        return s.scrut_of_identity_case(scrut, alts)
+    }
+    if mode.case_folding {
+        let e = s.fold_case(scrut, binder, ty, alts)
+        if e.id != 0 { return e }
+    }
+    s.add_expr(.Case { scrut, binder, ty, alts: s.add_alts(alts) })
+}
+
+/// `mkCase2`, or 0 if no rule fits. GHC makes the variables of the new patterns when it looks at them.
+priv fn Store.fold_case(mut s: Store, scrut: Expr, binder: Var, ty: Ty, alts: [Alt]) -> Expr {
+    let dead = s.is_dead_binder(binder)
+    if alts.len() == 1 && alts[0].con is .Default && !dead { return Expr {} }
+    let .Some(rule) = s.case_rule(scrut) else { return Expr {} }
+    let looked_at = rule.args[rule.hole]
+    let new = s.simpl_new_id("lwild", s.wired.many_ty, s.expr_type(looked_at))
+    let out: Vec<Alt> = []
+    for a in alts {
+        let .Some(con) = s.change_pattern(rule.change, a.con) else { continue }
+        let vars = Vars {}
+        if con is .Data { con: d } { if s.datacon(d).rep_arity > 0 {
+            vars = s.late_pat_vars(LatePat { con: d, mult: s.id_mult(new), tys: s.ty_con_app_args(s.var_type(new)), uniques: s.uniques.supply('s') }, false)
+        } }
+        let rhs = a.rhs
+        if !dead {
+            let old = match a.con {
+                .Default => {
+                    let args = rule.args
+                    args[rule.hole] = s.mk_var(new)
+                    s.prim_call(rule.op, args[0..rule.count])
+                }
+                .Lit { lit } => s.add_expr(.Lit { lit })
+                .Data { con: d } => s.con_app_of(d, s.ty_con_app_args(s.var_type(binder)), a.vars)
+            }
+            rhs = s.bind_non_rec(binder, old, rhs)
+        }
+        out.push(Alt { con, vars, rhs })
+        // `re_sort`: the new patterns are in the right order or in the opposite one, except with `xor`.
+        let at = out.len() - 1
+        while at > 0 && s.cmp_alt_con(out[at - 1].con, con) > 0 {
+            let before = out[at - 1]
+            out[at] = before
+            out[at - 1] = Alt { con, vars, rhs }
+            at -= 1
+        }
+    }
+    // `add_default`
+    if out.len() > 0 && out[0].con is .Lit { .. } { out[0].con = .Default }
+    s.add_expr(.Case { scrut: looked_at, binder: new, ty, alts: s.add_alts(out) })
+}
+
+/// `caseRules`
+priv fn Store.case_rule(mut s: Store, scrut: Expr) -> Option<CaseRule> {
+    let .Some((op, args)) = s.view_prim_call(scrut, 2) else {
+        let .Some((op, args)) = s.view_prim_call(scrut, 1) else { return .None }
+        // `adjustUnary`
+        let change: PatternChange = match op { .WordNotOp | .IntNotOp => .Not, .IntNegOp => .Minus { n: fhc.exact.Int.of_u64(0) }, _ => return .None }
+        return .Some(CaseRule { op, args, count: 1, hole: 0, change })
+    }
+    match op {
+        .WordAddOp | .IntAddOp | .WordSubOp | .IntSubOp | .WordXorOp | .IntXorOp => {
+            // `adjustDyadicRight`
+            if s.num_of(args[1]) is .Some(n) {
+                let change: PatternChange = match op { .WordAddOp | .IntAddOp => .Plus { n: n.neg() }, .WordSubOp | .IntSubOp => .Plus { n }, _ => .Xor { n } }
+                return .Some(CaseRule { op, args, count: 2, hole: 0, change })
+            }
+            // `adjustDyadicLeft`
+            let .Some(n) = s.num_of(args[0]) else { return .None }
+            let change: PatternChange = match op { .WordAddOp | .IntAddOp => .Plus { n: n.neg() }, .WordSubOp | .IntSubOp => .Minus { n }, _ => .Xor { n } }
+            .Some(CaseRule { op, args, count: 2, hole: 1, change })
+        }
+        .TagToEnumOp => .Some(CaseRule { op, args, count: 2, hole: 1, change: .Tag })
+        .DataToTagOp => {
+            let .Type { ty } = s.expr(args[0]) else { return .None }
+            let .Some((tc, _)) = s.tc_split_ty_con_app(ty) else { return .None }
+            if !s.is_alg_tycon(tc) || s.is_type_data_tycon(tc) { return .None }
+            .Some(CaseRule { op, args, count: 2, hole: 1, change: .Con { cons: s.tycon_data_cons(tc) } })
+        }
+        _ => .None
+    }
+}
+
+/// `tx_lit_con`, `tx_con_tte` and `tx_con_dtt`. Nothing for an alternative that is never reached.
+priv fn Store.change_pattern(mut s: Store, change: PatternChange, con: AltCon) -> Option<AltCon> {
+    match con {
+        .Default => .Some(con)
+        .Data { con: d } => {
+            if !(change is .Tag) { s.panic("caseRules: a constructor") }
+            let value = s.big_of_u64(s.datacon_header(d).tag.to_u64() - 1)
+            .Some(.Lit { lit: .Number { kind: .Int, value } })
+        }
+        .Lit { lit } => {
+            let .Number { kind, value } = lit else {
+                s.panic("caseRules: a literal")
+                return .Some(con)
+            }
+            let x = s.low_bits(value)
+            let y = match change {
+                .Plus { n } => x.add(n)
+                .Minus { n } => n.sub(x)
+                .Xor { n } => fhc.exact.Int { lo: x.lo ^ n.lo, hi: x.hi ^ n.hi }
+                .Not => fhc.exact.Int { lo: ~x.lo, hi: ~x.hi }
+                .Con { cons } => {
+                    if x.hi != 0 || x.lo >= cons.len.to_u64() { return .None }
+                    return .Some(.Data { con: DataCon { id: s.words[cons.from.to_u64() + x.lo] } })
+                }
+                .Tag => {
+                    s.panic("caseRules: a literal")
+                    x
+                }
+            }
+            let new = s.big_of(kind.wrap(y))
+            .Some(.Lit { lit: .Number { kind, value: new } })
+        }
+    }
+}
