@@ -7,7 +7,8 @@ the same too, so the two programs can take turns in one directory.
     blood build fhc.shake.main.main -o shake
     shake -j8 -f build.ninja all
 
-If there is a `Shakefile.hs`, it starts `runhaskell`, as the original does.
+If there is a `Shakefile.hs`, the original has `runhaskell` interpret it, each time anew. Ours has `ghc` compile it as far as it has
+changed, keeps the program in `~/.cache/fhc/shakefiles`, and runs that.
 
 ## How it works
 
@@ -39,7 +40,7 @@ The database stays in memory as it is in the file; each key has the place of its
 
 ## Tests
 
-`tests/shake/run.sh` compares 301 commands in 8 made-up projects with recorded answers: output, exit status, all files, and the database
+`tests/shake/run.sh` compares 310 commands in 9 made-up projects with recorded answers: output, exit status, all files, and the database
 without its times. The cases cover changes of every kind, failing commands, circles, damaged databases, `--lint`, and the
 Ninja files of shake's own test suite.
 
