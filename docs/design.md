@@ -74,6 +74,10 @@ project from the fast compiler, the module from the exact one.
 interfaces of all modules it reaches through imports, and for the object files of the modules whose code its
 splices ran. Files that CPP and splices read are checked by time and size, then by hash.
 
+**An import of an `hs-boot` file can mean the module itself** (`Builder.follow_make` in `src/drive/graph.blood`). With cabal one run of `ghc --make` compiles a component. Once it has
+compiled a module, everybody gets that instead of its `hs-boot` file, and their interface files have its hashes. So a module that imports only the file waits for the module itself, if
+that comes earlier in GHC's order (`src/ghc/plan.blood`). `ghc -c` always takes the file.
+
 **A module that doesn't see what is new in an interface stays as it is** (`src/drive/stay.blood`). When an interface comes out different, fhc notes which declarations
 aren't what they were and which names have come into the export list or left it (`src/exact/hi/change.blood`). A module is compiled again if its interface file says
 that it uses one of these declarations, if its text mentions one of these names, or if its splices asked about one of either. For all others only the hashes in the interface file change, to

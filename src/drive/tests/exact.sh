@@ -224,6 +224,14 @@ for one in ours again; do
     check "all object files have GHC's symbols ($one)" 0 "" compare $one '*.dyn_o' 'diff <(nm -gj "$1") <(nm -gj "$2") && diff <(size "$1" | cut -f 1-5) <(size "$2" | cut -f 1-5)'
 done
 
+# With cabal one run of GHC compiles the library, and `End` comes before `Early`. By then GHC has the module itself, so that is what an import of its hs-boot file means.
+printf 'module Ropes.Early (early) where\nimport {-# SOURCE #-} Ropes.End\nearly :: End -> Int\nearly = ends\n' >ropes/src/Ropes/Early.hs
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Early ()/' ropes/src/Ropes.hs
+hash_in() { ghc --show-iface "$out/ropes-0.3-inplace/Ropes/$1.dyn_hi" | sed -n "s/^$2 \([0-9a-f]*\).*/\1/p"; }
+at_hand() { "$fhc" build all && [ "$(hash_in Early 'import .*:Ropes.End')" = "$(hash_in End '  ABI hash:')" ]; }
+check "an import of an hs-boot file means the module if GHC has compiled that before" 0 "Compiling Ropes.Early" at_hand
+sed -i '' 's/; import Ropes.Early ()//' ropes/src/Ropes.hs; rm ropes/src/Ropes/Early.hs
+
 # GHC would need a library of the unit whose code a splice runs; its object files are enough for fhc.
 sed -i '' 's/^module Climb/{-# LANGUAGE TemplateHaskell #-}\nmodule Climb/; s/show total,/show total, $(pure (LitE (StringL (show total)))),/; s/^import Ropes (total)/import Language.Haskell.TH (Exp (..), Lit (..)); import Ropes (total)/' climb/src/Climb.hs
 sed -i '' 's/base, ropes, ropes:strands/base, ropes, ropes:strands, template-haskell/' climb/climb.cabal
