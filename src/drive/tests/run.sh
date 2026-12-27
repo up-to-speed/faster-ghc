@@ -45,9 +45,17 @@ check() {
 # edit FILE FROM TO: replaces text and remembers how it was
 edit() { cp "$1" "$tmp/before"; edited=$1; sed "s/$2/$3/" "$tmp/before" >"$1"; cmp -s "$1" "$tmp/before" && echo "FAILED  nothing to edit in $1"; }
 undo() { cp "$tmp/before" "$edited"; }
-# stop SIGNAL TEXT: ends the processes whose command line has TEXT. It asks for the list of processes only once: pkill asks each process for its arguments, and many such questions
-# while processes start have brought macOS to a halt.
-stop() { ps -axo pid=,args= | grep -F -- "$2" | grep -v grep | awk '{print $1}' | xargs kill "$1" 2>/dev/null; }
+# stop SIGNAL TEXT: ends those servers of this test whose command line has TEXT. The program of such a server is in the test's own cache. Nothing else may end here: an empty TEXT
+# is in the command line of every process that the user has. The list of processes is asked for only once: pkill asks each process for its arguments, and many such questions while
+# processes start have brought macOS to a halt.
+stop() {
+    local servers
+    if [ -z "$2" ] || [ -z "$FHC_CACHE" ]; then echo "FAILED  there is no server to stop"; failures=$((failures + 1)); return 1; fi
+    servers=$(ps -axo pid=,args= | awk -v place="$FHC_CACHE/servers/" -v text="$2" 'index($2, place) == 1 && index($0, text) && $1 > 1 { print $1 }')
+    [ -z "$servers" ] || kill "$1" $servers
+}
+# Whether fhc's server works with this GHC. With others cabal and GHC do everything themselves.
+served() { case "$(ghc --numeric-version)" in 9.6.* | 9.8.* | 9.10.* | 9.12.* | 9.14.*) ;; *) return 1 ;; esac; }
 
 internal=shapes/src/Data/Shape/Internal.hs
 # Something cabal fetched, and a cp like GNU's, which refuses macOS's options.
@@ -358,8 +366,7 @@ check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "
 check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" build all
 check "-O1 works" 0 "area: ok" "$fhc" test shapes-test -O1
 check "-O1 leaves the -O0 build alone" 0 "^Up to date$" "$fhc" build all
-server=$(cat dist-newstyle/fhc/server)
-stop -KILL "$server"
+if served; then stop -KILL "$(cat dist-newstyle/fhc/server)"; fi
 echo "-- another comment" >>$internal
 check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" build all
 echo "-- one more comment" >>$internal
