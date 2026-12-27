@@ -144,16 +144,67 @@ pub fn Cprs.set_sig(c: Cprs, mut s: Store, v: Var, sig: CprTy) -> Var {
 /// `mAX_CPR_SIZE`: a constructor with more fields isn't worth it.
 const MOST_CPR_FIELDS: u32 = 10
 
-/// `AnalEnv`: `tops` has the variables that nothing is known about, and `sigs` places in `CprAnal.sigs` for the others. A variable in both counts as one in `tops`.
+/// `AnalEnv`: a place in `CprAnal.scopes`.
+///
+/// GHC works out what is known about something only when it needs it: a signature when somebody looks for any variable in its scope, or at the end; nothing at all about an
+/// argument that no constructor takes. That matters because the analysis looks into constructors (`RecCons`), which may read interface files. So here, too, a scope
+/// is only noted at first. The first look for a variable works out all signatures around it, from the outside in.
 @derive(Copy)
-priv struct CprEnv { tops: fhc.exact.Map64 = fhc.exact.Map64 {}, sigs: fhc.exact.Map64 = fhc.exact.Map64 {}, virgin: bool = true }
+priv struct CprScope {
+    /// The scope around it
+    of: u32
+    adds: CprAdds
+    /// `ae_virgin`: false in the second and later rounds of a recursive group
+    virgin: bool
+    /// Then the scope that the round before had for the same expression. 0: there is none.
+    prev: u32 = 0
+    /// Whether `tops` and `sigs` are there: the variables that nothing is known about, and places in `CprAnal.sigs` for the others. A variable in both counts as one in `tops`.
+    done: bool = false
+    tops: fhc.exact.Map64 = fhc.exact.Map64 {}
+    sigs: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+/// What a scope has more than the one around it.
+@derive(Copy)
+priv enum CprAdds {
+    Nothing
+    /// A variable whose signature is known
+    Known { v: Var, sig: CprTy }
+    /// A variable of a recursive group at the start of a later round: the signature is the one of the `Let` of this scope.
+    Again { v: Var, scope: u32 }
+    /// The variable of a `let`; its signature is at `sig` in `CprAnal.sigs` once it is there.
+    Let { p: Pair, sig: u32 }
+    /// The variable of a `case`, and the variables of an alternative. `scrut` is a place in `CprAnal.scruts`.
+    Binder { v: Var, scrut: u32 }
+    Fields { con: DataCon, vars: Vars, scrut: u32 }
+    /// A recursive group: a place in `CprAnal.groups`
+    Group { at: u32 }
+}
+
+/// What is matched, in its scope, and what is known about it once somebody has asked.
+@derive(Copy)
+priv struct CprScrut { scope: u32, e: Expr, ty: Option<CprTy> = .None }
+
+/// A recursive group. After `cprFix`: the scope with all its variables, and the scope of each pair in the last round.
+priv struct CprGroup { b: Bind, done: bool = false, scope: u32 = 0, last: Vec<u32> = [] }
 
 struct CprAnal {
     c: Cprs
     d: Dmds
     rec_cons: RecCons
-    /// The first isn't used.
+    /// The first of each isn't used.
     sigs: Vec<CprTy>
+    scruts: Vec<CprScrut>
+    groups: Vec<CprGroup>
+    /// The first one is empty.
+    scopes: Vec<CprScope>
+    /// The scopes inside a lambda, a `let` or a `case`, by its expression and the scope around it: the first of them.
+    inner: Map<u64, u32>
+    /// What `look_at_groups` has seen, by the same
+    looked: Set<u64>
+    /// By expression: 1 no `let` in it, 2 some, 3 a recursive one; 0 nobody has asked.
+    lets: Vec<u8>
+    path: Vec<u32>
     depth: u32
 }
 
@@ -162,37 +213,97 @@ const MOST_CPR_ROUNDS: u32 = 1000
 
 /// `cprAnalProgram`
 pub fn Store.cpr_anal_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
-    let a = CprAnal { c: Cprs.new(), d: Dmds.new(), rec_cons: RecCons.new(), sigs: [CprTy {}], depth: 0 }
-    let env = CprEnv {}
+    let a = CprAnal {
+        c: Cprs.new(), d: Dmds.new(), rec_cons: RecCons.new(), sigs: [CprTy {}], scruts: [CprScrut { scope: 0, e: Expr {} }], groups: [CprGroup { b: Bind { rec: false, pairs: fhc.exact.List {} } }]
+        scopes: [CprScope { of: 0, adds: .Nothing, virgin: true, done: true }], inner: Map.new(), looked: Set.new(), lets: [], path: [], depth: 0
+    }
+    let scope = 0u32
     let out: Vec<Bind> = []
     for b in binds {
-        let (next, new) = a.bind(mut s, env, b)
-        env = next
-        out.push(new)
+        scope = a.bind_scope(s, scope, b)
+        out.push(a.new_bind(mut s, scope, b))
     }
     move out
 }
 
-/// `extendSigEnv`
-priv fn CprAnal.extend(mut a: CprAnal, mut s: Store, env: CprEnv, v: Var, sig: CprTy) -> CprEnv {
-    let key = s.unique(v)
-    if sig.cpr == TOP_CPR { return CprEnv { tops: s.maps.insert(env.tops, key, 1), ..env } }
-    a.sigs.push(sig)
-    CprEnv { sigs: s.maps.insert(env.sigs, key, (a.sigs.len() - 1).to_u32()), ..env }
+priv fn CprAnal.add(mut a: CprAnal, of: u32, adds: CprAdds) -> u32 {
+    a.scopes.push(CprScope { of, adds, virgin: a.scopes[of.to_u64()].virgin })
+    (a.scopes.len() - 1).to_u32()
 }
 
-/// `extendSigEnvForArg`: an argument that is used unboxed counts as made here, because the worker builds it again.
-priv fn CprAnal.extend_arg(mut a: CprAnal, mut s: Store, env: CprEnv, v: Var) -> CprEnv {
-    let at = s.id_info(v).demand
-    let cpr = TOP_CPR
-    if at != 0 {
-        let bytes = s.names.text_of(s.demands[at.to_u64()].id).to_vec()
-        cpr = a.of_demand(a.d.read(bytes))
+/// The scope with the variables of a binding
+priv fn CprAnal.bind_scope(mut a: CprAnal, s: Store, of: u32, b: Bind) -> u32 {
+    if !b.rec { return a.add(of, .Let { p: s.pairs[b.pairs.from.to_u64()], sig: 0 }) }
+    a.groups.push(CprGroup { b })
+    a.add(of, .Group { at: (a.groups.len() - 1).to_u32() })
+}
+
+/// Works out the signatures in a scope and those around it (`lookupSigEnv`: `extendSigEnv` asks of each whether anything is known).
+priv fn CprAnal.look(mut a: CprAnal, mut s: Store, scope: u32) {
+    let base = a.path.len()
+    let at = scope
+    while !a.scopes[at.to_u64()].done {
+        a.path.push(at)
+        at = a.scopes[at.to_u64()].of
     }
-    a.extend(mut s, env, v, CprTy { cpr })
+    while a.path.len() > base {
+        let i = a.path[a.path.len() - 1]
+        a.path.truncate(a.path.len() - 1)
+        let x = a.scopes[i.to_u64()]
+        if x.done { continue }
+        let around = a.scopes[x.of.to_u64()]
+        let (tops, sigs) = (around.tops, around.sigs)
+        match x.adds {
+            .Nothing => {}
+            .Known { v, sig } => a.extend(mut s, mut tops, mut sigs, v, sig)
+            .Again { v, scope: from } => {
+                let sig = a.let_sig(mut s, from)
+                a.extend(mut s, mut tops, mut sigs, v, sig)
+            }
+            .Let { p, .. } => if s.id_details(p.v) is .DFun { .. } { a.extend(mut s, mut tops, mut sigs, p.v, CprTy {}) } else if !s.is_data_structure(p.v) {
+                let sig = a.let_sig(mut s, i)
+                a.extend(mut s, mut tops, mut sigs, p.v, sig)
+            }
+            .Binder { v, scrut } => {
+                let sig = a.scrut_ty(mut s, scrut)
+                a.extend(mut s, mut tops, mut sigs, v, sig)
+            }
+            .Fields { con, vars, scrut } => {
+                let known = a.scrut_ty(mut s, scrut)
+                a.fields(mut s, mut tops, mut sigs, con, vars, known)
+            }
+            .Group { .. } => {
+                let end = a.fix(mut s, i)
+                a.look(mut s, end)
+                let last = a.scopes[end.to_u64()]
+                tops = last.tops
+                sigs = last.sigs
+            }
+        }
+        a.scopes[i.to_u64()].tops = tops
+        a.scopes[i.to_u64()].sigs = sigs
+        a.scopes[i.to_u64()].done = true
+    }
 }
 
-/// `argCprType`
+/// `extendSigEnv`
+priv fn CprAnal.extend(mut a: CprAnal, mut s: Store, mut tops: fhc.exact.Map64, mut sigs: fhc.exact.Map64, v: Var, sig: CprTy) {
+    let key = s.unique(v)
+    if sig.cpr == TOP_CPR { tops = s.maps.insert(tops, key, 1) } else {
+        a.sigs.push(sig)
+        sigs = s.maps.insert(sigs, key, (a.sigs.len() - 1).to_u32())
+    }
+}
+
+/// `argCprType`: an argument that is used unboxed counts as made here, because the worker builds it again.
+priv fn CprAnal.arg_sig(mut a: CprAnal, s: Store, v: Var) -> CprTy {
+    let at = s.id_info(v).demand
+    if at == 0 { return CprTy {} }
+    let bytes = s.names.text_of(s.demands[at.to_u64()].id).to_vec()
+    let demand = a.d.read(bytes)
+    CprTy { cpr: a.of_demand(demand) }
+}
+
 priv fn CprAnal.of_demand(mut a: CprAnal, x: Dmd) -> Cpr {
     if card_is_abs(x.card()) || !a.d.is_unboxed(x.sub()) { return TOP_CPR }
     let fields: Vec<Cpr> = []
@@ -200,62 +311,112 @@ priv fn CprAnal.of_demand(mut a: CprAnal, x: Dmd) -> Cpr {
     a.c.con(1, fields)
 }
 
-/// `cprAnalTopBind`, and the bindings of a `let`
-priv fn CprAnal.bind(mut a: CprAnal, mut s: Store, env: CprEnv, b: Bind) -> (CprEnv, Bind) {
-    if b.rec { return a.fix(mut s, env, b) }
-    let p = s.pairs[b.pairs.from.to_u64()]
-    let (next, new) = a.pair(mut s, env, p)
-    (next, if new.v == p.v && new.rhs == p.rhs { b } else { s.non_rec(new.v, new.rhs) })
+/// What is known about something that is matched.
+priv fn CprAnal.scrut_ty(mut a: CprAnal, mut s: Store, at: u32) -> CprTy {
+    let x = a.scruts[at.to_u64()]
+    if x.ty is .Some(ty) { return ty }
+    let ty = a.ty(mut s, x.scope, x.e)
+    a.scruts[at.to_u64()].ty = .Some(ty)
+    ty
 }
 
-/// `cprFix`
-priv fn CprAnal.fix(mut a: CprAnal, mut s: Store, from: CprEnv, b: Bind) -> (CprEnv, Bind) {
-    let pairs = s.pairs_of(b)
-    let env = from
-    for i in 0..pairs.len() {
-        let v = pairs[i].v
-        if from.virgin {
-            let nothing = s.is_data_structure(v) || s.id_details(v) is .DFun { .. }
-            v = a.c.set_sig(mut s, v, if nothing { CprTy {} } else { CprTy { cpr: BOT_CPR } })
-            pairs[i] = Pair { v, rhs: pairs[i].rhs }
+/// `unpackConFieldsCpr`: the variables of an alternative.
+priv fn CprAnal.fields(mut a: CprAnal, mut s: Store, mut tops: fhc.exact.Map64, mut sigs: fhc.exact.Map64, con: DataCon, vars: Vars, of_scrut: CprTy) {
+    let same = TOP_CPR
+    let fields: Vec<Cpr> = []
+    if of_scrut.arity == 0 {
+        if of_scrut.cpr == BOT_CPR { same = BOT_CPR } else if a.c.as_con(of_scrut.cpr) is .Some((tag, known)) {
+            if tag == s.datacon_header(con).tag && known.len() == s.data_con_rep_arg_tys(con).len.to_u64() { fields = known }
         }
-        let sig = a.c.sig_of(s, v)
-        env = a.extend(mut s, env, v, sig)
+    }
+    let k = 0u64
+    for v in s.vars_of(vars).to_vec() {
+        if !s.is_id(v) { continue }
+        let sig = if fields.is_empty() { CprTy { cpr: same } } else { CprTy { arity: s.id_info(v).arity, cpr: fields[k] } }
+        a.extend(mut s, mut tops, mut sigs, v, sig)
+        k += 1
+    }
+}
+
+/// The signature of the variable that a scope adds; for a `let` that is `cprAnalBind`.
+priv fn CprAnal.let_sig(mut a: CprAnal, mut s: Store, scope: u32) -> CprTy {
+    let x = a.scopes[scope.to_u64()]
+    if x.adds is .Known { sig, .. } { return sig }
+    let .Let { p, sig: known } = x.adds else { return CprTy {} }
+    if known != 0 { return a.sigs[known.to_u64()] }
+    // `mkCprSigForArity`; nothing about a function that must stay as it is.
+    let sig = CprTy {}
+    if !s.has_fixed_cpr(p.v) && !(s.id_inline_pragma(p.v).spec is .Opaque) {
+        // A thunk that stays one returns what it has built to nobody but its own update.
+        let stays = !s.expr_is_hnf(p.rhs) && !s.is_join_id(p.v) && !s.is_str_used_dmd(s.id_info(p.v).demand)
+        let ty = a.ty(mut s, x.of, p.rhs)
+        if stays && ty.cpr != BOT_CPR { ty.cpr = TOP_CPR }
+        if ty.arity == s.id_info(p.v).arity { sig = ty }
+    }
+    a.sigs.push(sig)
+    a.scopes[scope.to_u64()].adds = .Let { p, sig: (a.sigs.len() - 1).to_u32() }
+    sig
+}
+
+/// `cprFix` for the group that a scope adds: the scope with all its variables.
+priv fn CprAnal.fix(mut a: CprAnal, mut s: Store, scope: u32) -> u32 {
+    let x = a.scopes[scope.to_u64()]
+    let .Group { at } = x.adds else { return scope }
+    if a.groups[at.to_u64()].done { return a.groups[at.to_u64()].scope }
+    a.groups[at.to_u64()].done = true
+    let pairs = s.pairs_of(a.groups[at.to_u64()].b)
+    // The scopes with the signatures of the round before, and those in which it saw the right sides
+    let old: Vec<u32> = []
+    let seen: Vec<u32> = []
+    let end = x.of
+    if !x.virgin && x.prev != 0 && a.scopes[x.prev.to_u64()].adds is .Group { at: before } {
+        let _ = a.fix(mut s, x.prev)
+        old = a.groups[before.to_u64()].last.clone()
+        seen = [a.scopes[i.to_u64()].of for i in old]
+        for i in 0..pairs.len() { end = a.add(end, .Again { v: pairs[i].v, scope: old[i] }) }
+    } else {
+        for p in pairs {
+            let sig = if !x.virgin { a.c.sig_of(s, p.v) } else if s.has_fixed_cpr(p.v) { CprTy {} } else { CprTy { cpr: BOT_CPR } }
+            end = a.add(end, .Known { v: p.v, sig })
+            old.push(end)
+        }
     }
     let round = 0u32
     loop {
+        let last: Vec<u32> = []
+        let now: Vec<u32> = []
+        for i in 0..pairs.len() {
+            if !seen.is_empty() { a.scopes[end.to_u64()].prev = seen[i] }
+            now.push(end)
+            end = a.add(end, .Let { p: pairs[i], sig: 0 })
+            last.push(end)
+        }
+        // GHC compares the signatures up to the first that has changed.
         let same = true
         for i in 0..pairs.len() {
-            let old = a.c.sig_of(s, pairs[i].v)
-            let (next, new) = a.pair(mut s, env, pairs[i])
-            env = next
-            pairs[i] = new
-            same = same && old.is_same(a.c.sig_of(s, new.v))
+            let new = a.let_sig(mut s, last[i])
+            let before = a.let_sig(mut s, old[i])
+            if !new.is_same(before) {
+                same = false
+                break
+            }
         }
-        if same { break }
-        env.virgin = false
         round += 1
-        if round == MOST_CPR_ROUNDS {
-            s.panic("the CPR analyser doesn't come to an end")
-            break
+        if round == MOST_CPR_ROUNDS { s.panic("the CPR analyser doesn't come to an end") }
+        if same || round == MOST_CPR_ROUNDS {
+            a.groups[at.to_u64()].scope = end
+            a.groups[at.to_u64()].last = move last
+            return end
         }
+        old = move last
+        seen = move now
+        end = a.add(end, .Nothing)
+        a.scopes[end.to_u64()].virgin = false
     }
-    env.virgin = from.virgin
-    (env, s.rec(pairs))
 }
 
-/// `cprAnalBind`
-priv fn CprAnal.pair(mut a: CprAnal, mut s: Store, env: CprEnv, p: Pair) -> (CprEnv, Pair) {
-    if s.id_details(p.v) is .DFun { .. } { return (a.extend(mut s, env, p.v, CprTy {}), p) }
-    if s.is_data_structure(p.v) { return (env, p) }
-    let (ty, rhs) = a.expr(mut s, env, p.rhs)
-    // A thunk that stays one returns what it has built to nobody but its own update.
-    if !s.is_join_id(p.v) && !s.is_str_used_dmd(s.id_info(p.v).demand) && !s.expr_is_hnf(p.rhs) { ty.cpr = if ty.cpr == BOT_CPR { BOT_CPR } else { TOP_CPR } }
-    // `mkCprSigForArity`
-    let sig = if ty.arity != s.id_info(p.v).arity || s.id_inline_pragma(p.v).spec is .Opaque { CprTy {} } else { ty }
-    let v = a.c.set_sig(mut s, p.v, sig)
-    (a.extend(mut s, env, v, sig), Pair { v, rhs })
-}
+/// Whether the analysis has nothing to say about a variable: a dictionary function, or a constructor with its fields.
+priv fn Store.has_fixed_cpr(mut s: Store, v: Var) -> bool { s.id_details(v) is .DFun { .. } || s.is_data_structure(v) }
 
 /// `isDataStructure`: a constructor with its fields, not a function. Its unfolding says all about it.
 priv fn Store.is_data_structure(mut s: Store, v: Var) -> bool {
@@ -264,118 +425,152 @@ priv fn Store.is_data_structure(mut s: Store, v: Var) -> bool {
     s.is_evald_at(at)
 }
 
-/// `cprAnal`: what is known about the value of an expression, and the expression with signatures at its bindings.
-priv fn CprAnal.expr(mut a: CprAnal, mut s: Store, env: CprEnv, e: Expr) -> (CprTy, Expr) {
+/// `fst . cprAnal`: what is known about the value of an expression.
+priv fn CprAnal.ty(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) -> CprTy {
     if a.depth == MOST_NESTED {
         s.panic("an expression is nested too deeply")
-        return (CprTy {}, e)
+        return CprTy {}
     }
     a.depth += 1
-    let out = a.expr_in(mut s, env, e)
+    a.look_at_groups(mut s, scope, e)
+    let out = a.ty_in(mut s, scope, e)
     a.depth -= 1
     out
 }
 
-priv fn CprAnal.expr_in(mut a: CprAnal, mut s: Store, env: CprEnv, e: Expr) -> (CprTy, Expr) {
+priv fn CprAnal.ty_in(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) -> CprTy {
     match s.expr(e) {
-        .Missing | .Lit { .. } | .Type { .. } | .Coercion { .. } => (CprTy {}, e)
-        .Cast { e: inner, co } => {
-            let (ty, new) = a.expr(mut s, env, inner)
-            (ty, if new == inner { e } else { s.add_expr(.Cast { e: new, co }) })
-        }
-        .Tick { tick, e: inner } => {
-            let (ty, new) = a.expr(mut s, env, inner)
-            (ty, if new == inner { e } else { s.add_expr(.Tick { tick, e: new }) })
-        }
-        .Var { .. } | .App { .. } => a.app(mut s, env, e, [])
+        .Missing | .Lit { .. } | .Type { .. } | .Coercion { .. } => CprTy {}
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } => a.ty(mut s, scope, inner)
+        .Var { .. } | .App { .. } => a.app_ty(mut s, scope, e, [])
         .Lam { v, body } => {
-            let is_ty = s.is_ty_var(v)
-            let inner = if is_ty { env } else { a.extend_arg(mut s, env, v) }
-            let (ty, new) = a.expr(mut s, inner, body)
-            (if is_ty { ty } else { ty.abstracted() }, if new == body { e } else { s.add_expr(.Lam { v, body: new }) })
+            let inner = a.scope_in(mut s, scope, e)
+            let ty = a.ty(mut s, inner, body)
+            if s.is_ty_var(v) { ty } else { ty.abstracted() }
         }
-        .Case { scrut, binder, ty: res, alts } => {
-            let (of_scrut, new) = a.expr(mut s, env, scrut)
-            let inner = a.extend(mut s, env, binder, of_scrut)
+        .Case { alts, .. } => {
+            let first = a.scope_in(mut s, scope, e)
             let all = CprTy { cpr: BOT_CPR }
-            let out = s.alts_of(alts)
-            let same = new == scrut
-            for i in 0..out.len() {
-                let (ty, rhs) = a.alt(mut s, inner, of_scrut, out[i])
+            for i in 0..alts.len {
+                let ty = a.ty(mut s, first + 1 + i, s.alts[(alts.from + i).to_u64()].rhs)
                 all = a.c.lub_ty(all, ty)
-                same = same && rhs == out[i].rhs
-                out[i] = Alt { con: out[i].con, vars: out[i].vars, rhs }
             }
-            (all, if same { e } else { s.add_expr(.Case { scrut: new, binder, ty: res, alts: s.add_alts(out) }) })
+            all
         }
-        .Let { bind, body } => {
-            let (inner, new) = a.bind(mut s, env, bind)
-            let (ty, rest) = a.expr(mut s, inner, body)
-            (ty, if new.pairs == bind.pairs && rest == body { e } else { s.mk_let(new, rest) })
+        .Let { body, .. } => {
+            let inner = a.scope_in(mut s, scope, e)
+            a.ty(mut s, inner, body)
         }
     }
 }
 
-/// `cprAnalAlt`
-priv fn CprAnal.alt(mut a: CprAnal, mut s: Store, env: CprEnv, of_scrut: CprTy, alt: Alt) -> (CprTy, Expr) {
-    let ids: Vec<Var> = []
-    for v in s.vars_of(alt.vars) { if s.is_id(v) { ids.push(v) } }
-    // `unpackConFieldsCpr`
-    let same = TOP_CPR
-    let fields: Vec<Cpr> = []
-    if alt.con is .Data { con } { if of_scrut.arity == 0 {
-        if of_scrut.cpr == BOT_CPR { same = BOT_CPR } else if a.c.as_con(of_scrut.cpr) is .Some((tag, known)) {
-            if tag == s.datacon_header(con).tag && known.len() == s.data_con_rep_arg_tys(con).len.to_u64() { fields = known }
+/// The scope inside a lambda or a `let`. Of a `case` the scope with its variable, which those of the alternatives follow.
+priv fn CprAnal.scope_in(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) -> u32 {
+    // Only what has a `let` in it is asked for again, to build it anew.
+    let key = scope.to_u64() << 32 | e.id.to_u64()
+    let again = a.lets_in(s, e) > 1
+    if again { if a.inner.get_cloned(key) is .Some(known) { return known } }
+    let out = match s.expr(e) {
+        .Lam { v, .. } => if s.is_ty_var(v) { scope } else {
+            let sig = a.arg_sig(s, v)
+            a.add(scope, .Known { v, sig })
         }
-    } }
-    let inner = env
-    for i in 0..ids.len() {
-        let sig = if fields.is_empty() { CprTy { cpr: same } } else { CprTy { arity: s.id_info(ids[i]).arity, cpr: fields[i] } }
-        inner = a.extend(mut s, inner, ids[i], sig)
+        .Let { bind, .. } => a.bind_scope(s, scope, bind)
+        .Case { scrut: x, binder, alts, .. } => {
+            a.scruts.push(CprScrut { scope, e: x })
+            let scrut = (a.scruts.len() - 1).to_u32()
+            let first = a.add(scope, .Binder { v: binder, scrut })
+            for i in 0..alts.len {
+                let alt = s.alts[(alts.from + i).to_u64()]
+                let _ = a.add(first, match alt.con { .Data { con } => .Fields { con, vars: alt.vars, scrut }, _ => .Nothing })
+            }
+            first
+        }
+        _ => scope
     }
-    a.expr(mut s, inner, alt.rhs)
+    if again { a.inner.insert(key, out) }
+    let prev = a.scopes[scope.to_u64()].prev
+    if prev != 0 && out != scope && a.lets_in(s, e) == 3 {
+        let before = a.scope_in(mut s, prev, e)
+        let more = if s.expr(e) is .Case { alts, .. } { alts.len } else { 0 }
+        for i in 0..more + 1 { a.scopes[(out + i).to_u64()].prev = before + i }
+    }
+    out
 }
 
-/// An argument and what is known about it
+/// Whether there are `let`s in an expression: see `CprAnal.lets`.
+priv fn CprAnal.lets_in(mut a: CprAnal, s: Store, e: Expr) -> u8 {
+    let i = e.id.to_u64()
+    while a.lets.len() <= i { a.lets.push(0) }
+    if a.lets[i] != 0 { return a.lets[i] }
+    if a.depth >= MOST_NESTED { return 3 }
+    a.depth += 1
+    let out = match s.expr(e) {
+        .Missing | .Lit { .. } | .Type { .. } | .Coercion { .. } | .Var { .. } => 1
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } | .Lam { body: inner, .. } => a.lets_in(s, inner)
+        .App { fun, arg } => std.num.max(a.lets_in(s, arg), a.lets_in(s, fun))
+        .Case { scrut, alts, .. } => {
+            let most = a.lets_in(s, scrut)
+            for k in 0..alts.len { most = std.num.max(most, a.lets_in(s, s.alts[(alts.from + k).to_u64()].rhs)) }
+            most
+        }
+        .Let { bind, body } => if bind.rec { 3 } else { std.num.max(2, std.num.max(a.lets_in(s, s.pairs[bind.pairs.from.to_u64()].rhs), a.lets_in(s, body))) }
+    }
+    a.depth -= 1
+    a.lets[i] = out
+    out
+}
+
+/// An argument, and the scope it is in
 @derive(Copy)
-priv struct CprArg { ty: CprTy, arg: Expr }
+priv struct CprArg { scope: u32, arg: Expr }
 
-/// `cprAnalApp`: an application with `more` arguments after it, which aren't in the result.
-priv fn CprAnal.app(mut a: CprAnal, mut s: Store, env: CprEnv, e: Expr, more: [CprArg]) -> (CprTy, Expr) {
-    // From the last argument to the first
-    let args: Vec<Expr> = []
-    let known: Vec<CprArg> = []
-    let same = true
+/// `cprAnalApp`: what is known about an application with `more` arguments after it.
+priv fn CprAnal.app_ty(mut a: CprAnal, mut s: Store, scope: u32, e: Expr, more: [CprArg]) -> CprTy {
+    let args: Vec<CprArg> = []
     let fun = e
     while s.expr(fun) is .App { fun: inner, arg } {
-        let new = arg
-        if !(s.expr(arg) is .Type { .. }) {
-            let (ty, made) = a.expr(mut s, env, arg)
-            new = made
-            known.push(CprArg { ty, arg: made })
-        }
-        same = same && new == arg
-        args.push(new)
+        if !(s.expr(arg) is .Type { .. }) { args.push(CprArg { scope, arg }) }
         fun = inner
     }
-    known.reverse()
-    for x in more { known.push(x) }
-    let ty = CprTy {}
-    let head = fun
-    if s.expr(fun) is .Var { v } { ty = a.transform(mut s, env, v, known) } else {
-        let (of_fun, made) = a.expr(mut s, env, fun)
-        ty = of_fun.apply(known.len().to_u32())
-        head = made
+    args.reverse()
+    for x in more { args.push(x) }
+    if s.expr(fun) is .Var { v } { return a.transform(mut s, scope, v, args) }
+    a.ty(mut s, scope, fun).apply(args.len().to_u32())
+}
+
+/// What GHC works out as soon as somebody looks at the result of `cprAnal`: what is known about the body of a recursive `let` that is an argument. In a later round
+/// the expression itself is the result of the round before.
+priv fn CprAnal.look_at_groups(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) {
+    if a.lets_in(s, e) != 3 || a.depth >= MOST_NESTED || !a.looked.insert(scope.to_u64() << 32 | e.id.to_u64()) { return }
+    a.depth += 1
+    let prev = a.scopes[scope.to_u64()].prev
+    if prev != 0 { a.look_at_groups(mut s, prev, e) }
+    match s.expr(e) {
+        .App { .. } => {
+            let at = e
+            while s.expr(at) is .App { fun, arg } {
+                a.look_at_groups(mut s, scope, arg)
+                at = fun
+            }
+            if !(s.expr(at) is .Var { .. }) { a.look_at_groups(mut s, scope, at) }
+        }
+        .Lam { v, body } => if s.is_ty_var(v) { a.look_at_groups(mut s, scope, body) }
+        .Let { bind, body } => if bind.rec {
+            let inner = a.scope_in(mut s, scope, e)
+            let _ = a.ty(mut s, inner, body)
+        }
+        _ => {}
     }
-    if same && head == fun { return (ty, e) }
-    while args.try_pop() is .Some(arg) { head = s.add_expr(.App { fun: head, arg }) }
-    (ty, head)
+    a.depth -= 1
 }
 
 /// `cprTransform`: what a call of `v` returns.
-priv fn CprAnal.transform(mut a: CprAnal, mut s: Store, env: CprEnv, v: Var, args: [CprArg]) -> CprTy {
+priv fn CprAnal.transform(mut a: CprAnal, mut s: Store, scope: u32, v: Var, args: [CprArg]) -> CprTy {
     let key = s.unique(v)
     let n = args.len().to_u32()
+    a.look(mut s, scope)
+    let env = a.scopes[scope.to_u64()]
     if s.maps.has(env.tops, key) { return CprTy {} }
     let at = s.maps.get(env.sigs, key)
     if at != 0 { return a.sigs[at.to_u64()].apply(n) }
@@ -386,18 +581,18 @@ priv fn CprAnal.transform(mut a: CprAnal, mut s: Store, env: CprEnv, v: Var, arg
         let u = s.id_unfolding(v)
         if is_expandable_unfolding(u) {
             let rhs = s.unfolding_template(u)
-            let (ty, _) = a.expr(mut s, env, rhs)
-            return ty
+            // The round before didn't make this expression.
+            let here = if a.scopes[scope.to_u64()].prev != 0 && a.lets_in(s, rhs) == 3 { a.add(scope, .Nothing) } else { scope }
+            return a.ty(mut s, here, rhs)
         }
     }
     // `cprTransformBespoke`
-    if key == fhc.exact.builtin.RUN_RW_KEY && args.len() == 1 { return args[0].ty.apply(1) }
+    if key == fhc.exact.builtin.RUN_RW_KEY && args.len() == 1 { return a.ty(mut s, args[0].scope, args[0].arg).apply(1) }
     if s.is_local_id(v) { return CprTy {} }
     match s.id_details(v) {
         .DataConWrap { .. } => {
             let wrapper = s.unfolding_template(s.real_id_unfolding(v))
-            let (ty, _) = a.app(mut s, env, wrapper, args)
-            ty
+            a.app_ty(mut s, scope, wrapper, args)
         }
         .DataConWork { con } => a.built(mut s, con, args)
         _ => a.c.sig_of(s, v).apply(n)
@@ -407,14 +602,113 @@ priv fn CprAnal.transform(mut a: CprAnal, mut s: Store, env: CprEnv, v: Var, arg
 /// `cprTransformDataConWork`: a constructor is made here.
 priv fn CprAnal.built(mut a: CprAnal, mut s: Store, con: DataCon, args: [CprArg]) -> CprTy {
     let d = s.datacon_header(con)
+    if d.ex_tcvs.len != 0 { return CprTy {} }
     let n = s.data_con_rep_arg_tys(con).len
-    if d.ex_tcvs.len != 0 || n > MOST_CPR_FIELDS || args.len() != n.to_u64() || a.rec_cons.is_recursive(mut s, con) { return CprTy {} }
+    if n > MOST_CPR_FIELDS || args.len() != n.to_u64() || a.rec_cons.is_recursive(mut s, con) { return CprTy {} }
     let marks = s.data_con_rep_strictness(con)
     let fields: Vec<Cpr> = []
     for i in 0..args.len() {
+        let ty = a.ty(mut s, args[i].scope, args[i].arg)
         // What isn't evaluated yet has to be put into a thunk. Then its fields aren't in registers.
-        let there = args[i].ty.arity == 0 && args[i].ty.cpr != TOP_CPR && (marks[i] || s.expr_is_hnf(args[i].arg))
-        fields.push(if there { args[i].ty.cpr } else { TOP_CPR })
+        let there = ty.arity == 0 && (marks[i] || s.expr_is_hnf(args[i].arg))
+        fields.push(if there { ty.cpr } else { TOP_CPR })
     }
     CprTy { cpr: a.c.con(d.tag, fields) }
+}
+
+// ---- The program with signatures ----
+
+/// A binding with the signatures of its variables. `scope` is the one with these variables. The order is that of `seqBinds`.
+priv fn CprAnal.new_bind(mut a: CprAnal, mut s: Store, scope: u32, b: Bind) -> Bind {
+    match a.scopes[scope.to_u64()].adds {
+        .Let { p, .. } => {
+            let new = a.new_pair(mut s, scope)
+            if new.v == p.v && new.rhs == p.rhs { b } else { s.non_rec(new.v, new.rhs) }
+        }
+        .Group { at } => {
+            let _ = a.fix(mut s, scope)
+            let pairs: Vec<Pair> = []
+            for i in 0..a.groups[at.to_u64()].last.len() {
+                let of = a.groups[at.to_u64()].last[i]
+                pairs.push(a.new_pair(mut s, of))
+            }
+            s.rec(pairs)
+        }
+        _ => b
+    }
+}
+
+priv fn CprAnal.new_pair(mut a: CprAnal, mut s: Store, scope: u32) -> Pair {
+    let .Let { p, .. } = a.scopes[scope.to_u64()].adds else { return Pair { v: Var {}, rhs: Expr {} } }
+    if s.has_fixed_cpr(p.v) { return p }
+    let sig = a.let_sig(mut s, scope)
+    let v = a.c.set_sig(mut s, p.v, sig)
+    Pair { v, rhs: a.rebuilt(mut s, a.scopes[scope.to_u64()].of, p.rhs) }
+}
+
+/// `snd . cprAnal`: the expression with signatures at its bindings.
+priv fn CprAnal.rebuilt(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) -> Expr {
+    if a.lets_in(s, e) == 1 { return e }
+    if a.depth == MOST_NESTED {
+        s.panic("an expression is nested too deeply")
+        return e
+    }
+    a.depth += 1
+    a.look_at_groups(mut s, scope, e)
+    let out = a.rebuilt_in(mut s, scope, e)
+    a.depth -= 1
+    out
+}
+
+priv fn CprAnal.rebuilt_in(mut a: CprAnal, mut s: Store, scope: u32, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Cast { e: inner, co } => {
+            let new = a.rebuilt(mut s, scope, inner)
+            if new == inner { e } else { s.add_expr(.Cast { e: new, co }) }
+        }
+        .Tick { tick, e: inner } => {
+            let new = a.rebuilt(mut s, scope, inner)
+            if new == inner { e } else { s.add_expr(.Tick { tick, e: new }) }
+        }
+        .App { .. } => {
+            let args: Vec<Expr> = []
+            let fun = e
+            while s.expr(fun) is .App { fun: inner, arg } {
+                args.push(arg)
+                fun = inner
+            }
+            let head = a.rebuilt(mut s, scope, fun)
+            let same = head == fun
+            while args.try_pop() is .Some(arg) {
+                let new = a.rebuilt(mut s, scope, arg)
+                same = same && new == arg
+                head = s.add_expr(.App { fun: head, arg: new })
+            }
+            if same { e } else { head }
+        }
+        .Lam { v, body } => {
+            let inner = a.scope_in(mut s, scope, e)
+            let new = a.rebuilt(mut s, inner, body)
+            if new == body { e } else { s.add_expr(.Lam { v, body: new }) }
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let first = a.scope_in(mut s, scope, e)
+            let new = a.rebuilt(mut s, scope, scrut)
+            let out = s.alts_of(alts)
+            let same = new == scrut
+            for i in 0..out.len() {
+                let rhs = a.rebuilt(mut s, first + 1 + i.to_u32(), out[i].rhs)
+                same = same && rhs == out[i].rhs
+                out[i] = Alt { con: out[i].con, vars: out[i].vars, rhs }
+            }
+            if same { e } else { s.add_expr(.Case { scrut: new, binder, ty, alts: s.add_alts(out) }) }
+        }
+        .Let { bind, body } => {
+            let inner = a.scope_in(mut s, scope, e)
+            let new = a.new_bind(mut s, inner, bind)
+            let rest = a.rebuilt(mut s, inner, body)
+            if new.pairs == bind.pairs && rest == body { e } else { s.mk_let(new, rest) }
+        }
+        _ => e
+    }
 }
