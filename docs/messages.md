@@ -144,7 +144,7 @@ that is accepted always follow the pragmas.
 
 | What | How |
 |---|---|
-| Small modules that GHC refuses: the whole output and the exit code of our `ghc -c` against GHC's | `tests/errors/run.sh` |
+| A module or a build for each code that GHC can print: the whole output and the exit code of our `ghc` against GHC's ([errors.md](errors.md)) | `tests/errors/run.py` |
 | Small modules that bring each kind of warning: the whole output against that of `ghc -c`, byte for byte | `tests/compile/run.sh warnings options colours` |
 | Modules with splices: their files, and what is said about those that GHC refuses | `python3 -I tests/splices/run.py`; `own/` as an argument takes only our own modules |
 | Whole packages with `-Wall`, against `ghc --make` | `python3 -I tests/rn/warnings.py --texts PACKAGE..` |

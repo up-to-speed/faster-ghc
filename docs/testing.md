@@ -9,7 +9,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, say `. tools/env.sh` in bash or zsh, a
 | The driver: `src/drive`, `helper` | `src/drive/tests/run.sh`, which builds an example project in every way that fhc has; again with `FHC_COMPILER=own` and `FHC_COMPILER=ghc`, the latter also with GHC 9.6 and 9.10 on PATH; then `exact.sh` and `shared.sh` beside it |
 | Which modules are compiled again | also `src/drive/tests/changes.py`: random edits, after each of which the files must be those of a build from nothing. With `--ghc`, GHC compiles instead of fhc, as in projects with another GHC than 9.8.4 |
 | The exact compiler: `src/exact` | `tests/exact.sh`; [exact.md](exact.md#testing-whole-modules) says how to go on with whole packages, and [messages.md](messages.md) with warnings and errors |
-| Words of errors and warnings: `src/exact/msg`, `src/parse` | `tests/errors/run.sh`, then [messages.md](messages.md#tests): GHC's own test suite, and mistakes made in real modules |
+| Words of errors and warnings: `src/exact/msg`, `src/parse` | `tests/errors/run.py` ([errors.md](errors.md)), then [messages.md](messages.md#tests): GHC's own test suite, and mistakes made in real modules |
 | Template Haskell: `src/exact/th`, `helper/Splice.hs` | `python3 -I tests/splices/run.py` compiles all modules with splices of GHC's test suite and our own ones |
 | The fast compiler: `src/compile`, `src/tc`, `src/gen` and others | `FHC_COMPILER=own src/drive/tests/run.sh` |
 | `src/cabal` | `tests/cabal/run.sh` |
