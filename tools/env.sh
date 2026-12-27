@@ -6,8 +6,14 @@ if [ -d "$_fhc_root/.toolchain" ]; then
     export BLOOD_CACHE_DIR="$_fhc_root/.toolchain/cache"
     export BLOOD_PKG_CACHE="$_fhc_root/.toolchain/pkgs"
     export BLOOD_TOOLCHAIN=local
-    export PATH="$_fhc_root/.toolchain/blood-0.0.22:$PATH"
+    # tools/get-blood.sh names the folder after the machine, except on a Mac.
+    case "$(uname -sm)" in
+    "Linux aarch64" | "Linux arm64") _fhc_blood=blood-0.0.22-linux-arm64 ;;
+    "Linux x86_64") _fhc_blood=blood-0.0.22-linux-x86_64 ;;
+    *) _fhc_blood=blood-0.0.22 ;;
+    esac
+    export PATH="$_fhc_root/.toolchain/$_fhc_blood:$PATH"
 elif ! command -v blood >/dev/null; then
     echo "tools/env.sh: no Blood toolchain here; run tools/get-blood.sh in the repository first" >&2
 fi
-unset _fhc_root
+unset _fhc_root _fhc_blood
