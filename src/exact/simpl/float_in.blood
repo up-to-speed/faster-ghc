@@ -1,0 +1,251 @@
+/// Moves bindings inwards, to where they are used: into the one alternative that needs a variable, for example, so that the others don't allocate it.
+///
+/// Ported from GHC.Core.Opt.FloatIn. GHC's sets have an order; here none is needed, because only membership counts.
+namespace fhc.exact.core
+
+/// `floatInwards`
+pub fn Store.float_inwards(mut s: Store, binds: [Bind]) -> Vec<Bind> {
+    let z = FloatIn { free: FreeSets.new(), depth: 0 }
+    let out: Vec<Bind> = []
+    for b in binds {
+        let pairs = s.pairs_of(b)
+        for i in 0..pairs.len() { pairs[i].rhs = z.expr(mut s, [], pairs[i].rhs) }
+        out.push(Bind { rec: b.rec, pairs: s.add_pairs(pairs) })
+    }
+    move out
+}
+
+/// `FloatInBind`: a binding on its way inwards, the variables that it binds, and those that are free in it.
+@derive(Copy)
+priv struct FloatInBind { bound: fhc.exact.Map64, free: fhc.exact.Map64, bind: FloatBind }
+
+/// `depth` counts how deep the pass has called itself. Lists of bindings (`RevFloatInBinds`) have the innermost first.
+priv struct FloatIn { free: FreeSets, depth: u32 }
+
+/// `fiExpr`: an expression with these bindings around it, each as far inside as it can go.
+priv fn FloatIn.expr(mut z: FloatIn, mut s: Store, move to_drop: Vec<FloatInBind>, e: Expr) -> Expr {
+    if z.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    z.depth += 1
+    let out = z.node(mut s, move to_drop, e)
+    z.depth -= 1
+    out
+}
+
+priv fn FloatIn.node(mut z: FloatIn, mut s: Store, move to_drop: Vec<FloatInBind>, from: Expr) -> Expr {
+    let drop = move to_drop
+    let e = from
+    // A `let` joins the bindings, and its body is next.
+    while s.expr(e) is .Let { bind, body } {
+        drop = z.bind(mut s, move drop, bind, body)
+        e = body
+    }
+    match s.expr(e) {
+        .Lit { .. } | .Var { .. } | .Coercion { .. } | .Type { .. } | .Missing | .Let { .. } => s.wrap_in(drop, e)
+        .Cast { e: inner, co } => {
+            let here = s.ty_co_vars_of_co(co)
+            let of_inner = z.free.of(mut s, inner)
+            let (stay, parts) = z.divide(mut s, false, move drop, here, [of_inner])
+            let new = z.expr(mut s, parts[0].clone(), inner)
+            s.wrap_in(stay, s.add_expr(.Cast { e: new, co }))
+        }
+        .App { .. } => {
+            let (ticks, fun, args) = s.collect_args_ticks(e)
+            let of_fun = z.free.of(mut s, fun)
+            let here = if s.expr(fun) is .Var { .. } { of_fun } else { fhc.exact.Map64 {} }
+            let forks = [of_fun].to_vec()
+            for a in args {
+                let of_arg = z.free.of(mut s, a)
+                if s.is_no_float_into_arg(a) {
+                    here = s.maps.plus(here, of_arg)
+                    of_arg = fhc.exact.Map64 {}
+                }
+                forks.push(of_arg)
+            }
+            let (stay, parts) = z.divide(mut s, false, move drop, here, forks)
+            let new = z.expr(mut s, parts[0].clone(), fun)
+            for i in 0..args.len() {
+                let arg = z.expr(mut s, parts[i + 1].clone(), args[i])
+                new = s.mk_app(new, arg)
+            }
+            s.wrap_in(stay, s.mk_ticks(ticks, new))
+        }
+        .Lam { .. } => {
+            let (vars, body) = s.collect_binders(e)
+            // Not into a function that may run more than once.
+            if s.is_no_float_into_lam(vars) {
+                let new = z.expr(mut s, [], body)
+                return s.wrap_in(drop, s.mk_lams_of(vars, new))
+            }
+            let here = s.var_set(s.add_vars(vars))
+            let of_body = z.free.of(mut s, body)
+            let (stay, parts) = z.divide(mut s, false, move drop, here, [of_body])
+            let new = z.expr(mut s, parts[0].clone(), body)
+            s.wrap_in(stay, s.mk_lams_of(vars, new))
+        }
+        .Tick { tick, e: inner } => {
+            if tickish_soft_scope(tick) {
+                let new = z.expr(mut s, move drop, inner)
+                return s.add_expr(.Tick { tick, e: new })
+            }
+            let new = z.expr(mut s, [], inner)
+            s.wrap_in(drop, s.add_expr(.Tick { tick, e: new }))
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let of_scrut = z.free.of(mut s, scrut)
+            if alts.len == 1 && s.is_unlifted_type(s.var_type(binder)) && s.expr_ok_for_side_effects(scrut) {
+                // The `case` itself goes inwards.
+                let a = s.alts[alts.from.to_u64()]
+                let bound = s.add_to_set(s.var_set(a.vars), binder)
+                let of_rhs = z.free.of(mut s, a.rhs)
+                let (stay, parts) = z.divide(mut s, false, move drop, bound, [of_scrut, of_rhs])
+                let new = z.expr(mut s, parts[0].clone(), scrut)
+                let inside = [FloatInBind { bound, free: of_scrut, bind: .Case { scrut: new, binder, con: a.con, vars: a.vars } }].to_vec()
+                inside.append_copy(parts[1])
+                let rhs = z.expr(mut s, move inside, a.rhs)
+                return s.wrap_in(stay, rhs)
+            }
+            let l = s.alts_of(alts)
+            let bound = s.var_set(s.add_vars([binder]))
+            let of_alts: Vec<fhc.exact.Map64> = []
+            let all = bound
+            for a in l {
+                let vars = s.var_set(a.vars)
+                bound = s.maps.plus(bound, vars)
+                let one = z.free.of(mut s, a.rhs)
+                of_alts.push(one)
+                all = s.maps.plus(all, one)
+            }
+            let (stay, parts) = z.divide(mut s, false, move drop, bound, [of_scrut, all])
+            let (stay_too, of_each) = z.divide(mut s, true, parts[1].clone(), fhc.exact.Map64 {}, of_alts)
+            let new = z.expr(mut s, parts[0].clone(), scrut)
+            for i in 0..l.len() { l[i].rhs = z.expr(mut s, of_each[i].clone(), l[i].rhs) }
+            let whole = s.add_expr(.Case { scrut: new, binder, ty, alts: s.add_alts(l) })
+            s.wrap_in(stay, s.wrap_in(stay_too, whole))
+        }
+    }
+}
+
+/// `fiBind`: the bindings that go on into the body, with this one among them.
+priv fn FloatIn.bind(mut z: FloatIn, mut s: Store, move to_drop: Vec<FloatInBind>, b: Bind, body: Expr) -> Vec<FloatInBind> {
+    let pairs = s.pairs_of(b)
+    let bound = s.var_set(s.add_vars(s.bind_vars(b)))
+    let of_body = z.free.of(mut s, body)
+    // What the binders' rules and unfoldings mention
+    let about = fhc.exact.Map64 {}
+    for p in pairs {
+        let one = s.var_set(s.bndr_rule_and_unfolding_vars_list(p.v))
+        about = s.maps.plus(about, one)
+    }
+    let forks = [if b.rec { of_body } else { s.drop_from_set(of_body, pairs[0].v) }].to_vec()
+    let here = about
+    let free = about
+    for p in pairs {
+        let one = z.free.of(mut s, p.rhs)
+        forks.push(one)
+        free = s.maps.plus(free, one)
+        if s.is_no_float_into_rhs(b.rec, p) { here = s.maps.plus(here, one) }
+    }
+    let (stay, parts) = z.divide(mut s, false, move to_drop, here, forks)
+    for i in 0..pairs.len() {
+        for x in parts[i + 1] { free = s.maps.plus(free, x.free) }
+        pairs[i].rhs = z.rhs(mut s, parts[i + 1].clone(), pairs[i])
+    }
+    let out = parts[0].clone()
+    out.push(FloatInBind { bound, free, bind: .Let { bind: Bind { rec: b.rec, pairs: s.add_pairs(pairs) } } })
+    out.append_copy(stay)
+    move out
+}
+
+/// `fiRhs`: the lambdas of a join point stay at the top.
+priv fn FloatIn.rhs(mut z: FloatIn, mut s: Store, move to_drop: Vec<FloatInBind>, p: Pair) -> Expr {
+    let .Some(arity) = s.join_arity(p.v) else { return z.expr(mut s, move to_drop, p.rhs) }
+    let (vars, body) = s.collect_n_binders(arity, p.rhs)
+    let new = z.expr(mut s, move to_drop, body)
+    s.mk_lams_of(vars, new)
+}
+
+/// `sepBindsByDropPoint`: which bindings stay here, and which go into each part of an expression. `here`: the variables that are needed here, `forks`: those in
+/// each part. A binding goes into a part if nothing else needs it. Into several alternatives of a `case` it goes as a copy, if it is small.
+priv fn FloatIn.divide(z: FloatIn, mut s: Store, is_case: bool, move floats: Vec<FloatInBind>, here: fhc.exact.Map64, forks: [fhc.exact.Map64]) -> (Vec<FloatInBind>, Vec<Vec<FloatInBind>>) {
+    let stay: Vec<FloatInBind> = []
+    let parts: Vec<Vec<FloatInBind>> = [Vec.new<FloatInBind>() for _ in forks]
+    let needed_here = here
+    let needed = forks.to_vec()
+    for f in floats {
+        let users: Vec<u64> = []
+        for i in 0..needed.len() { if needed.len() == 1 || !s.maps.disjoint(needed[i], f.bound) { users.push(i) } }
+        let is_stuck = if is_case {
+            needed.len() > 1 && users.len() == needed.len() || users.len() > 1 && !s.is_dupable_float(f.bind)
+        } else { f.bind is .Case { .. } || users.len() > 1 }
+        if is_stuck || !s.maps.disjoint(needed_here, f.bound) {
+            needed_here = s.maps.plus(needed_here, f.free)
+            stay.push(f)
+            continue
+        }
+        for i in users {
+            needed[i] = s.maps.plus(needed[i], f.free)
+            parts[i].push(f)
+        }
+    }
+    (move stay, move parts)
+}
+
+/// `wrapFloats`: the first binding becomes the innermost.
+priv fn Store.wrap_in(mut s: Store, floats: [FloatInBind], e: Expr) -> Expr {
+    let out = e
+    for f in floats { out = s.wrap_float(f.bind, out) }
+    out
+}
+
+/// `floatIsDupable`
+priv fn Store.is_dupable_float(s: Store, f: FloatBind) -> bool {
+    match f {
+        .Case { scrut, .. } => s.expr_is_dupable(scrut)
+        .Let { bind } => !s.pairs_of(bind).any(|p| !s.expr_is_dupable(p.rhs))
+    }
+}
+
+/// `noFloatIntoLam`
+priv fn Store.is_no_float_into_lam(mut s: Store, vars: [Var]) -> bool {
+    for v in vars { if s.is_id(v) && !s.is_one_shot_bndr(v) { return true } }
+    false
+}
+
+/// `noFloatIntoRhs`
+priv fn Store.is_no_float_into_rhs(mut s: Store, rec: bool, p: Pair) -> bool {
+    if s.is_join_id(p.v) { return rec }
+    s.definitely_unlifted_type(s.var_type(p.v)) || s.is_no_float_into_arg(p.rhs)
+}
+
+/// `noFloatIntoArg`
+priv fn Store.is_no_float_into_arg(mut s: Store, e: Expr) -> bool {
+    if s.expr(e) is .Lam { .. } {
+        let (vars, _) = s.collect_binders(e)
+        return s.is_no_float_into_lam(vars) || !vars.any(|v| !s.is_ty_var(v))
+    }
+    s.expr_is_trivial(e) || s.expr_is_hnf(e)
+}
+
+/// `collectAnnArgsTicks tickishFloatable`: an application's function and arguments, and the ticks between them.
+priv fn Store.collect_args_ticks(s: Store, e: Expr) -> (Vec<Tick>, Expr, Vec<Expr>) {
+    let args: Vec<Expr> = []
+    let ticks: Vec<Tick> = []
+    let at = e
+    while true { match s.expr(at) {
+        .App { fun, arg } => {
+            args.push(arg)
+            at = fun
+        }
+        .Tick { tick, e: inner } => {
+            if !tickish_floatable(tick) { break }
+            ticks.push(tick)
+            at = inner
+        }
+        _ => break
+    } }
+    args.reverse()
+    (move ticks, at, move args)
+}
