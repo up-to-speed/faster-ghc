@@ -5,9 +5,10 @@ PROJECT is a clone of Cubix that this may change and that has no `dist-newstyle`
 in FHC_CACHE for fhc, in the store given with --store for the real cabal.
 
   --fhc FILE        the program to measure; default: out/fhc of this tree
+  --home DIR        the tree with the folder `helper` that this program needs; default: this tree
   --cabal FILE      the real cabal, with --store DIR for its packages
   --ways LIST       who compiles: exact, fast, ghc (behind fhc), cabal (cabal and GHC alone); default: exact
-  --commands LIST   build, sui, examples, bench, tests; default: all
+  --commands LIST   build, sui, examples, bench, tests, all; default: the first five, which the instructions name. `all` builds everything with its tests and benchmarks
   --steps LIST      first, nothing, function, added, type, leaf; default: all. Without `first`, what is built already stays
   --rounds N        how often each change is made; default 3
   --out FILE        also writes each measurement there, a line of JSON
@@ -37,6 +38,7 @@ COMMANDS = {
     'examples': (['cubix-examples'], 'cubix-examples/java-span-check/Main.hs'),
     'bench': (['cubix-benchmarks:mainbench'], 'cubix-benchmarks/benchmarks/Benchmarks.hs'),
     'tests': (['cubix:test:unit-tests', 'cubix:test:cfg-test', '--project-file=cabal.project', '--ghc-options=-O0 -j +RTS -A256m -n2m -RTS'], 'test/Cubix/Language/Java/ParseSpec.hs'),
+    'all': (['all', '--enable-tests', '--enable-benchmarks'], 'cubix-sui-move/src/Cubix/Language/SuiMove/Pretty.hs'),
 }
 STEPS = ['first', 'nothing', 'function', 'added', 'type', 'leaf']
 
@@ -195,7 +197,7 @@ class Sources:
 
 
 def main():
-    options = {'fhc': os.path.join(ROOT, 'out/fhc'), 'cabal': None, 'store': None, 'ways': 'exact', 'commands': ','.join(COMMANDS), 'steps': ','.join(STEPS), 'rounds': '3', 'out': None}
+    options = {'fhc': os.path.join(ROOT, 'out/fhc'), 'home': ROOT, 'cabal': None, 'store': None, 'ways': 'exact', 'commands': ','.join(c for c in COMMANDS if c != 'all'), 'steps': ','.join(STEPS), 'rounds': '3', 'out': None}
     args, rest = sys.argv[1:], []
     while args:
         word = args.pop(0)
@@ -215,7 +217,7 @@ def main():
         env = dict(os.environ)
         for name in [name for name in env if name.startswith('FHC_') and name != 'FHC_CACHE']:
             del env[name]
-        env['FHC_HOME'] = ROOT
+        env['FHC_HOME'] = os.path.abspath(options['home'])
         # Without the modules that builds in other folders have left.
         env['FHC_SHARE'] = 'off'
         if way == 'cabal':
