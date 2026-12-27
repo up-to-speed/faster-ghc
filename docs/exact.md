@@ -82,8 +82,8 @@ occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfac
   platforms, `-g`, debug assertions) and say so in one line where it is cut.
 - Laziness, knots and closures become explicit state: a `mut` struct for the monad, ids instead of recursive values, enums instead of
   stored functions. Data structures may be faster ones, if the order of iteration is preserved.
-- Shared types are in `src/exact/base.blood`, `src/exact/cmm/cmm.blood`, `src/exact/stg/stg.blood`, `src/exact/core/*.blood`, `src/exact/hs/tree.blood`. The track that needs a change to one
-  makes it, keeps it small, pushes it at once and writes a line to `$W/share/notes/exact-types.md`.
+- Shared types are in `src/exact/base.blood`, `src/exact/cmm/cmm.blood`, `src/exact/stg/stg.blood`, `src/exact/core/*.blood`, `src/exact/hs/tree.blood`. Whoever needs a change to one
+  makes it, and keeps it small.
 - What we can't do yet is reported as `fhc.diag.Diag` with code `fhc.diag.UNSUPPORTED`, never a trap: that module then goes to GHC.
 
 ## How the driver runs it
@@ -198,4 +198,4 @@ the track that consumes the data owns both. The text format follows the Blood de
 
 Two programs are compared as text: `out/core --print FILE` prints a dump of any stage from `ps` to `prep` so that only real differences show
 ([syntax.md](syntax.md)). Cmm is compared after renaming uniques in order of first appearance. The last check is always the real one: whole object files
-from the port fed with GHC's data, against GHC's object files (`$W/share/cmpobj.py` shows where two differ).
+from the port fed with GHC's data, against GHC's object files (`tools/oracle/objects.py` shows where two differ).

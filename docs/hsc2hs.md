@@ -34,8 +34,8 @@ gives back the files instead of writing them, and nothing for a file that needs 
 ## Tests
 
 `tests/hsc2hs/run.sh` compares 138 commands with recorded results: directives, options, broken files, failing compilers,
-cross compilation. With `--corpus` it also converts the 211 `.hsc` files of GHC's libraries and the packages in `$W/hackage` with both
-programs, and 330 random ones. 80 files of the corpus are for Windows or lack a header; there the messages are compared,
+cross compilation. With `--corpus` it also converts the 211 `.hsc` files of GHC's libraries and the packages from Hackage with both
+programs (`corpus.py` says where they have to be), and 330 random ones. 80 files of the corpus are for Windows or lack a header; there the messages are compared,
 and with `--no-compile` the C programs.
 
 ## What is different
