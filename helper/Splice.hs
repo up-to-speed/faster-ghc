@@ -30,7 +30,7 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
-import Data.Char (chr, ord)
+import Data.Char (chr, isUpper, ord)
 import Data.Dynamic (Dynamic, fromDynamic, toDyn)
 import Data.Foldable (toList)
 import Data.Int (Int64)
@@ -38,7 +38,7 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.List (intercalate, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Ratio (denominator, numerator)
 import qualified Data.Set as Set
@@ -1118,10 +1118,28 @@ instance Quasi S where
   qPutQ x = conn $ \c -> modifyIORef' (saved c) (Map.insert (typeOf x) (toDyn x))
   qIsExtEnabled e = conn (pure . elem e . extensions)
   qExtsEnabled = conn (pure . extensions)
-  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters.
-  qPutDoc _ _ = conn (pure . exact) >>= \e -> when e (asking 10 mempty (pure ()))
+  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters. GHC refuses it for names of other modules.
+  qPutDoc place _ = conn (pure . exact) >>= \e -> when e $ do
+    ours <- case place of
+      DeclDoc n -> isOwn n
+      ArgDoc n _ -> isOwn n
+      InstDoc _ -> pure False
+      ModuleDoc -> pure True
+    if ours then asking 10 mempty (pure ()) else lacks "putDoc"
   -- Installed packages can have some.
   qGetDoc _ = lacks "getDoc"
+
+-- | Whether a name is one of the module's own.
+isOwn :: Name -> S Bool
+isOwn n@(Name _ flavour) = case flavour of
+  NameG _ (PkgName p) (ModName m) -> conn $ \c -> pure (p == unit c && m == modul c)
+  NameU _ -> pure True
+  NameL _ -> pure True
+  _ -> do
+    -- As `lookupThName`: a type before a constructor
+    let text = showName n
+    found <- mapM (`qLookupName` text) ([True | isUpper (head (nameBase n)) || head (nameBase n) == ':'] ++ [False])
+    maybe (pure False) isOwn (listToMaybe (catMaybes found))
 
 -- | Something only GHC can do. fhc then leaves the module to GHC.
 lacks :: String -> S a

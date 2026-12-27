@@ -16,6 +16,7 @@ and .ours); GHC isn't asked again about a module that is there already.
   --alone      without GHC: prints what fhc leaves to GHC and what it accepts
   -j N         processes at once (default 4); run this through dev/slot.py -n N
   --fhc FILE   the compiler (default out/fhc)
+  --json FILE  writes all about each mistake to FILE, for packages.py
   --lines N    lines of each difference (default 12)"""
 import collections, difflib, importlib.util, json, os, random, re, shutil, statistics, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -27,7 +28,7 @@ spec = importlib.util.spec_from_file_location('edits', HERE + '/edits.py')
 edits = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(edits)
 
-o = {'n': '100', 'seed': '1', 'kinds': 'text,names,decls,wrong-import', 'max': '400', 'only': '', 'each': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12'}
+o = {'n': '100', 'seed': '1', 'kinds': 'text,names,decls,wrong-import', 'max': '400', 'only': '', 'each': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12', 'json': ''}
 splices, plain, alone, files, args = False, False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
@@ -58,12 +59,20 @@ def words(u):
 
 
 def options(u):
-    """The same with this fhc as assembler and preprocessor: the one that built the project may be gone."""
-    text = read(words(u))
-    old = re.search(r'^-pgma\n(.*)', text, re.M)
+    """The same with GHC's own preprocessor and assembler: messages name the program."""
     at = '%s/o/%s.words' % (OUT, units[u]['id'])
-    with open(at, 'w') as f: f.write(text.replace(old[1], FHC) if old else text)
+    with open(at, 'w') as f: f.write(re.sub(r'^(-pgm[aP]\n.*|-opta.*)\n', '', read(words(u)), flags=re.M))
     return at
+
+
+def in_one_shot(text):
+    """What `ghc --make` says about a program that failed, as `ghc -c` says it: without a place."""
+    return re.sub(r"^\n?\S+:1:1: error:\n    (`[^\n]*' failed in phase [^\n]*)\n  \|\n1 \|[^\n]*\n  \| \^[^\n]*", r'\1', text, flags=re.M)
+
+
+def without_macros(text):
+    """The C preprocessor names the file with the macros `MIN_VERSION_x`. GHC writes one of its own under a name that is always another one; fhc uses cabal's."""
+    return re.sub(r'^ *\d+ \|', '1 |', re.sub(r'\S*/(ghc\d+_\d+/ghc_\d+\.h|cabal_macros\.h):\d+', 'macros.h', text), flags=re.M) if 'macros.h:' in text or re.search(r'/ghc_\d+\.h:', text) else text
 
 
 def needed(u):
@@ -145,7 +154,7 @@ def main():
     with ThreadPoolExecutor(int(o['j'])) as pool:
         if not alone: list(pool.map(ask_ghc, cases))
         ours = list(pool.map(ask_fhc, cases))
-    count, times = collections.Counter(), []
+    count, times, notes = collections.Counter(), [], []
     for (here, m, file), (a, took) in zip(cases, ours):
         mine = '\n\n'.join(x.strip('\n') for x in a['messages'])
         with open('%s/%s.ours' % (OUT, here), 'w') as f: f.write('%s, %.3f s\n%s' % ('ok' if a['ok'] else a['lacks'] or ('refused' if a.get('final') else 'left to GHC'), took, mine))
@@ -160,22 +169,23 @@ def main():
         # What fhc doesn't word costs its own time and then GHC's.
         final = a['ok'] or a.get('final')
         times.append((float(first.split()[-2]), took if final else took + float(first.split()[-2])))
-        if not first.startswith(('exit 0', 'exit 1,')): count['GHC gave up'] += 1
-        elif not final:
-            count['left to GHC'] += 1
-            print('%s: left to GHC: %s' % (name, a['lacks'] or ' '.join(a['messages'])[:200]))
-        elif a['ok'] == refused:
-            count['accepted' if a['ok'] else 'refused'] += 1
-            print('%s: %s' % (name, 'fhc accepts it' if a['ok'] else 'fhc refuses it'))
-            for l in (theirs if a['ok'] else mine).split('\n')[:LINES]: print('      ' + l)
-        elif mine.strip() == theirs.strip(): count['the same'] += 1
-        else:
-            count['different'] += 1
-            print("%s: other words (-: GHC's)" % name)
-            for l in [l for l in list(difflib.unified_diff(theirs.strip().split('\n'), mine.strip().split('\n'), lineterm='', n=0))[2:] if not l.startswith('@@')][:LINES]: print('      ' + l[:300])
+        why, lines = '', []
+        if not first.startswith(('exit 0', 'exit 1,')): state = 'gave up'
+        elif not final: state, why = 'left', a['lacks'] or ' '.join(a['messages'])[:200]
+        elif a['ok'] == refused: state, lines = 'accepted' if a['ok'] else 'refused', (theirs if a['ok'] else mine).split('\n')
+        elif without_macros(in_one_shot(mine)).strip() == without_macros(theirs).strip(): state = 'same'
+        else: state, lines = 'different', [l for l in list(difflib.unified_diff(theirs.strip().split('\n'), mine.strip().split('\n'), lineterm='', n=0))[2:] if not l.startswith('@@')]
+        count[state] += 1
+        lines = [l[:300] for l in lines[:LINES]]
+        notes.append({'case': here, 'module': m['name'], 'file': os.path.basename(file), 'state': state, 'why': why, 'lines': lines, 'source': read(file), 'ghc': first + '\n' + theirs})
+        if state in ('same', 'gave up'): continue
+        print(name + {'left': ': left to GHC: ' + why, 'accepted': ': fhc accepts it', 'refused': ': fhc refuses it', 'different': ": other words (-: GHC's)"}[state])
+        for l in lines: print('      ' + l)
     p95 = lambda l: sorted(l)[max(0, len(l) * 95 // 100 - 1)]
     print('%d modules: %s' % (len(cases), ', '.join('%d %s' % (n, k) for k, n in count.most_common())))
     if alone: return
+    if o['json']:
+        with open(o['json'], 'w') as f: json.dump(notes, f, indent=1)
     print('until the message, median and 95th percentile: GHC %.2f s and %.2f s, fhc %.2f s and %.2f s' % (statistics.median(x for x, _ in times), p95([x for x, _ in times]), statistics.median(y for _, y in times), p95([y for _, y in times])))
     sys.exit(1 if count['different'] or count['accepted'] or count['refused'] else 0)
 

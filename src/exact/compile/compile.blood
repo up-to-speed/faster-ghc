@@ -46,6 +46,44 @@ pub struct ModuleSource {
     pub first_names: Vec<str> = []
     /// Whether GHC would run with `--make`. It then prints errors as the module's own options say, too; `ghc -c` prints them as its command line says.
     pub make: bool = false
+    /// Whether what the C preprocessor says about the module has been printed already
+    pub cpp_told: bool = false
+}
+
+/// What GHC passes on of the words of the C preprocessor, or of the one for literate files, about a module that `prepare_with` has found something wrong or strange in.
+/// `ask` runs the C preprocessor. Nothing if only GHC can tell.
+pub fn ModuleSource.words_of_preprocessor(m: ModuleSource, source: fhc.parse.Source, ask: |PreprocessorRun| -> Option<ProgramEnd>) -> Option<PreprocessorWords> needs { std.sys.Fs } {
+    // It reads a temporary file then.
+    if !(m.unconverted is .None) { return .None }
+    let f = fhc.exact.flags.Flags.new()
+    f.add(m.options)
+    let style = tell_style(f, m, false)
+    if style.odd { return .None }
+    let is_literate = m.path.ends_with(".lhs") || m.path.ends_with(".lhs-boot")
+    let (said, failed) = if is_literate && source.before_cpp.is_empty() { (words_of_unlit(source.cpp_problems), failed_phase("unlit", "Literate pre-processor", 1)) } else {
+        f.add_pragmas([ x.text.clone() for x in fhc.parse.header(source.before_cpp).flags ])
+        // With `-Werror` its warnings are errors.
+        let known: Option<str> = if f.warnings.nameless_fatal { .None } else { fhc.cpp.said_by_clang(source.cpp_problems, m.path, source.before_cpp) }
+        if known is .Some(said) { return .Some(m.passed_on(said, "", style)) }
+        let args: Vec<str> = [ f.cpp[f.cpp.len() - 1 - i].clone() for i in 0..f.cpp.len() ]
+        if f.warnings.nameless_fatal { args.push("-Werror") }
+        if f.warnings.has_name("cpp-undef") { args.push("-Wundef") }
+        for d in f.includes { args.push("-I$d") }
+        for d in m.package_dirs { args.push("-I$d") }
+        args.append_move(["-include", m.version_header.clone()])
+        for d in fhc.cpp.own_defines() { args.push("-D$d") }
+        let run = PreprocessorRun { args, macros: m.package_macros.clone(), path: m.path.clone(), text: if is_literate { .Some(source.before_cpp.clone()) } else { .None } }
+        let .Some(end) = ask(run) else { return .None }
+        if end.code == 0 && source.cpp_problems.any({ p => p.error }) { return .None }
+        (end.said.clone(), if end.code == 0 { "" } else { failed_phase(end.program, "C pre-processor", end.code) })
+    }
+    .Some(m.passed_on(said, failed, style))
+}
+
+priv fn ModuleSource.passed_on(m: ModuleSource, said: str, failed: str, style: TellStyle) -> PreprocessorWords needs { std.sys.Fs } {
+    let words: Vec<u8> = []
+    words.push_str(words_of_program(said, style))
+    PreprocessorWords { told: Told { text: words, file: m.path.clone(), place: driver_place(0, 0, 0), flag: "", error: failed != "", colours: style.colours }, failed: failed.clone() }
 }
 
 /// A parsed module, and what is known about it before it is renamed.
@@ -106,7 +144,10 @@ priv fn Laps.end(mut l: Laps, stage: str) {
 
 /// Reads the options and the source, and parses it. `s` has the interface files of everything that the module's imports reach. The module takes it along
 /// (`StartedModule.store`); if this fails, it stays in `s`.
-pub fn start_module(mut s: Store, m: ModuleSource, move text: Vec<u8>) -> StartedModule needs { std.sys.Fs } fails { NotCompiled } {
+pub fn start_module(mut s: Store, m: ModuleSource, move text: Vec<u8>) -> StartedModule needs { std.sys.Fs } fails { NotCompiled } { start_module_with(mut s, m, move text, { _ => .None })? }
+
+/// The same. `ask` runs the C preprocessor if it has something to say.
+pub fn start_module_with(mut s: Store, m: ModuleSource, move text: Vec<u8>, ask: |PreprocessorRun| -> Option<ProgramEnd>) -> StartedModule needs { std.sys.Fs } fails { NotCompiled } {
     let laps = Laps { all: [], last: std.perf.now_ns() }
     let src_hash = if m.unconverted is .Some(own) { md5_of(own) } else { md5_of(text) }
     let for_cpp = m.options.clone()
@@ -114,6 +155,24 @@ pub fn start_module(mut s: Store, m: ModuleSource, move text: Vec<u8>) -> Starte
     let source = fhc.parse.prepare_with(m.path, move text, for_cpp, m.package_macros)
     if source.unknown_option != "" { fail NotCompiled { stage: "options", why: "-optP${source.unknown_option}" } }
     if source.exts.has(.AlternativeLayoutRule) { fail NotCompiled { stage: "options", why: "-XAlternativeLayoutRule" } }
+    let cpp_says: Option<Told> = .None
+    let cpp_told = m.cpp_told
+    if !source.cpp_problems.is_empty() && !cpp_told && m.words_of_preprocessor(source, ask) is .Some(words) {
+        let told = words.told.clone()
+        if words.failed == "" {
+            if !told.text.is_empty() { cpp_says = .Some(told) }
+            cpp_told = true
+        } else {
+            let messages: Vec<Told> = []
+            if m.make {
+                messages.append_move([told, failed_for_make(driver_style_of(m), m.path, words.failed)])
+            } else {
+                told.text.push_str("${words.failed}\n")
+                messages.push(told)
+            }
+            fail NotCompiled { stage: "preprocessor", why: words.failed.clone(), file: m.path.clone(), line: 1, col: 1, error: true, messages }
+        }
+    }
     for p in source.cpp_problems { if p.error { fail NotCompiled { stage: "preprocessor", why: p.text.clone(), file: p.path.clone(), line: p.line, col: p.col, error: true } } }
     let flags = fhc.exact.flags.Flags.new()
     flags.dumps_unread = m.plain
@@ -137,17 +196,13 @@ pub fn start_module(mut s: Store, m: ModuleSource, move text: Vec<u8>) -> Starte
     }
     let front = front_module(std.mem.replace(mut s, Store.new()), source, FrontOptions {
         path: m.path.clone(), unit: flags.unit.clone(), boot: m.boot, flags: options, warnings: flags.warnings.clone(), early_warnings: flags.early_warnings.clone()
-        remarks: flags.remarks.clone(), docs, first_texts, for_hie
+        remarks: flags.remarks.clone(), docs, first_texts, for_hie, cpp_says, cpp_told
     })
     front.tc.set_flags(flags)
     let inside = tell_style(flags, m, front.tc.xopt(.LinearTypes))
     front.tc.tell = inside
     front.tc.in_make = m.make
     front.tc.source_path = m.path.clone()
-    // With `-Werror` the preprocessor's warnings are errors.
-    if source.cpp_problems.len() > 0 && !outside.odd && !flags.has(fhc.exact.flags.WARN_IS_ERROR) {
-        if fhc.cpp.said_by_clang(source.cpp_problems, m.path, source.before_cpp) is .Some(said) { front.tc.said_by_cpp = words_of_program(said, outside) }
-    }
     front.tc.tell_refused = if m.make { inside } else { TellStyle { bindings: inside.bindings, odd: inside.odd || outside.odd, ..outside } }
     front.tc.s.hide_iface(front.tc.gbl.module_)
     let files = front.tc.s.source_files(m, source, front.files)
@@ -230,6 +285,13 @@ priv fn tell_style(f: fhc.exact.flags.Flags, m: ModuleSource, linear: bool) -> T
         spans: f.has(fhc.exact.flags.ERROR_SPANS), columns: f.message_width.to_i32(), depth: f.message_depth.to_i32(), bindings: f.relevant_binds
         unicode: !m.ascii, colours: f.colours ?? m.colours, linear, odd: f.has_odd_messages(), odd_holes: f.has_odd_holes()
     }
+}
+
+/// How the driver's messages about a module look
+priv fn driver_style_of(m: ModuleSource) -> TellStyle {
+    let f = fhc.exact.flags.Flags.new()
+    f.add(m.options)
+    tell_style(f, m, false)
 }
 
 /// Whether a command line has `LinearTypes` on

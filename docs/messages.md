@@ -58,7 +58,6 @@ GHC prints five groups, one after the other. Within a group it sorts by place.
 |---|---|
 | Orphan rules and rules with a wrong left side, if a coercion stands in them (a newtype's constructor, for example) | the printer of coercions |
 | `-Wunsafe`, if an overlapping instance was used | the reasons that the solver gives |
-| What the C preprocessor says | clang's own words: fhc's preprocessor only knows that there is something to say |
 
 Two options have a warning of their own, but always leave the module to GHC: `-fpackage-trust` without a Safe Haskell flag, and the old names of extensions (`-fffi`, `-farrows`).
 
@@ -110,10 +109,12 @@ module are of these kinds:
 - **What the desugarer refuses** (`Tc.ds_err`): strict and unlifted bindings at the top level, syntax that a quotation can't contain. The desugarer goes on to the end of the module and
   then tells all its errors; warnings are lost.
 
-- **Differences between a module and its `hs-boot` file** (`tc/boot.blood`), if the module is compiled with `ghc -c`. With `ghc --make`, cabal and fhc's driver GHC also names the
-  places in the `hs-boot` file, which fhc doesn't know, so GHC words them.
+- **Differences between a module and its `hs-boot` file** (`tc/boot.blood`). With `ghc --make`, cabal and fhc's driver, GHC names the places in the `hs-boot` file. Interface files
+  don't have them, so fhc reads the `hs-boot` file once more (`compile/boot_places.blood`).
+- **What the C preprocessor and `unlit` say** (`msg/program.blood`): a missing `#endif`, `#error`, `#warning`, a header that isn't there. fhc's own preprocessor only notices that
+  there is something to say. Then the program that GHC would use reads the file with GHC's options, and its words are passed on as GHC does it.
 
-Still with GHC: modules that import themselves, what the C preprocessor refuses, and wrong syntax in `proc` expressions and in `ANN` and `RULES` pragmas.
+Still with GHC: wrong syntax in the commands of `proc`.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.

@@ -16,52 +16,43 @@ says something else than GHC. A test fails if it does anything but what that lis
 | Who reports it | Codes | 9.8.4 can print | GHC's words | GHC's words, but not in every test | Left to GHC | Other words |
 |---|---|---|---|---|---|---|
 | Desugarer | 26 | 26 | 24 |  | 2 |  |
-| Parser | 118 | 116 | 86 | 4 | 19 | 7 |
+| Parser | 118 | 116 | 95 | 5 | 16 |  |
 | Driver | 29 | 27 | 15 | 2 | 10 |  |
 | Constraint solver | 21 | 17 | 14 | 3 |  |  |
-| Renamer and type checker | 340 | 306 | 297 |  | 4 | 5 |
-| Template Haskell | 44 | 42 | 32 |  | 8 | 2 |
-| Foreign functions | 14 | 14 | 13 |  |  | 1 |
-| Interface files | 15 | 12 | 2 |  | 4 | 6 |
+| Renamer and type checker | 340 | 306 | 300 |  | 4 | 2 |
+| Template Haskell | 44 | 42 | 32 |  | 10 |  |
+| Foreign functions | 14 | 14 | 14 |  |  |  |
+| Interface files | 15 | 12 | 5 |  | 5 | 2 |
 | Names that are not in scope | 8 | 7 | 7 |  |  |  |
 | Deriving | 27 | 24 | 24 |  |  |  |
-| hs-boot files | 6 | 4 | 3 |  |  | 1 |
+| hs-boot files | 6 | 4 | 4 |  |  |  |
 | Codes of earlier versions | 11 | 0 |  |  |  |  |
-| **All** | 659 | 595 | 517 | 9 | 47 | 22 |
+| **All** | 659 | 595 | 534 | 10 | 47 | 4 |
 
-918 modules and builds show them: fhc has GHC's words in 827, leaves 73 to GHC, and says something else in 18.
+924 modules and builds show them: fhc has GHC's words in 852, leaves 69 to GHC, and says something else in 3.
 
 ## Other words than GHC's
 
 | Why | Codes | Tests |
 |---|---|---|
-| fhc accepts it | 49530, 53693, 64097, 64852, 67760 | foreign/NotBoxedKindAny, interfaces/BadSourceImport, +3 |
-| fhc tells another error | 16863, 45106, 50396 | parser/InvalidInfixHole, parser/InvalidRuleActivationMarker, +1 |
-| fhc doesn't warn | 39567, 47568, 54478 | interfaces/RedundantSourceImport, parser/StarInHead |
-| `AlternativeLayoutRuleTransitional` | 58481, 93617 | parser/WarnTransitionalLayoutBar |
-| a module that imports itself | 43281, 47808 | names/SelfImport |
-| an `hs-boot` file that isn't compiled yet | 58427, 87110 | commands/BootMissing |
 | another internal number in a name | 88986 | types/PatSynEscapedCoercion |
 | another name for a type variable | 71451 | types/SkolemEscape |
 | fhc doesn't compare the hashes of the interface files for static and dynamic code | 47808, 54709 | commands/DynamicHashMismatch |
-| the place in the file is missing | 58195 | boot/IllegalHsBootSplice |
-| with `--make`, GHC names the place in the `hs-boot` file | 11890 | commands/BootDiffers |
 
 ## Left to GHC
 
 | Why | Codes | Tests |
 |---|---|---|
 | wrong syntax in the commands of `proc` | 03790, 04807, 12178, 18910, 47171, 54089, 66043, 70526, 77808, 92971, 97005, 98980 | parser/ArrowCmdInExpr, parser/ArrowCmdInExprLeft, +14 |
-| interface files that are gone or broken | 22211, 47808, 51294 | commands/InterfaceChanged, commands/InterfaceChangedReexport, +5 |
+| interface files that are gone or broken | 22211, 47808, 51294, 53693 | commands/InterfaceChanged, commands/InterfaceChangedReexport, +6 |
 | files that aren't there or can't be written | 21231, 49196 | commands/FileNotFound, commands/HscErrors, +3 |
 | rare messages that fhc has no words for | 19551, 52083, 69441, 83865, 95822 | solver/SimplifierTooManyIterations, solver/SynonymsExpanded, +3 |
 | `OverloadedRecordUpdate` | 57365, 65945, 94863 | names/NoFieldPunsRecordDot, names/NoRebindableSyntaxRecordDot, +1 |
 | messages that show the data of Template Haskell itself | 28709, 37056, 78486 | splices/InvalidTyFamInstLHS, splices/InvalidTypeInstanceHeader, +1 |
 | options about trusted packages | 08674, 75165, 83552, 98887 | safe/CannotImportFromUntrustedPackage, safe/PackageNotTrusted, +1 |
 | options that GHC doesn't know: fhc has no list of all options | 04924, 46537, 68686, 83865, 93741 | commands/MakeStopsAtFirstModule, commands/UnknownFlags, +1 |
-| rare syntax errors | 16849, 40845, 66418 | parser/MissingBlock, parser/ParseErrorOnInput, +1 |
-| records with `NoTraditionalRecordSyntax` | 65719 | parser/IllegalTraditionalRecordPattern, parser/IllegalTraditionalRecordSyntax, +1 |
 | `addTopDecls` | 52886, 77923 | splices/InvalidTopDecl, splices/NonExactName |
+| documentation that a splice adds to a name of another module or to an instance | 49530, 67760 | splices/AddDocToNonLocalDefn, splices/FailedToLookupThInstName |
 | modes of `ghc` that don't compile a module (`-S`, `-e`) | 77799, 88464 | commands/ConflictingModes, commands/StaticPointersInExpression |
 | plugins | 86463 | commands/PluginMissing, splices/AddInvalidCorePlugin |
 | questions of a splice that GHC can't answer | 30384, 65923 | splices/CannotReifyInstance, splices/NoRolesAssociatedWithThing |
@@ -71,12 +62,11 @@ says something else than GHC. A test fails if it does anything but what that lis
 | `-fdefer-type-errors` | 18872, 83865 | solver/DeferredKindMismatch |
 | `-hidden-module` and `-reexported-module` | 38189, 68286 | commands/UnknownHiddenModules |
 | `-prof` | 88719 | interfaces/MissingPackageWayFiles |
+| `AlternativeLayoutRuleTransitional` | 58481, 93617 | parser/WarnTransitionalLayoutBar |
 | modules under other names (`-package "P (A as B)"`) | 45102 | interfaces/MultiplePackages |
 | options that contradict each other | 74335 | commands/InconsistentDynFlags |
 | packages that aren't there | – | commands/UnknownPackage |
 | programs named by `-F -pgmF` | – | commands/PreprocessorFails |
-| what the C preprocessor refuses | – | commands/CppErrors |
-| wrong literate files | – | commands/LiterateErrors |
 
 ## Codes that GHC 9.8.4 doesn't print
 
@@ -160,24 +150,24 @@ The tests are in `tests/errors`.
 | 04924 | PsErrUnknownOptionsPragma | HeadOptionExtension, commands/UnknownFlagsInPragma | GHC's words, one test left to GHC |
 | 03272 | PsWarnBidirectionalFormatChars | parser/BidirectionalFormatCharsTwo, parser/WarnBidirectionalFormatChars | GHC's words |
 | 94817 | PsWarnTab | ParseHeaderBehind, ParseTabsLater, +2 | GHC's words |
-| 93617 | PsWarnTransitionalLayout | parser/WarnTransitionalLayoutBar | other words in one test |
+| 93617 | PsWarnTransitionalLayout | parser/WarnTransitionalLayoutBar | left to GHC |
 | 47082 | PsWarnOperatorWhitespaceExtConflict | parser/OperatorWhitespaceMultiplicity, parser/WarnOperatorWhitespaceExtConflict, +5 | GHC's words |
 | 40798 | PsWarnOperatorWhitespace | parser/OperatorWhitespaceTight, parser/WarnOperatorWhitespace | GHC's words |
 | 94458 | PsWarnHaddockInvalidPos | warnings/HaddockInvalidPos, HaddockComments | GHC's words |
 | 05641 | PsWarnHaddockIgnoreMulti | warnings/HaddockIgnoreMulti, HaddockComments | GHC's words |
 | 21887 | PsWarnStarBinder | parser/WarnStarBinder | GHC's words |
-| 39567 | PsWarnStarIsType | ParseInferredInstance, ParseStarLater, +4 | other words in one test |
+| 39567 | PsWarnStarIsType | ParseInferredInstance, ParseStarLater, +4 | GHC's words |
 | 42044 | PsWarnUnrecognisedPragma | parser/WarnUnrecognisedPragma, parser/WarnUnrecognisedPragmaTypo | GHC's words |
 | 28007 | PsWarnMisplacedPragma | parser/MisplacedHeaderPragmas, parser/WarnMisplacedPragma | GHC's words |
 | 07924 | PsWarnImportPreQualified | ParseHeaderGarbage | GHC's words |
 | 21231 | PsErrLexer | ParseHashInDo, ParseHashLine, +7 | GHC's words, one test left to GHC |
 | 75725 | PsErrCmmLexer | commands/CmmLexer | left to GHC |
 | 09848 | PsErrCmmParser | commands/CmmErrors | left to GHC |
-| 58481 | PsErrParse | ParseArrowType, ParseAtPrimString, +49 | other words in one test |
+| 58481 | PsErrParse | ParseArrowType, ParseAtPrimString, +49 | GHC's words, one test left to GHC |
 | 84077 | PsErrTypeAppWithoutSpace | parser/TypeAppWithoutSpace | GHC's words |
 | 27207 | PsErrLazyPatWithoutSpace | parser/LazyPatWithoutSpace | GHC's words |
 | 95644 | PsErrBangPatWithoutSpace | ParseStarNoted, parser/BangPatInExpr, +2 | GHC's words |
-| 45106 | PsErrInvalidInfixHole | parser/InvalidInfixHole | other words in one test |
+| 45106 | PsErrInvalidInfixHole | parser/InvalidInfixHole | GHC's words |
 | 44524 | PsErrExpectedHyphen |  | – |
 | 76176 | PsErrSpaceInSCC | ParseCostCentreSpaces, ParseCostCentreSpaces2 | GHC's words |
 | 11861 | PsErrEmptyDoubleQuotes | ParseEmptyChar, parser/QuoteWithoutName | GHC's words |
@@ -205,10 +195,10 @@ The tests are in `tests/errors`.
 | 87491 | PsErrImportPostQualified | ParseHeaderFirst, ParsePostQualified | GHC's words |
 | 05661 | PsErrImportQualifiedTwice | ParsePostQualified | GHC's words |
 | 81284 | PsErrIllegalImportBundleForm | ParseBundle | GHC's words |
-| 50396 | PsErrInvalidRuleActivationMarker | parser/InvalidRuleActivationMarker | other words in one test |
-| 16849 | PsErrMissingBlock | parser/MissingBlock | left to GHC |
+| 50396 | PsErrInvalidRuleActivationMarker | parser/InvalidRuleActivationMarker | GHC's words |
+| 16849 | PsErrMissingBlock | parser/MissingBlock | GHC's words |
 | 09550 | PsErrUnsupportedBoxedSumExpr | ParseBoxedSum, ParseBoxedSum2 | GHC's words |
-| 16863 | PsErrUnsupportedBoxedSumPat | parser/UnsupportedBoxedSumPat | other words in one test |
+| 16863 | PsErrUnsupportedBoxedSumPat | parser/UnsupportedBoxedSumPat | GHC's words |
 | 73413 | PsErrUnexpectedQualifiedConstructor | ParseKindSigQualified, ParseQualifiedKind | GHC's words |
 | 09646 | PsErrTupleSectionInPat | parser/TupleSectionInPat | GHC's words |
 | 24180 | PsErrOpFewArgs | ParseLonelyPlus, ParseLonelyStar, +2 | GHC's words |
@@ -218,7 +208,7 @@ The tests are in `tests/errors`.
 | 46574 | PsErrInvalidDataCon | ParseBareRecord | GHC's words |
 | 30670 | PsErrInvalidInfixDataCon | ParseConOperators, ParseConTick | GHC's words |
 | 80236 | PsErrIllegalPromotionQuoteDataCon | ParseConTick | GHC's words |
-| 40845 | PsErrUnpackDataCon | parser/UnpackDataCon | left to GHC |
+| 40845 | PsErrUnpackDataCon | parser/UnpackDataCon | GHC's words |
 | 83653 | PsErrUnexpectedKindAppInDataCon | parser/UnexpectedKindAppInDataCon | GHC's words |
 | 08195 | PsErrInvalidRecordCon | parser/InvalidRecordCon | GHC's words |
 | 69925 | PsErrIllegalUnboxedStringInPat | ParseUnboxedPattern | GHC's words |
@@ -247,7 +237,7 @@ The tests are in `tests/errors`.
 | 90355 | PsErrLetInFunAppExpr | parser/LetInFunAppExpr | GHC's words |
 | 01239 | PsErrIfInFunAppExpr | parser/IfInFunAppExpr | GHC's words |
 | 04807 | PsErrProcInFunAppExpr | parser/ProcInFunAppExpr | left to GHC |
-| 47568 | PsErrMalformedTyOrClDecl | ParseClassColon, ParseFamilyNameless, +2 | other words in one test |
+| 47568 | PsErrMalformedTyOrClDecl | ParseClassColon, ParseFamilyNameless, +2 | GHC's words |
 | 36952 | PsErrIllegalWhereInDataDecl | ParseEmptyWhere | GHC's words |
 | 87429 | PsErrIllegalDataTypeContext | ParseDatatypeContexts | GHC's words |
 | 43080 | PsErrPrimStringInvalidChar | ParsePrimString | GHC's words |
@@ -256,11 +246,11 @@ The tests are in `tests/errors`.
 | 75254 | PsErrSemiColonsInCondExpr | ParseSemicolons, parser/SemiColonsInCondExpr | GHC's words |
 | 18910 | PsErrSemiColonsInCondCmd | parser/SemiColonsInCondCmd | left to GHC |
 | 08382 | PsErrAtInPatPos | ParseSpacedAs3, ParseSpacedAsTwice, +2 | GHC's words |
-| 66418 | PsErrParseErrorOnInput | parser/ParseErrorOnInput | left to GHC |
+| 66418 | PsErrParseErrorOnInput | parser/ParseErrorOnInput | GHC's words |
 | 85316 | PsErrMalformedDecl |  | – |
 | 25742 | PsErrNotADataCon | ParseConArrow, ParseConLower, +3 | GHC's words |
 | 57342 | PsErrInferredTypeVarNotAllowed | ParseInferredBinder, ParseInferredEquation, +2 | GHC's words |
-| 65719 | PsErrIllegalTraditionalRecordSyntax | parser/IllegalTraditionalRecordPattern, parser/IllegalTraditionalRecordSyntax, +1 | left to GHC |
+| 65719 | PsErrIllegalTraditionalRecordSyntax | parser/IllegalTraditionalRecordPattern, parser/IllegalTraditionalRecordSyntax, +2 | GHC's words |
 | 03790 | PsErrParseErrorInCmd | parser/ParseErrorInCmd, parser/ParseErrorInCmdSection, +1 | left to GHC |
 | 07626 | PsErrInPat | ParseOperatorClause, ParsePattern, +6 | GHC's words |
 | 09009 | PsErrIllegalRoleName | ParseRole, ParseRoleUnknown | GHC's words |
@@ -314,7 +304,7 @@ The tests are in `tests/errors`.
 | 97739 | BadTelescope | TelescopesInTypes, Telescopes | GHC's words |
 | 64725 | UserTypeError | Custom | GHC's words |
 | 22250 | UnsatisfiableError | Custom | GHC's words |
-| 88464 | ReportHoleError | ArrowSuggestion, BranchSuggestion, +32 | GHC's words, one test left to GHC |
+| 88464 | ReportHoleError | ArrowSuggestion, BranchSuggestion, +33 | GHC's words, one test left to GHC |
 | 55287 | FixedRuntimeRepError | RepPoly, RepresentationOrder | GHC's words |
 | 06200 | BlockedEquality |  | – |
 | 81325 | ExpectingMoreArguments |  | – |
@@ -372,7 +362,7 @@ The tests are in `tests/errors`.
 | 49356 | TcRnTagToEnumResTyNotAnEnum | types/TagToEnumResTyNotAnEnum, TagToEnum | GHC's words |
 | 96189 | TcRnTagToEnumResTyTypeData | types/TagToEnumResTyTypeData | GHC's words |
 | 55868 | TcRnArrowIfThenElsePredDependsOnResultTy |  | – |
-| 58195 | TcRnIllegalHsBootOrSigDecl | boot/IllegalHsBootDecl, boot/IllegalHsBootDefault, +4 | other words in one test |
+| 58195 | TcRnIllegalHsBootOrSigDecl | boot/IllegalHsBootDecl, boot/IllegalHsBootDefault, +4 | GHC's words |
 | 72489 | TcRnRecursivePatternSynonym | PatternSynonymCycle | GHC's words |
 | 88793 | TcRnPartialTypeSigTyVarMismatch | types/PartialTypeSigTyVarMismatch, PartialVariables | GHC's words |
 | 94185 | TcRnPartialTypeSigBadQuantifier | types/PartialTypeSigBadQuantifier | GHC's words |
@@ -555,12 +545,12 @@ The tests are in `tests/errors`.
 | 17779 | TcRnRoleAnnotationsDisabled | RoleAnnotationsOff | GHC's words |
 | 18273 | TcRnIncoherentRoles | RoleAnnotations | GHC's words |
 | 97522 | TcRnTypeSynonymCycle | Cycles | GHC's words |
-| 43281 | TcRnSelfImport | names/SelfImport | other words in one test |
+| 43281 | TcRnSelfImport | names/SelfImport | GHC's words |
 | 16029 | TcRnNoExplicitImportList | warnings/NoExplicitImportList | GHC's words |
 | 26971 | TcRnSafeImportsDisabled | safe/SafeImportsDisabled | GHC's words |
 | 15328 | TcRnDeprecatedModule | warnings/DeprecatedModule | GHC's words |
 | 82347 | TcRnCompatUnqualifiedImport | warnings/CompatUnqualifiedImport | GHC's words |
-| 54478 | TcRnRedundantSourceImport | interfaces/RedundantSourceImport | other words in one test |
+| 54478 | TcRnRedundantSourceImport | interfaces/RedundantSourceImport | GHC's words |
 | 29916 | TcRnDuplicateDecls | RecordTwice, Repeated | GHC's words |
 | 10032 | TcRnPackageImportsDisabled | ImportPackage | GHC's words |
 | 78448 | TcRnIllegalDataCon | splices/IllegalDataConstructorName | GHC's words |
@@ -710,8 +700,8 @@ The tests are in `tests/errors`.
 | 52886 | InvalidTopDecl | splices/InvalidTopDecl | left to GHC |
 | 77923 | NonExactName | splices/NonExactName | left to GHC |
 | 86463 | AddInvalidCorePlugin | splices/AddInvalidCorePlugin | left to GHC |
-| 67760 | AddDocToNonLocalDefn | splices/AddDocToNonLocalDefn | other words in one test |
-| 49530 | FailedToLookupThInstName | splices/FailedToLookupThInstName | other words in one test |
+| 67760 | AddDocToNonLocalDefn | splices/AddDocToNonLocalDefn | left to GHC |
+| 49530 | FailedToLookupThInstName | splices/FailedToLookupThInstName | left to GHC |
 | 30384 | CannotReifyInstance | splices/CannotReifyInstance | left to GHC |
 | 24922 | CannotReifyOutOfScopeThing | splices/CannotReifyOutOfScopeThing | GHC's words |
 | 79890 | CannotReifyThingNotInTypeEnv | splices/CannotReifyThingNotInTypeEnv | GHC's words |
@@ -737,7 +727,7 @@ The tests are in `tests/errors`.
 | 89401 | NotABoxedMarshalableTyCon | ForeignNewtype, ForeignTypes | GHC's words |
 | 26070 | ForeignLabelNotAPtr | foreign/ForeignLabel, ForeignTypes | GHC's words |
 | 43510 | NotSimpleUnliftedType | foreign/NotSimpleUnliftedType | GHC's words |
-| 64097 | NotBoxedKindAny | foreign/NotBoxedKindAny | other words in one test |
+| 64097 | NotBoxedKindAny | foreign/NotBoxedKindAny | GHC's words |
 | 27555 | ForeignDynNotPtr | ForeignTypes | GHC's words |
 | 57638 | SafeHaskellMustBeInIO | foreign/SafeHaskellMustBeInIO | GHC's words |
 | 41843 | IOResultExpected | foreign/IOResultExpected | GHC's words |
@@ -750,11 +740,11 @@ The tests are in `tests/errors`.
 
 | Code | GHC's name | Tests | fhc |
 |---|---|---|---|
-| 64852 | BadSourceImport | interfaces/BadSourceImport | other words in one test |
-| 58427 | HomeModError | commands/BootMissing | other words in one test |
+| 64852 | BadSourceImport | interfaces/BadSourceImport | GHC's words |
+| 58427 | HomeModError | commands/BootMissing | GHC's words |
 | 54709 | DynamicHashMismatchError | commands/DynamicHashMismatch | other words in one test |
 | 94559 | CouldntFindInFiles |  | – |
-| 87110 | GenericMissing | ImportMissing3, commands/HiddenPackages, +8 | other words in one test |
+| 87110 | GenericMissing | ImportMissing3, commands/HiddenPackages, +8 | GHC's words |
 | 22211 | MissingPackageFiles | commands/PackageFilesMissing | left to GHC |
 | 88719 | MissingPackageWayFiles | interfaces/MissingPackageWayFiles | left to GHC |
 | 61948 | ModuleSuggestion | ImportMissing4, ImportCabal, +2 | GHC's words |
@@ -763,7 +753,7 @@ The tests are in `tests/errors`.
 | 35235 | NotAModule | ImportOwnName | GHC's words |
 | 83249 | Can'tFindNameInInterface |  | – |
 | 75429 | CircularImport |  | – |
-| 53693 | HiModuleNameMismatchWarn | interfaces/HiModuleNameMismatchWarn | other words in one test |
+| 53693 | HiModuleNameMismatchWarn | interfaces/HiModuleNameMismatchWarn | left to GHC |
 | 47808 | ExceptionOccurred | interfaces/ExceptionOccurred, commands/DynamicHashMismatch, +1 | other words in one test |
 
 ### Names that are not in scope
@@ -816,11 +806,11 @@ The tests are in `tests/errors`.
 | Code | GHC's name | Tests | fhc |
 |---|---|---|---|
 | 63610 | MissingBootDefinition |  | – |
-| 91999 | MissingBootExport | BootMembers, BootValues | GHC's words |
-| 79857 | MissingBootInstance | BootValues | GHC's words |
+| 91999 | MissingBootExport | BootMembers, commands/BootLacks, +1 | GHC's words |
+| 79857 | MissingBootInstance | commands/BootLacks, BootValues | GHC's words |
 | 12424 | BadReexportedBootThing |  | – |
-| 11890 | BootMismatchedIdTypes | commands/BootDiffers, BootMembers, +1 | other words in one test |
-| 15843 | BootMismatchedTyCons | BootTypes, BootRoles | GHC's words |
+| 11890 | BootMismatchedIdTypes | commands/BootDiffers, BootMembers, +1 | GHC's words |
+| 15843 | BootMismatchedTyCons | BootTypes, commands/BootTypesDiffer, +1 | GHC's words |
 
 ### Codes of earlier versions
 

@@ -81,9 +81,10 @@ def case(tool, path, name, place, env):
     program = place + "/bin"
     top = place + "/p"
     os.makedirs(program), os.makedirs(top)
-    with open(program + "/ghc", "w") as f: f.write('#!/bin/sh\nexec "%s" "$@"\n' % tool)
-    os.chmod(program + "/ghc", 0o755)
-    os.symlink(os.path.dirname(env["FHC_GHC"]) + "/ghc-pkg", program + "/ghc-pkg")
+    # No links: `blood build` refuses a tree with links, also below out/.
+    for name, real in ("ghc", tool), ("ghc-pkg", os.path.dirname(env["FHC_GHC"]) + "/ghc-pkg"):
+        with open(program + "/" + name, "w") as f: f.write('#!/bin/sh\nexec "%s" "$@"\n' % real)
+        os.chmod(program + "/" + name, 0o755)
     env = dict(env, PATH=program + ":" + env["PATH"])
     out, file = "", None
     for line in open(path, encoding="utf-8").read().splitlines(True) + ["$ "]:
@@ -103,7 +104,8 @@ def ask(tool, path, name, env, who):
     place = "%s/%s/%s" % (OUT, who, name)
     shutil.rmtree(place, ignore_errors=True)
     os.makedirs(place)
-    return (case if path.endswith(".case") else module)(tool, path, name, place, env).replace(place, "@CASE@")
+    try: return (case if path.endswith(".case") else module)(tool, path, name, place, env).replace(place, "@CASE@")
+    finally: shutil.rmtree(place, ignore_errors=True)
 
 def digest(*files):
     h = hashlib.sha256()
