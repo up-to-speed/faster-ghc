@@ -9,7 +9,8 @@
 # TOOL names a built `ghc`; else tests/build-tool.sh makes it.
 cd "$(dirname "$0")/../.."; root=$PWD
 command -v blood > /dev/null || . tools/env.sh
-export FHC_GHC=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc} FHC_CACHE=${FHC_CACHE:-$root/out/fhc-cache} HOME=$root/out/errors/home TERM=dumb
+. tests/ghc.sh
+export FHC_GHC=$GHC FHC_CACHE=${FHC_CACHE:-$root/out/fhc-cache} HOME=$root/out/errors/home TERM=dumb
 mkdir -p out/errors/o "$HOME"
 accept=; [ "$1" = --accept ] && { accept=1; shift; }
 tool=${TOOL:-$root/out/ghc-tool}

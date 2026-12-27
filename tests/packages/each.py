@@ -4,10 +4,10 @@ fhc's exact compiler left in dist-newstyle/fhc/exact.
 
 GHC gets the options that fhc gives it for a single module, and reads the interfaces and objects that fhc wrote for the other modules: so a difference in one module
 doesn't spread to those that import it. -k keeps GHC's files in DIR. Prints one line for each module that differs, and a summary."""
-import json, os, re, struct, subprocess, sys, tempfile
+import json, os, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
-GHC = os.environ.get('GHC', '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc')
+GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 # `_LcAbC_info`, `_sX1_closure`, `lvl_rX2`: the number of a local name is a letter and digits to base 62.
 NUMBER = re.compile(rb'(?<![0-9A-Za-z])(_?L?)([a-zA-Z])[0-9a-zA-Z]+(?=_|$)')
 

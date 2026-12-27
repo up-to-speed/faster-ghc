@@ -14,7 +14,7 @@ if [ -z "$OURS" ]; then
     blood build fhc.ghc_pkg.main -o "$tmp/ghc-pkg-program" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
     OURS=$tmp/ghc-pkg-program
 fi
-export GHC_DIR=${GHC_DIR:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4}
+. tests/ghc.sh
 # Our program takes the place of the original in GHC's script, under the same name.
 name=ghc-pkg-9.8.4
 mkdir "$tmp/program"; ln -s "$(cd "$(dirname "$OURS")" && pwd)/$(basename "$OURS")" "$tmp/program/$name"

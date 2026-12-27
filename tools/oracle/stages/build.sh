@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")"
 root=$(cd ../../.. && pwd)
 out=${1:-$root/out/stages}
-ghc=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}
+. "$root/tests/ghc.sh"; ghc=$GHC
 objects=$root/out/stages.build
 mkdir -p "$objects" "$(dirname "$out")"
 # Dynamic, like GHC itself: splices need that, and the program stays small.

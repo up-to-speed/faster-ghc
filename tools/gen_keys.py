@@ -7,7 +7,7 @@ import os, re, subprocess, sys, tempfile
 
 TREE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 source = sys.argv[1]
-ghc = sys.argv[2] if len(sys.argv) > 2 else '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc'
+ghc = sys.argv[2] if len(sys.argv) > 2 else 'ghc'
 
 
 def keys(path):

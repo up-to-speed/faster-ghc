@@ -22,10 +22,10 @@ GHC's answers go to `out/suite/ghc`; the trees that ours are equal to are delete
   --ask        only asks GHC about the modules of `--list`
   --tool FILE  another build of the suite tool
   --tests DIR  `testsuite/tests` of GHC's source (default: the one that dev/setup.py unpacks)"""
-import collections, concurrent.futures, glob, os, re, subprocess, sys, time
+import collections, concurrent.futures, glob, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
-GHC = os.environ.get('GHC', '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc')
+GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 OUT = TREE + '/out/suite'
 WIRED = {'base', 'ghc-prim', 'ghc-bignum', 'rts', 'template-haskell'}  # their units have no version
 

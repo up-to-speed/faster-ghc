@@ -4,10 +4,10 @@
 GHC compiles many modules in one process here, and what it writes depends on what that process compiled before: the numbers in names of local symbols, the order of
 references to static data, the libraries that a splice finds loaded, the order of names in documentation, and with those the hashes of files that depend on them.
 Everything else has to be the same. Prints how many files differ in what, and names those that differ in more."""
-import os, re, struct, subprocess, sys
+import os, re, shutil, struct, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
-GHC = os.environ.get('GHC', '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc')
+GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 FUN_STATIC = 14
 
 

@@ -19,7 +19,7 @@ import concurrent.futures, filecmp, glob, os, re, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 W = open('/tmp/fghc-research-path').read().strip()
-GHC = '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc'
+GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 LIBRARIES = os.path.dirname(os.path.dirname(GHC)) + '/lib/ghc-9.8.4/lib/aarch64-osx-ghc-9.8.4'
 STORE = os.path.expanduser('~/.local/state/cabal/store/ghc-9.8.4-inplace/package.db')
 SLOT = [sys.executable, '-I', W + '/share/slot.py']

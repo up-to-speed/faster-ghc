@@ -7,7 +7,7 @@ import json, os, re, shutil, subprocess, sys, types
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 whole = types.ModuleType('whole'); exec(compile(open(ROOT + '/tools/whole.py').read(), 'whole.py', 'exec'), whole.__dict__)
-GHC = os.environ.get('GHC', '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc')
+GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 
 def reference(o, out, jobs):
     """GHC's files, module by module, each after those that it imports."""

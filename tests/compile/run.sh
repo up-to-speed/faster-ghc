@@ -10,7 +10,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
-export GHC=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}
+. tests/ghc.sh
 mkdir -p out/compile
 [ -x out/stages ] || tools/oracle/stages/build.sh "$PWD/out/stages" > out/compile/log 2>&1 || { cat out/compile/log; exit 1; }
 [ -f out/hi/index.txt ] || bash tests/hi/setup.sh > out/compile/log 2>&1 || { cat out/compile/log; exit 1; }

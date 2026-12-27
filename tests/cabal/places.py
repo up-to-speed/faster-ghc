@@ -12,8 +12,8 @@ sys.dont_write_bytecode = True
 # Without links in the path: the answers were recorded that way.
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.dirname(os.path.dirname(HERE))
-CABAL = os.environ.get("CABAL", "/nix/store/dbq2gilicj3idjzfav8csyrn3jpvsk0r-cabal-install-3.14.1.0/bin/cabal")
-GHC = os.environ.get("GHC", "/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc")
+CABAL = os.environ.get("CABAL") or shutil.which("cabal")
+GHC = os.environ.get("GHC") or shutil.which("ghc")
 OURS = os.environ.get("OURS", TREE + "/out/cabal")
 MOCK = os.environ.get("MOCK", TREE + "/out/mock")
 WORK = os.path.realpath(os.environ.get("CABAL_TEST_WORK", "/tmp/fhc-cabal-suite"))

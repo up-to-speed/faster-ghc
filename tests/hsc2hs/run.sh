@@ -13,8 +13,9 @@ if [ -z "$OURS" ]; then
     blood build fhc.hsc2hs.main -o "$tmp/hsc2hs-program" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
     OURS=$tmp/hsc2hs-program
 fi
-export GHC_DIR=${GHC_DIR:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4}
-export HSC_CC=${HSC_CC:-/nix/store/xpja3ad45p55aryvgng6g9grp8yivvsd-clang-wrapper-19.1.7/bin/cc}
+. tests/ghc.sh
+# The C compiler that GHC calls
+export HSC_CC=${HSC_CC:-$("$GHC" --info | sed -n 's/.*"C compiler command","\(.*\)".*/\1/p')}
 # Our program takes the place of the original in GHC's script, under the same name.
 name=hsc2hs-ghc-9.8.4
 mkdir "$tmp/program"; ln -s "$(cd "$(dirname "$OURS")" && pwd)/$(basename "$OURS")" "$tmp/program/$name"

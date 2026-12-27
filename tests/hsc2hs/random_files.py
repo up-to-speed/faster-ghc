@@ -13,8 +13,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-GHC = Path(os.environ.get("GHC_DIR", "/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4"))
-CC = os.environ.get("HSC_CC", "/nix/store/xpja3ad45p55aryvgng6g9grp8yivvsd-clang-wrapper-19.1.7/bin/cc")
+GHC = Path(os.environ["GHC_DIR"])  # run.sh sets it
+CC = os.environ["HSC_CC"]
 CASES = Path(__file__).resolve().parent / "cases"
 RESEARCH = Path(os.environ["W"])
 BITS = [b"#", b"##", b"#{", b"}", b"{", b'"', b"'", b"\\", b"\\\n", b"\n", b"\n\n", b" ", b"\t", b"(", b")", b"[", b"]", b"--", b"---", b"-->", b"{-", b"-}", b"/*", b"*/", b"//", b"=", b",", b"#const ", b"#enum ", b"#let ", b"#def ",

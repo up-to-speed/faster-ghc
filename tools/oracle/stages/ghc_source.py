@@ -7,7 +7,7 @@ Takes a minute."""
 import glob, os, re, shutil, subprocess, sys
 
 W = open('/tmp/fghc-research-path').read().strip()
-G = '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4'
+G = os.path.dirname(os.path.dirname(os.path.realpath(os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4 on PATH'))))
 LIB = G + '/lib/ghc-9.8.4/lib'
 INCLUDE = LIB + '/aarch64-osx-ghc-9.8.4/%s/include'
 RTS = INCLUDE % 'rts-1.0.2'

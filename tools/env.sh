@@ -16,4 +16,6 @@ if [ -d "$_fhc_root/.toolchain" ]; then
 elif ! command -v blood >/dev/null; then
     echo "tools/env.sh: no Blood toolchain here; run tools/get-blood.sh in the repository first" >&2
 fi
+# What only this machine needs, such as the folders of GHC and cabal on PATH. Not in git.
+if [ -f "$_fhc_root/tools/local.sh" ]; then . "$_fhc_root/tools/local.sh"; fi
 unset _fhc_root _fhc_blood

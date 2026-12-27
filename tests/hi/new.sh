@@ -12,7 +12,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 sh tests/build-tool.sh fhc.exact.core.hitool.main "$tmp/hi" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 tools/oracle/stages/build.sh "$PWD/out/stages" 2> /dev/null
 out/stages --builtin "$tmp/builtin"
-ghc=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}
+. tests/ghc.sh; ghc=$GHC
 find -L "$("$ghc" --print-libdir)" "$HOME/.local/state/cabal/store/ghc-9.8.4-inplace" -name '*.hi' > "$tmp/files"
 ulimit -s 65520
 "$tmp/hi" "$tmp/builtin" index "$tmp/files" > "$tmp/index"

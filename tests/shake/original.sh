@@ -4,8 +4,8 @@
 # versions Hadrian uses), a home, a store. Takes a minute on fast cores. JOBS is how many packages are built at once (4).
 set -e -o pipefail
 mkdir -p "$1"; place=$(cd "$1" && pwd -P); shake=$(cd "$2" && pwd -P)
-GHC=${GHC:-/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc}
-CABAL=${CABAL:-/nix/store/dbq2gilicj3idjzfav8csyrn3jpvsk0r-cabal-install-3.14.1.0/bin/cabal}
+. "$(dirname "$0")/../ghc.sh"
+CABAL=${CABAL:-$(command -v cabal)}
 
 # The last three are only for Hadrian.
 packages="splitmix-0.1.0.5 random-1.2.1.2 QuickCheck-2.14.3 extra-1.7.14 filepattern-0.1.3 hashable-1.4.4.0 heaps-0.4
