@@ -2,7 +2,7 @@
 
 `src/ghc` takes the command line of GHC 9.8.4 and writes the files that GHC would write with `-O0`: objects, interface files, rules for
 `make`, programs. **GHC 9.8.4 itself, built with it, comes out byte for byte as GHC builds it:** the compiler with its 142 MB, all 3,783 objects,
-6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 38 of the 3,416 modules,
+6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 36 of the 3,416 modules,
 nearly all because they ask for `-O2` or `-fcmm-sink`. [Building GHC with it](#building-ghc-with-it) has the command and the details.
 
 Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`:
@@ -22,7 +22,7 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 |---|---|
 | `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`, and with `-fwrite-ide-info` the `.hie` file for editors ([hie.md](hie.md)). It runs the module's splices. If there are files from an earlier time, it first sees whether they are still right, as GHC does |
 | `--make`, or no mode, with modules | compiles all modules that these reach, as far as something has changed, and links the program or the library |
-| `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words |
+| `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words. What it and the linker say, `ghc` passes on as GHC does |
 | `-c` with `.cmm` files, also with `-O` | starts the C preprocessor, then compiles what is left ([cmm.md](cmm.md#hand-written-files)) |
 | `-M` | rules for `make`, for all modules at once |
 | `--make`, or no mode, without modules | links programs and libraries, with GHC's order of packages and libraries |
@@ -97,7 +97,7 @@ at once, that order can be another one than with `ghc --make`, as it can with `g
 
 | What | How |
 |---|---|
-| 298 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 316 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | Splices in modules of GHC's test suite, each module with a command of its own | `python3 -I tests/splices/run.py --command out/ghc` |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
@@ -150,7 +150,6 @@ again. The script puts our `ghc` in the place of the GHC that was made, which st
 | modules that ask for `-O2` in a pragma, such as `GHC.Utils.Binary` | 24 |
 | modules that ask for `-fcmm-sink`, such as `GHC.Parser` | 10 |
 | modules that ask for `-fspec-constr` (`Distribution.Compat.CharParsing`) | 2 |
-| modules with foreign declarations about whose C code the C compiler has a warning (`System.Posix.Semaphore`) | 2 |
 
 **What we compared.** The first stage with one that the installed GHC 9.8.4 built alone, and the second with one that the installed GHC, with the settings of the GHC that
 had been made, built from the same first stage. All files are the same but these:
