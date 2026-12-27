@@ -89,8 +89,8 @@ fhc puts links to its own in their places.
 - **Programs load all their packages as one library**, which another process makes after a project's
   first build. The next build that links something uses it. Until then programs take 0.2 s to start, and
   from then on 0.02 s. The library is in `~/.cache/fhc/bundles` and takes 100 MB, or 280 MB if a package needs GHC's own
-  library, once with `-threaded` and once without. Copies of a program need it too, so they work on this machine
-  only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
+  library, once with `-threaded` and once without. Each project keeps a clone of it, which takes no space, so that its programs go on working if you delete the cache.
+  A copy of a program needs one of the two as well, so it works on this machine only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
   A new program's first start takes 0.1 to 0.4 s longer, because macOS searches it for malware. According to
   [nextest's guide](https://nexte.st/docs/installation/macos/), macOS leaves that out for programs that your terminal starts, if you allow the terminal
   under System Settings > Privacy & Security > Developer Tools. fhc never changes that setting: whether you trust all that you start there is up to you.

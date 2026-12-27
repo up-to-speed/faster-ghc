@@ -52,7 +52,8 @@ line there that they take 1 to 3 seconds keeps agents from waiting out of habit.
 ## In a new worktree, take the environment of another one
 
 fhc has a new worktree ready in a second, but its first `devenv shell` takes 9 to 14 s, because Nix evaluates the environment again for each folder. Without a network it took 5 minutes:
-devenv asks three servers for files that only this folder has. Later starts take 0.2 s.
+devenv asks three servers for files that only this folder has. Later starts take 0.2 s. If the tool that makes your worktrees can run a command in each new one, let it be
+`devenv shell -- cabal build`: then both are ready when the agent begins.
 
 The environment is the same everywhere, so an agent can use that of a worktree that has one:
 
