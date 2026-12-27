@@ -78,9 +78,16 @@ module are of these kinds:
 - **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
   without a binding, extensions that aren't on, operators without a clear precedence, `do` blocks with a wrong last statement, names used at the wrong stage of a splice. The texts are
   in `msg/rn_errors.blood`, "Perhaps you meant .." and the other suggestions in `msg/unbound.blood`.
+- **Modules that aren't there** (`src/ghc/missing.blood`), with the packages that hide them and the modules with a similar name. Who runs the compiler says where a missing module could
+  be: `Session.compile` asks its argument `explain`. Our `ghc` knows the packages already; the driver reads their databases at that moment.
+- **What the parser refuses** (`msg/parse_errors.blood`). The exact parser stops at the first token that it can't use, but GHC often objects somewhere else, because it reads patterns
+  and the heads of declarations as expressions and types first. The parser of the fast compiler (`src/parse`) knows GHC's places and words, so it reads a refused file once more. The
+  pieces of the program in its messages are parsed exactly and printed as GHC prints them. An error in the module's header or imports comes alone, without the errors and
+  warnings behind it, because GHC reads that part once by itself. Behind the imports, the warnings that the parser had noted before it stopped come first; if it only notes errors
+  and reads on to the end, its warnings are lost.
 - **Warnings that `-Werror` makes errors.**
 
-Still with GHC: parse errors, missing modules, wrong declarations of types, classes and instances, and typed holes (`_`).
+Still with GHC: wrong declarations of types, classes and instances, typed holes (`_`), modules that import themselves, and what the C preprocessor refuses.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
@@ -107,5 +114,7 @@ in the first three groups above a fatal warning ends the run after its own group
 | Small modules that bring each kind of warning: the whole output against that of `ghc -c`, byte for byte | `tests/compile/run.sh warnings options colours` |
 | Whole packages with `-Wall`, against `ghc --make` | `python3 -I tests/rn/warnings.py --texts PACKAGE..` |
 | The modules of GHC's test suite that it accepts with warnings, against GHC's own functions | `python3 -I tests/rn/suite/run.py --texts` |
+| The modules of GHC's test suite that it refuses: each message against GHC's | `python3 -I tests/rn/suite/run.py --refused` |
+| Real modules with one typical mistake each, such as a lost bracket or a misspelt name | `python3 -I tests/errors/edits.py OUT -n 600 --kinds text FOLDER..` makes them, `run.py --list OUT/list.txt --refused` compares |
 
 `--make` knows where the names of the package's other modules are defined and says so ("originally defined in ‘M’ at src/M.hs:3:1"); `ghc -c` and fhc don't. `warnings.py` leaves that out.

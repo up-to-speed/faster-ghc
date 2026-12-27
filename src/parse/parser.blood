@@ -67,7 +67,24 @@ pub struct Parser {
     odd: Vec<Odd>
     /// Faults in the heads of the type declarations being read, for when their ends are reached.
     held: Vec<fhc.diag.Diag>
+    /// Errors in `diags` that GHC hasn't found yet
+    unsettled: Vec<Unsettled>
+    /// Where the token begins that stopped the parser, and where it ends: GHC's lexer has read no further.
+    stopped: u32
+    reached: u32
+    /// Where a `*` stands for the kind of types, and where the `qualified` that comes before a module's name, in imports that are complete: GHC can warn of both.
+    stars: Vec<(u32, u32)>
+    prepositive: Vec<(u32, u32)>
+    /// The module's header or an import is being read, which GHC does once before it parses the file (`getImports`). It says nothing but the errors then.
+    in_header: bool
+    /// Where the first token behind the imports begins. GHC reads it, too, that first time.
+    header_end: u32
 }
+
+/// An error in an expression, by its number in `Parser.diags`. GHC looks for it only when it has read the whole of the outermost expression around it (`runPV`),
+/// so a syntax error in there hides it. `fatal`: it is the last that GHC finds.
+@derive(Copy)
+priv struct Unsettled { diag: u64, fatal: bool }
 
 priv fn new_ast(tokens: u64) -> fhc.ast.Ast {
     let few = tokens / 64 + 2
@@ -193,6 +210,13 @@ pub fn Parser.new(src: [u8], exts: fhc.ext.Exts, move toks: Vec<fhc.lex.Token>, 
         either: false
         odd: []
         held: []
+        unsettled: []
+        stopped: 0
+        reached: src.len().to_u32()
+        stars: []
+        prepositive: []
+        in_header: true
+        header_end: src.len().to_u32()
     }
 }
 
@@ -247,6 +271,13 @@ priv fn semicolon(mut p: Parser) {
 priv fn eat(mut p: Parser, kind: fhc.lex.Tok) -> bool {
     if p.kind != kind { return false }
     advance(mut p)
+    true
+}
+
+/// Whether a list goes on with a comma. None may stand before `end`, the bracket that closes the list.
+priv fn more(mut p: Parser, end: fhc.lex.Tok) -> bool {
+    if !eat(mut p, .Comma) { return false }
+    if p.kind == end { syntax_error(mut p) }
     true
 }
 
@@ -483,10 +514,49 @@ priv fn syntax_error(mut p: Parser) {
         let at = if p.kind is .Eof { p.src.len().to_u32() } else { t.start }
         report(mut p, 58481, at, at, "parse error (possibly incorrect indentation or mismatched brackets)")
     } else {
-        let text = "parse error on input ‘${token_text(p)}’"
-        report(mut p, 58481, t.start, t.end, text)
+        // Of these GHC's rules for tokens match only the beginning, and its lexer reads the rest by itself. The message has the token's last characters, as many as
+        // the rule matched.
+        let known = t.end - t.start
+        match p.kind {
+            .String | .PrimString | .Char | .PrimChar | .TickTick => known = 1
+            .Label if t.name == 0 => known = 2
+            .QuasiQuote => known = std.bytes.find_byte(p.src, t.start.to_u64(), t.end.to_u64(), '|').to_u32() + 1 - t.start
+            _ => {}
+        }
+        let shown = std.text.from_utf8_lossy(p.src[(t.end - known).to_u64()..t.end.to_u64()])
+        let text = "parse error on input ‘$shown’${parse_hint(p, t.end)}"
+        report(mut p, 58481, t.start, t.start + known, text)
     }
     stop(mut p)
+}
+
+/// What GHC suggests when the current token, which ends at `to`, can't stand where it does (`PsErrParse` in GHC.Parser.Errors.Ppr).
+@cold
+priv fn parse_hint(p: Parser, to: u32) -> str {
+    match token_text(p) {
+        "$" | "$$" if !p.on.template_haskell => "\nSuggested fix: Perhaps you intended to use TemplateHaskell"
+        "<-" => if before_end(p.src, to, 100, b"mdo") { "\nSuggested fix: Perhaps you intended to use RecursiveDo" } else { "\nSuggested fix: Possibly caused by a missing 'do'?" }
+        "=" if before_end(p.src, to, 100, b"do") => "\nSuggested fix:\n  Perhaps you need a 'let' in a 'do' block?\n  e.g. 'let x = 5' instead of 'x = 5'"
+        _ if !p.on.pattern_synonyms && before_end(p.src, to, 8, b"pattern ") => "\nSuggested fix: Perhaps you intended to use PatternSynonyms"
+        _ => ""
+    }
+}
+
+/// Whether `word` stands among the `count` characters before the last one of a token that ends at `to` (`decodePrevNChars` begins there).
+priv fn before_end(src: [u8], to: u32, count: u64, word: [u8]) -> bool {
+    let end = to.to_u64() - 1
+    let from = end
+    for _ in 0..count {
+        if from == 0 { break }
+        from -= 1
+        while from > 0 && src[from] & 0xC0 == 0x80 { from -= 1 }
+    }
+    let i = from
+    while i + word.len() <= end {
+        if src[i..i + word.len()] == word { return true }
+        i += 1
+    }
+    false
 }
 
 /// Reports a problem at bytes `from..to` and stops parsing.
@@ -503,6 +573,44 @@ priv fn complain(mut p: Parser, code: u32, from: u32, to: u32, text: str) {
     if !p.dead { report(mut p, code, from, to, text) }
 }
 
+/// The same for an error in an expression, which GHC finds when it has read the outermost one.
+@cold
+priv fn complain_inside(mut p: Parser, code: u32, from: u32, to: u32, text: str, fatal: bool) {
+    if p.dead { return }
+    p.unsettled.push(Unsettled { diag: p.diags.len(), fatal })
+    report(mut p, code, from, to, text)
+}
+
+/// GHC looks at an expression that it has read. `from` and `to` are what `unsettled.len()` was before and after it.
+@inline
+priv fn settle(mut p: Parser, from: u64, to: u64) { if from < to { settle_errors(mut p, from, to) } }
+
+@cold
+priv fn settle_errors(mut p: Parser, from: u64, to: u64) {
+    if p.dead { return }
+    for i in from..to {
+        if !p.unsettled[i].fatal { continue }
+        forget_unsettled(mut p, i + 1)
+        p.unsettled.truncate(from)
+        stop(mut p)
+        return
+    }
+    let rest: Vec<Unsettled> = []
+    for i in 0..p.unsettled.len() { if i < from || i >= to { rest.push(p.unsettled[i]) } }
+    p.unsettled = move rest
+}
+
+/// Forgets the errors in expressions that GHC never read to their ends, from this number on.
+@cold
+priv fn forget_unsettled(mut p: Parser, from: u64) {
+    let i = p.unsettled.len()
+    while i > from {
+        i -= 1
+        let _ = p.diags.try_remove(p.unsettled[i].diag)
+    }
+    p.unsettled.truncate(from)
+}
+
 /// Reports a problem that GHC finds only after parsing.
 @cold
 priv fn complain_later(mut p: Parser, code: u32, from: u32, to: u32, text: str) {
@@ -510,6 +618,9 @@ priv fn complain_later(mut p: Parser, code: u32, from: u32, to: u32, text: str) 
 }
 
 priv fn stop(mut p: Parser) {
+    p.stopped = p.toks[p.at].start
+    // Where a line begins, GHC's lexer hasn't read the token yet.
+    p.reached = if p.kind is .VSemi | .VClose { p.stopped } else { p.toks[p.at].end }
     p.dead = true
     p.at = p.toks.len() - 1
     p.kind = .Eof
