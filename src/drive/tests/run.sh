@@ -277,6 +277,12 @@ edit shapes/src/Data/Shape/Greeting.hs 'What a splice' 'What one splice'
 # GHC's server numbers labels on from one compilation to the next, so there the object file differs even then.
 [ "$FHC_COMPILER" = ghc ] || check "another comment there has no splice run again" 0 "!Compiling Data.Shape.Embedded" "$fhc" build shapes
 undo
+if [ "$FHC_COMPILER" != ghc ]; then
+    # The server for splices has this compiler's code of `Greeting` in memory when the other one's arrives.
+    other=own; [ "$FHC_COMPILER" = own ] && other=exact
+    "$fhc" build shapes >/dev/null 2>&1
+    check "splices run what the compiler in use has made" 0 "!GHC compiles|[Tt]akes over" env FHC_COMPILER=$other FHC_SHARE=off "$fhc" build shapes
+fi
 edit shapes/shapes.cabal DSHAPES_EXTRA=3 DSHAPES_EXTRA=4
 check "a changed .cabal file changes options" 1 "cpp: FAILED" "$fhc" test shapes-test
 undo

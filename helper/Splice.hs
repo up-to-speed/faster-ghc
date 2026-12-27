@@ -485,8 +485,9 @@ loadCode c table batch symbols next = do
           | Set.null more = gone
           | otherwise = spread (Set.union gone more)
           where more = Map.keysSet (Map.filterWithKey (\p o -> Set.notMember p gone && any ((`Set.member` gone) . fst) (linkedTo o)) loaded)
-        -- The modules of a package are objects while it is being built. Afterwards its library has them.
-        replaced = Map.keysSet (Map.filterWithKey (\p o -> Map.notMember p objs && any (`B.isPrefixOf` defines o) [prefix code | (code, _, _) <- Map.elems libs]) (objects l))
+        -- The modules of a package are objects while it is being built. Afterwards its library has them. And a module's object file can lie elsewhere the next time.
+        others = Map.elems libs ++ Map.elems (Map.difference objs (objects l))
+        replaced = Map.keysSet (Map.filterWithKey (\p o -> Map.notMember p objs && any (`B.isPrefixOf` defines o) [prefix code | (code, _, _) <- others]) (objects l))
         gone = spread (Set.union changed replaced)
         kept = Map.withoutKeys (objects l) gone
         new = [(code, us) | (code, us, _) <- Map.elems objs, Map.notMember (path code) kept]

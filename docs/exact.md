@@ -121,7 +121,7 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **Typed splices run after type checking**, when their types are known (`src/exact/th/typed.blood`), then the finalizers of all splices, then the module's
   exports are checked. Annotations are expressions that run in the same way (`src/exact/th/annotation.blood`), except for strings, which need no process.
 - **The process starts with the first splice that runs.** `SpliceServer` gives its address; the driver keeps one process for each project,
-  and one for each package while it builds it.
+  and one for each package while it builds it. Our `ghc` command uses the same process ([ghc.md](ghc.md)).
 - **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So do
   `addTopDecls`, `reifyAnnotations`, `addForeignSource` and `addCorePlugin`.
 - **A splice that fails ends the module with GHC's words** (docs/messages.md, "Errors"). The process sends what `show` makes of the exception; the place, the splice's code and
@@ -131,6 +131,7 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 What can differ from GHC's files: the order in which interface files are opened while GHC links byte code, which decides the order of a reference table in rare cases.
 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`: files and errors
+    tests/splices/run.py --command G  # the same with fhc's `ghc` command G, which starts anew for each module
     tests/splices/run.py own/         # our own ones: comments around splices, names that only splices have, all that can go wrong in a splice
     tests/splices/near.sh             # an object file loads though the low addresses are taken (`helper/Near.c`)
 

@@ -12,6 +12,10 @@ struct Bench {
     colours: bool,
     /// Whether this is `ghc --make`
     make: bool,
+    /// What splices run with, as soon as a module may have some
+    place: Option<SplicePlace>,
+    /// Whether the server for splices stopped while the last module was compiled
+    lost: bool,
 }
 
 /// The interface files of the unit itself that a module needs, as the session numbered them
@@ -24,6 +28,10 @@ struct Needed {
     own_boot: Vec<u8>,
     /// For the `.hie` file: those of `reached` whose modules this `--make` has compiled
     compiled: Vec<u32> = [],
+    /// The object files of the modules that it reaches, for its splices
+    code: Vec<HomeCode>,
+    /// For `--make`: what splices of earlier modules have loaded
+    loaded: Option<fhc.exact.core.LoadedCode>,
 }
 
 /// What became of a module
@@ -51,10 +59,12 @@ struct Outcome {
     said: str = "",
     /// What the module's splices print. Only the real GHC gives this.
     printed: str = "",
+    /// For `--make`: what its splices have loaded
+    loaded: fhc.exact.core.LoadedCode = fhc.exact.core.LoadedCode {},
 }
 
-/// An interface file of the unit that is being compiled
-priv struct HomeIface { name: str, bytes: Vec<u8> }
+/// An interface file of the unit that is being compiled. `path` is empty for that of an `hs-boot` file.
+priv struct HomeIface { name: str, bytes: Vec<u8>, path: str }
 
 /// Reads interface files only to see what they say about others.
 struct Scout { store: fhc.exact.core.Store }
@@ -94,7 +104,7 @@ priv fn Flags.reached(f: Flags, imports: Vec<(str, bool)>) -> (Vec<HomeIface>, V
         let deps = scout.store.iface_deps(m)
         for d in deps.direct_mods { left.push((std.text.from_utf8_lossy(scout.store.names.text_of(d.name.id)), d.boot)) }
         if boot { boots.insert(name.clone(), files.len()) } else { proper.insert(name.clone(), files.len()) }
-        files.push(HomeIface { name, bytes: move bytes })
+        files.push(HomeIface { name, bytes: move bytes, path: if boot { "" } else { path.clone() } })
     }
     let out: Vec<HomeIface> = []
     let twofold: Vec<HomeIface> = []
@@ -126,7 +136,7 @@ fn Bench.open(f: Flags, units: UnitState, move reading: Reading) -> Bench needs 
         if v.all { visible.push(id.clone()) }
     }
     session.add_unit(fhc.exact.core.HomeUnit { id: f.unit.clone(), package: (f.package_name ?? "").clone(), modules: [], offers: [], depends: visible })
-    Bench { session: move session, reading: move reading, first_names: units.first_names(), colours: shows_colours(), make: false }
+    Bench { session: move session, reading: move reading, first_names: units.first_names(), colours: shows_colours(), make: false, place: .None, lost: false }
 }
 
 /// Compiles the only module of a command and writes its files. Returns the object file, or nothing if the module has errors, which are printed then.
@@ -139,12 +149,15 @@ fn compile_module(path: str, f: Flags, s: Settings, units: UnitState) -> Option<
     for (list, boot) in [(n.source_imports.clone(), true), (n.imports.clone(), false)] { for (name, package) in list { if f.is_own_import(package) { imports.push((name.clone(), boot)) } } }
     let (reached, twofold) = f.reached(imports)?
     let b = Bench.open(f, units, move r)?
-    let needed = Needed { reached: [], boots: [], own_boot: [] }
-    for i in reached { needed.reached.push(b.session.add_iface(0, i.name, i.bytes)) }
+    let needed = Needed { reached: [], boots: [], own_boot: [], code: [], loaded: .None }
+    for i in reached {
+        needed.reached.push(b.session.add_iface(0, i.name, i.bytes))
+        if i.path != "" { needed.code.push(HomeCode { name: i.name.clone(), object: f.code_for_splices(f.object_beside(i.name, i.path)) }) }
+    }
     for i in twofold { needed.boots.push(b.session.add_iface(0, i.name, i.bytes)) }
     if fhc.cabal.is_file(n.location.iface) { for i in f.formerly_used(read_file(n.location.iface)?, reached)? { needed.reached.push(b.session.add_iface(0, i.name, i.bytes)) } }
     if !n.boot && f.home_iface(n.name) is .Some(place) && fhc.cabal.is_file("$place-boot") { needed.own_boot = read_file("$place-boot")? }
-    let o = b.compile(n, move needed, f, s, units)
+    let o = b.compile(n, needed, f, s, units)
     if o.became == .Refused { fail NotOurs { why: o.said.clone() } }
     f.tell_environment()
     if o.became == .Same && f.verbosity > 0 { std.sys.Stdio.write_out("compilation IS NOT required\n") catch { _ => () } }
@@ -153,25 +166,32 @@ fn compile_module(path: str, f: Flags, s: Settings, units: UnitState) -> Option<
 }
 
 /// Compiles a module, unless its files from an earlier time are right, and writes the new ones.
-fn Bench.compile(mut b: Bench, n: ModuleNode, move needed: Needed, f: Flags, s: Settings, units: UnitState) -> Outcome needs { Machine } {
+fn Bench.compile(mut b: Bench, n: ModuleNode, needed: Needed, f: Flags, s: Settings, units: UnitState) -> Outcome needs { Machine } {
     let why = ""
-    let done = try b.compile_or_refuse(n, move needed, f, s, units, mut why)
+    let done = try b.compile_or_refuse(n, needed, f, s, units, mut why)
+    if b.lost {
+        // Another server can do the same.
+        done = try b.compile_or_refuse(n, needed, f, s, units, mut why)
+        b.lost = false
+    }
     match move done {
-        .Ok(o) => Outcome { became: o.became, why, said: o.said.clone() }
+        .Ok(o) => Outcome { became: o.became, why, said: o.said.clone(), loaded: o.loaded.clone() }
         .Err(NotOurs { why: reason }) => Outcome { became: .Refused, why, said: reason }
     }
 }
 
 /// The same. `why` becomes GHC's reason.
-priv fn Bench.compile_or_refuse(mut b: Bench, n: ModuleNode, move needed: Needed, f: Flags, s: Settings, units: UnitState, mut why: str) -> Outcome needs { Machine } fails { NotOurs } {
+priv fn Bench.compile_or_refuse(mut b: Bench, n: ModuleNode, needed: Needed, f: Flags, s: Settings, units: UnitState, mut why: str) -> Outcome needs { Machine } fails { NotOurs } {
     let l = n.location.clone()
     let dynamic_too = f.dynamic_too || n.dynamic_too
     let old = l.old_files(dynamic_too)?
     let options = f.session.clone()
     if dynamic_too && !f.dynamic_too { options.push("-dynamic-too") }
     let how = b.source_of(n, options)
-    let Needed { reached, boots, own_boot, compiled } = move needed
-    let task = fhc.exact.core.SessionModule { unit: 0, name: n.name.clone(), source: how, reached: move reached, boots: move boots, self_boot: move own_boot, compiled: move compiled }
+    let task = fhc.exact.core.SessionModule {
+        unit: 0, name: n.name.clone(), source: how, reached: needed.reached.clone(), boots: needed.boots.clone(), self_boot: needed.own_boot.clone(), compiled: needed.compiled.clone()
+        loaded: needed.loaded.clone()
+    }
     let begun = try b.session.start(task, n.text.clone(), { missing => units.missing_modules(f, missing) })
     let started = match move begun {
         .Ok(m) => m
@@ -182,7 +202,7 @@ priv fn Bench.compile_or_refuse(mut b: Bench, n: ModuleNode, move needed: Needed
     }
     let same: Option<fhc.exact.core.Fingerprint> = .None
     if old is .Some(files) {
-        match started.check_old_iface(files.iface, files.dyn_iface, files.hie) {
+        match started.check_old_iface(files.iface, files.dyn_iface, files.hie, digests_dir()) {
             .Current { hash } => {
                 if files.missing == "" {
                     b.session.leave(move started)
@@ -201,7 +221,9 @@ priv fn Bench.compile_or_refuse(mut b: Bench, n: ModuleNode, move needed: Needed
             }
         }
     }
-    let finished = provide { fhc.exact.core.SpliceHost.None } { try b.session.finish(0, move started, { _ => () }, { => fhc.exact.stg.Threads {} }) }
+    let finished = if n.may_run_code() { b.finish_with_splices(move started, needed.code, f, s, units)? } else {
+        provide { fhc.exact.core.SpliceHost.None } { try b.session.finish(0, move started, { _ => () }, { => fhc.exact.stg.Threads {} }) }
+    }
     let made = match move finished { .Ok(m) => m, .Err(e) => return errors_of(e)? }
     if made.printed != "" { fail NotOurs { why: "a module that prints something" } }
     f.join_c_code(mut made, s)?
@@ -218,7 +240,7 @@ priv fn Bench.compile_or_refuse(mut b: Bench, n: ModuleNode, move needed: Needed
     }
     // It counts as up to date if it isn't older than the interface file.
     if !made.hie.is_empty() { write_file(l.hie, made.hie)? }
-    Outcome { became: .Compiled, said: std.text.join(fhc.exact.core.shown_with_source(made.messages), "") }
+    Outcome { became: .Compiled, said: std.text.join(fhc.exact.core.shown_with_source(made.messages), ""), loaded: std.mem.replace(mut made.loaded, fhc.exact.core.LoadedCode {}) }
 }
 
 /// How the compiler is called for a module
@@ -285,7 +307,7 @@ priv fn Flags.formerly_used(f: Flags, old: [u8], reached: Vec<HomeIface>) -> Vec
         if reached.any({ i => i.name == name }) { continue }
         let .Some(place) = f.home_iface(name) else { continue }
         let path = if boot { "$place-boot" } else { place }
-        if fhc.cabal.is_file(path) { out.push(HomeIface { name: name.clone(), bytes: read_file(path)? }) }
+        if fhc.cabal.is_file(path) { out.push(HomeIface { name: name.clone(), bytes: read_file(path)?, path: "" }) }
     }
     out
 }

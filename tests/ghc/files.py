@@ -39,9 +39,65 @@ def is_table(label, first):
     return label.endswith(b"_s#") or first.endswith((b"_info", b"_i#")) and not first.endswith((b"_con_info", b"_c#_i#"))
 
 
-def loose(data):
+def number(value):
+    """A number as GHC writes it into an interface: seven bits in a byte, the lowest first."""
+    out = bytearray()
+    while value > 127:
+        out.append(value & 127 | 128)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def read_number(data, at, signed=False):
+    value = bits = 0
+    while True:
+        byte = data[at]
+        value |= (byte & 127) << bits
+        at, bits = at + 1, bits + 7
+        if byte < 128:
+            return (value - (1 << bits) if signed and byte & 64 else value), at
+
+
+def names_of_interface(data):
+    """All texts of an interface, in the order in which GHC wrote them down."""
+    at = 4
+    for _ in range(2):  # the version and the way, a number for each letter
+        letters, at = read_number(data, at, signed=True)
+        for _ in range(letters):
+            _, at = read_number(data, at)
+    for _ in range(2):  # the checksum of the source
+        _, at = read_number(data, at)
+    at = int.from_bytes(data[at + 4 : at + 8], "big")
+    count, at = read_number(data, at, signed=True)
+    names = []
+    for _ in range(count):
+        size, at = read_number(data, at, signed=True)
+        names.append(data[at : at + size])
+        at += size
+    return names
+
+
+def interface(data, checksums):
+    """An interface has the checksums of the object files that the module's splices loaded, and those have numbers in their local names. Then this leaves the names
+    in the interface, and what the objects are when they are compared loosely. All other interfaces stay as they are."""
+    loaded = []
+    for checksum, content in checksums.items():
+        written = number(int.from_bytes(checksum[:8], "big")) + number(int.from_bytes(checksum[8:], "big"))
+        if content[:4] == b"\xcf\xfa\xed\xfe" and data.find(written) >= 0:
+            loaded.append((data.find(written), loose("", content, {})))
+    if not loaded:
+        return data
+    return repr((names_of_interface(data), [text for _, text in sorted(loaded)])).encode()
+
+
+def loose(name, data, checksums):
     """What `ghc --make` and `ghc -c` have in common. The numbers in local names, and with them the order of the references in a table,
     depend on what GHC did before in the same process; ours are always those of `ghc -c`. Of programs and libraries this leaves the names that they share."""
+    if name.endswith("hi"):
+        return interface(data, checksums)
+    if name and name not in NAMES:
+        return data
     if data[:3] == b"HIE":
         return "\n".join(hie.Hie(data, loose=True).text_lines()).encode()
     if data[:4] != b"\xcf\xfa\xed\xfe":

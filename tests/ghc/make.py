@@ -25,14 +25,14 @@ spec.loader.exec_module(reader)
 
 
 def files(top):
-    out = {}
+    read = {}
     for folder, _, names in os.walk(top):
         for name in names:
             path = os.path.join(folder, name)
             with open(path, "rb") as file:
-                data = file.read()
-            out[os.path.relpath(path, top)] = hashlib.sha256(reader.loose(data) if name in reader.NAMES else data).hexdigest()
-    return out
+                read[os.path.relpath(path, top)] = file.read()
+    checksums = {hashlib.md5(data).digest(): data for data in read.values()}
+    return {path: hashlib.sha256(reader.loose(os.path.basename(path), data, checksums)).hexdigest() for path, data in read.items()}
 
 
 def build(program, words, folder, out):

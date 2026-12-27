@@ -1,0 +1,216 @@
+// The splices, quasi-quotes and annotations of modules: which code they may run, and the server that runs them.
+//
+// The server is that of fhc's driver (`fhc.drive.Splicer`, `helper/Splice.hs`). There is one for each directory in which commands are started. It stays for the next ones, so a
+// build system that starts `ghc -c` for each module doesn't wait each time until the libraries are loaded.
+//
+// Ported from GHC.Linker.Loader (`initLoaderState`, `loadPackages'`, `locateLib`) and GHC.Linker.Deps (`get_linkable`, `checkNonStdWay`) of GHC 9.8.4.
+namespace fhc.ghc
+
+/// The object file of a module of the unit itself, as GHC names it for splices
+struct HomeCode { name: str, object: str }
+
+/// What the splices of a command run with. It is the same for all of its modules.
+struct SplicePlace {
+    tools: fhc.drive.Tools,
+    /// The folder with notes about the server, and the directory where splices run
+    state: str,
+    dir: str,
+    environment: Vec<(str, str)>,
+    /// The packages in the order of GHC's loader, and the libraries of those that have one. `list` tells these libraries from others.
+    units: Vec<fhc.exact.core.SpliceUnit>,
+    libraries: Vec<fhc.th.Code>,
+    list: u64,
+    /// The hashes of libraries that interface files name, and the folder where all commands keep them
+    digests: Map<str, fhc.exact.core.Fingerprint>,
+    kept: str,
+    /// Where the server listened when it ran the last splice, or nothing
+    socket: str,
+}
+
+/// Whether a module may have code that runs while it is compiled
+fn ModuleNode.may_run_code(n: ModuleNode) -> bool { n.may_have_splices() || fhc.drive.may_run_code(n.text) }
+
+/// The object file that splices load in the place of this one: a GHC that uses dynamic libraries itself takes the one for such libraries (`checkNonStdWay`).
+fn Flags.code_for_splices(f: Flags, object: str) -> str { if f.dynamic || !object.ends_with(".${f.object_suffix}") { object.clone() } else { "${object[..object.len() - f.object_suffix.len()]}dyn_o" } }
+
+/// The object file of a module whose interface file is `iface`, for a command that compiles a single module (`mkHomeModHiOnlyLocation`)
+fn Flags.object_beside(f: Flags, module_: str, iface: str) -> str {
+    let path = module_path(module_)
+    let base = if f.object_dir is .Some(d) { fhc.cabal.in_dir(d, path) } else if iface == "$path.${f.iface_suffix}" { "./$path" } else { iface[..iface.len() - f.iface_suffix.len() - 1].clone() }
+    "$base.${f.object_suffix}"
+}
+
+/// The library with a unit's code for programs that load it when they start. Nothing if the unit has no code.
+priv fn GhcUnit.dynamic_library(u: GhcUnit) -> str needs { std.sys.Fs } {
+    let names = u.raw.words(fhc.ghc_pkg.HS_LIBRARIES)
+    // The runtime system is a part of the server.
+    if u.id == "rts" || names.is_empty() { return "" }
+    let paths = [ fhc.cabal.in_dir(dir, "lib${names[0]}-ghc$VERSION.dylib") for dir in u.raw.words(fhc.ghc_pkg.DYNAMIC_LIBRARY_DIRS) ]
+    for path in paths { if fhc.cabal.is_file(path) { return path.clone() } }
+    // A splice that needs it finds that out.
+    if paths.is_empty() { "lib${names[0]}-ghc$VERSION.dylib" } else { paths[0].clone() }
+}
+
+/// Finds out what splices can use with these options: `initLoaderState`.
+priv fn SplicePlace.open(f: Flags, s: Settings, units: UnitState) -> SplicePlace needs { Machine } fails { NotOurs } {
+    if std.sys.Env.var("FHC_SERVER") == .Some("off") { fail NotOurs { why: "splices without a server" } }
+    for name in ["external-interpreter", "prefer-byte-code", "byte-code-and-object-code"] { if f.is_on(name, false) { fail NotOurs { why: "splices with -f$name" } } }
+    if !f.link_inputs.is_empty() || !f.frameworks.is_empty() { fail NotOurs { why: "splices with libraries or object files that the command names" } }
+    let .Some(real) = Original.find() else { fail NotOurs { why: "splices" } }
+    if !real.is_dynamic()? { fail NotOurs { why: "splices of a GHC that doesn't use dynamic libraries" } }
+
+    // The runtime system is there from the start. All others come after those that they need.
+    let order: Vec<str> = []
+    if units.places.lookup("rts") is .Some(id) { order.push(id.clone()) }
+    for i in 0..units.preload.len() { units.add_unit(mut order, units.preload[units.preload.len() - 1 - i])? }
+    let asked = order.len()
+    for id in units.units.keys_view() { if !order.contains(id) { order.push(id.clone()) } }
+    let all = ""
+    let (parts, libraries) = (Vec.new<fhc.exact.core.SpliceUnit>(), Vec.new<fhc.th.Code>())
+    for i in 0..order.len() {
+        let u = units.unit(order[i])?
+        let library = u.dynamic_library()
+        if library != "" {
+            if i < asked && !fhc.cabal.is_file(library) { fail NotOurs { why: "splices with the package ${u.real_id}, which has no dynamic library" } }
+            all.push("$library\n")
+            libraries.push(fhc.th.Code { prefix: fhc.drive.symbol_prefix(u.id), path: library.clone() })
+        }
+        parts.push(fhc.exact.core.SpliceUnit { id: u.id.clone(), depends: u.depends.clone(), library: move library, loaded: i < asked })
+    }
+
+    let dir = std.sys.Fs.resolve(".") catch { _ => fail NotOurs { why: "the current directory isn't there" } }
+    let state = "${shared_dir()}/splices/${fhc.drive.digest(std.bytes.of_str(dir))}"
+    let kept = digests_dir()
+    for d in [state.clone(), kept.clone()] { std.sys.Fs.make_dir_all(d) catch { _ => fail NotOurs { why: "$d can't be made" } } }
+    SplicePlace {
+        tools: fhc.drive.Tools { ghc: std.sys.Fs.resolve(real.program) catch { _ => real.program.clone() }, version: VERSION, libdir: s.library_dir.clone(), cabal: "", env: [], inputs: [], found: real.program.clone() }
+        state: move state, dir: move dir, environment: [ (name.clone(), value.clone()) for (name, value) in fhc.limit.environment() if name != LANE ]
+        units: move parts, libraries: move libraries, list: std.hash.xxh64(std.bytes.of_str(all), 0), digests: Map.new(), kept: move kept, socket: ""
+    }
+}
+
+/// What the splices of one module run with. `code` is that of the modules of its unit that it reaches.
+priv fn SplicePlace.line(mut p: SplicePlace, unit: str, code: Vec<HomeCode>) -> fhc.exact.core.SpliceLine needs { std.sys.Fs } {
+    let objects: Map<str, str> = Map.new()
+    let homes: Vec<fhc.th.Code> = []
+    // Symbols don't name the unit if it is the one that programs have (`pprModule`).
+    let start = if unit == "main" { "" } else { fhc.drive.symbol_prefix(unit) }
+    for c in code {
+        objects.insert(c.name.clone(), c.object.clone())
+        let path = std.path.normalize(fhc.cabal.in_dir(p.dir, c.object))
+        // 0 for a file that isn't there. If a splice needs it, the real GHC has to say what is wrong.
+        let version: u64 = if fhc.drive.look(path) is .Some(seen) { std.hash.xxh64(std.bytes.of_str("${seen.modified.ns} ${seen.len}"), 0) } else { 0 }
+        homes.push(fhc.th.Code { prefix: "$start${fhc.drive.symbol_prefix(c.name)}", path, version })
+    }
+    let site = fhc.th.Site { socket: "", dir: p.dir.clone(), environment: p.environment.clone(), libraries: p.libraries.clone(), list: p.list, homes: move homes, work: "" }
+    fhc.exact.core.SpliceLine.new(move site, p.units.clone(), move objects, Map.new(), Map.new(), std.mem.take(mut p.digests), p.kept)
+}
+
+/// The second half of compiling a module that may run code
+fn Bench.finish_with_splices(mut b: Bench, move started: fhc.exact.core.StartedModule, code: Vec<HomeCode>, f: Flags, s: Settings, units: UnitState) -> Result<fhc.exact.core.CompiledModule, fhc.exact.core.NotCompiled>
+needs { Machine } fails { NotOurs } {
+    let p = match std.mem.replace(mut b.place, .None) {
+        .Some(p) => p
+        .None => {
+            let opened = try SplicePlace.open(f, s, units)
+            match move opened {
+                .Ok(p) => p
+                .Err(NotOurs { why }) => {
+                    b.session.leave(move started)
+                    fail NotOurs { why }
+                }
+            }
+        }
+    }
+    let line = std.sync.Shared.new_mutex(p.line(f.unit, code))
+    let made = provide { ServerOf(p), fhc.exact.core.SpliceHost.Process(line) } { try b.session.finish(0, move started, { _ => () }, { => fhc.exact.stg.Threads {} }) }
+    let end = fhc.exact.core.SpliceEnd.none()
+    std.sync.Shared.release_with(move line, |move l: std.sync.Mutex<fhc.exact.core.SpliceLine>| { end = std.sync.Mutex.into_inner(move l).finish() })
+    if end.socket != "" { p.socket = end.socket.clone() }
+    p.digests = std.mem.take(mut end.digests)
+    b.place = .Some(move p)
+    b.lost = end.lost
+    move made
+}
+
+/// The modules of the unit itself whose object files an interface file names, because splices needed them. For a module that the real GHC has compiled.
+fn loaded_by(iface: [u8], code: Vec<HomeCode>) -> fhc.exact.core.LoadedCode {
+    let .Some(facts) = fhc.exact.core.IfaceFacts.of(iface) else { return fhc.exact.core.LoadedCode {} }
+    let files: Set<str> = Set.new()
+    for x in facts.files { files.insert(x.clone()) }
+    fhc.exact.core.LoadedCode { modules: [ c.name.clone() for c in code if files.contains(c.object) ] }
+}
+
+/// Finds the server for `fhc.exact.core.SpliceHost.Process`.
+priv layer ServerOf(p: SplicePlace): fhc.exact.core.SpliceServer needs { Machine } {
+    fn socket() -> str fails { fhc.exact.core.NoSplice } { p.server()? }
+    fn code(number: u32) -> Vec<(u32, u64)> fails { fhc.exact.core.NoSplice } { fail fhc.exact.core.NoSplice { why: "a splice that needs code which isn't there" } }
+}
+
+/// Where the server listens. Starts it if need be.
+priv fn SplicePlace.server(p: SplicePlace) -> str needs { Machine } fails { fhc.exact.core.NoSplice } {
+    // It may have ended because nobody needed it, or because it took too much memory.
+    if p.socket != "" && fhc.drive.is_listening(p.socket) { return p.socket.clone() }
+    try {
+        p.look_at_program()?
+        p.look_at_libraries()?
+        fhc.drive.Splicer.at(p.tools, p.dir, p.state).ready()?
+    } catch {
+        fhc.exact.core.NoSplice { why } => fail fhc.exact.core.NoSplice { why }
+        fhc.drive.Broken { text } => fail fhc.exact.core.NoSplice { why: text }
+        std.sys.IoError { path, .. } => fail fhc.exact.core.NoSplice { why: "$path can't be read or written" }
+    }
+}
+
+/// How long we believe that the server's program can't be compiled, in nanoseconds: an hour
+priv const HOPELESS_FOR: i64 = 3_600_000_000_000
+
+/// The server is a Haskell program, which this GHC compiles when it is needed for the first time. It can't if it came without its own library. Each command would try again, so
+/// that is remembered for a while.
+priv fn SplicePlace.look_at_program(p: SplicePlace) needs { Machine } fails { fhc.exact.core.NoSplice, std.sys.IoError } {
+    let me = std.sys.Process.self_path() catch { _ => "" }
+    let note = "${shared_dir()}/answers/${fhc.drive.digest(std.bytes.of_str("${file_mark(p.tools.ghc)}\n${file_mark(me)}\nsplices"))}"
+    if fhc.drive.look(note) is .Some(seen) && std.sys.Clock.wall().ns - seen.modified.ns < HOPELESS_FOR { fail fhc.exact.core.NoSplice { why: kept(note) ?? "" } }
+    let _ = fhc.drive.helper(p.tools, "Splice") catch {
+        fhc.drive.Broken { text } => {
+            std.sys.Fs.make_dir_all("${shared_dir()}/answers")?
+            std.sys.Fs.write_atomic(note, text)?
+            fail fhc.exact.core.NoSplice { why: text }
+        }
+        _ => ?
+    }
+    return ()
+}
+
+/// A server keeps the libraries that splices have needed. When one of them has been made anew, as happens in a build that makes a package and then one that uses it, or when one with
+/// the same name lies elsewhere now, the server has to go.
+priv fn SplicePlace.look_at_libraries(p: SplicePlace) needs { Machine } fails { std.sys.IoError } {
+    let now = [ (fhc.cabal.file_name(l.path), file_mark(l.path)) for l in p.libraries if !is_settled(l.path) ]
+    if now.is_empty() { return () }
+    std.sys.Fs.with_lock("${p.state}/libraries.lock", .Exclusive, { => {
+        let file = "${p.state}/libraries"
+        let known: Map<str, str> = std.json.decode(kept(file) ?? "{}") catch { _ => Map.new() }
+        let (is_new, has_changed) = (false, false)
+        for (name, mark) in now { if known.lookup(name) is .Some(old) { has_changed = has_changed || old != mark } else { is_new = true } }
+        if has_changed {
+            let socket = kept("${p.state}/splicer") ?? ""
+            if socket != "" { fhc.drive.dismiss_splicer(socket) }
+            known.clear()
+        }
+        if is_new || has_changed {
+            for (name, mark) in now { known.insert(name.clone(), mark.clone()) }
+            std.sys.Fs.write_atomic(file, std.json.encode(known))?
+        }
+    } })?
+    return ()
+}
+
+test "the object files that splices load" {
+    provide { std.sys.Host } {
+        let f = Flags.read(CommandWords.read(["-c", "src/A/B.hs", "-isrc"])?)?
+        assert f.object_beside("A.C", "src/A/C.hi") == "src/A/C.o" && f.object_beside("A.C", "A/C.hi") == "./A/C.o"
+        assert f.code_for_splices("src/A/C.o") == "src/A/C.dyn_o"
+        let g = Flags.read(CommandWords.read(["-c", "A/B.hs", "-dynamic", "-odir", "o", "-osuf", "dyn_o", "-hisuf", "dyn_hi"])?)?
+        assert g.object_beside("A.C", "A/C.dyn_hi") == "o/A/C.dyn_o" && g.code_for_splices("o/A/C.dyn_o") == "o/A/C.dyn_o"
+    }
+}

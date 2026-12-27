@@ -12,24 +12,76 @@ pub struct ThNeeded {
     /// `PkgsLoaded`, a map that remembers the order of insertion: places in `loader`, and the number that the next one gets
     units: Vec<u32>
     next: u64
-    /// All units that the loader has, in its order, and the place of each by its id. Empty before the first splice.
+    /// All units that the loader has, in its order, and the place of each by its id. Empty before the first splice. `asked` is how many it had then.
     loader: Vec<SpliceUnit>
     places: Map<str, u32>
+    asked: u64
+    /// Those that it can load
+    others: Map<str, SpliceUnit>
+    /// What `ghc --make` has loaded for other modules
+    earlier: Vec<str>
     /// Object files of other units that have no library yet, and their modules. GHC has such units only when it compiles several at once.
     loose: Vec<(str, str)>
+    /// Whether the modules that a splice needs come in the order of their names. `ghc --make` takes them from its graph of modules (`make_deps_loop`).
+    by_name: bool
 }
 
-pub fn ThNeeded.new() -> ThNeeded { ThNeeded { modules: [], linked: Set.new(), units: [], next: 0, loader: [], places: Map.new(), loose: [] } }
+/// The code that splices of a module have loaded: modules of the unit itself, and units that no option names, in this order. `ghc --make` compiles all modules in one process, so the
+/// splices of the next ones find it there.
+@derive(std.Json)
+pub struct LoadedCode { pub modules: Vec<str> = [], pub units: Vec<str> = [] }
 
-fn ThNeeded.start(mut n: ThNeeded, move loader: Vec<SpliceUnit>) {
-    for i in 0..loader.len() { n.places.insert(loader[i].id.clone(), i.to_u32()) }
-    n.loader = move loader
+pub fn ThNeeded.new() -> ThNeeded {
+    ThNeeded { modules: [], linked: Set.new(), units: [], next: 0, loader: [], places: Map.new(), asked: 0, others: Map.new(), earlier: [], loose: [], by_name: false }
+}
+
+fn ThNeeded.start(mut n: ThNeeded, move units: Vec<SpliceUnit>) {
+    units.drain_with(|move u| {
+        if u.loaded { n.append(move u) } else { n.others.insert(u.id.clone(), move u) }
+    })
+    n.asked = n.loader.len()
+    for id in std.mem.take(mut n.earlier) { let _ = n.load(id) }
+}
+
+priv fn ThNeeded.append(mut n: ThNeeded, move u: SpliceUnit) {
+    n.places.insert(u.id.clone(), n.loader.len().to_u32())
+    n.loader.push(move u)
+}
+
+/// `loadPackages'`: a unit comes after those that it depends on. Says whether it is there.
+priv fn ThNeeded.load(mut n: ThNeeded, id: str) -> bool {
+    if n.places.contains(id) { return true }
+    match n.others.remove(id) {
+        .Some(u) => {
+            for d in u.depends { if !n.load(d) { return false } }
+            n.append(move u)
+            true
+        }
+        .None => false
+    }
+}
+
+/// For a module that `ghc --make` compiles. `loaded` are the modules whose code splices of earlier modules have loaded, `units` the units that they have.
+fn ThNeeded.go_by_name(mut n: ThNeeded, loaded: [ModId], move units: Vec<str>) {
+    n.by_name = true
+    for m in loaded { n.linked.insert(m.id) }
+    n.earlier = move units
+}
+
+/// What the splices of this module and of the earlier ones have loaded.
+fn Tc.loaded_code(tc: Tc) -> LoadedCode {
+    let n = tc.th.needed
+    LoadedCode { modules: [ tc.s.shown_module(m) for m in n.modules ], units: [ n.loader[i].id.clone() for i in n.asked..n.loader.len() ] }
 }
 
 /// `loadDecls`: takes note of what a splice needs that mentions things of these modules.
 fn Tc.note_needed(mut tc: Tc, mentioned: [ModId]) fails { Stop } {
     let own = tc.s.names.modules[tc.gbl.module_.id.to_u64()].unit
     let (homes, units) = tc.follow_deps(own, mentioned)?
+    if tc.th.needed.by_name {
+        homes.sort_by(|a, b| std.bytes.cmp(tc.s.names.text_of(tc.s.names.modules[a.id.to_u64()].name), tc.s.names.text_of(tc.s.names.modules[b.id.to_u64()].name)))
+        units = tc.units_of_make(own, mentioned, homes)
+    }
 
     // `links_got ++ lnks_needed`, then `recordThNeededRuntimeDeps`
     let all: Vec<ModId> = []
@@ -38,13 +90,13 @@ fn Tc.note_needed(mut tc: Tc, mentioned: [ModId]) fails { Stop } {
     for m in tc.th.needed.modules { all.push(m) }
     tc.th.needed.modules = move all
 
-    let wanted = Vec.filled(tc.th.needed.loader.len(), false)
     let todo: Vec<u32> = []
     for u in units {
         let id = std.text.from_utf8_lossy(tc.s.names.text_of(u))
-        let .Some(place) = tc.th.needed.places.get_cloned(id) else { fail tc.lacks("a splice that needs the unit $id, which the module's options don't name") }
-        todo.push(place)
+        if !tc.th.needed.load(id) { fail tc.lacks("a splice that needs the unit $id, which isn't there") }
+        todo.push(tc.th.needed.places.get_cloned(id) ?? 0)
     }
+    let wanted = Vec.filled(tc.th.needed.loader.len(), false)
     while todo.try_pop() is .Some(place) {
         if wanted[place.to_u64()] { continue }
         wanted[place.to_u64()] = true
@@ -96,6 +148,18 @@ priv fn Tc.follow_deps(mut tc: Tc, own: u32, mentioned: [ModId]) -> (Vec<ModId>,
     (move homes, move units)
 }
 
+/// The units in the order in which `ghc --make` comes to them (`make_deps_loop`): those of the modules that code mentions, then those of each module of the unit itself
+priv fn Tc.units_of_make(mut tc: Tc, own: u32, mentioned: [ModId], homes: Vec<ModId>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    for m in mentioned {
+        let unit = tc.s.names.modules[m.id.to_u64()].unit
+        if unit != own && seen.insert(unit) { out.push(unit) }
+    }
+    for m in homes { for p in tc.s.iface_deps(m).direct_pkgs { if seen.insert(p.id) { out.push(p.id) } } }
+    out
+}
+
 /// Takes note of the object files that a splice loaded, as far as `note_needed` can't tell which they are. The server names them by what their symbols start with.
 fn ThNeeded.note_loose(mut n: ThNeeded, prefixes: Vec<str>) needs { SpliceHost } {
     let new: Vec<(str, str)> = []
@@ -127,6 +191,17 @@ fn Tc.mk_object_usages(mut tc: Tc) -> Vec<IfaceUsage> needs { SpliceHost } fails
 
 fn Tc.file_digest(tc: Tc, path: str) -> Fingerprint needs { SpliceHost } fails { Stop } {
     SpliceHost.digest(path) catch { NoSplice { why } => fail tc.lacks(why) }
+}
+
+test "units are loaded when a splice needs them" {
+    let n = ThNeeded.new()
+    n.earlier = ["c"]
+    n.start([
+        SpliceUnit { id: "rts", depends: [], library: "" }, SpliceUnit { id: "base", depends: ["rts"], library: "" }, SpliceUnit { id: "a", depends: ["base", "b"], library: "", loaded: false }
+        SpliceUnit { id: "b", depends: ["base"], library: "", loaded: false }, SpliceUnit { id: "c", depends: ["base"], library: "", loaded: false }
+    ])
+    assert n.asked == 2 && !n.load("d") && n.load("a") && n.load("b")
+    assert [u.id.clone() for u in n.loader] == ["rts", "base", "c", "b", "a"] && n.places.get_cloned("a") == .Some(4)
 }
 
 test "the order of units as GHC's map has it" {

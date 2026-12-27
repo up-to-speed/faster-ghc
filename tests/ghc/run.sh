@@ -4,6 +4,8 @@
 # run.sh [--shown N] [CASE..]    the cases in tests/ghc/cases against recorded answers
 # run.sh --again [CASE..]        records the answers anew
 #
+# At the end it looks at the server that runs splices for the commands (servers.py).
+#
 # GHC=PROGRAM     the real GHC 9.8.4 (its `bin/ghc`); without it the first `ghc` in the search path
 # OURS=PROGRAM    tests that program instead of building one; it stands in a directory beside `helper`
 set -e
@@ -16,6 +18,9 @@ if [ -z "$OURS" ]; then
     blood build fhc.ghc.main -o "$OURS" --dev > out/ghc.log 2>&1 || { cat out/ghc.log; exit 1; }
 fi
 mkdir -p out/.steps/cache
+status=0
 STEPS_READER=tests/ghc/files.py STEPS_PLACES="GHC_ROOT=$(dirname "$(dirname "$real")")" \
     STEPS_ENV="FHC_GHC=$real FHC_GHC_ONLY=1 FHC_CACHE=$PWD/out/.steps/cache" \
-    python3 -I tests/steps.py tests/ghc/cases ghc="$OURS" ghc="$real" "$@"
+    python3 -I tests/steps.py tests/ghc/cases ghc="$OURS" ghc="$real" "$@" || status=1
+FHC_CACHE=$PWD/out/.steps/cache python3 -I tests/ghc/servers.py "$OURS" "$real" || status=1
+exit $status

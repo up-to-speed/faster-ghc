@@ -7,7 +7,9 @@ module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and 
 
   -j N        processes at once (default 4); run this through dev/slot.py -n N
   --fhc FILE  the compiler (default out/fhc)
-  --lacks     also names what fhc leaves to GHC, errors that it can't word included
+  --command FILE
+              calls fhc's `ghc`, FILE, for each module instead of the compiler, as make and Shake do
+  --lacks     also names what fhc leaves to GHC, errors that it can't word included, and the objects with other numbers in local labels
   --flags F   more options for GHC and fhc, such as "-haddock"
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
@@ -19,14 +21,22 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = ROOT + '/out/splices'
 GHC = os.environ.get('GHC', '/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc')
-spec = importlib.util.spec_from_file_location('each', ROOT + '/tests/packages/each.py')
-each = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(each)
+
+
+def beside(path):
+    """Another file of the tests, as a module."""
+    spec = importlib.util.spec_from_file_location(os.path.basename(path)[:-3], ROOT + '/tests/' + path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+each = beside('packages/each.py')
 
 # fhc's and cabal's caches and logs belong there and not in the user's folders.
 HERE_ONLY = {'HOME': OUT + '/home', 'FHC_CACHE': OUT + '/cache', 'FHC_HOME': ROOT}
 
-o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '4', 'flags': '', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
+o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'command': '', 'lines': '4', 'flags': '', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
 lacks, keep, wanted, args = False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
@@ -36,7 +46,7 @@ while args:
         if a.lstrip('-') not in o or not args: print(__doc__); sys.exit(2)
         o[a.lstrip('-')] = args.pop(0)
     else: wanted.append(a)
-FHC, LINES = os.path.abspath(o['fhc']), int(o['lines'])
+FHC, LINES, COMMAND = os.path.abspath(o['fhc']), int(o['lines']), o['command'] and os.path.abspath(o['command'])
 for name in ('ghc', 'home', 'tmp'): os.makedirs(OUT + '/' + name, exist_ok=True)
 
 IMPORT = re.compile(r'^>?[ \t]*import\s+(\{-#\s*SOURCE\s*#-\}\s*)?(?:safe\s+)?(?:qualified\s+)?(?:"[^"]*"\s*)?([A-Z][\w.\']*)', re.M)
@@ -72,6 +82,14 @@ class Test:
     def __init__(self, name):
         self.name, self.modules, self.flags, self.unit = name, [], [], 'test-' + re.sub(r'\W', '-', name)
         self.out = OUT + '/files/' + self.unit
+
+    def file(self, m):
+        """How a command that starts in the test's folder names a module's file."""
+        return os.path.relpath(m.file, self.dir)
+
+    def boot_of(self, m):
+        """A module's own hs-boot file."""
+        return next((n for n in self.modules if n.name == m.name and n.boot and not m.boot), None)
 
     def close(self):
         """Finds out which modules each imports, itself or through others."""
@@ -138,8 +156,8 @@ def digest(path):
 def ghc_answer(test, m, words):
     """GHC's files for a module: the start of their names, or its message."""
     inputs = [digest(p) for n in m.imports for p in (n.iface, n.object)]
-    own_boot = next((n.iface for n in test.modules if n.name == m.name and n.boot and not m.boot), None)
-    if own_boot: inputs.append(digest(own_boot))
+    own_boot = test.boot_of(m)
+    if own_boot: inputs.append(digest(own_boot.iface))
     key = hashlib.sha256(repr((GHC, words, test.dir, m.file, digest(m.file), inputs)).encode()).hexdigest()[:32]
     at = '%s/ghc/%s' % (OUT, key)
     if os.path.exists(at + '.bad'): return None, open(at + '.bad').read()
@@ -147,8 +165,8 @@ def ghc_answer(test, m, words):
         tmp = m.iface.replace('.dyn_hi', '.ghc')
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
         # GHC looks for the interface of the module's hs-boot file beside the one that it writes, and goes on without if there is none.
-        if own_boot: shutil.copy(own_boot, tmp + '.dyn_hi-boot')
-        r = quiet([GHC, '-c', '-v0', '-w', '@%s/words' % test.out, os.path.basename(m.file) if os.path.dirname(m.file) == test.dir else os.path.relpath(m.file, test.dir), '-o', tmp + '.dyn_o', '-ohi', tmp + '.dyn_hi'], cwd=test.dir, env=dict(os.environ, HOME=OUT, TMPDIR=OUT + '/tmp'))
+        if own_boot: shutil.copy(own_boot.iface, tmp + '.dyn_hi-boot')
+        r = quiet([GHC, '-c', '-v0', '-w', '@%s/words' % test.out, test.file(m), '-o', tmp + '.dyn_o', '-ohi', tmp + '.dyn_hi'], cwd=test.dir, env=dict(os.environ, HOME=OUT, TMPDIR=OUT + '/tmp'))
         if r.returncode:
             open(at + '.bad', 'w').write(r.stderr or r.stdout or 'no message')
             return None, r.stderr or r.stdout
@@ -161,7 +179,9 @@ class Worker:
     def __init__(self, order):
         self.order, self.child = order, None
 
-    def ask(self, task):
+    def ask(self, test, m):
+        own_boot = test.boot_of(m)
+        task = {'number': m.number, 'imports': [{'number': n.number, 'object': digest(n.object)} for n in m.imports], 'boot': own_boot.number if own_boot else 0, 'units': [], 'homes': []}
         if self.child is None:
             self.log = open(OUT + '/log', 'ab')
             self.child = subprocess.Popen(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', FHC, '--exact-compiler', self.order, '6000'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=dict(os.environ, **HERE_ONLY))
@@ -180,12 +200,21 @@ class Worker:
         return {'ok': False, 'lacks': '', 'messages': ['fhc stopped with exit code %d' % code]}
 
 
+class Command:
+    """fhc's `ghc`, which starts anew for each module."""
+    def ask(self, test, m):
+        r = quiet([COMMAND, '-c', '-v0', '-w', '@%s/own' % test.out, test.file(m), '-o', m.object, '-ohi', m.iface], cwd=test.dir, env=dict(os.environ, **HERE_ONLY, FHC_GHC=GHC, FHC_GHC_ONLY='1', FHC_GHC_WHY='1'))
+        if not r.returncode: return {'ok': True}
+        left = re.search(r'^ghc: the real GHC does this: (.*)', r.stderr, re.M)
+        return {'ok': False, 'lacks': left[1] if left else '', 'messages': [r.stderr], 'final': True}
+
+
 def run(test, worker):
     """Lines to print, and what to count."""
     lines, count = [], collections.Counter()
     words = [w for w in open(test.out + '/words').read().split('\n') if w]
     for m in test.modules:
-        a = worker.ask({'number': m.number, 'imports': [{'number': n.number, 'object': digest(n.object)} for n in m.imports], 'boot': next((n.number for n in test.modules if n.name == m.name and n.boot and not m.boot), 0), 'units': [], 'homes': []})
+        a = worker.ask(test, m)
         at, why = ghc_answer(test, m, words)
         name = test.name + ('/' + m.name + ('-boot' if m.boot else '') if len(test.modules) > 1 else '')
         first = lambda text: [l for l in text.split('\n') if l.strip()][:LINES]
@@ -200,7 +229,9 @@ def run(test, worker):
             if not m.boot:
                 x, y = each.read(m.object), each.read(at + '.dyn_o')
                 object_ = 'same' if x == y else 'numbers' if each.shape(x) == each.shape(y) else 'different'
-            if same and object_ != 'different': count['the same' if object_ == 'same' else 'the same but for numbers in local labels'] += 1
+            if same and object_ != 'different':
+                count['the same' if object_ == 'same' else 'the same but for numbers in local labels'] += 1
+                if lacks and object_ != 'same': lines.append('%s: other numbers in local labels' % name)
             else:
                 count['different'] += 1
                 lines.append('%s: interface %s, object %s' % (name, 'same' if same else 'different', object_))
@@ -259,7 +290,7 @@ def main():
         options = ['-dynamic', '-this-unit-id', t.unit, '-hide-all-packages', '-package-env', '-', '-no-user-package-db', '-i', '-odir', t.out, '-hidir', t.out, '-stubdir', t.out, '-dumpdir', t.out, '-hisuf', 'dyn_hi', '-osuf', 'dyn_o']
         for p in ids: options += ['-package-id', p]
         options += flags + ['-O0']
-        open(t.out + '/words', 'w').write('\n'.join(options + ['-fforce-recomp', '-pgma', FHC, '-opta--assemble']) + '\n')
+        for name, more in [('own', []), ('words', ['-pgma', FHC, '-opta--assemble'])]: open(t.out + '/' + name, 'w').write('\n'.join(options + ['-fforce-recomp'] + more) + '\n')
         for m in t.modules:
             m.number = len(order['modules']) + 1
             end = '-boot' if m.boot else ''
@@ -272,12 +303,13 @@ def main():
     local, total = threading.local(), collections.Counter()
 
     def one(test):
-        if not hasattr(local, 'worker'): local.worker = Worker(OUT + '/order.json')
+        if not hasattr(local, 'worker'): local.worker = Command() if COMMAND else Worker(OUT + '/order.json')
         return run(test, local.worker)
     with ThreadPoolExecutor(int(o['j'])) as pool:
         for lines, count in pool.map(one, all_):
             if lines: print('\n'.join(l[:400] for l in lines), flush=True)
             total.update(count)
+    if COMMAND: beside('ghc/servers.py').stop(OUT + '/cache')
     print('%d modules of %d tests: %s' % (sum(total.values()), len(all_), ', '.join('%d %s' % (n, k) for k, n in total.most_common())))
     if not keep: shutil.rmtree(OUT + '/files', ignore_errors=True)
     sys.exit(0 if not any(total[k] for k in ('different', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)

@@ -18,7 +18,7 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 
 | Command | What for |
 |---|---|
-| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`, and with `-fwrite-ide-info` the `.hie` file for editors ([hie.md](hie.md)). If there are files from an earlier time, it first sees whether they are still right, as GHC does |
+| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`, and with `-fwrite-ide-info` the `.hie` file for editors ([hie.md](hie.md)). It runs the module's splices. If there are files from an earlier time, it first sees whether they are still right, as GHC does |
 | `--make`, or no mode, with modules | compiles all modules that these reach, as far as something has changed, and links the program or the library |
 | `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words |
 | `-c` with `.cmm` files, also with `-O` | starts the C preprocessor, then compiles what is left ([cmm.md](cmm.md#hand-written-files)) |
@@ -45,8 +45,10 @@ the user's own.
 
 **Not there yet:**
 
-- Modules with `-O`, on the line or in a pragma, or with splices, and the few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile
-  only these and does the others itself.
+- Modules with `-O`, on the line or in a pragma, and the few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does
+  the others itself.
+- Splices that print something, that ask for something rare ([exact.md](exact.md#how-splices-run)), or that run with libraries or object files from the command line, with byte code
+  (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
@@ -65,6 +67,14 @@ order. Up to three modules, or modules that all wait for each other, are compile
 in some tables, because `ghc --make` goes on counting from one module to the next. The interface files are the same. Code can differ, too, where some modules ask
 for `-O` in a pragma: `ghc --make` reads the interface of an installed module only once, with or without the bodies that can be inlined, as the first module needs it.
 
+**Splices, quasi-quotes and annotations run in a server**, the one that `fhc` has for projects ([design.md](design.md)). The first command that needs one starts it for the
+directory in which the command runs. It stays for the next commands, so a build that calls `ghc -c` for each module waits only once until the libraries are loaded. The
+server makes way for a new one when a package that it has loaded is built anew, and it ends after 20 minutes without work. At most eight of them run at once, those of `fhc`
+included. With `FHC_SERVER=off` the real GHC compiles such modules.
+
+An interface file names the object files that splices needed, those first that splices of earlier modules had loaded already. When `--make` compiles several modules with splices
+at once, that order can be another one than with `ghc --make`, as it can with `ghc --make -j`.
+
 | File | What it does | GHC's module |
 |---|---|---|
 | `main.blood`, `original.blood` | modes, the real GHC and its answers | `ghc/Main`, `GHC.Settings.IO` |
@@ -75,6 +85,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 | `graph.blood`, `depend.blood` | the modules that are reached through imports, and `-M` | `GHC.Driver.{Make,MakeFile}` |
 | `make.blood`, `lanes.blood` | `--make`: the order of the modules, and the processes that compile them | `GHC.Driver.Make` |
 | `remarks.blood`, `missing.blood` | what GHC says before it compiles: files and modules that aren't there or are there twice, circles, heads that are wrong, `-Wmissing-home-modules`, `-Wunused-packages` | `GHC.Driver.{Make,Errors}`, `GHC.Iface.Errors` |
+| `splices.blood` | which code splices can run, and the server that runs them | `GHC.Linker.{Loader,Deps}` |
 | `environment.blood` | package environments | `GHC`, `GHC.Driver.Session` |
 | `foreign.blood`, `link.blood` | the C compiler, `.cmm` files and the linker | `GHC.SysTools.{Tasks,Cpp}`, `GHC.Linker` |
 
@@ -84,7 +95,8 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 
 | What | How |
 |---|---|
-| 274 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 298 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| Splices in modules of GHC's test suite, each module with a command of its own | `python3 -I tests/splices/run.py --command out/ghc` |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
@@ -149,7 +161,7 @@ had been made, built from the same first stage. All files are the same but these
 | Script in `tests/ghc/hadrian` | What it does |
 |---|---|
 | `build.sh TREE HADRIAN PLACE ARGS..` | the build, with our tools or, for comparison, with the original's |
-| `compare.py THEIRS OURS` | compares two `_build` directories, all files byte for byte |
+| `compare.py THEIRS OURS` | compares two `_build` directories, all files byte for byte. A list of checksums, which `compare.py --list BUILD` prints, can stand for one of them |
 | `objects.py THEIRS OURS` | says how two objects differ, or all those in two directories |
 | `module.py PLACE REFERENCE MODULE.o..` | compiles single modules again and compares them |
 | `record.sh TREE HADRIAN PLACE ARGS..` | only writes down which commands Hadrian runs |

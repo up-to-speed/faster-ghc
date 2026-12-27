@@ -7,7 +7,8 @@ CASES is a directory with one directory for each case: `project/`, the files to 
 After every step the output, the exit status and the files are compared. What the original did is in `answers.json`;
 --again records it anew. The environment has only HOME, CASE, the names in STEPS_PLACES and STEPS_ENV (NAME=VALUE ..) and PATH, where
 the directories in STEPS_PATH come before the system's. STEPS_READER=FILE.py names a module that turns files into a text to compare: `text(data)` for those
-called as in its set NAMES, or `loose(data)` in cases whose session begins with a line that ends in `(loose)`.
+called as in its set NAMES. After a remark that ends in `(loose)` it is `loose(name, data, checksums)`, for all files; `checksums` has the content of each file by
+its MD5. STEPS_JOBS says how many cases run at the same time (4).
 Both programs run in the same place, out/.steps/NAME/CASE; what the original left is in CASE.original after --again.
 """
 import concurrent.futures, difflib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys
@@ -29,7 +30,7 @@ def tidy(data):
     return re.sub(rb"\b20[2-9]\d-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", b"TIME", data)
 
 def files(top, loose=False):
-    out = {}
+    out, read = {}, {}
     for d, dirs, names in os.walk(top):
         dirs.sort()
         if not names and not dirs: out[os.path.relpath(d, top) + "/"] = "empty"
@@ -38,12 +39,15 @@ def files(top, loose=False):
             r = tidy(os.path.relpath(p, top).encode()).decode()
             if os.path.islink(p): out[r] = "-> " + os.readlink(p)
             elif not os.access(p, os.R_OK): out[r] = "unreadable"
-            else:
-                data = open(p, "rb").read()
-                if reader and f in reader.NAMES: data = (reader.loose if loose else reader.text)(data)
-                # Object files and programs have times and places in them.
-                kind = "program" if data[:4] in (b"\xcf\xfa\xed\xfe", b"\x7fELF") else hashlib.sha256(plain(data, os.path.dirname(top))).hexdigest()[:16]
-                out[r] = kind + (" x" if os.access(p, os.X_OK) else "")
+            else: read[r] = p, open(p, "rb").read()
+    checksums = {hashlib.md5(data).digest(): data for p, data in read.values()} if loose else {}
+    for r, (p, data) in read.items():
+        f = os.path.basename(p)
+        if reader and loose: data = reader.loose(f, data, checksums)
+        elif reader and f in reader.NAMES: data = reader.text(data)
+        # Object files and programs have times and places in them.
+        kind = "program" if data[:4] in (b"\xcf\xfa\xed\xfe", b"\x7fELF") else hashlib.sha256(plain(data, os.path.dirname(top))).hexdigest()[:16]
+        out[r] = kind + (" x" if os.access(p, os.X_OK) else "")
     return out
 
 def plain(data, top):
@@ -57,13 +61,14 @@ def play(source, top, name, program):
     os.makedirs(top + "/bin")
     os.symlink(program, top + "/bin/" + name)
     env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **dict(PLACES), **ENV}
-    steps, before = [], {}
+    steps, before, loose = [], {}, False
     lines = open(source + "/session").read().split("\n")
     for line in lines:
         line = line.strip()
+        loose = loose or line.startswith("#") and line.endswith("(loose)")
         if not line or line.startswith("#"): continue
         r = subprocess.run(["/bin/sh", "-c", line], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True)
-        now = files(top + "/p", lines[0].endswith("(loose)"))
+        now = files(top + "/p", loose)
         out, err = (plain(b, top).decode(errors="backslashreplace") for b in (r.stdout, r.stderr))
         steps.append({"line": line, "out": out, "err": err, "code": r.returncode, "files": {**{f: h for f, h in now.items() if before.get(f) != h}, **{f: None for f in before if f not in now}}})
         before = now
@@ -108,7 +113,7 @@ def main():
         if len(want) != len(got): said.append("-- %s: %d steps instead of %d: use --again" % (case, len(got), len(want)))
         return fine, max(len(want), len(got)), "\n".join(said)
     good = total = 0
-    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get("STEPS_JOBS", "4"))) as pool:
         for fine, steps, said in pool.map(compare, cases or sorted(c for c in os.listdir(where) if os.path.exists(os.path.join(where, c, "session")))):
             good, total = good + fine, total + steps
             if said: print(said, flush=True)

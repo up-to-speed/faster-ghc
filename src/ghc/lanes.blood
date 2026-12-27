@@ -39,6 +39,8 @@ struct LaneTask {
     own_boot: Option<u64>,
     /// For its `.hie` file: those of `reached` that this command has compiled
     compiled: Vec<u64> = [],
+    /// What splices of earlier modules have loaded
+    loaded: fhc.exact.core.LoadedCode = fhc.exact.core.LoadedCode {},
 }
 
 /// The compiler with the interface files of the unit that it has read so far
@@ -69,7 +71,7 @@ priv fn Workbench.held_file(mut w: Workbench, node: u64) -> u32 needs { std.sys.
 priv fn Workbench.compile(mut w: Workbench, t: LaneTask, f: Flags, s: Settings, units: UnitState) -> Outcome needs { Machine } {
     let ready = try w.prepare(t, f)
     match move ready {
-        .Ok((n, needed)) => w.bench.compile(n, move needed, f, s, units)
+        .Ok((n, needed)) => w.bench.compile(n, needed, f, s, units)
         .Err(NotOurs { why }) => Outcome { became: .Refused, said: why }
     }
 }
@@ -81,8 +83,11 @@ priv fn Workbench.prepare(mut w: Workbench, t: LaneTask, f: Flags) -> (ModuleNod
     if n.name != m.name { fail NotOurs { why: "${m.path} has changed" } }
     n.location = m.location.clone()
     n.dynamic_too = m.dynamic_too
-    let needed = Needed { reached: [], boots: [], own_boot: if t.own_boot is .Some(k) { read_file(w.modules[k].location.iface)? } else { [] } }
-    for k in t.reached { needed.reached.push(w.held_file(k)?) }
+    let needed = Needed { reached: [], boots: [], own_boot: if t.own_boot is .Some(k) { read_file(w.modules[k].location.iface)? } else { [] }, code: [], loaded: .Some(t.loaded.clone()) }
+    for k in t.reached {
+        needed.reached.push(w.held_file(k)?)
+        if !w.modules[k].boot { needed.code.push(HomeCode { name: w.modules[k].name.clone(), object: f.code_for_splices(w.modules[k].location.object) }) }
+    }
     for k in t.compiled {
         let file = w.held_file(k)?
         if w.placed.insert(k) { w.bench.session.add_places(file, read_file(w.modules[k].location.hie)?) }
@@ -202,10 +207,21 @@ priv fn Making.at_hand(m: Making, i: u64, node: u64) -> u64 {
     if m.graph.nodes[i].boot && m.graph.place(m.graph.nodes[i].name, false) is .Some(proper) && m.step_of[proper] < m.step_of[node] { proper } else { i }
 }
 
-/// The same task with the modules that are compiled by now, if it needs to know them
-priv fn Upsweep.completed(u: Upsweep, move t: LaneTask, f: Flags) -> LaneTask {
+/// The same task with what has happened by now, if it needs to know that: the modules that are compiled, and those that splices have loaded before GHC comes to this
+/// module. Where an earlier module isn't done yet, GHC may have some object files in another order in the interface.
+priv fn Upsweep.completed(u: Upsweep, move t: LaneTask, m: Making) -> LaneTask {
     let out = move t
-    if f.is_on("write-ide-info", false) { out.compiled = [ i for i in out.reached if u.outcomes[i] is .Some(o) && o.became == .Compiled ] }
+    if m.f.is_on("write-ide-info", false) { out.compiled = [ i for i in out.reached if u.outcomes[i] is .Some(o) && o.became == .Compiled ] }
+    if m.graph.nodes[out.node].may_run_code() {
+        let (modules, units) = (Set.new<str>(), Set.new<str>())
+        for i in m.plan {
+            if i == out.node { break }
+            if i < u.outcomes.len() && u.outcomes[i] is .Some(o) {
+                for x in o.loaded.modules { if modules.insert(x.clone()) { out.loaded.modules.push(x.clone()) } }
+                for x in o.loaded.units { if units.insert(x.clone()) { out.loaded.units.push(x.clone()) } }
+            }
+        }
+    }
     out
 }
 
@@ -254,7 +270,7 @@ fn Making.compile_all(m: Making, words: CommandWords, real: Original, s: Setting
         let w = Workbench.open(order, m.f, units)?
         for i in m.plan {
             if i == n || u.outcomes[i] is .Some(_) { continue }
-            let o = m.settled(i, w.compile(u.completed(m.task(i), m.f), m.f, s, units), other)
+            let o = m.settled(i, w.compile(u.completed(m.task(i), m), m.f, s, units), other)
             let _ = u.note(i, o, m)
         }
         return u.results()
@@ -303,7 +319,7 @@ needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
             let _: () = state.with({ u => u.processes[lane] = pid })
         }
         let t = m.task(node)
-        let o = ask_lane(mut child, state.with({ u => u.completed(t, m.f) }))
+        let o = ask_lane(mut child, state.with({ u => u.completed(t, m) }))
         if child is .None { let _: () = state.with({ u => u.processes[lane] = 0 }) }
         if o.became == .Hopeless {
             let _: () = state.with({ u => u.hopeless = o.said.clone() })
@@ -362,7 +378,13 @@ priv fn Making.settled(m: Making, node: u64, o: Outcome, other: OneByOne) -> Out
     c.env = .Some(other.variables.clone())
     let out = std.sys.Process.run_status(c) catch { _ => return Outcome { became: .Wrong, why: o.why.clone(), said: "ghc: ${other.program} can't be started\n" } }
     if out.stdout == "compilation IS NOT required\n" || is_found && out.status is .Code { code: 0 } && file_mark(object) == before { return Outcome { became: .Same } }
-    Outcome { became: if out.status is .Code { code: 0 } { .Compiled } else { .Wrong }, why: o.why.clone(), said: out.stderr.clone(), printed: out.stdout.clone() }
+    let last = Outcome { became: if out.status is .Code { code: 0 } { .Compiled } else { .Wrong }, why: o.why.clone(), said: out.stderr.clone(), printed: out.stdout.clone() }
+    if last.became == .Compiled && n.may_run_code() {
+        let code = [ HomeCode { name: m.graph.nodes[k].name.clone(), object: m.f.code_for_splices(m.graph.nodes[k].location.object) } for k in m.task(node).reached if !m.graph.nodes[k].boot ]
+        let iface = std.sys.Fs.read(n.location.iface) catch { _ => Vec.new<u8>() }
+        last.loaded = loaded_by(iface, code)
+    }
+    last
 }
 
 /// The options of a command, for a command that compiles one of its modules
