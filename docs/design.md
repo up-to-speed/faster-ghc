@@ -104,6 +104,10 @@ file that `write-ghc-environment-files` asks for. fhc's own programs contain the
 packages' libraries loaded. A package that is being built has a process of its own, which ends with the build. If the process stops while a module needs it,
 perhaps because of another module's splice, the module is compiled once more with a new one. GHC gets it only if that stops too, and the next build asks fhc first again.
 
+The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back: that is about 20 changes to a module that
+all of Cubix needs. On macOS that linker also scatters an object's sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses
+of its own.
+
 ## How the driver builds missing packages
 
 **Packages go into a store of fhc's own**, on top of cabal's. Their names contain a hash of everything they are made from, as in cabal's store,

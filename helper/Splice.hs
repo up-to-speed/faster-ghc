@@ -50,6 +50,7 @@ import Foreign.C
 import GHC.Conc (getNumProcessors)
 import GHC.Exts (Any, addrToAny#, isTrue#, reallyUnsafePtrEquality#)
 import GHC.Ptr (Ptr (..))
+import GHC.RTS.Flags (GCFlags (..), getGCFlags)
 import System.Directory
 import System.Environment (getArgs)
 import System.IO
@@ -130,6 +131,9 @@ main = do
   diary <- dup stdError >>= fdToHandle
   hSetBuffering diary LineBuffering
   heard <- capture
+#if defined(darwin_HOST_OS)
+  _ <- c_keepNear
+#endif
   initObjLinker RetainCAFs
   shared <- newShared libdir heard
   -- What the last server needed, before anything asks for it.
@@ -137,6 +141,8 @@ main = do
   before <- B.readFile notes' `catch` \e -> const (pure B.empty) (e :: IOException)
   writeIORef (noted shared) before
   _ <- forkIO (mapM_ (ignoringIO . openLibrary shared . BC.unpack) (BC.lines before))
+  -- About 20 edits of a module that all of Cubix needs. On a small machine it is less: half of what data may take, `-M`, which is in blocks of 4 kB.
+  enough <- (\most -> if most == 0 then 1000000000 else min 1000000000 (2048 * toInteger most)) . maxHeapSize <$> getGCFlags
   busy <- newTVarIO (0 :: Int)
   clients <- newTVarIO (0 :: Int)
   _ <- forkIO (watch shared)
@@ -173,13 +179,19 @@ main = do
         now <- readTVarIO (serving shared)
         forM_ (Map.keys now) $ \thread -> forkIO (throwTo thread HeapOverflow)
         wait over
-      enough = 2000000000
   served <- newEmptyMVar
-  _ <- forkFinally (serve `finally` ignoringIO (removeFile socket) `finally` rest) (\_ -> putMVar served ())
+  -- `rest` can't be an action of `finally`: there, exceptions wait, and the one that `timeout` sends wouldn't end `accept`.
+  _ <- forkFinally ((try serve :: IO (Either SomeException ())) >> ignoringIO (removeFile socket) >> rest) (\_ -> putMVar served ())
   wait served
   -- A new client starts a new server; the ones still here are served to the end.
   atomically (readTVar busy >>= check . (== 0))
   exitImmediately ExitSuccess
+
+#if defined(darwin_HOST_OS)
+-- | Make GHC's linker keep the parts of an object file near each other: `Near.c`.
+foreign import ccall unsafe "fhc_keep_near" c_keepNear :: IO CInt
+foreign import ccall unsafe "fhc_near_used" c_nearUsed :: IO CSize
+#endif
 
 -- | As `forkFinally`, in a thread of the operating system that does nothing else, which can have a directory of its own.
 forkOwn :: IO a -> (Either SomeException a -> IO ()) -> IO ()
@@ -429,6 +441,8 @@ data Object = Object
     -- ^ The code it refers to, by prefix.
   , linkedTo :: [(FilePath, Int)]
     -- ^ The versions of other objects that its references were bound to.
+  , footprint :: !Integer
+    -- ^ How many bytes it takes in memory.
   }
 
 -- | Load what `symbols` and the file `batch` need and then the file, if there is one. Objects that
@@ -474,26 +488,45 @@ loadCode c table batch symbols next = do
         numbered = zip [loads l ..] new
         loadOf = Map.fromList [(path code, n) | (n, (code, _)) <- numbered] `Map.union` Map.map load kept
         added = Map.fromList
-          [ (path code, Object n (prefix code) (stamp code) (map prefix us) [(path u, k) | u <- us, not (isLibrary u), Just k <- [Map.lookup (path u) loadOf]])
+          [ (path code, Object n (prefix code) (stamp code) (map prefix us) [(path u, k) | u <- us, not (isLibrary u), Just k <- [Map.lookup (path u) loadOf]] 0)
           | (n, (code, us)) <- numbered ]
-    forM_ (Set.toList gone) $ \p -> do
+    forM_ (Map.toList (Map.restrictKeys (objects l) gone)) $ \(p, o) -> do
       purgeObj p
-      size <- getFileSize p `catch` \e -> const (pure 0) (e :: IOException)
-      atomicModifyIORef' (leaked s) (\n -> (n + size, ()))
+      atomicModifyIORef' (leaked s) (\n -> (n + footprint o, ()))
     mapM_ (tell s table) (concat (roots : [names | (_, _, names) <- Map.elems objs]))
     let files = [path code | (code, _) <- new] ++ [batch | not (null batch)]
         -- Objects that can't be linked must go: every later link would fail because of them.
         undo = forM_ files (\p -> try (purgeObj p) :: IO (Either ErrorCall ()))
         now = l {loads = loads l + length new}
     r <- try $ do
-      mapM_ loadObj files
+      sizes <- forM files (\p -> (,) p <$> loadSized p)
       ok <- if null files then pure True else resolveObjs
       unless ok (throwIO (ErrorCall "the code of a splice can't be linked"))
+      pure (Map.fromList sizes)
     case r of
-      Right () -> (,) now {objects = Map.union added kept} . Just <$> next
+      Right sizes -> do
+        let sized p o = o {footprint = Map.findWithDefault 0 p sizes}
+        -- The file that belongs to a batch goes as soon as its splices have run.
+        atomicModifyIORef' (leaked s) (\n -> (n + Map.findWithDefault 0 batch sizes, ()))
+        (,) now {objects = Map.union (Map.mapWithKey sized added) kept} . Just <$> next
       -- The code already in memory stays usable.
       Left e -> undo >> modifyIORef' (lacking c) ((displayException (e :: ErrorCall)) :) >> pure (now {objects = kept}, Nothing)
   where s = common c
+
+-- | Load an object file. How many bytes it takes in memory.
+loadSized :: FilePath -> IO Integer
+loadSized p = do
+  before <- used'
+  loadObj p
+  after <- used'
+  -- Without a count, twice the file is about right: its sections are copied, and the file stays.
+  if after > before then pure (after - before) else (2 *) <$> (getFileSize p `catch` \e -> const (pure 0) (e :: IOException))
+  where
+#if defined(darwin_HOST_OS)
+    used' = fromIntegral <$> c_nearUsed
+#else
+    used' = pure 0
+#endif
 
 -- | Wait for an object file that wasn't there when the module began. The exact compiler says when it is there, and its stamp.
 arrived :: Conn -> Code -> IO Code

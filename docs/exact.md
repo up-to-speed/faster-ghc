@@ -128,6 +128,7 @@ What can differ from GHC's files: the order in which interface files are opened 
 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`
     tests/splices/run.py own/         # our own ones: comments around splices, names that only splices have
+    tests/splices/near.sh             # an object file loads though the low addresses are taken (`helper/Near.c`)
 
 ## Testing whole modules
 
