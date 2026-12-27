@@ -59,11 +59,13 @@ scripts that GHC installs. Any other program in their place is started, and so i
 **Checkouts are packed as `cabal sdist` packs them.** The archive's hash goes into the unit id, so `units/deflate.blood`
 gives the same bytes as zlib 1.3.1 at its default level.
 
-**The driver fetches only the commits that are needed** (`Checkouts.only_commits` in `project/checkouts.blood`), without their history, all
-repositories and submodules at the same time. The ten git packages of Cubix take 1.5 s this way from repositories on the same disk. It keeps the packed packages in
-`~/.cache/fhc/checkouts` for all projects. A tag or a branch, whose commit only the server knows, and a checkout with a
-`post-checkout-command` are cloned as cabal does it. So is everything when you run this program without the driver: then the
-clones in `dist-newstyle/src` are part of the result.
+**fhc fetches only the commits that are needed** (`project/commits.blood`), without their history, all repositories at the same time and then
+their submodules. Of a submodule it takes only the files that the packages' descriptions name, because cabal packs no others, and it leaves out those that no
+package names. It says on standard error what it fetches. The ten git packages of Cubix take 1.5 s this way from repositories on the same disk, and a package that has all of
+MystenLabs/sui as a submodule takes 3 s from GitHub. fhc keeps the packed packages in
+`~/.cache/fhc/checkouts` for all projects, for its driver and for the commands that it leaves to this program (`run` in `tool/main.blood` gets the place). Cloned as
+cabal does it are a tag or a branch, whose commit only the server knows, a checkout with a `post-checkout-command`, and what can't be fetched this way, say because git has to
+ask for a password. `out/cabal`, this program without fhc, clones everything: there the clones in `dist-newstyle/src` are part of the result.
 
 **C, C++ and assembler files of a component are compiled at the same time**, at most eight for each component, and one after another with
 `-j1`. Their messages come in the order of the files.
@@ -84,8 +86,8 @@ clones in `dist-newstyle/src` are part of the result.
 - `odd.py` damages `.cabal` files, project files, the user's configuration and options in 900 ways, and compares what is
   refused, in what words, and what is made of the rest. It also builds a package 60 times, each time with other fields and
   options. `odd.py --random SEED COUNT` asks the original about other files.
-- `commits.py` plans 13 projects with packages from git through the driver and with whole clones. Plans and packed packages must be the
-  same. It makes the repositories itself, among them a server that refuses to give single commits.
+- `commits.py` plans 20 projects with packages from git through the driver, with this program as fhc runs it, and with whole clones. Plans and packed packages must be
+  the same. It makes the repositories itself, among them a server that refuses to give single commits.
 
 `session.py --real` builds seven more projects with the real GHC and Haddock and compares all files (4 minutes).
 `packages.py` asks the original, too: it builds 107 packages from Hackage with stand-ins, in one project, with `--tests`
@@ -103,6 +105,8 @@ On purpose:
 
 - Downloads run at the same time, after a failed one too. The messages are in the original's order.
 - C files are compiled at the same time. The original compiles them one after another, whatever `-j` says.
+- git never works on another repository than the checkout. The original resets the project's own one if a checkout in `dist-newstyle/src` has lost its `.git`, and
+  whatever `GIT_DIR` names in a hook of git.
 - A git repository that was just fetched isn't fetched a second time, and checkouts at the right commits not at all. An
   archive that `packages:` names by its address is downloaded once. The original asks for it again in the next run, and in
   each one if the server doesn't name versions.

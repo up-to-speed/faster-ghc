@@ -4,17 +4,16 @@ namespace fhc.cabal
 
 /// Where checkouts of git repositories come from.
 pub struct Checkouts {
-    /// Another build directory's sources. A checkout there is used as it is if it's at the wanted commit.
+    /// The build directory's sources where cabal has them, if the project is planned in another one. A checkout there is used as it is if it's at the wanted commit.
     pub others: str = ""
-    /// A directory where all projects keep what planning needs of their checkouts: the descriptions and the packed
-    /// packages, 1 MB where a repository with its history can take 100. Nothing is kept if it's empty.
+    /// A directory where all projects keep what planning and building need of their checkouts: the descriptions and the packed packages, 1 MB where a repository
+    /// with its history can take 100. Then what is missing there is fetched in our own way: only the wanted commits, without their history, and all at the same time
+    /// (commits.blood). If that fails, and for branches, tags and commands, repositories are cloned as the original does it. If it's empty, all of them are.
     pub kept: str = ""
-    /// Whether git may be asked for what's missing. Otherwise that is an error.
-    pub fetch: bool = true
-    /// Whether that is done in our own way: only the wanted commits, without their history, all at the same time, into `kept`, and in silence.
-    pub only_commits: bool = false
     /// Whether git is told to say less.
     pub quiet: bool = false
+    /// Whether the driver plans. It gets a line on standard error for whatever is fetched, and nothing of git's own messages.
+    pub for_driver: bool = false
 }
 
 /// The kinds of version control in the order cabal has them, and their names in Haskell.
@@ -87,7 +86,7 @@ fn state_of(group: Vec<CheckoutPlace>) -> str needs { std.sys.Fs } {
 }
 
 /// Fetches what `source-repository-package` sections name and reads the packages.
-fn ProjectPackages.checkouts(mut out: ProjectPackages, dist: DistLayout, settings: ProjectSettings, how: Checkouts, mut warnings: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Failure } {
+fn ProjectPackages.checkouts(mut out: ProjectPackages, dist: DistLayout, settings: ProjectSettings, how: Checkouts, mut warnings: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failure } {
     if settings.checkouts.is_empty() { return }
     // The state in which each repository's checkouts were left.
     let notes = dist.cache("fhc-checkouts")
@@ -98,10 +97,13 @@ fn ProjectPackages.checkouts(mut out: ProjectPackages, dist: DistLayout, setting
         if part.len() == 2 { known.insert(part[0].clone(), part[1].clone()) }
     }
     let offline = settings.options.switch_(.Offline) == .Some(true)
-    let how = Checkouts { fetch: how.fetch && !(how.only_commits && offline), ..how.clone() }
+    let how = Checkouts { others: if how.others == "" { dist.sources() } else { how.others.clone() }, ..how.clone() }
     let groups = checkout_groups(settings.checkouts, dist.sources())
     let dirs = search_path(settings.options.words(.SharedProgPath))
-    if how.fetch && how.only_commits { fetch_commits(groups, dirs, how)? }
+    if how.kept != "" && !offline {
+        // A command that the user sees can still clone the repositories, and git can ask for a password then.
+        if (try fetch_commits(groups, dirs, how)) is .Err(e) { if how.for_driver { fail e } }
+    }
     let new = ""
     for group in groups {
         let first = group[0].from.clone()
@@ -117,18 +119,22 @@ fn ProjectPackages.checkouts(mut out: ProjectPackages, dist: DistLayout, setting
                 let there = places[i].at_hand(how)
                 if there == "" { missing = true } else { places[i].dir = there }
             }
-            if missing || how.fetch && (noted != "" || offline) {
-                if !how.fetch { fail Failure { code: 0, text: "${first.location}: not fetched yet." } }
-                places = group.clone()
+            if missing && offline && how.for_driver { fail Failure { code: 0, text: "${first.location}: not fetched yet." } }
+            // A commit that is at hand stays what it is, whatever else has changed. The original goes by what it has noted.
+            let sure = group.all({ p => p.kept(how) != "" })
+            if missing || offline || noted != "" && !sure {
                 fresh = true
                 if offline {
                     warnings.push("--offline was specified, skipping sync of repositories:")
                     for p in places { warnings.push(p.from.location.clone()) }
-                } else { sync(places, dirs, how)? }
+                } else {
+                    places = group.clone()
+                    sync(places, dirs, how)?
+                }
                 for p in places { if !p.from.command.is_empty() { run_in(p.dir, p.from.command[0], [w.clone() for w in p.from.command[1..]], how)? } }
             }
         }
-        for p in places { out.read_checkout(p, fresh, how)? }
+        for i in 0..places.len() { out.read_checkout(places[i], fresh && places[i].dir == group[i].dir, how)? }
         if places[0].dir == group[0].dir { new.push("$name ${state_of(group)}\n") }
     }
     if new != old {
@@ -145,99 +151,20 @@ fn CheckoutPlace.kept(p: CheckoutPlace, how: Checkouts) -> str {
 /// Where a checkout of the wanted commit is: in its place, in another build directory, or where all projects keep theirs.
 fn CheckoutPlace.at_hand(p: CheckoutPlace, how: Checkouts) -> str needs { std.sys.Fs } {
     if p.from.is_at(p.dir) { return p.dir.clone() }
-    if how.others != "" {
-        let other = "${how.others}/${file_name(p.dir)}"
-        if p.from.is_at(other) { return other }
-    }
+    let other = "${how.others}/${file_name(p.dir)}"
+    if p.from.is_at(other) { return other }
     let kept = p.kept(how)
     if kept != "" && p.from.is_at(kept) && p.subdirs.all({ s => !descriptions_in(if s.is_empty() { kept.clone() } else { in_dir(kept, s[0]) }).is_empty() }) { return kept }
     ""
 }
 
-/// Makes a checkout of a commit and of its submodules, without any history: `$0` is git, `$1` the new directory, `$2` the repository and `$3` the commit. Some
-/// servers don't give a commit for its name alone. From them, all branches and tags are fetched. `git submodule update` would fetch the newest commit of each
-/// submodule first, and then the wanted one. Nobody is asked for a password, because several repositories could ask at once: then it fails.
-const FETCH_COMMIT: str = r#"unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
-export GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="${SSH_ASKPASS:-/usr/bin/false}"
-git=$0
-get() (
-  "$git" init -q "$1"
-  cd "$1"
-  "$git" remote add -- origin "$2"
-  "$git" fetch -q --depth 1 --no-tags origin "$3" || "$git" fetch -q --tags origin '+refs/heads/*:refs/remotes/origin/*'
-  "$git" reset -q --hard "$3" --
-  [ -e .gitmodules ] || exit 0
-  "$git" submodule -q init
-  # As git does for submodules, whose addresses the user hasn't seen.
-  export GIT_PROTOCOL_FROM_USER=0
-  "$git" config -f .gitmodules --name-only --get-regexp '^submodule\..*\.path$' > .git/names
-  all=
-  while read -r key; do
-    name=${key#submodule.}
-    name=${name%.path}
-    path=$("$git" config -f .gitmodules "$key")
-    commit=$("$git" --literal-pathspecs ls-files -s -- "$path" | sed -n 's/^160000 \([0-9a-f]*\) .*/\1/p')
-    if [ -z "$commit" ] || [ "$("$git" config "submodule.$name.update")" = none ]; then continue; fi
-    # A symbolic link could lead out of the checkout.
-    if [ "$(cd "$path" && pwd -P)" != "$(pwd -P)/$path" ]; then echo "$path: not a directory of its own" >&2; exit 1; fi
-    get "$path" "$("$git" config "submodule.$name.url")" "$commit" &
-    all="$all $!"
-  done < .git/names
-  for one in $all; do wait "$one"; done
-)
-get "$1" "$2" "$3""#
-
-/// How many repositories are asked at the same time.
-const FETCHES_OF_GIT: u64 = 16
-
-/// How long nobody works in a directory of another process before it can be removed: an hour.
-const ABANDONED: i64 = 3_600_000_000_000
-
-/// Fetches the wanted commits that are nowhere at hand, and keeps what planning and building need of them.
-fn fetch_commits(groups: Vec<Vec<CheckoutPlace>>, dirs: Vec<str>, how: Checkouts) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
-    let missing: Vec<CheckoutPlace> = []
-    for g in groups { for p in g { if p.from.kind == "git" && p.kept(how) != "" && p.at_hand(how) == "" { missing.push(p.clone()) } } }
-    if missing.is_empty() { return }
-    let git = find_git(dirs)?
-    let place = "${how.kept}/new"
-    let work = "$place/${std.sys.Process.pid()}"
-    std.sys.Fs.make_dir_all(work) catch { e => fail Failure { code: 0, text: "${e}" } }
-    if stat_of(work) is .Some(mine) {
-        for e in std.sys.Fs.list(place) ?? [] {
-            if stat_of("$place/${e.name}") is .Some(other) { if other.modified.ns < mine.modified.ns - ABANDONED { std.sys.Fs.remove_tree("$place/${e.name}") catch { _ => () } } }
-        }
-    }
-    let calls: Vec<std.sys.Command> = []
-    for i in 0..missing.len() {
-        let p = missing[i]
-        let dir = "$work/$i/${file_name(p.dir)}"
-        std.sys.Fs.make_dir_all(dir) catch { e => fail Failure { code: 0, text: "${e}" } }
-        let c = std.sys.command("/bin/sh")
-        c.args = ["-ec", FETCH_COMMIT.clone(), git.clone(), dir.clone(), p.from.repository(how), p.from.wanted()]
-        calls.push(move c)
-        missing[i].dir = dir
-    }
-    let ends = std.sys.run_batch(calls, FETCHES_OF_GIT) catch { e => fail Failure { code: 0, text: "${e}" } }
-    let trouble: Option<Failure> = .None
-    for i in 0..missing.len() {
-        if !(ends[i].status is .Code { code: 0 }) {
-            trouble = .Some(Failure { code: 0, text: "${missing[i].from.location}: ${ends[i].stderr.trim()}" })
-            continue
-        }
-        let packages = ProjectPackages { all: [], inputs: [] }
-        packages.read_checkout(missing[i], true, how) catch { f => trouble = .Some(f) }
-    }
-    std.sys.Fs.remove_tree(work) catch { _ => () }
-    if trouble is .Some(f) { fail f }
-}
-
-/// What git is told about where a repository is. For a path it matters where git works: cabal has it work beside the checkouts in its own build directory.
-fn Checkout.repository(c: Checkout, how: Checkouts) -> str {
+/// What git is told about where a repository is, if it works anywhere. For a path that matters: cabal has git work beside the checkouts, in `sources`.
+fn Checkout.repository(c: Checkout, sources: str) -> str {
     let colon = std.text.find(c.location, ":") ?? c.location.len()
     let slash = std.text.find(c.location, "/") ?? c.location.len()
-    if !how.only_commits || how.others == "" || slash == 0 || colon < slash { return c.location.clone() }
+    if slash == 0 || colon < slash { return c.location.clone() }
     let parts: Vec<str> = []
-    for part in in_dir(how.others, c.location).split("/") {
+    for part in in_dir(sources, c.location).split("/") {
         if part == ".." { let _ = parts.try_pop() } else if part != "." && part != "" { parts.push(part.clone()) }
     }
     "/${std.text.join(parts, "/")}"
@@ -314,25 +241,40 @@ fn find_git(dirs: Vec<str>) -> str needs { std.sys.Fs } fails { Failure } {
     git
 }
 
+/// The variables that tell git which repository to work on. Hooks of git have them.
+const ABOUT_REPOSITORY: [str; 7] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"]
+
+/// The environment for git in the checkouts below `sources`. They are reset without a question, so git mustn't take another repository for one of them: neither
+/// that of the hook that a build runs in, nor the project's own, which it finds further up if a checkout is damaged.
+fn environment_for_git(sources: str) -> Vec<str> needs { std.sys.Env } {
+    let out = ["$k=$v" for (k, v) in std.sys.Env.vars() if !is_among(ABOUT_REPOSITORY, k)]
+    let more = variable(out, "GIT_CEILING_DIRECTORIES") ?? ""
+    set_variable(mut out, "GIT_CEILING_DIRECTORIES", if more == "" { sources.clone() } else { "$sources:$more" })
+    out
+}
+
 /// Brings the checkouts of a repository to the wanted commits. The first one lends its objects to the others.
-fn sync(places: Vec<CheckoutPlace>, dirs: Vec<str>, how: Checkouts) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+fn sync(places: Vec<CheckoutPlace>, dirs: Vec<str>, how: Checkouts) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let git = find_git(dirs)?
+    let env = environment_for_git(dir_of(places[0].dir))
     let less: Vec<str> = if how.quiet { ["--quiet"] } else { [] }
     for i in 0..places.len() {
         let dir = places[i].dir.clone()
-        if is_dir(dir) { run_in(dir, git, ["fetch"], how)? } else {
+        if how.for_driver { std.sys.Stdio.eprintln("$FETCHING${places[i].from.location} at ${places[i].from.wanted()}") }
+        if is_dir(dir) { run_in(dir, git, ["fetch"], how, env)? } else {
             std.sys.Fs.make_dir_all(dir_of(dir)) catch { e => fail Failure { code: 0, text: "${e}" } }
-            let words: Vec<str> = ["clone", "--no-checkout", places[i].from.repository(how), dir.clone()]
+            let from = if how.for_driver { places[i].from.repository(how.others) } else { places[i].from.location.clone() }
+            let words: Vec<str> = ["clone", "--no-checkout", move from, dir.clone()]
             if i > 0 { words.append_move(["--reference", places[0].dir.clone()].to_vec()) }
-            run_in(dir_of(dir), git, and_all(words, less), how)?
+            run_in(dir_of(dir), git, and_all(words, less), how, env)?
         }
-        run_in(dir, git, ["submodule", "deinit", "--force", "--all"], how)?
+        run_in(dir, git, ["submodule", "deinit", "--force", "--all"], how, env)?
         if is_dir("$dir/.git/modules") { std.sys.Fs.remove_tree("$dir/.git/modules") catch { e => fail Failure { code: 0, text: "${e}" } } }
-        run_in(dir, git, and_all(and_all(["reset"], less), ["--hard", places[i].from.wanted(), "--"]), how)?
-        run_in(dir, git, and_all(["submodule", "sync", "--recursive"], less), how)?
-        run_in(dir, git, and_all(["submodule", "update", "--force", "--init", "--recursive"], less), how)?
-        run_in(dir, git, and_all(and_all(["submodule", "foreach", "--recursive"], less), ["git clean -ffxdq"]), how)?
-        run_in(dir, git, ["clean", "-ffxdq"], how)?
+        run_in(dir, git, and_all(and_all(["reset"], less), ["--hard", places[i].from.wanted(), "--"]), how, env)?
+        run_in(dir, git, and_all(["submodule", "sync", "--recursive"], less), how, env)?
+        run_in(dir, git, and_all(["submodule", "update", "--force", "--init", "--recursive"], less), how, env)?
+        run_in(dir, git, and_all(and_all(["submodule", "foreach", "--recursive"], less), ["git clean -ffxdq"]), how, env)?
+        run_in(dir, git, ["clean", "-ffxdq"], how, env)?
     }
 }
 
@@ -344,12 +286,13 @@ fn and_all(move first: Vec<str>, more: Vec<str>) -> Vec<str> {
 /// A file's text, or nothing if it can't be read.
 fn text_of(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
 
-/// Runs a program whose output is ours. If it fails, that ends cabal too, with the same status.
-fn run_in(dir: str, program: str, args: Vec<str>, how: Checkouts) needs { std.sys.Process } fails { Failure } {
+/// Runs a program whose output is ours. If it fails, that ends cabal too, with the same status. `env` is its environment if it isn't ours.
+fn run_in(dir: str, program: str, args: Vec<str>, how: Checkouts, env: Vec<str> = []) needs { std.sys.Process } fails { Failure } {
     let c = std.sys.command(program)
     c.args = args.clone()
     c.cwd = dir.clone()
-    if !how.only_commits {
+    if !env.is_empty() { c.env = .Some(env.clone()) }
+    if !how.for_driver {
         c.stdout = .Inherit
         c.stderr = .Inherit
     }
@@ -375,13 +318,13 @@ test "commits' names" {
 
 test "where a repository is" {
     let c = Checkout { kind: "git", location: "../../../remote/x.git" }
-    let how = Checkouts { others: "/home/p/dist-newstyle/src", only_commits: true }
-    assert c.repository(how) == "/home/remote/x.git" && c.repository(Checkouts {}) == c.location
-    for l in ["https://example.org/x/../y.git", "/a/./b", "git@example.org:x/y.git", "file:///a"] { assert Checkout { kind: "git", location: l.clone() }.repository(how) == l }
+    let sources = "/home/p/dist-newstyle/src"
+    assert c.repository(sources) == "/home/remote/x.git"
+    for l in ["https://example.org/x/../y.git", "/a/./b", "git@example.org:x/y.git", "file:///a"] { assert Checkout { kind: "git", location: l.clone() }.repository(sources) == l }
 }
 
 test "what planning needs of a checkout is kept for other projects" {
-    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty } {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
         let commit = "0123456789abcdef0123456789abcdef01234567"
         let c = Checkout { kind: "git", location: "https://example.org/tools.git", tag: .Some(commit.clone()), subdirs: ["one", "two"] }
         let there = "/first/${checkout_name(c)}"
@@ -394,10 +337,11 @@ test "what planning needs of a checkout is kept for other projects" {
         std.sys.Fs.write_atomic("$there/.git/HEAD", commit)?
         let settings = ProjectSettings.new()
         settings.checkouts = [c]
+        settings.options.set(.Offline, .Switch { on: true }, false)
         let warnings: Vec<str> = []
         for others in ["/first", "/second"] {
             let p = ProjectPackages { all: [], inputs: [] }
-            let said = try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: others.clone(), kept: "/kept", fetch: false }, mut warnings)?; "" } catch { f => f.text }
+            let said = try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: others.clone(), kept: "/kept", for_driver: true }, mut warnings)?; "" } catch { f => f.text }
             assert said == ""
             assert p.all.len() == 2
             for x in p.all {
@@ -408,6 +352,6 @@ test "what planning needs of a checkout is kept for other projects" {
         // Of another commit nothing is known, and of another directory of this one neither.
         settings.checkouts[0].subdirs = ["one", "three"]
         let p = ProjectPackages { all: [], inputs: [] }
-        assert try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: "/second", kept: "/kept", fetch: false }, mut warnings)?; "" } catch { f => f.text } == "https://example.org/tools.git: not fetched yet."
+        assert try { p.checkouts(DistLayout.of("/project", .None), settings, Checkouts { others: "/second", kept: "/kept", for_driver: true }, mut warnings)?; "" } catch { f => f.text } == "https://example.org/tools.git: not fetched yet."
     }
 }

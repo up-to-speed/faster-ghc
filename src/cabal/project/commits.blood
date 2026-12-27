@@ -1,0 +1,250 @@
+// Fetches single commits from git repositories for `Checkouts.kept`: without their history, all at the same time, and of a submodule only the files that a
+// package can have. The original clones the repositories with everything in them (`sync` in checkouts.blood).
+namespace fhc.cabal
+
+/// Makes a checkout of a commit: `$0` is git, `$1` the new directory, `$2` the repository, `$3` the commit, `$4` the files that are wanted, as patterns for git's
+/// sparse checkout, or nothing for all of them, and `$5` says whether this is a submodule. Some servers don't give a commit for its name alone. From them, all
+/// branches and tags are fetched. Nobody is asked for a password, because several repositories could ask at once: then it fails.
+///
+/// Prints a line for each symbolic link in the repository, and one for each submodule: its commit, its address and its path.
+const FETCH_COMMIT: str = r#"unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX
+export GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="${SSH_ASKPASS:-/usr/bin/false}"
+# As git does for submodules, whose addresses the user hasn't seen.
+if [ -n "$5" ]; then export GIT_PROTOCOL_FROM_USER=0; fi
+"$0" init -q "$1"
+cd "$1"
+"$0" remote add -- origin "$2"
+part=
+if [ -n "$4" ]; then
+  # The names of all files, but only the contents that are wanted. A server that can't do this sends everything.
+  part=--filter=blob:none
+  "$0" config core.sparseCheckout true
+  printf '%s\n' "$4" > .git/info/sparse-checkout
+fi
+"$0" fetch -q $part --depth 1 --no-tags origin "$3" || "$0" fetch -q $part --tags origin '+refs/heads/*:refs/remotes/origin/*'
+"$0" reset -q --hard "$3" --
+if [ -n "$4" ] && [ -n "$(find . -type l)" ]; then
+  # A symbolic link can lead to any other file.
+  echo '/*' > .git/info/sparse-checkout
+  "$0" read-tree -m -u HEAD
+fi
+"$0" ls-files -s | sed -n 's/^120000 [^	]*	/link	/p'
+[ -e .gitmodules ] || exit 0
+"$0" submodule -q init
+"$0" config -f .gitmodules --name-only --get-regexp '^submodule\..*\.path$' | while read -r key; do
+  name=${key#submodule.}
+  name=${name%.path}
+  path=$("$0" config -f .gitmodules "$key")
+  commit=$("$0" --literal-pathspecs ls-files -s -- "$path" | sed -n 's/^160000 \([0-9a-f]*\) .*/\1/p')
+  if [ -n "$commit" ] && [ "$("$0" config "submodule.$name.update")" != none ]; then printf '%s\t%s\t%s\n' "$commit" "$("$0" config "submodule.$name.url")" "$path"; fi
+done"#
+
+/// How a line begins that says on standard error what is being fetched.
+pub const FETCHING: str = "Fetching "
+
+/// How many repositories are asked at the same time.
+const FETCHES_OF_GIT: u64 = 16
+
+/// How long nobody works in a directory of another process before it can be removed: an hour.
+const ABANDONED: i64 = 3_600_000_000_000
+
+/// A commit to fetch: that of a checkout, or of a submodule in it.
+struct CommitFetch {
+    /// The checkout's number among those that are missing
+    checkout: u64
+    /// The submodule's place in the checkout. Nothing for the checkout itself.
+    path: str = ""
+    from: str
+    commit: str
+    /// The files that are wanted, as patterns. Nothing for all.
+    only: Vec<str> = []
+    /// The symbolic links in the repositories that this one is in
+    links: Vec<str> = []
+}
+
+/// Fetches the wanted commits that are nowhere at hand, and keeps what planning and building need of them.
+fn fetch_commits(groups: Vec<Vec<CheckoutPlace>>, dirs: Vec<str>, how: Checkouts) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let missing: Vec<CheckoutPlace> = []
+    for g in groups { for p in g { if p.from.kind == "git" && p.kept(how) != "" && p.at_hand(how) == "" { missing.push(p.clone()) } } }
+    if missing.is_empty() { return }
+    let git = find_git(dirs)?
+    let place = "${how.kept}/new"
+    let work = "$place/${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(work) catch { e => fail Failure { code: 0, text: "${e}" } }
+    if stat_of(work) is .Some(mine) {
+        for e in std.sys.Fs.list(place) ?? [] {
+            if stat_of("$place/${e.name}") is .Some(other) { if other.modified.ns < mine.modified.ns - ABANDONED { std.sys.Fs.remove_tree("$place/${e.name}") catch { _ => () } } }
+        }
+    }
+    let next: Vec<CommitFetch> = []
+    for i in 0..missing.len() {
+        missing[i].dir = "$work/$i/${file_name(missing[i].dir)}"
+        next.push(CommitFetch { checkout: i, from: missing[i].from.repository(how.others), commit: missing[i].from.wanted() })
+    }
+    let trouble: Option<Failure> = .None
+    let failed: Set<u64> = Set.new()
+    // First the checkouts, then their submodules, then those of the submodules.
+    while !next.is_empty() {
+        let calls: Vec<std.sys.Command> = []
+        for f in next {
+            if how.for_driver || !how.quiet { std.sys.Stdio.eprintln("$FETCHING${f.from} at ${f.commit[..8]}") }
+            let dir = in_dir(missing[f.checkout].dir, f.path)
+            std.sys.Fs.make_dir_all(dir) catch { e => fail Failure { code: 0, text: "${e}" } }
+            let c = std.sys.command("/bin/sh")
+            c.args = ["-ec", FETCH_COMMIT.clone(), git.clone(), move dir, f.from.clone(), f.commit.clone(), std.text.join(f.only, "\n"), if f.path == "" { "" } else { "submodule" }]
+            calls.push(move c)
+        }
+        let ends = std.sys.run_batch(calls, FETCHES_OF_GIT) catch { e => fail Failure { code: 0, text: "${e}" } }
+        let more: Vec<CommitFetch> = []
+        for i in 0..next.len() {
+            let f = next[i].clone()
+            let done = ends[i].status is .Code { code: 0 }
+            if !done && !f.only.is_empty() {
+                // Some servers send no contents afterwards. Then everything has to come.
+                std.sys.Fs.remove_tree(in_dir(missing[f.checkout].dir, f.path)) catch { _ => () }
+                more.push(CommitFetch { only: [], ..f })
+                continue
+            }
+            let said = if done { missing[f.checkout].add_submodules(f, ends[i].stdout, mut more) } else { ends[i].stderr.trim().clone() }
+            if said != "" {
+                trouble = .Some(Failure { code: 0, text: "${missing[f.checkout].from.location}: $said" })
+                failed.insert(f.checkout)
+            }
+        }
+        next = [f.clone() for f in more if !failed.contains(f.checkout)]
+    }
+    for i in 0..missing.len() {
+        if failed.contains(i) { continue }
+        let packages = ProjectPackages { all: [], inputs: [] }
+        packages.read_checkout(missing[i], true, how) catch { f => trouble = .Some(f) }
+    }
+    std.sys.Fs.remove_tree(work) catch { _ => () }
+    if trouble is .Some(f) { fail f }
+}
+
+/// Finds out what has to be fetched next after `f`, from what `FETCH_COMMIT` has printed. Says what is wrong, or nothing.
+fn CheckoutPlace.add_submodules(p: CheckoutPlace, f: CommitFetch, printed: str, mut next: Vec<CommitFetch>) -> str needs { std.sys.Fs } {
+    let links = f.links.clone()
+    for line in std.text.lines(printed) {
+        let part = split_all(line, "\t")
+        if part.len() == 2 { links.push(in_dir(f.path, part[1])) }
+        if part.len() != 3 { continue }
+        let path = in_dir(f.path, part[2])
+        // A symbolic link could lead out of the checkout.
+        let dir = p.dir.clone()
+        for name in path.split("/") {
+            dir = "$dir/$name"
+            if is_link(dir) { return "$path: not a directory of its own" }
+        }
+        let wanted = p.wanted_of(path, links)
+        if wanted is .Some(only) && only.is_empty() { continue }
+        let only = if wanted is .Some(files) { and_all(["/.gitmodules"], files) } else { [] }
+        next.push(CommitFetch { checkout: f.checkout, path, from: part[1].clone(), commit: part[0].clone(), only, links: links.clone() })
+    }
+    ""
+}
+
+/// Which files of a submodule the packages of a checkout can have, as patterns: cabal packs only what a package's description names. Nothing if it can be any file.
+fn CheckoutPlace.wanted_of(p: CheckoutPlace, submodule: str, links: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    for l in links {
+        let to = std.sys.Fs.read_link("${p.dir}/$l") catch { _ => return .None }
+        if is_absolute(to) { continue }
+        if folded("${dir_of(l)}/$to") is .Some(there) && (is_below(there, submodule) || is_below(submodule, there)) { return .None }
+    }
+    let out: Vec<str> = []
+    for s in p.subdirs {
+        let .Some(dir) = folded(if s.is_empty() { "" } else { s[0] }) else { return .None }
+        if is_below(dir, submodule) { return .None }
+        let files = descriptions_in(in_dir(p.dir, dir))
+        if files.len() != 1 { return .None }
+        let .Some(names) = named_below(text_of(in_dir(in_dir(p.dir, dir), files[0])), dir, submodule) else { return .None }
+        for n in names { if !out.contains(n) { out.push(n.clone()) } }
+    }
+    .Some(out)
+}
+
+/// What the description of the package in `dir` names below another directory, as patterns for git. Nothing if all files there could be meant. Whatever looks like
+/// a path counts, in whichever field it is.
+fn named_below(description: str, dir: str, other: str) -> Option<Vec<str>> {
+    if is_below(other, dir) {
+        // Modules can be in directories whose names begin with capitals, without being named as files.
+        let c = other.byte(if dir == "" { 0 } else { dir.len() + 1 }).to_u32()
+        if c >= 'A' && c <= 'Z' || c >= 0x80 { return .None }
+    }
+    let out: Vec<str> = []
+    for word in words_of_description(description) {
+        let star = (try std.text.find(word, "*")).ok()
+        // A pattern stands for files in the directory before its first `*`, or below it.
+        let before = if star is .Some(at) { word[..last_part(word[..at])].clone() } else { word.clone() }
+        let .Some(path) = folded("$dir/$before") else { continue }
+        if is_below(path, other) {
+            if path.len() == other.len() || !path.starts_with(other) { return .None }
+            let pattern = "${for_git(path[other.len()..])}${if star is .Some(_) { "/" } else { "" }}"
+            if !out.contains(pattern) { out.push(pattern) }
+        } else if is_below(other, path) && (if star is .Some(_) { word.contains("**") } else { path != dir }) { return .None }
+    }
+    .Some(out)
+}
+
+/// The words between blanks, commas and braces. What is in quotation marks on a line is one word, but its parts are here, too, because not every quotation mark in
+/// a description has a second one.
+fn words_of_description(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for keeps_quoted in [false, true] {
+        let (from, quoted) = (0u64, false)
+        for i in 0..=text.len() {
+            let c = if i < text.len() { text.byte(i).to_u32() } else { ' ' }
+            if c == '"' { quoted = !quoted }
+            if c == '\n' { quoted = false }
+            if c == '"' || (c <= ' ' || c is ',' | '{' | '}') && !(quoted && keeps_quoted && i < text.len()) {
+                if i > from { out.push(text[from..i].clone()) }
+                from = i + 1
+            }
+        }
+    }
+    out
+}
+
+/// A path without `.` and `..`: nothing if it leads out of where it starts, and an empty one for that place itself.
+fn folded(path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." { if parts.try_pop() is .None { return .None } } else if part != "." && part != "" { parts.push(part.clone()) }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Whether a folded path is that of `dir` or of something in it. Capitals don't matter, as for the file system.
+fn is_below(path: str, dir: str) -> bool {
+    let (a, b) = (std.text.ascii_lower_str(path), std.text.ascii_lower_str(dir))
+    b == "" || a == b || a.starts_with("$b/")
+}
+
+/// A path as a pattern that only fits itself.
+fn for_git(path: str) -> str {
+    let out = ""
+    for c in std.text.chars(path) {
+        if c is '\\' | '[' | '?' | ' ' { out.push("\\") }
+        out.push_scalar(c)
+    }
+    out
+}
+
+test "what a description names in a submodule" {
+    let text = "cabal-version: 2.4\nname: a\ndescription: 5\" of vendor code\nextra-source-files:\n  lib/sui/tests/*.move\n  lib/sui/a.js,lib/sui/docs/**/*.md\n  \"lib/sui/a name/[1].txt\"\nlibrary\n  hs-source-dirs: .\n  include-dirs: ./lib/sui//src\n"
+    let named = named_below(text, "one", "one/lib/sui") ?? ["everything"]
+    named.sort()
+    let wanted: Vec<str> = ["/a", "/a.js", "/a\\ name/\\[1].txt", "/docs/", "/src", "/tests/"]
+    for w in wanted { assert named.contains(w) }
+    assert !named.contains("everything") && (named_below(text, "one", "one/lib/other") ?? ["everything"]).is_empty()
+    // Everything can be meant if the submodule itself is named, or a directory above it, or if it can have modules.
+    for (line, other) in [
+        ("include-dirs: lib/sui", "lib/sui"), ("include-dirs: lib/sui/", "lib/sui"), ("hs-source-dirs: lib", "lib/sui"), ("extra-source-files: lib/sui/*.c", "lib/sui")
+        ("extra-source-files: **/*.c", "lib/sui"), ("extra-source-files: lib/**/*.c", "lib/sui"), ("include-dirs: LIB/sui/src", "lib/sui"), ("license-file: LICENSE", "Data/Sui"),
+    ] { assert named_below(line, "", other) is .None }
+    for (line, other) in [("extra-source-files: *.c lib/*.c", "lib/sui"), ("include-dirs: . lib2 ../lib/sui", "lib/sui"), ("license-file: LICENSE", "lib/sui")] {
+        assert (named_below(line, "", other) ?? ["everything"]).is_empty()
+    }
+    // From a package beside it
+    assert (named_below("c-sources: ../lib/sui/src/a.c", "one", "lib/sui") ?? []) == ["/src/a.c"]
+}
