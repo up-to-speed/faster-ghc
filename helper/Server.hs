@@ -44,6 +44,7 @@ import qualified Data.ByteString.Lazy as Text
 import Data.IORef
 import Data.List (delete, intercalate, isInfixOf, isPrefixOf, isSuffixOf, partition)
 import Data.Maybe (catMaybes, isNothing, mapMaybe, maybeToList)
+import qualified Data.Map.Lazy as Lazy (insert)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Time.Clock (UTCTime)
@@ -54,6 +55,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO
+import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import System.Posix.DynamicLinker (DL, RTLDFlags (..), dlopen)
 import System.Posix.IO (closeFd, dup, dupTo, fdToHandle, stdError, stdOutput)
@@ -118,7 +120,7 @@ import GHC.Unit.Module.ModGuts (CgGuts (..))
 import GHC.Unit.Module.ModSummary (isBootSummary, msHsFilePath, ms_unitid)
 import GHC.Unit.Module.Status (HscBackendAction (..))
 import qualified GHC.Unit.State as State
-import GHC.Fingerprint (Fingerprint)
+import GHC.Fingerprint (Fingerprint, fingerprint0, getFileHash)
 import GHC.Settings (ToolSettings (..))
 import GHC.LanguageExtensions (Extension (..))
 import GHC.Iface.Recomp (CompileReason (..), RecompileRequired (..))
@@ -658,6 +660,10 @@ writeObject work pipe env place made = do
     thread <- forkIOWithUnmask $ \unmask ->
       try (unmask write `finally` cleanCurrentModuleTempFiles (quiet work) files) >>= putMVar ended
     atomicModifyIORef' (writing work) (\w -> (Writing (cg_module (hscs_guts made)) thread ended : w, ()))
+  -- A module whose splices ran this code is compiled again if the object file's hash has changed. So whoever wants to know the hash waits for the new
+  -- file: GHC would take that of the old one, which is still there.
+  let hash = unsafePerformIO (readMVar ended >>= either (const (pure fingerprint0)) (const (getFileHash (ml_obj_file place))))
+  atomicModifyIORef' (fcFileCache (hsc_FC env)) (\known -> (Lazy.insert (ml_obj_file place) hash known, ()))
   pure ([], interface, emptyHomeModInfoLinkable, ml_obj_file place)
 
 -- | A piece of a module's assembly: its file, and the thread that writes it.

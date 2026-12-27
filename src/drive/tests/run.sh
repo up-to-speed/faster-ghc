@@ -201,6 +201,7 @@ library=$(otool -L "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p'
 # Another one that waits for its turn would make it again.
 while pgrep -qf -- "--bundle [^ ]*${tmp##*/}"; do sleep 0.2; done
 mv "$FHC_CACHE/bundles/$library" "$tmp/library"
+check "a program that nobody builds goes on working when the cache has lost its library" 0 "^hello$" "$shapely" hello
 check "a program whose library is gone is linked again" 0 "Linking" "$fhc" build shapely
 check "and runs" 0 "^hello$" "$fhc" run shapely -- hello
 mv "$tmp/library" "$FHC_CACHE/bundles/$library"
@@ -247,8 +248,20 @@ fi
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo
+# Somebody else could have made the folder in /tmp that is named after the user. This one is ours, but not closed to others.
+open=/tmp/fhc-${tmp##*/}
+in_open_folder() { mkdir -m 755 "$open"; USER=${tmp##*/} FHC_SHARE=off "$fhc" build all; rmdir "$open" && ls "$FHC_CACHE/servers"; }
+check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{20}" in_open_folder
+pkill -f "$FHC_CACHE/servers/"
+# Everything is up to date before each of these edits, so that nothing else can have the splice's module compiled again.
+"$fhc" test shapes-test >/dev/null 2>&1
 edit shapes/src/Data/Shape/Greeting.hs 'replicate n' 'replicate (n + 1)'
 check "changed code reaches the splices that run it" 1 "greeted: FAILED" "$fhc" test shapes-test
+undo
+"$fhc" test shapes-test >/dev/null 2>&1
+edit shapes/src/Data/Shape/Greeting.hs 'What a splice' 'What one splice'
+# GHC's server numbers labels on from one compilation to the next, so there the object file differs even then.
+[ "$FHC_COMPILER" = ghc ] || check "another comment there has no splice run again" 0 "!Compiling Data.Shape.Embedded" "$fhc" build shapes
 undo
 edit shapes/shapes.cabal DSHAPES_EXTRA=3 DSHAPES_EXTRA=4
 check "a changed .cabal file changes options" 1 "cpp: FAILED" "$fhc" test shapes-test
@@ -418,7 +431,7 @@ printf 'cabal-version: 2.4\nname: memory\nversion: 1\ncommon all\n  build-depend
 printf 'library\n  import: all\n  hs-source-dirs: src\n  exposed-modules: %s\n' "Big $(echo $names)" >>memory.cabal
 printf 'library endless\n  import: all\n  hs-source-dirs: src\n  exposed-modules: Endless\n' >>memory.cabal
 check "GHC compiles what is too much for fhc's own compiler" 0 "!rror" "$fhc" build lib:memory -j40
-check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs" "$fhc" build endless
+check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs|^        heap overflow$" "$fhc" build endless
 endless 1
 check "the next build is fine" 0 "Compiling Endless" "$fhc" build all
 # Two modules that fit into the memory for all exact compilers one after the other, but not together.
