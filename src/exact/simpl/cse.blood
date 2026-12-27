@@ -1,0 +1,320 @@
+/// Common subexpressions: what is bound to a variable already becomes that variable.
+///
+/// Ported from GHC.Core.Opt.CSE. GHC's maps with expressions as keys (`CoreMap`) are maps by a hash here.
+namespace fhc.exact.core
+
+/// `cseProgram`
+pub fn Store.cse_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
+    let z = Cse { cells: [CseCell { key: Expr {}, to: Expr {}, rest: 0 }], depth: 0 }
+    let env = CseEnv {}
+    let out: Vec<Bind> = []
+    for b in binds {
+        let (inner, new) = z.bind(mut s, true, env, b)
+        env = inner
+        out.push(new)
+    }
+    move out
+}
+
+/// `CSEnv`: what variables became, and what stands for an expression (`known`, by its hash: an index into `Cse.cells`). `loops`: the same for right sides of
+/// functions that call themselves, as functions of their own binder.
+@derive(Copy)
+priv struct CseEnv { subst: Subst = Subst {}, known: fhc.exact.Map64 = fhc.exact.Map64 {}, loops: fhc.exact.Map64 = fhc.exact.Map64 {} }
+
+/// An expression, what stands for it, and the one before with the same hash.
+@derive(Copy)
+priv struct CseCell { key: Expr, to: Expr, rest: u32 }
+
+priv struct Cse { cells: Vec<CseCell>, depth: u32 }
+
+// ---- Expressions as keys ----
+
+/// How many nodes of an expression its hash depends on
+const MOST_HASHED: u32 = 64
+
+/// The same for expressions that GHC's map counts as the same.
+priv fn Store.cse_hash(mut s: Store, from: Expr) -> u64 {
+    let h = 14695981039346656037u64
+    let todo: Vec<(Expr, fhc.exact.Map64)> = [(from, fhc.exact.Map64 {})]
+    let left = MOST_HASHED
+    while left > 0 {
+        left -= 1
+        let (e, bound) = todo.pop() catch { _ => break }
+        let word: u64 = match s.expr(e) {
+            .Var { v } => if s.in_set(bound, v) { 1 } else { s.unique(v) }
+            .Lit { lit } => match lit { .Char { c } => c.to_u64() * 16 + 3, .Number { value, .. } => s.low_bits(value).lo.wrapping_mul(16) + 4, .String { s: text } => text.id.to_u64() * 16 + 5, _ => 2 }
+            .App { fun, arg } => {
+                todo.push((arg, bound))
+                todo.push((fun, bound))
+                6
+            }
+            .Lam { v, body } => {
+                todo.push((body, s.add_to_set(bound, v)))
+                7
+            }
+            .Let { bind, body } => {
+                let inside = s.add_all_to_set(bound, s.bind_vars(bind))
+                for p in s.pairs_of(bind) { todo.push((p.rhs, inside)) }
+                todo.push((body, inside))
+                8
+            }
+            .Case { scrut, binder, alts, .. } => {
+                for i in alts.from..alts.from + alts.len {
+                    let a = s.alts[i.to_u64()]
+                    let inside = s.add_all_to_set(bound, s.vars_of(a.vars).to_vec())
+                    todo.push((a.rhs, s.add_to_set(inside, binder)))
+                }
+                todo.push((scrut, bound))
+                9 + alts.len.to_u64() * 16
+            }
+            .Cast { e: inner, .. } => {
+                todo.push((inner, bound))
+                10
+            }
+            .Tick { e: inner, .. } => {
+                todo.push((inner, bound))
+                11
+            }
+            .Type { .. } => 12
+            .Coercion { .. } => 13
+            .Missing => 14
+        }
+        h = (h ^ word ^ word >> 32).wrapping_mul(1099511628211)
+    }
+    // A map has no key 0.
+    if h == 0 { 1 } else { h }
+}
+
+/// `lookupCoreMap`: what stands for an expression, or 0.
+priv fn Cse.find(z: Cse, mut s: Store, map: fhc.exact.Map64, e: Expr) -> Expr {
+    if map.is_empty() { return Expr {} }
+    let at = s.maps.get(map, s.cse_hash(e))
+    while at != 0 {
+        let c = z.cells[at.to_u64()]
+        if s.eq_core_expr_x(RnEnv2 {}, false, c.key, e) { return if s.has_simple_let(e) { z.find_as_ghc(mut s, map, e) } else { c.to } }
+        at = c.rest
+    }
+    Expr {}
+}
+
+/// Whether there is a `let` in it that isn't recursive. GHC finds such an expression only if its map happens to have few keys (pmc/core_map.blood).
+priv fn Store.has_simple_let(s: Store, e: Expr) -> bool {
+    let todo: Vec<Expr> = [e]
+    while todo.try_pop() is .Some(x) { match s.expr(x) {
+        .Let { bind, body } => {
+            if !bind.rec { return true }
+            for i in bind.pairs.from..bind.pairs.from + bind.pairs.len { todo.push(s.pairs[i.to_u64()].rhs) }
+            todo.push(body)
+        }
+        .App { fun, arg } => {
+            todo.push(arg)
+            todo.push(fun)
+        }
+        .Lam { body, .. } => todo.push(body)
+        .Case { scrut, alts, .. } => {
+            for i in alts.from..alts.from + alts.len { todo.push(s.alts[i.to_u64()].rhs) }
+            todo.push(scrut)
+        }
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } => todo.push(inner)
+        _ => {}
+    } }
+    false
+}
+
+/// `lookupCoreMap` step by step, with all keys.
+priv fn Cse.find_as_ghc(z: Cse, mut s: Store, map: fhc.exact.Map64, e: Expr) -> Expr {
+    let cells: Vec<u32> = []
+    s.maps.values(map, mut cells)
+    let i = 0u64
+    while i < cells.len() {
+        let rest = z.cells[cells[i].to_u64()].rest
+        if rest != 0 { cells.push(rest) }
+        i += 1
+    }
+    cells.sort()
+    let keys: Vec<(Expr, u32)> = []
+    for at in cells { keys.push((z.cells[at.to_u64()].key, at)) }
+    z.cells[s.lookup_core_map(keys, e).to_u64()].to
+}
+
+/// `extendCoreMap`. What is newer is found first.
+priv fn Cse.add(mut z: Cse, mut s: Store, map: fhc.exact.Map64, key: Expr, to: Expr) -> fhc.exact.Map64 {
+    let hash = s.cse_hash(key)
+    z.cells.push(CseCell { key, to, rest: s.maps.get(map, hash) })
+    s.maps.insert(map, hash, (z.cells.len() - 1).to_u32())
+}
+
+/// `extendCSEnv`
+priv fn Cse.extend(mut z: Cse, mut s: Store, env: CseEnv, e: Expr, to: Expr) -> CseEnv {
+    let known = z.add(mut s, env.known, s.without_floatable_ticks(e), to)
+    CseEnv { known, ..env }
+}
+
+/// `extendCSSubst`
+priv fn Store.extend_cse_subst(mut s: Store, env: CseEnv, v: Var, to: Expr) -> CseEnv { CseEnv { subst: s.extend_subst(env.subst, v, to), ..env } }
+
+// ---- Bindings ----
+
+/// `cseBind`
+priv fn Cse.bind(mut z: Cse, mut s: Store, top: bool, env: CseEnv, b: Bind) -> (CseEnv, Bind) {
+    let pairs = s.pairs_of(b)
+    if !b.rec {
+        let (subst, v) = s.subst_bndr(env.subst, pairs[0].v)
+        let (out, p) = z.pair(mut s, top, env, CseEnv { subst, ..env }, pairs[0], v)
+        return (out, s.non_rec(p.v, p.rhs))
+    }
+    let (subst, vars) = s.subst_rec_bndrs(env.subst, s.bind_vars(b))
+    let inner = CseEnv { subst, ..env }
+    if pairs.len() == 1 {
+        // A function that calls itself: is there another like it?
+        let v = vars[0]
+        let rhs = z.expr(mut s, inner, pairs[0].rhs)
+        if s.is_no_cse(pairs[0].v) { return (inner, s.rec([Pair { v, rhs }])) }
+        let (ticks, plain) = s.strip_floatable_ticks(rhs)
+        let key = s.add_expr(.Lam { v, body: plain })
+        let before = z.find(mut s, env.loops, key)
+        if before.id != 0 {
+            let to = s.mk_ticks(ticks, before)
+            return (s.extend_cse_subst(inner, pairs[0].v, to), s.non_rec(s.delay_inlining(top, v), to))
+        }
+        let me = s.var_to_core_expr(v)
+        let loops = z.add(mut s, inner.loops, key, me)
+        return (CseEnv { loops, ..inner }, s.rec([Pair { v: s.zap_id_usage_info(v), rhs }]))
+    }
+    for i in 0..pairs.len() {
+        let (next, p) = z.pair(mut s, top, inner, inner, pairs[i], vars[i])
+        inner = next
+        pairs[i] = p
+    }
+    (inner, s.rec(pairs))
+}
+
+/// `cse_bind`: a right side in the environment `around`, and the environment `after` with what it is bound to.
+priv fn Cse.pair(mut z: Cse, mut s: Store, top: bool, around: CseEnv, after: CseEnv, p: Pair, v: Var) -> (CseEnv, Pair) {
+    if top && !(s.expr_is_ticked_string(p.rhs) is .None) {
+        // A string at the top stays, whatever else is like it.
+        let (done, rhs) = z.try_expr(mut s, around, p.rhs)
+        let (env, w) = z.extend_with_binding(mut s, after, p.v, v, rhs, done)
+        return (env, Pair { v: w, rhs: p.rhs })
+    }
+    if s.join_arity(v) is .Some(arity) {
+        let (vars, body) = s.collect_n_binders(arity, p.rhs)
+        let (subst, new) = s.subst_bndrs(around.subst, s.add_vars(vars))
+        let (_, rhs) = z.try_expr(mut s, CseEnv { subst, ..around }, body)
+        return (after, Pair { v, rhs: s.mk_lams(new, rhs) })
+    }
+    let (done, rhs) = z.try_expr(mut s, around, p.rhs)
+    let (env, w) = z.extend_with_binding(mut s, after, p.v, v, rhs, done)
+    if done { w = s.zap_stable_unfolding(s.delay_inlining(top, w)) }
+    (env, Pair { v: w, rhs })
+}
+
+/// `delayInlining`: rules for a function must have a chance before it becomes another one.
+priv fn Store.delay_inlining(mut s: Store, top: bool, v: Var) -> Var {
+    if !top || !(s.id_activation(v) is .Always) || !s.id_has_rules(v) { return v }
+    s.set_inline_activation(v, .ActiveAfter { n: 2, text: Str {} })
+}
+
+/// `extendCSEnvWithBinding`
+priv fn Cse.extend_with_binding(mut z: Cse, mut s: Store, env: CseEnv, v: Var, new: Var, rhs: Expr, done: bool) -> (CseEnv, Var) {
+    if !s.is_id(new) { return (s.extend_cse_subst(env, v, rhs), new) }
+    if s.is_no_cse(new) { return (env, new) }
+    if s.expr(rhs) is .Var { .. } { return (s.extend_cse_subst(env, v, rhs), new) }
+    if done { return (env, new) }
+    let me = s.var_to_core_expr(new)
+    (z.extend(mut s, env, rhs, me), s.zap_id_usage_info(new))
+}
+
+/// `noCSE`
+priv fn Store.is_no_cse(mut s: Store, v: Var) -> bool {
+    if s.is_join_id(v) { return true }
+    if s.id_unfolding(v) is .Core { source, .. } { if source is .StableUser { return true } }
+    !(s.id_activation(v) is .Always) && !(s.id_inline_pragma(v).spec is .None)
+}
+
+// ---- Expressions ----
+
+/// `try_for_cse`: an expression, and whether something stands for it already.
+priv fn Cse.try_expr(mut z: Cse, mut s: Store, env: CseEnv, e: Expr) -> (bool, Expr) {
+    let new = z.expr(mut s, env, e)
+    if s.expr(new) is .Type { .. } { return (false, new) }
+    let (ticks, plain) = s.strip_floatable_ticks(new)
+    let before = z.find(mut s, env.known, plain)
+    if before.id == 0 { (false, new) } else { (true, s.mk_ticks(ticks, before)) }
+}
+
+/// `cseExpr`
+priv fn Cse.expr(mut z: Cse, mut s: Store, env: CseEnv, e: Expr) -> Expr {
+    if z.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return e
+    }
+    z.depth += 1
+    let out = z.node(mut s, env, e)
+    z.depth -= 1
+    out
+}
+
+priv fn Cse.node(mut z: Cse, mut s: Store, env: CseEnv, e: Expr) -> Expr {
+    match s.expr(e) {
+        .Type { ty } => s.add_expr(.Type { ty: s.subst_ty(env.subst, ty) })
+        .Coercion { co } => s.add_expr(.Coercion { co: s.subst_co(env.subst, co) })
+        .Lit { .. } | .Missing => e
+        .Var { v } => s.lookup_id_subst(env.subst, v)
+        .App { fun, arg } => {
+            let f = z.expr(mut s, env, fun)
+            let (_, a) = z.try_expr(mut s, env, arg)
+            s.add_expr(.App { fun: f, arg: a })
+        }
+        .Tick { tick, e: inner } => {
+            let new = z.expr(mut s, env, inner)
+            s.add_expr(.Tick { tick, e: new })
+        }
+        .Cast { e: inner, co } => {
+            let (_, new) = z.try_expr(mut s, env, inner)
+            s.add_expr(.Cast { e: new, co: s.subst_co(env.subst, co) })
+        }
+        .Lam { v, body } => {
+            let (subst, w) = s.subst_bndr(env.subst, v)
+            let new = z.expr(mut s, CseEnv { subst, ..env }, body)
+            s.add_expr(.Lam { v: w, body: new })
+        }
+        .Let { bind, body } => {
+            let (inner, b) = z.bind(mut s, false, env, bind)
+            let new = z.expr(mut s, inner, body)
+            s.add_expr(.Let { bind: b, body: new })
+        }
+        .Case { scrut, binder, ty, alts } => {
+            // `cseCase`
+            let new_ty = s.subst_ty(env.subst, ty)
+            let (done, new) = z.try_expr(mut s, env, scrut)
+            let (subst, second) = s.subst_bndr(env.subst, s.set_id_occ(binder, .Many { tail: 0, always: false }))
+            let (inner, third) = z.extend_with_binding(mut s, CseEnv { subst, ..env }, binder, second, new, done)
+            let target = s.lookup_id_subst(inner.subst, binder)
+            let l = s.alts_of(alts)
+            for i in 0..l.len() {
+                let (subst, vars) = s.subst_bndrs(inner.subst, l[i].vars)
+                let inside = CseEnv { subst, ..inner }
+                if l[i].con is .Data { .. } {
+                    // Inside, the constructor applied to these variables is what was looked at.
+                    let whole = s.mk_alt_expr(l[i].con, vars, s.ty_con_app_args(s.var_type(third)))
+                    inside = z.extend(mut s, inside, whole, target)
+                }
+                let (_, rhs) = z.try_expr(mut s, inside, l[i].rhs)
+                l[i] = Alt { con: l[i].con, vars, rhs }
+            }
+            let all = s.combine_cse_alts(move l)
+            s.add_expr(.Case { scrut: new, binder: third, ty: new_ty, alts: s.add_alts(all) })
+        }
+    }
+}
+
+/// `combineAlts`: alternatives that are like the first one without variables become the default.
+priv fn Store.combine_cse_alts(mut s: Store, move alts: Vec<Alt>) -> Vec<Alt> {
+    let first = alts.len()
+    for i in 0..alts.len() { if alts[i].vars.len == 0 && first == alts.len() { first = i } }
+    if first == alts.len() { return move alts }
+    let out = [Alt { con: .Default, vars: Vars {}, rhs: alts[first].rhs }].to_vec()
+    for i in 0..alts.len() { if i != first && !s.eq_core_expr(alts[first].rhs, alts[i].rhs) { out.push(alts[i]) } }
+    if out.len() == alts.len() { move alts } else { move out }
+}
