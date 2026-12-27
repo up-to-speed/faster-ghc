@@ -227,9 +227,23 @@ done
 # GHC would need a library of the unit whose code a splice runs; its object files are enough for fhc.
 sed -i '' 's/^module Climb/{-# LANGUAGE TemplateHaskell #-}\nmodule Climb/; s/show total,/show total, $(pure (LitE (StringL (show total)))),/; s/^import Ropes (total)/import Language.Haskell.TH (Exp (..), Lit (..)); import Ropes (total)/' climb/src/Climb.hs
 sed -i '' 's/base, ropes, ropes:strands/base, ropes, ropes:strands, template-haskell/' climb/climb.cabal
+printf 'module Ropes.Lone (lone) where\nlone :: Int\nlone = 1\n' >ropes/src/Ropes/Lone.hs
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Lone/; s/^module Ropes (total,/module Ropes (total, other,/' ropes/src/Ropes.hs; printf 'other :: Int\nother = 1\n' >>ropes/src/Ropes.hs
 check "a splice can run code of another package" 0 "!^GHC compiles this project" "$fhc" build all
 one_total() { [ "$("$fhc" run climb | head -2 | sort -u | grep -c .)" = 1 ]; }
 check "and gets its value" 0 "" one_total
+# What a splice can run is looked up when such code changes for the first time.
+sed -i '' 's/^other = 1/other = 2/' ropes/src/Ropes.hs; "$fhc" build all >/dev/null 2>&1; sed -i '' 's/^other = 2/other = 4/' ropes/src/Ropes.hs
+check "a splice isn't run again for another function's code there" 0 "Climb: its splices can't run what has changed" "$fhc" build all -v2
+# All code is loaded that such a function refers to, and the interface names these files.
+for value in lone 3; do
+    sed -i '' "s/^other = .*/other = $value/" ropes/src/Ropes.hs
+    "$fhc" build all >/dev/null 2>&1; keep seen; "$fhc" clean; "$fhc" build all >/dev/null 2>&1; keep anew
+    check "the interface names the files that are loaded for a splice now (other = $value)" 0 "" cmp "$tmp/seen/climb-1-inplace/Climb.dyn_hi" "$tmp/anew/climb-1-inplace/Climb.dyn_hi"
+    check "$([ $value = lone ] && echo with || echo without) the file of the function's module" $([ $value = lone ]; echo $?) "" grep -q "Lone.dyn_o" "$tmp/seen/climb-1-inplace/Climb.dyn_hi"
+done
+sed -i '' 's/; import Ropes.Lone//; s/(total, other,/(total,/; /^other/d' ropes/src/Ropes.hs; rm ropes/src/Ropes/Lone.hs
+"$fhc" build all >/dev/null 2>&1
 sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices of other packages" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total

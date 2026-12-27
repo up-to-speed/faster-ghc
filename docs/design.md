@@ -88,7 +88,8 @@ An object file that stays can differ from a new one in the numbers of local labe
 compiles the module again when one of them changes. Most of that code has nothing to do with the splices. What they can run follows from the object files: fhc starts from the symbols
 that the splices' own object files need, and follows relocations and jumps through the project's (`src/link/pieces.blood`, `src/drive/runnable.blood`). It does so when such a file has
 changed for the first time, and keeps hashes of what it found beside the module's interface. If the changed files have nothing of it, or have the same as before, the splices would
-give the same again, so only the hashes of these files in the interface are new. Splices that do input or output are left out of this.
+give the same again, so only the hashes of these files in the interface are new. Splices that do input or output are left out of this. So are files that refer to code of other
+modules than before: all that they refer to is loaded, too, and the interface names those files.
 
 **If it is code that they can run, the splices run again before the module does.** The exact compiler keeps what they said to the process
 that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
