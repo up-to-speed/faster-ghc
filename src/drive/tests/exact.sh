@@ -227,23 +227,33 @@ done
 # GHC would need a library of the unit whose code a splice runs; its object files are enough for fhc.
 sed -i '' 's/^module Climb/{-# LANGUAGE TemplateHaskell #-}\nmodule Climb/; s/show total,/show total, $(pure (LitE (StringL (show total)))),/; s/^import Ropes (total)/import Language.Haskell.TH (Exp (..), Lit (..)); import Ropes (total)/' climb/src/Climb.hs
 sed -i '' 's/base, ropes, ropes:strands/base, ropes, ropes:strands, template-haskell/' climb/climb.cabal
-printf 'module Ropes.Lone (lone) where\nlone :: Int\nlone = 1\n' >ropes/src/Ropes/Lone.hs
-sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Lone/; s/^module Ropes (total,/module Ropes (total, other,/' ropes/src/Ropes.hs; printf 'other :: Int\nother = 1\n' >>ropes/src/Ropes.hs
 check "a splice can run code of another package" 0 "!^GHC compiles this project" "$fhc" build all
 one_total() { [ "$("$fhc" run climb | head -2 | sort -u | grep -c .)" = 1 ]; }
 check "and gets its value" 0 "" one_total
-# What a splice can run is looked up when such code changes for the first time.
-sed -i '' 's/^other = 1/other = 2/' ropes/src/Ropes.hs; "$fhc" build all >/dev/null 2>&1; sed -i '' 's/^other = 2/other = 4/' ropes/src/Ropes.hs
-check "a splice isn't run again for another function's code there" 0 "Climb: its splices can't run what has changed" "$fhc" build all -v2
-# All code is loaded that such a function refers to, and the interface names these files.
-for value in lone 3; do
-    sed -i '' "s/^other = .*/other = $value/" ropes/src/Ropes.hs
-    "$fhc" build all >/dev/null 2>&1; keep seen; "$fhc" clean; "$fhc" build all >/dev/null 2>&1; keep anew
-    check "the interface names the files that are loaded for a splice now (other = $value)" 0 "" cmp "$tmp/seen/climb-1-inplace/Climb.dyn_hi" "$tmp/anew/climb-1-inplace/Climb.dyn_hi"
-    check "$([ $value = lone ] && echo with || echo without) the file of the function's module" $([ $value = lone ]; echo $?) "" grep -q "Lone.dyn_o" "$tmp/seen/climb-1-inplace/Climb.dyn_hi"
-done
-sed -i '' 's/; import Ropes.Lone//; s/(total, other,/(total,/; /^other/d' ropes/src/Ropes.hs; rm ropes/src/Ropes/Lone.hs
+
+# All code is loaded that an object file refers to, whether the splice can run it or not, and the interface names these files.
+printf 'module Ropes.Lone (lone) where\nlone :: Int\nlone = 1\n' >ropes/src/Ropes/Lone.hs
+printf 'module Ropes.Plain (plain, other) where\nimport Ropes.Lone\nplain, other :: Int\nplain = 5\nother = 1\n' >ropes/src/Ropes/Plain.hs
+mkdir climb/src/Climb
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Climb.Count (count) where\nimport Language.Haskell.TH.Syntax (lift)\nimport Ropes.Plain (plain)\ncount :: Int\ncount = $(lift plain)\n' >climb/src/Climb/Count.hs
+sed -i '' 's/^import Ropes.Strand$/import Ropes.Strand; import Climb.Count ()/' climb/src/Climb.hs
+sed -i '' 's/^  exposed-modules:    Ropes$/  exposed-modules:    Ropes Ropes.Plain/' ropes/ropes.cabal
+other() { sed -i '' "s/^other = .*/other = $1/" ropes/src/Ropes/Plain.hs; "$fhc" build all -v2; }
+# What a splice can run is looked up when such code changes for the first time, here by the changes to 2 and to `lone + 0`.
 "$fhc" build all >/dev/null 2>&1
+other 2 >"$tmp/out" 2>&1
+check "the splices of another package run again if nobody knows what they can run" 0 "Climb.Count: splices give the same again" cat "$tmp/out"
+check "they don't for another function's code in the same file" 0 "Climb.Count: its splices can't run what has changed" other 4
+for value in lone 3; do
+    other $value >"$tmp/out" 2>&1; keep seen; "$fhc" clean; "$fhc" build all >/dev/null 2>&1; keep anew
+    check "they do if it refers to other files now (other = $value)" 0 "The splices of Climb.Count run again: .*Plain.dyn_o refers to code of other modules now" cat "$tmp/out"
+    check "and the interface names the right ones" 0 "" cmp "$tmp/seen/climb-1-inplace/Climb/Count.dyn_hi" "$tmp/anew/climb-1-inplace/Climb/Count.dyn_hi"
+    check "$([ $value = lone ] && echo with || echo without) the file of the function's module" $([ $value = lone ]; echo $?) "" grep -q "Lone.dyn_o" "$tmp/seen/climb-1-inplace/Climb/Count.dyn_hi"
+    other "$value + 0" >/dev/null 2>&1
+done
+sed -i '' 's/; import Climb.Count ()//' climb/src/Climb.hs; sed -i '' 's/ Ropes.Plain$//' ropes/ropes.cabal; rm -r climb/src/Climb ropes/src/Ropes/Lone.hs ropes/src/Ropes/Plain.hs
+"$fhc" build all >/dev/null 2>&1
+
 sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices of other packages" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total
