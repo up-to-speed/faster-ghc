@@ -1,8 +1,9 @@
 # What the compiler tells the user
 
-A module with warnings or with type errors doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus
-of Hackage packages, those that `-Werror` makes errors, and what is wrong with types: a wrong argument, a missing instance, a misspelt variable. Other errors still go to GHC, which
-compiles the module again and words them ("Errors", below). So does every message that nobody has ported yet: nothing wrong is ever compiled silently.
+A module with warnings or errors doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus of Hackage
+packages, those that `-Werror` makes errors, and the errors that people run into most: names that aren't in scope, types that don't match, missing instances, missing modules, syntax
+errors. "Errors", below, lists the kinds, and those that still go to GHC, which compiles the module again and words them. So does every message that nobody has ported yet: nothing
+wrong is ever compiled silently.
 
     let made = finish_module(mut m)?                 // fails with `NotCompiled { messages, .. }` if the module is refused: `messages` is all that GHC says about it, or
                                                      // empty if GHC has to say it
@@ -102,6 +103,10 @@ Two rules keep a list of errors complete:
 
 **With `-Werror`** GHC's type checker and desugarer see no difference: they go on, and all messages come at the end of the desugarer, warnings and errors together by place. Only
 in the first three groups above a fatal warning ends the run after its own group.
+
+**Options that change how a message looks,** such as `-ferror-spans` or `LinearTypes`, count from different places. `ghc -c` prints the messages of a refused module as its command
+line says, whatever the file's pragmas say. `ghc --make`, and so cabal, follows the pragmas as well, and fhc's driver does the same (`ModuleSource.make`). The warnings of a module
+that is accepted always follow the pragmas.
 
 **Instances that a message counts** ("...plus 35 instances involving out-of-scope types") are those of the interface files that were open when the constraint was reported. With
 `ghc --make` that depends on the modules compiled before in the same process; fhc gives the numbers of `ghc -c`.
