@@ -27,12 +27,27 @@ const BRANCH: u32 = 0x1_0000
 /// `ManyOccs` without tail calls.
 const MANY: u32 = 1
 
+/// The link of what `UseMaps.top` holds
+const AT_TOP: u32 = INDEX
+
 /// The nodes of all `Uses`: a binary trie over the bits of the uniques, as in `Maps`.
 struct UseMaps {
-    forks: Vec<UseFork>
-    leaves: Vec<UseLeaf>
+    forks: Vec<UseFork> = []
+    leaves: Vec<UseLeaf> = []
     /// Whether a number was too large for its bits.
-    overflow: bool
+    overflow: bool = false
+    top: TopUses = TopUses {}
+}
+
+/// The uses in all bindings after the one at work, at the top level: a hash table that changes in place. A trie would get a new path for each use in each binding,
+/// and nobody asks for an earlier state.
+struct TopUses {
+    /// The keys, at the first free place from their hash on, and their values. 0 is no key and no value; a key stays when its value goes.
+    keys: Vec<u64> = []
+    values: Vec<u32> = []
+    /// How many keys there are, and how many of them have a value
+    taken: u64 = 0
+    count: u64 = 0
 }
 
 @derive(Copy)
@@ -42,12 +57,77 @@ struct UseFork { key: u64, left: u32, right: u32 }
 struct UseLeaf { key: u64, value: u32 }
 
 fn UseMaps.new() -> UseMaps {
-    let m = UseMaps { forks: [], leaves: [], overflow: false }
+    let m = UseMaps {}
     m.forks.push(UseFork { key: 0, left: 0, right: 0 })
     m
 }
 
 fn Uses.is_empty(x: Uses) -> bool { x.link == 0 }
+
+// ---- The top level ----
+
+/// Begins the table for a program with so many binders at the top, with these uses in it. From then on `both` and `drop` change the table, if they get what this returns.
+fn UseMaps.begin_top(mut m: UseMaps, binders: u64, first: Uses) -> Uses {
+    let size = 64u64
+    while size < binders * 2 { size *= 2 }
+    m.top = TopUses { keys: std.Vec.filled(size, 0u64), values: std.Vec.filled(size, 0u32), taken: 0, count: 0 }
+    if first.link != 0 { m.add_to_top(first.link) }
+    Uses { link: AT_TOP }
+}
+
+/// Whether nothing is used any more at the top level
+fn UseMaps.is_top_empty(m: UseMaps) -> bool { m.top.count == 0 }
+
+/// Where a key is, or where it belongs
+priv fn TopUses.place(t: TopUses, key: u64) -> u64 {
+    let last = t.keys.len() - 1
+    let at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) & last
+    while t.keys[at] != 0 && t.keys[at] != key { at = (at + 1) & last }
+    at
+}
+
+priv fn TopUses.grow(mut t: TopUses) {
+    let keys = std.mem.take(mut t.keys)
+    let values = std.mem.take(mut t.values)
+    t.keys = std.Vec.filled(keys.len() * 2, 0u64)
+    t.values = std.Vec.filled(keys.len() * 2, 0u32)
+    for i in 0..keys.len() { if keys[i] != 0 {
+        let at = t.place(keys[i])
+        t.keys[at] = keys[i]
+        t.values[at] = values[i]
+    } }
+}
+
+/// `andUDs`, for all uses below a link
+priv fn UseMaps.add_to_top(mut m: UseMaps, link: u32) {
+    if link & IS_LEAF == 0 {
+        let f = m.fork(link)
+        m.add_to_top(f.left | (link & WEAKER))
+        m.add_to_top(f.right | (link & WEAKER))
+        return
+    }
+    let l = m.leaf(link)
+    let value = weaken(l.value, link)
+    let at = m.top.place(l.key)
+    if m.top.keys[at] == 0 {
+        if m.top.taken * 2 >= m.top.keys.len() {
+            m.top.grow()
+            at = m.top.place(l.key)
+        }
+        m.top.keys[at] = l.key
+        m.top.taken += 1
+    }
+    let old = m.top.values[at]
+    if old == 0 { m.top.count += 1 } else { value = m.combine(old, value, .Both) }
+    m.top.values[at] = value
+}
+
+priv fn TopUses.drop(mut t: TopUses, key: u64) {
+    let at = t.place(key)
+    if t.values[at] == 0 { return }
+    t.values[at] = 0
+    t.count -= 1
+}
 
 // ---- Weakening ----
 
@@ -93,6 +173,7 @@ fn UseMaps.occ(m: UseMaps, x: Uses, key: u64) -> Occ {
 fn UseMaps.look(m: UseMaps, x: Uses, key: u64) -> u32 {
     let link = x.link
     if link == 0 { return 0 }
+    if link == AT_TOP { return m.top.values[m.top.place(key)] }
     let weaker = link & WEAKER
     while link & IS_LEAF == 0 {
         let f = m.fork(link)
@@ -107,6 +188,7 @@ fn UseMaps.look(m: UseMaps, x: Uses, key: u64) -> u32 {
 fn UseMaps.has(m: UseMaps, x: Uses, key: u64) -> bool {
     let link = x.link
     if link == 0 { return false }
+    if link == AT_TOP { return m.top.values[m.top.place(key)] != 0 }
     while link & IS_LEAF == 0 {
         let f = m.fork(link)
         link = if key & low_bit(f.key) != 0 { f.right } else { f.left }
@@ -118,12 +200,24 @@ fn UseMaps.has(m: UseMaps, x: Uses, key: u64) -> bool {
 fn UseMaps.put(mut m: UseMaps, x: Uses, key: u64, value: u32) -> Uses { Uses { link: m.add(x.link, key, value, .Put) } }
 
 /// `delDetails`
-fn UseMaps.drop(mut m: UseMaps, x: Uses, key: u64) -> Uses { Uses { link: m.delete(x.link, key) } }
+fn UseMaps.drop(mut m: UseMaps, x: Uses, key: u64) -> Uses {
+    if x.link == AT_TOP {
+        m.top.drop(key)
+        return x
+    }
+    Uses { link: m.delete(x.link, key) }
+}
 
 // ---- All of them ----
 
-/// `andUDs`: both happen.
-fn UseMaps.both(mut m: UseMaps, a: Uses, b: Uses) -> Uses { Uses { link: m.merge(a.link, b.link, .Both) } }
+/// `andUDs`: both happen. The uses at the top level can only be the first ones.
+fn UseMaps.both(mut m: UseMaps, a: Uses, b: Uses) -> Uses {
+    if a.link == AT_TOP {
+        if b.link != 0 { m.add_to_top(b.link) }
+        return a
+    }
+    Uses { link: m.merge(a.link, b.link, .Both) }
+}
 
 /// `orUDs`: one of them happens.
 fn UseMaps.either(mut m: UseMaps, a: Uses, b: Uses) -> Uses { Uses { link: m.merge(a.link, b.link, .Either) } }
@@ -164,12 +258,17 @@ struct UseMark { forks: u64, leaves: u64 }
 
 fn UseMaps.mark(m: UseMaps) -> UseMark { UseMark { forks: m.forks.len(), leaves: m.leaves.len() } }
 
-/// Forgets all nodes made since `mark` except those of `x`, which move.
+/// Forgets all nodes made since `mark`.
+fn UseMaps.forget(mut m: UseMaps, mark: UseMark) {
+    m.forks.truncate(mark.forks)
+    m.leaves.truncate(mark.leaves)
+}
+
+/// The same except for those of `x`, which move.
 fn UseMaps.keep_only(mut m: UseMaps, mark: UseMark, x: Uses) -> Uses {
     let list: Vec<UseLeaf> = []
     m.entries(x, mut list)
-    m.forks.truncate(mark.forks)
-    m.leaves.truncate(mark.leaves)
+    m.forget(mark)
     let out = Uses {}
     for l in list { out = m.put(out, l.key, l.value) }
     out
