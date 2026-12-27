@@ -3,8 +3,10 @@
 Compared are the libraries and search paths, the symbols and exports, the contents of every section between one
 symbol and the next, and what each address in code and data stands for. Not compared are the tables for unwinding
 the stack of C code, which the linker in src/link leaves out, and the list of functions to run first, which it
-writes in another form."""
-import array, bisect, struct, sys
+writes in another form. Names that GHC makes up from numbers may be missing in the second program."""
+import array, bisect, collections, re, struct, sys
+
+NUMBERED = re.compile(r'_L[a-z][0-9A-Za-z]*_(info|closure|srt|btm)( |$)')
 
 
 class Program:
@@ -55,14 +57,15 @@ class Program:
 
     def read_symbols(self):
         at, count, names, _ = self.symtab
-        self.symbols, self.imports, order = {}, {}, []
+        self.symbols, self.imports, order, seen = {}, {}, [], collections.Counter()
         for i in range(count):
             name, kind, section, more, value = struct.unpack_from('<IBBHQ', self.b, at + 16 * i)
             name = self.text(names + name)
             order.append(name)
             if kind & 0xe == 0xe:
                 assert name not in self.symbols or kind & 1 == 0, name
-                self.symbols[name if name not in self.symbols else f'{name} {i}'] = (kind, section, value)
+                self.symbols[f'{name} {seen[name]}' if seen[name] else name] = (kind, section, value)
+                seen[name] += 1
             else:
                 assert kind == 1 and section == 0, (name, kind, section)
                 self.imports[name] = self.libraries[(more >> 8) - 1][0]
@@ -274,7 +277,7 @@ def compare(a, b):
     check('search paths', a.paths, b.paths)
     check('start', a.tell(a.main + a.base), b.tell(b.main + b.base))
     check_all('imports', a.imports.items(), b.imports.items())
-    check_all('symbols', a.symbols.keys(), b.symbols.keys())
+    check_all('symbols', [n for n in a.symbols if not NUMBERED.match(n)], b.symbols.keys())
     check_all('exports', a.exports.keys(), b.exports.keys())
     for n, (kind, section, value) in a.symbols.items():
         if n in b.symbols:
