@@ -148,6 +148,8 @@ struct Shop {
     compiler: Compiler
     /// By lane, a permit when it can go on (`Works.waiting`).
     wake: Vec<std.sync.Semaphore>
+    /// Where the exact compiler's processes see how many processors nobody uses (`share_free`).
+    free: std.SharedRwHandle
     ghc: GhcAlone
     /// Open when the project's C code is compiled, as far as it can be.
     c_code: std.sync.Latch
@@ -211,6 +213,8 @@ struct Works {
     /// Modules that are not up to date yet, and those of them that are being compiled or wait for a lane.
     left: u64
     busy: u64
+    /// The lanes that still compile C code
+    c_lanes: u64
     /// The nodes that somebody compiled or is compiling.
     begun: Vec<u64>
     /// How many modules were found among the shared ones, and how many are new there.
@@ -316,9 +320,11 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     c.env = .Some(job.environment())
     let c_lanes = std.num.min(job.foreign.len(), C_LANES)
     let headers = if maker == .Own { [] } else { job.headers() }
+    let free = if maker == .Exact { share_free(dir) } else { std.SharedReadWriteMap.empty() }
+    defer { let _ = (try free.close()).ok() }
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
-        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], free: free.handle(), headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
         ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), shared_code: SharedCode.of(job), job: job.clone()
     }
     let all = shop.survey(move notes)
@@ -326,7 +332,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     shop.forget_gone(mut all)
     let left_out = shop.leave_out()
     let done = Vec.filled(all.len(), false)
-    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), changes: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), changes: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, c_lanes, begun: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -605,10 +611,17 @@ fn Works.advance(mut w: Works, s: Shop, queues: Queues) needs { std.sys.Fs } {
     }
     for node in std.mem.take(mut w.late) { w.give_to_ghc(s, node, queues) }
     w.wake(s)
+    w.count_free(s)
     if w.busy == 0 || w.why != "" {
         queues.ours.close()
         queues.ghc.close()
     }
+}
+
+/// Tells the compilers how many processors nobody uses.
+fn Works.count_free(w: Works, s: Shop) {
+    let used = w.busy - std.num.min(w.waiting.len(), w.busy) + w.c_lanes
+    set_free(s.free, s.job.jobs - std.num.min(used, s.job.jobs))
 }
 
 /// Looks again at the modules of which it wasn't clear whether they are up to date. Says whether it is of some now.
@@ -833,6 +846,7 @@ fn Shop.ask(
     let missing = [ b.task.imports[i].number for i in 0..code.len() if s.runs[node] && code[i] == "" ]
     if !missing.is_empty() { let _ = s.wait_for(node, missing, lane, mut code, works) }
     b.task.add(code)
+    b.task.alone = true
     let alone = s.compiler.with_memory(s.ghc.memory)
     s.ghc.room.with_permit(s.ghc.lanes, { =>
         let own: Option<std.sys.IoChild> = .None
@@ -874,7 +888,11 @@ fn Task.add(mut t: Task, code: Vec<str>) {
 /// Waits until the code of some modules is there that a node reaches, or it is clear that it never will be. `code` has what is known of that node (`Works.code`), and
 /// gets the rest that has come. That is also the result.
 fn Shop.wait_for(s: Shop, node: u64, wanted: Vec<u32>, lane: u64, mut code: Vec<str>, works: std.sync.Mutex<Works>) -> Vec<Reached> {
-    let waits: bool = works.with({ w => w.wait(lane, wanted) })
+    let waits: bool = works.with({ w =>
+        let waits = w.wait(lane, wanted)
+        w.count_free(s)
+        waits
+    })
     if waits { s.wake[lane].acquire(1) }
     let now: Vec<str> = works.with({ w =>
         if !w.stopped.contains(node) { for number in wanted { if !w.done[number.to_u64() - 1] {
@@ -897,6 +915,10 @@ fn Shop.lane_of_c(s: Shop, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std
         if !r.follow(s.shared_code, s.job.report) { let _: () = works.with({ w => w.broken.push(r.from[0].clone()) }) }
     }
     s.c_code.count_down()
+    let _: () = works.with({ w =>
+        w.c_lanes -= 1
+        w.count_free(s)
+    })
 }
 
 fn Works.next_foreign(mut w: Works) -> u64 {
