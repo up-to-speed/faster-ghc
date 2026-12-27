@@ -63,6 +63,7 @@ def main():
     numbers('`defaultFlags`, on macOS for arm64', 'DEFAULT_FLAGS', sorted(set(default)))
     numbers('`optLevelFlags` that `-O0` turns off', 'OFF_AT_ZERO', sorted(f for l, f in levels if 0 not in l))
     numbers('`optLevelFlags` that `-O0` turns on', 'ON_AT_ZERO', sorted(zero))
+    numbers('`optLevelFlags` that only `-O2` turns on', 'ON_AT_TWO', sorted(f for l, f in levels if l == {2}))
     numbers('`optimisationFlags`', 'OPTIMISATION_FLAGS', sorted(group(flags, 'optimisationFlags')))
     numbers('`codeGenFlags`', 'CODE_GEN_FLAGS', sorted(group(flags, 'codeGenFlags')))
 

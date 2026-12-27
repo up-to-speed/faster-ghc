@@ -1,11 +1,12 @@
 """Compiles all modules of packages with GHC and with our `ghc`, one process for each module, and compares the files.
 
-    packages.py [-j N] [--shown N] [--whole TOOL] PLACE ORDER.json.. [-- OPTION..]
+    packages.py [-j N] [--shown N] [--whole TOOL] [--twice] PLACE ORDER.json.. [-- OPTION..]
 
 An ORDER is what tools/whole.py writes for a package. The OPTIONs, such as `-haddock`, go to both compilers. PLACE keeps
 GHC's files, which take the most time: PLACE/NAME/o. Modules that our program leaves to GHC are counted with its reason.
-Those that it leaves because of splices are compiled by TOOL (src/exact/compile/whole), which can run them. $GHC and
-$OURS name the compilers.
+Those that it leaves because of splices are compiled by TOOL (src/exact/compile/whole), which can run them. With --twice
+each module that is the same is compiled again, as if only its object were gone: the compilers then look at what the
+interface from the first time says about others. $GHC and $OURS name the compilers.
 """
 import collections
 import concurrent.futures
@@ -25,8 +26,10 @@ class Package:
         self.name = os.path.basename(order)[: -len(".json")]
         self.folder = os.path.join(place, self.name)
         self.files = self.folder + "/o"
-        # Relative paths count from there.
+        # Relative paths count from there, if there are any.
         self.start = os.path.dirname(self.order["place"])
+        if not os.path.isdir(self.start):
+            self.start = self.folder
         given = list(self.order["options"])
         while "-outputdir" in given:
             at = given.index("-outputdir")
@@ -45,12 +48,48 @@ class Package:
 
 
 def run(words, folder, **more):
-    done = subprocess.run(words, cwd=folder, env=dict(os.environ, **more), capture_output=True, text=True, errors="replace")
+    done = subprocess.run(words, cwd=folder, env=dict(os.environ, FHC_GHC=os.environ["GHC"], **more), capture_output=True, text=True, errors="replace")
     return done.returncode, (done.stdout + done.stderr).strip()
 
 
-def compare(package, module):
-    """One module with both compilers: a word for the result, and what to say about it."""
+def compile_again(package, module, words, changed):
+    """The same module without its object, beside its interface: a word for the result, and what to say about it."""
+    boot = "-boot" if module["boot"] else ""
+    stem = package.stem(module)
+    places = {}
+    for name in ("GHC", "OURS"):
+        place = places[name] = os.path.join(package.folder, "again", name, module["name"] + boot)
+        if name == "GHC" and os.path.exists(place + "/x.o" + boot):
+            continue
+        shutil.rmtree(place, ignore_errors=True)
+        os.makedirs(place)
+        for kind in (".hi" + boot, ".hi-boot"):
+            if os.path.exists(stem + kind):
+                shutil.copy(stem + kind, place + "/x" + kind)
+        status, said = run(
+            [os.environ[name]] + words + ["-o", place + "/x.o" + boot, "-ohi", place + "/x.hi" + boot],
+            package.start, FHC_GHC_WHY="1", FHC_GHC_ONLY="1",
+        )
+        if status:
+            return "GHC fails again" if name == "GHC" else "left to GHC the second time", said[-600:]
+    different = []
+    for kind in (".hi", ".o"):
+        with open(places["GHC"] + "/x" + kind + boot, "rb") as file:
+            new = file.read()
+        with open(places["OURS"] + "/x" + kind + boot, "rb") as file:
+            if file.read() != new:
+                different.append(kind)
+        with open(stem + kind + boot, "rb") as file:
+            if file.read() != new:
+                changed[kind] += 1
+    if different:
+        return "different the second time", " ".join(different)
+    shutil.rmtree(places["OURS"])
+    return "the same", ""
+
+
+def compare(package, module, changed):
+    """One module with both compilers: a word for the result, and what to say about it. `changed` counts how often GHC's own files differ the second time."""
     boot = "-boot" if module["boot"] else ""
     stem = package.stem(module)
     words = ["-c", "-O0"] + package.options + ["-v0", module["source"]]
@@ -77,6 +116,9 @@ def compare(package, module):
     if different:
         return "different", " ".join(different) + ("\n" + said if said else "")
     shutil.rmtree(out)
+    if changed is not None:
+        result, more = compile_again(package, module, words, changed)
+        return result, more or said
     return "the same", said
 
 
@@ -85,8 +127,12 @@ def main(words):
     if "--" in words:
         at = words.index("--")
         words, options = words[:at], words[at + 1 :]
-    jobs, shown, whole = 4, 20, ""
+    jobs, shown, whole, theirs = 4, 20, "", None
     while words and words[0].startswith("-"):
+        if words[0] == "--twice":
+            theirs = collections.Counter()
+            words = words[1:]
+            continue
         if words[0] == "-j":
             jobs = int(words[1])
         elif words[0] == "--shown":
@@ -108,7 +154,7 @@ def main(words):
         while left or running:
             for node in [node for node, needs in left.items() if not needs]:
                 package = packages[node[0]]
-                running[pool.submit(compare, package, package.order["modules"][node[1]])] = node
+                running[pool.submit(compare, package, package.order["modules"][node[1]], theirs)] = node
                 del left[node]
             if not running:
                 break
@@ -137,6 +183,8 @@ def main(words):
         print("%s, with splices: %s" % (package.name, said))
         counts["with splices, different"] += status != 0
     print(", ".join("%d %s" % (n, what) for what, n in counts.most_common() if n))
+    if theirs is not None:
+        print("GHC's own files that differ the second time: %d interfaces, %d objects" % (theirs[".hi"], theirs[".o"]))
     return 0 if set(what for what, n in counts.items() if n) <= {"the same", "with splices"} else 1
 
 

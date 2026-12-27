@@ -7,7 +7,7 @@ CASES is a directory with one directory for each case: `project/`, the files to 
 After every step the output, the exit status and the files are compared. What the original did is in `answers.json`;
 --again records it anew. The environment has only HOME, CASE, the names in STEPS_PLACES and STEPS_ENV (NAME=VALUE ..) and PATH, where
 the directories in STEPS_PATH come before the system's. STEPS_READER=FILE.py names a module that turns files into a text to compare: `text(data)` for those
-called as in its set NAMES.
+called as in its set NAMES, or `loose(data)` in cases whose session begins with a line that ends in `(loose)`.
 Both programs run in the same place, out/.steps/NAME/CASE; what the original left is in CASE.original after --again.
 """
 import concurrent.futures, difflib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys
@@ -28,7 +28,7 @@ def tidy(data):
     data = re.sub(rb"(hsc2hscall)\d+-", rb"\1PID-", data)
     return re.sub(rb"\b20[2-9]\d-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", b"TIME", data)
 
-def files(top):
+def files(top, loose=False):
     out = {}
     for d, dirs, names in os.walk(top):
         dirs.sort()
@@ -40,7 +40,7 @@ def files(top):
             elif not os.access(p, os.R_OK): out[r] = "unreadable"
             else:
                 data = open(p, "rb").read()
-                if reader and f in reader.NAMES: data = reader.text(data)
+                if reader and f in reader.NAMES: data = (reader.loose if loose else reader.text)(data)
                 # Object files and programs have times and places in them.
                 kind = "program" if data[:4] in (b"\xcf\xfa\xed\xfe", b"\x7fELF") else hashlib.sha256(plain(data, os.path.dirname(top))).hexdigest()[:16]
                 out[r] = kind + (" x" if os.access(p, os.X_OK) else "")
@@ -58,11 +58,12 @@ def play(source, top, name, program):
     os.symlink(program, top + "/bin/" + name)
     env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **dict(PLACES), **ENV}
     steps, before = [], {}
-    for line in open(source + "/session"):
+    lines = open(source + "/session").read().split("\n")
+    for line in lines:
         line = line.strip()
         if not line or line.startswith("#"): continue
         r = subprocess.run(["/bin/sh", "-c", line], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True)
-        now = files(top + "/p")
+        now = files(top + "/p", lines[0].endswith("(loose)"))
         out, err = (plain(b, top).decode(errors="backslashreplace") for b in (r.stdout, r.stderr))
         steps.append({"line": line, "out": out, "err": err, "code": r.returncode, "files": {**{f: h for f, h in now.items() if before.get(f) != h}, **{f: None for f in before if f not in now}}})
         before = now

@@ -1,0 +1,247 @@
+// `--make`: compiles all modules that the command line reaches, as far as that is needed, and links a program or a library.
+//
+// Ported from GHC.Driver.Make (`depanal`, `load'`, `createBuildPlan`, `enableCodeGenWhen`), GHC.Unit.Module.Graph (`showModMsg`), GHC (`guessTarget`) and
+// GHC.Driver.Pipeline (`link'`) of GHC 9.8.4. The modules are compiled in `lanes.blood`.
+namespace fhc.ghc
+
+/// `looksLikeModuleName`
+fn is_module_name(x: str) -> bool {
+    for part in x.split(".") {
+        let b = std.bytes.of_str(part)
+        if b.is_empty() || b[0] < 'A' || b[0] > 'Z' { return false }
+        for c in b { if !(fhc.cabal.is_alnum(c.to_u32()) || c == '_' || c == '\'') { return false } }
+    }
+    x != ""
+}
+
+/// `guessTarget`: the source file that a word of the command line means, or the module's name
+fn target_of(word: str) -> str needs { std.sys.Fs } fails { NotOurs } {
+    if source_kind(word) is .Haskell | .Boot { return word.clone() }
+    for end in ["hs", "lhs"] { if fhc.cabal.is_file("$word.$end") { return "$word.$end" } }
+    if !is_module_name(word) { fail NotOurs { why: "$word is neither a file nor a module" } }
+    word.clone()
+}
+
+/// What `--make` works on. The nodes of the graph are its steps; the one after the last node is the program to link.
+struct Making {
+    f: Flags,
+    graph: ModuleGraph,
+    /// By node: its own `hs-boot` file and what it imports (`ModuleGraph.depends`)
+    needs_of: Vec<Vec<u64>>,
+    /// The steps in the order in which GHC takes and numbers them
+    plan: Vec<u64>,
+}
+
+/// `doMake` for modules. `words` are those of the command line, for the modules that only the real GHC can compile.
+fn make(roots: Vec<str>, f: Flags, words: CommandWords, real: Original, s: Settings, units: UnitState) -> u8 needs { Machine } fails { NotOurs } {
+    let targets: Vec<str> = []
+    for x in roots {
+        if source_kind(x) is .Boot { fail NotOurs { why: "--make for an hs-boot file" } }
+        targets.push(target_of(x)?)
+    }
+    let m = Making.of(targets, f, real, units)?
+    let outcomes = m.compile_all(words, real, s, units)?
+    for o in outcomes { if o.became == .Wrong { return 1 } }
+    if m.plan.len() > m.graph.nodes.len() { m.link_all(s, units)? }
+    0
+}
+
+/// Finds all modules, and the order in which GHC compiles them.
+priv fn Making.of(targets: Vec<str>, given: Flags, real: Original, units: UnitState) -> Making needs { Machine } fails { NotOurs } {
+    let f = given.clone()
+    let all = fhc.exact.flags.Flags.new()
+    all.add(f.session)
+    if all.lacks() is .Some(why) { fail NotOurs { why } }
+    if f.lists_modules { fail NotOurs { why: "-hidden-module or -reexported-module with --make" } }
+    if !(f.dyn_out is .None && f.dyn_iface_out is .None) || f.link is .Archive | .Merged { fail NotOurs { why: "this way of linking" } }
+    let g = ModuleGraph.read(targets, f, Reading.of(f, units)?, [])?
+    g.check_imports(f, units)?
+    // `linkNodes`
+    let main = g.place(f.main_module, false)
+    let linked = f.link != .Nothing && (!(main is .None) || f.no_main || f.link == .Dynamic)
+    if f.link == .Program && !linked && !(f.out is .None) { fail NotOurs { why: "-o for a program without a main module" } }
+    // `guessOutputFile`
+    if main is .Some(i) && f.out is .None { f.out = .Some(fhc.cabal.without_extension(g.nodes[i].path)) }
+    if all.warnings.has(fhc.exact.flags.WARN_MISSING_HOME_MODULES) && g.has_unlisted(targets) { fail NotOurs { why: "a warning about modules that aren't listed" } }
+    if all.warnings.has(fhc.exact.flags.WARN_UNUSED_PACKAGES) { fail NotOurs { why: "warnings about packages that aren't needed" } }
+    let needs_of = [ g.depends(n, f) for n in g.nodes ]
+    g.prepare_for_splices(needs_of, f, real)?
+    let plan = g.plan(needs_of, linked, all.warnings.has(fhc.exact.flags.WARN_UNUSED_IMPORTS))?
+    Making { f: move f, graph: move g, needs_of: move needs_of, plan: move plan }
+}
+
+/// Makes sure that each import can be found, because GHC doesn't compile anything otherwise.
+priv fn ModuleGraph.check_imports(g: ModuleGraph, f: Flags, units: UnitState) fails { NotOurs } {
+    let seen: Set<str> = Set.new()
+    for n in g.nodes {
+        for (list, boot) in [(n.source_imports.clone(), true), (n.imports.clone(), false)] {
+            for (name, package) in list {
+                if f.is_own_import(package) && g.place(name, boot) is .Some(_) || !seen.insert("$name $package") { continue }
+                if units.find_module(name, package) is .None { fail NotOurs { why: "the module $name isn't there, or several times" } }
+            }
+        }
+    }
+    return ()
+}
+
+/// Whether the command line reaches modules that it doesn't name: `warnMissingHomeModules`
+priv fn ModuleGraph.has_unlisted(g: ModuleGraph, targets: Vec<str>) -> bool {
+    let named: Set<str> = Set.new()
+    for t in targets { named.insert(if source_kind(t) is .Haskell { fhc.cabal.without_extension(t) } else { t.clone() }) }
+    for n in g.nodes { if !named.contains(n.name) && !named.contains(fhc.cabal.without_extension(n.path)) { return true } }
+    false
+}
+
+/// `enableCodeGenWhen`: code that splices may run is made for dynamic libraries, too, because a GHC that uses such libraries itself loads it like one.
+priv fn ModuleGraph.prepare_for_splices(mut g: ModuleGraph, needs_of: Vec<Vec<u64>>, f: Flags, real: Original) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { NotOurs } {
+    let left: Vec<u64> = []
+    for i in 0..g.nodes.len() { if !g.nodes[i].boot && g.nodes[i].may_have_splices() { left.append_cloned(needs_of[i]) } }
+    if left.is_empty() || f.dynamic || f.dynamic_too || f.is_on("external-interpreter", false) { return () }
+    if f.is_on("prefer-byte-code", false) || f.is_on("byte-code-and-object-code", false) { fail NotOurs { why: "splices that run byte code" } }
+    let facts = fhc.ghc_pkg.read_pairs(std.bytes.of_str(real.answer(["--info"])?)) ?? []
+    if !facts.any({ x => x.0 == "GHC Dynamic" && x.1 == "YES" }) { return () }
+    let seen = Vec.filled(g.nodes.len(), false)
+    while left.try_pop() is .Some(i) {
+        if seen[i] { continue }
+        seen[i] = true
+        if !g.nodes[i].boot { g.nodes[i].dynamic_too = true }
+        left.append_cloned(needs_of[i])
+    }
+    return ()
+}
+
+/// Modules that need each other, or a single one: `SCC`
+priv struct Together { nodes: Vec<u64>, cyclic: bool }
+
+/// `topSortModules` for the nodes in `list`, which GHC numbers in this order. Without `hs-boot` files the edges to them go to the modules themselves, and each module
+/// also needs what its `hs-boot` file does.
+priv fn ModuleGraph.sorted(g: ModuleGraph, list: Vec<u64>, needs_of: Vec<Vec<u64>>, without_boots: bool) -> Vec<Together> {
+    let n = g.nodes.len()
+    let numbers: Map<u64, u32> = Map.new()
+    let nodes: Vec<u64> = []
+    for i in list {
+        if without_boots && i < n && g.nodes[i].boot { continue }
+        numbers.insert(i, nodes.len().to_u32())
+        nodes.push(i)
+    }
+    let d = fhc.exact.Digraph.new()
+    for i in nodes {
+        d.vertex()
+        let to: Vec<u64> = []
+        if i == n { for k in 0..n { to.push(k) } } else {
+            if without_boots && g.place(g.nodes[i].name, true) is .Some(boot) { to.append_cloned(needs_of[boot]) }
+            to.append_cloned(needs_of[i])
+        }
+        for k in to {
+            let there = if without_boots && g.nodes[k].boot { g.place(g.nodes[k].name, false) ?? k } else { k }
+            if numbers.get_cloned(there) is .Some(v) { d.edge(v) }
+        }
+    }
+    d.components()
+    let out: Vec<Together> = []
+    for p in d.parts {
+        let members: Vec<u64> = []
+        for k in p.from..p.from + p.len { members.push(nodes[d.members[k.to_u64()].to_u64()]) }
+        out.push(Together { nodes: move members, cyclic: d.is_cyclic(p) })
+    }
+    out
+}
+
+/// `createBuildPlan`: the nodes in the order in which GHC compiles them, and last the program if there is one to link. `tell_sources` is for `-Wunused-imports`.
+priv fn ModuleGraph.plan(g: ModuleGraph, needs_of: Vec<Vec<u64>>, linked: bool, tell_sources: bool) -> Vec<u64> fails { NotOurs } {
+    let n = g.nodes.len()
+    // `topSortModuleGraph` numbers the nodes from the last to the first.
+    let all: Vec<u64> = if linked { [n] } else { [] }
+    for k in 0..n { all.push(n - 1 - k) }
+    let out: Vec<u64> = []
+    if !g.nodes.any({ x => x.boot }) {
+        g.append_sorted(all, needs_of, mut out)?
+        return out
+    }
+    // Nodes that are in no cycle, the last one last. They wait here for the next cycle.
+    let calm: Vec<u64> = []
+    for t in g.sorted(all, needs_of, true) {
+        if tell_sources && g.has_vain_source(t) { fail NotOurs { why: "the warning about a SOURCE import that isn't needed" } }
+        if !t.cyclic {
+            calm.append_cloned(t.nodes)
+            continue
+        }
+        calm.reverse()
+        g.append_sorted(g.with_boots(calm), needs_of, mut out)?
+        calm.clear()
+        g.append_sorted(g.with_boots(t.nodes), needs_of, mut out)?
+    }
+    calm.reverse()
+    g.append_sorted(g.with_boots(calm), needs_of, mut out)?
+    out
+}
+
+/// Whether a module has a `{-# SOURCE #-}` import of one that doesn't need it in turn: `warnUnnecessarySourceImports`
+priv fn ModuleGraph.has_vain_source(g: ModuleGraph, t: Together) -> bool {
+    let names = [ g.nodes[i].name.clone() for i in t.nodes if i < g.nodes.len() ]
+    for i in t.nodes { if i < g.nodes.len() { for (name, _) in g.nodes[i].source_imports { if !names.contains(name) { return true } } } }
+    false
+}
+
+/// `select_boot_modules nodes ++ nodes`
+priv fn ModuleGraph.with_boots(g: ModuleGraph, nodes: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in nodes { if i < g.nodes.len() && g.place(g.nodes[i].name, true) is .Some(boot) { out.push(boot) } }
+    out.append_cloned(nodes)
+    out
+}
+
+priv fn ModuleGraph.append_sorted(g: ModuleGraph, list: Vec<u64>, needs_of: Vec<Vec<u64>>, mut out: Vec<u64>) fails { NotOurs } {
+    for t in g.sorted(list, needs_of, false) {
+        if t.cyclic { fail NotOurs { why: "modules that import each other" } }
+        out.append_cloned(t.nodes)
+    }
+    return ()
+}
+
+/// `batchMsg` for a step: `[ 3 of 12] Compiling Main             ( Main.hs, Main.o ) [Source file changed]`
+fn Making.told(m: Making, step: u64, about: str, why: str) -> str {
+    let all = "${m.plan.len()}"
+    let number = "${step + 1}"
+    "[${std.text.repeat(" ", all.len() - number.len())}$number of $all] $about${if why == "" { "" } else { " [$why]" }}\n"
+}
+
+/// `showModMsg` for a module
+fn Making.about(m: Making, node: u64) -> str {
+    let n = m.graph.nodes[node]
+    let name = node_key(n.name, n.boot)
+    if m.f.is_on("hide-source-paths", false) { return "Compiling $name" }
+    let files = normalise(n.location.object)
+    if m.f.dynamic_too || n.dynamic_too { files.push(", ${normalise(n.location.dyn_object)}") }
+    "Compiling $name${std.text.repeat(" ", 16 - std.num.min(16, fhc.cabal.char_count(name)))} ( ${normalise(n.path)}, $files )"
+}
+
+/// Links, if one of the parts is newer than the program: the last step of the plan.
+priv fn Making.link_all(m: Making, s: Settings, units: UnitState) needs { Machine } fails { NotOurs } {
+    // Objects come in the order in which GHC first has something of their modules, and that can be the `hs-boot` file.
+    let objects: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let direct: Set<str> = Set.new()
+    let scout = Scout.new()
+    for i in m.plan {
+        if i == m.graph.nodes.len() || !seen.insert(m.graph.nodes[i].name.clone()) { continue }
+        let name = m.graph.nodes[i].name.clone()
+        let .Some(k) = m.graph.place(name, false) else { fail NotOurs { why: "$name has only an hs-boot file" } }
+        let l = m.graph.nodes[k].location.clone()
+        objects.push(l.object.clone())
+        let .Some((iface, _)) = scout.look(name, read_file(l.iface)?) else { fail NotOurs { why: "${l.iface} can't be used" } }
+        for p in scout.store.iface_deps(iface).direct_pkgs { direct.insert(std.text.from_utf8_lossy(scout.store.names.text_of(p.id))) }
+    }
+    let packages = direct.items()
+    packages.sort()
+    let why = m.f.why_link(objects, units.with_needs(packages)?)?
+    if why is .None && !m.f.is_on("force-recomp", false) { return () }
+    let to = link(objects, packages, m.f, s, units)?
+    // GHC says this before it links, and the real one still does so if it has to do it.
+    if why is .Some(reason) && m.f.verbosity > 0 { std.sys.Stdio.write_out(m.told(m.graph.nodes.len(), "Linking $to", reason)) catch { _ => () } }
+    return ()
+}
+
+test "names of modules" {
+    assert is_module_name("Main") && is_module_name("Data.Map'.X_1") && !is_module_name("a.B") && !is_module_name("A..B") && !is_module_name("") && !is_module_name("A-b") && !is_module_name("A.o")
+}
