@@ -45,4 +45,3 @@ one has a splice that the program for this comparison can't run.
 ## What is missing
 
 - **`putDoc` and `getDoc` in splices.** A module that uses them with `-haddock` goes to GHC.
-- **The texts of `-Winvalid-haddock`**, the warning for comments that are about nothing.
