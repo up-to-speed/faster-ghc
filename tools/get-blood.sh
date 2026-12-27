@@ -3,7 +3,7 @@
 set -eu
 ver=0.0.22
 sum=c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4   # macos-arm64
-root="$(git rev-parse --show-toplevel)"; dir="$root/.toolchain/blood-$ver"
+root="$(cd "$(dirname "$0")/.." && pwd)"; dir="$root/.toolchain/blood-$ver"
 [ -x "$dir/blood" ] && { echo "already installed: $dir"; exit 0; }
 [ "$(uname -sm)" = "Darwin arm64" ] || { echo "only macOS arm64 is pinned so far" >&2; exit 1; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
