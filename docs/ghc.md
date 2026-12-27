@@ -5,13 +5,15 @@
 6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 38 of the 3,416 modules,
 nearly all because they ask for `-O2` or `-fcmm-sink`. [Building GHC with it](#building-ghc-with-it) has the command and the details.
 
-Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`.
+Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`:
 
-    blood build fhc.ghc.main -o out/ghc
-    out/ghc -c -this-unit-id main Lib.hs -o Lib.o
-    out/ghc Main.hs && ./Main
+    tools/build.sh
+    export PATH="$PWD/bin/tools:$PATH"
+    ghc -c -this-unit-id main Lib.hs -o Lib.o
+    ghc Main.hs && ./Main
 
-It needs the real GHC beside it, as `FHC_GHC` or as the next `ghc` in the search path. **What isn't ported goes to the real GHC with the same words.** It keeps what it knows about GHC and its packages
+`bin/tools` also has `ghc-pkg`, `hsc2hs`, `alex`, `happy` and `shake`; [using.md](using.md#the-compiler-and-the-tools-without-cabal) says more about the directory. `ghc` is a script
+there that starts `fhc --as-ghc`. It needs the real GHC beside it, as `FHC_GHC` or as the next `ghc` in the search path. **What isn't ported goes to the real GHC with the same words.** It keeps what it knows about GHC and its packages
 in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 
 ## What it does itself
@@ -119,8 +121,8 @@ one module changed 0.44 s instead of 3.0 s.
     tools/build-ghc.sh ghc-9.8.4 -j8
     ghc-9.8.4/_build/stage1/bin/ghc --version
 
-It needs GHC 9.8.4 on PATH, as Hadrian does, 5 GB of disk, and once `cabal update`, because Hadrian uses packages from Hackage. The script builds our programs if they
-aren't there yet, runs GHC's `configure`, compiles Hadrian with `fhc` and then starts it. What stands behind the directory goes to Hadrian: `-j8`, a target such as
+It needs GHC 9.8.4 on PATH, as Hadrian does, 5 GB of disk, and once `cabal update`, because Hadrian uses packages from Hackage. The script builds `fhc` if it
+isn't there yet, runs GHC's `configure`, compiles Hadrian with `fhc` and then starts it. What stands behind the directory goes to Hadrian: `-j8`, a target such as
 `_build/stage0/bin/ghc`, or settings.
 
 **Both stages take 3 min 5 s** with six jobs at a time on an M4 Max with a strong charger, without `-haddock`. The original's time isn't measured yet under the same

@@ -4,8 +4,9 @@
 generated lexer, the `-i` file and the messages. It makes GHC's own lexers as GHC 9.8.4 ships them (alex 3.2.7.1 with
 `-g --latin1`; `-g` for genprimopcode's).
 
-    blood build fhc.alex.main -o alex
-    alex --alex-version=3.2.7.1 -g Lexer.x
+    bin/tools/alex --alex-version=3.2.7.1 -g Lexer.x
+
+That is a script that starts `fhc --as-alex`; `blood build fhc.alex.main -o alex` makes a program of its own.
 
 `--alex-version=V` chooses the version; without it, 3.5.4.2. All other options are that version's own. The template files
 of all versions are inside the program. `-t DIR` and the variable `alex_datadir` name other ones, as with the original.

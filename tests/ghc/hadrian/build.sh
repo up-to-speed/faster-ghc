@@ -6,7 +6,7 @@
 # PLACE    a directory of its own for what this keeps: the tools' caches, the commands (commands.jsonl), Hadrian's output (build.log)
 # ARGS     targets and options for Hadrian, such as `-j8 --flavour=quickest _build/stage0/bin/ghc`
 #
-# GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS the directory with our programs `ghc`, `ghc-pkg` and `hsc2hs`. With ORIGINAL=1 the real GHC does all the work.
+# GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS our program `fhc`, which is `ghc`, `ghc-pkg` and `hsc2hs`, too. With ORIGINAL=1 the real GHC does all the work.
 # SHAKE_DATA is the folder with shake's data files, if HADRIAN doesn't know it.
 # WITHOUT is an option that no `ghc` gets to see, such as -haddock.
 #
@@ -22,9 +22,10 @@ real=$(dirname "$GHC")
 # The packages' `configure` scripts ask the C compiler many questions at once.
 site=$(cd "$(dirname "$0")/../../.." && pwd -P)/tools/config.site
 config=$tree/hadrian/cfg/system.config
-printf '#!/bin/sh\nexec "%s/ghc-pkg" --global-package-db "%s" "$@"\n' "$OURS" "$("$GHC" --print-global-package-db)" > "$place/bin/ghc-pkg"
-program=$OURS/ghc; pkg=$place/bin/ghc-pkg
-if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/ghc-pkg; site=; fi
+printf '#!/bin/sh\nexec "%s" --as-ghc-pkg "$@"\n' "$OURS" > "$place/bin/ghc-pkg"
+printf '#!/bin/sh\nexec "%s" --as-ghc "$@"\n' "$OURS" > "$place/bin/ghc"
+program=$place/bin/ghc; pkg=$place/bin/ghc-pkg; compiler="\"$OURS\" --as-ghc"
+if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/ghc-pkg; compiler="\"$GHC\""; site=; fi
 rm -rf "$place/answers"
 mkdir "$place/answers"
 if [ -n "$WITHOUT$STAGE1" ]; then
@@ -36,9 +37,9 @@ case "$STAGE1 \$* " in
 "ours "*" -o _build/stage0/bin/ghc "* | "installed "*" -o _build/stage0/bin/ghc "*) made=_build/stage0/bin/ghc ;;
 "ours "*" -o _build/stage0/bin/ghc-pkg "*) made=_build/stage0/bin/ghc-pkg ;;
 "ours "*" -o _build/stageBoot/bin/hsc2hs "*) made=_build/stageBoot/bin/hsc2hs ;;
-*) exec $program "\$@" ;;
+*) exec $compiler "\$@" ;;
 esac
-$program "\$@" || exit
+$compiler "\$@" || exit
 mv \$made \$made.real
 "$place/bin/stand-in" \$made > \$made
 chmod +x \$made
@@ -47,8 +48,9 @@ END
 #!/bin/sh
 # stand-in PROGRAM: prints a script that does the work of a program that Hadrian has made
 case $STAGE1:\$1 in
-ours:*/ghc) run="FHC_GHC=$tree/\$1.real exec $OURS/ghc" ;;
-ours:*) run="exec $OURS/\${1##*/}" ;;
+ours:*/ghc) run="FHC_GHC=$tree/\$1.real exec \"$OURS\" --as-ghc" ;;
+# Hadrian gives these two all words that the scripts of an installed GHC would add. fhc takes nothing from such scripts if it knows of no GHC.
+ours:*) run="unset FHC_GHC; FHC_FOR_GHC=1 exec \"$OURS\" --as-\${1##*/}" ;;
 installed:*) run="exec $GHC -B$tree/_build/stage0/lib" ;;
 esac
 printf '#!/bin/sh\nfor a; do shift; [ "\$a" = "$WITHOUT" ] || set -- "\$@" "\$a"; done\n%s "\$@"\n' "\$run"

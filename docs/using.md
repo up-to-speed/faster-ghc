@@ -184,6 +184,29 @@ fhc chooses the versions of the packages you depend on itself, the way cabal 3.1
 version, or the project has something fhc's planner lacks, cabal chooses them and also builds the missing ones: `-v2` says
 why, and `FHC_PLANNER=cabal` always has cabal do it.
 
+## The compiler and the tools without cabal
+
+Makefiles, shake, scripts and you yourself can call fhc's compiler as `ghc`, without a cabal project. The programs in `bin/tools` take the command lines of the originals and write the
+same files:
+
+```sh
+export PATH="$HOME/faster-ghc/bin/tools:$PATH"
+ghc Main.hs && ./Main
+```
+
+| Program | The same as | More about it |
+|---|---|---|
+| `ghc` | GHC 9.8.4 with `-O0` | [ghc.md](ghc.md) |
+| `ghc-pkg`, `hsc2hs` | those that come with GHC 9.8.4 | [ghc-pkg.md](ghc-pkg.md), [hsc2hs.md](hsc2hs.md) |
+| `alex`, `happy` | 3.5.4.2 and 2.1.7, or the version after `--alex-version=` and `--happy-version=` | [alex.md](alex.md), [happy.md](happy.md) |
+| `shake` | 0.19.8 | [shake.md](shake.md) |
+
+**Keep the real GHC on PATH, behind them.** `ghc` asks it where its libraries are, and has it do what our compiler can't, such as `ghc -e`. `FHC=off` before a command starts the
+real program.
+
+**You don't need them for cabal**, so they aren't in `bin` with it. If both directories are on PATH, `cabal build` works as before: it looks for the real GHC and passes over this one.
+Editors and other tools that look for `ghc` on PATH do find this one.
+
 ## If something looks wrong
 
 - `fhc clean` deletes `dist-newstyle/fhc` and stops the project's GHC process.

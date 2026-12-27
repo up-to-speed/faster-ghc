@@ -13,6 +13,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, say `. tools/env.sh` in bash or zsh, a
 | Template Haskell: `src/exact/th`, `helper/Splice.hs` | `python3 -I tests/splices/run.py` compiles all modules with splices of GHC's test suite and our own ones |
 | The fast compiler: `src/compile`, `src/tc`, `src/gen` and others | `FHC_COMPILER=own src/drive/tests/run.sh` |
 | `src/cabal` | `tests/cabal/run.sh` |
+| `bin/tools` | `tests/tools/run.sh` |
 | `src/packages` | `tests/packages/run.sh PROJECT`, which builds the packages of a project with cabal and with fhc |
 | `src/alex`, `src/cpp`, `src/ghc`, `src/ghc_pkg`, `src/happy`, `src/hsc2hs`, `src/link`, `src/shake` | `tests/NAME/run.sh` |
 | Anything that should be faster | `tests/speed/run.sh` before and after ([speed.md](speed.md#measure-before-and-after)) |

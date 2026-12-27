@@ -4,8 +4,9 @@
 describes. With `-j1` it runs the same commands in the same order. Output, exit status, error messages, reports and `.shake.database` are
 the same too, so the two programs can take turns in one directory.
 
-    blood build fhc.shake.main.main -o shake
-    shake -j8 -f build.ninja all
+    bin/tools/shake -j8 -f build.ninja all
+
+That is a script that starts `fhc --as-shake`; `blood build fhc.shake.main.main -o shake` makes a program of its own.
 
 If there is a `Shakefile.hs`, the original has `runhaskell` interpret it, each time anew. Ours has `ghc` compile it as far as it has
 changed, keeps the program in `~/.cache/fhc/shakefiles`, and runs that.

@@ -15,10 +15,7 @@ GHC=${GHC:-$(command -v ghc || true)}
 export GHC
 
 cd "$repo"
-. tools/env.sh
-for program in fhc:main ghc:ghc.main ghc-pkg:ghc_pkg.main hsc2hs:hsc2hs.main; do
-    [ -x "out/${program%%:*}" ] || blood build "fhc.${program#*:}" -o "out/${program%%:*}"
-done
+[ -x out/fhc ] || tools/build.sh
 
 cd "$tree"
 [ -f hadrian/cfg/system.config ] || CONFIG_SITE="$repo/tools/config.site" ./configure GHC="$GHC"
@@ -27,6 +24,6 @@ cd hadrian
 hadrian=$("$repo/bin/cabal" list-bin hadrian)
 
 echo "Hadrian builds GHC now. Its output goes to $tree/_ours/build.log."
-export OURS="$repo/out" STAGE1=ours
+export OURS="$repo/out/fhc" STAGE1=ours
 exec sh "$repo/tests/ghc/hadrian/build.sh" "$tree" "$hadrian" "$tree/_ours" --flavour=quickest --docs=none \
     "stage0.*.ghc.hs.opts += -O0" "stageBoot.*.ghc.hs.opts += -O0" "$@"

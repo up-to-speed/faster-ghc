@@ -6,7 +6,7 @@ messages and exit status. Small commands take 3 to 5 ms instead of 50.
     blood build fhc.ghc_pkg.main -o ghc-pkg
     ghc-pkg --global-package-db=$(ghc --print-libdir)/package.conf.d list
 
-It can take the place of the program that GHC's script `ghc-pkg-9.8.4` starts. The script names the global database.
+It can take the place of the program that GHC's script `ghc-pkg-9.8.4` starts. The script names the global database. `bin/tools/ghc-pkg` is such a script for ours ([using.md](using.md#the-compiler-and-the-tools-without-cabal)).
 
 | Command | original | ours |
 |---|---|---|

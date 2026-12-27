@@ -6,7 +6,7 @@ module, in the `_hsc.h` and `_hsc.c` files, and in the messages. A file takes 60
     blood build fhc.hsc2hs.main -o hsc2hs
     hsc2hs --cc=cc -o Clock.hs Clock.hsc
 
-It can take the place of the program that GHC's script `hsc2hs-ghc-9.8.4` starts. The template with the macros is inside the
+It can take the place of the program that GHC's script `hsc2hs-ghc-9.8.4` starts, and `bin/tools/hsc2hs` that of the script ([using.md](using.md#the-compiler-and-the-tools-without-cabal)). The template with the macros is inside the
 program; a `template-hsc.h` in `../lib` beside it, in `$hsc2hs_datadir` or after `--template=` takes its place.
 
 ## Why it is faster

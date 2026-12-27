@@ -11,7 +11,7 @@ the generated parser, the `-i` and `-p` files and the messages. It makes GHC's o
 parsers included. The template files of all versions are inside the program. `-t DIR` and the variables `happy_datadir`
 (before 2.0) and `happy_lib_datadir` (since) name other ones, as with the original.
 
-`fhc --happy` is the same program. fhc calls it when it builds packages that need happy (`src/packages`).
+`fhc --as-happy` is the same program, and `bin/tools/happy` starts it. fhc calls it when it builds packages that need happy (`src/packages`).
 
 GHC's largest parser takes 7.5 ms; happy takes 1,350 ms.
 
