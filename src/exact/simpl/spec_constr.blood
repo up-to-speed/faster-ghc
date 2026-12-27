@@ -1,0 +1,984 @@
+/// Copies of recursive functions for arguments whose shape is known. In
+///
+///     last (x:xs) = case xs of { [] -> x; (y:ys) -> last (y:ys) }
+///
+/// the inner call builds a list only to take it apart again. A copy of `last` that gets `y` and `ys` doesn't need to, and a rule for `last` leads every call of
+/// that shape to the copy.
+///
+/// Ported from GHC.Core.Opt.SpecConstr. Cut: annotations of the type `SpecConstrAnnotation`.
+namespace fhc.exact.core
+
+/// `SpecConstrOpts`
+@derive(Copy)
+pub struct SpecConstrOpts {
+    pub module_: ModId
+    /// `-fspec-constr-threshold`: how big the functions of a group at the top level may be
+    pub size: Option<u32> = .Some(2000)
+    /// `-fspec-constr-count`: how many copies of one function there may be
+    pub count: Option<u32> = .Some(3)
+    /// `-fspec-constr-recursive`: for how many rounds a function that asks for copies may get more than that
+    pub recursive: u32 = 3
+    /// `-fspec-constr-keen`: copies also for arguments that the function doesn't look at
+    pub keen: bool = false
+    /// `-fmax-worker-args`
+    pub max_args: u32 = 10
+}
+
+priv struct SpecConstr {
+    opts: SpecConstrOpts
+    uniques: fhc.exact.Supply
+    d: Dmds
+    /// What is known of variables; the first stands for nothing, the second for any function.
+    values: Vec<ScValue>
+    /// The calls of functions; the first stands for none.
+    calls: Vec<ScCalls>
+    /// How arguments are taken apart: an argument with the code `SC_LOOKED + i` as number `i` says.
+    looks: Vec<Vec<ScLook>>
+    depth: u32 = 0
+    steps: u64 = 0
+}
+
+/// `Value`: a function, or a literal or constructor with these arguments.
+@derive(Copy)
+priv struct ScValue { lambda: bool, con: AltCon, args: fhc.exact.List }
+
+/// In `ScEnv.values`: a function
+const SC_LAMBDA: u32 = 1
+
+/// `[Call]`: a function's arguments with what was known where it was called, or the calls of two places.
+@derive(Copy)
+priv enum ScCalls {
+    One { args: fhc.exact.List, values: fhc.exact.Map64 }
+    Both { first: u32, second: u32 }
+}
+
+/// `ScrutOcc`: the argument was compared with this constructor, and these are the uses of its fields (`ArgOcc`).
+priv struct ScLook { con: DataCon, fields: Vec<u32> }
+
+/// `ArgOcc`: an argument isn't used, is used in any way, or is looked at.
+const SC_UNUSED: u32 = 0
+const SC_USED: u32 = 1
+/// `evalScrutOcc`, the first of `SpecConstr.looks`: it is looked at, but nobody takes it apart.
+const SC_LOOKED: u32 = 2
+
+/// `ScEnv`
+@derive(Copy)
+priv struct ScEnv {
+    /// `sc_force`: as many copies as there are shapes
+    force: bool = false
+    /// `sc_count`
+    count: Option<u32> = .None
+    subst: Subst = Subst {}
+    /// `sc_how_bound`: `SC_FUNCTION` or `SC_ARGUMENT`
+    bound: fhc.exact.Map64 = fhc.exact.Map64 {}
+    /// `sc_vals`: indexes into `SpecConstr.values`
+    values: fhc.exact.Map64 = fhc.exact.Map64 {}
+}
+
+const SC_FUNCTION: u32 = 1
+const SC_ARGUMENT: u32 = 2
+
+/// `ScUsage`: the calls of each function (indexes into `SpecConstr.calls`), and how each argument is used. `weight`: at least as many as are in both maps.
+@derive(Copy)
+priv struct ScUsage { calls: fhc.exact.Map64 = fhc.exact.Map64 {}, uses: fhc.exact.Map64 = fhc.exact.Map64 {}, weight: u32 = 0 }
+
+/// `RhsInfo` and `SpecInfo`: a function and the copies that it has so far.
+priv struct ScFun {
+    v: Var
+    /// The finished right side
+    rhs: Expr
+    usage: ScUsage
+    /// The right side as it was
+    vars: Vec<Var>
+    body: Expr
+    /// How the arguments are used
+    uses: Vec<u32>
+    copies: Vec<ScCopy>
+    /// `si_mb_unspec`: whether the calls in the function itself haven't been counted yet
+    waiting: bool = true
+}
+
+/// `OneSpec`
+priv struct ScCopy { shape: ScShape, rule: u32, v: Var, rhs: Expr }
+
+/// `CallPat`: arguments, and the variables in them that stand for anything. `strict`: those that a strict field holds.
+priv struct ScShape { vars: Vec<Var>, args: Vec<Expr>, strict: Vec<Var> }
+
+/// What is left to do with a binding when all that follows it is done: its functions get copies for the calls there.
+priv enum ScWaiting {
+    /// A type, which is in the substitution
+    Nothing
+    /// A binding at the top level that isn't recursive
+    Top { usage: ScUsage, v: Var, rhs: Expr }
+    /// A group at the top level too big for copies
+    Big { env: ScEnv, pairs: Vec<Pair> }
+    One { env: ScEnv, fun: ScFun }
+    Group { env: ScEnv, funs: Vec<ScFun> }
+}
+
+/// So many steps no program needs that is finished some day.
+const MOST_SC_STEPS: u64 = 100000000
+
+/// `specConstrProgram`
+pub fn Store.spec_constr_program(mut s: Store, opts: SpecConstrOpts, binds: [Bind]) -> Vec<Bind> {
+    let c = SpecConstr { opts, uniques: s.uniques.supply('s'), d: Dmds.new(), values: [], calls: [], looks: [] }
+    c.values.push(ScValue { lambda: false, con: .Default, args: fhc.exact.List {} })
+    c.values.push(ScValue { lambda: true, con: .Default, args: fhc.exact.List {} })
+    c.calls.push(.Both { first: 0, second: 0 })
+    c.looks.push([])
+    let set = fhc.exact.Map64 {}
+    for b in binds { set = s.add_all_to_set(set, s.bind_vars(b)) }
+    let env = ScEnv { count: opts.count, subst: Subst { in_scope: Scope.of(set) } }
+    let waiting: Vec<ScWaiting> = []
+    for b in binds {
+        let (inner, w) = c.begin(mut s, true, env, b)
+        env = inner
+        waiting.push(move w)
+    }
+    let usage = ScUsage {}
+    // The last group first
+    let groups: Vec<Vec<Bind>> = []
+    loop {
+        let w = waiting.pop() catch { _ => break }
+        let (more, done) = c.finish(mut s, move w, usage)
+        usage = more
+        groups.push(move done)
+    }
+    let out: Vec<Bind> = []
+    for i in 0..groups.len() { out.append_copy(groups[groups.len() - 1 - i]) }
+    move out
+}
+
+// ---- Usage ----
+
+/// `combineUsage`
+priv fn SpecConstr.plus(mut c: SpecConstr, mut s: Store, a: ScUsage, b: ScUsage) -> ScUsage {
+    if a.weight == 0 { return b }
+    if b.weight == 0 { return a }
+    let turned = a.weight < b.weight
+    let (big, small) = if turned { (b, a) } else { (a, b) }
+    let out = ScUsage { weight: a.weight + b.weight, ..big }
+    let keys: Vec<u64> = []
+    let values: Vec<u32> = []
+    s.maps.keys(small.calls, mut keys)
+    s.maps.values(small.calls, mut values)
+    for i in 0..keys.len() {
+        let old = s.maps.get(big.calls, keys[i])
+        let new = values[i]
+        if old != 0 {
+            c.calls.push(if turned { .Both { first: values[i], second: old } } else { .Both { first: old, second: values[i] } })
+            new = (c.calls.len() - 1).to_u32()
+        }
+        out.calls = s.maps.insert(out.calls, keys[i], new)
+    }
+    keys.clear()
+    values.clear()
+    s.maps.keys(small.uses, mut keys)
+    s.maps.values(small.uses, mut values)
+    for i in 0..keys.len() {
+        let both = c.plus_use(s, s.maps.get(big.uses, keys[i]), values[i])
+        out.uses = s.maps.insert(out.uses, keys[i], both)
+    }
+    out
+}
+
+/// `combineOcc`
+priv fn SpecConstr.plus_use(mut c: SpecConstr, s: Store, a: u32, b: u32) -> u32 {
+    if a == b || b <= SC_USED { return std.num.max(a, b) }
+    if a <= SC_USED { return b }
+    let all = c.looks[(a - SC_LOOKED).to_u64()].clone()
+    let more = c.looks[(b - SC_LOOKED).to_u64()].clone()
+    for x in move more {
+        let at = 0u64
+        while at < all.len() && !s.same_datacon(all[at].con, x.con) { at += 1 }
+        if at == all.len() { all.push(move x) } else { for i in 0..std.num.min(all[at].fields.len(), x.fields.len()) {
+            let both = c.plus_use(s, all[at].fields[i], x.fields[i])
+            all[at].fields[i] = both
+        } }
+    }
+    c.looks.push(move all)
+    SC_LOOKED + (c.looks.len() - 1).to_u32()
+}
+
+/// `lookupOccs` for one variable: how it is used, which nobody outside needs to know.
+priv fn Store.take_use(mut s: Store, mut u: ScUsage, v: Var) -> u32 {
+    let key = s.unique(v)
+    let out = s.maps.get(u.uses, key)
+    if out != 0 { u.uses = s.maps.delete(u.uses, key) }
+    out
+}
+
+/// `setScrutOcc`: this argument is used in this way, whatever is known already.
+priv fn Store.set_use(mut s: Store, env: ScEnv, u: ScUsage, e: Expr, how: u32) -> ScUsage {
+    match s.expr(e) {
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } => s.set_use(env, u, inner, how)
+        .Var { v } => if s.maps.get(env.bound, s.unique(v)) == SC_ARGUMENT { ScUsage { calls: u.calls, uses: s.maps.set_or_delete(u.uses, s.unique(v), how), weight: u.weight + 1 } } else { u }
+        _ => u
+    }
+}
+
+/// `mkVarUsage`
+priv fn SpecConstr.var_usage(mut c: SpecConstr, mut s: Store, env: ScEnv, v: Var, args: [Expr]) -> ScUsage {
+    let key = s.unique(v)
+    match s.maps.get(env.bound, key) {
+        SC_FUNCTION => {
+            c.calls.push(.One { args: s.add_words([a.id for a in args]), values: env.values })
+            ScUsage { calls: s.maps.one(key, (c.calls.len() - 1).to_u32()), weight: 1 }
+        }
+        SC_ARGUMENT => ScUsage { uses: s.maps.one(key, if args.len() == 0 { SC_USED } else { SC_LOOKED }), weight: 1 }
+        _ => ScUsage {}
+    }
+}
+
+/// The calls in the order in which GHC has them
+priv fn SpecConstr.calls_at(c: SpecConstr, at: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let todo: Vec<u32> = [at]
+    while todo.try_pop() is .Some(x) { match c.calls[x.to_u64()] {
+        .One { .. } => out.push(x)
+        .Both { first, second } => {
+            todo.push(second)
+            todo.push(first)
+        }
+    } }
+    move out
+}
+
+// ---- Bindings ----
+
+/// `extendHowBound`
+priv fn Store.bind_as(mut s: Store, env: ScEnv, v: Var, how: u32) -> ScEnv { ScEnv { bound: s.maps.insert(env.bound, s.unique(v), how), ..env } }
+
+/// `extendBndrsWith RecArg`
+priv fn Store.bind_arguments(mut s: Store, env: ScEnv, vars: Vars) -> (ScEnv, Vars) {
+    let (subst, new) = s.subst_bndrs(env.subst, vars)
+    let out = ScEnv { subst, ..env }
+    for i in 0..new.len { out = s.bind_as(out, s.var_at(new, i), SC_ARGUMENT) }
+    (out, new)
+}
+
+/// `extendValEnv`
+priv fn SpecConstr.know(c: SpecConstr, mut s: Store, env: ScEnv, v: Var, value: u32) -> ScEnv {
+    // `valueIsWorkFree`
+    if value == 0 { return env }
+    let args = c.values[value.to_u64()].args
+    for i in 0..args.len { if !s.expr_is_work_free(s.expr_at(args, i)) { return env } }
+    ScEnv { values: s.maps.insert(env.values, s.unique(v), value), ..env }
+}
+
+/// The first half of `scBind`: what is in scope after a binding, and what waits.
+priv fn SpecConstr.begin(mut c: SpecConstr, mut s: Store, top: bool, env: ScEnv, b: Bind) -> (ScEnv, ScWaiting) {
+    let pairs = s.pairs_of(b)
+    if !b.rec {
+        let Pair { v, rhs } = pairs[0]
+        if s.is_ty_var(v) { return (ScEnv { subst: s.extend_subst(env.subst, v, rhs), ..env }, .Nothing) }
+        if top {
+            let (usage, new) = c.expr(mut s, env, rhs)
+            let value = c.value_of(mut s, env.values, new)
+            return (c.know(mut s, env, v, value), .Top { usage, v, rhs: new })
+        }
+        let (subst, w) = s.subst_bndr(env.subst, v)
+        let fun = c.function(mut s, env, w, rhs)
+        let value = c.value_of(mut s, env.values, fun.rhs)
+        let inner = s.bind_as(ScEnv { subst, ..env }, w, SC_FUNCTION)
+        return (c.know(mut s, inner, w, value), .One { env, fun: move fun })
+    }
+    let force = false
+    let big = false
+    for p in pairs { if s.wants_copies(p.v) { force = true } }
+    if top && !force && c.opts.size is .Some(most) { for p in pairs { if !big && !s.could_be_small_enough(most, p.rhs) { big = true } } }
+    let inner = env
+    if !top {
+        let (subst, vars) = s.subst_rec_bndrs(env.subst, s.bind_vars(b))
+        inner.subst = subst
+        for i in 0..pairs.len() { pairs[i].v = vars[i] }
+    }
+    for p in pairs { inner = s.bind_as(inner, p.v, SC_FUNCTION) }
+    if big { return (inner, .Big { env, pairs: move pairs }) }
+    let funs: Vec<ScFun> = []
+    for p in pairs { funs.push(c.function(mut s, inner, p.v, p.rhs)) }
+    (inner, .Group { env: ScEnv { force, ..inner }, funs: move funs })
+}
+
+/// `forceSpecBndr`: whether an argument has the type `SPEC`, which asks for as many copies as there are shapes.
+priv fn Store.wants_copies(mut s: Store, v: Var) -> bool {
+    let (_, ty) = s.split_for_all_ty_co_vars(s.var_type(v))
+    let (_, args, _) = s.split_fun_tys(ty)
+    for i in 0..args.len { if s.is_spec_ty(s.ty_at(args, i)) { return true } }
+    false
+}
+
+/// `forceSpecArgTy`
+priv fn Store.is_spec_ty(mut s: Store, t: Ty) -> bool {
+    if s.is_fun_ty(t) { return false }
+    let .Some((tc, args)) = s.split_ty_con_app(t) else { return false }
+    if s.has_key(tc, fhc.exact.builtin.SPEC_TYCON_KEY) { return true }
+    for i in 0..args.len { if s.is_spec_ty(s.ty_at(args, i)) { return true } }
+    false
+}
+
+/// The second half of `scBind`: what a binding and `body`, all that follows it, use, and the bindings in its place.
+priv fn SpecConstr.finish(mut c: SpecConstr, mut s: Store, move w: ScWaiting, body: ScUsage) -> (ScUsage, Vec<Bind>) {
+    let out: Vec<Bind> = []
+    let all = body
+    match move w {
+        .Nothing => {}
+        .Top { usage, v, rhs } => {
+            all = c.plus(mut s, usage, body)
+            out.push(s.non_rec(v, rhs))
+        }
+        .Big { env, pairs } => {
+            let new = move pairs
+            let usage = ScUsage {}
+            for i in 0..new.len() {
+                let (more, rhs) = c.expr(mut s, env, new[i].rhs)
+                usage = c.plus(mut s, usage, more)
+                new[i].rhs = rhs
+            }
+            all = c.plus(mut s, usage, body)
+            for p in new { all.calls = s.maps.delete(all.calls, s.unique(p.v)) }
+            out.push(s.rec(new))
+        }
+        .One { env, fun } => {
+            let f = move fun
+            let usage = c.make_copies(mut s, env, body.calls, mut f)
+            all.calls = s.maps.delete(all.calls, s.unique(f.v))
+            all = c.plus(mut s, all, usage)
+            for p in s.pairs_of_function(f) { out.push(s.non_rec(p.v, p.rhs)) }
+        }
+        .Group { env, funs } => {
+            let group = move funs
+            let usage = c.copy_group(mut s, env, body.calls, mut group)
+            all = c.plus(mut s, usage, body)
+            let pairs: Vec<Pair> = []
+            for f in group {
+                all.calls = s.maps.delete(all.calls, s.unique(f.v))
+                pairs.append_move(s.pairs_of_function(f))
+            }
+            out.push(s.rec(pairs))
+        }
+    }
+    (all, move out)
+}
+
+/// `ruleInfoBinds`: the copies of a function, and the function with the rules that lead to them.
+priv fn Store.pairs_of_function(mut s: Store, f: ScFun) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let rules: Vec<u32> = []
+    for x in f.copies {
+        out.push(Pair { v: x.v, rhs: x.rhs })
+        rules.push(x.rule)
+    }
+    out.push(Pair { v: s.add_id_specialisations(f.v, rules), rhs: f.rhs })
+    move out
+}
+
+/// `scRecRhs`
+priv fn SpecConstr.function(mut c: SpecConstr, mut s: Store, env: ScEnv, v: Var, rhs: Expr) -> ScFun {
+    let (vars, body) = s.collect_binders(rhs)
+    let (inner, new) = s.bind_arguments(env, s.add_vars(vars))
+    let (usage, out) = c.expr(mut s, inner, body)
+    let uses: Vec<u32> = []
+    for i in 0..new.len { uses.push(s.take_use(mut usage, s.var_at(new, i))) }
+    ScFun { v, rhs: s.mk_lams(new, out), usage, vars: move vars, body, uses: move uses, copies: [] }
+}
+
+// ---- Expressions ----
+
+/// `scExpr`: a finished expression and what it uses.
+priv fn SpecConstr.expr(mut c: SpecConstr, mut s: Store, env: ScEnv, e: Expr) -> (ScUsage, Expr) {
+    c.steps += 1
+    if c.depth == MOST_NESTED || c.steps > MOST_SC_STEPS {
+        s.panic(if c.depth == MOST_NESTED { "an expression nested too deeply for -O" } else { "too many steps" })
+        return (ScUsage {}, e)
+    }
+    c.depth += 1
+    let out = c.node(mut s, env, e)
+    c.depth -= 1
+    out
+}
+
+/// `zapScSubst`
+priv fn ScEnv.zap(env: ScEnv) -> ScEnv { ScEnv { subst: env.subst.zap(), ..env } }
+
+priv fn SpecConstr.node(mut c: SpecConstr, mut s: Store, env: ScEnv, e: Expr) -> (ScUsage, Expr) {
+    match s.expr(e) {
+        .Lit { .. } | .Missing => (ScUsage {}, e)
+        .Type { ty } => (ScUsage {}, s.add_expr(.Type { ty: s.subst_ty(env.subst, ty) }))
+        .Coercion { co } => (ScUsage {}, s.add_expr(.Coercion { co: s.subst_co(env.subst, co) }))
+        .Var { v } => {
+            let new = s.lookup_id_subst(env.subst, v)
+            if s.expr(new) is .Var { v: w } { (c.var_usage(mut s, env, w, []), new) } else { c.expr(mut s, env.zap(), new) }
+        }
+        .Tick { tick, e: inner } => {
+            let (usage, new) = c.expr(mut s, env, inner)
+            (usage, s.add_expr(.Tick { tick, e: new }))
+        }
+        .Cast { e: inner, co } => {
+            let (usage, new) = c.expr(mut s, env, inner)
+            let to = s.subst_co(env.subst, co)
+            (usage, s.mk_cast(new, to))
+        }
+        .Lam { v, body } => {
+            let (subst, w) = s.subst_bndr(env.subst, v)
+            let (usage, new) = c.expr(mut s, ScEnv { subst, ..env }, body)
+            (usage, s.add_expr(.Lam { v: w, body: new }))
+        }
+        .Let { bind, body } => {
+            let (inner, w) = c.begin(mut s, false, env, bind)
+            let (usage, new) = c.expr(mut s, inner, body)
+            let (all, binds) = c.finish(mut s, move w, usage)
+            (all, s.mk_lets(binds, new))
+        }
+        .App { .. } => c.app(mut s, env, e)
+        .Case { scrut, binder, ty, alts } => c.case_of(mut s, env, scrut, binder, ty, alts)
+    }
+}
+
+/// `scApp`
+priv fn SpecConstr.app(mut c: SpecConstr, mut s: Store, env: ScEnv, e: Expr) -> (ScUsage, Expr) {
+    let (head, args) = s.collect_args(e)
+    let own = ScUsage {}
+    let fun = head
+    if !(s.expr(head) is .Var { .. }) {
+        let (usage, new) = c.expr(mut s, env, head)
+        own = usage
+        fun = new
+    }
+    let usage = ScUsage {}
+    for i in 0..args.len() {
+        let (more, new) = c.expr(mut s, env, args[i])
+        usage = c.plus(mut s, usage, more)
+        args[i] = new
+    }
+    if s.expr(head) is .Var { v } {
+        fun = s.lookup_id_subst(env.subst, v)
+        match s.expr(fun) {
+            .Lam { .. } => {
+                let call = s.bind_arguments_around(fun, args)
+                return c.expr(mut s, env.zap(), call)
+            }
+            .Var { v: f } => {
+                if s.id_details(f) is .ClassOp { class_, .. } {
+                    // A class method looks at its dictionary.
+                    let n = s.class(class_).tvs.len.to_u64()
+                    if args.len() > n { usage = s.set_use(env, usage, args[n], SC_LOOKED) }
+                }
+                own = c.var_usage(mut s, env, f, args)
+            }
+            _ => {}
+        }
+    }
+    (c.plus(mut s, usage, own), s.mk_apps(fun, args))
+}
+
+/// `doBeta`
+priv fn Store.bind_arguments_around(mut s: Store, fun: Expr, args: [Expr]) -> Expr {
+    let vars: Vec<Var> = []
+    let e = fun
+    while vars.len() < args.len() {
+        let .Lam { v, body } = s.expr(e) else { break }
+        vars.push(v)
+        e = body
+    }
+    e = s.mk_apps(e, args[vars.len()..])
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        let bind = s.non_rec(vars[i], args[i])
+        e = s.add_expr(.Let { bind, body: e })
+    }
+    e
+}
+
+priv fn SpecConstr.case_of(mut c: SpecConstr, mut s: Store, env: ScEnv, scrut: Expr, binder: Var, ty: Ty, alts: fhc.exact.List) -> (ScUsage, Expr) {
+    let (scrut_usage, new) = c.expr(mut s, env, scrut)
+    let l = s.alts_of(alts)
+    let known = c.value_of(mut s, env.values, new)
+    if known > SC_LAMBDA {
+        // `sc_con_app`: only one alternative can be meant.
+        let x = c.values[known.to_u64()]
+        let subst = s.extend_subst(env.subst, binder, new)
+        let rhs = Expr {}
+        if s.find_alt(x.con, l) is .Some(a) {
+            // `trimConArgs`
+            let skip = match x.con { .Data { con } => s.datacon_header(con).univ_tvs.len, _ => 0 }
+            for i in 0..a.vars.len { if skip + i < x.args.len { subst = s.extend_subst(subst, s.var_at(a.vars, i), s.expr_at(x.args, skip + i)) } }
+            rhs = a.rhs
+        } else { rhs = s.mk_impossible_expr(ty, "SpecConstr") }
+        return c.expr(mut s, ScEnv { subst, ..env }, rhs)
+    }
+    let (subst, b) = s.subst_bndr(env.subst, binder)
+    let around = s.bind_as(ScEnv { subst, ..env }, b, SC_ARGUMENT)
+    let usages: Vec<ScUsage> = []
+    let used = SC_UNUSED
+    for i in 0..l.len() {
+        // `sc_alt`
+        let (inner, vars) = s.bind_arguments(around, l[i].vars)
+        let (inside, shown) = c.in_alternative(mut s, inner, new, b, l[i].con, vars)
+        let (usage, rhs) = c.expr(mut s, inside, l[i].rhs)
+        let own = s.take_use(mut usage, b)
+        let fields: Vec<u32> = []
+        for k in 0..shown.len { fields.push(s.take_use(mut usage, s.var_at(shown, k))) }
+        used = c.plus_use(s, used, own)
+        let here = SC_USED
+        if l[i].con is .Data { con } { if l.len() != 1 || fields.any(|x| x != SC_UNUSED) {
+            c.looks.push([ScLook { con, fields: move fields }].to_vec())
+            here = SC_LOOKED + (c.looks.len() - 1).to_u32()
+        } }
+        used = c.plus_use(s, used, here)
+        usages.push(usage)
+        l[i] = Alt { con: l[i].con, vars: shown, rhs }
+    }
+    let all = s.set_use(env, scrut_usage, new, used)
+    while usages.try_pop() is .Some(u) { all = c.plus(mut s, u, all) }
+    let new_ty = s.subst_ty(env.subst, ty)
+    (all, s.add_expr(.Case { scrut: new, binder: b, ty: new_ty, alts: s.add_alts(l) }))
+}
+
+/// `extendCaseBndrs`: an alternative tells what was looked at. Its variables are alive then, because they may be found there.
+priv fn SpecConstr.in_alternative(mut c: SpecConstr, mut s: Store, env: ScEnv, scrut: Expr, b: Var, con: AltCon, vars: Vars) -> (ScEnv, Vars) {
+    let value = 0u32
+    if !(con is .Default) {
+        let args: Vec<u32> = []
+        if con is .Data { .. } {
+            let tys = s.ty_con_app_args(s.var_type(b))
+            for i in 0..tys.len { args.push(s.add_expr(.Type { ty: s.ty_at(tys, i) }).id) }
+            for i in 0..vars.len { args.push(s.var_to_core_expr(s.var_at(vars, i)).id) }
+        }
+        value = c.add_value(mut s, con, args)
+    }
+    let live = !s.is_dead_binder(b)
+    // `scrutBinderSwap_maybe` without a cast
+    let at = scrut
+    while s.expr(at) is .Tick { e, .. } { at = e }
+    let out = env
+    if s.expr(at) is .Var { v } { out = c.know(mut s, out, v, value) }
+    if live { out = c.know(mut s, out, b, value) }
+    if !live && !(s.expr(scrut) is .Var { .. }) { return (out, vars) }
+    let shown = s.vars_of(vars).to_vec()
+    for i in 0..shown.len() { if s.is_id(shown[i]) { shown[i] = s.set_id_occ(shown[i], NO_OCC) } }
+    (out, s.add_vars(shown))
+}
+
+// ---- Values ----
+
+priv fn SpecConstr.add_value(mut c: SpecConstr, mut s: Store, con: AltCon, args: [u32]) -> u32 {
+    c.values.push(ScValue { lambda: false, con, args: s.add_words(args) })
+    (c.values.len() - 1).to_u32()
+}
+
+/// `isValue`: what is known of an expression's value, or 0.
+priv fn SpecConstr.value_of(mut c: SpecConstr, mut s: Store, known: fhc.exact.Map64, e: Expr) -> u32 {
+    match s.expr(e) {
+        .Lit { lit } => return if lit.is_lifted() { 0 } else { c.add_value(mut s, .Lit { lit }, []) }
+        .Var { v } => {
+            let value = s.maps.get(known, s.unique(v))
+            if value != 0 { return value }
+            if !s.is_local_id(v) {
+                let u = s.id_unfolding(v)
+                if is_cheap_unfolding(u) {
+                    let of = s.unfolding_template(u)
+                    return c.value_of(mut s, known, of)
+                }
+            }
+        }
+        .Lam { v, body } => return if s.is_ty_var(v) && c.value_of(mut s, known, body) == 0 { 0 } else { SC_LAMBDA }
+        .Tick { tick, e: inner } => if !tickish_is_code(tick) { return c.value_of(mut s, known, inner) }
+        _ => {}
+    }
+    let args: Vec<u32> = []
+    let values = 0u32
+    let at = e
+    while true { match s.expr(at) {
+        .App { fun, arg } => {
+            args.push(arg.id)
+            if !(s.expr(arg) is .Type { .. }) { values += 1 }
+            at = fun
+        }
+        .Tick { tick, e: inner } => {
+            if tickish_is_code(tick) { return 0 }
+            at = inner
+        }
+        _ => break
+    } }
+    let .Var { v: f } = s.expr(at) else { return 0 }
+    match s.id_details(f) {
+        .DataConWork { con } => if args.len() >= s.datacon_header(con).rep_arity.to_u64() {
+            args.reverse()
+            return c.add_value(mut s, .Data { con }, args)
+        }
+        .DFun { .. } => return SC_LAMBDA
+        _ => {}
+    }
+    if values < s.id_info(f).arity { SC_LAMBDA } else { 0 }
+}
+
+// ---- Copies ----
+
+/// `specRec`: one round after the other, each for the calls that the copies of the last one have in them.
+priv fn SpecConstr.copy_group(mut c: SpecConstr, mut s: Store, env: ScEnv, first: fhc.exact.Map64, mut funs: Vec<ScFun>) -> ScUsage {
+    let usage = ScUsage {}
+    let calls = first
+    let round = 1u32
+    loop {
+        let found = ScUsage {}
+        for i in 0..funs.len() {
+            let more = c.make_copies(mut s, env, calls, mut funs[i])
+            found = c.plus(mut s, found, more)
+        }
+        usage = c.plus(mut s, usage, found)
+        if found.calls.is_empty() || s.refused != "" { return usage }
+        if round > c.opts.recursive && (env.force || env.count is .None) {
+            // It could go on for ever.
+            let most = (env.count ?? 10).to_u64()
+            if funs.any(|f| f.copies.len() > most) {
+                for f in funs { if f.waiting { usage = c.plus(mut s, usage, f.usage) } }
+                return usage
+            }
+        }
+        calls = found.calls
+        round += 1
+    }
+}
+
+/// `specialise`: gives a function copies for these calls, and tells what they use, together with the function itself if it is still needed.
+priv fn SpecConstr.make_copies(mut c: SpecConstr, mut s: Store, env: ScEnv, calls: fhc.exact.Map64, mut f: ScFun) -> ScUsage {
+    if s.is_dead_end_id(f.v) { return ScUsage {} }
+    let at = s.maps.get(calls, s.unique(f.v))
+    if at == 0 || f.vars.len() == 0 || s.id_activation(f.v) is .Never {
+        if !f.waiting { return ScUsage {} }
+        f.waiting = false
+        return f.usage
+    }
+    // `callsToNewPats`
+    let needed = s.is_exported_id(f.v)
+    let shapes: Vec<ScShape> = []
+    for x in c.calls_at(at) {
+        let .One { args, values } = c.calls[x.to_u64()] else { continue }
+        match c.shape_of(mut s, env, f, args, values) {
+            .Some(p) => {
+                let known = false
+                for old in f.copies { known = known || s.is_same_shape(p, old.shape) }
+                for old in shapes { known = known || s.is_same_shape(old, p) }
+                if !known { shapes.push(move p) }
+            }
+            .None => needed = true
+        }
+    }
+    let small: Vec<ScShape> = []
+    for p in move shapes {
+        // `isWorkerSmallEnough`
+        let ids = 0u32
+        for v in p.vars { if s.is_id(v) { ids += 1 } }
+        if ids <= std.num.max(s.val_arg_count(p.args), c.opts.max_args) { small.push(move p) }
+    }
+    // `trim_pats`
+    let most = (env.count ?? 0).to_u64()
+    if !env.force && !(env.count is .None) && f.copies.len() + small.len() > most {
+        small = s.simplest_shapes(move small, if most > f.copies.len() { most - f.copies.len() } else { 0 })
+        needed = true
+    }
+    // `decreaseSpecCount`
+    let inner = ScEnv { force: false, count: match env.count { .Some(n) => .Some(n / 2), .None => .None }, ..env }
+    let usage = ScUsage {}
+    let copies: Vec<ScCopy> = []
+    for p in move small {
+        let number = f.copies.len() + copies.len()
+        let (more, copy) = c.make_copy(mut s, inner, f, move p, number)
+        usage = c.plus(mut s, usage, more)
+        copies.push(move copy)
+    }
+    copies.append_move(std.mem.take(mut f.copies))
+    f.copies = move copies
+    if f.waiting && needed {
+        f.waiting = false
+        usage = c.plus(mut s, usage, f.usage)
+    }
+    usage
+}
+
+/// The shapes with the fewest constructors and constants
+priv fn Store.simplest_shapes(s: Store, move all: Vec<ScShape>, most: u64) -> Vec<ScShape> {
+    let left: Vec<(u32, ScShape)> = []
+    for p in move all {
+        let n = 0u32
+        for e in p.args { n += s.constants_in(p.vars, e) }
+        left.push((n, move p))
+    }
+    let out: Vec<ScShape> = []
+    while out.len() < most && left.len() > 0 {
+        let best = 0u64
+        for i in 1..left.len() { if left[i].0 < left[best].0 { best = i } }
+        let (_, p) = left.remove(best) catch { _ => break }
+        out.push(move p)
+    }
+    move out
+}
+
+/// `n_cons`
+priv fn Store.constants_in(s: Store, vars: [Var], e: Expr) -> u32 {
+    match s.expr(e) {
+        .Var { v } => if vars.any(|w| s.same_var(v, w)) { 0 } else { 1 }
+        .Cast { e: inner, .. } => s.constants_in(vars, inner)
+        .App { fun, arg } => s.constants_in(vars, fun) + s.constants_in(vars, arg)
+        .Lit { .. } => 1
+        _ => 0
+    }
+}
+
+/// `samePat`
+priv fn Store.is_same_shape(mut s: Store, a: ScShape, b: ScShape) -> bool {
+    if a.args.len() != b.args.len() { return false }
+    for i in 0..a.args.len() { if !s.are_same_args(a.vars, a.args[i], b.vars, b.args[i]) { return false } }
+    true
+}
+
+priv fn Store.are_same_args(mut s: Store, vars1: [Var], e1: Expr, vars2: [Var], e2: Expr) -> bool {
+    match (s.expr(e1), s.expr(e2)) {
+        (.Var { v: x }, .Var { v: y }) => {
+            let (any1, any2) = (vars1.any(|v| s.same_var(v, x)), vars2.any(|v| s.same_var(v, y)))
+            any1 == any2 && (any1 || s.same_var(x, y))
+        }
+        (.Lit { lit: x }, .Lit { lit: y }) => s.same_literal(x, y)
+        (.App { fun: f1, arg: a1 }, .App { fun: f2, arg: a2 }) => s.are_same_args(vars1, f1, vars2, f2) && s.are_same_args(vars1, a1, vars2, a2)
+        (.Type { .. }, .Type { .. }) | (.Coercion { .. }, .Coercion { .. }) => true
+        (.Tick { e, .. }, _) | (.Cast { e, .. }, _) => s.are_same_args(vars1, e, vars2, e2)
+        (_, .Tick { e, .. }) | (_, .Cast { e, .. }) => s.are_same_args(vars1, e1, vars2, e)
+        _ => false
+    }
+}
+
+/// `spec_one`: the copy of a function for one shape, and what it uses.
+priv fn SpecConstr.make_copy(mut c: SpecConstr, mut s: Store, env: ScEnv, f: ScFun, move p: ScShape, number: u64) -> (ScUsage, ScCopy) {
+    let unique = s.uniques.take(mut c.uniques)
+    let subst = env.subst
+    for v in p.vars { subst = s.extend_in_scope(subst, v) }
+    subst = s.extend_subst_list(subst, f.vars, p.args)
+    let (inner, extra) = s.subst_bndrs(subst, s.add_vars(f.vars[p.args.len()..]))
+    let (usage, body) = c.expr(mut s, ScEnv { subst: inner, ..env }, f.body)
+    let (vars, args) = c.without_dictionaries(mut s, p)
+    let ty = s.expr_type(body)
+    let (lams, given, sig) = c.spec_info(mut s, f, p, s.vars_of(extra).to_vec())
+
+    let name = s.var_name(f.v)
+    let text: Vec<u8> = ['$', 's']
+    text.push_bytes(s.names.text_of(s.occ_fs(name).id))
+    let v = s.mk_local_id(s.mk_internal_name(unique, OccName { space: .Var, text: s.str(text) }, s.name_span(name)), s.wired.many_ty, s.mk_lam_types(s.add_vars(lams), ty))
+    let info = s.id_info(v)
+    info.dmd_sig = sig
+    for w in lams { if s.is_id(w) { info.arity += 1 } }
+    v = s.set_id_info(v, info)
+    if s.is_join_id(f.v) { v = s.as_join_id(v, given.len().to_u32()) }
+    v = s.as_worker_like_id(v)
+
+    // `mkSeqs`
+    let e = body
+    for i in 0..p.strict.len() {
+        let w = p.strict[p.strict.len() - 1 - i]
+        if s.wants_cbv(w, false) { e = s.add_expr(.Case { scrut: s.mk_var(w), binder: w, ty, alts: s.add_alts([Alt { con: .Default, vars: Vars {}, rhs: e }]) }) }
+    }
+    let title: Vec<u8> = ['S', 'C', ':']
+    title.push_bytes(s.names.text_of(s.occ_fs(name).id))
+    title.push_str("$number")
+    let call = s.mk_var_apps(s.mk_var(v), s.add_vars(given))
+    let rule = s.mk_rule(c.opts.module_, true, true, s.str(title), s.id_activation(f.v), name, s.add_vars(vars), args, call)
+    (usage, ScCopy { shape: move p, rule: s.add_rule(rule), v, rhs: s.mk_lams_of(lams, e) })
+}
+
+/// `generaliseDictPats`: a rule says nothing about dictionaries that depend on types alone.
+priv fn SpecConstr.without_dictionaries(mut c: SpecConstr, mut s: Store, p: ScShape) -> (Vec<Var>, Vec<Expr>) {
+    let own = s.add_all_to_set(fhc.exact.Map64 {}, p.vars)
+    let more: Vec<Var> = []
+    let args = p.args.clone()
+    for i in 0..args.len() {
+        if s.expr(args[i]) is .Type { .. } | .Coercion { .. } { continue }
+        let ty = s.expr_type(args[i])
+        if !s.type_determines_value(ty) || !s.maps.disjoint(s.expr_free_vars(args[i]), own) { continue }
+        let unique = s.uniques.take(mut c.uniques)
+        let v = s.mk_sys_local_or_co_var("dict", unique, s.wired.many_ty, ty)
+        more.push(v)
+        args[i] = s.mk_var(v)
+    }
+    let vars = p.vars.clone()
+    while more.try_pop() is .Some(v) { vars.push(v) }
+    (move vars, move args)
+}
+
+/// `calcSpecInfo`: the variables that the copy binds, what its rule gives it, and its signature. `extra`: the function's own arguments behind those of the shape.
+priv fn SpecConstr.spec_info(mut c: SpecConstr, mut s: Store, f: ScFun, p: ScShape, extra: [Var]) -> (Vec<Var>, Vec<Var>, u32) {
+    let (dmds, div) = s.split_dmd_sig(s.id_info(f.v).dmd_sig)
+    let known = fhc.exact.Map64 {}
+    let n = 0u64
+    for e in p.args {
+        if s.expr(e) is .Type { .. } { continue }
+        if n < dmds.len() {
+            let d = if dmds[n] == 0 { TOP_D } else { c.d.read(s.demand_bytes(dmds[n])) }
+            known = c.shape_demands(mut s, known, d, e)
+        }
+        n += 1
+    }
+    let lams: Vec<Var> = []
+    for v in p.vars {
+        let at = s.maps.get(known, s.unique(v))
+        if !s.is_id(v) { lams.push(v) } else if at == 0 || at - 1 == TOP_D.code { lams.push(s.set_id_demand(v, 0)) } else {
+            let bytes: Vec<u8> = []
+            c.d.write(Dmd { code: at - 1 }, mut bytes)
+            lams.push(s.set_id_demand(v, s.add_demand(bytes)))
+        }
+    }
+    let given = p.vars.clone()
+    let all = p.vars.clone()
+    for v in extra { all.push(v) }
+    if s.needs_void_arg(f.v, f.vars, all) {
+        lams.push(s.void_arg_id())
+        given.push(s.known_id(fhc.exact.builtin.VOID_PRIM_ID_KEY))
+    }
+    for v in extra {
+        if s.is_id(v) && n < dmds.len() {
+            lams.push(s.set_id_demand(v, dmds[n]))
+            n += 1
+        } else { lams.push(v) }
+    }
+    let demands: Vec<u32> = []
+    for v in lams { if s.is_id(v) { demands.push(s.id_info(v).demand) } }
+    (move lams, move given, s.closed_dmd_sig(demands, div))
+}
+
+/// `go_one` of `calcSpecInfo`: what a demand on an argument of this shape says about the variables in it.
+priv fn SpecConstr.shape_demands(mut c: SpecConstr, mut s: Store, known: fhc.exact.Map64, d: Dmd, e: Expr) -> fhc.exact.Map64 {
+    if s.expr(e) is .Var { v } {
+        let at = s.maps.get(known, s.unique(v))
+        let both = if at == 0 { d } else { c.d.plus(Dmd { code: at - 1 }, d) }
+        return s.maps.insert(known, s.unique(v), both.code + 1)
+    }
+    let (head, args) = s.collect_args(e)
+    if !(s.expr(head) is .Var { .. }) { return known }
+    let .Some((_, fields)) = c.d.view_prod(args.len(), d.sub()) else { return known }
+    let out = known
+    for i in 0..args.len() { out = c.shape_demands(mut s, out, fields[i], args[i]) }
+    out
+}
+
+// ---- Shapes ----
+
+/// `callToPats`: the shape of a call's arguments, or nothing if a copy for it would gain nothing.
+priv fn SpecConstr.shape_of(mut c: SpecConstr, mut s: Store, env: ScEnv, f: ScFun, args: fhc.exact.List, values: fhc.exact.Map64) -> Option<ScShape> {
+    let scope = s.force(env.subst.in_scope)
+    let out: Vec<Expr> = []
+    let strict: Vec<Var> = []
+    // Up to the last argument that gains something
+    let (useful, useful_strict) = (0u64, 0u64)
+    for i in 0..std.num.min(args.len.to_u64(), f.uses.len()) {
+        let (gains, e) = c.arg_shape(mut s, env, scope, values, s.expr_at(args, i.to_u32()), f.uses[i], false, mut strict)
+        out.push(e)
+        if gains {
+            useful = out.len()
+            useful_strict = strict.len()
+        }
+    }
+    if useful == 0 { return .None }
+    if !s.is_join_id(f.v) {
+        out.truncate(useful)
+        strict.truncate(useful_strict)
+    }
+    for e in out { if s.expr(e) is .Type { ty } {
+        // `bad_covars`
+        let free = s.ty_co_vars_of_type(ty)
+        let vars: Vec<u32> = []
+        s.maps.values(free, mut vars)
+        for at in vars { if s.is_id(Var { id: at }) && !s.in_set(scope, Var { id: at }) { return .None } }
+    } }
+    let tvs: Vec<Var> = []
+    let ids: Vec<Var> = []
+    for v in s.vars_of(s.exprs_free_vars_list(out)).to_vec() {
+        if s.in_set(scope, v) { continue }
+        if s.is_ty_var(v) { tvs.push(v) } else {
+            let ty = s.expand_type_synonyms(s.var_type(v))
+            ids.push(s.set_var_type(v, ty))
+        }
+    }
+    let vars = s.vars_of(s.scoped_sort(s.add_vars(tvs))).to_vec()
+    vars.append_move(move ids)
+    .Some(ScShape { vars: move vars, args: move out, strict: move strict })
+}
+
+/// `argToPat`: what a rule has in place of an argument, and whether that says more than "anything". `marked`: it is in a strict field; variables for such ones go
+/// into `strict`.
+priv fn SpecConstr.arg_shape(mut c: SpecConstr, mut s: Store, env: ScEnv, scope: fhc.exact.Map64, values: fhc.exact.Map64, e: Expr, used: u32, marked: bool, mut strict: Vec<Var>) -> (bool, Expr) {
+    match s.expr(e) {
+        .Type { .. } => return (false, e)
+        .Tick { e: inner, .. } | .Let { body: inner, .. } => return c.arg_shape(mut s, env, scope, values, inner, used, marked, mut strict)
+        .Cast { e: inner, co } => {
+            let before = strict.len()
+            let (gains, new) = c.arg_shape(mut s, env, scope, values, inner, used, marked, mut strict)
+            let (from, to) = (s.coercion_l_kind(co), s.coercion_r_kind(co))
+            if !gains {
+                strict.truncate(before)
+                return c.anything(mut s, to, marked, mut strict)
+            }
+            let unique = s.uniques.take(mut c.uniques)
+            let name = s.mk_system_name(unique, .TyVar, s.intern("sg"))
+            let v = s.mk_co_var(name, s.mk_coercion_type(.Representational, from, to))
+            return (true, s.add_expr(.Cast { e: new, co: s.mk_co_var_co(v) }))
+        }
+        _ => {}
+    }
+    let value = c.value_of(mut s, values, e)
+    if value > SC_LAMBDA {
+        let x = c.values[value.to_u64()]
+        if x.con is .Data { con } {
+            let known = used >= SC_LOOKED
+            let fields: Vec<u32> = []
+            if known {
+                known = false
+                let look = c.looks[(used - SC_LOOKED).to_u64()].clone()
+                for l in look { if s.same_datacon(l.con, con) {
+                    known = true
+                    fields = l.fields.clone()
+                } }
+            }
+            let all = !known && (env.force || c.opts.keen)
+            if known || all {
+                let n = s.datacon_header(con).univ_tvs.len
+                let marks = s.data_con_rep_strictness(con)
+                let out = s.mk_var(s.data_con_work_id(con))
+                let k = 0u64
+                for i in 0..x.args.len {
+                    let arg = s.expr_at(x.args, i)
+                    if i < n {
+                        out = s.mk_app(out, arg)
+                        continue
+                    }
+                    let at = (i - n).to_u64()
+                    if !all && at >= fields.len() { break }
+                    let own = false
+                    if !(s.expr(arg) is .Type { .. }) {
+                        own = marks[k]
+                        k += 1
+                    }
+                    let (_, new) = c.arg_shape(mut s, env, scope, values, arg, if all { SC_USED } else { fields[at] }, own, mut strict)
+                    out = s.mk_app(out, new)
+                }
+                return (true, out)
+            }
+        }
+    }
+    if s.expr(e) is .Var { v } { if env.force || used >= SC_LOOKED {
+        let is_value = if s.is_local_id(v) { s.in_set(scope, v) && s.maps.get(values, s.unique(v)) != 0 } else { is_value_unfolding(s.id_unfolding(v)) }
+        if is_value {
+            if marked { strict.push(v) }
+            return (true, e)
+        }
+    } }
+    let ty = s.expr_type(e)
+    c.anything(mut s, ty, marked, mut strict)
+}
+
+/// `wildCardPat`
+priv fn SpecConstr.anything(mut c: SpecConstr, mut s: Store, ty: Ty, marked: bool, mut strict: Vec<Var>) -> (bool, Expr) {
+    let unique = s.uniques.take(mut c.uniques)
+    let v = s.mk_sys_local_or_co_var("sc", unique, s.wired.many_ty, ty)
+    if marked { strict.push(v) }
+    (false, s.var_to_core_expr(v))
+}
