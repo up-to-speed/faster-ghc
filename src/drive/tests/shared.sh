@@ -10,7 +10,7 @@ export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home
-finish() { for d in one other/two other/three other/four other/five other/six other/seven other/eight; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
+finish() { for d in one other/two other/three other/four other/five other/six other/seven other/eight other/nine; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
 
@@ -121,6 +121,15 @@ export FHC_SHARE=off
 check "without sharing it compiles all" 0 "Ropes.Spliced" compiled
 unset FHC_SHARE
 check "to the same interface files" 0 "" same "$tmp/near" '*.dyn_hi'
+
+# A warning names a type as it is in scope.
+cd "$tmp/one" || exit 1
+printf 'module Ropes.Made (make) where\ndata Stuff = Stuff\nmake :: Stuff\nmake = Stuff\n' >ropes/src/Ropes/Made.hs
+printf '{-# OPTIONS_GHC -Wmissing-signatures #-}\nmodule Ropes.Maker (maker) where\nimport Ropes.Made\nmaker = make\n' >ropes/src/Ropes/Maker.hs
+sed -i '' 's/^\( *\)Ropes.Table$/&\n\1Ropes.Made\n\1Ropes.Maker/' ropes/ropes.cabal
+check "a warning names a type that isn't in scope" 0 "maker :: Ropes.Made.Stuff$" "$fhc" build all
+folder nine; sed -i '' 's/(make)/(make, Stuff)/' ropes/src/Ropes/Made.hs
+check "and is worded anew in a new folder where the type is in scope" 0 "maker :: Stuff$" "$fhc" build all
 
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled
