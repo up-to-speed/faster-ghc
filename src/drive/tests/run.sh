@@ -45,6 +45,9 @@ check() {
 # edit FILE FROM TO: replaces text and remembers how it was
 edit() { cp "$1" "$tmp/before"; edited=$1; sed "s/$2/$3/" "$tmp/before" >"$1"; cmp -s "$1" "$tmp/before" && echo "FAILED  nothing to edit in $1"; }
 undo() { cp "$tmp/before" "$edited"; }
+# stop SIGNAL TEXT: ends the processes whose command line has TEXT. It asks for the list of processes only once: pkill asks each process for its arguments, and many such questions
+# while processes start have brought macOS to a halt.
+stop() { ps -axo pid=,args= | grep -F -- "$2" | grep -v grep | awk '{print $1}' | xargs kill "$1" 2>/dev/null; }
 
 internal=shapes/src/Data/Shape/Internal.hs
 # Something cabal fetched, and a cp like GNU's, which refuses macOS's options.
@@ -250,7 +253,7 @@ check "test suites pass with it" 0 "Test suite app-test: PASS" "$fhc" test all
 check "with it there is nothing to do" 0 "^Up to date$" "$fhc" build all
 library=$(otool -L "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p')
 # Another one that waits for its turn would make it again.
-while pgrep -qf -- "--bundle [^ ]*${tmp##*/}"; do sleep 0.2; done
+sleep 15
 mv "$FHC_CACHE/bundles/$library" "$tmp/library"
 check "a program that nobody builds goes on working when the cache has lost its library" 0 "^hello$" "$shapely" hello
 check "a program whose library is gone is linked again" 0 "Linking" "$fhc" build shapely
@@ -315,7 +318,7 @@ undo
 open=/tmp/fhc-${tmp##*/}
 in_open_folder() { mkdir -m 755 "$open"; USER=${tmp##*/} FHC_SHARE=off "$fhc" build all; rmdir "$open" && ls "$FHC_CACHE/servers"; }
 check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{20}" in_open_folder
-pkill -f "$FHC_CACHE/servers/"
+stop -TERM "$FHC_CACHE/servers/"
 # Everything is up to date before each of these edits, so that nothing else can have the splice's module compiled again.
 "$fhc" test shapes-test >/dev/null 2>&1
 edit shapes/src/Data/Shape/Greeting.hs 'replicate n' 'replicate (n + 1)'
@@ -356,7 +359,7 @@ check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" bui
 check "-O1 works" 0 "area: ok" "$fhc" test shapes-test -O1
 check "-O1 leaves the -O0 build alone" 0 "^Up to date$" "$fhc" build all
 server=$(cat dist-newstyle/fhc/server)
-pkill -9 -f "$server"
+stop -KILL "$server"
 echo "-- another comment" >>$internal
 check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" build all
 echo "-- one more comment" >>$internal
