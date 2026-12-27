@@ -86,6 +86,8 @@ module are of these kinds:
   pieces of the program in its messages are parsed exactly and printed as GHC prints them. An error in the module's header or imports comes alone, without the errors and
   warnings behind it, because GHC reads that part once by itself. Behind the imports, the warnings that the parser had noted before it stopped come first; if it only notes errors
   and reads on to the end, its warnings are lost.
+- **Pragmas at the top of the file that GHC can't use** (`src/parse/header.blood`): an extension that doesn't exist, a `LANGUAGE` pragma that isn't a list of names, an
+  `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. An unknown option still goes to GHC, because fhc has no list of all options.
 - **Warnings that `-Werror` makes errors.**
 
 Still with GHC: wrong declarations of types, classes and instances, typed holes (`_`), modules that import themselves, and what the C preprocessor refuses.
