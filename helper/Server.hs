@@ -603,7 +603,9 @@ hooks work = emptyHooks
           pure (HscUpdate interface)
         other -> pure other
       T_HscBackend pipe env name source place full@HscRecomp {} -> do
-        let made = full {hscs_partial_iface = withoutPackages (hscs_partial_iface full)}
+        -- GHC doesn't write an interface that is as it remembers it, but somebody may have deleted the file since.
+        there <- doesFileExist (ml_hi_file place)
+        let made = full {hscs_partial_iface = withoutPackages (hscs_partial_iface full), hscs_old_iface_hash = if there then hscs_old_iface_hash full else Nothing}
         may <- readIORef (alongside work)
         if may && isApart (hsc_dflags env) then writeObject work pipe env place made else runPhase (T_HscBackend pipe env name source place made)
       -- The object file that 'writeObject' promised.

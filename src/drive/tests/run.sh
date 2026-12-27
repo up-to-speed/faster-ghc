@@ -2,7 +2,7 @@
 # Builds the example project beside this script in all the ways fhc has, and checks what comes out.
 # Needs ghc and cabal on PATH, and fhc built: `blood build fhc.main -o out/fhc`.
 # Usage: run.sh [WORD]    runs the checks whose names contain WORD, after those they rely on
-# FHC_COMPILER chooses the compiler, as for fhc.
+# FHC_COMPILER chooses the compiler, as for fhc. With another GHC than 9.8.4 on PATH, for which fhc has no compiler of its own, set it to `ghc`.
 { # bash reads all of this before it runs anything, so the file can be edited meanwhile.
 here=$(cd "$(dirname "$0")" && pwd)
 fhc=${FHC_PROGRAM:-$here/../../../out/fhc}
@@ -21,6 +21,8 @@ cd "$tmp/project" || exit 1
 finish() { "$fhc" clean; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
+# Whether fhc's own compilers can do the work of this GHC
+ported() { [ "$(ghc --numeric-version)" = 9.8.4 ]; }
 
 # check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
 check() {
@@ -182,8 +184,17 @@ check "an unknown target is an error" 1 "Cannot build the package nonsense, it i
 
 echo "-- a comment" >>$internal
 check "a comment recompiles one module" 0 "!Compiling Data.Shape " "$fhc" build all
-check "another compiler compiles everything again" 0 "Compiling Data.Shape " env FHC_COMPILER=$other "$fhc" build all
-check "and this one still has what it made" 0 "!Compiling" "$fhc" build all
+if ported; then
+    check "another compiler compiles everything again" 0 "Compiling Data.Shape " env FHC_COMPILER=$other "$fhc" build all
+    check "and this one still has what it made" 0 "!Compiling" "$fhc" build all
+fi
+if [ "$FHC_COMPILER" = ghc ]; then
+    interfaces() { find dist-newstyle/fhc/o0 -name '*.hi' | sort; }
+    before=$(interfaces)
+    rm -r dist-newstyle/fhc/o0
+    "$fhc" test all >/dev/null 2>&1; "$fhc" build all >/dev/null 2>&1
+    check "GHC's server writes again what somebody has deleted" 0 "!^<" diff <(echo "$before") <(interfaces)
+fi
 
 shapely=$(readlink "$("$fhc" list-bin shapely)")
 # Another process makes one library of all packages, and the next build that links uses it.
@@ -210,7 +221,7 @@ check "and runs" 0 "^hello$" "$fhc" run shapely -- hello
 mv "$tmp/library" "$FHC_CACHE/bundles/$library"
 export FHC_BUNDLE=off
 check "programs can do without it" 0 "Linking" relink
-check "then they load each package's own library" 0 "libHSbase" otool -L "$shapely"
+check "then they load each package's own library" 0 "libHS(base|ghc-internal)-" otool -L "$shapely"
 # A devenv shell points DEVELOPER_DIR to a folder of Nix without a compiler, and the first clang on PATH doesn't find its own headers.
 in_devenv() { rm -rf "$FHC_CACHE/start"; cp "$tmp/gnu/cp" "$tmp/gnu/clang"; DEVELOPER_DIR=$tmp/gnu PATH=$tmp/gnu:$PATH relink; }
 check "in a devenv shell a program links that is the first with its runtime options" 0 "Linking" in_devenv
@@ -282,7 +293,7 @@ check "a removed module is forgotten" 0 "!rror" "$fhc" build all
 check "packages that no module needs are named" 0 "^      - text-[0-9.]+ .exposed by flag -package-id text-" "$fhc" build lib:shapes --ghc-options=-Wunused-packages
 if [ "$FHC_COMPILER" != own ]; then
     echo "unused = 'x'" >>$internal
-    check "a warning names its own flag, and no group of flags" 0 "warning: \[GHC-40910\] \[-Wunused-top-binds\]$" "$fhc" build lib:shapes --ghc-options=-Wunused-top-binds
+    check "a warning names its own flag, and no group of flags" 0 "warning: (\[GHC-40910\] )?\[-Wunused-top-binds\]$" "$fhc" build lib:shapes --ghc-options=-Wunused-top-binds
     sed -i '' '$d' $internal
 fi
 check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all --ghc-options=-fforce-recomp
@@ -312,6 +323,14 @@ shim=$here/../../../bin/cabal
 # It starts out/fhc. If FHC_PROGRAM is another, that has something to do, and says -O0 where cabal says -O1.
 check "the shim builds with fhc" 0 "^Up to date$|^Build profile: .* -O0$" "$shim" build all
 check "the shim leaves the rest to cabal" 0 "^cabal-install version" "$shim" --version
+mkdir -p "$tmp/pulled/"{bin,helper,out}; cp "$shim" "${shim%cabal}fhc" "$tmp/pulled/bin"; touch "$tmp/pulled/helper/Splice.hs"
+printf '#!/bin/sh\necho "fhc gets: $*"\n' >"$tmp/pulled/out/fhc"; chmod +x "$tmp/pulled/out/fhc"
+check "the shims say nothing if fhc was built last" 0 "!tools/build.sh" "$tmp/pulled/bin/cabal" build
+touch -t 202601010000 "$tmp/pulled/out/fhc"
+for name in cabal fhc; do
+    check "bin/$name says that fhc is older than its helper programs" 0 "run .*/pulled/tools/build.sh$" "$tmp/pulled/bin/$name" build
+    check "and goes on" 0 "^fhc gets: .*build$" "$tmp/pulled/bin/$name" build
+done
 mkdir "$tmp/same"; printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "cabal gets: $*"\n' >"$tmp/same/cabal"; chmod +x "$tmp/same/cabal"
 check "fhc's own cabal stands in for the same version" 0 "!cabal gets" env "PATH=$tmp/same:$PATH" "$fhc" path --store-dir
 check "the real cabal has the other commands" 0 "^cabal gets: user-config diff$" env "PATH=$tmp/same:$PATH" "$fhc" user-config diff
@@ -407,13 +426,13 @@ printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Ti
 printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
 "$fhc" build all -v2 >log 2>&1
 check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
-check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
+ported && check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
 check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run tie
 check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
 rm -rf dist-newstyle/fhc
 check "another build finds them in the store" 0 "!Building 3" "$fhc" build all
 printf 'knots :: Knot -> String\n' >>rope-1.0/src/Rope/Knot.hs; pack rope-1.0
-check "a package that doesn't compile is an error" 1 "error: \[GHC-[0-9]+\]" "$fhc" build all
+check "a package that doesn't compile is an error" 1 "^src/Rope/Knot.hs:[0-9]+:1: error:" "$fhc" build all
 check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all
 printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot -> Int\nknots Loose = none\n' >rope-1.0/src/Rope/Knot.hs
 sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
@@ -437,6 +456,7 @@ check "GHC compiles what is too much for fhc's own compiler" 0 "!rror" "$fhc" bu
 check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs|^        heap overflow$" "$fhc" build endless
 endless 1
 check "the next build is fine" 0 "Compiling Endless" "$fhc" build all
+if ported; then
 # Two modules that fit into the memory for all exact compilers one after the other, but not together.
 for m in Large Larger; do
     { echo "module $m where"; for i in $(seq 300); do echo "data R$i = R$i { a$i :: Int, b$i :: [R$i], c$i :: Maybe Bool } | S$i Int | T$i deriving (Show, Read, Eq, Ord)"; done; } >src/$m.hs
@@ -446,6 +466,7 @@ large() { env FHC_COMPILER=exact FHC_SHARE=off "$fhc" build large -v2 -j2; }
 check "a module that doesn't fit beside another is compiled alone" 0 "^Large(r)? is compiled again, alone: .* 512 MB" large
 echo "-- changed" >>src/Large.hs; echo "-- changed" >>src/Larger.hs
 check "and at once in the next build, never by GHC" 0 "!compiled again|GHC compiles" large
+fi
 "$fhc" clean; unset FHC_MEMORY; cd "$tmp/project" || exit 1
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
 }
