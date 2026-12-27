@@ -1,9 +1,11 @@
+{-# LANGUAGE MagicHash #-}
 {-# OPTIONS_GHC -fcmm-sink -fcmm-elim-common-blocks -fspec-constr -fno-omit-interface-pragmas #-}
 -- | Single passes without the rest of @-O@.
-module Sunk (Token(..), scan, state) where
+module Sunk (Token(..), scan, state, far) where
 
 import Data.Char (isAlpha, isDigit, isSpace, ord)
 import Data.Word (Word8)
+import GHC.Exts (Int#, Word#, int2Word#, plusWord#, (+#))
 
 data Token = Word !Int !Int | Number !Int !Int | Sign !Char | End deriving (Show, Eq)
 
@@ -26,3 +28,7 @@ state b x y = case b of
   200 -> (y, x, fromIntegral b)
   _ | x > y -> state (b - 1) (x - y) y
     | otherwise -> state (b `div` 2) y (x + 1)
+
+-- | The two distances from @x@ are more than an 'Int' holds.
+far :: Int# -> Word#
+far x = case int2Word# (x +# 9000000000000000000#) of y -> plusWord# y 9000000000000000000##

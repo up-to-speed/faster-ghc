@@ -93,7 +93,7 @@ def order(ghc, place, args):
         d = known[i]; offers = exposed(d.get('exposed-modules', '')); names = []; paths = []
         for m in [n for n, u, _ in offers if not u] + d.get('hidden-modules', '').replace(',', ' ').split():
             for r in d.get('import-dirs', '').split():
-                p = r.strip('"') + '/' + m.replace('.', '/') + '.hi'
+                p = r.strip('"') + '/' + m.replace('.', '/') + ('.dyn_hi' if '-dynamic' in args else '.hi')
                 if os.path.exists(p): names.append(m); paths.append(p); break
         units.append({'id': unit(i), 'package': d.get('package-name', d['name']), 'offers': [{'name': n, 'unit': unit(u) if u else '', 'module_': m} for n, u, m in offers], 'depends': [], 'names': names, 'files': paths})
     # GHC makes these for all packages that it can see.
