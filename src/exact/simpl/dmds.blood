@@ -1,0 +1,448 @@
+/// The demands of one analysis, each kept only once. Interface files and `IdInfo` have them as bytes (core/demand.blood).
+///
+/// Ported from GHC.Types.Demand: what only the demand analyser calls.
+namespace fhc.exact.core
+
+/// `Demand`: its `Card` in the lowest three bits, above them its `SubDemand`. `absDmd` and `botDmd` have `botSubDmd`.
+@derive(Copy, Eq)
+pub struct Dmd { pub code: u32 = 18 }
+
+/// `SubDemand`: an index into `Dmds.subs`. The first twelve are the `Poly`s, by card, first the boxed ones.
+@derive(Copy, Eq)
+pub struct SubD { pub id: u32 = 2 }
+
+@derive(Copy)
+priv enum SubNode { Poly { unboxed: bool, card: u8 }, Call { card: u8, sub: SubD }, Prod { unboxed: bool, fields: fhc.exact.List } }
+
+/// `topSubDmd`, `botSubDmd`, `seqSubDmd`
+const TOP_SUB: SubD = SubD { id: 2 }
+const BOT_SUB: SubD = SubD { id: 11 }
+const SEQ_SUB: SubD = SubD { id: 6 }
+/// `topDmd`, `absDmd`, `botDmd`, `seqDmd`
+const TOP_D: Dmd = Dmd { code: 18 }
+const ABS_D: Dmd = Dmd { code: 88 }
+const BOT_D: Dmd = Dmd { code: 93 }
+const SEQ_D: Dmd = Dmd { code: 51 }
+
+pub struct Dmds {
+    priv subs: Vec<SubNode>
+    priv fields: Vec<Dmd>
+    /// The `Call`s by card and what follows, and the first `Prod` with a hash; `next` has the others with the same hash.
+    priv calls: Map<u64, u32>
+    priv prods: Map<u64, u32>
+    priv next: Vec<u32>
+    /// Lists of demands on arguments: each cell is a demand and the rest of the list; 0 is the empty list.
+    cells: Vec<(Dmd, u32)>
+}
+
+/// `DmdEnv`: demands on free variables by their unique numbers, and `Divergence`.
+@derive(Copy)
+struct DmdEnv { fvs: fhc.exact.Map64 = fhc.exact.Map64 {}, div: u8 = DUNNO }
+
+/// `DmdType`: `args` is a list in `Dmds.cells`. The default is `nopDmdType`.
+@derive(Copy)
+struct DmdTy { env: DmdEnv = DmdEnv {}, args: u32 = 0 }
+
+/// `glbCard`
+pub fn glb_card(a: u8, b: u8) -> u8 { CARD_OF_BITS[(CARD_BITS[a.to_u64()] & CARD_BITS[b.to_u64()]).to_u64()] }
+
+/// `plusCard`
+pub fn plus_card(a: u8, b: u8) -> u8 {
+    let (x, y) = (CARD_BITS[a.to_u64()], CARD_BITS[b.to_u64()])
+    CARD_OF_BITS[(x & y & 0b001 | (x | y) & 0b010 | (x | y | (x & y) << 1) & 0b100).to_u64()]
+}
+
+/// `n :* sd`
+fn Dmd.new(card: u8, sub: SubD) -> Dmd { Dmd { code: card.to_u32() | (if card_is_abs(card) { BOT_SUB.id } else { sub.id }) << 3 } }
+
+pub fn Dmd.card(d: Dmd) -> u8 { (d.code & 7).to_u8() }
+
+pub fn Dmd.sub(d: Dmd) -> SubD { SubD { id: d.code >> 3 } }
+
+fn sub_poly(unboxed: bool, card: u8) -> SubD { SubD { id: card.to_u32() + (if unboxed { 6 } else { 0 }) } }
+
+/// `polyFieldDmd`
+fn poly_field(unboxed: bool, card: u8) -> Dmd { Dmd.new(card, sub_poly(unboxed, card)) }
+
+/// `defaultFvDmd`
+fn default_fv(div: u8) -> Dmd { if div == DIVERGES { BOT_D } else { ABS_D } }
+
+/// `defaultArgDmd`
+fn default_arg(div: u8) -> Dmd { if div == DIVERGES { BOT_D } else if div == DUNNO { TOP_D } else { ABS_D } }
+
+/// `lubDivergence`
+fn lub_divergence(a: u8, b: u8) -> u8 { if a == DIVERGES { b } else if b == DIVERGES { a } else if a == b { a } else { DUNNO } }
+
+/// `plusDivergence`
+fn plus_divergence(a: u8, b: u8) -> u8 { if a == DUNNO && b == DUNNO { DUNNO } else if a == DIVERGES || b == DIVERGES { DIVERGES } else { EXN_OR_DIV } }
+
+pub fn Dmds.new() -> Dmds {
+    let d = Dmds { subs: [], fields: [], calls: Map.new(), prods: Map.new(), next: [], cells: [(Dmd {}, 0)] }
+    for i in 0..12u32 {
+        d.subs.push(.Poly { unboxed: i >= 6, card: (i % 6).to_u8() })
+        d.next.push(0)
+    }
+    d
+}
+
+priv fn Dmds.add(mut d: Dmds, n: SubNode, next: u32) -> SubD {
+    d.subs.push(n)
+    d.next.push(next)
+    SubD { id: (d.subs.len() - 1).to_u32() }
+}
+
+/// `mkCall`
+fn Dmds.call(mut d: Dmds, card: u8, sub: SubD) -> SubD {
+    if card == C_0N && sub == TOP_SUB { return sub }
+    let key = card.to_u64() | sub.id.to_u64() << 3
+    if d.calls.get_cloned(key) is .Some(id) { return SubD { id } }
+    let new = d.add(.Call { card, sub }, 0)
+    d.calls.insert(key, new.id)
+    new
+}
+
+/// `mkProd`
+fn Dmds.prod(mut d: Dmds, unboxed: bool, fields: [Dmd]) -> SubD {
+    if fields.len() == 0 { return sub_poly(unboxed, C_00) }
+    let first = fields[0]
+    if first == ABS_D || first == BOT_D || first == poly_field(unboxed, first.card()) {
+        let same = true
+        for f in fields { if !d.is_same(f, first) { same = false } }
+        if same { return sub_poly(unboxed, first.card()) }
+    }
+    let hash = if unboxed { 7u64 } else { 3 }
+    for f in fields { hash = (hash ^ f.code.to_u64()).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hash >> 29 }
+    let head = d.prods.get_cloned(hash) ?? 0
+    let at = head
+    while at != 0 {
+        if d.subs[at.to_u64()] is .Prod { unboxed: b, fields: l } {
+            if b == unboxed && l.len.to_u64() == fields.len() {
+                let from = l.from.to_u64()
+                if d.fields[from..from + fields.len()] == fields { return SubD { id: at } }
+            }
+        }
+        at = d.next[at.to_u64()]
+    }
+    let from = d.fields.len().to_u32()
+    for f in fields { d.fields.push(f) }
+    let new = d.add(.Prod { unboxed, fields: fhc.exact.List { from, len: fields.len().to_u32() } }, head)
+    d.prods.insert(hash, new.id)
+    new
+}
+
+/// `==` of two demands. Equal numbers are more than is needed: a `Prod` or a `Call` equals a `Poly` that can be seen as the same, but not the other way round.
+fn Dmds.is_same(d: Dmds, x: Dmd, y: Dmd) -> bool { x == y || x.card() == y.card() && !card_is_abs(x.card()) && d.is_same_sub(x.sub(), y.sub()) }
+
+priv fn Dmds.is_same_sub(d: Dmds, x: SubD, y: SubD) -> bool {
+    if x == y { return true }
+    match d.subs[x.id.to_u64()] {
+        .Poly { .. } => false
+        .Call { card, sub } => match d.view_call(y) { .Some((other, inner)) => card == other && d.is_same_sub(sub, inner), .None => false }
+        .Prod { unboxed, fields } => {
+            let (other, ys) = d.view_prod(fields.len.to_u64(), y) ?? return false
+            if unboxed != other { return false }
+            for i in 0..ys.len() { if !d.is_same(d.fields[fields.from.to_u64() + i], ys[i]) { return false } }
+            true
+        }
+    }
+}
+
+/// `viewProd`: whether it is unboxed, and the demands on `n` fields.
+fn Dmds.view_prod(d: Dmds, n: u64, sub: SubD) -> Option<(bool, Vec<Dmd>)> {
+    match d.subs[sub.id.to_u64()] {
+        .Prod { unboxed, fields } => if fields.len.to_u64() == n { .Some((unboxed, d.fields[fields.from.to_u64()..fields.from.to_u64() + n].to_vec())) } else { .None }
+        .Poly { unboxed, card } => .Some((unboxed, Vec.filled<Dmd>(n, poly_field(unboxed, card))))
+        .Call { .. } => .None
+    }
+}
+
+/// The demands on the fields if `sub` is a `Prod`.
+fn Dmds.fields_of(d: Dmds, sub: SubD) -> Option<Vec<Dmd>> {
+    match d.subs[sub.id.to_u64()] { .Prod { fields, .. } => .Some(d.fields[fields.from.to_u64()..(fields.from + fields.len).to_u64()].to_vec()), _ => .None }
+}
+
+/// Its parts if `sub` is a `Call`.
+fn Dmds.call_of(d: Dmds, sub: SubD) -> Option<(u8, SubD)> { match d.subs[sub.id.to_u64()] { .Call { card, sub: inner } => .Some((card, inner)), _ => .None } }
+
+/// Whether a `Prod` or a `Poly` is unboxed.
+fn Dmds.is_unboxed(d: Dmds, sub: SubD) -> bool { match d.subs[sub.id.to_u64()] { .Prod { unboxed, .. } | .Poly { unboxed, .. } => unboxed, .Call { .. } => false } }
+
+/// `viewCall`
+fn Dmds.view_call(d: Dmds, sub: SubD) -> Option<(u8, SubD)> {
+    match d.subs[sub.id.to_u64()] {
+        .Call { card, sub: inner } => .Some((card, inner))
+        .Poly { card, .. } => .Some((card, if card_is_abs(card) { BOT_SUB } else { sub_poly(false, card) }))
+        .Prod { .. } => .None
+    }
+}
+
+/// `peelCallDmd`
+fn Dmds.peel_call(d: Dmds, sub: SubD) -> (u8, SubD) { d.view_call(sub) ?? (C_0N, TOP_SUB) }
+
+/// `peelManyCalls`
+pub fn Dmds.peel_calls(d: Dmds, k: u32, sub: SubD) -> (u8, SubD) {
+    let (card, at) = (C_11, sub)
+    for _ in 0..k {
+        let (m, inner) = d.view_call(at) ?? return (C_0N, TOP_SUB)
+        card = mult_card(card, m)
+        at = inner
+    }
+    (card, at)
+}
+
+/// `mkCalledOnceDmds`
+fn Dmds.called_once(mut d: Dmds, arity: u32, sub: SubD) -> SubD {
+    let at = sub
+    for _ in 0..arity { at = d.call(C_11, at) }
+    at
+}
+
+/// `unboxDeeplyDmd`
+fn Dmds.unbox_deeply(mut d: Dmds, x: Dmd) -> Dmd {
+    if x == ABS_D || x == BOT_D || !card_is_strict(x.card()) { return x }
+    match d.subs[x.sub().id.to_u64()] {
+        .Poly { card, .. } => Dmd.new(x.card(), sub_poly(true, card))
+        .Prod { fields, .. } => {
+            let out: Vec<Dmd> = []
+            for i in fields.from..fields.from + fields.len { out.push(d.unbox_deeply(d.fields[i.to_u64()])) }
+            Dmd.new(x.card(), d.prod(true, out))
+        }
+        .Call { .. } => x
+    }
+}
+
+/// `multDmd`
+fn Dmds.mult(mut d: Dmds, n: u8, x: Dmd) -> Dmd {
+    if n == C_11 { return x }
+    if n == C_00 || x == ABS_D { return ABS_D }
+    if n == C_10 { return if card_is_strict(x.card()) { BOT_D } else { ABS_D } }
+    if x == BOT_D { return if card_is_strict(n) { BOT_D } else { ABS_D } }
+    Dmd.new(mult_card(n, x.card()), d.mult_sub(glb_card(C_1N, n), x.sub()))
+}
+
+/// `multSubDmd`
+fn Dmds.mult_sub(mut d: Dmds, n: u8, sub: SubD) -> SubD {
+    if n == C_11 { return sub }
+    if n == C_00 { return SEQ_SUB }
+    match d.subs[sub.id.to_u64()] {
+        .Poly { unboxed, card } => if n == C_10 { if card_is_strict(card) { BOT_SUB } else { SEQ_SUB } } else { sub_poly(unboxed, mult_card(n, card)) }
+        .Call { card, sub: inner } => if n == C_10 { if card_is_strict(card) { BOT_SUB } else { SEQ_SUB } } else { d.call(mult_card(n, card), inner) }
+        .Prod { unboxed, fields } => {
+            let out: Vec<Dmd> = []
+            for i in fields.from..fields.from + fields.len { out.push(d.mult(n, d.fields[i.to_u64()])) }
+            d.prod(unboxed, out)
+        }
+    }
+}
+
+/// `lazifyIfStrict`
+priv fn Dmds.lazify_if_strict(mut d: Dmds, n: u8, sub: SubD) -> SubD { d.mult_sub(glb_card(C_01, n), sub) }
+
+/// `lubDmd`
+fn Dmds.lub(mut d: Dmds, x: Dmd, y: Dmd) -> Dmd {
+    if x == BOT_D || x == y { return y }
+    if y == BOT_D { return x }
+    Dmd.new(lub_card(x.card(), y.card()), d.lub_sub(x.sub(), y.sub()))
+}
+
+/// `lubSubDmd`
+fn Dmds.lub_sub(mut d: Dmds, x: SubD, y: SubD) -> SubD {
+    if x == BOT_SUB { return y }
+    if y == BOT_SUB { return x }
+    if x == TOP_SUB || y == TOP_SUB { return TOP_SUB }
+    d.both_sub(x, y, false)
+}
+
+/// `plusDmd`
+fn Dmds.plus(mut d: Dmds, x: Dmd, y: Dmd) -> Dmd {
+    if x == ABS_D { return y }
+    if y == ABS_D { return x }
+    let (a, b) = (d.lazify_if_strict(x.card(), x.sub()), d.lazify_if_strict(y.card(), y.sub()))
+    Dmd.new(plus_card(x.card(), y.card()), d.plus_sub(a, b))
+}
+
+/// `plusSubDmd`
+fn Dmds.plus_sub(mut d: Dmds, x: SubD, y: SubD) -> SubD {
+    if x == SEQ_SUB { return y }
+    if y == SEQ_SUB { return x }
+    let strict = sub_poly(false, C_1N)
+    if x == strict || y == strict { return strict }
+    d.both_sub(x, y, true)
+}
+
+/// What `lubSubDmd` and `plusSubDmd` have in common, once neither side decides alone.
+priv fn Dmds.both_sub(mut d: Dmds, x: SubD, y: SubD, plus: bool) -> SubD {
+    let (a, b) = (d.subs[x.id.to_u64()], d.subs[y.id.to_u64()])
+    match (a, b) {
+        (.Prod { unboxed, fields }, .Poly { unboxed: other, card }) => d.field_wise(unboxed && other, fields, fields.from, .Some(poly_field(other, card)), plus)
+        (.Poly { unboxed: other, card }, .Prod { unboxed, fields }) => d.field_wise(unboxed && other, fields, fields.from, .Some(poly_field(other, card)), plus)
+        (.Prod { unboxed, fields }, .Prod { unboxed: other, fields: others }) => {
+            if fields.len != others.len { return TOP_SUB }
+            d.field_wise(unboxed && other, fields, others.from, .None, plus)
+        }
+        (.Poly { unboxed, card }, .Poly { unboxed: other, card: more }) => sub_poly(unboxed && other, if plus { plus_card(card, more) } else { lub_card(card, more) })
+        (.Prod { .. }, .Call { .. }) | (.Call { .. }, .Prod { .. }) => TOP_SUB
+        _ => {
+            // One is a `Call`, the other a `Call` or a `Poly`.
+            let (n, inner) = d.view_call(x) ?? return TOP_SUB
+            let (m, other) = d.view_call(y) ?? return TOP_SUB
+            let sub = d.lub_sub(inner, other)
+            d.call(if plus { plus_card(n, m) } else { lub_card(n, m) }, sub)
+        }
+    }
+}
+
+priv fn Dmds.field_wise(mut d: Dmds, unboxed: bool, fields: fhc.exact.List, others: u32, all: Option<Dmd>, plus: bool) -> SubD {
+    let out: Vec<Dmd> = []
+    for i in 0..fields.len {
+        let x = d.fields[(fields.from + i).to_u64()]
+        let y = match all { .Some(y) => y, .None => d.fields[(others + i).to_u64()] }
+        // GHC puts the demand of the `Poly` first; both functions are symmetric.
+        out.push(if plus { d.plus(x, y) } else { d.lub(x, y) })
+    }
+    d.prod(unboxed, out)
+}
+
+/// `isWeakDmd`
+fn Dmds.is_weak(d: Dmds, x: Dmd) -> bool { !card_is_strict(x.card()) && d.is_plus_idem(x) }
+
+/// `isCardNonOnce`
+priv fn card_is_non_once(c: u8) -> bool { card_is_abs(c) || !card_is_used_once(c) }
+
+priv fn Dmds.is_plus_idem(d: Dmds, x: Dmd) -> bool {
+    if x == ABS_D || x == BOT_D { return true }
+    if !card_is_non_once(x.card()) { return false }
+    match d.subs[x.sub().id.to_u64()] {
+        .Poly { .. } => true
+        .Prod { fields, .. } => {
+            for i in fields.from..fields.from + fields.len { if !d.is_plus_idem(d.fields[i.to_u64()]) { return false } }
+            true
+        }
+        .Call { card, .. } => card_is_non_once(card)
+    }
+}
+
+/// `trimBoxity`
+fn Dmds.trim_boxity(mut d: Dmds, x: Dmd) -> Dmd { if x == ABS_D || x == BOT_D { x } else { Dmd.new(x.card(), d.trim_boxity_sub(x.sub())) } }
+
+priv fn Dmds.trim_boxity_sub(mut d: Dmds, sub: SubD) -> SubD {
+    match d.subs[sub.id.to_u64()] {
+        .Poly { card, .. } => sub_poly(false, card)
+        .Prod { fields, .. } => {
+            let out: Vec<Dmd> = []
+            for i in fields.from..fields.from + fields.len { out.push(d.trim_boxity(d.fields[i.to_u64()])) }
+            d.prod(false, out)
+        }
+        .Call { card, sub: inner } => {
+            let new = d.trim_boxity_sub(inner)
+            d.call(card, new)
+        }
+    }
+}
+
+/// `transferBoxity`
+fn Dmds.transfer_boxity(mut d: Dmds, from: Dmd, to: Dmd) -> Dmd {
+    if card_is_abs(from.card()) || card_is_abs(to.card()) { return to }
+    let (a, b) = (d.subs[from.sub().id.to_u64()], d.subs[to.sub().id.to_u64()])
+    if a is .Poly { unboxed, .. } && b is .Poly { card, .. } { return Dmd.new(to.card(), sub_poly(unboxed, card)) }
+    let n = if b is .Prod { fields, .. } { fields.len } else if a is .Prod { fields, .. } { fields.len } else { return d.trim_boxity(to) }
+    let (unboxed, froms) = d.view_prod(n.to_u64(), from.sub()) ?? return d.trim_boxity(to)
+    let (_, tos) = d.view_prod(n.to_u64(), to.sub()) ?? return d.trim_boxity(to)
+    let out: Vec<Dmd> = []
+    for i in 0..tos.len() { out.push(d.transfer_boxity(froms[i], tos[i])) }
+    Dmd.new(to.card(), d.prod(unboxed, out))
+}
+
+// ---- Bytes ----
+
+/// Reads a demand from the bytes that interface files hold (`Store.demand_bytes`).
+pub fn Dmds.read(mut d: Dmds, bytes: [u8]) -> Dmd {
+    let at = 0u64
+    d.read_at(bytes, mut at)
+}
+
+fn Dmds.read_at(mut d: Dmds, b: [u8], mut at: u64) -> Dmd {
+    let card = b[at]
+    at += 1
+    if card_is_abs(card) { return Dmd.new(card, BOT_SUB) }
+    Dmd.new(card, d.read_sub(b, mut at))
+}
+
+priv fn Dmds.read_sub(mut d: Dmds, b: [u8], mut at: u64) -> SubD {
+    match b[at] {
+        0 => {
+            at += 3
+            sub_poly(b[at - 2] == 0, b[at - 1])
+        }
+        1 => {
+            let card = b[at + 1]
+            at += 2
+            let sub = d.read_sub(b, mut at)
+            d.call(card, sub)
+        }
+        _ => {
+            let unboxed = b[at + 1] == 0
+            let (n, next) = sleb_at(b, at + 2)
+            at = next
+            let out: Vec<Dmd> = []
+            for _ in 0..n { out.push(d.read_at(b, mut at)) }
+            d.prod(unboxed, out)
+        }
+    }
+}
+
+/// The bytes of a demand.
+pub fn Dmds.write(d: Dmds, x: Dmd, mut out: Vec<u8>) {
+    out.push(x.card())
+    if !card_is_abs(x.card()) { d.write_sub(x.sub(), mut out) }
+}
+
+priv fn Dmds.write_sub(d: Dmds, sub: SubD, mut out: Vec<u8>) {
+    match d.subs[sub.id.to_u64()] {
+        .Poly { unboxed, card } => out.push_bytes([0, if unboxed { 0 } else { 1 }, card])
+        .Call { card, sub: inner } => {
+            out.push_bytes([1, card])
+            d.write_sub(inner, mut out)
+        }
+        .Prod { unboxed, fields } => {
+            out.push_bytes([2, if unboxed { 0 } else { 1 }])
+            push_sleb(mut out, fields.len.to_i64())
+            for i in fields.from..fields.from + fields.len { d.write(d.fields[i.to_u64()], mut out) }
+        }
+    }
+}
+
+// ---- Lists of demands on arguments ----
+
+fn Dmds.cons(mut d: Dmds, x: Dmd, rest: u32) -> u32 {
+    d.cells.push((x, rest))
+    (d.cells.len() - 1).to_u32()
+}
+
+fn Dmds.list(mut d: Dmds, l: [Dmd]) -> u32 {
+    let at = 0u32
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        at = d.cons(l[i], at)
+    }
+    at
+}
+
+fn Dmds.items(d: Dmds, list: u32) -> Vec<Dmd> {
+    let out: Vec<Dmd> = []
+    let at = list
+    while at != 0 {
+        let (x, rest) = d.cells[at.to_u64()]
+        out.push(x)
+        at = rest
+    }
+    out
+}
+
+/// `etaExpandDmdType` for the arguments: as many demands as asked for.
+fn Dmds.expand_args(d: Dmds, n: u64, args: u32, div: u8) -> Vec<Dmd> {
+    let out = d.items(args)
+    while out.len() < n { out.push(default_arg(div)) }
+    out
+}

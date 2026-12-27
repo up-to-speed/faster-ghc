@@ -1,0 +1,942 @@
+/// The demand analyser: how often and how deeply a function uses its arguments, and how a binding is used. The worker/wrapper pass and the simplifier go by it.
+///
+/// An expression is analysed together with the demand on its result (`SubD`). What comes out is a `DmdTy`: the demands on its free variables and on the arguments it still
+/// takes. The functions of a recursive group are analysed until their signatures stay the same, from the most hopeful signature on, at most ten times.
+///
+/// Ported from GHC.Core.Opt.DmdAnal, and from GHC.Types.Demand what it does with the types of demands.
+namespace fhc.exact.core
+
+/// `DmdAnalOpts`: `-fdicts-strict`, whether the last word about unboxing is spoken here (not in the last pass), `-fdmd-unbox-width`, `-fmax-worker-args`.
+@derive(Copy)
+pub struct DmdOpts { pub strict_dicts: bool = false, pub boxity: bool = true, pub unbox_width: u32 = 3, pub max_worker_args: u32 = 10 }
+
+struct DmdAnal {
+    d: Dmds
+    opts: DmdOpts
+    rec_cons: RecCons
+    /// The signatures that `AnalEnv.sigs` leads to, and whether each function is at the top level. The first isn't used.
+    sigs: Vec<(DmdTy, bool)>
+    /// Signatures with demands on free variables, by the id of the `Var`. Its `IdInfo` has the rest.
+    full: Map<u32, DmdTy>
+    /// 1 more than the place in `Store.demands`, by the code of a demand
+    places: Map<u32, u32>
+    depth: u32
+}
+
+/// `AnalEnv`: `sigs` leads from the functions in scope to places in `DmdAnal.sigs`. `virgin`: no signature comes from an earlier round.
+@derive(Copy)
+struct AnalEnv { sigs: fhc.exact.Map64 = fhc.exact.Map64 {}, virgin: bool = true, strict_dicts: bool = false }
+
+/// `dmdAnalProgram`
+pub fn Store.dmd_anal_program(mut s: Store, opts: DmdOpts, rules: [u32], binds: [Bind]) -> Vec<Bind> {
+    let a = DmdAnal { d: Dmds.new(), opts, rec_cons: RecCons.new(), sigs: [(DmdTy {}, true)], full: Map.new(), places: Map.new(), depth: 0 }
+    let from_rules = s.rules_rhs_free_ids(rules)
+    let env = AnalEnv { strict_dicts: opts.strict_dicts }
+    let sides: Vec<DownBind> = []
+    for b in binds {
+        let side = a.bind_down(mut s, true, s.enter_dfun(env, b), TOP_SUB, b)
+        env = side.env
+        sides.push(move side)
+    }
+    let ty = DmdTy {}
+    let out: Vec<Bind> = []
+    while sides.try_pop() is .Some(side) {
+        // `keep_alive_roots`
+        let roots: Vec<Var> = []
+        for v in s.bind_vars(binds[sides.len()]) { if s.is_exported_id(v) || s.maps.has(from_rules, s.unique(v)) { roots.push(v) } }
+        let used = a.roots(mut s, side.env, roots)
+        ty.env = a.plus_env(mut s, ty.env, used)
+        let (rest, b) = a.finish_down(mut s, true, side, ty)
+        ty = rest
+        out.push(b)
+    }
+    out.reverse()
+    move out
+}
+
+// ---- Environments ----
+
+/// `enterDFun`: the functions that make dictionaries aren't strict in dictionaries. GHC keeps that for all that comes after them.
+priv fn Store.enter_dfun(s: Store, env: AnalEnv, b: Bind) -> AnalEnv {
+    for v in s.bind_vars(b) { if s.id_details(v) is .DFun { .. } { return AnalEnv { strict_dicts: false, ..env } } }
+    env
+}
+
+/// `addInScopeAnalEnv`
+priv fn Store.shadow_sig(mut s: Store, env: AnalEnv, v: Var) -> AnalEnv { AnalEnv { sigs: s.maps.delete(env.sigs, s.unique(v)), ..env } }
+
+/// `extendAnalEnv`
+priv fn DmdAnal.extend(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, v: Var, sig: DmdTy) -> AnalEnv {
+    a.sigs.push((sig, top))
+    AnalEnv { sigs: s.maps.insert(env.sigs, s.unique(v), (a.sigs.len() - 1).to_u32()), ..env }
+}
+
+/// `extendAnalEnvs`
+priv fn DmdAnal.extend_all(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, pairs: [Pair]) -> AnalEnv {
+    let out = env
+    for p in pairs {
+        let sig = a.sig_of(mut s, p.v)
+        out = a.extend(mut s, top, out, p.v, sig)
+    }
+    out
+}
+
+// ---- Demands on free variables ----
+
+/// `lookupDmdEnv`
+priv fn DmdEnv.get(e: DmdEnv, s: Store, key: u64) -> Dmd {
+    let code = s.maps.get(e.fvs, key)
+    if code == 0 { default_fv(e.div) } else { Dmd { code } }
+}
+
+/// `addVarDmd`
+priv fn DmdAnal.add_var(mut a: DmdAnal, mut s: Store, ty: DmdTy, v: Var, x: Dmd) -> DmdTy {
+    let key = s.unique(v)
+    let new = a.d.plus(x, ty.env.get(s, key))
+    DmdTy { env: DmdEnv { fvs: s.maps.insert(ty.env.fvs, key, new.code), div: ty.env.div }, args: ty.args }
+}
+
+/// `plusDmdEnv`: both are used.
+priv fn DmdAnal.plus_env(mut a: DmdAnal, mut s: Store, x: DmdEnv, y: DmdEnv) -> DmdEnv {
+    let div = plus_divergence(x.div, y.div)
+    if y.fvs.is_empty() && y.div != DIVERGES { return DmdEnv { fvs: x.fvs, div } }
+    if x.fvs.is_empty() && x.div != DIVERGES { return DmdEnv { fvs: y.fvs, div } }
+    DmdEnv { fvs: a.merge(mut s, x, y, true), div }
+}
+
+/// `lubDmdEnv`: one of both is used.
+priv fn DmdAnal.lub_env(mut a: DmdAnal, mut s: Store, x: DmdEnv, y: DmdEnv) -> DmdEnv { DmdEnv { fvs: a.merge(mut s, x, y, false), div: lub_divergence(x.div, y.div) } }
+
+/// `plusVarEnv_CD`: what a variable that only one side has gets from the other is that side's default.
+priv fn DmdAnal.merge(mut a: DmdAnal, mut s: Store, x: DmdEnv, y: DmdEnv, plus: bool) -> fhc.exact.Map64 {
+    let (dx, dy) = (default_fv(x.div), default_fv(y.div))
+    let out = x.fvs
+    let keys: Vec<u64> = []
+    let codes: Vec<u32> = []
+    // Nothing happens to a demand that `absDmd` is added to.
+    if !plus || dy != ABS_D {
+        s.maps.keys(x.fvs, mut keys)
+        s.maps.values(x.fvs, mut codes)
+        for i in 0..keys.len() {
+            if s.maps.has(y.fvs, keys[i]) { continue }
+            let old = Dmd { code: codes[i] }
+            let new = if plus { a.d.plus(old, dy) } else { a.d.lub(old, dy) }
+            if new != old { out = s.maps.insert(out, keys[i], new.code) }
+        }
+        keys.clear()
+        codes.clear()
+    }
+    s.maps.keys(y.fvs, mut keys)
+    s.maps.values(y.fvs, mut codes)
+    for i in 0..keys.len() {
+        let code = s.maps.get(x.fvs, keys[i])
+        let (old, more) = (if code == 0 { dx } else { Dmd { code } }, Dmd { code: codes[i] })
+        let new = if plus { a.d.plus(old, more) } else { a.d.lub(old, more) }
+        if new.code != code { out = s.maps.insert(out, keys[i], new.code) }
+    }
+    out
+}
+
+/// `multDmdEnv`
+priv fn DmdAnal.mult_env(mut a: DmdAnal, mut s: Store, n: u8, e: DmdEnv) -> DmdEnv {
+    if n == C_11 { return e }
+    if n == C_00 { return DmdEnv {} }
+    let keys: Vec<u64> = []
+    let codes: Vec<u32> = []
+    s.maps.keys(e.fvs, mut keys)
+    s.maps.values(e.fvs, mut codes)
+    let out = e.fvs
+    for i in 0..keys.len() {
+        let new = a.d.mult(n, Dmd { code: codes[i] })
+        if new.code != codes[i] { out = s.maps.insert(out, keys[i], new.code) }
+    }
+    DmdEnv { fvs: out, div: if card_is_strict(n) { e.div } else { DUNNO } }
+}
+
+/// `coercionDmdEnv`: `topDmd` for each coercion variable.
+priv fn Store.co_dmd_env(mut s: Store, co: Co) -> DmdEnv {
+    let found = s.co_vars_of_co(co)
+    if found.is_empty() { return DmdEnv {} }
+    let keys: Vec<u64> = []
+    s.maps.keys(found, mut keys)
+    let out = fhc.exact.Map64 {}
+    for k in keys { out = s.maps.insert(out, k, TOP_D.code) }
+    DmdEnv { fvs: out, div: DUNNO }
+}
+
+/// `splitWeakDmds`: the weak demands apart from the rest. They say nothing that would be new to a caller, so they go straight to what is around.
+priv fn DmdAnal.split_weak(a: DmdAnal, mut s: Store, e: DmdEnv) -> (DmdEnv, fhc.exact.Map64) {
+    let keys: Vec<u64> = []
+    let codes: Vec<u32> = []
+    s.maps.keys(e.fvs, mut keys)
+    s.maps.values(e.fvs, mut codes)
+    let (strong, weak) = (e.fvs, e.fvs)
+    for i in 0..keys.len() { if a.d.is_weak(Dmd { code: codes[i] }) { strong = s.maps.delete(strong, keys[i]) } else { weak = s.maps.delete(weak, keys[i]) } }
+    (DmdEnv { fvs: strong, div: e.div }, weak)
+}
+
+/// `demandRoots`: these variables are used, nobody knows how.
+priv fn DmdAnal.roots(mut a: DmdAnal, mut s: Store, env: AnalEnv, ids: [Var]) -> DmdEnv {
+    let out = DmdEnv {}
+    for i in 0..ids.len() {
+        // `demandRoot`
+        let ty = a.transform(mut s, env, ids[i], TOP_SUB)
+        let used = a.mult_env(mut s, C_0N, ty.env)
+        out = if i == 0 { used } else { a.plus_env(mut s, out, used) }
+    }
+    out
+}
+
+/// `demandRootSet` of what the rules and the unfolding of `v` mention
+priv fn DmdAnal.roots_of(mut a: DmdAnal, mut s: Store, env: AnalEnv, v: Var) -> DmdEnv {
+    let found = s.bndr_rule_and_unfolding_ids(v)
+    if found.is_empty() { return DmdEnv {} }
+    let ids: Vec<u32> = []
+    s.maps.values(found, mut ids)
+    a.roots(mut s, env, [Var { id } for id in ids])
+}
+
+// ---- Types of demands ----
+
+/// `multDmdType`
+priv fn DmdAnal.mult_ty(mut a: DmdAnal, mut s: Store, n: u8, ty: DmdTy) -> DmdTy {
+    if n == C_11 { return ty }
+    let args = a.d.items(ty.args)
+    for i in 0..args.len() { args[i] = a.d.mult(n, args[i]) }
+    DmdTy { env: a.mult_env(mut s, n, ty.env), args: a.d.list(args) }
+}
+
+/// `lubDmdType`
+priv fn DmdAnal.lub_ty(mut a: DmdAnal, mut s: Store, x: DmdTy, y: DmdTy) -> DmdTy {
+    let n = std.num.max(a.d.items(x.args).len(), a.d.items(y.args).len())
+    let (xs, ys) = (a.d.expand_args(n, x.args, x.env.div), a.d.expand_args(n, y.args, y.env.div))
+    for i in 0..n { xs[i] = a.d.lub(xs[i], ys[i]) }
+    DmdTy { env: a.lub_env(mut s, x.env, y.env), args: a.d.list(xs) }
+}
+
+/// `==` of two signatures
+priv fn DmdAnal.is_same_sig(a: DmdAnal, s: Store, x: DmdTy, y: DmdTy) -> bool {
+    let (xs, ys) = (a.d.items(x.args), a.d.items(y.args))
+    if xs.len() != ys.len() || x.env.div != y.env.div { return false }
+    for i in 0..xs.len() { if !a.d.is_same(xs[i], ys[i]) { return false } }
+    if x.env.fvs == y.env.fvs { return true }
+    let default = default_fv(x.env.div)
+    for (from, to, turned) in [(x.env, y.env, false), (y.env, x.env, true)] {
+        let keys: Vec<u64> = []
+        s.maps.keys(from.fvs, mut keys)
+        for k in keys {
+            let (p, q) = (from.get(s, k), to.get(s, k))
+            // A demand that is only equal to the default is dropped before the comparison.
+            let (p_is, q_is) = (a.d.is_same(p, default), a.d.is_same(q, default))
+            if p_is != q_is || !p_is && !(if turned { a.d.is_same(q, p) } else { a.d.is_same(p, q) }) { return false }
+        }
+    }
+    true
+}
+
+/// The signature of a function (`idDmdSig`)
+priv fn DmdAnal.sig_of(mut a: DmdAnal, mut s: Store, v: Var) -> DmdTy {
+    if a.full.get_cloned(v.id) is .Some(known) { return known }
+    let sig = s.id_info(v).dmd_sig
+    if sig == 0 { return DmdTy {} }
+    let bytes = s.sig_bytes(sig).to_vec()
+    let (n, start) = sleb_at(bytes, 1)
+    let at = start
+    let args: Vec<Dmd> = []
+    for _ in 0..n { args.push(a.d.read_at(bytes, mut at)) }
+    DmdTy { env: DmdEnv { div: bytes[0] }, args: a.d.list(args) }
+}
+
+/// `setIdDmdSig`
+priv fn DmdAnal.set_sig(mut a: DmdAnal, mut s: Store, v: Var, sig: DmdTy) -> Var {
+    let bytes: Vec<u8> = []
+    let args = a.d.items(sig.args)
+    for x in args { a.d.write(x, mut bytes) }
+    let info = s.id_info(v)
+    // With demands on free variables it isn't `nopSig`, even if nothing else is in it.
+    info.dmd_sig = if sig.env.fvs.is_empty() { s.add_dmd_sig(sig.env.div, args.len().to_u32(), bytes) } else { s.new_dmd_sig(sig.env.div, args.len().to_u32(), bytes) }
+    let new = s.set_id_info(v, info)
+    if !sig.env.fvs.is_empty() { a.full.insert(new.id, sig) }
+    new
+}
+
+/// `setIdDmdAndBoxSig`: what the worker gets unboxed is decided before the last time that this pass runs.
+priv fn DmdAnal.set_sig_and_boxity(mut a: DmdAnal, mut s: Store, v: Var, sig: DmdTy) -> Var {
+    if a.opts.boxity || sig.env.div == DIVERGES { return a.set_sig(mut s, v, sig) }
+    let old = a.sig_of(mut s, v)
+    // `transferArgBoxityDmdType`
+    let (from, to) = (a.d.items(old.args), a.d.items(sig.args))
+    if from.len() == to.len() {
+        for i in 0..to.len() { to[i] = a.d.transfer_boxity(from[i], to[i]) }
+        return a.set_sig(mut s, v, DmdTy { env: sig.env, args: a.d.list(to) })
+    }
+    for i in 0..to.len() { to[i] = a.d.trim_boxity(to[i]) }
+    let keys: Vec<u64> = []
+    s.maps.keys(sig.env.fvs, mut keys)
+    let fvs = sig.env.fvs
+    for k in keys {
+        let x = Dmd { code: s.maps.get(fvs, k) }
+        fvs = s.maps.insert(fvs, k, a.d.trim_boxity(x).code)
+    }
+    a.set_sig(mut s, v, DmdTy { env: DmdEnv { fvs, div: sig.env.div }, args: a.d.list(to) })
+}
+
+/// `setIdDemandInfo`
+priv fn DmdAnal.set_demand(mut a: DmdAnal, mut s: Store, v: Var, x: Dmd) -> Var {
+    let place = a.places.get_cloned(x.code) ?? 0
+    if place == 0 {
+        let bytes: Vec<u8> = []
+        a.d.write(x, mut bytes)
+        place = s.add_demand(bytes) + 1
+        a.places.insert(x.code, place)
+    }
+    let new = s.set_id_demand(v, place - 1)
+    if new != v { if a.full.get_cloned(v.id) is .Some(sig) { a.full.insert(new.id, sig) } }
+    new
+}
+
+/// `idDemandInfo`
+priv fn DmdAnal.demand_of(mut a: DmdAnal, s: Store, v: Var) -> Dmd {
+    let place = s.id_info(v).demand
+    if place == 0 { TOP_D } else { a.d.read(s.demand_bytes(place)) }
+}
+
+// ---- Expressions ----
+
+/// `dmdAnal`: the type of `e` when its result is used like `sub`, and `e` with the demands on all that it binds.
+fn DmdAnal.expr(mut a: DmdAnal, mut s: Store, env: AnalEnv, sub: SubD, e: Expr) -> (DmdTy, Expr) {
+    if a.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -O")
+        return (DmdTy {}, e)
+    }
+    a.depth += 1
+    let out = a.expr_at(mut s, env, sub, e)
+    a.depth -= 1
+    out
+}
+
+/// `dmdAnal'`
+priv fn DmdAnal.expr_at(mut a: DmdAnal, mut s: Store, env: AnalEnv, sub: SubD, e: Expr) -> (DmdTy, Expr) {
+    match s.expr(e) {
+        .Missing | .Lit { .. } | .Type { .. } => (DmdTy {}, e)
+        .Coercion { co } => (DmdTy { env: s.co_dmd_env(co) }, e)
+        .Var { v } => (a.transform(mut s, env, v, sub), e)
+        .Cast { e: inner, co } => {
+            let (ty, new) = a.expr(mut s, env, sub, inner)
+            let used = s.co_dmd_env(co)
+            (DmdTy { env: a.plus_env(mut s, ty.env, used), args: ty.args }, s.add_expr(.Cast { e: new, co }))
+        }
+        .Tick { tick, e: inner } => {
+            let (ty, new) = a.expr(mut s, env, sub, inner)
+            (ty, s.add_expr(.Tick { tick, e: new }))
+        }
+        .App { .. } => {
+            let (fun, args) = s.collect_args(e)
+            let n = 0u32
+            for x in args { if s.is_val_arg(x) { n += 1 } }
+            let (ty, new) = a.expr(mut s, env, a.d.called_once(n, sub), fun)
+            for x in args {
+                if !s.is_val_arg(x) {
+                    new = s.add_expr(.App { fun: new, arg: x })
+                    continue
+                }
+                // `splitDmdTy`
+                let (dmd, rest) = if ty.args == 0 { (default_arg(ty.env.div), 0u32) } else { a.d.cells[ty.args.to_u64()] }
+                let (used, arg) = a.star(mut s, env, dmd, x)
+                ty = DmdTy { env: a.plus_env(mut s, ty.env, used), args: rest }
+                new = s.add_expr(.App { fun: new, arg })
+            }
+            (ty, new)
+        }
+        .Lam { .. } => a.lams(mut s, env, sub, e)
+        .Case { scrut, binder, ty, alts } => a.case_(mut s, env, sub, scrut, binder, ty, s.alts_of(alts))
+        .Let { bind, body } => a.let_(mut s, env, sub, bind, body)
+    }
+}
+
+/// `dmdAnalStar`: the same for something that is used as `dmd` says, for example an argument.
+priv fn DmdAnal.star(mut a: DmdAnal, mut s: Store, env: AnalEnv, dmd: Dmd, e: Expr) -> (DmdEnv, Expr) {
+    let (ty, new) = a.expr(mut s, env, dmd.sub(), e)
+    let n = s.anticipate_anf(e, dmd.card())
+    (a.mult_env(mut s, n, ty.env), new)
+}
+
+/// `anticipateANF`: an argument that isn't trivial gets a `let` or `case` of its own later, and is evaluated at most once.
+priv fn Store.anticipate_anf(mut s: Store, e: Expr, n: u8) -> u8 {
+    if s.expr_is_trivial(e) { return n }
+    if s.definitely_unlifted_type(s.expr_type(e)) && !(card_is_abs(n) && s.expr_ok_for_speculation(e)) { C_11 } else { glb_card(C_01, n) }
+}
+
+priv fn DmdAnal.lams(mut a: DmdAnal, mut s: Store, env: AnalEnv, sub: SubD, e: Expr) -> (DmdTy, Expr) {
+    let around: Vec<(Var, u8)> = []
+    let (inner, want, body) = (env, sub, e)
+    while s.expr(body) is .Lam { v, body: next } {
+        let n = C_11
+        if s.is_id(v) {
+            let (card, rest) = a.d.peel_call(want)
+            n = card
+            want = rest
+        }
+        inner = s.shadow_sig(inner, v)
+        around.push((v, n))
+        body = next
+    }
+    let (ty, new) = a.expr(mut s, inner, want, body)
+    while around.try_pop() is .Some((v, n)) {
+        if s.is_ty_var(v) {
+            new = s.add_expr(.Lam { v, body: new })
+            continue
+        }
+        // `annotateLamIdBndr`
+        let (rest, dmd) = a.find_bndr(mut s, env, ty, v)
+        ty = a.mult_ty(mut s, n, DmdTy { env: rest.env, args: a.d.cons(dmd, rest.args) })
+        new = s.add_expr(.Lam { v: a.set_demand(mut s, v, dmd), body: new })
+    }
+    (ty, new)
+}
+
+priv fn DmdAnal.case_(mut a: DmdAnal, mut s: Store, env: AnalEnv, sub: SubD, scrut: Expr, binder: Var, res: Ty, move alts: Vec<Alt>) -> (DmdTy, Expr) {
+    let throws = s.may_throw_precisely(scrut)
+    if alts.len() == 1 {
+        // `want_precise_field_dmds`
+        let con = alts[0].con
+        let precise = match con {
+            .Data { con } => s.tycon_single_alg_data_con(s.datacon_header(con).rep_tycon).id != 0 && !a.rec_cons.is_recursive(mut s, con)
+            .Lit { .. } => false
+            .Default => true
+        }
+        if precise {
+            let vars = s.vars_of(alts[0].vars).to_vec()
+            let inner = s.shadow_sig(env, binder)
+            for v in vars { inner = s.shadow_sig(inner, v) }
+            let (ty, rhs) = a.expr(mut s, inner, sub, alts[0].rhs)
+            let (after_fields, fields) = a.find_bndrs(mut s, env, ty, vars)
+            let (rest, of_binder) = a.find_bndr(mut s, env, after_fields, binder)
+            // `strictifyDmd`: the scrutinee is evaluated.
+            let want = a.d.plus(SEQ_D, of_binder).sub()
+            if con is .Data { .. } {
+                want = a.scrut_sub(want, fields)
+                a.set_field_demands(mut s, want, fields.len(), mut vars)
+            }
+            if throws { rest = a.defer(mut s, rest) }
+            let (of_scrut, new) = a.expr(mut s, env, want, scrut)
+            let alt = Alt { con, vars: s.add_vars(vars), rhs }
+            let bound = a.set_demand(mut s, binder, of_binder)
+            let out = DmdTy { env: a.plus_env(mut s, rest.env, of_scrut.env), args: rest.args }
+            return (out, s.add_expr(.Case { scrut: new, binder: bound, ty: res, alts: s.add_alts([alt]) }))
+        }
+    }
+    let (of_scrut, new) = a.expr(mut s, env, TOP_SUB, scrut)
+    // `dmdAnalSumAlts`
+    let types: Vec<DmdTy> = []
+    for i in 0..alts.len() {
+        let vars = s.vars_of(alts[i].vars).to_vec()
+        let inner = s.shadow_sig(env, binder)
+        for v in vars { inner = s.shadow_sig(inner, v) }
+        let (ty, rhs) = a.expr(mut s, inner, sub, alts[i].rhs)
+        let (rest, fields) = a.find_bndrs(mut s, env, ty, vars)
+        let want = a.scrut_sub(rest.env.get(s, s.unique(binder)).sub(), fields)
+        a.set_field_demands(mut s, want, fields.len(), mut vars)
+        types.push(rest)
+        alts[i] = Alt { con: alts[i].con, vars: s.add_vars(vars), rhs }
+    }
+    let all = DmdTy { env: DmdEnv { div: DIVERGES } }
+    while types.try_pop() is .Some(ty) { all = a.lub_ty(mut s, ty, all) }
+    let (rest, of_binder) = a.find_bndr(mut s, env, all, binder)
+    let bound = a.set_demand(mut s, binder, of_binder)
+    if throws { rest = a.defer(mut s, rest) }
+    let out = DmdTy { env: a.plus_env(mut s, of_scrut.env, rest.env), args: of_scrut.args }
+    (out, s.add_expr(.Case { scrut: new, binder: bound, ty: res, alts: s.add_alts(alts) }))
+}
+
+/// `scrutSubDmd`: how a value is used that is matched and has its fields used like that.
+priv fn DmdAnal.scrut_sub(mut a: DmdAnal, of_binder: SubD, fields: [Dmd]) -> SubD { a.d.plus_sub(of_binder, a.d.prod(true, fields)) }
+
+/// `fieldBndrDmds`, `setBndrsDemandInfo`
+priv fn DmdAnal.set_field_demands(mut a: DmdAnal, mut s: Store, sub: SubD, n: u64, mut vars: Vec<Var>) {
+    let dmds = a.d.view_prod(n, sub) ?? (false, Vec.filled<Dmd>(n, TOP_D))
+    let k = 0u64
+    for i in 0..vars.len() {
+        if s.is_ty_var(vars[i]) { continue }
+        vars[i] = a.set_demand(mut s, vars[i], dmds.1[k])
+        k += 1
+    }
+}
+
+/// `deferAfterPreciseException`: what comes after something that may throw an exception that can be caught isn't strict.
+priv fn DmdAnal.defer(mut a: DmdAnal, mut s: Store, ty: DmdTy) -> DmdTy { a.lub_ty(mut s, DmdTy { env: DmdEnv { div: EXN_OR_DIV } }, ty) }
+
+/// `exprMayThrowPreciseException`
+priv fn Store.may_throw_precisely(mut s: Store, e: Expr) -> bool {
+    if !s.forces_real_world(s.expr_type(e)) { return false }
+    let (fun, _) = s.collect_args(e)
+    if s.expr(fun) is .Var { v } {
+        s.look_at_id(v)
+        match s.id_details(v) {
+            .PrimOp { op, .. } => return fhc.exact.builtin.PRIM_OPS[op.to_u64()].op == .RaiseIOOp
+            .FCall { call } => return s.fcalls[call.to_u64()].safety is .Safe | .Interruptible
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `forcesRealWorld`: the type is `State# RealWorld` or an unboxed tuple with one in it.
+priv fn Store.forces_real_world(mut s: Store, ty: Ty) -> bool {
+    let world = s.real_world_state_ty()
+    if s.eq_type(ty, world) { return true }
+    let (tc, args) = s.norm_ty_con_app(ty)
+    if tc.id == 0 || !s.is_unboxed_tuple_tycon(tc) { return false }
+    let (_, fields) = s.data_con_inst_arg_tys(s.tycon_single_data_con(tc), args)
+    for i in 0..fields.len { if s.eq_type(world, s.ty_at(fields, i)) { return true } }
+    false
+}
+
+/// `dmdTransform`: what it means for arguments and free variables that `v` is used like this.
+priv fn DmdAnal.transform(mut a: DmdAnal, mut s: Store, env: AnalEnv, v: Var, sub: SubD) -> DmdTy {
+    s.look_at_id(v)
+    match s.id_details(v) {
+        .DataConWork { con } => {
+            // `dmdTransformDataConSig`
+            let marks = s.data_con_rep_strictness(con)
+            let (n, body) = a.d.peel_calls(marks.len().to_u32(), sub)
+            let (_, dmds) = a.d.view_prod(marks.len(), body) ?? return DmdTy {}
+            for i in 0..dmds.len() { dmds[i] = a.d.mult(n, if marks[i] { a.d.plus(Dmd.new(C_01, SEQ_SUB), dmds[i]) } else { dmds[i] }) }
+            return DmdTy { args: a.d.list(dmds) }
+        }
+        .DataConWrap { .. } => {
+            let wrapper = s.unfolding_template(s.real_id_unfolding(v))
+            let (ty, _) = a.expr(mut s, env, sub, wrapper)
+            return ty
+        }
+        .ClassOp { .. } => {
+            // `dmdTransformDictSelSig`
+            let (n, of_method) = a.d.peel_call(sub)
+            let args = a.d.items(a.sig_of(mut s, v).args)
+            if args.len() == 0 { return DmdTy {} }
+            let fields = a.d.fields_of(args[0].sub()) ?? return DmdTy {}
+            for i in 0..fields.len() { if !card_is_abs(fields[i].card()) { fields[i] = Dmd.new(C_11, of_method) } }
+            let dict = Dmd.new(C_11, a.d.prod(true, fields))
+            return a.mult_ty(mut s, n, DmdTy { args: a.d.list([dict]) })
+        }
+        _ => {}
+    }
+    if s.is_global_id(v) {
+        s.look_at_info(v)
+        let sig = a.sig_of(mut s, v)
+        return a.transform_sig(mut s, sig, sub)
+    }
+    let once = Dmd.new(C_11, sub)
+    let at = s.maps.get(env.sigs, s.unique(v))
+    if at == 0 { return a.add_var(mut s, DmdTy {}, v, once) }
+    let (sig, top) = a.sigs[at.to_u64()]
+    let ty = a.transform_sig(mut s, sig, sub)
+    if !top { return a.add_var(mut s, ty, v, once) }
+    if s.is_interesting_top_level(v) { a.add_var(mut s, ty, v, a.d.mult(C_0N, once)) } else { ty }
+}
+
+/// `dmdTransformSig`
+priv fn DmdAnal.transform_sig(mut a: DmdAnal, mut s: Store, sig: DmdTy, sub: SubD) -> DmdTy {
+    let (n, _) = a.d.peel_calls(a.d.items(sig.args).len().to_u32(), sub)
+    a.mult_ty(mut s, n, sig)
+}
+
+/// `isInterestingTopLevelFn`
+priv fn Store.is_interesting_top_level(mut s: Store, v: Var) -> bool { s.type_arity(s.var_type(v)) > 0 }
+
+// ---- What is bound ----
+
+/// `findBndrsDmds`: the demands on those of the variables that are values, the last taken out first.
+priv fn DmdAnal.find_bndrs(mut a: DmdAnal, mut s: Store, env: AnalEnv, ty: DmdTy, vars: [Var]) -> (DmdTy, Vec<Dmd>) {
+    let rest = ty
+    let out: Vec<Dmd> = []
+    let i = vars.len()
+    while i > 0 {
+        i -= 1
+        if !s.is_id(vars[i]) { continue }
+        let (next, dmd) = a.find_bndr(mut s, env, rest, vars[i])
+        rest = next
+        out.push(dmd)
+    }
+    out.reverse()
+    (rest, move out)
+}
+
+/// `findBndrDmd`: takes the demand on a variable that is bound here out of a type.
+priv fn DmdAnal.find_bndr(mut a: DmdAnal, mut s: Store, env: AnalEnv, ty: DmdTy, v: Var) -> (DmdTy, Dmd) {
+    let key = s.unique(v)
+    let rest = DmdTy { env: DmdEnv { fvs: s.maps.delete(ty.env.fvs, key), div: ty.env.div }, args: ty.args }
+    let dmd = a.trim(mut s, ty.env.get(s, key), s.var_type(v), RecTc { bound: 2 })
+    (rest, if env.strict_dicts { a.strictify_dict(mut s, s.var_type(v), dmd) } else { dmd })
+}
+
+/// `trimToType` with `findTypeShape`: a demand can't say more about a value than its type has. The type is opened as far as the demand goes.
+priv fn DmdAnal.trim(mut a: DmdAnal, mut s: Store, x: Dmd, ty: Ty, rec: RecTc) -> Dmd { if card_is_abs(x.card()) { x } else { Dmd.new(x.card(), a.trim_sub(mut s, x.sub(), ty, rec)) } }
+
+priv fn DmdAnal.trim_sub(mut a: DmdAnal, mut s: Store, sub: SubD, ty: Ty, rec: RecTc) -> SubD {
+    let is_call = a.d.call_of(sub)
+    let fields = a.d.fields_of(sub)
+    if is_call is .None && fields is .None { return sub }
+    let (at, seen) = (ty, rec)
+    loop {
+        at = s.core_full_view(at)
+        match s.ty(at) {
+            .Fun { res, .. } => {
+                let (card, inner) = is_call ?? return TOP_SUB
+                return a.d.call(card, a.trim_sub(mut s, inner, res, seen))
+            }
+            .ForAll { body, .. } => { at = body }
+            _ => {
+                let (tc, args) = s.split_ty_con_app(at) ?? return TOP_SUB
+                if s.top_reduce_ty_fam_app(tc, args) is .Some((redn, _)) {
+                    at = redn.ty
+                    continue
+                }
+                let con = s.tycon_single_alg_data_con(tc)
+                if con.id != 0 {
+                    let now = if s.is_tuple_tycon(tc) { seen } else { s.check_rec_tc(seen, tc) ?? return TOP_SUB }
+                    let xs = fields ?? return TOP_SUB
+                    let tys = s.dubious_data_con_inst_arg_tys(con, args)
+                    if xs.len() != tys.len.to_u64() { return TOP_SUB }
+                    for i in 0..xs.len() { xs[i] = a.trim(mut s, xs[i], s.ty_at(tys, i.to_u32()), now) }
+                    return a.d.prod(a.d.is_unboxed(sub), xs)
+                }
+                let (inner, _) = s.inst_new_ty_con(tc, args) ?? return TOP_SUB
+                seen = s.check_rec_tc(seen, tc) ?? return TOP_SUB
+                at = inner
+            }
+        }
+    }
+}
+
+/// `strictifyDictDmd`: with `-fdicts-strict` a dictionary that is used is evaluated, and so are those in it.
+priv fn DmdAnal.strictify_dict(mut a: DmdAnal, mut s: Store, ty: Ty, x: Dmd) -> Dmd {
+    if card_is_abs(x.card()) { return x }
+    let fields = a.d.fields_of(x.sub()) ?? return x
+    if !s.is_terminating_type(ty) { return x }
+    let (_, _, tys) = s.split_data_product_type(ty) ?? return x
+    let n = std.num.min(fields.len(), tys.len.to_u64())
+    fields.truncate(n)
+    for i in 0..n { fields[i] = a.strictify_dict(mut s, s.ty_at(tys, i.to_u32()), fields[i]) }
+    Dmd.new(C_1N, a.d.prod(a.d.is_unboxed(x.sub()), fields))
+}
+
+/// `dmdAnalBind` below the top level
+priv fn DmdAnal.let_(mut a: DmdAnal, mut s: Store, around: AnalEnv, sub: SubD, b: Bind, body: Expr) -> (DmdTy, Expr) {
+    let env = s.enter_dfun(around, b)
+    let first = s.pairs[b.pairs.from.to_u64()]
+    let v = first.v
+    // `useLetUp`
+    if !b.rec && s.id_info(v).arity == 0 && !s.is_join_id(v) {
+        // `dmdAnalBindLetUp`: the body says how the value is used.
+        let inner = s.shadow_sig(env, v)
+        let (of_body, new_body) = a.expr(mut s, inner, sub, body)
+        let (rest, found) = a.find_bndr(mut s, env, of_body, v)
+        let dmd = a.finalise_let(mut s, s.var_type(v), false, found)
+        let bound = a.set_demand(mut s, v, dmd)
+        let (of_rhs, rhs) = a.star(mut s, env, dmd, first.rhs)
+        let with_rhs = a.plus_env(mut s, rest.env, of_rhs)
+        let of_rules = a.roots_of(mut s, env, v)
+        return (DmdTy { env: a.plus_env(mut s, with_rhs, of_rules), args: rest.args }, s.mk_let(s.non_rec(bound, rhs), new_body))
+    }
+    let side = a.bind_down(mut s, false, env, sub, b)
+    let (of_body, new_body) = a.expr(mut s, side.env, sub, body)
+    let (ty, new) = a.finish_down(mut s, false, side, of_body)
+    (ty, s.mk_let(new, new_body))
+}
+
+/// A binding whose right sides were analysed before anybody has seen how it is used (`dmdAnalBindLetDown`): what is known about it afterwards, the weak demands on
+/// free variables, and the new pairs.
+priv struct DownBind { env: AnalEnv, weak: fhc.exact.Map64, pairs: Vec<Pair>, rec: bool }
+
+priv fn DmdAnal.bind_down(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, sub: SubD, b: Bind) -> DownBind {
+    let pairs = s.pairs_of(b)
+    if b.rec { return a.fix(mut s, top, env, sub, pairs) }
+    let (next, weak, new) = a.rhs_sig(mut s, top, false, env, sub, pairs[0])
+    DownBind { env: next, weak, pairs: [new], rec: false }
+}
+
+/// `do_rest`: the binding with the demands on what it binds, and what is left of the type of the body.
+priv fn DmdAnal.finish_down(mut a: DmdAnal, mut s: Store, top: bool, move side: DownBind, body: DmdTy) -> (DmdTy, Bind) {
+    let DownBind { env, weak, pairs, rec } = move side
+    let ty = DmdTy { env: a.plus_env(mut s, body.env, DmdEnv { fvs: weak, div: DUNNO }), args: body.args }
+    let (rest, dmds) = a.find_bndrs(mut s, env, ty, [p.v for p in pairs])
+    // `setBindIdDemandInfo`
+    for i in 0..pairs.len() {
+        let dmd = if top && !s.is_interesting_top_level(pairs[i].v) { TOP_D } else { dmds[i] }
+        pairs[i].v = a.set_demand(mut s, pairs[i].v, dmd)
+    }
+    (rest, Bind { rec, pairs: s.add_pairs(pairs) })
+}
+
+/// `dmdAnalRhsSig`: the signature of a function, from its right side alone.
+priv fn DmdAnal.rhs_sig(mut a: DmdAnal, mut s: Store, top: bool, rec: bool, env: AnalEnv, let_sub: SubD, p: Pair) -> (AnalEnv, fhc.exact.Map64, Pair) {
+    // `thresholdArity`
+    let arity = s.id_info(p.v).arity
+    let of_body = TOP_SUB
+    if s.join_arity(p.v) is .Some(n) {
+        let (vars, _) = s.collect_n_binders(n, p.rhs)
+        arity = 0
+        for v in vars { if s.is_id(v) { arity += 1 } }
+        of_body = let_sub
+    }
+    of_body = a.unbox_when_small(mut s, rec, p.v, of_body)
+    let (ty, rhs) = a.expr(mut s, env, a.d.called_once(arity, of_body), p.rhs)
+    let (args, final) = a.finalise_args(mut s, env, p.v, arity, ty, rhs)
+    let used = if rec { a.mult_env(mut s, C_1N, ty.env) } else { ty.env }
+    let of_rules = a.roots_of(mut s, env, p.v)
+    let all = a.plus_env(mut s, used, of_rules)
+    let (strong, weak) = a.split_weak(mut s, all)
+    // `mkDmdSigForArity`
+    let kept = a.d.expand_args(arity.to_u64(), args, strong.div)
+    kept.truncate(arity.to_u64())
+    let sig = DmdTy { env: strong, args: a.d.list(kept) }
+    let v = a.set_sig_and_boxity(mut s, p.v, sig)
+    (a.extend(mut s, top, env, v, sig), weak, Pair { v, rhs: final })
+}
+
+/// `unboxedWhenSmall`, `resultType_maybe`: the result of a function may come in pieces if it has few.
+priv fn DmdAnal.unbox_when_small(mut a: DmdAnal, mut s: Store, rec: bool, v: Var, sub: SubD) -> SubD {
+    let (parts, res) = s.split_pi_tys(s.var_type(v))
+    let n = 0u32
+    for p in parts { if p is .Anon { .. } { n += 1 } }
+    if n == s.id_info(v).arity { a.unbox_to(mut s, if rec { 3 } else { 1 }, res, sub) } else { sub }
+}
+
+priv fn DmdAnal.unbox_to(mut a: DmdAnal, mut s: Store, more: u32, ty: Ty, sub: SubD) -> SubD {
+    if more == 0 { return sub }
+    let (tc, args) = s.norm_ty_con_app(ty)
+    if tc.id == 0 { return sub }
+    let con = s.tycon_single_alg_data_con(tc)
+    if con.id == 0 || s.datacon_header(con).ex_tcvs.len != 0 { return sub }
+    let n = s.data_con_rep_arg_tys(con).len
+    if n > a.opts.unbox_width { return sub }
+    let (_, dmds) = a.d.view_prod(n.to_u64(), sub) ?? return sub
+    let (_, tys) = s.data_con_inst_arg_tys(con, args)
+    for i in 0..dmds.len() {
+        let x = dmds[i]
+        if !card_is_abs(x.card()) { dmds[i] = Dmd.new(x.card(), a.unbox_to(mut s, more - 1, s.ty_at(tys, i.to_u32()), x.sub())) }
+    }
+    a.d.prod(true, dmds)
+}
+
+/// `dmdFix`
+priv fn DmdAnal.fix(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, sub: SubD, from: [Pair]) -> DownBind {
+    let pairs = from.to_vec()
+    if env.virgin { for i in 0..pairs.len() { pairs[i].v = a.set_sig(mut s, pairs[i].v, DmdTy { env: DmdEnv { div: DIVERGES } }) } }
+    for n in 1..11u32 {
+        let (weak, new) = a.step(mut s, top, env, n == 1, sub, pairs)
+        let same = true
+        for i in 0..new.len() {
+            let (now, before) = (a.sig_of(mut s, new[i].v), a.sig_of(mut s, pairs[i].v))
+            if !a.is_same_sig(s, now, before) { same = false }
+        }
+        if same { return DownBind { env: a.extend_all(mut s, top, env, new), weak, pairs: move new, rec: true } }
+        pairs = move new
+    }
+    // `abort`: nothing is said about the functions, and all that they use is used in every way.
+    let plain = from.to_vec()
+    for i in 0..plain.len() { plain[i].v = a.set_sig(mut s, plain[i].v, DmdTy {}) }
+    let (weak, last) = a.step(mut s, top, env, true, sub, plain)
+    for i in 0..last.len() {
+        let keys: Vec<u64> = []
+        s.maps.keys(a.sig_of(mut s, last[i].v).env.fvs, mut keys)
+        for k in keys {
+            let code = s.maps.get(weak, k)
+            weak = s.maps.insert(weak, k, if code == 0 { TOP_D.code } else { a.d.plus(Dmd { code }, TOP_D).code })
+        }
+        last[i].v = a.set_sig(mut s, last[i].v, DmdTy {})
+    }
+    DownBind { env, weak, pairs: move last, rec: true }
+}
+
+/// `step`: one round over the group.
+priv fn DmdAnal.step(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, first: bool, sub: SubD, pairs: [Pair]) -> (fhc.exact.Map64, Vec<Pair>) {
+    let at = a.extend_all(mut s, top, if first { env } else { AnalEnv { virgin: false, ..env } }, pairs)
+    let weak = DmdEnv {}
+    let out: Vec<Pair> = []
+    for p in pairs {
+        let (next, more, new) = a.rhs_sig(mut s, top, true, at, sub, p)
+        at = next
+        weak = a.plus_env(mut s, weak, DmdEnv { fvs: more, div: DUNNO })
+        out.push(new)
+    }
+    (weak.fvs, move out)
+}
+
+// ---- What is worth unboxing ----
+
+/// `UnboxingDecision [(Type, StrictnessMark, Demand)]`
+priv enum ArgChoice { Absent, Boxed, Fields { tys: Tys, marks: Vec<bool>, dmds: Vec<Dmd> } }
+
+/// `wantToUnboxArg`
+priv fn DmdAnal.want_to_unbox(mut a: DmdAnal, mut s: Store, ty: Ty, strict: bool, x: Dmd) -> ArgChoice {
+    match a.d.can_unbox_arg(mut s, ty, x) {
+        .DropAbsent => .Absent
+        .DontUnbox => .Boxed
+        .DoUnbox { con, args, dmds, .. } => {
+            if !card_is_strict(x.card()) && !strict || s.keeps_dictionary(ty) || a.rec_cons.is_recursive(mut s, con) { return .Boxed }
+            .Fields { tys: s.dubious_data_con_inst_arg_tys(con, args), marks: s.data_con_rep_strictness(con), dmds: move dmds }
+        }
+    }
+}
+
+/// `doNotUnbox`: dictionaries stay whole, because specialisation wants them, except for equalities and tuples of constraints.
+priv fn Store.keeps_dictionary(mut s: Store, ty: Ty) -> bool {
+    let tc = s.ty_con_app_ty_con(ty)
+    if tc.id == 0 { return false }
+    let c = s.tycon_class(tc)
+    c.id != 0 && !s.is_equality_class(c) && !s.is_tuple_tycon(tc)
+}
+
+/// `finaliseLetBoxity`
+priv fn DmdAnal.finalise_let(mut a: DmdAnal, mut s: Store, ty: Ty, strict: bool, x: Dmd) -> Dmd {
+    match a.want_to_unbox(mut s, ty, strict, x) {
+        .Absent => x
+        .Boxed => a.d.trim_boxity(x)
+        .Fields { tys, marks, dmds } => {
+            let out: Vec<Dmd> = []
+            for i in 0..dmds.len() { out.push(a.finalise_let(mut s, s.ty_at(tys, i.to_u32()), marks[i], dmds[i])) }
+            Dmd.new(x.card(), a.d.prod(true, out))
+        }
+    }
+}
+
+/// An argument or a field while `finalise_args` decides about it. The nodes of the fields of one value stand together.
+@derive(Copy)
+priv struct ArgNode { dmd: Dmd, state: ArgState }
+
+@derive(Copy)
+priv enum ArgState {
+    /// It keeps its demand.
+    As
+    /// It stays boxed.
+    Trim
+    /// It comes in pieces, if there is room: an index into `ArgWork.waiting`.
+    Waits { at: u32 }
+    /// It comes in these pieces.
+    Open { from: u32, len: u32 }
+}
+
+priv struct ArgWork {
+    /// The function never returns.
+    bottoms: bool
+    nodes: Vec<ArgNode>
+    /// The fields of values that may come in pieces
+    waiting: Vec<ArgChoice>
+    /// The nodes that wait, from left to right
+    next: Vec<u32>
+}
+
+/// `finaliseArgBoxities`: which arguments, and which of their fields, the worker gets unboxed: as many as leave it with `max_worker_args` arguments, those closer to the
+/// function first. GHC works that out lazily in one pass; what is left after the arguments themselves is for their fields, what is left then for the fields of those.
+priv fn DmdAnal.finalise_args(mut a: DmdAnal, mut s: Store, env: AnalEnv, v: Var, arity: u32, ty: DmdTy, rhs: Expr) -> (u32, Expr) {
+    let args = a.d.items(ty.args)
+    if s.id_inline_pragma(v).spec is .Opaque {
+        for i in 0..args.len() { args[i] = a.d.trim_boxity(args[i]) }
+        return (a.d.list(args), a.set_lam_demands(mut s, args, rhs))
+    }
+    let (vars, _) = s.collect_binders(rhs)
+    let ids = [x for x in vars if s.is_id(x)]
+    if arity.to_u64() > ids.len() { return (ty.args, rhs) }
+    let most = 0i64
+    for x in ids { most += s.type_prim_rep(s.var_type(x)).len().to_i64() }
+    most = std.num.max(most, a.opts.max_worker_args.to_i64())
+    ids.truncate(arity.to_u64())
+    let w = ArgWork { bottoms: ty.env.div == DIVERGES, nodes: [], waiting: [], next: [] }
+    let dmds: Vec<Dmd> = []
+    for x in ids {
+        let dmd = a.demand_of(s, x)
+        dmds.push(if w.bottoms { a.d.unbox_deeply(dmd) } else { dmd })
+    }
+    let base = s.stack.len()
+    for x in ids { s.stack.push(s.var_type(x).id) }
+    let tys = s.pop_tys(base)
+    let left = most - a.arg_group(mut s, mut w, tys, Vec.filled<bool>(ids.len(), false), dmds)
+    let steps = 0u32
+    while w.next.len() > 0 {
+        let now = std.mem.take(mut w.next)
+        let deeper: Vec<u32> = []
+        for i in now {
+            steps += 1
+            if steps > 100000 {
+                s.panic("too many fields to unbox")
+                break
+            }
+            let ArgState.Waits { at } = w.nodes[i.to_u64()].state else { continue }
+            let .Fields { tys, marks, dmds } = std.mem.replace(mut w.waiting[at.to_u64()], ArgChoice.Absent) else { continue }
+            let from = w.nodes.len().to_u32()
+            let after = left + 1 - a.arg_group(mut s, mut w, tys, marks, dmds)
+            let found = std.mem.take(mut w.next)
+            if after >= 0 {
+                left = after
+                w.nodes[i.to_u64()].state = .Open { from, len: dmds.len().to_u32() }
+                deeper.append_move(move found)
+            } else {
+                w.nodes[i.to_u64()].state = .Trim
+            }
+        }
+        w.next = move deeper
+    }
+    let out: Vec<Dmd> = []
+    for i in 0..ids.len() { out.push(a.settled(w, i)) }
+    (a.d.list(out), a.set_lam_demands(mut s, out, rhs))
+}
+
+/// `go_args`: nodes for the arguments, or the fields of one value, and how many arguments of the worker they are.
+priv fn DmdAnal.arg_group(mut a: DmdAnal, mut s: Store, mut w: ArgWork, tys: Tys, marks: [bool], dmds: [Dmd]) -> i64 {
+    let from = w.nodes.len()
+    for x in dmds { w.nodes.push(ArgNode { dmd: x, state: .As }) }
+    let cost = 0i64
+    for i in 0..dmds.len() {
+        let ty = s.ty_at(tys, i.to_u32())
+        match a.want_to_unbox(mut s, ty, marks[i], dmds[i]) {
+            .Absent => {}
+            .Boxed => {
+                cost += s.type_prim_rep(ty).len().to_i64()
+                if !(w.bottoms && s.is_ty_var_ty(ty)) { w.nodes[from + i].state = .Trim }
+            }
+            .Fields { tys: inner, marks: stricts, dmds: fields } => {
+                if s.is_unboxed_tuple_type(ty) {
+                    let first = w.nodes.len().to_u32()
+                    cost += a.arg_group(mut s, mut w, inner, stricts, fields)
+                    w.nodes[from + i].state = .Open { from: first, len: fields.len().to_u32() }
+                    continue
+                }
+                cost += 1
+                w.nodes[from + i].state = .Waits { at: w.waiting.len().to_u32() }
+                w.next.push((from + i).to_u32())
+                w.waiting.push(.Fields { tys: inner, marks: move stricts, dmds: move fields })
+            }
+        }
+    }
+    cost
+}
+
+/// The demand on an argument when all is decided.
+priv fn DmdAnal.settled(mut a: DmdAnal, w: ArgWork, i: u64) -> Dmd {
+    let n = w.nodes[i]
+    match n.state {
+        .As | .Waits { .. } => n.dmd
+        .Trim => a.d.trim_boxity(n.dmd)
+        .Open { from, len } => {
+            let out: Vec<Dmd> = []
+            for k in from..from + len { out.push(a.settled(w, k.to_u64())) }
+            Dmd.new(n.dmd.card(), a.d.prod(true, out))
+        }
+    }
+}
+
+/// `set_lam_dmds`
+priv fn DmdAnal.set_lam_demands(mut a: DmdAnal, mut s: Store, dmds: [Dmd], e: Expr) -> Expr {
+    if dmds.len() == 0 { return e }
+    match s.expr(e) {
+        .Lam { v, body } => {
+            if s.is_ty_var(v) { return s.add_expr(.Lam { v, body: a.set_lam_demands(mut s, dmds, body) }) }
+            let new = a.set_demand(mut s, v, dmds[0])
+            s.add_expr(.Lam { v: new, body: a.set_lam_demands(mut s, dmds[1..], body) })
+        }
+        .Cast { e: inner, co } => s.add_expr(.Cast { e: a.set_lam_demands(mut s, dmds, inner), co })
+        _ => e
+    }
+}
