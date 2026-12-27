@@ -161,6 +161,19 @@ if [ -z "$FHC_COMPILER" ]; then
     check "with it GHC loads the project's libraries" 0 "^Circle 1.0: 3" ghc -e 'putStr (Data.Shape.Extras.report [Data.Shape.Circle 1])'
     rm cabal.project.local .ghc.environment.*
     "$fhc" build all >/dev/null 2>&1
+    # An editor's language server sends a file and a script in GHC's place, which hands everything on except a session: it notes the words of that.
+    printf '#!/bin/sh\nif [ "$1" = --interactive ]; then pwd >"$NOTES"; printf "%%s\\n" "$@" >>"$NOTES"; else exec ghc "$@"; fi\n' >"$tmp/editors-ghc"
+    chmod +x "$tmp/editors-ghc"
+    export NOTES=$tmp/notes
+    for_editor() { "$fhc" --builddir="$tmp/for-editor" v2-repl --with-compiler "$tmp/editors-ghc" --with-hc-pkg ghc-pkg "$PWD/$1" && sed -n "$2" "$NOTES"; }
+    noted() { local words=(); while IFS= read -r w; do words+=("$w"); done < <(sed 1,2d "$NOTES"); (cd "$(head -1 "$NOTES")" && ghc "${words[@]}" "$@"); }
+    check "an editor gets the session of a file's component" 0 "/project/app$" for_editor app/exe/Main.hs 1p
+    check "with a program's main file, not to be interpreted" 0 "/project/app/exe/Main.hs$" for_editor app/exe/Main.hs '$p'
+    check "its words are good after fhc has ended" 0 "^hello$" noted -e ":main hello"
+    check "also those of a library with C code" 0 "^Data.Shape.Greeting$" for_editor shapes/src/Data/Shape/Greeting.hs '/^Data/p'
+    check "whose modules GHC finds" 0 "^Circle 1.0$" noted -e "Data.Shape.Circle 1"
+    check "a file stands for its component when it is built, too" 0 "!GHC|cabal" "$fhc" build shapes/src/Data/Shape.hs
+    check "a file that no component has is left to cabal" 1 "leaving this to cabal" "$fhc" build shapes/nested/discover.sh
 fi
 check "an unknown target is an error" 1 "Cannot build the package nonsense, it is not in this project" "$fhc" build nonsense
 
@@ -290,7 +303,8 @@ printf '\nforeign-library ffi\n  type: native-shared\n  build-depends: base\n  o
 mkdir app/ffi; echo "module Ffi where" >app/ffi/Ffi.hs
 check "cabal builds a foreign library" 0 "^cabal gets: build all$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all
 check "fhc still builds the rest" 0 "!cabal gets" env "PATH=$tmp/gnu:$PATH" "$fhc" build shapes shapely
-check "cabal gets the sessions that editors ask for" 0 "^cabal gets: --builddir=x v2-repl --with-compiler ghc --with-hc-pkg ghc-pkg lib:shapes$" env "PATH=$tmp/gnu:$PATH" "$fhc" --builddir=x v2-repl --with-compiler ghc --with-hc-pkg ghc-pkg lib:shapes
+printf '#!/bin/sh\necho /another/ghc\n' >"$tmp/another-ghc"; chmod +x "$tmp/another-ghc"
+check "cabal gets an editor's session with another GHC" 0 "^cabal gets: --builddir=x v2-repl --with-compiler $tmp/another-ghc --with-hc-pkg ghc-pkg lib:shapes$" env "PATH=$tmp/gnu:$PATH" "$fhc" --builddir=x v2-repl --with-compiler "$tmp/another-ghc" --with-hc-pkg ghc-pkg lib:shapes
 check "cabal gets options fhc lacks" 0 "^cabal gets: build all --enable-profiling$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all --enable-profiling
 
 # Packages that no store has. One is a dependency of the other and has a loop of modules, C code, a splice, a program that the other

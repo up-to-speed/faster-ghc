@@ -25,6 +25,7 @@ You need a Mac with Apple silicon, Apple's Command Line Tools, and GHC 9.8.4 wit
 ([below](#which-compiler-compiles-your-project)).
 
 ```sh
+git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc
 cd ~/faster-ghc
 tools/get-blood.sh   # once: fetches the Blood compiler into .toolchain
 . tools/env.sh
@@ -106,7 +107,10 @@ fhc puts links to its own in their places.
 - **The output of each test suite stays in one piece.** Suites run at the same time, as with cabal, but cabal mixes their lines. In a terminal fhc runs them one after another, so that
   each has it to itself; `| cat` makes them run at once there, too.
 - **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
-  exports: `:load *Module` interprets that module and shows all of it. The real cabal opens the sessions of editors, and those with several components.
+  exports: `:load *Module` interprets that module and shows all of it. The real cabal opens sessions with several components.
+- **Haskell Language Server answers in seconds, too**, in editors and for agents that look things up with it. For the first file of each component it asks cabal for a session, and the
+  real cabal has GHC build everything below that component first. In a new worktree of Cubix, the first file of `cubix-sui-move` took 4 min 47 s until the language server could
+  begin; with fhc it takes 11 s, and 1 s if another worktree is built already. Checking the file itself takes as long as before.
 - **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
   build, as they do after cabal's.
 - **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is

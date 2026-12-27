@@ -98,6 +98,10 @@ there, and without a repository in that folder git takes the project's own.
 component's modules as targets. GHCi takes a module's files only if it has the same options that the compiler had, and if the object file isn't older than the interface. fhc
 leaves an object file alone that comes out the same again, so it sets the interface's time back (`trust`). Errors are left to GHCi, which compiles again what failed.
 
+**An editor's language server gets such a session, too** (`Request.for_editor`). It sends a file and, with `--with-compiler`, a script in GHC's place, which notes the words of the
+session and starts nothing; the language server then loads the modules itself. fhc asks the script which GHC it hands everything else to. If that is the project's, only the
+session gets the script, and its files stay when fhc ends.
+
 **The project's other libraries are linked and registered only for processes that aren't fhc's** (`src/drive/libraries.blood`): for GHCi, and for whoever reads the environment
 file that `write-ghc-environment-files` asks for. fhc's own programs contain the object files, and its splices load them.
 
