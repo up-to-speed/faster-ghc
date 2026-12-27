@@ -13,6 +13,7 @@ pub struct WwOpts {
     pub cpr: bool = true
     /// `-fworker-wrapper-cbv`: evaluate strict arguments before a call, even if that is all there is to gain.
     pub unlift_strict: bool = false
+    pub simple: SimpleOpts
 }
 
 struct WorkWrap {
@@ -22,15 +23,61 @@ struct WorkWrap {
     c: Cprs
     /// `ww_prefix`
     ww: Str
+    /// The `case`s in workers whose variables wait for their numbers, and the groups of these variables. See `number_results`.
+    late: Vec<(Expr, u32)>
     depth: u32 = 0
 }
 
 /// `wwTopBinds`
 pub fn Store.worker_wrapper_program(mut s: Store, opts: WwOpts, binds: [Bind]) -> Vec<Bind> {
-    let w = WorkWrap { opts, uniques: s.uniques.supply('s'), d: Dmds.new(), c: Cprs.new(), ww: s.intern("ww") }
+    let w = WorkWrap { opts, uniques: s.uniques.supply('s'), d: Dmds.new(), c: Cprs.new(), ww: s.intern("ww"), late: [] }
     let out: Vec<Bind> = []
     for b in binds { w.bind(mut s, b, mut out) }
+    if s.late.is_waiting() { w.number_results(mut s, out) }
     move out
+}
+
+/// A step of going through a program: an expression, or an alternative and the group that its variables wait in.
+@derive(Copy)
+priv enum SizeStep { Expr { e: Expr }, Alt { alt: Alt, group: Option<u32> } }
+
+/// The parts of a result about which nothing more is known are variables that this pass never looks at. They get their numbers when the next pass begins: the simplifier counts how big the
+/// program is (`coreBindsSize`). This goes through it in the same order. Without a worker its variables never get numbers.
+priv fn WorkWrap.number_results(w: WorkWrap, mut s: Store, binds: [Bind]) {
+    s.find_late()
+    let groups: Map<u32, u32> = Map.new()
+    for (e, group) in w.late { groups.insert(e.id, group) }
+    let todo: Vec<SizeStep> = []
+    for b in binds { for p in s.pairs_of(b) {
+        todo.push(.Expr(p.rhs))
+        while todo.try_pop() is .Some(step) { match step {
+            .Expr { e } => match s.expr(e) {
+                .App { fun, arg } => {
+                    todo.push(.Expr(arg))
+                    todo.push(.Expr(fun))
+                }
+                .Lam { body, .. } => todo.push(.Expr(body))
+                .Tick { e: inner, .. } | .Cast { e: inner, .. } => todo.push(.Expr(inner))
+                .Let { bind, body } => {
+                    todo.push(.Expr(body))
+                    let pairs = s.pairs_of(bind)
+                    for i in 0..pairs.len() { todo.push(.Expr(pairs[pairs.len() - 1 - i].rhs)) }
+                }
+                .Case { scrut, alts, .. } => {
+                    let group = groups.get_cloned(e.id)
+                    let all = s.alts_of(alts)
+                    for i in 0..all.len() { todo.push(.Alt { alt: all[all.len() - 1 - i], group }) }
+                    todo.push(.Expr(scrut))
+                }
+                _ => {}
+            }
+            .Alt { alt, group } => {
+                if group is .Some(g) { s.look_at_group(g) }
+                todo.push(.Expr(alt.rhs))
+            }
+        } }
+    } }
+    s.end_late()
 }
 
 // ---- Every binding ----
@@ -131,7 +178,7 @@ priv fn WorkWrap.split_thunk(mut w: WorkWrap, mut s: Store, v: Var, rhs: Expr) -
     let parts = WwParts { args: [], unpacks: [] }
     let (useful, value) = w.one_arg(mut s, here, false, mut parts)
     if !useful { return [Pair { v, rhs }] }
-    let body = s.unpack_all(parts.unpacks, value)
+    let body = w.unpack_all(mut s, parts.unpacks, value)
     [Pair { v, rhs: s.mk_let(s.non_rec(here, rhs), body) }]
 }
 
@@ -145,9 +192,9 @@ priv fn WorkWrap.split_fun(mut w: WorkWrap, mut s: Store, v: Var, rhs: Expr) -> 
     let cpr = w.c.sig_of(s, v).cpr
     let res = s.expr_type(body)
     let x = w.bodies(mut s, v, vars, res, dmds, cpr) ?? return [whole]
-    if s.certainly_will_inline(v, rhs) is .Some(u) { return [Pair { v: s.set_id_unfolding(v, s.add_unfolding(u)), rhs }] }
+    if s.certainly_will_inline(w.opts.simple, v, rhs) is .Some(u) { return [Pair { v: s.set_id_unfolding(v, s.add_unfolding(u)), rhs }] }
     let unique = s.uniques.take(mut w.uniques)
-    s.worker_and_wrapper(x, v, rhs, div, unique)
+    w.worker_and_wrapper(mut s, x, v, rhs, div, unique)
 }
 
 /// `collectNValBinders_maybe`
@@ -184,9 +231,9 @@ struct WwBodies {
 /// How the worker returns its result in parts. What it returns is `v`, `unpacks` takes that apart, `transit` goes to the wrapper, and that builds `value`.
 struct WwResult { v: Var, unpacks: Vec<Unpack>, transit: Vec<Var>, value: Expr }
 
-/// `mkUnpackCase`, waiting for what is done with the fields: takes the value of a variable apart.
+/// `mkUnpackCase`, waiting for what is done with the fields: takes the value of a variable apart. `group`: the group in which the fields wait for their numbers.
 @derive(Copy)
-struct Unpack { v: Var, co: Co, mult: Ty, con: DataCon, fields: Vars }
+struct Unpack { v: Var, co: Co, mult: Ty, con: DataCon, fields: Vars, group: Option<u32> = .None }
 
 /// What a worker gets, with the marks of what is evaluated, and how the wrapper finds it.
 struct WwParts { args: Vec<(Var, bool)>, unpacks: Vec<Unpack> }
@@ -197,17 +244,22 @@ priv fn WorkWrap.bodies(mut w: WorkWrap, mut s: Store, fun: Var, old: [Var], res
     for v in old { tys.push(s.var_type(v)) }
     let free = s.ty_co_vars_of_types(s.add_tys(tys))
     let u = Subst { in_scope: Scope.of(free) }
-    let uniques = w.get_uniques(mut s, old.len())
+    // `cloneBndrs`, `mkWWstr`: each variable gets its number just before what is done with it.
+    let numbers = w.get_uniques(mut s)
     let vars: Vec<Var> = []
-    for i in 0..old.len() {
-        let v = if s.is_id(old[i]) { s.set_id_occ(old[i], NO_OCC) } else { old[i] }
-        let (next, new) = s.clone_bndr(u, v, uniques[i])
+    let values: Vec<Expr> = []
+    let parts = WwParts { args: [], unpacks: [] }
+    let useful = false
+    for x in old {
+        let v = if s.is_id(x) { s.set_id_occ(x, NO_OCC) } else { x }
+        let (next, new) = s.clone_bndr(u, v, s.uniques.take(mut numbers))
         u = next
         vars.push(new)
+        let (gains, value) = w.one_arg(mut s, new, false, mut parts)
+        useful = useful || gains
+        values.push(value)
     }
     let res_ty = s.subst_ty(u, res)
-    let parts = WwParts { args: [], unpacks: [] }
-    let (useful, values) = w.all_args(mut s, vars, Vec.filled<bool>(vars.len(), false), mut parts)
     let result = w.result(mut s, res_ty, cpr)
     // A single argument that is as good as nothing already stays.
     let ids = [v for v in old if s.is_id(v)]
@@ -238,9 +290,9 @@ fn Store.needs_void_arg(s: Store, fun: Var, old: [Var], new: [Var]) -> bool {
 }
 
 /// The wrapper, which calls `work`.
-priv fn Store.wrapper(mut s: Store, x: WwBodies, work: Var) -> Expr {
+priv fn WorkWrap.wrapper(mut w: WorkWrap, mut s: Store, x: WwBodies, work: Var) -> Expr {
     let call = s.mk_var_apps(s.mk_var(work), s.add_vars(x.args))
-    let e = s.unpack_all(x.unpacks, call)
+    let e = w.unpack_all(mut s, x.unpacks, call)
     if x.result is .Some(r) {
         // `move_transit_vars`
         e = if s.goes_alone(r.transit) { s.mk_default_case(e, r.transit[0], r.value) } else {
@@ -253,11 +305,12 @@ priv fn Store.wrapper(mut s: Store, x: WwBodies, work: Var) -> Expr {
 }
 
 /// The worker of a function with this right side.
-priv fn Store.worker(mut s: Store, x: WwBodies, rhs: Expr) -> Expr {
+priv fn WorkWrap.worker(mut w: WorkWrap, mut s: Store, x: WwBodies, rhs: Expr) -> Expr {
     let e = s.mk_apps_beta(rhs, x.values)
     if x.result is .Some(r) {
         let out = if s.goes_alone(r.transit) { s.var_to_core_expr(r.transit[0]) } else { s.transit_tuple(r.transit) }
-        e = s.mk_default_case(e, r.v, s.unpack_all(r.unpacks, out))
+        let parts = w.unpack_all(mut s, r.unpacks, out)
+        e = s.mk_default_case(e, r.v, parts)
     }
     let marked: Vec<(Var, bool)> = []
     for i in 0..x.lams.len() { marked.push((x.lams[i], x.marks[i])) }
@@ -292,7 +345,7 @@ priv fn Store.mk_apps_beta(mut s: Store, fun: Expr, args: [Expr]) -> Expr {
 }
 
 /// `foldr`ed `mkUnpackCase`s
-priv fn Store.unpack_all(mut s: Store, l: [Unpack], body: Expr) -> Expr {
+priv fn WorkWrap.unpack_all(mut w: WorkWrap, mut s: Store, l: [Unpack], body: Expr) -> Expr {
     let e = body
     let i = l.len()
     while i > 0 {
@@ -301,12 +354,13 @@ priv fn Store.unpack_all(mut s: Store, l: [Unpack], body: Expr) -> Expr {
         let scrut = s.mk_cast(s.mk_var(x.v), x.co)
         let binder = s.mk_wild_val_binder(x.mult, s.expr_type(scrut))
         e = s.mk_single_alt_case(scrut, binder, .Data { con: x.con }, x.fields, e)
+        if x.group is .Some(group) { w.late.push((e, group)) }
     }
     e
 }
 
 /// `mkWWBindPair`
-priv fn Store.worker_and_wrapper(mut s: Store, x: WwBodies, fun: Var, rhs: Expr, div: u8, unique: u64) -> Vec<Pair> {
+priv fn WorkWrap.worker_and_wrapper(mut w: WorkWrap, mut s: Store, x: WwBodies, fun: Var, rhs: Expr, div: u8, unique: u64) -> Vec<Pair> {
     let info = s.id_info(fun)
     let prag = s.id_inline_pragma(fun)
     let source = s.intern("{-# INLINE")
@@ -318,7 +372,7 @@ priv fn Store.worker_and_wrapper(mut s: Store, x: WwBodies, fun: Var, rhs: Expr,
     }
     let wrap_act = phase.active_after()
 
-    let work_rhs = s.worker(x, rhs)
+    let work_rhs = w.worker(mut s, x, rhs)
     let demands: Vec<u32> = []
     for v in x.args { if s.is_id(v) { demands.push(s.id_info(v).demand) } }
     let arity = demands.len().to_u32()
@@ -328,39 +382,38 @@ priv fn Store.worker_and_wrapper(mut s: Store, x: WwBodies, fun: Var, rhs: Expr,
     let new = s.id_info(work)
     new.occ = info.occ
     new.inline = s.add_inline(InlinePragma { spec: prag.spec, sat: -1, act: if prag.spec is .NoInline { prag.act } else { wrap_act }, conlike: false, text: source, spec_text: prag.spec_text })
-    new.unfolding = s.worker_unfolding(x, info.unfolding)
+    new.unfolding = w.worker_unfolding(mut s, x, info.unfolding)
     new.dmd_sig = s.closed_dmd_sig(demands, div)
     new.demand = if s.saturated_by_one_shots(info.arity, info.demand) { s.worker_demand(arity) } else { 0 }
     new.arity = arity
     work = s.set_id_info(work, new)
 
-    let wrap_rhs = s.wrapper(x, work)
+    let wrap_rhs = w.wrapper(mut s, x, work)
     let wrap = info
-    wrap.unfolding = s.add_unfolding(s.mk_wrapper_unfolding(wrap_rhs, info.arity))
+    wrap.unfolding = s.add_unfolding(.Later { of: .Written { how: .Wrapper { arity: info.arity }, source: .StableSystem, opts: w.opts.simple, e: wrap_rhs } })
     wrap.inline = s.add_inline(InlinePragma { spec: prag.spec, sat: -1, act: wrap_act, conlike: prag.conlike, text: source, spec_text: prag.spec_text })
     wrap.occ = NO_OCC
     [Pair { v: work, rhs: work_rhs }, Pair { v: s.set_id_info(fun, wrap), rhs: wrap_rhs }]
 }
 
-/// `mkWorkerUnfolding`: what a pragma has in store for the function is meant for its worker.
-priv fn Store.worker_unfolding(mut s: Store, x: WwBodies, at: u32) -> u32 {
+/// `mkWorkerUnfolding`: what a pragma has in store for the function is meant for its worker. Nobody looks at the unfoldings of worker and wrapper in this pass:
+/// the variables of results would get their numbers too early (`number_results`).
+priv fn WorkWrap.worker_unfolding(mut w: WorkWrap, mut s: Store, x: WwBodies, at: u32) -> u32 {
     let old = s.unfolding(at)
     let .Core { source, top, .. } = old else { return 0 }
     if !source.is_stable() { return 0 }
-    let new = s.simple_opt_expr(SIMPLE_OPTS, s.worker(x, s.unfolding_template(old)))
-    let guidance = s.calc_unfolding_guidance(false, new)
-    s.add_unfolding(s.mk_core_unfolding(source, top, new, .None, guidance))
+    let template = s.unfolding_template(old)
+    let e = w.worker(mut s, x, template)
+    s.add_unfolding(.Later { of: .Written { how: .Worker { top }, source, opts: w.opts.simple, e } })
 }
 
 // ---- Arguments ----
 
-/// `getUniquesM`
-priv fn WorkWrap.get_uniques(mut w: WorkWrap, mut s: Store, n: u64) -> Vec<u64> {
+/// `getUniquesM`: takes a number itself, and the list takes one for each element that somebody comes to.
+priv fn WorkWrap.get_uniques(mut w: WorkWrap, mut s: Store) -> fhc.exact.Supply {
     let (mine, rest) = s.uniques.split(w.uniques)
     w.uniques = rest
-    let out: Vec<u64> = []
-    for _ in 0..n { out.push(s.uniques.take(mut mine)) }
-    out
+    mine
 }
 
 /// `idDemandInfo`
@@ -369,17 +422,6 @@ priv fn WorkWrap.demand_of(mut w: WorkWrap, s: Store, v: Var) -> Dmd {
     if at == 0 { TOP_D } else { w.d.read(s.demand_bytes(at)) }
 }
 
-/// `mkWWstr`: whether one of the arguments gains, and all of them built again.
-priv fn WorkWrap.all_args(mut w: WorkWrap, mut s: Store, vars: [Var], marks: [bool], mut out: WwParts) -> (bool, Vec<Expr>) {
-    let useful = false
-    let values: Vec<Expr> = []
-    for i in 0..vars.len() {
-        let (gains, value) = w.one_arg(mut s, vars[i], marks[i], mut out)
-        useful = useful || gains
-        values.push(value)
-    }
-    (useful, values)
-}
 
 /// `mkWWstr_one`: whether the worker gains by getting less than `v`, or its parts, and `v` built again from what it gets. `strict` says that `v` is evaluated.
 priv fn WorkWrap.one_arg(mut w: WorkWrap, mut s: Store, v: Var, strict: bool, mut out: WwParts) -> (bool, Expr) {
@@ -403,22 +445,39 @@ priv fn WorkWrap.one_arg(mut w: WorkWrap, mut s: Store, v: Var, strict: bool, mu
 priv fn WorkWrap.unbox_arg(mut w: WorkWrap, mut s: Store, v: Var, con: DataCon, tys: Tys, co: Co, dmds: [Dmd], mut out: WwParts) -> (bool, Expr) {
     let mult = s.var(v).mult
     let ex = s.datacon_header(con).ex_tcvs
+    let numbers = w.get_uniques(mut s)
     let texts: Vec<Str> = []
-    for i in 0..ex.len { texts.push(s.occ_fs(s.var_name(s.var_at(ex, i)))) }
-    for _ in dmds { texts.push(w.ww) }
-    let uniques = w.get_uniques(mut s, texts.len())
+    let uniques: Vec<u64> = []
+    for i in 0..ex.len {
+        texts.push(s.occ_fs(s.var_name(s.var_at(ex, i))))
+        uniques.push(s.uniques.take(mut numbers))
+    }
+    for _ in dmds {
+        texts.push(w.ww)
+        uniques.push(0)
+    }
     let fields = s.vars_of(s.data_con_inst_pat(texts, uniques, mult, con, tys)).to_vec()
     let marks = Vec.filled<bool>(ex.len.to_u64(), false)
     marks.append_move(s.data_con_rep_strictness(con))
-    for i in 0..dmds.len() {
-        let bytes: Vec<u8> = []
-        w.d.write(dmds[i], mut bytes)
-        let k = ex.len.to_u64() + i
-        fields[k] = s.zap_id_unfolding(s.set_id_demand(fields[k], s.add_demand(bytes)))
-    }
     let (args, unpacks) = (out.args.len(), out.unpacks.len())
-    out.unpacks.push(Unpack { v, co, mult, con, fields: s.add_vars(fields) })
-    let (nested, values) = w.all_args(mut s, fields, marks, mut out)
+    out.unpacks.push(Unpack { v, co, mult, con, fields: Vars {} })
+    let nested = false
+    let values: Vec<Expr> = []
+    for k in 0..fields.len() {
+        if k >= ex.len.to_u64() {
+            // A field gets its number just before what is done with it.
+            let bytes: Vec<u8> = []
+            w.d.write(dmds[k - ex.len.to_u64()], mut bytes)
+            let named = s.set_var_unique(fields[k], s.uniques.take(mut numbers))
+            fields[k] = s.zap_id_unfolding(s.set_id_demand(named, s.add_demand(bytes)))
+        }
+        let (gains, value) = w.one_arg(mut s, fields[k], marks[k], mut out)
+        nested = nested || gains
+        values.push(value)
+    }
+    // `zipWith4` in `dataConInstPat` looks at the first of its lists before it sees that another one is at its end.
+    let _ = s.uniques.take(mut numbers)
+    out.unpacks[unpacks].fields = s.add_vars(fields)
     if !nested && s.is_unboxed_tuple_tycon(s.datacon_header(con).rep_tycon) {
         out.args.truncate(args)
         out.unpacks.truncate(unpacks)
@@ -446,17 +505,7 @@ priv fn WorkWrap.result(mut w: WorkWrap, mut s: Store, ty: Ty, cpr: Cpr) -> Opti
     if useful { .Some(move out) } else { .None }
 }
 
-/// `mkWWcpr`
-priv fn WorkWrap.all_results(mut w: WorkWrap, mut s: Store, vars: [Var], cprs: [Cpr], mut out: WwResult) -> (bool, Vec<Expr>) {
-    let useful = false
-    let values: Vec<Expr> = []
-    for i in 0..vars.len() {
-        let (gains, value) = w.one_result(mut s, vars[i], if cprs.is_empty() { TOP_CPR } else { cprs[i] }, mut out)
-        useful = useful || gains
-        values.push(value)
-    }
-    (useful, values)
-}
+
 
 /// `mkWWcpr_one`, `canUnboxResult`, `unbox_one_result`: whether it is worth to take `v` apart, and `v` built again from its parts.
 priv fn WorkWrap.one_result(mut w: WorkWrap, mut s: Store, v: Var, cpr: Cpr, mut out: WwResult) -> (bool, Expr) {
@@ -473,11 +522,36 @@ priv fn WorkWrap.one_result(mut w: WorkWrap, mut s: Store, v: Var, cpr: Cpr, mut
     }
     let con = cons[tag.to_u64() - 1]
     let n = s.data_con_rep_arg_tys(con).len.to_u64()
-    let uniques = w.get_uniques(mut s, n)
-    let fields = s.data_con_inst_pat(Vec.filled<Str>(n, w.ww), uniques, s.wired.one_ty, con, tys)
+    let numbers = w.get_uniques(mut s)
+    let texts = Vec.filled<Str>(n, w.ww)
     let (transit, unpacks) = (out.transit.len(), out.unpacks.len())
-    out.unpacks.push(Unpack { v, co, mult: s.wired.one_ty, con, fields })
-    let (nested, values) = w.all_results(mut s, s.vars_of(fields).to_vec(), known, mut out)
+    let nested = false
+    let values: Vec<Expr> = []
+    if known.is_empty() {
+        // Nothing here looks at the fields (`number_results`).
+        s.begin_late_group('s')
+        let group = (s.late.groups.len() - 1).to_u32()
+        let uniques = [s.late_unique() for _ in 0..n]
+        let _ = s.late_unique()
+        let fields = s.data_con_inst_pat(texts, uniques, s.wired.one_ty, con, tys)
+        out.unpacks.push(Unpack { v, co, mult: s.wired.one_ty, con, fields, group: .Some(group) })
+        for x in s.vars_of(fields).to_vec() {
+            out.transit.push(x)
+            values.push(s.var_to_core_expr(x))
+        }
+    } else {
+        // `mkWWcpr`
+        out.unpacks.push(Unpack { v, co, mult: s.wired.one_ty, con, fields: Vars {} })
+        let fields = s.vars_of(s.data_con_inst_pat(texts, Vec.filled<u64>(n, 0), s.wired.one_ty, con, tys)).to_vec()
+        for i in 0..fields.len() {
+            fields[i] = s.set_var_unique(fields[i], s.uniques.take(mut numbers))
+            let (gains, value) = w.one_result(mut s, fields[i], known[i], mut out)
+            nested = nested || gains
+            values.push(value)
+        }
+        let _ = s.uniques.take(mut numbers)
+        out.unpacks[unpacks].fields = s.add_vars(fields)
+    }
     if !nested && s.is_unboxed_tuple_tycon(tc) {
         out.transit.truncate(transit)
         out.unpacks.truncate(unpacks)
