@@ -1,0 +1,516 @@
+/// The tree of places that `-fwrite-ide-info` writes for editors: what stands at each, of which type it is, and how the names there are used.
+///
+/// A walk through the syntax trees (`walk.blood`) gives a long list of nodes without children, one for each piece of syntax. `mergeSortAsts` makes a tree of it:
+/// a place that lies within another one becomes its child, and what is said about the same place comes together.
+///
+/// Ported from GHC.Iface.Ext.Types and GHC.Iface.Ext.Utils.
+namespace fhc.exact.core
+
+// ---- How names are used ----
+
+/// `Scope`: the part of the module in which a name can be used.
+@derive(Copy)
+enum HieScope { None, Local { span: Span }, Module }
+
+/// `TyVarScope`: where a type variable can be used.
+@derive(Copy)
+enum HieVarScope {
+    /// `ResolvedScopes`: these of `Hie.scopes`
+    Known { scopes: fhc.exact.List }
+    /// `UnresolvedScope`: in the definitions of these `Hie.names`, and if `inside` is a class or an instance, in there. Where they are is known after the walk.
+    Later { names: fhc.exact.List, inside: Span }
+}
+
+/// `EvVarSource`: what a dictionary or another piece of evidence comes from.
+@derive(Copy)
+enum HieEvidence { Pattern, Signature, Wrapper, Implicit, Instance { is_super: bool, class_: NameId }, Let { needs: fhc.exact.List } }
+
+/// `ContextInfo`, in the order in which GHC compares them. A `Span` of 0 is `Nothing`.
+@derive(Copy)
+enum HieUse {
+    Use
+    /// `MatchBind`
+    Match
+    /// `IEThing`, with the number of its `IEType`
+    ImportExport { kind: u8 }
+    /// `TyDecl`: in a type signature
+    Signature
+    ValBind { in_instance: bool, scope: HieScope, span: Span }
+    PatternBind { inside: HieScope, after: HieScope, span: Span }
+    /// `ClassTyDecl`
+    Method { span: Span }
+    /// `Decl`, with the number of its `DeclType`
+    Decl { kind: u8, span: Span }
+    TyVarBind { scope: HieScope, vars: HieVarScope }
+    /// `RecField`, with the number of its `RecFieldContext`
+    Field { kind: u8, span: Span }
+    /// `EvidenceVarBind`
+    Evidence { source: HieEvidence, scope: HieScope, span: Span }
+    EvidenceUse
+}
+
+const HIE_IMPORT: u8 = 0
+const HIE_IMPORT_AS: u8 = 1
+const HIE_IMPORT_HIDING: u8 = 2
+const HIE_EXPORT: u8 = 3
+
+const HIE_FAMILY: u8 = 0
+const HIE_SYNONYM: u8 = 1
+const HIE_DATA: u8 = 2
+const HIE_CON: u8 = 3
+const HIE_PAT_SYN: u8 = 4
+const HIE_CLASS: u8 = 5
+const HIE_INSTANCE: u8 = 6
+
+const HIE_FIELD_DECL: u8 = 0
+const HIE_FIELD_ASSIGN: u8 = 1
+const HIE_FIELD_MATCH: u8 = 2
+const HIE_FIELD_OCC: u8 = 3
+
+// ---- Nodes ----
+
+/// `NodeAnnotation`: the constructor and the type of a piece of syntax.
+@derive(Copy)
+struct HieNote { con: Str, ty: Str }
+
+/// `Identifier` and `IdentifierDetails`. Without a `name` it is the module `module_`. `ty` is 0 for `Nothing`; `uses` is sorted. `place` is what the name says about
+/// its own place here, or 0 if that is what it says everywhere.
+struct HieIdent { name: NameId, place: Span = Span {}, unique: u64 = 0, module_: Str = Str {}, ty: Ty = Ty {}, uses: Vec<HieUse> }
+
+/// `NodeInfo`, and its `NodeOrigin`: whether the code was made by the compiler (`GeneratedInfo`) or is in the source (`SourceInfo`). All lists are sorted.
+struct HieInfo { made: bool = false, notes: Vec<HieNote> = [], types: Vec<Ty> = [], idents: Vec<HieIdent> = [] }
+
+/// `HieAST`. It has at most one `HieInfo` of each origin, that of the source first.
+struct HieNode { at: SpanData, infos: Vec<HieInfo> = [], children: Vec<HieNode> = [] }
+
+/// What the walk has found so far, and where it is.
+struct Hie {
+    nodes: Vec<HieNode> = []
+    /// Whether it is in the typechecked tree (`HieTc`), and whether in code that the compiler made (`NodeOrigin`)
+    typed: bool = false
+    in_made: bool = false
+    /// `name_remapping`: by the unique of a variable that is bound to another one outside, that other one
+    stands_for: Map<u64, Var> = Map.new()
+    /// `unlocated_ev_binds`: evidence without a place, and by its unique where in the list it is
+    evidence: Vec<HieIdent> = []
+    evidence_at: Map<u64, u64> = Map.new()
+    /// The variable that each piece of evidence is bound to, by its unique (`Hie.bind_evidence`)
+    binders: Map<u64, Var> = Map.new()
+    scopes: Vec<HieScope> = []
+    names: Vec<NameId> = []
+    implicit: ImplicitPlaces = ImplicitPlaces {}
+    /// What the walk left open (`HieVarScope.Later`), and which of `scopes` it means
+    resolved: Vec<(HieVarScope, fhc.exact.List)> = []
+    /// Whether some places overlap, which `LINE` pragmas can do. Then lists of nodes need not be sorted.
+    overlap: bool = false
+}
+
+// ---- Places ----
+
+/// Whether a place begins no later than another one and ends no earlier (`containsSpan`).
+priv fn SpanData.has(a: SpanData, b: SpanData) -> bool { a.file == b.file && !is_before(b.line, b.col, a.line, a.col) && !is_before(a.end_line, a.end_col, b.end_line, b.end_col) }
+
+/// `rightOf`
+priv fn SpanData.is_right_of(a: SpanData, b: SpanData) -> bool { a.file == b.file && !is_before(a.line, a.col, b.end_line, b.end_col) }
+
+/// `startsRightOf`
+priv fn SpanData.starts_right_of(a: SpanData, b: SpanData) -> bool { !is_before(a.line, a.col, b.line, b.col) }
+
+priv fn is_before(line: u32, col: u32, line2: u32, col2: u32) -> bool { line < line2 || line == line2 && col < col2 }
+
+priv fn SpanData.is_same(a: SpanData, b: SpanData) -> bool { a.file == b.file && a.line == b.line && a.col == b.col && a.end_line == b.end_line && a.end_col == b.end_col }
+
+// ---- Order ----
+
+/// `lexicalCompareFS`
+fn Store.cmp_text(s: Store, a: Str, b: Str) -> i32 {
+    match std.bytes.cmp(s.names.text_of(a.id), s.names.text_of(b.id)) { .Less => -1, .Equal => 0, .Greater => 1 }
+}
+
+/// `compare` of two `Maybe RealSrcSpan`s
+fn Store.cmp_places(s: Store, a: Span, b: Span) -> i32 {
+    if a == b { return 0 }
+    if a.id == 0 { return -1 }
+    if b.id == 0 { return 1 }
+    let (x, y) = (s.spans[a.id.to_u64()], s.spans[b.id.to_u64()])
+    let file = s.cmp_text(x.file, y.file)
+    if file != 0 { return file }
+    for (i, j) in [(x.line, y.line), (x.col, y.col), (x.end_line, y.end_line), (x.end_col, y.end_col)] { if i != j { return if i < j { -1 } else { 1 } } }
+    0
+}
+
+priv fn Store.cmp_scopes(s: Store, a: HieScope, b: HieScope) -> i32 {
+    match (a, b) {
+        (.Local { span: x }, .Local { span: y }) => s.cmp_places(x, y)
+        _ => cmp_u64(a.code().to_u64(), b.code().to_u64())
+    }
+}
+
+/// The number of the constructor, as files have it
+fn HieScope.code(s: HieScope) -> u8 { match s { .None => 0, .Local { .. } => 1, .Module => 2 } }
+
+/// `compare` of two `HieName`s
+priv fn Store.cmp_hie_names(s: Store, a: NameId, b: NameId) -> i32 {
+    let (i, j) = (s.hie_name_kind(a), s.hie_name_kind(b))
+    if i != j { return if i < j { -1 } else { 1 } }
+    let (x, y) = (s.names.names[a.id.to_u64()], s.names.names[b.id.to_u64()])
+    if i == 2 { return cmp_u64(x.unique, y.unique) }
+    if i == 0 {
+        let (m, n) = (s.names.modules[x.module_.to_u64()], s.names.modules[y.module_.to_u64()])
+        let unit = s.cmp_text(Str { id: m.unit }, Str { id: n.unit })
+        if unit != 0 { return unit }
+        let name = s.cmp_text(Str { id: m.name }, Str { id: n.name })
+        if name != 0 { return name }
+    }
+    let occ = s.cmp_text(Str { id: x.occ }, Str { id: y.occ })
+    if occ != 0 { return occ }
+    // `leftmost_smallest`: places in files come first, and others are all the same.
+    let (p, q) = (s.real_place(Span { id: x.span }), s.real_place(Span { id: y.span }))
+    if p.id == 0 || q.id == 0 { cmp_u64(if p.id == 0 { 1 } else { 0 }, if q.id == 0 { 1 } else { 0 }) } else { s.cmp_places(p, q) }
+}
+
+/// How a file has a name (`toHieName`): 0 `ExternalName`, 1 `LocalName`, 2 `KnownKeyName`.
+fn Store.hie_name_kind(s: Store, n: NameId) -> u8 {
+    let x = s.names.names[n.id.to_u64()]
+    if s.names.known_name(x.unique) == n.id { 2 } else if x.sort is .External | .WiredIn { 0 } else { 1 }
+}
+
+/// `getRealSpan`: the place, or 0 if it isn't one in a file.
+fn Store.real_place(s: Store, x: Span) -> Span { if s.spans[x.id.to_u64()].file.id == 0 { Span {} } else { x } }
+
+priv fn Hie.cmp_var_scopes(h: Hie, s: Store, a: HieVarScope, b: HieVarScope) -> i32 {
+    match (a, b) {
+        (.Known { scopes: x }, .Known { scopes: y }) => {
+            for i in 0..std.num.min(x.len, y.len) {
+                let c = s.cmp_scopes(h.scopes[(x.from + i).to_u64()], h.scopes[(y.from + i).to_u64()])
+                if c != 0 { return c }
+            }
+            cmp_u64(x.len.to_u64(), y.len.to_u64())
+        }
+        (.Later { names: x, inside: p }, .Later { names: y, inside: q }) => {
+            for i in 0..std.num.min(x.len, y.len) {
+                let (m, n) = (h.names[(x.from + i).to_u64()], h.names[(y.from + i).to_u64()])
+                let c = cmp_u64(s.names.names[m.id.to_u64()].unique, s.names.names[n.id.to_u64()].unique)
+                if c != 0 { return c }
+            }
+            if x.len != y.len { return cmp_u64(x.len.to_u64(), y.len.to_u64()) }
+            s.cmp_places(p, q)
+        }
+        (.Known { .. }, .Later { .. }) => -1
+        (.Later { .. }, .Known { .. }) => 1
+    }
+}
+
+/// The number of the constructor, as files have it. `compare` has them in the same order.
+fn HieEvidence.code(e: HieEvidence) -> u8 { match e { .Pattern => 0, .Signature => 1, .Wrapper => 2, .Implicit => 3, .Instance { .. } => 4, .Let { .. } => 5 } }
+
+priv fn Hie.cmp_evidence(h: Hie, s: Store, a: HieEvidence, b: HieEvidence) -> i32 {
+    match (a, b) {
+        (.Instance { is_super: x, class_: m }, .Instance { is_super: y, class_: n }) => {
+            if x != y { return if x { 1 } else { -1 } }
+            cmp_u64(s.names.names[m.id.to_u64()].unique, s.names.names[n.id.to_u64()].unique)
+        }
+        (.Let { needs: x }, .Let { needs: y }) => {
+            for i in 0..std.num.min(x.len, y.len) {
+                let c = s.cmp_hie_names(h.names[(x.from + i).to_u64()], h.names[(y.from + i).to_u64()])
+                if c != 0 { return c }
+            }
+            cmp_u64(x.len.to_u64(), y.len.to_u64())
+        }
+        _ => cmp_u64(a.code().to_u64(), b.code().to_u64())
+    }
+}
+
+/// Where `compare` puts a use among the others
+priv fn HieUse.rank(u: HieUse) -> u64 {
+    match u {
+        .Use => 0
+        .Match => 1
+        .ImportExport { .. } => 2
+        .Signature => 3
+        .ValBind { .. } => 4
+        .PatternBind { .. } => 5
+        .Method { .. } => 6
+        .Decl { .. } => 7
+        .TyVarBind { .. } => 8
+        .Field { .. } => 9
+        .Evidence { .. } => 10
+        .EvidenceUse => 11
+    }
+}
+
+/// `compare` of two `ContextInfo`s
+fn Hie.cmp_uses(h: Hie, s: Store, a: HieUse, b: HieUse) -> i32 {
+    match (a, b) {
+        (.ImportExport { kind: x }, .ImportExport { kind: y }) => cmp_u64(x.to_u64(), y.to_u64())
+        (.ValBind { in_instance: x, scope: p, span: i }, .ValBind { in_instance: y, scope: q, span: j }) => {
+            if x != y { return if x { 1 } else { -1 } }
+            let c = s.cmp_scopes(p, q)
+            if c != 0 { c } else { s.cmp_places(i, j) }
+        }
+        (.PatternBind { inside: x, after: p, span: i }, .PatternBind { inside: y, after: q, span: j }) => {
+            let c = s.cmp_scopes(x, y)
+            if c != 0 { return c }
+            let c = s.cmp_scopes(p, q)
+            if c != 0 { c } else { s.cmp_places(i, j) }
+        }
+        (.Method { span: i }, .Method { span: j }) => s.cmp_places(i, j)
+        (.Decl { kind: x, span: i }, .Decl { kind: y, span: j }) | (.Field { kind: x, span: i }, .Field { kind: y, span: j }) => if x != y { cmp_u64(x.to_u64(), y.to_u64()) } else { s.cmp_places(i, j) }
+        (.TyVarBind { scope: p, vars: x }, .TyVarBind { scope: q, vars: y }) => {
+            let c = s.cmp_scopes(p, q)
+            if c != 0 { c } else { h.cmp_var_scopes(s, x, y) }
+        }
+        (.Evidence { source: x, scope: p, span: i }, .Evidence { source: y, scope: q, span: j }) => {
+            let c = h.cmp_evidence(s, x, y)
+            if c != 0 { return c }
+            let c = s.cmp_scopes(p, q)
+            if c != 0 { c } else { s.cmp_places(i, j) }
+        }
+        _ => cmp_u64(a.rank(), b.rank())
+    }
+}
+
+/// `compare` of two `Identifier`s: modules by their names, before names by their uniques.
+priv fn Store.cmp_idents(s: Store, a: HieIdent, b: HieIdent) -> i32 {
+    if a.name.id == 0 && b.name.id == 0 { return s.cmp_text(a.module_, b.module_) }
+    if a.name.id == 0 { return -1 }
+    if b.name.id == 0 { return 1 }
+    cmp_u64(a.unique, b.unique)
+}
+
+// ---- What is said about one place ----
+
+/// Puts a use into a set.
+fn Hie.add_use(h: Hie, s: Store, mut uses: Vec<HieUse>, u: HieUse) {
+    let i = 0u64
+    while i < uses.len() {
+        let c = h.cmp_uses(s, uses[i], u)
+        if c == 0 { return }
+        if c > 0 { break }
+        i += 1
+    }
+    uses.insert(i, u) catch { _ => {} }
+}
+
+/// `combineNodeInfo`
+priv fn Hie.join_infos(h: Hie, mut s: Store, mut a: HieInfo, move b: HieInfo) {
+    let HieInfo { notes, types, idents, .. } = move b
+    for x in notes {
+        let i = 0u64
+        let known = false
+        while i < a.notes.len() {
+            let con = s.cmp_text(a.notes[i].con, x.con)
+            let c = if con != 0 { con } else { s.cmp_text(a.notes[i].ty, x.ty) }
+            known = c == 0
+            if c >= 0 { break }
+            i += 1
+        }
+        if !known { a.notes.insert(i, x) catch { _ => {} } }
+    }
+    if types.len() > 0 {
+        let old = std.mem.take(mut a.types)
+        let i = 0u64
+        let j = 0u64
+        while i < old.len() && j < types.len() {
+            let c = if old[i] == types[j] { 0 } else { s.cmp_type(old[i], types[j]) }
+            a.types.push(if c <= 0 { old[i] } else { types[j] })
+            if c <= 0 { i += 1 }
+            if c >= 0 { j += 1 }
+        }
+        for k in i..old.len() { a.types.push(old[k]) }
+        for k in j..types.len() { a.types.push(types[k]) }
+    }
+    if a.idents.is_empty() {
+        a.idents = idents
+        return
+    }
+    idents.drain_with(|move x| {
+        let i = 0u64
+        let c = 1
+        while i < a.idents.len() {
+            c = s.cmp_idents(a.idents[i], x)
+            if c >= 0 { break }
+            i += 1
+        }
+        if i < a.idents.len() && c == 0 {
+            if a.idents[i].ty.id == 0 { a.idents[i].ty = x.ty }
+            for u in x.uses { h.add_use(s, mut a.idents[i].uses, u) }
+        } else { a.idents.insert(i, move x) catch { _ => {} } }
+    })
+}
+
+/// `combineSourcedNodeInfo`
+priv fn Hie.join_sources(h: Hie, mut s: Store, mut a: Vec<HieInfo>, move b: Vec<HieInfo>) {
+    b.drain_with(|move new| {
+        let i = 0u64
+        while i < a.len() && a[i].made != new.made { i += 1 }
+        if i < a.len() { h.join_infos(mut s, mut a[i], move new) } else { a.insert(if new.made { i } else { 0 }, move new) catch { _ => {} } }
+    })
+}
+
+// ---- Trees ----
+
+/// `combineAst`: of two nodes of which one contains the other
+priv fn Hie.combine(mut h: Hie, mut s: Store, move a: HieNode, move b: HieNode) -> HieNode {
+    if a.at.is_same(b.at) {
+        let HieNode { infos, children, .. } = move b
+        h.join_sources(mut s, mut a.infos, move infos)
+        a.children = h.merge(mut s, std.mem.take(mut a.children), move children)
+        return a
+    }
+    let (outer, inner) = if a.at.has(b.at) { (move a, move b) } else { (move b, move a) }
+    // `insertAst`. A node behind the last child is the usual case; looking at all of them each time would make long lists slow.
+    let n = outer.children.len()
+    let is_last = n > 0 && !h.overlap && outer.children[n - 1].at.file == inner.at.file
+        && is_before(outer.children[n - 1].at.end_line, outer.children[n - 1].at.end_col, inner.at.line, inner.at.col)
+    if n == 0 || is_last { outer.children.push(move inner) } else { outer.children = h.merge(mut s, [move inner], std.mem.take(mut outer.children)) }
+    outer
+}
+
+/// `mergeAsts`: of two sorted lists
+priv fn Hie.merge(mut h: Hie, mut s: Store, move xs: Vec<HieNode>, move ys: Vec<HieNode>) -> Vec<HieNode> {
+    if ys.is_empty() { return xs }
+    if xs.is_empty() { return ys }
+    let out: Vec<HieNode> = []
+    // The first ones last, so that they can be taken off
+    xs.reverse()
+    ys.reverse()
+    loop {
+        let .Some(a) = xs.try_pop() else {
+            while ys.try_pop() is .Some(y) { out.push(move y) }
+            return out
+        }
+        let .Some(b) = ys.try_pop() else {
+            out.push(move a)
+            while xs.try_pop() is .Some(x) { out.push(move x) }
+            return out
+        }
+        if a.at.has(b.at) { xs.push(h.combine(mut s, move a, move b)) } else if b.at.has(a.at) { ys.push(h.combine(mut s, move a, move b)) } else if a.at.is_right_of(b.at) {
+            out.push(move b)
+            xs.push(move a)
+        } else if b.at.is_right_of(a.at) {
+            out.push(move a)
+            ys.push(move b)
+        } else {
+            // They overlap, or are in different files. GHC loses `a` here if it starts later.
+            h.overlap = true
+            out.push(if a.at.starts_right_of(b.at) { b.clone() } else { move a })
+            ys.push(move b)
+        }
+    }
+}
+
+/// `mergeSortAsts`
+fn Hie.merge_sorted(mut h: Hie, mut s: Store, move nodes: Vec<HieNode>) -> Vec<HieNode> {
+    let lists: Vec<Vec<HieNode>> = []
+    nodes.drain_with(|move x| lists.push([move x]))
+    while lists.len() > 1 {
+        let next: Vec<Vec<HieNode>> = []
+        let waiting: Option<Vec<HieNode>> = .None
+        lists.drain_with(|move l| {
+            match std.mem.take(mut waiting) {
+                .Some(first) => next.push(h.merge(mut s, move first, move l))
+                .None => waiting = .Some(move l)
+            }
+        })
+        if move waiting is .Some(l) { next.push(move l) }
+        lists = move next
+    }
+    if lists.try_pop() is .Some(l) { l } else { [] }
+}
+
+// ---- Type variables of signatures ----
+
+/// `resolveTyVarScopes`: finds the definitions in which the type variables of a signature are in scope. `all` has the trees of all files.
+fn Hie.resolve_scopes(mut h: Hie, s: Store, all: Vec<HieNode>) {
+    let todo: Vec<HieVarScope> = []
+    for x in all { x.unresolved(mut todo) }
+    for u in todo {
+        let .Later { names, inside } = u else { continue }
+        if h.resolved.any({ x => x.0 is .Later { names: n, inside: i } && n == names && i == inside }) { continue }
+        let from = h.scopes.len().to_u32()
+        for i in 0..names.len {
+            let place = s.binding_of(h.names[(names.from + i).to_u64()], inside, all)
+            if place.id != 0 { h.scopes.push(.Local { span: place }) }
+        }
+        h.resolved.push((u, fhc.exact.List { from, len: h.scopes.len().to_u32() - from }))
+    }
+}
+
+/// The scopes that a type variable has once `resolve_scopes` is through
+fn Hie.resolved_as(h: Hie, x: HieVarScope) -> fhc.exact.List {
+    match x {
+        .Known { scopes } => scopes
+        .Later { names, inside } => {
+            for (y, scopes) in h.resolved { if y is .Later { names: n, inside: i } && n == names && i == inside { return scopes } }
+            fhc.exact.List {}
+        }
+    }
+}
+
+/// The uses of a name with the places of its definitions filled in, sorted again
+fn Hie.with_places(h: Hie, s: Store, uses: Vec<HieUse>) -> Vec<HieUse> {
+    if !uses.any({ u => u is .TyVarBind { vars: .Later { .. }, .. } }) { return uses.clone() }
+    let out: Vec<HieUse> = []
+    for u in uses {
+        let new = match u {
+            .TyVarBind { scope, vars } => HieUse.TyVarBind { scope, vars: .Known { scopes: h.resolved_as(vars) } }
+            _ => u
+        }
+        h.add_use(s, mut out, new)
+    }
+    out
+}
+
+/// The scopes that wait for a place
+priv fn HieNode.unresolved(n: HieNode, mut out: Vec<HieVarScope>) {
+    for info in n.infos {
+        for i in info.idents { for u in i.uses { if u is .TyVarBind { vars, .. } && vars is .Later { .. } { out.push(vars) } } }
+    }
+    for c in n.children { c.unresolved(mut out) }
+}
+
+/// `getNameBinding`, and with `inside` `getNameBindingInClass`: where the definition of a name is, or 0 if the trees don't have it.
+priv fn Store.binding_of(s: Store, name: NameId, inside: Span, all: Vec<HieNode>) -> Span {
+    let span = if inside.id != 0 { inside } else { s.real_place(Span { id: s.names.names[name.id.to_u64()].span }) }
+    if span.id == 0 { return Span {} }
+    let place = s.spans[span.id.to_u64()]
+    for root in all {
+        if root.at.file != place.file { continue }
+        let (_, found) = root.binding_in(place, name, inside.id != 0)
+        return if found is .Some(x) { x } else { Span {} }
+    }
+    Span {}
+}
+
+/// Whether there is a node within a place, and what the largest one (`selectLargestContainedBy`) says about a name
+priv fn HieNode.binding_in(n: HieNode, place: SpanData, name: NameId, any_use: bool) -> (bool, Option<Span>) {
+    if place.has(n.at) { return (true, n.first_binding(name, any_use)) }
+    if n.at.has(place) {
+        for c in n.children {
+            let (found, span) = c.binding_in(place, name, any_use)
+            if found { return (true, span) }
+        }
+    }
+    (false, Option.None)
+}
+
+/// What the first node that knows about the scope of a name says about the place of its definition, which can be 0. With `any_use` it's the first node that has
+/// such a place.
+priv fn HieNode.first_binding(n: HieNode, name: NameId, any_use: bool) -> Option<Span> {
+    let has_scope = false
+    let place = Span {}
+    for info in n.infos {
+        for i in info.idents {
+            if i.name != name { continue }
+            for u in i.uses {
+                if u is .ValBind { .. } | .PatternBind { .. } | .Method { .. } | .Decl { .. } | .TyVarBind { .. } | .Evidence { .. } { has_scope = true }
+                if u is .ValBind { span, .. } && place.id == 0 { place = span }
+                if u is .PatternBind { span, .. } && place.id == 0 { place = span }
+            }
+        }
+    }
+    if place.id != 0 || has_scope && !any_use { return .Some(place) }
+    for c in n.children { if c.first_binding(name, any_use) is .Some(x) { return .Some(x) } }
+    .None
+}

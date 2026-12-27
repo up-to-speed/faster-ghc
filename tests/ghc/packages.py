@@ -2,7 +2,8 @@
 
     packages.py [-j N] [--shown N] [--whole TOOL] [--twice] PLACE ORDER.json.. [-- OPTION..]
 
-An ORDER is what tools/whole.py writes for a package. The OPTIONs, such as `-haddock`, go to both compilers. PLACE keeps
+An ORDER is what tools/whole.py writes for a package. The OPTIONs, such as `-haddock`, go to both compilers. With
+`-fwrite-ide-info` it compares the `.hie` files, too (hie.py shows how two of them differ). PLACE keeps
 GHC's files, which take the most time: PLACE/NAME/o. Modules that our program leaves to GHC are counted with its reason.
 Those that it leaves because of splices are compiled by TOOL (src/exact/compile/whole), which can run them. With --twice
 each module that is the same is compiled again, as if only its object were gone: the compilers then look at what the
@@ -35,6 +36,7 @@ class Package:
             at = given.index("-outputdir")
             del given[at : at + 2]
         self.options = given + options + ["-outputdir", self.files]
+        self.kinds = [".hi", ".o"] + ([".hie"] if "-fwrite-ide-info" in options else [])
         # With other options GHC's files are others.
         said = self.folder + "/options.json"
         if not os.path.exists(said) or json.load(open(said)) != self.options:
@@ -103,14 +105,15 @@ def compare(package, module, changed):
     if not boot and os.path.exists(stem + ".hi-boot"):
         shutil.copy(stem + ".hi-boot", out + "/x.hi-boot")
     status, said = run(
-        [os.environ["OURS"]] + words + ["-o", out + "/x.o" + boot, "-ohi", out + "/x.hi" + boot],
+        [os.environ["OURS"]] + words + ["-o", out + "/x.o" + boot, "-ohi", out + "/x.hi" + boot, "-hiedir", out],
         package.start, FHC_GHC_WHY="1", FHC_GHC_ONLY="1",
     )
     if status:
         return "left to GHC", said[-600:]
     different = []
-    for kind in (".hi", ".o"):
-        with open(stem + kind + boot, "rb") as theirs, open(out + "/x" + kind + boot, "rb") as ours:
+    for kind in package.kinds:
+        mine = out + "/" + module["name"].replace(".", "/") if kind == ".hie" else out + "/x"
+        with open(stem + kind + boot, "rb") as theirs, open(mine + kind + boot, "rb") as ours:
             if theirs.read() != ours.read():
                 different.append(kind)
     if different:

@@ -5,16 +5,24 @@ import importlib.util
 import os
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-spec = importlib.util.spec_from_file_location("each", os.path.dirname(HERE) + "/packages/each.py")
-each = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(each)
+
+
+def script(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+each = script("each", os.path.dirname(HERE) + "/packages/each.py")
+hie = script("hie", HERE + "/hie.py")
 
 
 class Machine:
-    """The names of files with machine code: those with these endings, and programs, which have none"""
+    """The names of files with machine code: those with these endings, and programs, which have none. Also files for editors."""
 
     def __contains__(self, name):
-        return name.endswith((".o", ".obj", ".dyn_o", ".p_o", ".dylib", ".a", ".out")) or "." not in name
+        return name.endswith((".o", ".obj", ".dyn_o", ".p_o", ".dylib", ".a", ".out", ".hie", ".hie-boot")) or "." not in name
 
 
 NAMES = Machine()
@@ -34,6 +42,8 @@ def is_table(label, first):
 def loose(data):
     """What `ghc --make` and `ghc -c` have in common. The numbers in local names, and with them the order of the references in a table,
     depend on what GHC did before in the same process; ours are always those of `ghc -c`. Of programs and libraries this leaves the names that they share."""
+    if data[:3] == b"HIE":
+        return "\n".join(hie.Hie(data, loose=True).text_lines()).encode()
     if data[:4] != b"\xcf\xfa\xed\xfe":
         return b"code: " + data
     sections, symbols = each.shape(data)

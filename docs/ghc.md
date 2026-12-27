@@ -19,7 +19,7 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 
 | Command | What for |
 |---|---|
-| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`. If there are files from an earlier time, it first sees whether they are still right, as GHC does |
+| `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`, and with `-fwrite-ide-info` the `.hie` file for editors ([hie.md](hie.md)). If there are files from an earlier time, it first sees whether they are still right, as GHC does |
 | `--make`, or no mode, with modules | compiles all modules that these reach, as far as something has changed, and links the program or the library |
 | `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words |
 | `-c` with `.cmm` files, also with `-O` | starts the C preprocessor, then compiles what is left ([cmm.md](cmm.md#hand-written-files)) |
@@ -33,7 +33,7 @@ the user's own.
 
 ## What goes to the real GHC
 
-- `-e` and `--interactive`, `-prof`, options of plugins and hs-boot signatures.
+- `-e` and `--interactive`, `-prof`, options of plugins and hs-boot signatures, `-fvalidate-ide-info`.
 - Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, and the few warnings whose text isn't
   ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does the others itself.
 - Modules with warnings if `GHC_COLORS` asks for other colours than GHC's own.
@@ -74,7 +74,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 
 | What | How |
 |---|---|
-| 223 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 246 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
