@@ -100,7 +100,7 @@ data Run = Run
   , stg :: Maybe Stg.Program, cmm :: [Cmm.Seen CmmGroup], raw :: [Cmm.Seen RawCmmGroup] }
 
 stageNames :: [String]
-stageNames = ["ps", "rn", "tc", "generated", "deriving", "solve", "dsraw", "ds", "passes", "simpl", "checks", "lookups", "iface", "tidy", "prep", "stg0", "stg", "cmm", "rawcmm"]
+stageNames = ["ps", "rn", "tc", "generated", "deriving", "solve", "dsraw", "ds", "passes", "counts", "simpl", "checks", "lookups", "iface", "tidy", "prep", "stg0", "stg", "cmm", "rawcmm"]
 
 new :: [String] -> FilePath -> [String] -> IO Tap
 new s d e = Tap s d e <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Nothing
@@ -125,7 +125,7 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       T_Cmm pipe e input ->
         CmmFile.compile uniqueCounter (\g -> onRun (\r -> r { cmm = [g] })) pipe e input <* flush tap (takeFileName (src_basename pipe)) <* handOver tap
       T_HscPostTc e sm (FrontendTypecheck tc) warnings old
-        | wants "dsraw", ms_mod sm /= gHC_PRIM, ms_hsc_src sm == HsSrcFile, backendGeneratesCode (backend (hsc_dflags e)) ->
+        | any wants ["dsraw", "counts"], ms_mod sm /= gHC_PRIM, ms_hsc_src sm == HsSrcFile, backendGeneratesCode (backend (hsc_dflags e)) ->
             runHsc e (postTc e sm tc warnings old)
       _ -> runPhase p
   } }
@@ -139,7 +139,7 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       modifyIORef' (written tap) (f :)
     -- What the front end and the passes over Core make. The plugin is there only if somebody asks.
     watched
-      | any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "passes", "simpl", "checks", "lookups", "iface"] =
+      | any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "passes", "counts", "simpl", "checks", "lookups", "iface"] =
           -- Otherwise a plugin makes every module unsafe, and safe ones can't import it.
           env { hsc_dflags = gopt_set (hsc_dflags env) Opt_PluginTrustworthy
               , hsc_plugins = (hsc_plugins env) { staticPlugins = StaticPlugin (PluginWithArgs plugin []) : staticPlugins (hsc_plugins env) } }
@@ -203,6 +203,7 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
         eps <- hscEPS e
         start <- uniqueCounter
         writeIORef (began tap) (Just (start, completes e tc eps))
+      liftIO $ when (wants "counts") (writeFile (dir tap </> moduleNameString (moduleName (ms_mod sm)) <.> "counts") "") >> count (ms_mod sm) "desugarer"
       guts <- ioMsgMaybe $ hoistDsMessage $ Desugar.deSugar (undone e) e (ms_location sm) tc
       -- `getDiagnostics` and `clearDiagnostics`
       w <- Hsc $ \_ ws -> return (ws, emptyMessages)
@@ -210,9 +211,15 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       liftIO $ printOrThrowDiagnostics logger (initPrintConfig flags) (initDiagOpts flags) (unionMessages warnings w)
       plugins <- liftIO $ readIORef (tcg_th_coreplugins tc)
       simplified <- hscSimplify' plugins guts
+      liftIO $ count (ms_mod sm) "tidying"
       (cg, details) <- liftIO $ hscTidy e simplified
+      liftIO $ count (ms_mod sm) "interface"
       partial <- liftIO $ evaluate (force (mkPartialIface e (cg_binds cg) details sm simplified))
+      liftIO $ count (ms_mod sm) "back end"
       return (HscRecomp cg (ms_location sm) partial old)
+    -- With the stage `counts`: GHC's counter of unique numbers before each step. Nothing looks at the program then, so every step takes the numbers that it always
+    -- takes, some of them later than one would think.
+    count m step = when (wants "counts") $ uniqueCounter >>= \n -> appendFile (dir tap </> moduleNameString (moduleName m) <.> "counts") (show n ++ " " ++ step ++ "\n")
     undone e g = output (mg_module g) "dsraw" $ \f -> hscEPS e >>= \eps -> Core.writeGuts f "dsraw" (hsc_dflags e) (eps_fam_inst_env eps) g
     syntax = writeTrees tap
     see s = CoreDoPluginPass ("stages: " ++ s) $ \g -> do
@@ -227,6 +234,7 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
     -- With the stage `passes`: `M.p00`, `M.p01`, .. are what each pass of the optimiser gets, and the last one what the last pass makes.
     parts todos
       | wants "passes" = let ps = flat todos in concat [ [input i p, p] | (i, p) <- zip [0 ..] ps ] ++ [input (length ps) CoreDoNothing]
+      | wants "counts" = let ps = flat todos in concat [ [CoreDoPluginPass "stages: counts" $ \g -> g <$ liftIO (count (mg_module g) ("pass " ++ show (i :: Int))), p] | (i, p) <- zip [0 ..] ps ]
       | otherwise = todos
     flat = concatMap $ \case { CoreDoPasses ps -> flat ps; CoreDoNothing -> []; p -> [p] }
     input :: Int -> CoreToDo -> CoreToDo
