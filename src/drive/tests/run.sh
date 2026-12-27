@@ -180,6 +180,18 @@ if [ -z "$FHC_COMPILER" ]; then
     check "a file stands for its component when it is built, too" 0 "!GHC|cabal" "$fhc" build shapes/src/Data/Shape.hs
     check "a file that no component has is left to cabal" 1 "leaving this to cabal" "$fhc" build shapes/nested/discover.sh
 fi
+# A GHC whose programs run on another machine. No fhc has a part in such a project yet, nor has its port of cabal.
+mkdir -p "$tmp/other"
+cat >"$tmp/other/wasm32-wasi-ghc" <<END
+#!/bin/sh
+[ "\$1" = --info ] || exec "$(command -v ghc)" "\$@"
+"$(command -v ghc)" --info | sed 's/"cross compiling","NO"/"cross compiling","YES"/; s/"target platform string","[^"]*"/"target platform string","wasm32-unknown-wasi"/'
+END
+printf '#!/bin/sh\necho "the real cabal gets: $*"\n' >"$tmp/other/cabal"
+chmod +x "$tmp/other/wasm32-wasi-ghc" "$tmp/other/cabal"
+wasm() { env "PATH=$tmp/other:$PATH" "$fhc" --builddir="$tmp/for-wasm" build all -w wasm32-wasi-ghc; }
+check "a project for another machine is left to cabal" 0 "^the real cabal gets: --builddir=.* build all -w wasm32-wasi-ghc$" wasm
+check "with the reason" 0 "leaving this to cabal: .*/wasm32-wasi-ghc compiles for another machine, wasm32-unknown-wasi" wasm
 check "an unknown target is an error" 1 "Cannot build the package nonsense, it is not in this project" "$fhc" build nonsense
 
 echo "-- a comment" >>$internal
