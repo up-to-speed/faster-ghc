@@ -10,8 +10,10 @@ and .ours); GHC isn't asked again about a module that is there already.
   --kinds K,.. only these kinds of mistakes, as for edits.py
   --max N      only modules of at most N lines (default 400)
   --only TEXT  only modules whose name contains this
+  --each FILE  the modules that FILE names, one a line, of any length; each gets every kind of mistake before one gets a second of the same kind
   --splices    only modules that may have splices
   --plain      no mistakes: each module once as it is
+  --alone      without GHC: prints what fhc leaves to GHC and what it accepts
   -j N         processes at once (default 4); run this through dev/slot.py -n N
   --fhc FILE   the compiler (default out/fhc)
   --lines N    lines of each difference (default 12)"""
@@ -25,12 +27,13 @@ spec = importlib.util.spec_from_file_location('edits', HERE + '/edits.py')
 edits = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(edits)
 
-o = {'n': '100', 'seed': '1', 'kinds': 'text,names,decls,wrong-import', 'max': '400', 'only': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12'}
-splices, plain, files, args = False, False, [], sys.argv[1:]
+o = {'n': '100', 'seed': '1', 'kinds': 'text,names,decls,wrong-import', 'max': '400', 'only': '', 'each': '', 'j': '4', 'fhc': ROOT + '/out/fhc', 'lines': '12'}
+splices, plain, alone, files, args = False, False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
     if a == '--splices': splices = True
     elif a == '--plain': plain = True
+    elif a == '--alone': alone = True
     elif a.startswith('-'):
         if a.lstrip('-') not in o or not args: print(__doc__); sys.exit(2)
         o[a.lstrip('-')] = args.pop(0)
@@ -120,13 +123,15 @@ def main():
     os.makedirs(OUT + '/home', exist_ok=True)
     modules = [m for m in base['modules'] if not m['boot'] and m['file'].endswith('.hs') and os.path.exists(m['file']) and os.path.exists(words(m['unit'])) and o['only'] in m['name']]
     texts = {m['number']: read(m['file']) for m in modules}
-    modules = [m for m in modules if texts[m['number']].count('\n') <= int(o['max']) and (not splices or may_splice(m, texts[m['number']]))]
+    each = open(o['each']).read().split() if o['each'] else []
+    modules = [m for m in modules if (m['name'] in each if each else texts[m['number']].count('\n') <= int(o['max'])) and (not splices or may_splice(m, texts[m['number']]))]
     if not modules: sys.exit('no such modules')
     kinds = edits.kinds_of(o['kinds'])
+    if each and len(modules) * len(kinds) > int(o['n']): print('-n is less than %d modules times %d kinds' % (len(modules), len(kinds)))
     rnd, tries, cases = random.Random(int(o['seed'])), 0, []
     while len(cases) < int(o['n']) and tries < 20 * int(o['n']):
         if plain and tries == len(modules): break
-        m, kind = (modules[tries], 'plain') if plain else (rnd.choice(modules), kinds[tries % len(kinds)])
+        m, kind = (modules[tries], 'plain') if plain else (modules[tries % len(modules)], kinds[tries // len(modules) % len(kinds)]) if each else (rnd.choice(modules), kinds[tries % len(kinds)])
         tries += 1
         text = texts[m['number']]
         new = text if plain else edits.KINDS[kind](edits.Module(text, rnd))
@@ -138,15 +143,20 @@ def main():
         with open(file, 'w', encoding='utf-8', newline='') as f: f.write(new)
         cases.append((here, m, file))
     with ThreadPoolExecutor(int(o['j'])) as pool:
-        list(pool.map(ask_ghc, cases))
+        if not alone: list(pool.map(ask_ghc, cases))
         ours = list(pool.map(ask_fhc, cases))
     count, times = collections.Counter(), []
     for (here, m, file), (a, took) in zip(cases, ours):
-        first, _, theirs = read('%s/%s.ghc' % (OUT, here)).partition('\n')
-        refused = first.startswith('exit 1')
         mine = '\n\n'.join(x.strip('\n') for x in a['messages'])
         with open('%s/%s.ours' % (OUT, here), 'w') as f: f.write('%s, %.3f s\n%s' % ('ok' if a['ok'] else a['lacks'] or ('refused' if a.get('final') else 'left to GHC'), took, mine))
         name = '%s (%s)' % (here, m['name'])
+        if alone:
+            how = 'accepted' + (' with warnings' if mine else '') if a['ok'] else 'refused' if a.get('final') else 'left to GHC'
+            count[how] += 1
+            if how != 'refused': print('%s: %s %s' % (name, how, '' if a['ok'] else a['lacks'] or ' '.join(a['messages'])[:200]))
+            continue
+        first, _, theirs = read('%s/%s.ghc' % (OUT, here)).partition('\n')
+        refused = first.startswith('exit 1')
         # What fhc doesn't word costs its own time and then GHC's.
         final = a['ok'] or a.get('final')
         times.append((float(first.split()[-2]), took if final else took + float(first.split()[-2])))
@@ -165,6 +175,7 @@ def main():
             for l in [l for l in list(difflib.unified_diff(theirs.strip().split('\n'), mine.strip().split('\n'), lineterm='', n=0))[2:] if not l.startswith('@@')][:LINES]: print('      ' + l[:300])
     p95 = lambda l: sorted(l)[max(0, len(l) * 95 // 100 - 1)]
     print('%d modules: %s' % (len(cases), ', '.join('%d %s' % (n, k) for k, n in count.most_common())))
+    if alone: return
     print('until the message, median and 95th percentile: GHC %.2f s and %.2f s, fhc %.2f s and %.2f s' % (statistics.median(x for x, _ in times), p95([x for x, _ in times]), statistics.median(y for _, y in times), p95([y for _, y in times])))
     sys.exit(1 if count['different'] or count['accepted'] or count['refused'] else 0)
 

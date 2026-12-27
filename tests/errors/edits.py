@@ -7,7 +7,8 @@ its parser finds; for the others, take modules that GHC accepts alone (`--plain`
 
   -n N         how many modules (default 300)
   --seed N     for other mistakes (default 1)
-  --kinds K,.. only these kinds of mistakes, see `KINDS` below; `text` are those that the parser sees, `names` those with names, `decls` those in declarations, types and patterns
+  --kinds K,.. only these kinds of mistakes, see `KINDS` below; `text` are those that the parser sees, `names` those with names, `decls` those in declarations, types and patterns,
+               `common` the seven that are made most often
   --max N      only modules of at most N lines (default 250)
   --plain      no mistakes: every module that imports only modules of GHC's own packages (needs `out/suite/packages.txt` of a run of run.py)"""
 import os, random, re, sys
@@ -241,14 +242,34 @@ def two_declarations(m):
     at = block(m, r"[a-zA-Z][\w']*\b(?! *::)(?!.*\bimport\b)")
     return at and not re.match(r'(import|module)\b', m.lines[at[0]]) and m.with_lines(m.lines[:at[1]] + m.lines[at[0]:at[1]] + m.lines[at[1]:]) or None
 
+def no_clause(m):
+    """A function with one of its equations less."""
+    names = [(re.match(r"[a-z_][\w']*(?![\w']* *(?:::|,))", l) or [''])[0] for l in m.lines]
+    found = [i for i in range(len(names)) if names[i] and (names[i] not in KEYWORDS) and names.count(names[i]) > 1]
+    if not found: return None
+    i = j = m.rnd.choice(found)
+    j += 1
+    while j < len(m.lines) and m.lines[j][:1] in (' ', '\t'): j += 1
+    return m.with_lines(m.lines[:i] + m.lines[j:])
+def one_of(*kinds):
+    def make(m):
+        for k in m.rnd.sample(kinds, len(kinds)):
+            new = k(m)
+            if new and new != m.text: return new
+        return None
+    return make
+
 TEXT = {'drop': drop, 'double': double, 'insert': insert, 'swap': swap, 'indent': indent, 'outdent': outdent, 'no-line': no_line, 'two-lines': two_lines, 'joined': joined, 'cut': cut, 'quote': quote}
 NAMES = {'misspell': misspell, 'capital': capital, 'unimport': unimport, 'unlisted': unlisted, 'unqualified': unqualified, 'no-argument': no_argument, 'more-arguments': more_arguments,
          'other-name': other_name, 'literal': literal, 'underived': underived, 'no-context': no_context, 'no-equation': no_equation}
 DECLS = {'no-instance': no_instance, 'no-type': no_type, 'retyped': retyped, 'no-type-argument': no_type_argument, 'pattern-arguments': pattern_arguments, 'method': method, 'no-constructor': no_constructor,
          'no-field': no_field, 'header': header, 'export': export, 'swapped': swapped, 'more-deriving': more_deriving, 'no-extension': no_extension, 'field': field, 'no-alternative': no_alternative,
          'two-declarations': two_declarations}
-KINDS = {**TEXT, **NAMES, **DECLS, 'wrong-import': wrong_import}
-GROUPS = {'text': TEXT, 'names': NAMES, 'decls': DECLS}
+COMMON = {'wrong-type': one_of(retyped, literal, swapped), 'missing-import': one_of(unimport, unlisted), 'missing-instance': one_of(no_instance, underived, no_context),
+          'missing-case': one_of(no_alternative, no_clause), 'number-of-arguments': one_of(no_argument, more_arguments, pattern_arguments), 'wrong-name': one_of(misspell, other_name, method, field),
+          'indentation': one_of(indent, outdent)}
+KINDS = {**TEXT, **NAMES, **DECLS, **COMMON, 'no-clause': no_clause, 'wrong-import': wrong_import}
+GROUPS = {'text': TEXT, 'names': NAMES, 'decls': DECLS, 'common': COMMON}
 def kinds_of(words): return [k for x in words.split(',') for k in GROUPS.get(x, [x])]
 
 def main():
