@@ -32,13 +32,16 @@ pub struct Node {
 /// Modules that import each other in a circle, and no `hs-boot` file breaks it. `text` is what GHC says; `file` is one of theirs.
 pub struct ImportCycle { pub text: str, pub file: str }
 
-/// Finds every module the units need, starting from the ones they list. Programs that make a module's text run in `env`. Messages name files from `root`.
-pub fn Graph.of(sources: [Source], env: [str], root: str) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
-    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: read_ahead(sources), env: env.to_vec() }
+/// Finds every module the units need, starting from the ones they list. `installed` are the packages that they use. Programs that make a module's text run in `env`. Messages
+/// name files from `root`.
+pub fn Graph.of(sources: [Source], installed: [Installed], env: [str], root: str) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
+    let cpp = Preprocessors { ready: [ .None for _ in sources ], headers: [], complete: Vec.filled(sources.len(), false) }
+    let read = read_ahead(sources, installed, mut cpp)
+    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: move read, cpp: move cpp, env: env.to_vec() }
     for u in 0..sources.len() {
         let s = sources[u]
-        if s.main != "" { let _ = b.add_file(sources, u, "main", s.main, false)? }
-        for m in s.modules { let _ = b.add(sources, u, m, false)? }
+        if s.main != "" { let _ = b.add_file(sources, installed, u, "main", s.main, false)? }
+        for m in s.modules { let _ = b.add(sources, installed, u, m, false)? }
     }
     b.add_twins()
     let cycle: Option<ImportCycle> = if b.circular { .Some(b.about_cycle(root)) } else { .None }
@@ -246,7 +249,7 @@ fn cycle_among(files: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Proces
         names.push(name.clone())
     }
     let a = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: move names, main: "", objects: [], inputs: [], depends: [] }
-    if Graph.of([a], [], "/a")?.cycle is .Some(c) { c.text.clone() } else { "" }
+    if Graph.of([a], [], [], "/a")?.cycle is .Some(c) { c.text.clone() } else { "" }
 }
 
 test "GHC's words for modules that import each other in a circle" {
@@ -271,30 +274,101 @@ struct Builder {
     circular: bool
     /// Files that have been read already.
     read: Map<str, Text>
+    cpp: Preprocessors
     env: Vec<str>
 }
 
-/// What the graph needs of a source file.
-struct Text { hash: str, size: u64, runs: bool, header: Header }
+/// What the graph needs of a source file. `doubtful` is `depends_on_cpp`, if the C preprocessor runs over the module.
+struct Text { hash: str, size: u64, runs: bool, header: Header, doubtful: bool }
 
-fn Text.of(file: str) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Text.of(u: Source, file: str) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.sys.Fs.read(file)?
-    let hash = digest(text)
-    Text { hash, size: text.len(), runs: may_run_code(text), header: header(if file.contains(".lhs") { unlit(text) } else { move text }) }
+    let (hash, size, runs) = (digest(text), text.len(), may_run_code(text))
+    if file.contains(".lhs") { text = unlit(text) }
+    let h = header(text)
+    let doubtful = fhc.cabal.is_on("CPP", false, u.options, h) && depends_on_cpp(text)
+    Text { hash, size, runs, header: move h, doubtful }
 }
 
 /// Reads the modules that the units list side by side, in the place where most are.
-fn read_ahead(sources: [Source]) -> Map<str, Text> needs { std.sys.Fs, std.tasks.Tasks } {
-    let files: Vec<str> = []
-    for s in sources { if !s.source_dirs.is_empty() { for m in s.modules { files.push("${s.source_dirs[0]}/${m.replace(".", "/")}.hs") } } }
-    let texts = std.tasks.par_map_dynamic(files.view_of(), 4, { f => try Text.of(f) })
+fn read_ahead(sources: [Source], installed: [Installed], mut cpp: Preprocessors) -> Map<str, Text> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<(u64, str)> = []
+    for u in 0..sources.len() { if !sources[u].source_dirs.is_empty() { for m in sources[u].modules { files.push((u, "${sources[u].source_dirs[0]}/${m.replace(".", "/")}.hs")) } } }
+    let texts = std.tasks.par_map_dynamic(files.view_of(), 4, { x => try Text.of(sources[x.0], x.1) })
     let out: Map<str, Text> = Map.new()
-    for i in 0..files.len() { if texts[i] is .Ok(t) { out.insert(files[i].clone(), t.clone()) } }
+    let doubtful: Vec<(u64, str)> = []
+    for i in 0..files.len() {
+        let .Ok(t) = texts[i] else { continue }
+        if t.doubtful {
+            cpp.make_ready(sources, installed, files[i].0, false)
+            doubtful.push(files[i].clone())
+        }
+        out.insert(files[i].1.clone(), t.clone())
+    }
+    let headers = std.tasks.par_map_dynamic(doubtful.view_of(), 4, { x => cpp.header_of(sources[x.0], x.0, x.1) })
+    for i in 0..doubtful.len() { if headers[i] is .Some(h) && out.remove(doubtful[i].1) is .Some(t) { out.insert(doubtful[i].1.clone(), Text { header: h.clone(), doubtful: false, ..t.clone() }) } }
     out
 }
 
+/// The C preprocessor as the modules of each unit get it, made ready when one of them needs it.
+struct Preprocessors {
+    ready: Vec<Option<fhc.cpp.Prepared>>
+    /// For each unit, where the headers of the packages are that it uses: only known once a module includes a file.
+    headers: Vec<Vec<str>>
+    /// Whether a unit's preprocessor looks there.
+    complete: Vec<bool>
+}
+
+fn Preprocessors.make_ready(mut p: Preprocessors, sources: [Source], installed: [Installed], unit: u64, includes: bool) needs { std.sys.Fs } {
+    if includes && p.headers.is_empty() { p.headers = header_dirs_of(sources, installed) }
+    if p.ready[unit] is .Some(_) && (p.complete[unit] || !includes) { return }
+    p.ready[unit] = .Some(fhc.cpp.prepare(sources[unit].for_cpp(if includes { p.headers[unit].clone() } else { [] }, [])))
+    p.complete[unit] = includes
+}
+
+/// What the C preprocessor gets for a module of the unit. `headers` are directories, and `own` are the options in the file.
+fn Source.for_cpp(u: Source, headers: Vec<str>, own: Vec<str>) -> fhc.cpp.Options {
+    let words = exact_options(u.options)
+    words.append_cloned(own)
+    let o = fhc.cpp.Options.of_flags("", words)
+    o.dirs.append_cloned(headers)
+    o.dirs = [ within(u.dir, d) for d in o.dirs ]
+    o.quote_dirs = [ within(u.dir, d) for d in o.quote_dirs ]
+    o.headers = [ within(u.dir, h) for h in o.headers ]
+    o.quiet = true
+    o
+}
+
+/// The header that GHC sees. Nothing if it takes more than what is ready to tell: the directories of packages, or the file's own options.
+fn Preprocessors.header_of(p: Preprocessors, u: Source, unit: u64, file: str) -> Option<Header> needs { std.sys.Fs } {
+    let .Some(ready) = p.ready[unit] else { return .None }
+    let text = std.sys.Fs.read(file) catch { _ => return .None }
+    if file.contains(".lhs") { text = unlit(text) }
+    let first = header(text)
+    if !p.complete[unit] && !included(text).is_empty() || first.options.any({ o: str => is_for_cpp(o) }) { return .None }
+    // What comes after the last import only matters if it brings some.
+    let made = ready.run(if includes_code(text) { text[..] } else { text[..end_of_imports(text)] }, file)
+    .Some(if made.unsure { first } else { header(made.text) })
+}
+
+/// The same, whatever it takes.
+fn Preprocessors.settle(mut p: Preprocessors, sources: [Source], installed: [Installed], unit: u64, file: str, first: Header) -> Header needs { std.sys.Fs } {
+    let u = sources[unit]
+    for includes in [false, true] {
+        p.make_ready(sources, installed, unit, includes)
+        if p.header_of(u, unit, file) is .Some(h) { return h.clone() }
+    }
+    let text = std.sys.Fs.read(file) catch { _ => return first.clone() }
+    if file.contains(".lhs") { text = unlit(text) }
+    let made = fhc.cpp.run(text, fhc.cpp.Options { path: file.clone(), ..u.for_cpp(p.headers[unit].clone(), first.options) })
+    if made.unsure { first.clone() } else { header(made.text) }
+}
+
+/// Whether an option in a file is one for the C preprocessor.
+fn is_for_cpp(o: str) -> bool { o.starts_with("-D") || o.starts_with("-U") || o.starts_with("-I") || o.starts_with("-optP") || o.starts_with("-iquote") }
+
 /// Adds a module of a unit and all it imports. Nothing if the unit has no such file.
-fn Builder.add(mut b: Builder, sources: [Source], unit: u64, name: str, boot: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+fn Builder.add(mut b: Builder, sources: [Source], installed: [Installed], unit: u64, name: str, boot: bool) -> Option<u64> needs { std.sys.Fs, std.sys.Process } fails { Broken } {
     if b.at.lookup("$unit $name $boot") is .Some(i) {
         if b.state[i] == 1 { b.circular = true }
         return .Some(i)
@@ -305,17 +379,18 @@ fn Builder.add(mut b: Builder, sources: [Source], unit: u64, name: str, boot: bo
     for dir in dirs {
         for ending in if boot { ["hs-boot", "lhs-boot"] } else { ["hs", "lhs"] } {
             let file = "$dir/$stem.$ending"
-            if exists(file) { return .Some(b.add_file(sources, unit, name, file, boot)?) }
+            if exists(file) { return .Some(b.add_file(sources, installed, unit, name, file, boot)?) }
         }
     }
     .None
 }
 
-fn Builder.add_file(mut b: Builder, sources: [Source], unit: u64, name: str, file: str, boot: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], unit: u64, name: str, file: str, boot: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Broken } {
     let known = b.read.remove(file)
-    let found_text = if known is .Some(t) { t.clone() } else { Text.of(file) catch { _ => fail Broken { text: "$file: error: can't be read" } } }
+    let found_text = if known is .Some(t) { t.clone() } else { Text.of(sources[unit], file) catch { _ => fail Broken { text: "$file: error: can't be read" } } }
     let text = sources[unit].converted(file, found_text.header, b.env)?
-    if text != file { found_text = Text.of(text) catch { _ => fail Broken { text: "$text: error: can't be read" } } }
+    if text != file { found_text = Text.of(sources[unit], text) catch { _ => fail Broken { text: "$text: error: can't be read" } } }
+    if found_text.doubtful { found_text.header = b.cpp.settle(sources, installed, unit, text, found_text.header) }
     let Text { hash, size, runs, header: h } = found_text
     let me = b.nodes.len()
     b.at.insert("$unit $name $boot", me)
@@ -325,7 +400,7 @@ fn Builder.add_file(mut b: Builder, sources: [Source], unit: u64, name: str, fil
     for i in h.imports {
         // An import that names another package means that one's module, even if the unit has one of the same name.
         let here = i.package == "" || i.package == "this" || i.package == sources[unit].package
-        let own: Option<u64> = if here { b.add(sources, unit, i.module_name, i.boot)? } else { .None }
+        let own: Option<u64> = if here { b.add(sources, installed, unit, i.module_name, i.boot)? } else { .None }
         if own is .Some(n) {
             found.push(n)
             continue
@@ -333,7 +408,7 @@ fn Builder.add_file(mut b: Builder, sources: [Source], unit: u64, name: str, fil
         for other in 0..sources.len() {
             if other == unit || !sources[unit].depends.contains(sources[other].id) || !sources[other].modules.contains(i.module_name) { continue }
             if !here && i.package != sources[other].package { continue }
-            if b.add(sources, other, i.module_name, false)? is .Some(n) { found.push(n) }
+            if b.add(sources, installed, other, i.module_name, false)? is .Some(n) { found.push(n) }
         }
     }
     b.nodes[me].imports = move found
@@ -448,7 +523,7 @@ test "modules come after what they import" {
         }
         let library = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["A", "B"], main: "", objects: [], inputs: [], depends: [] }
         let program = Source { id: "m", package: "m", version: "1", component: "exe:m", dir: "/m", out: "/o/m", options: [], source_dirs: ["/m"], modules: [], main: "/m/Main.hs", objects: [], inputs: [], depends: ["a"] }
-        let g = Graph.of([library, program], [], "/")?
+        let g = Graph.of([library, program], [], [], "/")?
         assert [n.file.clone() for n in g.nodes] == ["/a/A.hs-boot", "/a/B.hs", "/a/A.hs", "/m/Main.hs"]
         assert g.nodes[3].imports == [2] && g.nodes[2].imports == [1, 0] && g.nodes[2].twin == .Some(0) && g.nodes[1].twin == .None
         let s = g.schedule([false, false, false, false], false)
@@ -461,6 +536,20 @@ test "modules come after what they import" {
     }
 }
 
+test "imports count only in the branch that the C preprocessor takes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/a")?
+        // `Windows` can't be compiled here, and imports `Files` in turn.
+        for (file, text) in [("Files.hs", "module Files where\n#if defined(mingw32_HOST_OS)\nimport Windows\n#elif LARGE\nimport Posix\n#endif\n#include \"more.inc\"\n"), ("Windows.hs", "module Windows where\nimport Files\n")
+            ("Posix.hs", "module Posix where\n"), ("More.hs", "module More where\n"), ("more.inc", "import More\n"), ("Own.hs", "{-# OPTIONS_GHC -DOWN #-}\nmodule Own where\n#ifdef OWN\nimport Posix\n#else\nimport Files\n#endif\n")] {
+            std.sys.Fs.write_atomic("/a/$file", text)?
+        }
+        let g = Graph.of([Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: ["-XCPP", "-DLARGE=1"], source_dirs: ["/a"], modules: ["Files", "Own"], main: "", objects: [], inputs: [], depends: [] }], [], [], "/")?
+        assert [n.header.name.clone() for n in g.nodes] == ["Posix", "More", "Files", "Own"]
+        assert g.cycle.is_none() && g.nodes[2].imports == [0, 1] && g.nodes[3].imports == [0]
+    }
+}
+
 test "a module waits for one that it reaches only by its hs-boot file, if GHC has compiled that before" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
         // `Loop` and `Egg` need each other, `User` and `Late` import the file, but `Egg` needs neither.
@@ -468,7 +557,7 @@ test "a module waits for one that it reaches only by its hs-boot file, if GHC ha
             std.sys.Fs.make_dir_all("/a")?
             std.sys.Fs.write_atomic("/a/$file", text)?
         }
-        let g = Graph.of([Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["User", "Late", "Loop", "Egg"], main: "", objects: [], inputs: [], depends: [] }], [], "/")?
+        let g = Graph.of([Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["User", "Late", "Loop", "Egg"], main: "", objects: [], inputs: [], depends: [] }], [], [], "/")?
         let (egg, user) = (g.node_of("/a/Egg.hs"), g.node_of("/a/User.hs"))
         assert g.nodes[user].imports.contains(egg) && g.nodes[g.node_of("/a/Late.hs")].imports.contains(egg) && egg < user
         assert g.nodes[g.node_of("/a/Loop.hs")].imports == [g.node_of("/a/Egg.hs-boot")]
@@ -485,7 +574,7 @@ test "an import that names a package means that one's module" {
         }
         let a = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["A"], main: "", objects: [], inputs: [], depends: [] }
         let b = Source { id: "b", package: "b", version: "1", component: "lib", dir: "/b", out: "/o/b", options: [], source_dirs: ["/b"], modules: ["A"], main: "", objects: [], inputs: [], depends: ["a"] }
-        let g = Graph.of([a, b], [], "/")?
+        let g = Graph.of([a, b], [], [], "/")?
         assert [n.file.clone() for n in g.nodes] == ["/a/A.hs", "/b/A.hs"] && g.nodes[1].imports == [0]
     }
 }

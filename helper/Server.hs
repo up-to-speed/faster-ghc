@@ -20,9 +20,8 @@
 -- A request is one line of fields separated by tabs: a verb, options separated by commas, and
 -- what to compile, with all it needs: units (@id@) or modules (@id:Name@); none means everything.
 -- The verbs are @build@, @check@ (types only, no code) and @quit@. The options are @force@ (compile
--- even what is up to date), @headers@ (files other than Haskell sources may have changed, so run
--- CPP again) and @splices@ (there may be Template Haskell, so get its libraries ready). A client
--- that hangs up stops its request.
+-- even what is up to date) and @splices@ (there may be Template Haskell, so get its libraries
+-- ready). A client that hangs up stops its request.
 --
 -- The reply is GHC's output as text. Lines starting with a control character are for fhc:
 --
@@ -40,14 +39,16 @@ import Control.Monad
 import qualified Control.Monad.Catch as MC
 import Control.Monad.IO.Class
 import qualified Data.ByteString as Bytes
+import qualified Data.ByteString.Char8 as Chars
+import Data.ByteString.Internal (fromForeignPtr)
 import qualified Data.ByteString.Lazy as Text
 import Data.IORef
 import Data.List (delete, intercalate, isInfixOf, isPrefixOf, isSuffixOf, partition)
-import Data.Maybe (catMaybes, isNothing, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe, maybeToList)
 import qualified Data.Map.Lazy as Lazy (insert)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (UTCTime, getCurrentTime)
 import Foreign
 import Foreign.C
 import System.Directory
@@ -78,8 +79,9 @@ import GHC.Driver.Config.Diagnostic
 import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.Backend (DefunctionalizedPostHscPipeline (..), backendPostHscPipeline)
 import GHC.Driver.Monad (modifySession, reflectGhc, reifyGhc)
-import GHC.Data.FastString (mkFastString, unpackFS)
+import GHC.Data.FastString (mkFastString, mkFastStringByteString, unpackFS)
 import GHC.Data.Stream (Stream)
+import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Stream as Stream
 import GHC.Driver.Hooks
 import GHC.Driver.Main (Messager, hscCompileCoreExpr', hscGenHardCode, hscMaybeWriteIface)
@@ -102,7 +104,7 @@ import GHC.Linker.Types (linkableTime)
 import GHC.Tc.Gen.Splice (defaultRunMeta)
 import GHC.Tc.Types (FrontendResult (..), TcGblEnv (..))
 import GHC.Tc.Utils.Monad (initIfaceCheck, updTopEnv)
-import GHC.Types.Name (isExternalName, nameModule_maybe)
+import GHC.Types.Name (nameModule_maybe)
 import GHC.Types.Unique.Supply (mkSplitUniqSupply)
 import GHC.Types.Var (varName)
 import GHC.Platform (platformHsSOName)
@@ -115,14 +117,13 @@ import GHC.Unit.Info (collectLibraryDirs, unitHsLibs)
 import GHC.Unit.Module.Deps (Usage (..))
 import GHC.Unit.External (eps_PIT, eucEPS)
 import GHC.Unit.Module.Env (lookupModuleEnv, moduleEnvKeys)
-import GHC.Unit.Module.Graph (ModuleGraphNode (..), ModNodeKeyWithUid (..), NodeKey (..), mgModSummaries', mgTransDeps)
+import GHC.Unit.Module.Graph (ModuleGraphNode (..), NodeKey (..), mgModSummaries', mgTransDeps)
 import GHC.Unit.Module.ModGuts (CgGuts (..))
 import GHC.Unit.Module.ModSummary (isBootSummary, msHsFilePath, ms_unitid)
 import GHC.Unit.Module.Status (HscBackendAction (..))
 import qualified GHC.Unit.State as State
 import GHC.Fingerprint (Fingerprint, fingerprint0, getFileHash)
 import GHC.Settings (ToolSettings (..))
-import GHC.LanguageExtensions (Extension (..))
 import GHC.Iface.Recomp (CompileReason (..), RecompileRequired (..))
 import GHC.Types.SourceError
 import GHC.Types.SrcLoc
@@ -205,7 +206,6 @@ main = do
                       let side = if verb == "check" then checking else building
                           how = How
                             { force = "force" `isInfixOf` options
-                            , headers = "headers" `isInfixOf` options
                             , splices = "splices" `isInfixOf` options
                             , tell = say h
                             }
@@ -404,16 +404,17 @@ data Side = Side
     -- ^ Library hashes with the time and size of the file they belong to.
   , sources :: IORef (Map.Map FilePath FilePath)
     -- ^ Paths used in source locations, and the files they stand for.
+  , texts :: IORef (Map.Map FilePath [(FilePath, Maybe UTCTime)])
+    -- ^ The preprocessed texts of modules, and the files that each comes from, with their times.
   , work :: Work
   }
 
 newSide :: IORef (Map.Map FilePath FilePath) -> Work -> HscEnv -> IO Side
-newSide names work env = Side <$> newIORef env <*> newCache <*> newIORef Map.empty <*> pure names <*> pure work
+newSide names work env = Side <$> newIORef env <*> newCache <*> newIORef Map.empty <*> pure names <*> newIORef Map.empty <*> pure work
 
 -- | How to carry out one request.
 data How = How
   { force :: Bool
-  , headers :: Bool
   , splices :: Bool
   , tell :: String -> IO ()
     -- ^ Sends a line to the client.
@@ -422,8 +423,10 @@ data How = How
 request :: Side -> FilePath -> How -> Targets -> [String] -> Ghc Bool
 request memory root how targets wanted = do
   before <- liftIO (readIORef (session memory))
+  started <- liftIO getCurrentTime
+  current <- liftIO (currentTexts memory)
   when (splices how) $ () <$ liftIO (forkIO (openLibraries before))
-  setSession (if force how then forcing gopt_set before else before {hsc_mod_graph = remembered (hsc_mod_graph before)})
+  setSession (if force how then forcing gopt_set before else before {hsc_mod_graph = remembered current (hsc_mod_graph before)})
   setTargets (concat chosen)
   r <- tryGhc $ do
     -- `depanalE` also checks that the units have the modules they list, which some modules can't tell.
@@ -431,6 +434,7 @@ request memory root how targets wanted = do
     if not (isEmptyMessages errs)
       then throwErrors (fmap GhcDriverMessage errs)
       else do
+        liftIO (noteTexts memory root started graph)
         located <- liftIO (relativeLocations memory graph)
         env <- getSession
         liftIO (startWriting (work memory) graph)
@@ -459,12 +463,11 @@ request memory root how targets wanted = do
   where
     -- GHC keeps the flags it saw a module with, so make it look again.
     forcing change env = (withFlags (`change` Opt_ForceRecomp) env) {hsc_mod_graph = emptyMG}
-    -- Drop modules whose text isn't simply their file, if what they are made from may differ now:
+    -- Drop modules whose text isn't simply their file, if what it is made from may differ now:
     -- GHC would reuse the old text. A preprocessor such as hspec-discover can always differ.
-    remembered graph = mkModuleGraph (filter same (mgModSummaries' graph))
-    same = \case
-      ModuleNode _ ms -> any (ms_hspp_file ms `isSuffixOf`) (ml_hs_file (ms_location ms))
-        || not (headers how || gopt Opt_Pp (ms_hspp_opts ms))
+    remembered current graph = mkModuleGraph (filter (same current) (mgModSummaries' graph))
+    same current = \case
+      ModuleNode _ ms -> isOwnText ms || ms_hspp_file ms `Set.member` current && not (gopt Opt_Pp (ms_hspp_opts ms))
       _ -> True
     loadModules = load' (Just (modules memory)) LoadAllTargets
 #if __GLASGOW_HASKELL__ >= 908
@@ -778,6 +781,35 @@ enter work env = case directoryOf work env of
         leave = change (\c -> c {users = users c - 1})
     when move $ (setCurrentDirectory dir `onException` leave) `finally` change (\c -> c {moving = False})
     pure leave
+
+-- | Whether what GHC parses is simply the module's file.
+isOwnText :: ModSummary -> Bool
+isOwnText ms = any (ms_hspp_file ms `isSuffixOf`) (ml_hs_file (ms_location ms))
+
+-- | Note which files the modules' preprocessed texts come from. If one has changed since the request started, nobody knows which version the text is from.
+noteTexts :: Side -> FilePath -> UTCTime -> ModuleGraph -> IO ()
+noteTexts memory root started graph = do
+  known <- readIORef (texts memory)
+  let made = Map.fromList [(ms_hspp_file ms, map (root </>) (filesNamedIn text)) | ms <- mgModSummaries graph, not (isOwnText ms), Just text <- [ms_hspp_buf ms]]
+      new = made `Map.difference` known
+  times <- Map.filter (< started) <$> timesOf (concat (Map.elems new))
+  writeIORef (texts memory) (Map.union (known `Map.intersection` made) (Map.map (map (\f -> (f, Map.lookup f times))) new))
+
+-- | The preprocessed texts that would come out the same now, because none of their files has changed.
+currentTexts :: Side -> IO (Set.Set FilePath)
+currentTexts memory = do
+  known <- readIORef (texts memory)
+  now <- timesOf (map fst (concat (Map.elems known)))
+  pure (Map.keysSet (Map.filter (all (\(f, time) -> isJust time && time == Map.lookup f now)) known))
+
+timesOf :: [FilePath] -> IO (Map.Map FilePath UTCTime)
+timesOf files = Map.mapMaybe id <$> Map.traverseWithKey (\f _ -> time f) (Map.fromList [(f, ()) | f <- files])
+  where time f = either (const Nothing :: IOException -> Maybe UTCTime) Just <$> try (getModificationTime f)
+
+-- | The files that the C preprocessor names in its output, as in @# 1 "include/limits.h" 1@.
+filesNamedIn :: Buffer.StringBuffer -> [FilePath]
+filesNamedIn text = [unpackFS (mkFastStringByteString file) | line <- Chars.lines bytes, Just ('#', _) <- [Chars.uncons line], _ : file : _ <- [Chars.split '"' line], Just (c, _) <- [Chars.uncons file], c /= '<']
+  where bytes = fromForeignPtr (Buffer.buf text) (Buffer.cur text) (Buffer.len text)
 
 -- | Tell the client which files the modules came from, and where their object files are.
 whatWasRead :: (String -> IO ()) -> HscEnv -> ModuleGraph -> IO ()

@@ -242,6 +242,18 @@ check "a fixed error leaves a good build" 0 "area: ok" "$fhc" test shapes-test
 edit shapes/include/area.h 40 41
 check "a changed header reaches hsc2hs" 1 "limit: FAILED" "$fhc" test shapes-test
 undo
+shape=shapes/src/Data/Shape.hs; cp $shape "$tmp/shape"; cp $internal "$tmp/internal"
+more() { echo "#define SHAPES_MORE $1" >shapes/include/more.h; }
+more 3; sed -i '' -e 's/^versionText ::/#include "more.h"\
+&/' -e 's/SHAPES_EXTRA/SHAPES_MORE/' $shape
+check "a module gets the headers that it includes" 0 "cpp: ok" "$fhc" test shapes-test
+more 4; echo "more = 'x'" >>$internal
+check "a header that changes together with a module reaches CPP" 1 "cpp: FAILED" "$fhc" test shapes-test
+more 3; echo "wrong = not 'x'" >>$internal
+"$fhc" build all >/dev/null 2>&1
+cp "$tmp/internal" $internal
+check "a header that changed before a failed build reaches CPP" 0 "cpp: ok" "$fhc" test shapes-test
+cp "$tmp/shape" $shape; rm shapes/include/more.h
 edit shapes/cbits/area.c 3.0 4.0
 check "a changed C file is compiled" 1 "area: FAILED" "$fhc" test shapes-test
 undo

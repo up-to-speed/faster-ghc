@@ -1,9 +1,17 @@
 {-# LANGUAGE CPP #-}
+#ifdef SHAPES_NONE
+module Data.Shape () where
+#error Don't
+#else
 module Data.Shape (Shape (..), area, names, versionText, extra, limit) where
+#if defined(mingw32_HOST_OS)
+import Data.Shape.Windows (limit)
+#else
+import Data.Shape.Limits (limit)
+#endif
 
 import qualified Data.Map as Map
 import Data.Shape.Internal
-import Data.Shape.Limits (limit)
 import Data.Version (showVersion)
 import Paths_shapes (getDataFileName, version)
 
@@ -23,3 +31,4 @@ extra = Map.fromList [("extra", SHAPES_EXTRA)
   , ("loud", 1)
 #endif
   ]
+#endif
