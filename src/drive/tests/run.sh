@@ -60,6 +60,9 @@ case "$FHC_COMPILER" in
 esac
 check "object files get the usual permissions" 0 "^-rw-r--r--" ls -l dist-newstyle/fhc/$object
 check "a second build has nothing to do" 0 "^Up to date$" "$fhc" build all
+perl -MFcntl=:flock -e 'open F, ">>", $ARGV[0]; flock F, LOCK_EX; open G, ">", $ARGV[1]; close G; sleep 1' dist-newstyle/fhc/lock "$tmp/held" &
+while [ ! -e "$tmp/held" ]; do sleep 0.02; done
+check "a build says that it waits for another one" 0 "^fhc: waiting for another fhc" "$fhc" build all
 echo "-- a comment" >>$internal
 check "a package compiles while another one that hides modules isn't wanted" 0 "!rror" "$fhc" build shapes
 check "test suites pass" 0 "Test suite app-test: PASS" "$fhc" test all

@@ -113,6 +113,7 @@ fhc puts links to its own in their places.
   begin; with fhc it takes 11 s, and 1 s if another worktree is built already. Checking the file itself takes as long as before.
 - **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
   build, as they do after cabal's.
+- **Two builds of a project take turns.** The second one says that it waits. Builds in other worktrees don't wait for each other.
 - **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
   the same; `cabal check` stays what it was.)
 - **A process stays behind** after a build, so the next one can start where it left off. It belongs to
