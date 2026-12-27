@@ -31,8 +31,8 @@ be as fast as GHC gets (no optimization, dynamic objects only, parallel modules)
 GHC only has to compile the modules that this one can't. The fast one (`fhc --compiler`,
 `src/drive/own_worker.blood`) is for `FHC_COMPILER=own`. It compiles all modules or none: a function that GHC compiled and the same function
 compiled by it can take different numbers of arguments, so their object files don't mix. It is three times as fast, but on a project of 70 modules that is half a
-second, and agents need the warnings that it doesn't print. If neither works, for example because the project has a
-plugin, GHC compiles everything.
+second, and agents need the warnings that it doesn't print. If neither works, for example because most of the
+project's modules use a plugin, GHC compiles everything.
 
 **One queue serves both** (`src/drive/own.blood`). Each processor gets a process that compiles modules. The driver sends it one
 line of JSON for each module and reads one back. If the process crashes, only that module's work is lost.

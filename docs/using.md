@@ -152,8 +152,9 @@ interface files, the same warnings, and the same words for nearly all errors. Wh
   such as adding declarations at the top of the module (`addTopDecls`), or one of the few warnings that fhc can't word.
 - **Modules with errors that fhc has no words for**, such as a declaration that doesn't fit the `hs-boot` file. GHC then decides whether the error is real, and you read its message.
   fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
-- **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for profiling, a preprocessor (`-F`) or a plugin, or if GHC
-  has to compile a module whose splices run code of another library of the project. fhc says so: `GHC compiles this project: …`
+- **Components with an option that only GHC knows**, such as a plugin or a preprocessor (`-F`): `GHC compiles app-1-inplace-app: it is compiled with -F.`
+- **Everything**, if the project uses another GHC than 9.8.4, or if more than half of its modules are in such components, because one GHC for all of them is faster then:
+  `GHC compiles this project: …`
 
 The compiler's processes, one for each processor, share one limit on memory. A module that needs too much beside others is compiled alone, and the next build
 does that at once.

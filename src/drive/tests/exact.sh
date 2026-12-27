@@ -273,6 +273,17 @@ sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices that GHC runs" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total
 
+# An option of a component that only GHC knows.
+sed -i '' 's/^  main-is: .*/&\n  ghc-options:      -fregs-graph/' climb/climb.cabal
+by_ghc() { python3 -I -c 'import json; print(*sorted(m["unit"].split("-")[0] + ":" + m["name"] for m in json.load(open("dist-newstyle/fhc/exact/notes.json"))["modules"] if m["refused"]))'; }
+check "GHC compiles a component with such an option" 0 "^GHC compiles climb-1-inplace-climb: it is compiled with -fregs-graph\.$" "$fhc" build all
+check "and fhc the others" 0 "^climb:Climb climb:Main ropes:Ropes.Fast$" by_ghc
+printf '\n-- a comment\n' >>climb/exe/Main.hs
+check "the next builds don't say it again" 0 "!^GHC compiles" "$fhc" build all
+sed -i '' '/^  ghc-options:      -fregs-graph$/d' climb/climb.cabal
+"$fhc" build all >/dev/null 2>&1
+check "fhc compiles it again without the option" 0 "^climb:Climb ropes:Ropes.Fast$" by_ghc
+
 # A module with splices starts as soon as the interfaces are there, and waits for the code that its splices need. That of 2000 functions takes a while.
 { echo "module Ropes.Long where"; for i in $(seq 2000); do echo "long$i :: Int -> Int"; echo "long$i n = if n > $i then n * $i else long$i (n + $i)"; done; } >ropes/src/Ropes/Long.hs
 printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Ropes.Short where\nimport Language.Haskell.TH.Syntax (lift)\nimport Ropes.Long (long7)\nshort :: Int\nshort = $(lift (long7 8))\n' >ropes/src/Ropes/Short.hs
