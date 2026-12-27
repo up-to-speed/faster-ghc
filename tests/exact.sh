@@ -20,7 +20,7 @@ run() {
 }
 rm -f out/suites/failed
 run compile 2 bash tests/compile/run.sh &
-for t in ds pmc deriv simpl; do run $t 1 bash tests/$t/run.sh & done
+for t in ds pmc deriv simpl tostg stgcmm cmm ncg; do run $t 1 bash tests/$t/run.sh & done
 run hi 2 bash tests/hi/run.sh ghc-prim ghc-bignum template-haskell containers-0.6.8-inplace base &
 run write 2 bash tests/hi/write.sh &
 run errors 1 env TOOL= bash tests/errors/run.sh &
