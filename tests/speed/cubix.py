@@ -28,6 +28,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import servers
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CORE = 'src/Cubix/Language/Info.hs'
@@ -226,8 +229,7 @@ def main():
             env['FHC_COMPILER'] = {'exact': 'exact', 'fast': 'own', 'ghc': 'ghc'}[way]
             full = [options['fhc'], 'build', *words]
         if step == 'first':
-            if cache:
-                subprocess.run(['pkill', '-f', re.escape(os.path.realpath(cache).replace('/private/tmp', '/tmp')) + r'/.*/(Server/Server|Splice/Splice) '])
+            servers.end(cache)
             for name in os.listdir(os.path.join(project, 'dist-newstyle')) if os.path.isdir(os.path.join(project, 'dist-newstyle')) else []:
                 # The sources of packages from git stay.
                 if name != 'src':

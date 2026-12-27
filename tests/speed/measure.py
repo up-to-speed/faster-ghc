@@ -9,6 +9,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import servers
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 EXPECTED = os.path.join(HERE, 'expected.txt')
@@ -118,7 +121,7 @@ def driver(project):
 
     def first_type_error():
         """The same without a GHC server that waits, but with what earlier ones left on disk."""
-        subprocess.run(['pkill', '-f', re.escape(os.path.join(tools, 'cache')) + '/.*/Server/Server'])
+        servers.end(os.path.join(tools, 'cache'))
         time.sleep(0.5)
         return type_error()
 
