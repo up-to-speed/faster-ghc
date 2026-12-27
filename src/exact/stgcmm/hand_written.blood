@@ -1,0 +1,688 @@
+// Cmm from the tree of a hand-written file (`fhc.exact.cmmfile`).
+//
+// Ported from the actions in GHC.Cmm.Parser and from GHC.StgToCmm.ExtCode. The operations that the macros stand for are in GHC.StgToCmm.{Foreign, Heap}.
+namespace fhc.exact.stgcmm
+
+/// What a name stands for (`Named`).
+@derive(Copy)
+enum Named {
+    /// A register or a label, as an expression
+    Var { expr: u32 }
+    Label { block: u64 }
+    /// A procedure of this file, seen from inside
+    Fun
+}
+
+/// The names in scope. The first declaration of a name counts: that in front of the procedure, then the first one inside.
+struct FileScope {
+    file: view fhc.exact.cmmfile.File
+    /// String id of the unit that the file belongs to
+    unit: u32
+    /// Those declared at the top so far
+    outer: Map<u32, Named>
+    /// Those declared in the procedure
+    inner: Map<u32, Named>
+    /// Whether this is a procedure. Data sees no declarations.
+    inside: bool = false
+    /// A name may be used before its declaration, and GHC ties a knot to know it by then. Here the procedure's code is made twice: the first time to find
+    /// the declarations.
+    known: bool = false
+}
+
+/// What `emit_proc_with_frame` needs besides the code. `frame` and `args` are ranges of `Group.locals`.
+@derive(Copy)
+struct ProcStart { info: Option<fhc.exact.cmm.InfoTable>, label: fhc.exact.cmm.Label, frame: fhc.exact.List, args: fhc.exact.List }
+
+const FUN_INFO_EXTRA: i64 = 24
+const STD_INFO_TABLE: i64 = 16
+
+/// Makes the Cmm of a whole file in `Gen.g`, unless `refused` says why not. `unit` is the string id of the unit it belongs to.
+pub fn Gen.hand_written(mut c: Gen, file: view fhc.exact.cmmfile.File, unit: u32) {
+    c.start_group()
+    c.g.hand_written = true
+    c.supply = c.uniques.supply('c')
+    let s = FileScope { file, unit, outer: Map.new(), inner: Map.new() }
+    for top in file.tops {
+        match top {
+            .Proc { proc } => c.file_proc(mut s, file.procs[proc.to_u64()])
+            .Data { section, label, items } => c.file_data(s, section, label, items)
+            .Decl { stmt } => c.file_stmt(mut s, stmt)
+            .Closure { label, info, payload } => {
+                let first = c.labels.of(.Cmm { unit, extern_: true, text: info, part: .Info })
+                let from = c.g.statics.len()
+                c.g.statics.push(.Lit { lit: .Label { label: first } })
+                for e in s.items(payload) { c.g.statics.push(.Lit { lit: c.file_lit(s, e) }) }
+                let l = c.labels.of(.Cmm { unit, extern_: true, text: label, part: .Data })
+                c.emit_decl(.Data { section: fhc.exact.cmm.Section { kind: .Data, label: l }, statics: .Raw { label: l, items: list_since(from, c.g.statics.len()) } })
+            }
+        }
+    }
+    c.collect_tops()
+}
+
+fn FileScope.items(s: FileScope, list: fhc.exact.List) -> [u32] { s.file.words[list.from.to_u64()..list.from.to_u64() + list.len.to_u64()] }
+
+// ---- Names ----
+
+/// `addDecl`
+fn FileScope.declare(mut s: FileScope, name: u32, what: Named) {
+    if !s.inside {
+        if !s.outer.contains(name) { s.outer.insert(name, what) }
+    } else if !s.known && !s.inner.contains(name) { s.inner.insert(name, what) }
+}
+
+fn FileScope.find(s: FileScope, name: u32) -> Option<Named> {
+    if !s.inside { return .None }
+    if s.outer.get_cloned(name) is .Some(n) { return .Some(n) }
+    s.inner.get_cloned(name)
+}
+
+/// `lookupName`
+fn Gen.file_name(mut c: Gen, s: FileScope, name: u32) -> u32 {
+    let unit = c.facts.rts_unit
+    match s.find(name) {
+        .Some(.Var { expr }) => return expr
+        .Some(.Fun) => unit = s.unit
+        .Some(.Label { .. }) => {}
+        .None => {
+            let text = c.names.text_of(name)
+            if text == b"SIZEOF_StgHeader" { return c.word(HEADER_WORDS * 8) }
+            if text == b"SIZEOF_StgInfoTable" { return c.word(STD_INFO_TABLE) }
+        }
+    }
+    c.label_expr(c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Code }))
+}
+
+/// `lookupLabel`
+fn Gen.file_label(mut c: Gen, s: FileScope, name: u32) -> u64 {
+    if s.find(name) is .Some(.Label { block }) { return block }
+    if s.known { c.refuse("a goto to a label that isn't there") }
+    1
+}
+
+/// `lreg`
+fn Gen.file_reg(mut c: Gen, s: FileScope, e: u32) -> fhc.exact.cmm.Reg {
+    if c.g.at(c.file_expr(s, e)) is .Reg { reg } { return reg }
+    if s.known { c.refuse("an assignment to something that isn't a register") }
+    hp()
+}
+
+/// `local_lreg`
+fn Gen.file_local(mut c: Gen, s: FileScope, e: u32) -> fhc.exact.cmm.LocalReg {
+    if c.g.at(c.file_expr(s, e)) is .Reg { reg: .Local { reg } } { return reg }
+    if s.known { c.refuse("a result that isn't in a local register") }
+    fhc.exact.cmm.LocalReg { unique: 1, type_: fhc.exact.cmm.b_word() }
+}
+
+/// `newLocal`
+fn Gen.new_local(mut c: Gen, mut s: FileScope, type_: fhc.exact.cmm.Type, name: u32) -> fhc.exact.cmm.LocalReg {
+    let reg = c.temp(type_)
+    s.declare(name, .Var { expr: c.local(reg) })
+    reg
+}
+
+/// New registers for some `formals`, a range of `Group.locals`
+fn Gen.new_locals(mut c: Gen, mut s: FileScope, formals: fhc.exact.List) -> fhc.exact.List {
+    let regs: Vec<fhc.exact.cmm.LocalReg> = []
+    for i in formals.from..formals.from + formals.len {
+        let f = s.file.formals[i.to_u64()]
+        regs.push(c.new_local(mut s, f.type_, f.name))
+    }
+    c.local_list(regs)
+}
+
+// ---- Procedures and data ----
+
+/// `cmmproc`
+fn Gen.file_proc(mut c: Gen, mut s: FileScope, p: fhc.exact.cmmfile.Proc) {
+    s.inner.clear()
+    s.inside = true
+    s.known = false
+    let (supply, decls, tops, lists, last) = (c.supply, c.decls.len(), c.tops.len(), c.top_lists.len(), c.top_lists[0])
+    let _ = c.file_proc_code(mut s, p)
+    c.supply = supply
+    c.decls.truncate(decls)
+    c.tops.truncate(tops)
+    c.top_lists.truncate(lists)
+    c.top_lists[0] = last
+    s.known = true
+    let (start, code) = c.file_proc_code(mut s, p)
+    if p.has_formals {
+        c.emit_proc_with_frame(if p.returned_to { .NativeReturn } else { .NativeNodeCall }, start.info, start.label, start.frame, start.args, code)
+    } else { c.emit_proc(start.info, start.label, fhc.exact.List {}, code, 8, false) }
+    s.inside = false
+}
+
+fn Gen.file_proc_code(mut c: Gen, mut s: FileScope, p: fhc.exact.cmmfile.Proc) -> (ProcStart, Code) {
+    let before = c.start()
+    let frame = fhc.exact.List {}
+    let (label, info_label, rep) = (fhc.exact.cmm.Label {}, fhc.exact.cmm.Label {}, 0u32)
+    let unit = s.unit
+    match p.info {
+        .Name { name } => {
+            s.declare(name, .Fun)
+            label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Code })
+        }
+        .Heap { name, ptrs, nonptrs, type_, kind } => {
+            label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Entry })
+            info_label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Info })
+            rep = c.rts_rep(type_, c.heap_rep(false, ptrs.to_i64(), nonptrs.to_i64(), kind))
+        }
+        .Selector { name, offset, type_ } => {
+            label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Entry })
+            info_label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Info })
+            rep = c.rts_rep(type_, c.heap_rep(false, 0, 0, .ThunkSelector { offset }))
+        }
+        .Ret { name, type_, frame: formals } => {
+            label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .Ret })
+            info_label = c.labels.of(.Cmm { unit, extern_: true, text: name, part: .RetInfo })
+            frame = c.new_locals(mut s, formals)
+            // `mkLiveness`, without the info pointer.
+            let from = c.g.words.len()
+            for i in 1..frame.len {
+                let t = c.g.locals[(frame.from + i).to_u64()].type_
+                for _word in 0..stack_size(t) / 8 { c.g.words.push(if t.is_gc_ptr() { 0 } else { 1 }) }
+            }
+            rep = c.rts_rep(type_, c.rep(.Stack { live: list_since(from, c.g.words.len()) }))
+        }
+    }
+    let info: Option<fhc.exact.cmm.InfoTable> = if info_label.id == 0 { .None } else { .Some(fhc.exact.cmm.InfoTable { label: info_label, rep }) }
+    let args = c.new_locals(mut s, p.formals)
+    c.file_body(mut s, p.body)
+    (ProcStart { info, label, frame, args }, c.finish(before))
+}
+
+/// `mkRTSRep`
+fn Gen.rts_rep(mut c: Gen, tag: u32, rep: u32) -> u32 { c.rep(.Rts { tag, rep }) }
+
+/// `cmmdata`
+fn Gen.file_data(mut c: Gen, s: FileScope, section: u32, label: u32, items: fhc.exact.List) {
+    let name = c.names.text_of(section)
+    let kind: fhc.exact.cmm.SectionType = if name == b"text" { .Text } else if name == b"data" { .Data } else if name == b"rodata" { .ReadOnlyData }
+        else if name == b"relrodata" { .RelocatableReadOnlyData } else { .UninitialisedData }
+    if kind == .UninitialisedData && name != b"bss" { c.refuse("a section with a name of its own") }
+    let from = c.g.statics.len()
+    for i in items.from..items.from + items.len {
+        match s.file.statics[i.to_u64()] {
+            .Value { expr } => c.g.statics.push(.Lit { lit: c.file_lit(s, expr) })
+            .Nothing { bytes } => c.g.statics.push(.Uninitialised { bytes })
+            .String { text } => c.g.statics.push(.String { text })
+            .Closure { info, payload } => {
+                let l = c.labels.of(.Foreign { text: info, suffix: -1, source: .External, function: false })
+                c.g.statics.push(.Lit { lit: .Label { label: l } })
+                for e in s.items(payload) { c.g.statics.push(.Lit { lit: c.file_lit(s, e) }) }
+            }
+        }
+    }
+    let l = c.labels.of(.Cmm { unit: s.unit, extern_: false, text: label, part: .Data })
+    c.emit_decl(.Data { section: fhc.exact.cmm.Section { kind, label: l }, statics: .Raw { label: l, items: list_since(from, c.g.statics.len()) } })
+}
+
+/// `getLit`
+fn Gen.file_lit(mut c: Gen, s: FileScope, e: u32) -> fhc.exact.cmm.Lit {
+    match c.g.at(c.file_expr(s, e)) {
+        .Lit { lit } => return lit
+        .MachOp { op: .SNeg { .. }, args } => {
+            if c.g.at(c.g.words[args.from.to_u64()]) is .Lit { lit: .Int { value, width } } { return .Int { value: value.neg(), width } }
+        }
+        _ => {}
+    }
+    c.refuse("data that isn't a literal")
+    .HighStackMark
+}
+
+// ---- Statements ----
+
+fn Gen.file_body(mut c: Gen, mut s: FileScope, body: fhc.exact.cmmfile.Body) {
+    if body.braces { c.emit_node(.Tick) }
+    for i in body.stmts.from..body.stmts.from + body.stmts.len { c.file_stmt(mut s, s.file.words[i.to_u64()]) }
+}
+
+fn Gen.file_stmt(mut c: Gen, mut s: FileScope, stmt: u32) {
+    let none = fhc.exact.List {}
+    match s.file.stmts[stmt.to_u64()] {
+        .Nothing | .Unwind => {}
+        .Locals { type_, names } => {
+            for i in names.from..names.from + names.len { let _ = c.new_local(mut s, type_, s.file.words[i.to_u64()]) }
+        }
+        .Imports { imports } => {
+            for i in imports.from..imports.from + imports.len {
+                let x = s.file.imports[i.to_u64()]
+                let label = match x.kind {
+                    .Function => c.labels.of(.Foreign { text: x.name, suffix: -1, source: .External, function: true })
+                    .Data => c.labels.of(.Foreign { text: x.name, suffix: -1, source: .External, function: false })
+                    .FromUnit { unit } => c.labels.of(.Cmm { unit, extern_: true, text: x.name, part: .Code })
+                }
+                s.declare(x.name, .Var { expr: c.label_expr(label) })
+            }
+        }
+        .Label { name } => {
+            let block = c.unique()
+            s.declare(name, .Label { block })
+            c.emit_label(block)
+        }
+        .Assign { to, value } => {
+            let reg = c.file_reg(s, to)
+            let e = c.file_expr(s, value)
+            c.emit_node(.Tick)
+            c.emit_assign(reg, e)
+        }
+        .AtomicLoad { to, order, type_, addr } => {
+            let reg = c.file_local(s, to)
+            let at = c.file_expr(s, addr)
+            c.emit_node(.Tick)
+            let results = c.local_list([reg])
+            c.emit_prim_call(results, .AtomicRead { w: type_.whole_width(), order }, [at])
+        }
+        .Store { order, type_, addr, value } => {
+            c.emit_node(.Tick)
+            let at = c.file_expr(s, addr)
+            let e = c.file_expr(s, value)
+            let (has, wants) = (c.g.expr_width(c.labels, e), type_.whole_width())
+            if has != wants { e = c.g.op1(.UUConv { from: has, to: wants }, e) }
+            if order is .Some(o) {
+                let args = c.g.list([at, e])
+                let target = c.target(.Prim { op: .AtomicWrite { w: wants, order: o } })
+                c.mk_middle(.UnsafeCall { target, results: none, args })
+            } else { c.emit_store(at, e) }
+        }
+        .Foreign { results, conv, fun, args, safety, returns } => {
+            let (regs, result_hints) = c.file_results(s, results)
+            let values: Vec<u32> = []
+            let hints: Vec<u32> = []
+            for i in args.from..args.from + args.len {
+                let a = s.file.args[i.to_u64()]
+                let e = c.file_expr(s, a.expr)
+                values.push(e)
+                hints.push((a.hint ?? c.infer_hint(e)).code())
+            }
+            let label = c.labels.of(.Foreign { text: fun, suffix: -1, source: .ThisPackage, function: true })
+            let target: fhc.exact.cmm.Target = .Foreign { fun: c.label_expr(label), conv, args: c.g.list(hints), results: result_hints, returns }
+            let _ = c.emit_foreign_call(safety, regs, target, values)
+        }
+        .Prim { results, op, args } => {
+            let (regs, _) = c.file_results(s, results)
+            c.emit_prim_call(regs, op, c.file_exprs(s, args))
+        }
+        .Macro { macro, args } => c.file_macro(macro, c.file_exprs(s, args))
+        .Switch { on, lo, hi, arms, has_default, default } => {
+            let otherwise = if has_default { c.fork_labelled(mut s, default) } else { 0 }
+            let cases: Vec<fhc.exact.cmm.SwitchCase> = []
+            for i in arms.from..arms.from + arms.len {
+                let arm = s.file.arms[i.to_u64()]
+                let to = if arm.name != 0 { c.file_label(s, arm.name) } else { c.fork_labelled(mut s, arm.body) }
+                for k in arm.values.from..arm.values.from + arm.values.len { cases.push(fhc.exact.cmm.SwitchCase { value: s.file.ints[k.to_u64()], to }) }
+            }
+            c.mk_switch(false, c.file_expr(s, on), move cases, otherwise, lo, hi)
+        }
+        .Goto { name } => c.mk_branch(c.file_label(s, name))
+        .Return { args } => {
+            let values = c.g.list(c.file_exprs(s, args))
+            let slot = c.g.expr(.StackSlot { area: .Old, offset: c.upd_frame })
+            c.mk_return(c.load(slot, fhc.exact.cmm.gc_word()), values, c.upd_frame)
+        }
+        .RawJump { to, live } => {
+            // `mkRawJump`
+            let e = c.file_expr(s, to)
+            let (size, _) = c.copy_out(.NativeNodeCall, .Jump, .Old, none, c.upd_frame, none)
+            let from = c.g.globals.len()
+            for i in live.from..live.from + live.len { c.g.globals.push(s.file.globals[i.to_u64()]) }
+            c.to_call(e, 0, c.upd_frame, 0, size, list_since(from, c.g.globals.len()))
+        }
+        .Jump { to, stack, args } => {
+            let e = c.file_expr(s, to)
+            let extra = c.g.list(c.file_exprs(s, stack))
+            let values = c.g.list(c.file_exprs(s, args))
+            c.mk_jump(.NativeNodeCall, e, values, c.upd_frame, extra)
+        }
+        .Call { to, results, args } => {
+            let e = c.file_expr(s, to)
+            let values = c.g.list(c.file_exprs(s, args))
+            let regs = c.new_locals(mut s, results)
+            c.mk_call(e, .NativeNodeCall, .NativeReturn, regs, values, c.upd_frame)
+        }
+        .IfGoto { cond, likely, name } => {
+            let to = c.file_label(s, name)
+            let tests: Vec<u32> = []
+            c.file_tests(s, cond, mut tests)
+            let _ = c.emit_cond(s, cond, tests, 0, to, likely)
+        }
+        .If { cond, likely, then_, else_ } => {
+            // `cmmIfThenElse`
+            let yes = c.unique()
+            let join = c.unique()
+            let tests: Vec<u32> = []
+            c.file_tests(s, cond, mut tests)
+            let _ = c.emit_cond(s, cond, tests, 0, yes, likely)
+            c.file_body(mut s, else_)
+            c.mk_branch(join)
+            c.emit_label(yes)
+            c.file_body(mut s, then_)
+            c.emit_label(join)
+        }
+        .Push { fields, body } => {
+            // `pushStackFrame`
+            let values = c.g.list(c.file_exprs(s, fields))
+            let before = c.upd_frame
+            let (size, _) = c.copy_out(.NativeReturn, .Ret, .Old, none, before, values)
+            c.upd_frame = size
+            c.file_body(mut s, body)
+            c.upd_frame = before
+        }
+        .Reserve { words, to, body } => {
+            // `reserveStackFrame`
+            let reg = c.file_reg(s, to)
+            let before = c.upd_frame
+            let size = c.folded(c.file_expr(s, words))
+            let frame = before
+            if c.g.at(size) is .Lit { lit: .Int { value, .. } } { frame += 8 * value.to_i64().to_i32() } else { c.refuse("an amount of stack that isn't a constant") }
+            c.emit_assign(reg, c.g.expr(.StackSlot { area: .Old, offset: frame }))
+            c.upd_frame = frame
+            c.file_body(mut s, body)
+            c.upd_frame = before
+        }
+    }
+}
+
+/// `forkLabelledCode`: the label of the code, which goes out of the way.
+fn Gen.fork_labelled(mut c: Gen, mut s: FileScope, body: fhc.exact.cmmfile.Body) -> u64 {
+    let before = c.start()
+    c.file_body(mut s, body)
+    let code = c.finish(before)
+    let label = c.unique()
+    c.emit_out_of_line(label, code)
+    label
+}
+
+/// The registers for the results of a call, a range of `Group.locals`, and their hints.
+fn Gen.file_results(mut c: Gen, s: FileScope, results: fhc.exact.List) -> (fhc.exact.List, fhc.exact.List) {
+    let regs: Vec<fhc.exact.cmm.LocalReg> = []
+    let hints: Vec<u32> = []
+    for i in results.from..results.from + results.len {
+        let a = s.file.args[i.to_u64()]
+        regs.push(c.file_local(s, a.expr))
+        hints.push((a.hint ?? .None).code())
+    }
+    let list = c.g.list(hints)
+    (c.local_list(regs), list)
+}
+
+/// `inferCmmHint`
+fn Gen.infer_hint(c: Gen, e: u32) -> fhc.exact.cmm.Hint {
+    match c.g.at(e) {
+        .Lit { lit: .Label { .. } } => .Addr
+        .Reg { reg: .Global { reg, type_ } } => {
+            let pointer = match reg {
+                .Sp | .SpLim | .Hp | .HpLim | .CCCS | .CurrentTSO | .CurrentNursery => true
+                .Vanilla { .. } => type_.is_gc_ptr()
+                _ => false
+            }
+            if pointer { .Addr } else { .None }
+        }
+        _ => .None
+    }
+}
+
+// ---- Conditions ----
+
+/// Makes the expressions of a condition, in order.
+fn Gen.file_tests(mut c: Gen, s: FileScope, cond: u32, mut tests: Vec<u32>) {
+    match s.file.conds[cond.to_u64()] {
+        .Test { expr } => tests.push(c.file_expr(s, expr))
+        .Not { a } => c.file_tests(s, a, mut tests)
+        .And { a, b } | .Or { a, b } => {
+            c.file_tests(s, a, mut tests)
+            c.file_tests(s, b, mut tests)
+        }
+    }
+}
+
+/// `emitCond`: goes to `yes` if the condition holds, and otherwise on. `tests` are its expressions, of which this part starts at `at`. The result is where the
+/// next part starts.
+fn Gen.emit_cond(mut c: Gen, s: FileScope, cond: u32, tests: [u32], at: u64, yes: u64, likely: fhc.exact.cmm.Likely) -> u64 {
+    match s.file.conds[cond.to_u64()] {
+        .Test { .. } => {
+            let no = c.unique()
+            c.mk_cbranch(tests[at], yes, no, likely)
+            c.emit_label(no)
+            at + 1
+        }
+        .Not { a } => {
+            if s.file.conds[a.to_u64()] is .Test { .. } {
+                if c.g.at(tests[at]) is .MachOp { op, args } {
+                    if op.invert_comparison() is .Some(inverse) {
+                        let no = c.unique()
+                        let opposite = c.g.expr(.MachOp { op: inverse, args })
+                        c.mk_cbranch(opposite, yes, no, if likely == .Yes { .No } else if likely == .No { .Yes } else { .Unknown })
+                        c.emit_label(no)
+                        return at + 1
+                    }
+                }
+            }
+            let no = c.unique()
+            let next = c.emit_cond(s, a, tests, at, no, likely)
+            c.mk_branch(yes)
+            c.emit_label(no)
+            next
+        }
+        .Or { a, b } => {
+            let next = c.emit_cond(s, a, tests, at, yes, likely)
+            c.emit_cond(s, b, tests, next, yes, likely)
+        }
+        .And { a, b } => {
+            let both = c.unique()
+            let no = c.unique()
+            let next = c.emit_cond(s, a, tests, at, both, likely)
+            c.mk_branch(no)
+            c.emit_label(both)
+            let end = c.emit_cond(s, b, tests, next, yes, likely)
+            c.emit_label(no)
+            end
+        }
+    }
+}
+
+// ---- Expressions ----
+
+fn Gen.file_exprs(mut c: Gen, s: FileScope, list: fhc.exact.List) -> Vec<u32> {
+    let values: Vec<u32> = []
+    for e in s.items(list) { values.push(c.file_expr(s, e)) }
+    values
+}
+
+/// `expr`
+fn Gen.file_expr(mut c: Gen, s: FileScope, e: u32) -> u32 {
+    match s.file.exprs[e.to_u64()] {
+        .Int { value, width } => c.g.expr(.Lit { lit: .Int { value, width } })
+        .Float { bits, zero, width } => c.g.expr(.Lit { lit: .Float { bits, zero, width } })
+        .String { text } => {
+            let lit = c.string_lit(text)
+            c.g.expr(.Lit { lit })
+        }
+        .Name { name } => c.file_name(s, name)
+        .Global { reg, type_ } => c.g.expr(.Reg { reg: .Global { reg, type_ } })
+        .Load { type_, addr, align } => {
+            let at = c.file_expr(s, addr)
+            c.g.expr(.Load { addr: at, type_, align })
+        }
+        .Op { op, args } => {
+            // `mkMachOp`
+            let values = c.file_exprs(s, args)
+            let w = c.g.expr_width(c.labels, values[0])
+            let list = c.g.list(values)
+            c.g.expr(.MachOp { op: fhc.exact.cmmfile.with_width(op, w), args: list })
+        }
+        .Macro { macro, arg } => {
+            // `exprMacros`
+            let x = c.file_expr(s, arg)
+            match macro {
+                .EntryCode => x
+                .InfoPtr | .GetEntry => c.load(x, fhc.exact.cmm.b_word())
+                .StdInfo => c.offset(x, -STD_INFO_TABLE)
+                .FunInfo => c.offset(x, -STD_INFO_TABLE - FUN_INFO_EXTRA)
+                .GetStdInfo => c.offset(c.load(x, fhc.exact.cmm.b_word()), -STD_INFO_TABLE)
+                .GetFunInfo => c.offset(c.load(x, fhc.exact.cmm.b_word()), -STD_INFO_TABLE - FUN_INFO_EXTRA)
+                .InfoPtrs => c.load(x, fhc.exact.cmm.cmm_bits(.W32))
+                .InfoNptrs => c.load(c.offset(x, 4), fhc.exact.cmm.cmm_bits(.W32))
+                .InfoType => c.load(c.offset(x, 8), fhc.exact.cmm.cmm_bits(.W32))
+            }
+        }
+    }
+}
+
+/// `constantFoldExpr`
+fn Gen.folded(mut c: Gen, e: u32) -> u32 {
+    let .MachOp { op, args } = c.g.at(e) else { return e }
+    let parts: Vec<u32> = []
+    for i in args.from..args.from + args.len { parts.push(c.folded(c.g.words[i.to_u64()])) }
+    c.g.mach_op_fold(op, parts)
+}
+
+// ---- Macros ----
+
+/// `stmtMacros`
+fn Gen.file_macro(mut c: Gen, macro: fhc.exact.cmmfile.StmtMacro, args: [u32]) {
+    match macro {
+        .Nothing => {}
+        .Unported => c.refuse("a macro for profiling")
+        .UpdBhUpdatable => if c.options.eager_black_hole { c.refuse("UPD_BH_UPDATABLE with -feager-blackholing") }
+        .HpChkGen => c.heap_check_gen(0, args[0])
+        .StkChkGen => c.heap_check_gen(c.high_stack_mark(), 0)
+        .StkChkGenN => c.heap_check_gen(args[0], 0)
+        .StkChkNp => {
+            // `entryHeapCheck'` for a thunk
+            let retry = c.unique()
+            c.emit_label(retry)
+            let before = c.start()
+            c.mk_jump(.NativeNodeCall, c.global(.GCEnter1), c.g.list(args), c.upd_frame, fhc.exact.List {})
+            c.mk_branch(retry)
+            let gc = c.finish(before)
+            let check = c.start_heap_check(true, true, gc)
+            c.end_heap_check(check)
+        }
+        .SaveThreadState => {
+            // `saveThreadState`
+            let tso = c.temp(fhc.exact.cmm.gc_word())
+            let nursery = c.temp(fhc.exact.cmm.b_word())
+            c.mk_assign(.Local { reg: tso }, c.global(.CurrentTSO))
+            let stack = c.load(c.offset(c.local(tso), fhc.exact.cmm.TSO_STACKOBJ), fhc.exact.cmm.b_word())
+            c.mk_store(c.offset(stack, fhc.exact.cmm.STACK_SP), c.global(.Sp))
+            c.close_nursery(tso, nursery)
+        }
+        .LoadThreadState => {
+            // `loadThreadState`
+            let tso = c.temp(fhc.exact.cmm.gc_word())
+            let stack = c.temp(fhc.exact.cmm.gc_word())
+            let regs = c.nursery_regs()
+            c.mk_assign(.Local { reg: tso }, c.global(.CurrentTSO))
+            c.mk_assign(.Local { reg: stack }, c.load(c.offset(c.local(tso), fhc.exact.cmm.TSO_STACKOBJ), fhc.exact.cmm.b_word()))
+            c.mk_assign(global_reg(.Sp), c.load(c.offset(c.local(stack), fhc.exact.cmm.STACK_SP), fhc.exact.cmm.b_word()))
+            c.mk_assign(global_reg(.SpLim), c.offset(c.local(stack), fhc.exact.cmm.STACK_STACK + 8 * fhc.exact.cmm.RESERVED_STACK_WORDS))
+            c.mk_assign(global_reg(.HpAlloc), c.word(0))
+            c.open_nursery(tso, regs)
+        }
+        .CloseNursery => {
+            let tso = c.temp(fhc.exact.cmm.b_word())
+            let nursery = c.temp(fhc.exact.cmm.b_word())
+            c.mk_assign(.Local { reg: tso }, c.global(.CurrentTSO))
+            c.close_nursery(tso, nursery)
+        }
+        .OpenNursery => {
+            let tso = c.temp(fhc.exact.cmm.b_word())
+            let regs = c.nursery_regs()
+            c.mk_assign(.Local { reg: tso }, c.global(.CurrentTSO))
+            c.open_nursery(tso, regs)
+        }
+        .SaveRegs => {
+            for reg in arg_regs_cover() { c.mk_store(c.table_address(reg), c.g.expr(.Reg { reg: .Global { reg, type_: reg.spill_type() } })) }
+        }
+        .RestoreRegs => {
+            for reg in arg_regs_cover() { c.mk_assign(.Global { reg, type_: reg.spill_type() }, c.load(c.table_address(reg), reg.spill_type())) }
+        }
+        .PushArgRegs => {
+            // `emitPushArgRegs`: those whose bit is set in the argument.
+            let regs = arg_regs_cover()
+            let n = regs.len()
+            while n > 0 {
+                n -= 1
+                let before = c.start()
+                c.mk_assign(global_reg(.Sp), c.offset(c.global(.Sp), -8))
+                c.mk_store(c.global(.Sp), c.g.expr(.Reg { reg: .Global { reg: regs[n], type_: regs[n].spill_type() } }))
+                let code = c.finish(before)
+                c.emit_if_then(c.has_bit(args[0], n), code, .Unknown)
+            }
+        }
+        .PopArgRegs => {
+            let regs = arg_regs_cover()
+            for n in 0..regs.len() {
+                let before = c.start()
+                c.mk_assign(.Global { reg: regs[n], type_: regs[n].spill_type() }, c.load(c.global(.Sp), regs[n].spill_type()))
+                c.mk_assign(global_reg(.Sp), c.offset(c.global(.Sp), 8))
+                let code = c.finish(before)
+                c.emit_if_then(c.has_bit(args[0], n), code, .Unknown)
+            }
+        }
+        .PushUpdFrame => {
+            // `emitUpdateFrame`
+            c.emit_store(args[0], c.label_expr(c.labels.rts(c.names, "stg_upd_frame", .Info)))
+            c.emit_store(c.offset(args[0], 8), args[1])
+        }
+        .SetHdr => c.emit_store(args[0], args[1])
+    }
+}
+
+/// `realArgRegsCover`
+fn arg_regs_cover() -> Vec<fhc.exact.cmm.GlobalReg> {
+    let regs: Vec<fhc.exact.cmm.GlobalReg> = []
+    for n in 1u8..7 { regs.push(.Vanilla { n }) }
+    for n in 1u8..5 { regs.push(.Float { n }) }
+    for n in 1u8..5 { regs.push(.Double { n }) }
+    regs
+}
+
+/// `get_GlobalReg_addr`
+fn Gen.table_address(mut c: Gen, reg: fhc.exact.cmm.GlobalReg) -> u32 { c.offset(c.global(.BaseReg), fhc.exact.ncg.table_offset(reg)) }
+
+/// `(e & (1 << n)) != 0`
+fn Gen.has_bit(mut c: Gen, e: u32, n: u64) -> u32 {
+    let bit = c.g.op2(.And { w: .W64 }, e, c.word(1 << n.to_i64()))
+    c.g.op2(.Ne { w: .W64 }, bit, c.word(0))
+}
+
+/// The registers that `open_nursery` uses
+@derive(Copy)
+struct NurseryRegs { nursery: fhc.exact.cmm.LocalReg, free: fhc.exact.cmm.LocalReg, start: fhc.exact.cmm.LocalReg }
+
+fn Gen.nursery_regs(mut c: Gen) -> NurseryRegs {
+    let nursery = c.temp(fhc.exact.cmm.b_word())
+    let free = c.temp(fhc.exact.cmm.b_word())
+    NurseryRegs { nursery, free, start: c.temp(fhc.exact.cmm.b_word()) }
+}
+
+/// `closeNursery`
+fn Gen.close_nursery(mut c: Gen, tso: fhc.exact.cmm.LocalReg, nursery: fhc.exact.cmm.LocalReg) {
+    c.mk_assign(.Local { reg: nursery }, c.global(.CurrentNursery))
+    c.mk_store(c.offset(c.local(nursery), fhc.exact.cmm.BDESCR_FREE), c.offset(c.global(.Hp), 8))
+    let start = c.load(c.offset(c.local(nursery), fhc.exact.cmm.BDESCR_START), fhc.exact.cmm.b_word())
+    c.add_to_limit(tso, .Sub { w: .W64 }, c.g.op2(.Sub { w: .W64 }, c.offset(c.global(.Hp), 8), start))
+}
+
+/// `openNursery`
+fn Gen.open_nursery(mut c: Gen, tso: fhc.exact.cmm.LocalReg, r: NurseryRegs) {
+    c.mk_assign(.Local { reg: r.nursery }, c.global(.CurrentNursery))
+    c.mk_assign(.Local { reg: r.free }, c.load(c.offset(c.local(r.nursery), fhc.exact.cmm.BDESCR_FREE), fhc.exact.cmm.b_word()))
+    c.mk_assign(hp(), c.offset(c.local(r.free), -8))
+    c.mk_assign(.Local { reg: r.start }, c.load(c.offset(c.local(r.nursery), fhc.exact.cmm.BDESCR_START), fhc.exact.cmm.b_word()))
+    let blocks = c.load(c.offset(c.local(r.nursery), fhc.exact.cmm.BDESCR_BLOCKS), fhc.exact.cmm.cmm_bits(.W32))
+    let size = c.g.op2(.Mul { w: .W64 }, c.g.op1(.SSConv { from: .W32, to: .W64 }, blocks), c.word(fhc.exact.cmm.BLOCK_SIZE))
+    c.mk_assign(global_reg(.HpLim), c.offset_expr(c.local(r.start), c.offset(size, -1)))
+    c.add_to_limit(tso, .Add { w: .W64 }, c.g.op2(.Sub { w: .W64 }, c.local(r.free), c.local(r.start)))
+}
+
+/// `tso->alloc_limit = tso->alloc_limit op amount`
+fn Gen.add_to_limit(mut c: Gen, tso: fhc.exact.cmm.LocalReg, op: fhc.exact.cmm.MachOp, amount: u32) {
+    let at = c.offset(c.local(tso), fhc.exact.cmm.TSO_ALLOC_LIMIT)
+    let old = c.load(at, fhc.exact.cmm.cmm_bits(.W64))
+    let wide = c.g.op1(.UUConv { from: .W64, to: .W64 }, amount)
+    c.mk_store(at, c.g.op2(op, old, wide))
+}

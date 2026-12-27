@@ -1,0 +1,816 @@
+// Ported from the grammar in GHC.Cmm.Parser.
+namespace fhc.exact.cmmfile
+
+/// The file `name`, whose text the C preprocessor has been through.
+pub fn read(text: [u8], name: [u8], mut names: fhc.exact.Names) -> File fails { Wrong } {
+    let all = tokens(text, names.str(name), mut names)?
+    let p = Parser { tokens: move all, names, text, file: File.new() }
+    while p.peek() != .End { p.top()? }
+    p.file
+}
+
+struct Parser {
+    tokens: Vec<Placed>
+    names: view fhc.exact.Names
+    text: view [u8]
+    at: u64 = 0
+    file: File
+}
+
+/// What an operand of `&&` may be: a condition or an expression.
+@derive(Copy)
+struct Either { is_cond: bool, id: u32 }
+
+// ---- Tokens ----
+
+fn Parser.peek(p: Parser) -> Token { p.tokens[p.at].token }
+
+fn Parser.peek_next(p: Parser) -> Token { if p.at + 1 < p.tokens.len() { p.tokens[p.at + 1].token } else { .End } }
+
+fn Parser.skip(mut p: Parser) { if p.at + 1 < p.tokens.len() { p.at += 1 } }
+
+fn Parser.sees(p: Parser, c: u8) -> bool { p.peek() == Token.Mark { c } }
+
+fn Parser.sees_key(p: Parser, key: Key) -> bool { p.peek() == Token.Key { key } }
+
+/// Skips the character if it comes next.
+fn Parser.takes(mut p: Parser, c: u8) -> bool {
+    if !p.sees(c) { return false }
+    p.skip()
+    true
+}
+
+fn Parser.takes_key(mut p: Parser, key: Key) -> bool {
+    if !p.sees_key(key) { return false }
+    p.skip()
+    true
+}
+
+/// GHC's words for a token that the grammar doesn't allow here.
+@cold
+fn Parser.wrong(p: Parser) -> Wrong {
+    let t = p.tokens[p.at]
+    if t.token == .End { return Wrong { place: t.place, why: "parse error (possibly incorrect indentation or mismatched brackets)" } }
+    let word = std.text.from_utf8_lossy(p.text[t.from.to_u64()..t.to.to_u64()])
+    Wrong { place: t.place, why: "parse error on input ‘$word’" }
+}
+
+/// The same for something that GHC says about the last token.
+@cold
+fn Parser.wrong_before(p: Parser, why: str) -> Wrong { Wrong { place: p.tokens[if p.at == 0 { 0 } else { p.at - 1 }].place, why: why.clone() } }
+
+fn Parser.mark(mut p: Parser, c: u8) fails { Wrong } { if !p.takes(c) { fail p.wrong() } }
+
+fn Parser.key(mut p: Parser, key: Key) fails { Wrong } { if !p.takes_key(key) { fail p.wrong() } }
+
+fn Parser.name(mut p: Parser) -> u32 fails { Wrong } {
+    let .Name { text } = p.peek() else { fail p.wrong() }
+    p.skip()
+    text
+}
+
+fn Parser.string(mut p: Parser) -> u32 fails { Wrong } {
+    let .Str { text } = p.peek() else { fail p.wrong() }
+    p.skip()
+    text
+}
+
+fn Parser.int(mut p: Parser) -> fhc.exact.Int fails { Wrong } {
+    let .Int { value } = p.peek() else { fail p.wrong() }
+    p.skip()
+    value
+}
+
+fn Parser.small_int(mut p: Parser) -> u32 fails { Wrong } { p.int()?.lo.to_u32() }
+
+fn Parser.type_(mut p: Parser) -> fhc.exact.cmm.Type fails { Wrong } {
+    let .TypeName { type_ } = p.peek() else { fail p.wrong() }
+    p.skip()
+    type_
+}
+
+fn Parser.text_of(p: Parser, id: u32) -> str { std.text.from_utf8_lossy(p.names.text_of(id)) }
+
+fn Parser.word_list(mut p: Parser, items: [u32]) -> fhc.exact.List {
+    let from = p.file.words.len()
+    for x in items { p.file.words.push(x) }
+    since(from, p.file.words.len())
+}
+
+fn since(from: u64, to: u64) -> fhc.exact.List { fhc.exact.List { from: from.to_u32(), len: (to - from).to_u32() } }
+
+// ---- The top ----
+
+/// `cmmtop`
+fn Parser.top(mut p: Parser) fails { Wrong } {
+    match p.peek() {
+        .Key { key: .Section } => {
+            p.skip()
+            let section = p.string()?
+            p.mark('{')?
+            let label = p.name()?
+            p.mark(':')?
+            let items: Vec<Static> = []
+            while !p.takes('}') { items.push(p.static_()?) }
+            let from = p.file.statics.len()
+            for x in items { p.file.statics.push(x) }
+            p.file.tops.push(.Data { section, label, items: since(from, p.file.statics.len()) })
+        }
+        .Key { key: .Closure } => {
+            p.skip()
+            p.mark('(')?
+            let label = p.name()?
+            p.mark(',')?
+            let info = p.name()?
+            let payload = p.more_exprs()?
+            p.mark(')')?
+            p.mark(';')?
+            p.file.tops.push(.Closure { label, info, payload })
+        }
+        .TypeName { .. } | .Key { key: .Import | .Export } => {
+            let stmt = p.decl()?
+            p.file.tops.push(.Decl { stmt })
+        }
+        _ => {
+            let info = p.info()?
+            let returned_to = p.takes_key(.Return)
+            let has_formals = p.sees('(')
+            let formals = fhc.exact.List {}
+            if has_formals {
+                p.skip()
+                formals = p.formals_until_paren()?
+            }
+            let body = p.body_or_semicolon()?
+            p.file.procs.push(Proc { info, returned_to, has_formals, formals, body })
+            p.file.tops.push(.Proc { proc: (p.file.procs.len() - 1).to_u32() })
+        }
+    }
+}
+
+/// `static`
+fn Parser.static_(mut p: Parser) -> Static fails { Wrong } {
+    if p.takes_key(.Closure) {
+        p.mark('(')?
+        let info = p.name()?
+        let payload = p.more_exprs()?
+        p.mark(')')?
+        return .Closure { info, payload }
+    }
+    let t = p.type_()?
+    let bytes = t.whole_width().bytes()
+    let it: Static = .Nothing { bytes }
+    if p.takes('[') {
+        if t == fhc.exact.cmm.cmm_bits(.W8) && p.takes(']') { it = .String { text: p.string()? } } else {
+            it = .Nothing { bytes: bytes * p.small_int()? }
+            p.mark(']')?
+        }
+    } else if !p.sees(';') { it = .Value { expr: p.expr()? } }
+    p.mark(';')?
+    it
+}
+
+/// `info`
+fn Parser.info(mut p: Parser) -> Info fails { Wrong } {
+    if p.peek() is .Name { text } {
+        p.skip()
+        return .Name { name: text }
+    }
+    let .Key { key } = p.peek() else { fail p.wrong() }
+    if !(key is .InfoTable | .InfoTableFun | .InfoTableConstr | .InfoTableSelector | .InfoTableRet) { fail p.wrong() }
+    p.skip()
+    p.mark('(')?
+    let name = p.name()?
+    p.mark(',')?
+    let first = p.small_int()?
+    if key == .InfoTableRet {
+        let frame = fhc.exact.List {}
+        if p.takes(',') { frame = p.formals_until_paren()? } else { p.mark(')')? }
+        return .Ret { name, type_: first, frame }
+    }
+    let rest: Vec<u32> = []
+    // The description and the type, for profiling. Only a constructor's description counts otherwise.
+    let texts: Vec<u32> = []
+    while p.takes(',') { if p.peek() is .Str { .. } { texts.push(p.string()?) } else { rest.push(p.small_int()?) } }
+    p.mark(')')?
+    let want = match key {
+        .InfoTableSelector => 1
+        .InfoTable => 2
+        .InfoTableConstr => 3
+        _ => 4
+    }
+    if rest.len() != want || texts.len() != 2 { fail p.wrong_before("a wrong number of arguments for an info table") }
+    match key {
+        .InfoTableSelector => .Selector { name, offset: first, type_: rest[0] }
+        .InfoTable => .Heap { name, ptrs: first, nonptrs: rest[0], type_: rest[1], kind: .Thunk }
+        .InfoTableConstr => .Heap { name, ptrs: first, nonptrs: rest[0], type_: rest[2], kind: .Constr { tag: rest[1], text: texts[0] } }
+        _ => .Heap { name, ptrs: first, nonptrs: rest[0], type_: rest[1], kind: .Fun { arity: rest[2], args: .Spec { kind: rest[3] } } }
+    }
+}
+
+/// `formals0` and the closing parenthesis. A comma may end the list.
+fn Parser.formals_until_paren(mut p: Parser) -> fhc.exact.List fails { Wrong } {
+    let from = p.file.formals.len()
+    while !p.takes(')') {
+        let type_ = p.type_()?
+        let name = p.name()?
+        p.file.formals.push(Formal { type_, name })
+        if !p.takes(',') {
+            p.mark(')')?
+            break
+        }
+    }
+    since(from, p.file.formals.len())
+}
+
+/// `maybe_body`
+fn Parser.body_or_semicolon(mut p: Parser) -> Body fails { Wrong } { if p.takes(';') { Body {} } else { p.body()? } }
+
+/// A body in braces
+fn Parser.body(mut p: Parser) -> Body fails { Wrong } {
+    p.mark('{')?
+    let items: Vec<u32> = []
+    while !p.takes('}') { items.push(p.stmt()?) }
+    Body { stmts: p.word_list(items), braces: true }
+}
+
+// ---- Statements ----
+
+fn Parser.add(mut p: Parser, s: Stmt) -> u32 {
+    p.file.stmts.push(s)
+    (p.file.stmts.len() - 1).to_u32()
+}
+
+/// `decl`
+fn Parser.decl(mut p: Parser) -> u32 fails { Wrong } {
+    if p.takes_key(.Export) {
+        let _ = p.name_list()?
+        p.mark(';')?
+        return p.add(.Nothing)
+    }
+    if p.takes_key(.Import) {
+        let from = p.file.imports.len()
+        while true {
+            let kind: ImportKind = .Function
+            if p.peek() is .Str { text } {
+                p.skip()
+                kind = .FromUnit { unit: text }
+            } else if p.takes_key(.Closure) { kind = .Data }
+            let name = p.name()?
+            p.file.imports.push(Import { name, kind })
+            if !p.takes(',') { break }
+        }
+        p.mark(';')?
+        return p.add(.Imports { imports: since(from, p.file.imports.len()) })
+    }
+    let type_ = p.type_()?
+    let names = p.name_list()?
+    p.mark(';')?
+    p.add(.Locals { type_, names })
+}
+
+/// `names`
+fn Parser.name_list(mut p: Parser) -> fhc.exact.List fails { Wrong } {
+    let items: Vec<u32> = [p.name()?]
+    while p.takes(',') { items.push(p.name()?) }
+    p.word_list(items)
+}
+
+/// `decl` or `stmt`
+fn Parser.stmt(mut p: Parser) -> u32 fails { Wrong } {
+    match p.peek() {
+        .Mark { c: ';' } => {
+            p.skip()
+            p.add(.Nothing)
+        }
+        .Mark { c: '(' } => p.with_results()?
+        .Name { text } => match p.peek_next() {
+            .Mark { c: ':' } => {
+                p.skip()
+                p.skip()
+                p.add(.Label { name: text })
+            }
+            .Mark { c: '(' } => {
+                p.skip()
+                let args = p.exprs_in_parens()?
+                p.mark(';')?
+                let macro = p.stmt_macro(text, args.len)?
+                p.add(.Macro { macro, args })
+            }
+            _ => p.assignment()?
+        }
+        .Global { .. } => p.assignment()?
+        .Order { order } => {
+            p.skip()
+            p.store(.Some(order))?
+        }
+        .TypeName { .. } => if p.peek_next() is .Mark { c: '[' } { p.store(.None)? } else { p.decl()? }
+        .Key { key } => p.key_stmt(key)?
+        _ => fail p.wrong()
+    }
+}
+
+/// `lreg = expr;` and `lreg = %acquire type[expr];`
+fn Parser.assignment(mut p: Parser) -> u32 fails { Wrong } {
+    let to = p.register()?
+    p.mark('=')?
+    if p.peek() is .Order { order } {
+        p.skip()
+        let type_ = p.type_()?
+        p.mark('[')?
+        let addr = p.expr()?
+        p.mark(']')?
+        p.mark(';')?
+        return p.add(.AtomicLoad { to, order, type_, addr })
+    }
+    let value = p.expr()?
+    p.mark(';')?
+    p.add(.Assign { to, value })
+}
+
+/// `lreg`
+fn Parser.register(mut p: Parser) -> u32 fails { Wrong } {
+    let e: Expr = match p.peek() {
+        .Name { text } => .Name { name: text }
+        .Global { reg, type_ } => .Global { reg, type_ }
+        _ => fail p.wrong()
+    }
+    p.skip()
+    p.new_expr(e)
+}
+
+/// `type[expr] = expr;`
+fn Parser.store(mut p: Parser, order: Option<fhc.exact.cmm.Ordering_>) -> u32 fails { Wrong } {
+    let type_ = p.type_()?
+    p.mark('[')?
+    let addr = p.expr()?
+    p.mark(']')?
+    p.mark('=')?
+    let value = p.expr()?
+    p.mark(';')?
+    p.add(.Store { order, type_, addr, value })
+}
+
+/// `(..) = call f(..);`, `(..) = foreign ..;` and `(..) = prim ..;`
+fn Parser.with_results(mut p: Parser) -> u32 fails { Wrong } {
+    p.mark('(')?
+    if p.peek() is .TypeName { .. } {
+        let results = p.formals_until_paren()?
+        p.mark('=')?
+        p.key(.Call)?
+        return p.call(results)?
+    }
+    let results: Vec<Arg> = []
+    while true {
+        let hint: Option<fhc.exact.cmm.Hint> = .None
+        if p.peek() is .Str { .. } { hint = .Some(p.hint()?) }
+        let name = p.name()?
+        results.push(Arg { expr: p.new_expr(.Name { name }), hint })
+        if !p.takes(',') || p.sees(')') { break }
+    }
+    p.mark(')')?
+    p.mark('=')?
+    let list = p.arg_list(results)
+    p.c_call(list)?
+}
+
+/// `cmm_hint`
+fn Parser.hint(mut p: Parser) -> fhc.exact.cmm.Hint fails { Wrong } {
+    let id = p.string()?
+    let text = p.text_of(id)
+    match text {
+        "ptr" => .Addr
+        "signed" => .Signed
+        _ => fail p.wrong_before("unrecognised hint: $text")
+    }
+}
+
+fn Parser.arg_list(mut p: Parser, args: [Arg]) -> fhc.exact.List {
+    let from = p.file.args.len()
+    for x in args { p.file.args.push(x) }
+    since(from, p.file.args.len())
+}
+
+/// `foreign "C" f(..) "safe" never returns;` and `prim %f(..);`
+fn Parser.c_call(mut p: Parser, results: fhc.exact.List) -> u32 fails { Wrong } {
+    if p.takes_key(.Prim) {
+        p.mark('%')?
+        let name = p.name()?
+        let args = p.exprs_in_parens()?
+        p.mark(';')?
+        let (op, kept) = p.callish(name, args)?
+        return p.add(.Prim { results, op, args: kept })
+    }
+    p.key(.Foreign)?
+    let first = p.string()?
+    let how = p.text_of(first)
+    let conv: fhc.exact.cmm.CConv = match how {
+        "C" => .CCall
+        "stdcall" => .StdCall
+        _ => fail p.wrong_before("unknown calling convention: $how")
+    }
+    let fun = p.name()?
+    p.mark('(')?
+    let args: Vec<Arg> = []
+    while !p.sees(')') {
+        let expr = p.expr()?
+        args.push(Arg { expr, hint: if p.peek() is .Str { .. } { .Some(p.hint()?) } else { .None } })
+        if !p.takes(',') { break }
+        if p.sees(')') { fail p.wrong() }
+    }
+    p.mark(')')?
+    let list = p.arg_list(args)
+    let safety: fhc.exact.stg.Safety = .Unsafe
+    if p.peek() is .Str { text } {
+        p.skip()
+        let word = p.text_of(text)
+        safety = match word {
+            "safe" => .Safe
+            "unsafe" => .Unsafe
+            "interruptible" => .Interruptible
+            _ => fail p.wrong_before("unrecognised safety: $word")
+        }
+    }
+    let returns = !p.takes_key(.Never)
+    if !returns { p.key(.Returns)? }
+    p.mark(';')?
+    p.add(.Foreign { results, conv, fun, args: list, safety, returns })
+}
+
+/// What comes after `call`
+fn Parser.call(mut p: Parser, results: fhc.exact.List) -> u32 fails { Wrong } {
+    let to = p.expr()?
+    let args = p.exprs_in_parens()?
+    p.mark(';')?
+    p.add(.Call { to, results, args })
+}
+
+/// A statement that starts with a keyword
+fn Parser.key_stmt(mut p: Parser, key: Key) -> u32 fails { Wrong } {
+    let none = fhc.exact.List {}
+    match key {
+        .Import | .Export => return p.decl()?
+        .Foreign | .Prim => return p.c_call(none)?
+        _ => {}
+    }
+    p.skip()
+    let s: Stmt = match key {
+        .Goto => {
+            let name = p.name()?
+            p.mark(';')?
+            .Goto { name }
+        }
+        .Return => {
+            let args = p.exprs_in_parens()?
+            p.mark(';')?
+            .Return { args }
+        }
+        .Jump => p.jump()?
+        .Call => return p.call(none)?
+        .If => p.if_()?
+        .Switch => p.switch()?
+        .Push => {
+            let fields = p.exprs_in_parens()?
+            .Push { fields, body: p.body_or_semicolon()? }
+        }
+        .Reserve => {
+            let words = p.expr()?
+            p.mark('=')?
+            let to = p.register()?
+            .Reserve { words, to, body: p.body_or_semicolon()? }
+        }
+        .Unwind => {
+            while true {
+                if !(p.peek() is .Global { .. }) { fail p.wrong() }
+                p.skip()
+                p.mark('=')?
+                if !p.takes_key(.Return) { let _ = p.expr()? }
+                if !p.takes(',') { break }
+            }
+            p.mark(';')?
+            .Unwind
+        }
+        _ => {
+            p.at -= 1
+            fail p.wrong()
+        }
+    }
+    p.add(s)
+}
+
+/// What comes after `jump`
+fn Parser.jump(mut p: Parser) -> Stmt fails { Wrong } {
+    let to = p.expr()?
+    if p.takes('[') {
+        let from = p.file.globals.len()
+        if p.takes('*') {
+            // `realArgRegsCover`
+            for n in 1u8..7 { p.file.globals.push(.Vanilla { n }) }
+            for n in 1u8..5 { p.file.globals.push(.Float { n }) }
+            for n in 1u8..5 { p.file.globals.push(.Double { n }) }
+        } else {
+            while !p.sees(']') {
+                let .Global { reg, .. } = p.peek() else { fail p.wrong() }
+                p.skip()
+                p.file.globals.push(reg)
+                if !p.takes(',') { break }
+                if p.sees(']') { fail p.wrong() }
+            }
+        }
+        p.mark(']')?
+        p.mark(';')?
+        return .RawJump { to, live: since(from, p.file.globals.len()) }
+    }
+    let first = p.exprs_in_parens()?
+    let s: Stmt = .Jump { to, stack: fhc.exact.List {}, args: first }
+    if p.sees('(') { s = .Jump { to, stack: first, args: p.exprs_in_parens()? } }
+    p.mark(';')?
+    s
+}
+
+/// What comes after `if`
+fn Parser.if_(mut p: Parser) -> Stmt fails { Wrong } {
+    let e = p.either(1)?
+    let cond = p.as_cond(e)
+    let likely: fhc.exact.cmm.Likely = .Unknown
+    if p.takes('(') {
+        p.key(.Likely)?
+        p.mark(':')?
+        likely = if p.takes_key(.True) { .Yes } else {
+            p.key(.False)?
+            .No
+        }
+        p.mark(')')?
+    }
+    if p.takes_key(.Goto) { return .IfGoto { cond, likely, name: p.name()? } }
+    let then_ = p.body()?
+    .If { cond, likely, then_, else_: if p.takes_key(.Else) { p.body()? } else { Body {} } }
+}
+
+/// What comes after `switch`
+fn Parser.switch(mut p: Parser) -> Stmt fails { Wrong } {
+    let (lo, hi) = (fhc.exact.Int {}, fhc.exact.Int.of_u64(std.u64.MAX))
+    if p.takes('[') {
+        lo = p.int()?
+        if p.peek() != .DotDot { fail p.wrong() }
+        p.skip()
+        hi = p.int()?
+        p.mark(']')?
+    }
+    let on = p.expr()?
+    p.mark('{')?
+    let arms: Vec<Arm> = []
+    while p.takes_key(.Case) {
+        let from = p.file.ints.len()
+        while true {
+            let n = p.int()?
+            p.file.ints.push(n)
+            if !p.takes(',') { break }
+        }
+        let values = since(from, p.file.ints.len())
+        p.mark(':')?
+        if p.takes_key(.Goto) {
+            arms.push(Arm { values, name: p.name()?, body: Body {} })
+            p.mark(';')?
+        } else { arms.push(Arm { values, name: 0, body: p.body()? }) }
+    }
+    let default = Body {}
+    let has_default = p.takes_key(.Default)
+    if has_default {
+        p.mark(':')?
+        default = p.body()?
+    }
+    p.mark('}')?
+    let from = p.file.arms.len()
+    for a in arms { p.file.arms.push(a) }
+    .Switch { on, lo, hi, arms: since(from, p.file.arms.len()), has_default, default }
+}
+
+// ---- Conditions ----
+
+fn Parser.new_cond(mut p: Parser, c: Cond) -> u32 {
+    p.file.conds.push(c)
+    (p.file.conds.len() - 1).to_u32()
+}
+
+fn Parser.as_cond(mut p: Parser, e: Either) -> u32 { if e.is_cond { e.id } else { p.new_cond(.Test { expr: e.id }) } }
+
+/// `bool_expr`, as far as operators go that bind at least as strongly as `least`: 1 is `||`, 2 is `&&`, 3 is `!`.
+fn Parser.either(mut p: Parser, least: u32) -> Either fails { Wrong } {
+    let left = Either { is_cond: false, id: 0 }
+    if p.takes('!') {
+        let of = p.either(3)?
+        let a = p.as_cond(of)
+        left = Either { is_cond: true, id: p.new_cond(.Not { a }) }
+    } else if p.takes('(') {
+        left = p.either(1)?
+        p.mark(')')?
+        if !left.is_cond {
+            // An expression in parentheses, which may be the start of a longer one.
+            let first = p.named_op(left.id)?
+            left.id = p.operators(first, 1)?
+        }
+    } else { left.id = p.expr()? }
+    while true {
+        let level = match p.peek() {
+            .Or => 1u32
+            .And => 2
+            _ => 0
+        }
+        if level == 0 || level < least { return left }
+        p.skip()
+        let right = p.either(level)?
+        let a = p.as_cond(left)
+        let b = p.as_cond(right)
+        left = Either { is_cond: true, id: p.new_cond(if level == 1 { .Or { a, b } } else { .And { a, b } }) }
+    }
+    left
+}
+
+// ---- Expressions ----
+
+fn Parser.new_expr(mut p: Parser, e: Expr) -> u32 {
+    p.file.exprs.push(e)
+    (p.file.exprs.len() - 1).to_u32()
+}
+
+fn Parser.op(mut p: Parser, op: fhc.exact.cmm.MachOp, args: [u32]) -> u32 {
+    let list = p.word_list(args)
+    p.new_expr(.Op { op, args: list })
+}
+
+/// `expr`
+fn Parser.expr(mut p: Parser) -> u32 fails { Wrong } { p.expr_at(1)? }
+
+/// An expression with operators that bind at least as strongly as `least`.
+fn Parser.expr_at(mut p: Parser, least: u32) -> u32 fails { Wrong } {
+    let left = 0u32
+    if p.takes('-') { left = p.op(.SNeg { w: .W64 }, [p.expr_at(7)?]) } else if p.takes('~') { left = p.op(.Not { w: .W64 }, [p.expr_at(8)?]) } else {
+        let atom = p.atom()?
+        left = p.named_op(atom)?
+    }
+    p.operators(left, least)?
+}
+
+/// The operators after an operand
+fn Parser.operators(mut p: Parser, first: u32, least: u32) -> u32 fails { Wrong } {
+    let left = first
+    while true {
+        let found: Option<(fhc.exact.cmm.MachOp, u32)> = match p.peek() {
+            .Ge => .Some((.UGe { w: .W64 }, 1))
+            .Le => .Some((.ULe { w: .W64 }, 1))
+            .EqEq => .Some((.Eq { w: .W64 }, 1))
+            .Ne => .Some((.Ne { w: .W64 }, 1))
+            .Shr => .Some((.UShr { w: .W64 }, 5))
+            .Shl => .Some((.Shl { w: .W64 }, 5))
+            .Mark { c } => match c {
+                '>' => .Some((.UGt { w: .W64 }, 1))
+                '<' => .Some((.ULt { w: .W64 }, 1))
+                '|' => .Some((.Or { w: .W64 }, 2))
+                '^' => .Some((.Xor { w: .W64 }, 3))
+                '&' => .Some((.And { w: .W64 }, 4))
+                '-' => .Some((.Sub { w: .W64 }, 6))
+                '+' => .Some((.Add { w: .W64 }, 6))
+                '/' => .Some((.UQuot { w: .W64 }, 7))
+                '*' => .Some((.Mul { w: .W64 }, 7))
+                '%' => .Some((.URem { w: .W64 }, 7))
+                _ => .None
+            }
+            _ => .None
+        }
+        let .Some((op, level)) = found else { return left }
+        if level < least { return left }
+        p.skip()
+        let right = p.expr_at(level + 1)?
+        left = p.op(op, [left, right])
+        // Comparisons don't associate.
+        if level == 1 && (p.peek() is .Ge | .Le | .EqEq | .Ne || p.sees('<') || p.sees('>')) { fail p.wrong() }
+    }
+    left
+}
+
+/// `` a `lt` b ``
+fn Parser.named_op(mut p: Parser, left: u32) -> u32 fails { Wrong } {
+    if !p.takes('`') { return left }
+    let name = p.name()?
+    let op = p.mach_op(name)?
+    p.mark('`')?
+    let right = p.atom()?
+    p.op(op, [left, right])
+}
+
+/// `expr0`
+fn Parser.atom(mut p: Parser) -> u32 fails { Wrong } {
+    match p.peek() {
+        .Int { value } => {
+            p.skip()
+            let width = p.literal_width()?
+            p.new_expr(.Int { value, width })
+        }
+        .Float { text } => {
+            p.skip()
+            let width = p.literal_width()?
+            let (bits, zero) = float_of(p.names.text_of(text), width)
+            p.new_expr(.Float { bits, zero, width })
+        }
+        .Str { text } => {
+            p.skip()
+            p.new_expr(.String { text })
+        }
+        .Name { .. } | .Global { .. } => p.register()?
+        .TypeName { type_ } => {
+            p.skip()
+            let align: fhc.exact.cmm.Align = if p.takes('^') { .Unaligned } else { .Natural }
+            p.mark('[')?
+            let addr = p.expr()?
+            p.mark(']')?
+            p.new_expr(.Load { type_, addr, align })
+        }
+        .Mark { c: '%' } => {
+            p.skip()
+            let name = p.name()?
+            let args = p.exprs_in_parens()?
+            if expr_macro(p.text_of(name)) is .Some(macro) {
+                if args.len != 1 { fail p.wrong_before("a wrong number of arguments for %${p.text_of(name)}") }
+                return p.new_expr(.Macro { macro, arg: p.file.words[args.from.to_u64()] })
+            }
+            let op = p.mach_op(name)?
+            if args.len == 0 { fail p.wrong_before("no arguments for %${p.text_of(name)}") }
+            p.new_expr(.Op { op, args })
+        }
+        .Mark { c: '(' } => {
+            p.skip()
+            let e = p.expr()?
+            p.mark(')')?
+            e
+        }
+        _ => fail p.wrong()
+    }
+}
+
+/// `maybe_ty`
+fn Parser.literal_width(mut p: Parser) -> fhc.exact.cmm.Width fails { Wrong } {
+    if p.peek() != .DoubleColon { return .W64 }
+    p.skip()
+    p.type_()?.whole_width()
+}
+
+/// `'(' exprs0 ')'`
+fn Parser.exprs_in_parens(mut p: Parser) -> fhc.exact.List fails { Wrong } {
+    p.mark('(')?
+    let items: Vec<u32> = []
+    if !p.sees(')') {
+        items.push(p.expr()?)
+        while p.takes(',') { items.push(p.expr()?) }
+    }
+    p.mark(')')?
+    p.word_list(items)
+}
+
+/// `lits`: expressions with a comma before each
+fn Parser.more_exprs(mut p: Parser) -> fhc.exact.List fails { Wrong } {
+    let items: Vec<u32> = []
+    while p.takes(',') { items.push(p.expr()?) }
+    p.word_list(items)
+}
+
+/// The bits of a literal, and whether it is 0.
+fn float_of(text: [u8], width: fhc.exact.cmm.Width) -> (u64, bool) {
+    let num: Vec<u64> = [0]
+    let den: Vec<u64> = [1]
+    let i = 0u64
+    let after_point = false
+    let zero = true
+    while i < text.len() && text[i] != 'e' && text[i] != 'E' {
+        if text[i] == '.' { after_point = true } else {
+            times_ten_and(mut num, (text[i] - '0').to_u64())
+            if text[i] != '0' { zero = false }
+            if after_point { times_ten_and(mut den, 0) }
+        }
+        i += 1
+    }
+    if i < text.len() {
+        i += 1
+        let down = text[i] == '-'
+        if down || text[i] == '+' { i += 1 }
+        let by = 0u64
+        while i < text.len() {
+            by = std.num.min(by * 10 + (text[i] - '0').to_u64(), 5000)
+            i += 1
+        }
+        for _n in 0..by { if down { times_ten_and(mut den, 0) } else { times_ten_and(mut num, 0) } }
+    }
+    if zero { return (0, true) }
+    (if width == .W32 { fhc.exact.tostg.float_bits(false, num, den).to_u64() } else { fhc.exact.tostg.double_bits(false, num, den) }, false)
+}
+
+/// `n * 10 + digit`, the lowest word first
+fn times_ten_and(mut n: Vec<u64>, digit: u64) {
+    let carry = digit
+    for i in 0..n.len() {
+        let low = (n[i] & 0xffff_ffff) * 10 + carry
+        let high = (n[i] >> 32) * 10 + (low >> 32)
+        n[i] = high << 32 | low & 0xffff_ffff
+        carry = high >> 32
+    }
+    if carry != 0 { n.push(carry) }
+}

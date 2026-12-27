@@ -3,7 +3,7 @@
 `src/ghc` takes the command line of GHC 9.8.4 and writes the files that GHC would write with `-O0`: objects, interface files, rules for
 `make`, programs. **GHC 9.8.4 itself, built with it, comes out byte for byte as GHC builds it:** the compiler with its 142 MB, all 3,783 objects,
 6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 38 of the 3,416 modules,
-nearly all because they ask for `-O2` or `-fcmm-sink`, and 26 `.cmm` files. [Building GHC with it](#building-ghc-with-it) has the command and the details.
+nearly all because they ask for `-O2` or `-fcmm-sink`. [Building GHC with it](#building-ghc-with-it) has the command and the details.
 
 Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`.
 
@@ -22,6 +22,7 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 | `-c` with one module or `hs-boot` file | the exact compiler ([exact.md](exact.md)) writes object, interface and C stubs, also with `-dynamic-too` and `-haddock`. If there are files from an earlier time, it first sees whether they are still right, as GHC does |
 | `--make`, or no mode, with modules | compiles all modules that these reach, as far as something has changed, and links the program or the library |
 | `-c` with C, C++, Objective-C or assembler files | starts the C compiler with GHC's words |
+| `-c` with `.cmm` files, also with `-O` | starts the C preprocessor, then compiles what is left ([cmm.md](cmm.md#hand-written-files)) |
 | `-M` | rules for `make`, for all modules at once |
 | `--make`, or no mode, without modules | links programs and libraries, with GHC's order of packages and libraries |
 | `--abi-hash` | one hash for the interfaces of a library, as Cabal asks for |
@@ -32,7 +33,7 @@ the user's own.
 
 ## What goes to the real GHC
 
-- `-e` and `--interactive`, `.cmm` files, `-prof`, options of plugins and hs-boot signatures.
+- `-e` and `--interactive`, `-prof`, options of plugins and hs-boot signatures.
 - Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, and the few warnings whose text isn't
   ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does the others itself.
 - Modules with warnings if `GHC_COLORS` asks for other colours than GHC's own.
@@ -65,7 +66,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 | `graph.blood`, `depend.blood` | the modules that are reached through imports, and `-M` | `GHC.Driver.{Make,MakeFile}` |
 | `make.blood`, `lanes.blood` | `--make`: the order of the modules, and the processes that compile them | `GHC.Driver.Make` |
 | `environment.blood` | package environments | `GHC`, `GHC.Driver.Session` |
-| `foreign.blood`, `link.blood` | the C compiler and the linker | `GHC.SysTools.Tasks`, `GHC.Linker` |
+| `foreign.blood`, `link.blood` | the C compiler, `.cmm` files and the linker | `GHC.SysTools.{Tasks,Cpp}`, `GHC.Linker` |
 
 `tools/gen_ghc_options.py` writes `table.blood`, the list of all 1,074 options, from GHC's source.
 
@@ -73,7 +74,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 
 | What | How |
 |---|---|
-| 201 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 220 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
 | Whole packages with `--make`: anew, once more, and with a remark added to one module | `python3 -I tests/ghc/make.py PLACE ORDER.json.. [-- OPTION..]` |
 
@@ -113,7 +114,6 @@ again. The script puts our `ghc` in the place of the GHC that was made, which st
 | modules that ask for `-fcmm-sink`, such as `GHC.Parser` | 10 |
 | modules that ask for `-fspec-constr` (`Distribution.Compat.CharParsing`) | 2 |
 | modules with foreign declarations about whose C code the C compiler has a warning (`System.Posix.Semaphore`) | 2 |
-| `.cmm` files, nearly all of the runtime system | 26 |
 
 **What we compared.** The first stage with one that the installed GHC 9.8.4 built alone, and the second with one that the installed GHC, with the settings of the GHC that
 had been made, built from the same first stage. All files are the same but these:

@@ -19,7 +19,8 @@ passes.run(mut srts, names, mut labels, mut uniques, mut unit)
 - `Srts` holds the state GHC keeps for a whole module: which SRTs and static closures exist already. Nothing else depends on the groups before. So `run` has three
   parts, and only the second needs the groups in their order: `passes.first`, `unit.make_srts`, `passes.last`. A `Unit` keeps what one part leaves for the next.
 - GHC runs the passes on one more, empty group after the last one of a module. It costs unique numbers, so do the same.
-- A hand-written `.cmm` file is one group; use `run_file` for it. GHC starts its declarations each with no SRTs known.
+- A hand-written `.cmm` file is one group; use `run_file` for it. GHC starts its declarations each with no SRTs known. [Hand-written files](#hand-written-files) says where
+  the group comes from.
 
 ## The steps
 
@@ -43,6 +44,24 @@ the info tables from after it, and `Passes` does the same.
 
 Inside a procedure, a block's number is its place in the ascending order of block labels, because GHC goes through its `LabelMap`s in that
 order. `Flow` keeps everything about blocks in arrays indexed by that number.
+
+## Hand-written files
+
+`fhc.exact.backend.compile_cmm_file` makes the object file of a `.cmm` file, from what the C preprocessor leaves of its text. Our `ghc` calls it for
+`ghc -c FILE.cmm` ([ghc.md](ghc.md)). **All 26 objects that GHC's own build makes of such files are GHC's, byte for byte:** the runtime system's
+primitive operations, stack and exception code, and those of `base` and `ghc-heap`.
+
+| Files | Do | GHC (`compiler/GHC/`) |
+|---|---|---|
+| `src/exact/cmmfile/*.blood` | read the text into a tree | `Cmm/Lexer.x`, `Cmm/Parser.y` |
+| `src/exact/stgcmm/hand_written.blood` | makes a group of the tree, with STG to Cmm's own functions for calls, heap checks and info tables | the actions in `Cmm/Parser.y` |
+| `src/exact/backend/cmm_file.blood` | runs the passes, the native code generator and the assembler | `Driver/Main.hs` |
+
+- GHC runs the code generator while it parses, and a name declared at the end of a body already counts at its beginning. So `hand_written.blood` goes through each
+  body twice, the first time only for the declarations.
+- **Notes about the source change the code.** GHC puts one (`CmmTick`) before each statement, and it makes no code. But with `-O` GHC only joins blocks with the
+  same hash, and a note changes the hash. So `common_blocks.blood` uses GHC's own hash.
+- Files with a mistake go to the real GHC, which knows how to word it, and so do `-g`, `-prof` and `LDV_RECORD_CREATE`.
 
 ## Unique numbers
 
@@ -68,6 +87,12 @@ numbers and with GHC's counter after each group:
 - 1,853 of 1,853 groups of the 14 modules in GHC's own packages that ask for `-O` or one of its passes themselves
 - all 13 `.cmm` files in GHC's source (runtime, base, ghc-heap) and the generated `AutoApply.cmm`. Their new unique numbers are in GHC's
   order; the values can't be compared, because the exporter doesn't see which numbers GHC's parser for these files takes.
+
+From the text of a hand-written file to the object, `backend [--unit UNIT] [-O2] [-dynamic] FILE.cmm..` (`fhc.exact.backend.tool.main`) compares with `FILE.o`. These were GHC's:
+
+- the 26 objects of GHC's own build, at `-O0`, at `-O2` and for shared libraries
+- 148 files of random Cmm at `-O0` and at `-O2` (`tests/ncg/random_cmm.py`; two more of the 150 GHC can't compile)
+- ten small files with many forms of the grammar, in `tests/ghc/cases/cmm`
 
 To find out where a wrong number comes from, `cmm looks FILE.cmm` writes the first group that has one, with all numbers counted from the
 start of the group.

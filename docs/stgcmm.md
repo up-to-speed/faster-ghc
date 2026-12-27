@@ -34,6 +34,7 @@ does that for big modules. Strings that the code generator makes, such as `(,) $
 | `utils.blood` | literals, parallel assignments, switches, calls of the runtime | `Utils.hs`, `Lit.hs`, `../Cmm/Utils.hs` |
 | `graph.blood` | arguments and results in registers, procedures from lists of statements | `../Cmm/Graph.hs`, `../Cmm/CallConv.hs` |
 | `monad.blood` | the state, variables, lists of statements and declarations | `Monad.hs`, `Env.hs`, `Sequel.hs` |
+| `hand_written.blood` | the group of a `.cmm` file ([cmm.md](cmm.md#hand-written-files)) | `../Cmm/Parser.y` |
 
 `src/exact/builtin/primops.blood` has GHC's table of primitive operations; `tools/gen_primops.py` makes it from GHC's sources.
 
