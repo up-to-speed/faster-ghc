@@ -5,12 +5,13 @@
 -- GHC hands out unique numbers when something first looks at them, and the order of a procedure's blocks is the order
 -- of their numbers. So nothing here looks into a group before GHC's own passes have, and nothing is written while
 -- the module is being compiled. Modules must be compiled one after the other.
-module Taps (Tap, stages, dir, new, stageNames, install, writeTrees, finish) where
+module Taps (Tap, stages, dir, new, stageNames, isStage, install, writeTrees, finish) where
 
 import Control.DeepSeq (force)
 import Control.Exception (evaluate)
 import Control.Monad
 import Control.Monad.IO.Class (liftIO)
+import Data.Char (isDigit)
 import Data.IORef
 import Data.Maybe (fromMaybe, isJust, listToMaybe, maybeToList)
 import Data.Word (Word64)
@@ -102,6 +103,12 @@ data Run = Run
 stageNames :: [String]
 stageNames = ["ps", "rn", "tc", "generated", "deriving", "solve", "dsraw", "ds", "passes", "counts", "simpl", "checks", "lookups", "iface", "tidy", "prep", "stg0", "stg", "cmm", "rawcmm"]
 
+-- | Whether a stage has this name. @p07@ is the program before pass 7 of the optimiser, or after the last pass. Unlike with the stage @passes@, nothing has looked at the program before
+-- it is written, so what the passes before have looked at has the numbers of a normal compilation.
+isStage, isPass :: String -> Bool
+isStage s = s `elem` stageNames || isPass s
+isPass = \case { ['p', a, b] -> isDigit a && isDigit b; _ -> False }
+
 new :: [String] -> FilePath -> [String] -> IO Tap
 new s d e = Tap s d e <$> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Nothing
   <*> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing
@@ -139,7 +146,7 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       modifyIORef' (written tap) (f :)
     -- What the front end and the passes over Core make. The plugin is there only if somebody asks.
     watched
-      | any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "passes", "counts", "simpl", "checks", "lookups", "iface"] =
+      | any isPass (stages tap) || any wants ["ps", "rn", "tc", "generated", "deriving", "solve", "ds", "passes", "counts", "simpl", "checks", "lookups", "iface"] =
           -- Otherwise a plugin makes every module unsafe, and safe ones can't import it.
           env { hsc_dflags = gopt_set (hsc_dflags env) Opt_PluginTrustworthy
               , hsc_plugins = (hsc_plugins env) { staticPlugins = StaticPlugin (PluginWithArgs plugin []) : staticPlugins (hsc_plugins env) } }
@@ -233,15 +240,17 @@ install tap env = watched { hsc_hooks = (hsc_hooks env)
       return g
     -- With the stage `passes`: `M.p00`, `M.p01`, .. are what each pass of the optimiser gets, and the last one what the last pass makes.
     parts todos
-      | wants "passes" = let ps = flat todos in concat [ [input i p, p] | (i, p) <- zip [0 ..] ps ] ++ [input (length ps) CoreDoNothing]
+      | wants "passes" || any isPass (stages tap) = let ps = flat todos in concat [ [input i p, p] | (i, p) <- zip [0 ..] ps ] ++ [input (length ps) CoreDoNothing]
       | wants "counts" = let ps = flat todos in concat [ [CoreDoPluginPass "stages: counts" $ \g -> g <$ liftIO (count (mg_module g) ("pass " ++ show (i :: Int))), p] | (i, p) <- zip [0 ..] ps ]
       | otherwise = todos
     flat = concatMap $ \case { CoreDoPasses ps -> flat ps; CoreDoNothing -> []; p -> [p] }
     input :: Int -> CoreToDo -> CoreToDo
     input i p = CoreDoPluginPass ("stages: before pass " ++ show i) $ \g -> do
-      flags <- getDynFlags
-      eps <- getHscEnv >>= liftIO . hscEPS
-      liftIO $ output' (mg_module g) ("p" ++ [ '0' | i < 10 ] ++ show i) "passes" $ \f -> Core.writePass f p flags (moduleEnvKeys (eps_PIT eps)) g
+      let name = "p" ++ [ '0' | i < 10 ] ++ show i
+      when (wants "passes" || wants name) $ do
+        flags <- getDynFlags
+        eps <- getHscEnv >>= liftIO . hscEPS
+        liftIO $ output' (mg_module g) name (if wants "passes" then "passes" else name) $ \f -> Core.writePass f p flags (moduleEnvKeys (eps_PIT eps)) g
       return g
     backEnd pipe e src loc action usual = case action of
       HscRecomp {} | any wants ["tidy", "prep", "stg0"] -> Backend.compile (writeIORef (kept tap) . Just) pipe e src loc action

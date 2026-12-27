@@ -96,9 +96,9 @@ ours = go [] "." [] []
     go s d _ r ("--each" : c : as) = go s d (words c) r as
     go s d e r (a : as) = go s d e (a : r) as
     go s d e r [] = do
-      let bad = filter (`notElem` Taps.stageNames) s
+      let bad = filter (not . Taps.isStage) s
       when (null s || not (null bad)) $ do
-        hPutStrLn stderr ("usage: stages --stage NAME[,NAME..] --dump DIR [--each COMMAND] GHC-ARGS..\nstages: " ++ unwords Taps.stageNames)
+        hPutStrLn stderr ("usage: stages --stage NAME[,NAME..] --dump DIR [--each COMMAND] GHC-ARGS..\nstages: " ++ unwords Taps.stageNames ++ " p00..p99")
         exitWith (ExitFailure 2)
       tap <- Taps.new s d e
       pure (tap, reverse r)
