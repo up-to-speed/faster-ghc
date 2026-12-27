@@ -1,10 +1,11 @@
 """Random edits to a generated project. After each of them, a build that continues from the last one must give what a build from nothing gives.
 
-    changes.py [--seed N] [--steps N] [--modules N] [--share | --new] [--keep DIR] [--every N] [--write DIR]
+    changes.py [--seed N] [--steps N] [--modules N] [--share | --new | --ghc] [--keep DIR] [--every N] [--write DIR]
 
 The project has three packages. Its modules use each other's functions, types, classes, instances, type families, operators, patterns and splices, so a change in one of
 them reaches others in many ways, often without a change in their text. Compared are the exit status, every interface and object file, and the warnings.
 Needs what run.sh needs. --share lets the builds that continue use shared modules. --new makes a new folder for each of them, as a new worktree is one: they only have the shared modules to continue from.
+--ghc has GHC compile, as in projects with another GHC than 9.8.4, and makes no edits after which GHC itself leaves modules alone that it shouldn't (docs/using.md).
 --every N compares with a build from nothing only after each Nth edit. What differs is kept in DIR (default: out/changes) with the project before
 and after the edit. --write DIR only writes the project that a seed starts with.
 """
@@ -171,7 +172,8 @@ class Project:
             if not f or not t or any(e.a["fam"] == f.id and e.a["typ"] == t.id for e in self.alive("faminst")): return None
             return self.add(i, "faminst", f"g{n}", fam=f.id, typ=t.id, type=r.choice([*TYPES]))
         if kind == "op":
-            text = "".join(SYMBOLS[(n // 13 ** k) % 13] for k in (0, 1, 2)) + "+"
+            # In a module with CPP a comment would start at "/*".
+            text = "".join(SYMBOLS[(n // 13 ** k) % 13] for k in (0, 1, 2)).replace("/*", "/-") + "+"
             return self.add(i, "op", text, fix=fixity(r), c=r.randint(2, 9))
         if kind == "th":
             f = self.pick(i, "fun", lambda e: e.mod != i or True)
@@ -426,6 +428,7 @@ class Project:
         kind = r.choice(["body"] * 3 + ["type", "pragma", "sig", "term", "term", "unterm", "new", "new", "new", "drop", "drop", "cons", "cons", "field", "strict", "record", "derive", "abstract", "newt", "syn", "default", "extra", "minimal", "super",
                          "clsbody", "inst", "over", "fam", "faminst", "fix", "fix", "op", "th", "th", "header", "file", "hide", "listed", "style", "style", "import", "unimport", "pass", "module", "unmodule", "comment", "touch", "option", "clash",
                          "shadow", "complete", "pat", "gen", "warned", "bad", "move", "move", "datafam", "assoc", "derived", "derived"])
+        if kind in self.left_out: return None
         if kind == "body" and (e := self.some("fun")): e.a["c"] += r.randint(1, 5); return f"body of {self.called(e)}"
         if kind == "type" and (e := self.some("fun")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of {self.called(e)}"
         if kind == "pragma" and (e := self.some("fun")): e.a["pragma"] = r.choice([x for x in (None, "INLINE", "NOINLINE", "DEPRECATED") if x != e.a["pragma"]]); return f"{e.a['pragma']} for {self.called(e)}"
@@ -511,11 +514,12 @@ class Project:
 class Tree:
     """The project on disk. `build` continues from the last build; `afresh` starts from nothing in the same place."""
 
-    def __init__(self, fhc, share):
-        self.fhc, self.tmp = fhc, os.path.realpath(tempfile.mkdtemp())
+    def __init__(self, fhc, share, ghc):
+        self.fhc, self.tmp, self.ghc = fhc, os.path.realpath(tempfile.mkdtemp()), ghc
+        self.made, self.other = "fhc/o0" if ghc else "fhc/exact", f"again-{os.getpid()}"
         self.dir, self.said = os.path.join(self.tmp, "project"), {}
         os.makedirs(self.dir); os.makedirs(os.path.join(self.tmp, "home"))
-        self.env = {**os.environ, "PWD": self.dir, "FHC_HOME": os.path.dirname(fhc), "FHC_COMPILER": "exact", "FHC_CACHE": os.environ.get("FHC_CACHE", os.path.join(self.tmp, "cache")), **({} if share else {"FHC_SHARE": "off"})}
+        self.env = {**os.environ, "PWD": self.dir, "FHC_HOME": os.path.dirname(fhc), "FHC_COMPILER": "ghc" if ghc else "exact", "FHC_CACHE": os.environ.get("FHC_CACHE", os.path.join(self.tmp, "cache")), **({} if share else {"FHC_SHARE": "off"})}
         self.text = {}
 
     def write(self, files, touch=()):
@@ -538,25 +542,36 @@ class Tree:
 
     def build(self, new=False):
         code, out = self.run()
-        if whole := re.search(r"^GHC compiles this project.*", out, re.M): raise SystemExit(whole[0])
+        if not self.ghc and (whole := re.search(r"^GHC compiles this project.*", out, re.M)): raise SystemExit(whole[0])
         done = set(re.findall(r"\] Compiling (\S+)", out))
         if new: self.said = {}
-        new = warnings(out)
+        # If the text comes back that a module with errors had before, nothing is compiled and nothing is said, with GHC neither. So what was said then still holds.
+        broken = set(re.findall(r"^(\S+?\.hs):\S+ error:", out, re.M))
+        new = {f: w for f, w in warnings(out).items() if f not in broken}
         gone = {f for f in self.said if f not in self.text}
-        self.said = {f: w for f, w in self.said.items() if f not in gone and module_of(f) not in done and f not in new} | new
+        self.said = {f: w for f, w in self.said.items() if f not in gone and (module_of(f) not in done or f in broken) and f not in new} | new
         return code, out, done
 
     def afresh(self):
-        dist, aside = os.path.join(self.dir, "dist-newstyle"), os.path.join(self.tmp, "aside")
+        """From nothing in the same place, and by other processes than those that have built the project so far. GHC's are found by the user's name."""
+        dist, aside, fresh = (os.path.join(self.dir, "dist-newstyle"), *(os.path.join(self.tmp, x) for x in ("aside", "fresh")))
+        env = {"FHC_SHARE": "off", **({"USER": self.other} if self.ghc else {"FHC_SERVER": "off"})}
         os.rename(dist, aside)
-        try: code, out = self.run(FHC_SERVER="off", FHC_SHARE="off")
+        try: code, out = self.run(**env)
         finally:
-            shutil.rmtree(os.path.join(self.tmp, "fresh"), ignore_errors=True)
-            if os.path.exists(dist): os.rename(dist, os.path.join(self.tmp, "fresh"))
+            shutil.rmtree(fresh, ignore_errors=True)
+            if os.path.exists(dist): os.rename(dist, fresh)
+            server = os.path.join(fresh, "fhc", "server")
+            if self.ghc and os.path.exists(server):
+                os.makedirs(os.path.join(dist, "fhc")); shutil.copy(server, os.path.join(dist, "fhc"))
+                subprocess.run([self.fhc, "clean"], cwd=self.dir, env={**self.env, **env}, capture_output=True)
+            shutil.rmtree(dist, ignore_errors=True)
             os.rename(aside, dist)
         return code, out
 
-    def close(self): subprocess.run([self.fhc, "clean"], cwd=self.dir, env=self.env, capture_output=True); shutil.rmtree(self.tmp, ignore_errors=True)
+    def close(self):
+        subprocess.run([self.fhc, "clean"], cwd=self.dir, env=self.env, capture_output=True)
+        for d in (self.tmp, f"/tmp/fhc-{self.other}"): shutil.rmtree(d, ignore_errors=True)
 
 
 def module_of(file): return re.sub(r"^\w+/(src/)?", "", file)[:-3].replace("/", ".")
@@ -574,17 +589,24 @@ def warnings(text):
     return {f: sorted(w) for f, w in out.items()}
 
 
+def meaning(said):
+    """Warnings without the modules in front of names, and without the line breaks that depend on them. A module that is left alone keeps its warnings, and whether they name a module
+    depends on what is in scope: a type that a module mentions without importing it can come into scope later by a re-export."""
+    return sorted(re.sub(r"\s+", " ", re.sub(r"\b(?:[A-Z][\w']*\.)+(?=[\w(])", "", w)) for w in said)
+
+
 def outputs(top):
     out = {}
     for d, _, files in os.walk(top):
         for f in files:
-            if f.endswith((".dyn_hi", ".dyn_o")): out[os.path.relpath(os.path.join(d, f), top)] = open(os.path.join(d, f), "rb").read()
+            if f.endswith((".dyn_hi", ".dyn_o", ".hi", ".o")): out[os.path.relpath(os.path.join(d, f), top)] = open(os.path.join(d, f), "rb").read()
     return out
 
 
 def without_numbers(data):
     """An object file as far as it means something: its sections, its symbols without the numbers in local labels, and its relocations, those of each SRT in a fixed order.
-    Both the numbers and that order depend on what else the compiler has read, so they stay as they were in a file that is left alone. (GHC's do, too.)"""
+    Both the numbers and that order depend on what else the compiler has read, so they stay as they were in a file that is left alone. (GHC's do, too.)
+    The SRT of a function is in its closure, after the pointer to its code."""
     at, sections, symbols = 32, [], []
     for _ in range(struct.unpack_from("<I", data, 16)[0]):
         command, size = struct.unpack_from("<II", data, at)
@@ -606,16 +628,22 @@ def without_numbers(data):
         fixed, tables = [], {}
         for place, what in relocations:
             k = bisect.bisect_right(here, (address + place, b"\xff")) - 1
-            if k >= 0 and here[k][1].endswith(b"_srt"): tables.setdefault(here[k][0], []).append(what)
+            if k >= 0 and here[k][1].endswith((b"_srt", b"_closure")): tables.setdefault(here[k], []).append((place, what))
             else: fixed.append((place, what))
-        out.append((content, fixed, {k: sorted(v) for k, v in tables.items()}))
+        for (start, name), found in tables.items():
+            code = symbols[min(found)[1] & 0xffffff][0]
+            if name.endswith(b"_srt"): tables[start, name] = sorted(what for _, what in found)
+            elif code.endswith(b"_info") and not code.endswith(b"_con_info"): tables[start, name] = min(found), sorted(what for _, what in found if (_, what) != min(found))
+        out.append((content, fixed, tables))
     return out, symbols
 
 
 def shown(file):
-    """An interface as GHC prints it, without the hashes of the object files that splices have loaded, and without the hash of the whole file, which depends on them."""
+    """An interface as GHC prints it, without the hashes of the object files that splices have loaded, and without the hash of the whole file, which depends on them.
+    GHC doesn't bring the hashes of imported modules up to date in a module that it leaves alone."""
     text = subprocess.run(["ghc", "--show-iface", file], capture_output=True, text=True, errors="replace").stdout
-    return re.sub(r'^(addDependentFile ".*dyn_o" \w+|  interface hash: .*)$', "", text, flags=re.M)
+    text = re.sub(r'^(addDependentFile ".*o" \w+|  interface hash: .*)$', "", text, flags=re.M)
+    return text if file.endswith(".dyn_hi") else re.sub(r"^(import +-/ +\S+) \w+$", r"\1", text, flags=re.M)
 
 
 def differences(left, fresh):
@@ -623,7 +651,7 @@ def differences(left, fresh):
     ours, theirs, out = outputs(left), outputs(fresh), []
     for f in sorted(ours.keys() & theirs.keys()):
         if ours[f] == theirs[f]: continue
-        if f.endswith("_o"): same = without_numbers(ours[f]) == without_numbers(theirs[f])
+        if f.endswith("o"): same = without_numbers(ours[f]) == without_numbers(theirs[f])
         else: one = shown(os.path.join(left, f)); same = one != "" and one == shown(os.path.join(fresh, f))
         if not same: out.append(f)
     return out
@@ -632,18 +660,21 @@ def differences(left, fresh):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--seed", type=int, default=1); p.add_argument("--steps", type=int, default=50); p.add_argument("--modules", type=int, default=24); p.add_argument("--every", type=int, default=1)
-    p.add_argument("--share", action="store_true"); p.add_argument("--new", action="store_true"); p.add_argument("--keep", default=os.path.join(ROOT, "out/changes")); p.add_argument("--plant", action="store_true", help="damages a file after the last build, to see that the test notices")
+    p.add_argument("--share", action="store_true"); p.add_argument("--new", action="store_true"); p.add_argument("--ghc", action="store_true"); p.add_argument("--keep", default=os.path.join(ROOT, "out/changes")); p.add_argument("--plant", action="store_true", help="damages a file after the last build, to see that the test notices")
     p.add_argument("--write", metavar="DIR", help="only writes the first project")
     a = p.parse_args()
     rnd = random.Random(a.seed)
-    project = Project(rnd, a.modules); project.repair()
+    project = Project(rnd, a.modules)
+    # After these GHC leaves modules alone that it would compile in another way, or with other warnings, from nothing.
+    project.left_out = {"complete", "assoc", "warned", "option"} if a.ghc else set()
+    project.repair()
     if a.write:
         for f, t in project.all_files().items(): q = os.path.join(a.write, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
         return 0
     # A copy of its own, so that work on fhc can go on meanwhile
-    place = tempfile.mkdtemp(); shutil.copytree(os.path.join(ROOT, "helper"), os.path.join(place, "helper"))
+    place = tempfile.mkdtemp(); shutil.copytree(os.path.join(os.environ.get("FHC_HOME", ROOT), "helper"), os.path.join(place, "helper"))
     fhc = shutil.copy(os.environ.get("FHC_PROGRAM", os.path.join(ROOT, "out/fhc")), place)
-    tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share or a.new), 0, 0, 0, 0, 0, time.time()
+    tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share or a.new, a.ghc), 0, 0, 0, 0, 0, time.time()
     try:
         for step in range(a.steps + 1):
             old = dict(tree.text)
@@ -658,8 +689,8 @@ def main():
             tree.write(project.all_files(), touch)
             code, out, done = tree.build(a.new)
             if a.plant and step == a.steps:
-                stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle/fhc/exact")) if f.endswith("M0.dyn_hi"))[0]
-                with open(os.path.join(tree.dir, "dist-newstyle/fhc/exact", stale), "r+b") as o: o.seek(-1, 2); last = o.read(1); o.seek(-1, 2); o.write(bytes([last[0] ^ 1]))
+                stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle", tree.made)) if f.endswith("M0.dyn_hi"))[0]
+                with open(os.path.join(tree.dir, "dist-newstyle", tree.made, stale), "r+b") as o: o.seek(-1, 2); last = o.read(1); o.seek(-1, 2); o.write(bytes([last[0] ^ 1]))
             if os.environ.get("SAY"): print(f"step {step}: {'; '.join(did)}: status {code}, compiled {len(done)}" + ("" if code == 0 else "\n" + "\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:2])), flush=True)
             compiled += len(done); skipped += sum(not m.gone for m in project.mods) + 2 - len(done)
             if step == 0 or step % a.every == 0 or step == a.steps:
@@ -667,7 +698,7 @@ def main():
                 wrong = []
                 if code != code2: wrong.append(f"exit status {code}, from nothing {code2}")
                 elif code == 0:
-                    left, fresh = os.path.join(tree.dir, "dist-newstyle/fhc/exact"), os.path.join(tree.tmp, "fresh/fhc/exact")
+                    left, fresh = os.path.join(tree.dir, "dist-newstyle", tree.made), os.path.join(tree.tmp, "fresh", tree.made)
                     ours, theirs = outputs(left), outputs(fresh)
                     files += len(theirs)
                     now = {m.name for m in project.mods if not m.gone}
@@ -678,7 +709,7 @@ def main():
                     wrong += [f"{f} differs" for f in differences(left, fresh)]
                     said = warnings(out2)
                     for f in sorted(tree.said.keys() | said.keys()):
-                        if tree.said.get(f) != said.get(f): wrong.append(f"warnings of {f}: {len(tree.said.get(f, []))}, from nothing {len(said.get(f, []))}")
+                        if meaning(tree.said.get(f, [])) != meaning(said.get(f, [])): wrong.append(f"warnings of {f}: {len(tree.said.get(f, []))}, from nothing {len(said.get(f, []))}")
                 else:
                     failed += 1
                 if wrong:
@@ -689,8 +720,12 @@ def main():
                     for name, texts in (("before", old), ("after", tree.text)):
                         for f, t in texts.items(): q = os.path.join(keep, name, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
                     open(os.path.join(keep, "ours.txt"), "w").write(out); open(os.path.join(keep, "fresh.txt"), "w").write(out2)
+                    if code == 0:
+                        with open(os.path.join(keep, "warnings.txt"), "w") as o:
+                            for f in sorted(tree.said.keys() | said.keys()):
+                                if meaning(tree.said.get(f, [])) != meaning(said.get(f, [])): o.write("\n".join([f, "What a user has read since:", *tree.said.get(f, []), "From nothing:", *said.get(f, []), ""]))
                     for name, d in (("ours", os.path.join(tree.dir, "dist-newstyle")), ("fresh", os.path.join(tree.tmp, "fresh"))):
-                        if os.path.exists(d): subprocess.run(["cp", "-cR", os.path.join(d, "fhc/exact"), os.path.join(keep, name)], capture_output=True)
+                        if os.path.exists(d): subprocess.run(["cp", "-cR", os.path.join(d, tree.made), os.path.join(keep, name)], capture_output=True)
                     sys.stdout.flush()
                     # Go on from what is right, so that one mistake isn't reported at every step.
                     shutil.rmtree(os.path.join(tree.dir, "dist-newstyle"), ignore_errors=True); os.rename(os.path.join(tree.tmp, "fresh"), os.path.join(tree.dir, "dist-newstyle"))
