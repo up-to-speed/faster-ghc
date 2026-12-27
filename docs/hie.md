@@ -26,6 +26,9 @@ module such as aeson's `Data.Aeson.Types.ToJSON` has thousands of them.
 an interface file doesn't say it. Our `--make` compiles modules in several processes, so it reads these places from the `.hie` files of the modules that declare the names
 (`earlier.blood`).
 
+**`fhc build` puts these places in for all modules of the same component**, also for those that an earlier build has compiled. With cabal and GHC, places in modules that
+were left alone are missing after an edit. If a declaration only moves, modules that use it are left alone, as with GHC, and their files still have its old place.
+
 **With `--make`, our files have the names at one place in the order of `ghc -c`.** GHC sorts them by the numbers that names got when it first met them, and with `--make`
 these depend on all modules compiled before. Whoever reads the file sorts the names anew, so only a comparison of bytes shows it. `hie.py --loose` compares without this order.
 

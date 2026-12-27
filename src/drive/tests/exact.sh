@@ -349,5 +349,16 @@ check "but not in the next build" $code "Compiling Ropes.Shaky" cat "$tmp/out"
 check "which fhc does itself" 0 "!^GHC compiles" cat "$tmp/out"
 
 sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
-check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all
+sed -i '' 's/^  hs-source-dirs:     src$/&\n  ghc-options:        -fwrite-ide-info/' ropes/ropes.cabal
+usual=$(echo "$PWD"/dist-newstyle/build/*/ghc-*)/ropes-0.3/build/extra-compilation-artifacts/hie
+"$fhc" build all >"$tmp/out" 2>&1
+check "files for editors are where the options want them, or where cabal has them" 0 "" ls climb/.hie/Main.hie $usual/Ropes/Knot.hie $usual/Ropes/End.hie-boot
+places() { python3 -I "$root/tests/ghc/hie.py" "$1" | grep "$2"; }
+check "they say where names of the same package are declared" 0 "src/Ropes/Calls.hs" places $usual/Ropes.hie "Ropes.Calls.*pulled"
+mkdir "$tmp/hie"; cp climb/.hie/Main.hie $usual/Ropes/Calls.hie "$tmp/hie"; rm -r climb/.hie
+sed -i '' 's/^sumTo .*/&\n/' ropes/src/Ropes/Fast.hs
+check "they come back with the next module that is compiled" 0 "climb/.hie/Main.hie" bash -c "'$fhc' build all >/dev/null 2>&1; ls climb/.hie/Main.hie"
+"$fhc" clean; FHC_COMPILER=ghc-modules "$fhc" build all >"$tmp/out" 2>&1
+for f in climb/.hie/Main.hie $usual/Ropes/Calls.hie; do check "GHC writes the same bytes into ${f##*/}" 0 "" cmp $f "$tmp/hie/${f##*/}"; done
+check "fhc's fast compiler says that it doesn't write them" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" env FHC_COMPILER=own "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

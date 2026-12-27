@@ -111,6 +111,8 @@ fhc puts links to its own in their places.
 - **Haskell Language Server answers in seconds, too**, in editors and for agents that look things up with it. For the first file of each component it asks cabal for a session, and the
   real cabal has GHC build everything below that component first. In a new worktree of Cubix, the first file of `cubix-sui-move` took 4 min 47 s until the language server could
   begin; with fhc it takes 11 s, and 1 s if another worktree is built already. Checking the file itself takes as long as before.
+- **hiedb, weeder and stan find their `.hie` files** where `ghc-options: -fwrite-ide-info -hiedir=.hie` puts them, or without `-hiedir` where cabal does: in
+  `extra-compilation-artifacts/hie` in the component's folder of `dist-newstyle/build`. They say the same as GHC's ([hie.md](hie.md)).
 - **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
   build, as they do after cabal's.
 - **Two builds of a project take turns.** The second one says that it waits. Builds in other worktrees don't wait for each other.
