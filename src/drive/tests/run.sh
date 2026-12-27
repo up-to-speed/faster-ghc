@@ -83,6 +83,29 @@ fi
 check "test options reach the suite" 1 'arguments: ."fail"' "$fhc" test shapes-test --test-options=fail
 check "a failing suite is named" 1 "Tests failed for test:shapes-test from shapes-0.2.1" "$fhc" test shapes-test --test-options=fail
 check "a suite's output can be left out" 0 "!data files: ok" "$fhc" test shapes-test --test-show-details=failures
+# A test suite that needs something that isn't there: cabal builds the rest, unless somebody asks for the tests.
+mkdir "$tmp/hopeless"
+cat >"$tmp/hopeless/hopeless.cabal" <<'END'
+cabal-version: 2.4
+name: hopeless
+version: 0.1
+library
+  exposed-modules: Hopeless
+  build-depends: base
+  default-language: Haskell2010
+test-suite never
+  type: exitcode-stdio-1.0
+  main-is: Never.hs
+  build-depends: base, hopeless, directory < 1
+  default-language: Haskell2010
+END
+printf 'module Hopeless where\nhope :: Int\nhope = 0\n' >"$tmp/hopeless/Hopeless.hs"
+hopeless() { (cd "$tmp/hopeless" && "$fhc" "$@"); }
+check "a package is built without test suites that nothing fits" 0 "Compiling Hopeless" hopeless build all
+check "that isn't planned anew each time" 0 "^Up to date$" hopeless build all
+check "with cabal's words for those who want the tests" 1 "Error: \[Cabal-7107\]" hopeless test all
+check "and they change nothing" 0 "^Up to date$" hopeless build all
+hopeless clean
 # Two suites that wait for each other: only if both run at once does either pass.
 mkdir "$tmp/pair"
 cat >"$tmp/pair/pair.cabal" <<'END'
