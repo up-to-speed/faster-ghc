@@ -93,8 +93,9 @@ module are of these kinds:
       fail tc.fail_with("TcRnTyThingUsedWrong", 10969, "Type variable ‘%’ used as a type", [.Name(name)])
 
 - **What goes wrong in splices** (`th/run.blood`): an exception, with the code of the splice; what `fail`, `reportError` and `reportWarning` say; questions about names that have no
-  type yet (`reify`); a result that doesn't fit. The process that runs the splices sends the words of the exception (`helper/Splice.hs`). Two kinds stay with GHC, because their
-  texts show code as the package `template-haskell` prints it: a result that isn't a program (`ConE` with the name of a variable), and errors inside `reifyInstances`.
+  type yet (`reify`); a result that isn't Haskell (`varE` with the name of a constructor, a class inside a `let`) or that doesn't fit. The process that runs the splices sends the
+  words of the exception, and shows a result as the package `template-haskell` prints it (`helper/Splice.hs`). Errors inside `reifyInstances` stay with GHC, and so do results
+  whose message shows the data of Template Haskell itself, such as a malformed left side of a type family's equation (`Tc.odd_th`).
 - **Modules that aren't there** (`src/ghc/missing.blood`), with the packages that hide them and the modules with a similar name. Who runs the compiler says where a missing module could
   be: `Session.compile` asks its argument `explain`. Our `ghc` knows the packages already; the driver reads their databases at that moment.
 - **What the parser refuses** (`msg/parse_errors.blood`). The exact parser stops at the first token that it can't use, but GHC often objects somewhere else, because it reads patterns
@@ -150,5 +151,6 @@ that is accepted always follow the pragmas.
 | The modules of GHC's test suite that it refuses: each message against GHC's | `python3 -I tests/rn/suite/run.py --refused` |
 | Real modules with one typical mistake each, such as a lost bracket or a misspelt name | `python3 -I tests/errors/edits.py OUT -n 600 --kinds text FOLDER..` makes them, `run.py --list OUT/list.txt --refused` compares |
 | The same in a project that fhc has built, modules with splices too, and how long the user waits for the message | `python3 -I tests/errors/project.py dist-newstyle/fhc/exact/order.json OUT` |
+| The seven mistakes that are made most often, each in 30 modules of Cubix: a wrong type, a missing import, instance or case, a wrong number of arguments, a wrong name, wrong indentation | the same with `-n 210 --kinds common --each tests/errors/cubix.txt`; with `--alone` it doesn't ask GHC and only says what fhc can't word |
 
 `--make` knows where the names of the package's other modules are defined and says so ("originally defined in ‘M’ at src/M.hs:3:1"); `ghc -c` and fhc don't. `warnings.py` leaves that out.

@@ -1,8 +1,8 @@
 /// Running splices. The splice's expression has the type `Q Exp`, `Q Pat`, `Q Type` or `Q [Dec]`. It becomes the object file of a module that has nothing else,
 /// and a process runs that and sends back the code (`SpliceHost`). GHC runs the same expression in its interpreter.
 ///
-/// What a splice reports is among the module's messages, and so is the exception that ends it. GHC has to compile the module if a splice asks for something that
-/// isn't ported, or if its code can't be converted.
+/// What a splice reports is among the module's messages, and so are the exception that ends it and the reason why what it made isn't Haskell. GHC has to compile the
+/// module if a splice asks for something that isn't ported.
 ///
 /// Ported from GHC.Rename.Splice (`runRnSplice`), GHC.Tc.Gen.Splice (`runMeta'`, `qReport`) and GHC.Driver.Main (`hscCompileCoreExpr'`).
 namespace fhc.exact.core
@@ -18,6 +18,8 @@ const RUNS_ANNOTATION: u8 = 4
 /// The first bytes of the messages with a splice to run, and with a splice whose finalizers are to run.
 const RUN: u8 = 6
 const RUN_FINALIZERS: u8 = 7
+/// The first byte of the message that asks for the code that the last splice made, as Haskell
+const SHOW: u8 = 8
 
 /// The first byte of a message with a splice's result. Other messages are questions.
 priv const RESULT: u8 = 1
@@ -33,17 +35,50 @@ pub fn Tc.run_splice(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice, e: Hs
     let ty = tc.tc_meta_ty(key)
     let q = tc.check_splice(e, ty)?
     let c = tc.run_meta(runs, q)?
-    let out: Spliced = match flavour {
+    let span = tc.s.hs.expr_span(q)
+    let out = tc.cvt_spliced(mut c, flavour) catch { e => {
+        let what = match flavour { .UntypedExpSplice => "expression", .UntypedPatSplice => "pattern", .UntypedTypeSplice => "type", .UntypedDeclSplice => "declaration" }
+        fail tc.not_converted(mut c, move e, what, span)?
+    } }
+    tc.end_splice(mut c.i, if flavour is .UntypedDeclSplice { HsSplice {} } else { splice }, span)?
+    out
+}
+
+/// Turns what a splice made into parsed code.
+priv fn Tc.cvt_spliced(mut tc: Tc, mut c: ThCode, flavour: SpliceFlavour) -> Spliced fails { Stop } {
+    match flavour {
         .UntypedExpSplice => .Expr { e: tc.cvt_exp(mut c)? }
         .UntypedPatSplice => .Pat { pat: tc.cvt_pat(mut c)? }
         .UntypedTypeSplice => .Type { ty: tc.cvt_type(mut c)? }
         .UntypedDeclSplice => {
-            let decls = tc.cvt_decs(mut c)?
+            let decls = tc.cvt_top_decs(mut c)?
             .Decls { decls: tc.s.hs.list(decls[..]) }
         }
     }
-    tc.end_splice(mut c.i, if flavour is .UntypedDeclSplice { HsSplice {} } else { splice }, tc.s.hs.expr_span(q))?
-    out
+}
+
+/// `pprRunSpliceFailure`: tells why the code that a splice made isn't Haskell, after what the splice itself said. GHC shows the code, or of several declarations the one that is
+/// wrong. `what` should the splice have made, and `span` is where its expression stands.
+@cold
+fn Tc.not_converted(mut tc: Tc, mut c: ThCode, move e: Stop, what: str, span: Span) -> Stop needs { SpliceHost } fails { Stop } {
+    let .Some(fault) = std.mem.replace(mut c.fault, .None) else { return e }
+    c.i.back_to(c.end)
+    tc.end_splice(mut c.i, HsSplice {}, span)?
+    let o = fhc.th.Out.new()
+    o.byte(SHOW)
+    let _ = o.fixed(tc.next_unique())
+    o.number(c.part)
+    let i = tc.converse(mut o)?
+    let shown = tc.s.intern(i.text())
+    if i.short { fail tc.broken_th() }
+    let ThFault { code, text, pieces } = move fault
+    pieces.push(.Str(shown))
+    // `setSrcSpan expr_span`
+    let outer = tc.enter(span)
+    let words = "$text\nWhen splicing a TH $what:\t%"
+    let stop = tc.fail_with("TcRnTHError: RunSpliceFailure", code, words, pieces[..])
+    tc.leave(outer)
+    stop
 }
 
 /// `zonkTopLExpr =<< tcTopSpliceExpr Untyped (tcCheckPolyExpr e ty)`
@@ -79,9 +114,11 @@ fn Tc.end_top_zonk(mut tc: Tc, move z: TopZonk) needs { SpliceHost } fails { Sto
 fn Tc.run_meta(mut tc: Tc, runs: u8, e: HsExpr) -> ThCode needs { SpliceHost } fails { Stop } {
     let span = tc.s.hs.expr_span(e)
     let code = tc.prepare_meta(e)?
-    let i = tc.send_meta(runs, span, code, e)?
+    let (i, end) = tc.send_meta(runs, span, code, e)?
     let origin: Origin = if tc.gbl.th_splice_warnings { .Source } else { .Generated { check: .SkipPmc } }
-    ThCode.new(move i, span, origin)
+    let c = ThCode.new(move i, span, origin)
+    c.end = end
+    c
 }
 
 /// Compiles a checked expression, and notes which code it needs.
@@ -98,8 +135,8 @@ fn Tc.prepare_meta(mut tc: Tc, e: HsExpr) -> SpliceObject needs { SpliceHost } f
     code
 }
 
-/// Has a process run it. Gives the message with the result. `shown` is the code for the message about an exception.
-fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject, shown: HsExpr) -> fhc.th.In needs { SpliceHost } fails { Stop } {
+/// Has a process run it. Gives the message with the result, and where the result ends in it. `shown` is the code for the message about an exception.
+fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject, shown: HsExpr) -> (fhc.th.In, u64) needs { SpliceHost } fails { Stop } {
     if !tc.th.begun { tc.begin_splices(span)? }
     let at = tc.s.spans[span.id.to_u64()]
     let o = fhc.th.Out.new()
@@ -116,7 +153,8 @@ fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject, shown: HsE
     let i = tc.converse(mut o)?
     tc.leave(outer)
     if i.byte() != 0 { fail tc.failed_splice(mut i, span, shown) }
-    i
+    let end = i.fixed()
+    (move i, end)
 }
 
 /// `initDsTc (dsLExpr e)`: the desugarer takes its unique numbers from the type checker.
@@ -391,6 +429,8 @@ pub fn Tc.run_finalizers(mut tc: Tc, from: ZonkMark) needs { SpliceHost } fails 
             tc.th.held.clear()
             let i = tc.converse(mut o)?
             if i.byte() != 0 { fail tc.failed_splice(mut i, Span {}, HsExpr {}) }
+            // Where their result ends: they have none.
+            let _ = i.fixed()
             tc.end_splice(mut i, HsSplice {}, Span {})?
         }
         tc.lcl = outer

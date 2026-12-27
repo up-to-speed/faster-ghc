@@ -259,6 +259,11 @@ client shared fd = go Nothing
             left <- runGet getLeft i
             answering c (runLeft c left)
             go conn
+          (8, Just c) -> do
+            (next, n) <- runGet ((,) <$> eight <*> word) i
+            writeIORef (uniques c) next
+            answering c (\o -> readIORef (lastMade c) >>= \made -> string (made n) o)
+            go conn
           _ -> pure ()
     answering c act = do
       o <- output (exact c)
@@ -691,6 +696,8 @@ data Conn = Conn
     -- ^ What a splice asked for that fhc doesn't do.
   , didIO :: IORef Bool
     -- ^ Whether a splice did input or output, which fhc can't follow.
+  , lastMade :: IORef (Int -> String)
+    -- ^ The code that the exact compiler's last splice made, as Haskell: of a list of declarations the one with that number. An error message shows it if the code can't be used.
   }
 
 -- | What is known about a question that was asked before.
@@ -749,7 +756,7 @@ openingWith whole getExtensions s fd = do
       <$> newIORef (Map.fromList objs) <*> pure which
       <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
-      <*> newIORef Map.empty <*> newIORef [] <*> newIORef False
+      <*> newIORef Map.empty <*> newIORef [] <*> newIORef False <*> newIORef (const "")
 
 -- | All code the module may use. The modules of a component name the same list of libraries, which
 -- is sent once.
@@ -840,6 +847,7 @@ runOne c x o = do
   writeIORef (here c) (spot x)
   writeIORef (hereIn c) (inFile x)
   writeIORef (answers c) Map.empty
+  writeIORef (lastMade c) (const "")
   table <- tableOf c
   dir <- getTemporaryDirectory
   me <- getProcessID
@@ -848,15 +856,15 @@ runOne c x o = do
       -- Purged, its code stays, but its symbols make room for those of the next splice.
       value :: IO (Maybe a)
       value = (B.writeFile file (code x) >> loadCode c table file [] (symbolValue c table (symbol x) <* purgeObj file)) `finally` ignoringIO (removeFile file)
-      run :: (a -> Put) -> Q a -> IO ()
-      run put q = running c (attempt c o (runIn c q >>= \r -> put r o))
+      run :: (a -> Int -> String) -> (a -> Put) -> Q a -> IO ()
+      run shown put q = running c (attempt c o (runIn c q >>= \r -> writeIORef (lastMade c) (shown r) >> put r o))
       failed = word8Out 1 o
   case sort' x of
-    0 -> value >>= maybe failed (run exp_)
-    1 -> value >>= maybe failed (run pat)
-    2 -> value >>= maybe failed (run type_)
+    0 -> value >>= maybe failed (run (const . pprint) exp_)
+    1 -> value >>= maybe failed (run (const . pprint) pat)
+    2 -> value >>= maybe failed (run (const . pprint) type_)
     4 -> value >>= maybe failed (\a -> running c (attempt c o (annotation a o)))
-    _ -> value >>= maybe failed (run decs)
+    _ -> value >>= maybe failed (run (\ds n -> pprint (ds !! n)) decs)
   ending c o
 
 -- | The value of an annotation as an interface file has it (@AnnPayload@).
@@ -932,11 +940,12 @@ settle c = do
   unless held (mask_ (enter (whereabouts (common c)) setCurrentDirectory (folder c) >> writeIORef (settled c) True))
 
 -- | Write a splice's result: 0 and the syntax, or 1 when it failed. The syntax is lazy, so the
--- splice's code may still fail while it is written.
+-- splice's code may still fail while it is written. The exact compiler also gets the place where the
+-- syntax ends: it reads what follows even if it can't use the syntax.
 attempt :: Conn -> Out -> IO () -> IO ()
 attempt c o act = do
   back <- snapshot o
-  r <- try (word8Out 0 o >> act)
+  r <- try (word8Out 0 o >> if exact c then ended act o else act)
   collect c
   case r of
     Right () -> pure ()
@@ -951,6 +960,17 @@ attempt c o act = do
                 shown <- safely (displayException e)
                 pure ("Exception when trying to run compile-time code:\n  " ++ intercalate "\n  " (lines shown))
               noteHere c threw shown
+
+-- | Write something with the place where it ends in front of it, as eight bytes.
+ended :: IO () -> Out -> IO ()
+ended act o = do
+  at' <- peek (used o)
+  fixed 0 o
+  act
+  end <- peek (used o)
+  p <- peek (start o)
+  -- The receiver takes off the four bytes of the message's length.
+  pokeByteOff p at' (fromIntegral (end - 4) :: Word64)
 
 -- | An exception as GHC shows it. If showing it throws another one, GHC shows that instead (@safeShowException@).
 showing :: SomeException -> IO String

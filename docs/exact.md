@@ -51,7 +51,7 @@ Where the stages stand:
 | Parser | done: GHC's tree for every module of the corpus and of GHC's own packages |
 | Renamer | done: 3,225 of 3,226 modules of Hackage and GHC's own packages are GHC's |
 | Type checker | done: 1,347 of 1,348 modules of Hackage are GHC's; the last one has a splice, which the tool for this comparison doesn't run ([typecheck.md](typecheck.md)) |
-| Splices and annotations | done but for a few functions (see "How splices run"). Of the 566 modules of GHC's test suite that have some, 387 come out as GHC's in every byte, and 1 more but for numbers in local labels; 104 are refused by both; 74 go to GHC, 48 of which it refuses and 19 of which ask for options such as `-ddump-splices`. Of Cubix's 254 modules all objects are GHC's in every byte |
+| Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 385 come out as GHC's in every byte, and 1 more but for numbers in local labels; 131 are refused in GHC's words; 47 go to GHC, 21 of which it refuses and 21 of which ask for options such as `-ddump-splices`. Of Cubix's 254 modules all objects are GHC's in every byte |
 | Documentation comments (`-haddock`) | done but for `putDoc` and `getDoc` in splices: 2,149 of 2,164 modules of Hackage and GHC's own package are GHC's, none differs ([haddock.md](haddock.md)) |
 | Files for editors (`-fwrite-ide-info`) | done but for typed quotations: of 204 modules of eleven Hackage packages, 199 are GHC's, 1 differs and 4 go to GHC ([hie.md](hie.md)) |
 | Whole modules, from the source to both files | of 1,348 Hackage modules, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 aren't ported: 4 ask for `-O` themselves, 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,066 interfaces and 1,042 objects are GHC's; 6 modules ask for `-O2` or `-fspec-constr` and aren't ported. Of `ghc` itself, all 804 interfaces and 744 objects are GHC's; 8 modules ask for `-O2`. Of Cubix at its commit c3bb5b14, with tests and benchmarks, all 254 objects are GHC's, and 205 interfaces. The 49 others list object files of the project's own packages among the files that a splice depends on, where GHC lists the shared libraries that it links to run the splice; fhc doesn't make those |
@@ -125,7 +125,8 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So do
   `addTopDecls`, `reifyAnnotations`, `addForeignSource` and `addCorePlugin`.
 - **A splice that fails ends the module with GHC's words** (docs/messages.md, "Errors"). The process sends what `show` makes of the exception; the place, the splice's code and
-  what the compiler was doing are the compiler's.
+  what the compiler was doing are the compiler's. If the splice made something that isn't Haskell, the compiler notices when it reads the result (`src/exact/th/convert.blood`), and
+  asks the process for the result in Haskell's syntax, which GHC shows in its message (`Tc.not_converted`).
 
 What can differ from GHC's files: the order in which interface files are opened while GHC links byte code, which decides the order of a reference table in rare cases.
 
