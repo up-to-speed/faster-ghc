@@ -39,7 +39,7 @@ GHC's table of texts showed this order. `ghc --make` has no fixed one: there it 
 | Whole packages | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. -- -haddock` |
 
 **With `-haddock`, 2,149 of 2,164 modules are GHC's in every byte of the interface and the object, and none differs:** 1,345 of 1,352 modules of 145 Hackage packages
-and 804 of 812 modules of GHC's own `ghc` package. Of the other 15, 14 ask for `-O` or for options such as `-ddump-simpl`, with which our compiler does nothing, and
+and 804 of 812 modules of GHC's own `ghc` package. Of the other 15, 14 ask for `-O`, which our compiler couldn't do yet then, or for options such as `-ddump-simpl`, and
 one has a splice that the program for this comparison can't run.
 
 ## What is missing

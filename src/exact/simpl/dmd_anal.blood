@@ -21,7 +21,16 @@ struct DmdAnal {
     /// 1 more than the place in `Store.demands`, by the code of a demand
     places: Map<u32, u32>
     depth: u32
+    /// How many recursive groups are being analysed, one inside the other
+    rounds: u32
+    /// What this round has found out and nobody has asked for
+    unasked: Vec<Unasked>
 }
+
+/// How a variable of a function is used that isn't called where it stands. GHC compares this with the variable's type only when it looks at the whole program after the pass, so
+/// only for the last round over a recursive group. Until then `v` has the demand that it had before.
+@derive(Copy)
+struct Unasked { v: Var, dmd: Dmd, strict_dicts: bool }
 
 /// `AnalEnv`: `sigs` leads from the functions in scope to places in `DmdAnal.sigs`. `virgin`: no signature comes from an earlier round.
 @derive(Copy)
@@ -29,7 +38,7 @@ struct AnalEnv { sigs: fhc.exact.Map64 = fhc.exact.Map64 {}, virgin: bool = true
 
 /// `dmdAnalProgram`
 pub fn Store.dmd_anal_program(mut s: Store, opts: DmdOpts, rules: [u32], binds: [Bind]) -> Vec<Bind> {
-    let a = DmdAnal { d: Dmds.new(), opts, rec_cons: RecCons.new(), sigs: [(DmdTy {}, true)], full: Map.new(), places: Map.new(), depth: 0 }
+    let a = DmdAnal { d: Dmds.new(), opts, rec_cons: RecCons.new(), sigs: [(DmdTy {}, true)], full: Map.new(), places: Map.new(), depth: 0, rounds: 0, unasked: [] }
     let from_rules = s.rules_rhs_free_ids(rules)
     let env = AnalEnv { strict_dicts: opts.strict_dicts }
     let sides: Vec<DownBind> = []
@@ -281,8 +290,8 @@ priv fn DmdAnal.set_sig_and_boxity(mut a: DmdAnal, mut s: Store, v: Var, sig: Dm
     a.set_sig(mut s, v, DmdTy { env: DmdEnv { fvs, div: sig.env.div }, args: a.d.list(to) })
 }
 
-/// `setIdDemandInfo`
-priv fn DmdAnal.set_demand(mut a: DmdAnal, mut s: Store, v: Var, x: Dmd) -> Var {
+/// Where a demand is in `Store.demands`
+priv fn DmdAnal.place_of(mut a: DmdAnal, mut s: Store, x: Dmd) -> u32 {
     let place = a.places.get_cloned(x.code) ?? 0
     if place == 0 {
         let bytes: Vec<u8> = []
@@ -290,7 +299,13 @@ priv fn DmdAnal.set_demand(mut a: DmdAnal, mut s: Store, v: Var, x: Dmd) -> Var 
         place = s.add_demand(bytes) + 1
         a.places.insert(x.code, place)
     }
-    let new = s.set_id_demand(v, place - 1)
+    place - 1
+}
+
+/// `setIdDemandInfo`
+priv fn DmdAnal.set_demand(mut a: DmdAnal, mut s: Store, v: Var, x: Dmd) -> Var {
+    let place = a.place_of(mut s, x)
+    let new = s.set_id_demand(v, place)
     if new != v { if a.full.get_cloned(v.id) is .Some(sig) { a.full.insert(new.id, sig) } }
     new
 }
@@ -368,23 +383,35 @@ priv fn Store.anticipate_anf(mut s: Store, e: Expr, n: u8) -> u8 {
 }
 
 priv fn DmdAnal.lams(mut a: DmdAnal, mut s: Store, env: AnalEnv, sub: SubD, e: Expr) -> (DmdTy, Expr) {
-    let around: Vec<(Var, u8)> = []
+    let around: Vec<(Var, u8, bool)> = []
     let (inner, want, body) = (env, sub, e)
     while s.expr(body) is .Lam { v, body: next } {
         let n = C_11
+        let called = false
         if s.is_id(v) {
+            called = !(a.d.call_of(want) is .None)
             let (card, rest) = a.d.peel_call(want)
             n = card
             want = rest
         }
         inner = s.shadow_sig(inner, v)
-        around.push((v, n))
+        around.push((v, n, called))
         body = next
     }
     let (ty, new) = a.expr(mut s, inner, want, body)
-    while around.try_pop() is .Some((v, n)) {
+    while around.try_pop() is .Some((v, n, called)) {
         if s.is_ty_var(v) {
             new = s.add_expr(.Lam { v, body: new })
+            continue
+        }
+        let found = ty.env.get(s, s.unique(v))
+        if a.rounds > 0 && !called && a.d.has_shape(found) {
+            let row = s.set_id_info(v, s.id_info(v))
+            a.unasked.push(Unasked { v: row, dmd: found, strict_dicts: env.strict_dicts })
+            let fvs = s.maps.delete(ty.env.fvs, s.unique(v))
+            // Nobody takes this argument's demand, whatever it is.
+            ty = a.mult_ty(mut s, n, DmdTy { env: DmdEnv { fvs, div: ty.env.div }, args: a.d.cons(TOP_D, ty.args) })
+            new = s.add_expr(.Lam { v: row, body: new })
             continue
         }
         // `annotateLamIdBndr`
@@ -734,9 +761,28 @@ priv fn DmdAnal.unbox_to(mut a: DmdAnal, mut s: Store, more: u32, ty: Ty, sub: S
 
 /// `dmdFix`
 priv fn DmdAnal.fix(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, sub: SubD, from: [Pair]) -> DownBind {
+    a.rounds += 1
+    let out = a.go_round(mut s, top, env, sub, from)
+    a.rounds -= 1
+    if a.rounds == 0 {
+        let left = std.mem.take(mut a.unasked)
+        for x in left {
+            let ty = s.var_type(x.v)
+            let dmd = a.trim(mut s, x.dmd, ty, RecTc { bound: 2 })
+            if x.strict_dicts { dmd = a.strictify_dict(mut s, ty, dmd) }
+            let place = a.place_of(mut s, dmd)
+            s.id_infos[s.vars[x.v.id.to_u64()].info.to_u64()].demand = place
+        }
+    }
+    move out
+}
+
+priv fn DmdAnal.go_round(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, sub: SubD, from: [Pair]) -> DownBind {
+    let mark = a.unasked.len()
     let pairs = from.to_vec()
     if env.virgin { for i in 0..pairs.len() { pairs[i].v = a.set_sig(mut s, pairs[i].v, DmdTy { env: DmdEnv { div: DIVERGES } }) } }
     for n in 1..11u32 {
+        a.unasked.truncate(mark)
         let (weak, new) = a.step(mut s, top, env, n == 1, sub, pairs)
         let same = true
         for i in 0..new.len() {
@@ -749,6 +795,7 @@ priv fn DmdAnal.fix(mut a: DmdAnal, mut s: Store, top: bool, env: AnalEnv, sub: 
     // `abort`: nothing is said about the functions, and all that they use is used in every way.
     let plain = from.to_vec()
     for i in 0..plain.len() { plain[i].v = a.set_sig(mut s, plain[i].v, DmdTy {}) }
+    a.unasked.truncate(mark)
     let (weak, last) = a.step(mut s, top, env, true, sub, plain)
     for i in 0..last.len() {
         let keys: Vec<u64> = []

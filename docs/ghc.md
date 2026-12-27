@@ -1,9 +1,9 @@
 # ghc: GHC's command line on our compiler
 
-`src/ghc` takes the command line of GHC 9.8.4 and writes the files that GHC would write with `-O0`: objects, interface files, rules for
+`src/ghc` takes the command line of GHC 9.8.4 and writes the files that GHC would write: objects, interface files, rules for
 `make`, programs. **GHC 9.8.4 itself, built with it, comes out byte for byte as GHC builds it:** the compiler with its 142 MB, all 3,783 objects,
-6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 36 of the 3,416 modules,
-nearly all because they ask for `-O2` or `-fcmm-sink`. [Building GHC with it](#building-ghc-with-it) has the command and the details.
+6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. In that build a real GHC compiled 36 of the
+3,416 modules, those that ask for `-O2`, `-fcmm-sink` or `-fspec-constr`. Our compiler can do these since. [Building GHC with it](#building-ghc-with-it) has the command and the details.
 
 Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`:
 
@@ -47,8 +47,7 @@ the user's own.
 
 **Not there yet:**
 
-- Modules with `-O`, on the line or in a pragma, and the few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does
-  the others itself.
+- The few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile only the modules with these and does the others itself.
 - Splices that print something, that ask for something rare ([exact.md](exact.md#how-splices-run)), or that run with libraries or object files from the command line, with byte code
   (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
@@ -105,8 +104,8 @@ at once, that order can be another one than with `ghc --make`, as it can with `g
 | Whole packages with `--make`: anew, once more, and with a remark added to one module | `python3 -I tests/ghc/make.py PLACE ORDER.json.. [-- OPTION..]` |
 
 `packages.py` compared 2,164 modules, those of 145 Hackage packages and GHC's own `ghc` package, with `-haddock`: 2,149 are GHC's in every byte, none differs,
-and the others go to GHC, nearly all because they ask for `-O` ([haddock.md](haddock.md)). With `--twice` it compiles each module again beside its old interface.
-Of `ghc-prim`, `ghc-bignum` and `base`, 318 of 320 modules are GHC's in every byte. The other two ask for `-O2`.
+and the others went to GHC, nearly all because they ask for `-O`, which our compiler couldn't do yet then ([haddock.md](haddock.md)). With `--twice` it compiles each module again beside its old interface.
+All 320 modules of `ghc-prim`, `ghc-bignum` and `base` are GHC's in every byte, also the two that ask for `-O2`.
 
 `make.py` with aeson, megaparsec and hspec-core, one package after the other: anew 1.5 s instead of GHC's 19.2 s, with nothing changed 0.42 s instead of 2.8 s, and with
 one module changed 0.44 s instead of 3.0 s.
@@ -139,17 +138,11 @@ linking and running a program for each. The scripts find out and write the same 
 | `unix` | 181, now 33 | 26 s, now 6.0 s |
 | GHC's own | | 38 to 44 s, now 26 s |
 
-**Nothing is optimized.** The flavour is `quickest`, which GHC's developers use to try a change, and in the first stage `-O0` takes the place of `-O`, because
-our compiler doesn't optimize.
+**Only modules that ask for it in their source are optimized.** The flavour is `quickest`, which GHC's developers use to try a change, and in the first stage `-O0` takes the
+place of `-O`.
 
 **In the second stage, too, our `ghc` does the work.** Hadrian first builds a GHC with the one that is there, and with this GHC then the libraries and the compiler
 again. The script puts our `ghc` in the place of the GHC that was made, which stays beside it as `ghc.real` and gets what ours can't do.
-
-| What a real GHC still compiles | In both stages |
-|---|---|
-| modules that ask for `-O2` in a pragma, such as `GHC.Utils.Binary` | 24 |
-| modules that ask for `-fcmm-sink`, such as `GHC.Parser` | 10 |
-| modules that ask for `-fspec-constr` (`Distribution.Compat.CharParsing`) | 2 |
 
 **What we compared.** The first stage with one that the installed GHC 9.8.4 built alone, and the second with one that the installed GHC, with the settings of the GHC that
 had been made, built from the same first stage. All files are the same but these:

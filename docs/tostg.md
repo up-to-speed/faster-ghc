@@ -99,9 +99,8 @@ From GHC's tidied program on:
 
 - The other 51 objects differ only in numbers of local labels. The shared objects that `-dynamic-too` makes of the corpus are all right.
 - Of the bindings, 757 are in 6 modules that switch `-O2` on themselves, and 2 have numbers that a late read shifts.
-- Objects with a C part and those of modules with `-O` aren't counted.
+- Objects with a C part and those of modules with `-O` aren't counted. Whole packages with `-O1` and `-O2` are compared by their finished files ([simpl.md](simpl.md)).
 
 ## Missing
 
 - Ticks of `-g`, `-prof` and `-fhpc`.
-- `-fcatch-nonexhaustive-cases`.

@@ -36,6 +36,7 @@ Only with `-O` or `-O2`:
 | `cse` | `CSE` | computes the same thing once |
 | `liberate_case` | `LiberateCase` | unrolls a recursive function once if it looks at a variable from outside |
 | `spec_constr` | `SpecConstr` | copies recursive functions for arguments whose constructor is known |
+| `static_args` | `StaticArgs` | makes a recursive function a loop without the arguments that never change; only with `-fstatic-argument-transformation` |
 | `free_sets` | | the free variables of each part of an expression, for `float_in` and `exitify` |
 
 What other passes need as well is in `src/exact/core` ([core.md](core.md)): `Core.{FVs,Subst,Utils,Make,Unfold,Opt.Arity,Unify}` and so on.
@@ -61,15 +62,16 @@ have arity 0 here and no unfoldings, apart from constructors, class methods, pri
 
 ## What runs at `-O` and `-O2`
 
-`CoreFlags.core_to_do()` lists the passes, and `s.core_pass(mut guts, pass)` runs one. Those of `-O2` alone are marked:
+`CoreFlags.core_to_do()` lists the passes, and `s.core_pass(mut guts, pass)` runs one. Those of `-O2` alone are marked. A module can also ask
+for single passes, or for those that no level has (`-fstatic-argument-transformation`, `-flate-specialise`, `-flate-dmd-anal`):
 
 1. simplifier (`simpl_gently`), Specialise, FloatOut, simplifier in the phases 2, 1 and 0, FloatIn, CallArity, simplifier
 2. demand analysis, CPR analysis, worker/wrapper, simplifier
 3. Exitify, FloatOut (now calls with more arguments than the function's arity, too), CSE, FloatIn, simplifier
 4. LiberateCase\*, simplifier\*, SpecConstr\*, simplifier\*, CSE\*, simplifier\*, demand analysis
 
-**All 14 modules in GHC's own packages that ask for `-O` or one of its passes come out as GHC's in every byte**, interface and object. fhc still gives such modules to GHC until whole packages
-are compared, too. The tools `out/compile` and `out/whole` compile them with `--unfinished`.
+**Interface and object come out as GHC's in every byte**: those of all 14 modules in GHC's own packages that ask for `-O` or one of its passes, and those of whole packages (see "Tests").
+A module with an option that isn't ported goes to GHC as a whole (`Flags.lacks`), and so does one that SpecConstr would treat by its annotations.
 
 **With `-O` the simplifier sees what interface files say about functions**: unfoldings, rules, arities, strictness (`s.hi.pragmas`). Each is read when something first
 looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: every pass that goes through a stable one must use it.
@@ -89,6 +91,12 @@ looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: eve
 - **Family instances matter**: `improveSeq` replaces the binder of a `seq` on a data family by one of the representation type.
 - **GHC never evaluates some endless substitutions.** `niFixSubst` may go in a circle where nothing asks for its result. Ours counts steps and gives up.
 - **`{-# SCC f #-}` on a function leaves a tick in Core**, also without `-prof`.
+- **The alternatives of a `case` are analysed from the last to the first** (`foldr orUDs`, as GHC's optimizer has compiled it), so the constructors in the last one are the first to
+  be read from their interface files.
+- **A pass sees only the family instances of interface files that were open when it began**, and each round of the simplifier takes stock again (`Store.fix_instances`). The
+  type checker and the desugarer ask anew each time.
+- **How many arguments all callers give a function (`CallArity`) counts for one round of the simplifier.** After it nobody knows that any more, so the next round may give the function
+  its old arity back.
 - **With `--make`, a module that switches on `-O` changes those that import it**, even at `-O0`: they see its unfoldings, strictness and rules, which its interface
   file hides. With `-c` they don't.
 - **The simplifier gives up** ("Simplifier ticks exhausted") after a number of steps that depends on the program's size (`-fsimpl-tick-factor`); so does ours, at the same step.
@@ -105,7 +113,10 @@ the simple optimiser and substitutions take none of their own. But they are ofte
 | the variables that a pattern has for unpacked fields | the occurrence analyser comes to it (`look_at_late`) |
 | the variables of the arm that `refineDefaultAlt` makes of a default | the simplifier uses the arm. They come one by one, and each type is looked at before the next number is taken (`LatePat`) |
 | types and declarations in interface files ([hi.md](hi.md)) | something looks at them: `tryEtaReduce` at the type of a body only once an argument fits, `rebuildCall` at a function's result type only after the last argument it knows about |
+| what `makeTrivial` finds out about the variables that it makes | all arguments have theirs (`finish_named`) |
+| the values of bindings at the top level, for SpecConstr | a later binding looks at its environment. Nobody asks for the last ones (`values_so_far`) |
 | the numbers of local functions that move to the top level | something looks at them, or at the levels of an expression inside their scope (`look_at_levels`) |
+| comparing the demand on a dictionary that a `\` takes with its type, if nobody calls the `\` where it stands | the whole pass is over. The rounds of the demand analysis before the last one read nothing for it (`DmdAnal.unasked`) |
 
 The simple optimiser itself is lazy in GHC. `coreBindsSize` is the first to look at all of its result, from the first binding to the last, before the first round of the simplifier.
 
@@ -124,6 +135,19 @@ All compare the whole program after each pass, with types, all that is known abo
 
 `--ours` and `--theirs` print a program. `tests/simpl/Corners.hs` has the forms that real packages hardly use.
 
+Whole packages from Hackage with `-O1` and `-O2`, compiled from source, both files of each module compared with those of `ghc -c`:
+
+| | `-O1` | `-O2` |
+|---|---|---|
+| Packages | 74 | 131 |
+| Packages in which all files are GHC's in every byte | 73 | 129 |
+| Interfaces that are GHC's | 462 of 462 | 1,219 of 1,219 |
+| Objects that are GHC's | 462 of 462 | 1,217 of 1,217 |
+| Modules that aren't ported | 1 | 2 |
+
+containers, text, vector, aeson and lens are among them, with both levels. The modules that aren't ported ask for `-ddump-simpl` or have splices, which the tool for this comparison doesn't
+run.
+
 With `-O0`:
 
 | Programs | Modules the same after each pass |
@@ -139,8 +163,7 @@ With `-O2`, single programs from the folders of GHC's test suite for these passe
 
 | Programs that GHC compiles alone | 558 |
 |---|---|
-| both files are GHC's in every byte | 543 |
-| other numbers in the names of local labels | 1 |
+| both files are GHC's in every byte | 544 |
 | not compiled: options such as `-g` and `-ddump-simpl`, and splices, which the tool for this comparison doesn't run | 14 |
 
 **The passes of `-O2`, one after another, make GHC's program of all 14 modules** in GHC's own packages that ask for `-O` or one of its passes. Unique numbers aren't compared there,
@@ -188,5 +211,5 @@ and before two sides are compared, a look at their type constructors tells most 
 
 ## Missing
 
-- `-fspecialise-aggressively`, `-fpolymorphic-specialisation`, and `SpecConstr`'s annotations (`ForceSpecConstr`).
+- `SpecConstr`'s annotations (`ForceSpecConstr`, `NoSpecConstr`). A module that has one, or imports one, goes to GHC.
 - Ticks of `-g`, `-prof` and `-fhpc`: only those of `SCC` are there.

@@ -83,7 +83,7 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 ### Programs aren't optimized
 
 - **fhc ignores `-O` settings in `.cabal` and project files**, because optimizing takes most of a build's time. Pass `-O1` if you want it. Results for `-O0` and `-O1` are
-  kept side by side.
+  kept side by side. A module of your project whose source asks for it (`{-# OPTIONS_GHC -O2 #-}`) is optimized in any case.
 - **Packages that aren't built yet aren't optimized either**, for example those of a new commit in `cabal.project`.
   Even a package that asks for `-O2`, in its `.cabal` file or in a source file, doesn't get it. fhc keeps what it builds in
   `~/.cache/fhc/store`. It uses the optimized packages in cabal's store too, but never writes there. If your
@@ -145,14 +145,14 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 
 ## Which compiler compiles your project
 
-**fhc's own compiler compiles nearly everything, and nobody can tell its files from GHC's.** It is a port of GHC 9.8.4 without optimization: the same object and
+**fhc's own compiler compiles nearly everything, and nobody can tell its files from GHC's.** It is a port of GHC 9.8.4, `-O` and `-O2` included: the same object and
 interface files, the same warnings, and the same words for nearly all errors. What it can't do, GHC does:
 
-- **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
+- **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -fregs-graph.` Those are modules with such rare options, splices that do something rare,
   such as adding declarations at the top of the module (`addTopDecls`), or one of the few warnings that fhc can't word.
 - **Modules with errors that fhc has no words for**, such as a declaration that doesn't fit the `hs-boot` file. GHC then decides whether the error is real, and you read its message.
   fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
-- **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for optimization, profiling, a preprocessor (`-F`) or a plugin, or if GHC
+- **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for profiling, a preprocessor (`-F`) or a plugin, or if GHC
   has to compile a module whose splices run code of another library of the project. fhc says so: `GHC compiles this project: …`
 
 The compiler's processes, one for each processor, share one limit on memory. A module that needs too much beside others is compiled alone, and the next build

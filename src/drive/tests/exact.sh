@@ -41,8 +41,9 @@ compare() {
 
 "$fhc" build all >"$tmp/first" 2>&1; code=$?
 check "a first build works" 0 "Linking" bash -c "cat '$tmp/first'; exit $code"
-check "GHC compiles the module that asks for -O" 0 "^GHC compiles ropes/src/Ropes/Fast.hs: it asks for -O\.$" cat "$tmp/first"
+check "GHC compiles the module that asks for what only GHC has" 0 "^GHC compiles ropes/src/Ropes/Fast.hs: it asks for -fregs-graph\.$" cat "$tmp/first"
 check "and no others, although one has splices" 0 "^1$" grep -c "^GHC compiles" "$tmp/first"
+check "a module that asks for -O2 gets it" 0 "Quick_zdwmean" nm $out/ropes-0.3-inplace/Ropes/Quick.dyn_o
 check "C code of foreign declarations gets its header" 0 "ropes_pull" grep -r --include=Calls_stub.h ropes_pull dist-newstyle/fhc
 check "no server is needed" 1 "" test -e dist-newstyle/fhc/server
 check "the program runs" 0 "^\[4,3,1\]$" "$fhc" run climb
@@ -265,7 +266,7 @@ sed -i '' 's/; import Climb.Count ()//' climb/src/Climb.hs; sed -i '' 's/ Ropes.
 sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
 check "changed code reaches the splices of other packages" 0 "Compiling Climb" "$fhc" build all
 check "which get the new value" 0 "" one_total
-sed -i '' 's/^module Climb/{-# OPTIONS_GHC -O #-}\nmodule Climb/' climb/src/Climb.hs
+sed -i '' 's/^module Climb/{-# OPTIONS_GHC -fregs-graph #-}\nmodule Climb/' climb/src/Climb.hs
 check "GHC compiles such a module alone if it has to" 0 "^GHC compiles climb/src/Climb.hs: " "$fhc" build all
 check "and gets the value too" 0 "" one_total
 sed -i '' 's/^total = /total = 1 + /' ropes/src/Ropes.hs
@@ -277,8 +278,8 @@ check "which get the new value" 0 "" one_total
 printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Ropes.Short where\nimport Language.Haskell.TH.Syntax (lift)\nimport Ropes.Long (long7)\nshort :: Int\nshort = $(lift (long7 8))\n' >ropes/src/Ropes/Short.hs
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Short ()/' ropes/src/Ropes.hs
 check "a splice waits for code that is still being made" 0 "Ropes.Short: .* and for code [0-9]{4,} us$" "$fhc" build all -v2
-sed -i '' '1s/^/{-# OPTIONS_GHC -O #-}/' ropes/src/Ropes/Short.hs; printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Long.hs
-check "and so does GHC" 0 "^GHC compiles ropes/src/Ropes/Short.hs: it asks for -O" "$fhc" build all
+sed -i '' '1s/^/{-# OPTIONS_GHC -fregs-graph #-}/' ropes/src/Ropes/Short.hs; printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Long.hs
+check "and so does GHC" 0 "^GHC compiles ropes/src/Ropes/Short.hs: it asks for -fregs-graph" "$fhc" build all
 printf 'most :: Int\nmost = 2\n' >>ropes/src/Ropes/Long.hs
 check "also when it gets the module at once" 0 "Compiling Ropes.Short" "$fhc" build all
 # Neither fhc's code generator nor GHC's can do this. By then others wait for the module's code, because its interface was there.
@@ -289,7 +290,7 @@ import GHC.Exts
 long7 :: Int -> Int
 long7 (I# n) = case unpackFloatX4# (broadcastFloatX4# (int2Float# n)) of (# a, _, _, _ #) -> I# (float2Int# a)
 END
-sed -i '' '1s/^{-# OPTIONS_GHC -O #-}//' ropes/src/Ropes/Short.hs
+sed -i '' '1s/^{-# OPTIONS_GHC -fregs-graph #-}//' ropes/src/Ropes/Short.hs
 for lanes in 1 8; do
     "$fhc" build all -v2 -j$lanes >"$tmp/out" 2>&1; code=$?
     check "a module waits in vain for code that can't be made (-j$lanes)" 0 "Compiling Ropes.Short" cat "$tmp/out"

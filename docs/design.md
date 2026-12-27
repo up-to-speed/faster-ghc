@@ -1,6 +1,6 @@
 # Design
 
-fhc builds Haskell projects in one program: it plans like cabal, compiles like GHC 9.8.4 without optimization, and links. It
+fhc builds Haskell projects in one program: it plans like cabal, compiles like GHC 9.8.4, and links. It
 uses what GHC and cabal have built already: the packages in cabal's store, GHC's runtime system and its C libraries.
 
 ## Why it is faster
@@ -27,12 +27,12 @@ be as fast as GHC gets (no optimization, dynamic objects only, parallel modules)
 ## How the driver uses the compilers
 
 **fhc has two compilers, and the exact one compiles unless you ask for the other.** The exact one
-(`fhc --exact-compiler`, `src/drive/exact_worker.blood`) makes the files that `ghc -O0` makes ([exact.md](exact.md)), so
+(`fhc --exact-compiler`, `src/drive/exact_worker.blood`) makes the same files as GHC ([exact.md](exact.md)), so
 GHC only has to compile the modules that this one can't. The fast one (`fhc --compiler`,
 `src/drive/own_worker.blood`) is for `FHC_COMPILER=own`. It compiles all modules or none: a function that GHC compiled and the same function
 compiled by it can take different numbers of arguments, so their object files don't mix. It is three times as fast, but on a project of 70 modules that is half a
-second, and agents need the warnings that it doesn't print. If neither works, for example because the project asks for
-optimization, GHC compiles everything.
+second, and agents need the warnings that it doesn't print. If neither works, for example because the project has a
+plugin, GHC compiles everything.
 
 **One queue serves both** (`src/drive/own.blood`). Each processor gets a process that compiles modules. The driver sends it one
 line of JSON for each module and reads one back. If the process crashes, only that module's work is lost.
@@ -150,7 +150,7 @@ built here again. If a package can't be built at all, that also gives the user c
 |---|---|---|
 | Driver | `src/drive` | `cabal.project` → components, module graph, programs |
 | Packages | `src/packages` | builds the packages that no store has, for fhc's store |
-| Exact compiler | `src/exact` | a module → the interface and the object file of `ghc -O0`; [exact.md](exact.md) has its stages |
+| Exact compiler | `src/exact` | a module → GHC's interface and object file; [exact.md](exact.md) has its stages |
 | Fast compiler | `src/compile` and others, see below | a module → an object file and an interface of its own kind |
 | Linker | `src/link` | object files and shared libraries → program, with only those object files of the project's libraries that it needs. What it doesn't know it leaves to Apple's `ld` |
 | Tools | `src/cabal`, `src/alex`, `src/happy`, `src/hsc2hs`, `src/ghc_pkg`, `src/shake`, and `src/ghc` for GHC's own command line | ports of the originals, each with a page here |

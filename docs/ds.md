@@ -44,6 +44,8 @@ numbers at that point. `run_match_result` and `ds_wrap` walk our trees at the sa
 - **An `INLINE` function is eta-expanded at the first look, and so is its unfolding made** (`makeCorePair` is lazy in both). The occurrence analyser looks, first at
   the right side and then at the unfolding. Whoever goes through a binding of the desugarer's before that takes `Store.right_side(pair)`, not `pair.rhs`:
   `expand_later` has noted there that lambdas are missing. Such an unfolding is a `LaterUnfolding.Written`.
+- **The function of a `SPECIALISE` pragma is the exported one,** with its pragma and its unfolding: for an instance, the dictionary function with its operations (`ds_specs`). The unfolding
+  of the specialised function is only made when something looks at it, and for an imported function the right side, too (`LaterUnfolding.Specialised`).
 - **Variables for the parts of unpacked fields get their numbers later too**: when the occurrence analyser comes to the alternative that has them (`LateVars`).
 
 Not ported: coverage and profiling, and the text of an `SCC` pragma, a local pattern synonym or a quoted declaration inside a view

@@ -60,9 +60,11 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 | the type of each method, defaults of associated types | the same |
 | each superclass | that superclass: `s.imm_super_class(c, tys, i)`, `s.next_super_class` |
 | the type of an instance's dictionary function | the instance, when a lookup considers it |
+| the operations of a dictionary function's unfolding, all in one go | one of them (`s.dfun_ops`). Each goes through the occurrence analyser by itself (`s.dfun_op`). The rule of a class's method only asks whether the argument is an instance, so nothing is read if a program's rule for the method wins (`s.con_arg`) |
 | a whole pattern synonym | anything about it, even its name |
 | the variables of a pattern in an unfolding, and with them the arguments of its constructor (`HiPattern`) | the pattern, or any local variable in its arm: then those of the patterns around it come first. Existential ones come as soon as something in the arm looks up a type variable |
-| the type of the variable of a `case` or a lambda in an unfolding, and what a synonym at its head means | the same: GHC asks whether the variable is a coercion (`s.look_at_local`) |
+| the type of the variable of a `case` or a lambda in an unfolding, and what a synonym at its head means | the same: GHC asks whether the variable is a coercion (`s.look_at_local`). For a `case` an alternative with a constructor asks, too, before the constructor is read (`tcIfaceAlt`) |
+| the types of a tuple's parts in an unfolding | each by itself, usually the occurrence analyser (`s.expr_type_later`) |
 | the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't |
 | whether the arrow in a coercion between functions is `->` or `=>` (`FunFlag.Later`) | the finished coercion, in the simplifier: `s.look_at_co` (`seqCo`) |
 

@@ -1,6 +1,6 @@
 # The exact compiler
 
-`src/exact` compiles a module to the same bytes as `ghc -O0` (GHC 9.8.4, arm64 macOS): the same `.o`, the same `.hi`.
+`src/exact` compiles a module to the same bytes as GHC 9.8.4 does on arm64 macOS: the same `.o`, the same `.hi`, with `-O0`, `-O` and `-O2`.
 It is a port of GHC's own pipeline, one stage at a time. Every stage takes and returns plain data, and for every boundary
 there is a program that asks GHC for the real data, so each stage is written and tested on its own.
 
@@ -37,11 +37,11 @@ Where the stages stand:
 | Assembler | done: 1,326 of 1,326 objects are clang's ([asm.md](asm.md)) |
 | Native code | done: 2,578 of 2,578 objects are GHC's when it starts from GHC's raw Cmm ([ncg.md](ncg.md)) |
 | Cmm passes | done: 888,768 of 888,768 groups at `-O0` and 1,853 of 1,853 at `-O2` are GHC's, with all their unique numbers ([cmm.md](cmm.md)) |
-| Core to STG | done for `-O0`, CorePrep included: 425,948 of 425,951 bindings after CorePrep and 433,256 of 434,015 of the final STG are GHC's, uniques included, in GHC's own packages (`ghc` too) and Hackage; 757 of the others are in modules that switch `-O` on themselves. The passes that `-O` adds are there, too ([tostg.md](tostg.md)) |
+| Core to STG | done, CorePrep included: at `-O0` 425,948 of 425,951 bindings after CorePrep and 433,256 of 434,015 of the final STG are GHC's, uniques included, in GHC's own packages (`ghc` too) and Hackage; 757 of the others are in modules that switch `-O` on themselves, which this comparison leaves out ([tostg.md](tostg.md)) |
 | STG to Cmm | done: 655,518 of 655,518 groups of GHC's own packages at `-O0` and 1,839 of 1,839 at `-O2` are GHC's, with all their unique numbers. From GHC's STG on to the object file, 3,498 of 3,498 objects are GHC's ([stgcmm.md](stgcmm.md)) |
 | The whole back end | `fhc.exact.backend.compile`, from the tidied program to the object file: 3,030 of 3,081 object files are GHC's; the other 51 differ only in numbers of local labels ([tostg.md](tostg.md), "Numbers"). `Data.Map.Internal` takes 23 ms; GHC takes 190 ms for the same stages without the assembler |
 | Desugarer | done: 3,132 of 3,146 modules of Hackage and GHC's own packages are GHC's (names without unique numbers), none differs ([ds.md](ds.md)) |
-| Core passes | done for `-O0`: after each of the three passes, 3,126 of 3,146 modules of GHC's own packages and Hackage are GHC's, uniques included; the others switch `-O` on themselves, but for one that imports such a module. All 25 passes of `-O2` make GHC's program of the 14 modules in GHC's own packages that ask for `-O`, unique numbers aside ([simpl.md](simpl.md)) |
+| Core passes | done: at `-O0`, after each of the three passes, 3,126 of 3,146 modules of GHC's own packages and Hackage are GHC's, uniques included; the others switch `-O` on themselves, but for one that imports such a module. The 25 passes of `-O2` are compared by the finished files ([simpl.md](simpl.md)) |
 | Types and coercions | done: GHC's functions on them, which all stages before STG use ([core.md](core.md)) |
 | Deriving | done: on 627 of 627 groups of declarations of Hackage and GHC's own packages the instances, their code and all unique numbers are GHC's ([deriving.md](deriving.md)) |
 | State of the front end | done: `Tc`, constraints, evidence, origins, for the renamer, the type checker and the desugarer ([typecheck.md](typecheck.md)) |
@@ -54,7 +54,7 @@ Where the stages stand:
 | Splices and annotations | done but for a few functions (see "How splices run"). Of the 564 modules of GHC's test suite that have some, 385 come out as GHC's in every byte, and 1 more but for numbers in local labels; 131 are refused in GHC's words; 47 go to GHC, 21 of which it refuses and 21 of which ask for options such as `-ddump-splices`. Of Cubix's 254 modules all objects are GHC's in every byte |
 | Documentation comments (`-haddock`) | done but for `putDoc` and `getDoc` in splices: 2,149 of 2,164 modules of Hackage and GHC's own package are GHC's, none differs ([haddock.md](haddock.md)) |
 | Files for editors (`-fwrite-ide-info`) | done but for typed quotations: of 204 modules of eleven Hackage packages, 199 are GHC's, 1 differs and 4 go to GHC ([hie.md](hie.md)) |
-| Whole modules, from the source to both files | of 1,348 Hackage modules, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 aren't ported: 4 ask for `-O` themselves, 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,066 interfaces and 1,042 objects are GHC's; 6 modules ask for `-O2` or `-fspec-constr` and aren't ported. Of `ghc` itself, all 804 interfaces and 744 objects are GHC's; 8 modules ask for `-O2`. Of Cubix at its commit c3bb5b14, with tests and benchmarks, all 254 objects are GHC's, and 205 interfaces. The 49 others list object files of the project's own packages among the files that a splice depends on, where GHC lists the shared libraries that it links to run the splice; fhc doesn't make those |
+| Whole modules, from the source to both files | of 1,348 Hackage modules at `-O0`, 1,338 have GHC's interface and 1,336 GHC's object in every byte. 7 weren't ported when that was measured: 4 ask for `-O` themselves, which works by now, and 3 for something rarer. The last 3 import one of these. Of the 34 packages that come with GHC, without `ghc` itself, all 1,072 interfaces and 1,048 objects are GHC's, and of `ghc` itself all 812 interfaces and 752 objects. 14 of these modules ask for `-O2` or `-fspec-constr`. Of 131 Hackage packages with `-O2`, all 1,219 interfaces and 1,216 of 1,217 objects are GHC's ([simpl.md](simpl.md)). Of Cubix at its commit c3bb5b14, with tests and benchmarks, all 254 objects are GHC's, and 205 interfaces. The 49 others list object files of the project's own packages among the files that a splice depends on, where GHC lists the shared libraries that it links to run the splice; fhc doesn't make those |
 
 `-O0` still runs several passes over Core: the simple optimiser after desugaring, one run of the simplifier with
 occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfaces, except the compulsory ones.
@@ -68,7 +68,6 @@ occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfac
   one-shot `ghc -O0 -c`, which is how GHC's own build compiles.
 - **The order of a static reference table is the order of its names' numbers**, and imported names get theirs when their interface file is opened. So step 1 needs
   files opened in GHC's order, which needs GHC's laziness ([hi.md](hi.md)). With `--make` the tables also depend on the modules compiled before in the same process.
-- GHC compiles modules that switch on `-O` themselves (14 in its own packages, 5 in the corpus). The 14 already come out in every byte, but whole packages with `-O` aren't compared yet ([simpl.md](simpl.md)).
 - For step 3 a port must take unique numbers from the supply exactly where GHC does, including laziness: `fhc.exact.Uniques`
   behaves like GHC's `UniqSupply`, whose nodes get a number when first looked at. Keep the calls in place even where it seems pointless.
   Where GHC takes a unique without looking at it, call `take_later`; the stage that first looks at it calls `look`.
@@ -93,7 +92,8 @@ image of what GHC knows without reading a file (`helper/builtin-9.8.4.txt`, whic
 takes the interface files of the project's own modules as they are made. `src/drive/exact_worker.blood` is the process around it.
 
 **The process answers twice**: when the interface file is there, so that others can go on with it, and when the object file is. The code generator can still refuse a
-module after the first answer. GHC then compiles it, and if its interface were another one, the build would start again without the exact compiler.
+module after the first answer. GHC then compiles it, and if its interface were another one, the build would start again without the exact compiler. With `-O` both answers
+come at the end, because the interface then says what the code generator has found out about each function.
 
 **A module may not depend on those compiled before it in the same process.** Strings, names and the places of declarations stay in the store; unique numbers,
 declarations and which files are open start anew (`src/exact/hi/reuse.blood`). `compilespeed --one-store --digest FILE` compares: its checksums must be
@@ -143,7 +143,8 @@ What can differ from GHC's files: the order in which interface files are opened 
 
 A case is a folder of Haskell files, with `options` for flags of GHC. `boot` has modules that import each other through `hs-boot` files, `quotes` has quotations of
 every kind of syntax, `lines` has files that generators leave, `cheap` has options that change something even without optimization, `annotations` has annotations that
-are strings, `stubs` has foreign declarations that need C code, and `static` has static pointers. GHC compiles each module in a process of its own, because with
+are strings, `stubs` has foreign declarations that need C code, `static` has static pointers, and `optimised` has modules that ask for `-O`, `-O2` or single passes, and
+one without that imports them. GHC compiles each module in a process of its own, because with
 `--make` the order of reference tables depends on the modules before.
 
 **Compare GHC's own packages with the warning flags of its real build, never with `-w`.** With `-w` GHC 9.8.4 refuses correct programs: it doesn't find the instances of

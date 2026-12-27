@@ -45,8 +45,9 @@ the order of some tables. So even GHC doesn't write the same object files twice,
 The numbers are the hard part. GHC takes one whenever it makes a name, and because it is lazy, it often does so long after the line of code that asks for it. To get the same
 object file, the port has to read each declaration of each interface file at the same moment as GHC.
 
-**Every module that doesn't ask for `-O` itself has GHC's files.** That was checked on GHC's own compiler (804 of 812 modules), on the 34 other packages that come with
-GHC (1,066 interfaces, 1,042 objects), and on 145 packages from Hackage (1,345 of 1,352 modules). GHC compiles the rest, most of which switch `-O` or `-O2` on. All 235
+**Every module that doesn't ask for something rare has GHC's files**, with `-O` and `-O2`, too. At `-O0` that was checked on GHC's own compiler (all 812 modules), on the 34
+other packages that come with GHC (1,072 interfaces, 1,048 objects), and on 145 packages from Hackage (1,345 of 1,352 modules, before our compiler could do `-O`, which most of the others
+ask for). With `-O2` it was checked on 131 packages from Hackage: all 1,219 interfaces and all 1,217 objects are GHC's. All 235
 modules of Cubix, tests and benchmarks included, have GHC's object file. [exact.md](exact.md) has the state of each stage.
 
 **A compiler that needn't write GHC's bytes is three times as fast again**: fhc has one, at 0.9 million lines a second on one core. We don't use it by default, because it prints no
@@ -83,7 +84,6 @@ What needed care:
 
 - **Projects on other GHC versions:** fhc's compilers read the files of GHC 9.8.4 only. For others it drives GHC, which builds our second project in 4 s instead
   of the 59 s that cabal and GHC take without optimization.
-- **Modules that switch optimization on for themselves**, 8 in GHC's own compiler. GHC compiles those.
 - **The last messages:** a few rare errors and warnings have no words in fhc yet ([messages.md](messages.md)). A module with one of these goes to GHC, which takes 0.2 to 1.4 s.
 - **The time that tests run.** Unoptimized code is as slow as GHC's own: Cubix's unit tests take 21 s. There the cure was in the tests, not in the compiler: 27 lines bring them to 2.5 s
   ([cubix.md](cubix.md)).

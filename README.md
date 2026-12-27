@@ -11,9 +11,9 @@
 | Function added to a module that no other one imports | 7.2 s | 0.2 s |
 | GHC 9.8.4 itself, 3,416 modules, with its own build system | not measured yet | 185 s |
 
-**Its compiler is a port of GHC 9.8.4 without optimization.** It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's.
+**Its compiler is a port of GHC 9.8.4**, `-O` and `-O2` included. It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's.
 GHC itself comes out of it [the same to the last byte](docs/ghc.md). GHC still
-compiles single modules that ask for `-O` or do something rare, and words a few rare errors. A second compiler is three times as fast but prints no warnings; `FHC_COMPILER=own` chooses it.
+compiles single modules that do something rare, and words a few rare errors. A second compiler is three times as fast but prints no warnings; `FHC_COMPILER=own` chooses it.
 
 **It needs a Mac with Apple silicon and GHC 9.8.4**, whose libraries and runtime system it uses. In projects with another GHC, fhc still does cabal's work and the linking, and that GHC compiles.
 

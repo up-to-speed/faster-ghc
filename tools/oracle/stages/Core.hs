@@ -57,7 +57,7 @@ import qualified GHC.Data.BooleanFormula as F
 import GHC.Data.FastString
 import GHC.Driver.DynFlags (DynFlags (..), gopt, xopt)
 import GHC.Driver.Flags (GeneralFlag (..))
-import GHC.LanguageExtensions (Extension (LinearTypes, RebindableSyntax, StaticPointers, Strict))
+import GHC.LanguageExtensions (Extension (LinearTypes, RebindableSyntax, StarIsType, StaticPointers, Strict))
 import GHC.Runtime.Heap.Layout (ArgDescr (..))
 import GHC.Stg.InferTags.TagSig (TagSig (..))
 import GHC.StgToCmm.Types (LambdaFormInfo (..), StandardFormInfo (..))
@@ -921,7 +921,8 @@ usual =
 others =
   [ Opt_EnableRewriteRules, Opt_CoreConstantFolding, Opt_CallArity, Opt_Exitification, Opt_Strictness, Opt_FullLaziness, Opt_Specialise, Opt_FloatIn, Opt_CSE
   , Opt_SpecConstr, Opt_LiberateCase, Opt_LateDmdAnal, Opt_LateSpecialise, Opt_StaticArgumentTransformation, Opt_CaseMerge, Opt_CaseFolding
-  , Opt_NumConstantFolding, Opt_ExcessPrecision, Opt_PedanticBottoms, Opt_DictsCheap, Opt_DictsStrict, Opt_WorkerWrapper, Opt_CprAnal, Opt_CrossModuleSpecialise ]
+  , Opt_NumConstantFolding, Opt_ExcessPrecision, Opt_PedanticBottoms, Opt_DictsCheap, Opt_DictsStrict, Opt_WorkerWrapper, Opt_CprAnal, Opt_CrossModuleSpecialise
+  , Opt_SpecialiseAggressively, Opt_PolymorphicSpecialisation ]
 
 -- | What the desugarer or the simplifier made, with the flags that differ from those of @-O0@, and GHC's unique counter when that is written.
 writeGuts :: FilePath -> String -> DynFlags -> FamInstEnv -> ModGuts -> IO ()
@@ -952,6 +953,7 @@ changedFlags e flags = do
   let changed = [ '-' : drop 4 (show f) | f <- usual, not (gopt f flags) ] ++ [ '+' : drop 4 (show f) | f <- others, gopt f flags ]
         ++ [ "+StaticPointers" | xopt StaticPointers flags ] ++ [ "+Strict" | xopt Strict flags ]
         ++ [ "+RebindableSyntax" | xopt RebindableSyntax flags ] ++ [ "+LinearTypes" | xopt LinearTypes flags ]
+        ++ [ "-StarIsType" | not (xopt StarIsType flags) ]
   w e "\nflags" >> each e (con (out e) . BB.string7) changed >> mapM_ (n_ e) [simplPhases flags, maxSimplIterations flags, simplTickFactor flags]
 
 -- | The program before a pass of the optimiser, and which pass that is. What other modules declare is only named: whoever reads this has their

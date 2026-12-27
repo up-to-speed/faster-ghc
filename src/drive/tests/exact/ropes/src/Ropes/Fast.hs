@@ -1,5 +1,5 @@
-{-# OPTIONS_GHC -O #-}
--- | Only GHC can optimize, no other compiler. The test adds a function to "Ropes.Table" that has the name of a word here.
+{-# OPTIONS_GHC -fregs-graph #-}
+-- | Only GHC has this register allocator, no other compiler. The test adds a function to "Ropes.Table" that has the name of a word here.
 module Ropes.Fast (sumTo) where
 
 import Ropes.Table ()

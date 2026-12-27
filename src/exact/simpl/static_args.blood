@@ -1,0 +1,187 @@
+/// Gives a recursive function a worker that doesn't take the arguments that never change:
+///
+///     until = \p f x -> case p x of { False -> until p f (f x); True -> x }
+///
+/// becomes
+///
+///     until = \p f x -> letrec sat_worker = \x -> let until = \p' f' x -> sat_worker x in case p x of { False -> until p f (f x); True -> x }
+///                       in sat_worker x
+///
+/// The simplifier then copies the inner `until` to where it is called, and nothing is left of it. Only a function that calls itself with at least two values unchanged gets
+/// a worker, and only if it isn't one of several that call each other.
+///
+/// Ported from GHC.Core.Opt.StaticArgs. No level of optimization has this pass; `-fstatic-argument-transformation` switches it on.
+namespace fhc.exact.core
+
+/// `doStaticArgs`
+pub fn Store.static_args_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
+    let z = StaticArgs { uniques: fhc.exact.Supply.none(), funs: [], depth: 0 }
+    let rest = s.uniques.supply('s')
+    let out: Vec<Bind> = []
+    for b in binds {
+        let (others, mine) = s.uniques.split_later(rest)
+        rest = others
+        z.uniques = mine
+        out.push(z.bind(mut s, b))
+    }
+    move out
+}
+
+priv struct StaticArgs {
+    uniques: fhc.exact.Supply
+    /// The recursive functions around, the innermost last (`interesting_ids`, `IdSATInfo`)
+    funs: Vec<StaticFun>
+    depth: u32
+}
+
+/// A function and what all its calls so far have in common.
+priv struct StaticFun { unique: u64, args: Vec<StaticArg> }
+
+/// `Staticness App`
+@derive(Copy)
+priv enum StaticArg {
+    /// `NotStatic`
+    Changes
+    Var { v: Var }
+    Type { ty: Ty }
+    Co { co: Co }
+}
+
+/// `IdAppInfo`: a function of `StaticArgs.funs`, by its place there plus 1, and the arguments that it is given. 0 stands for all other expressions.
+priv struct StaticCall { fun: u32 = 0, args: Vec<StaticArg> = [] }
+
+/// `satBind`
+priv fn StaticArgs.bind(mut z: StaticArgs, mut s: Store, b: Bind) -> Bind {
+    let pairs = s.pairs_of(b)
+    if !b.rec || pairs.len() != 1 {
+        for i in 0..pairs.len() { pairs[i].rhs = z.top(mut s, pairs[i].rhs) }
+        return if b.rec { s.rec(pairs) } else { s.non_rec(pairs[0].v, pairs[0].rhs) }
+    }
+    let fun = pairs[0].v
+    let (vars, body) = s.collect_binders(pairs[0].rhs)
+    // `bindersToSATInfo`
+    let args: Vec<StaticArg> = []
+    for v in vars { args.push(if s.is_id(v) { StaticArg.Var { v } } else { StaticArg.Type { ty: s.mk_ty_var_ty(v) } }) }
+    z.funs.push(StaticFun { unique: s.unique(fun), args: move args })
+    let new = z.top(mut s, body)
+    let known = z.funs.pop() catch { _ => return b }
+    // `should_transform`
+    let values = 0u32
+    for a in known.args { if a is .Var { .. } { values += 1 } }
+    if values > 1 { z.split(mut s, fun, vars, known.args, new) } else { s.rec([Pair { v: fun, rhs: s.mk_lams_of(vars, new) }]) }
+}
+
+/// `saTransform`
+priv fn StaticArgs.split(mut z: StaticArgs, mut s: Store, fun: Var, vars: [Var], args: [StaticArg], body: Expr) -> Bind {
+    let changing: Vec<Var> = []
+    // The parameters of the inner function. Those that never change get other names there, because the types of the others mention them.
+    let inner: Vec<Var> = []
+    for i in 0..vars.len() {
+        if i < args.len() && !(args[i] is .Changes) { inner.push(s.set_var_unique(vars[i], s.uniques.take(mut z.uniques))) } else {
+            changing.push(vars[i])
+            inner.push(vars[i])
+        }
+    }
+    let unique = s.uniques.take(mut z.uniques)
+    let like_worker = s.mk_lams_of(changing, body)
+    let worker = s.mk_sys_local("sat_worker", unique, s.wired.many_ty, s.expr_type_later(like_worker))
+    let call = s.mk_var_apps(s.mk_var(worker), s.add_vars(changing))
+    let shadow_rhs = s.mk_lams_of(inner, call)
+    // With the unique of the function it stands for all calls in the body. It is another variable, because the function may be exported.
+    let name = s.mk_system_name(s.unique(fun), .Var, s.occ_fs(s.var_name(fun)))
+    let shadow = s.mk_local_id(name, s.wired.many_ty, s.expr_type_later(shadow_rhs))
+    let new_body = s.mk_let(s.non_rec(shadow, shadow_rhs), body)
+    let rec_body = s.mk_lams_of(changing, new_body)
+    let whole = s.mk_let(s.rec([Pair { v: worker, rhs: rec_body }]), call)
+    s.non_rec(fun, s.mk_lams_of(vars, whole))
+}
+
+/// `satTopLevelExpr`: an expression that isn't given more arguments.
+priv fn StaticArgs.top(mut z: StaticArgs, mut s: Store, e: Expr) -> Expr {
+    let (new, call) = z.expr(mut s, e)
+    if call.fun != 0 { z.note(mut s, call) }
+    new
+}
+
+/// What an argument says about its parameter: a variable, a type or a coercion may be the same in all calls.
+priv fn Store.static_arg(s: Store, arg: Expr) -> StaticArg {
+    match s.expr(arg) {
+        .Var { v } => .Var { v }
+        .Type { ty } => .Type { ty }
+        .Coercion { co } => .Co { co }
+        _ => .Changes
+    }
+}
+
+/// `finalizeApp`, `mergeSATInfo`: what the function's calls have in common, now that there is one more.
+priv fn StaticArgs.note(mut z: StaticArgs, mut s: Store, call: StaticCall) {
+    let at = (call.fun - 1).to_u64()
+    let known = std.mem.take(mut z.funs[at].args)
+    if known.len() > call.args.len() { known.truncate(call.args.len()) }
+    for i in 0..known.len() { if !s.is_same_static_arg(known[i], call.args[i]) { known[i] = .Changes } }
+    z.funs[at].args = move known
+}
+
+priv fn Store.is_same_static_arg(mut s: Store, a: StaticArg, b: StaticArg) -> bool {
+    match a {
+        .Changes => true
+        .Var { v } => if b is .Var { v: w } { s.same_var(v, w) } else { false }
+        .Type { ty } => if b is .Type { ty: other } { s.eq_type(ty, other) } else { false }
+        .Co { co } => if b is .Co { co: other } { s.eq_coercion(co, other) } else { false }
+    }
+}
+
+/// `satExpr`
+priv fn StaticArgs.expr(mut z: StaticArgs, mut s: Store, e: Expr) -> (Expr, StaticCall) {
+    if z.depth == MOST_NESTED {
+        s.panic("an expression nested too deeply for -fstatic-argument-transformation")
+        return (e, StaticCall {})
+    }
+    z.depth += 1
+    let out = z.node(mut s, e)
+    z.depth -= 1
+    move out
+}
+
+priv fn StaticArgs.node(mut z: StaticArgs, mut s: Store, e: Expr) -> (Expr, StaticCall) {
+    match s.expr(e) {
+        .Lit { .. } | .Type { .. } | .Coercion { .. } | .Missing => (e, StaticCall {})
+        .Var { v } => {
+            let unique = s.unique(v)
+            let at = z.funs.len()
+            while at > 0 && z.funs[at - 1].unique != unique { at -= 1 }
+            (e, StaticCall { fun: at.to_u32() })
+        }
+        .App { fun, arg } => {
+            let (f, call) = z.expr(mut s, fun)
+            if call.fun != 0 { call.args.push(s.static_arg(arg)) }
+            let a = z.top(mut s, arg)
+            (s.add_expr(.App { fun: f, arg: a }), move call)
+        }
+        .Tick { tick, e: x } => {
+            let (new, call) = z.expr(mut s, x)
+            (s.add_expr(.Tick { tick, e: new }), move call)
+        }
+        .Cast { e: x, co } => {
+            let (new, call) = z.expr(mut s, x)
+            (s.add_expr(.Cast { e: new, co }), move call)
+        }
+        .Lam { v, body } => {
+            let new = z.top(mut s, body)
+            (s.add_expr(.Lam { v, body: new }), StaticCall {})
+        }
+        .Let { bind, body } => {
+            // GHC gives numbers to the body first.
+            let (new, call) = z.expr(mut s, body)
+            let b = z.bind(mut s, bind)
+            (s.add_expr(.Let { bind: b, body: new }), move call)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new = z.top(mut s, scrut)
+            let l = s.alts_of(alts)
+            for i in 0..l.len() { l[i].rhs = z.top(mut s, l[i].rhs) }
+            let new_alts = s.add_alts(l)
+            (s.add_expr(.Case { scrut: new, binder, ty, alts: new_alts }), StaticCall {})
+        }
+    }
+}
