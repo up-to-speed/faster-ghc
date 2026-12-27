@@ -1,8 +1,11 @@
 # ghc: GHC's command line on our compiler
 
 `src/ghc` takes the command line of GHC 9.8.4 and writes the files that GHC would write with `-O0`: objects, interface files, rules for
-`make`, programs. Build systems that call `ghc` for each module, as Hadrian and shake do, then run on our compiler without knowing it, and so does
-whoever types `ghc Main.hs`.
+`make`, programs. **GHC 9.8.4 itself, built with it, comes out byte for byte as GHC builds it:** the compiler with its 142 MB, all 3,783 objects,
+6,637 interface files and 124 archives of both stages. Only notes of the build system differ, by times and paths. A real GHC still compiles 38 of the 3,416 modules,
+nearly all because they ask for `-O2` or `-fcmm-sink`, and 26 `.cmm` files. [Building GHC with it](#building-ghc-with-it) has the command and the details.
+
+Build systems that call `ghc` for each module, as Hadrian and shake do, run on our compiler without knowing it, and so does whoever types `ghc Main.hs`.
 
     blood build fhc.ghc.main -o out/ghc
     out/ghc -c -this-unit-id main Lib.hs -o Lib.o
@@ -83,10 +86,44 @@ one module changed 0.44 s instead of 3.0 s.
 
 ## Building GHC with it
 
-`tests/ghc/hadrian` builds GHC 9.8.4 with Hadrian and this program in the place of the GHC that is there. The first stage, GHC's own package and all that it
-needs, takes 1 min 55 s instead of 3 min 39 s with six jobs at a time. Both ran at `-O0` and without `-haddock`.
+`tools/build-ghc.sh` builds GHC 9.8.4 with GHC's own build system, Hadrian, and the programs of this repository in the place of GHC, `ghc-pkg`, `hsc2hs` and cabal:
 
-| Script | What it does |
+    tools/get-blood.sh      # once: the Blood compiler
+    curl -LO https://downloads.haskell.org/ghc/9.8.4/ghc-9.8.4-src.tar.xz
+    tar xf ghc-9.8.4-src.tar.xz
+    tools/build-ghc.sh ghc-9.8.4 -j8
+    ghc-9.8.4/_build/stage1/bin/ghc --version
+
+It needs GHC 9.8.4 on PATH, as Hadrian does, 5 GB of disk, and once `cabal update`, because Hadrian uses packages from Hackage. The script builds our programs if they
+aren't there yet, runs GHC's `configure`, compiles Hadrian with `fhc` and then starts it. What stands behind the directory goes to Hadrian: `-j8`, a target such as
+`_build/stage0/bin/ghc`, or settings.
+
+**Both stages took 4 min 4 s** with six jobs at a time on an M4 Max, without `-haddock`. For 115 s of that time a single `configure` script runs, most of all that of
+`base`, and everything else waits for it.
+
+**Nothing is optimized.** The flavour is `quickest`, which GHC's developers use to try a change, and in the first stage `-O0` takes the place of `-O`, because
+our compiler doesn't optimize.
+
+**In the second stage, too, our `ghc` does the work.** Hadrian first builds a GHC with the one that is there, and with this GHC then the libraries and the compiler
+again. The script puts our `ghc` in the place of the GHC that was made, which stays beside it as `ghc.real` and gets what ours can't do.
+
+| What a real GHC still compiles | In both stages |
+|---|---|
+| modules that ask for `-O2` in a pragma, such as `GHC.Utils.Binary` | 24 |
+| modules that ask for `-fcmm-sink`, such as `GHC.Parser` | 10 |
+| modules that ask for `-fspec-constr` (`Distribution.Compat.CharParsing`) | 2 |
+| modules with foreign declarations about whose C code the C compiler has a warning (`System.Posix.Semaphore`) | 2 |
+| `.cmm` files, nearly all of the runtime system | 26 |
+
+**What we compared.** The first stage with one that the installed GHC 9.8.4 built alone, and the second with one that the installed GHC, with the settings of the GHC that
+had been made, built from the same first stage. All files are the same but these:
+
+- Notes of Hadrian and Cabal: `stamp-*`, `setup-config`, `config.log`, `package.cache` and `.shake.database`. They hold times, the load of the machine, paths of the
+  tools, and the order in which packages were registered.
+- `ghc`, `ghc-pkg` and `hsc2hs` of the first stage, which are our scripts there; the programs themselves are beside them.
+- The list of dependencies of `containers`, to which Hadrian adds four lines each time it runs. One of the two had run twice.
+
+| Script in `tests/ghc/hadrian` | What it does |
 |---|---|
 | `build.sh TREE HADRIAN PLACE ARGS..` | the build, with our tools or, for comparison, with the original's |
 | `compare.py THEIRS OURS` | compares two `_build` directories, all files byte for byte |

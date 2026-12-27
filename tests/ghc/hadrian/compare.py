@@ -5,9 +5,8 @@
 THEIRS and OURS are two `_build` folders made by build.sh from the same tree:
 one with the original's tools, one with ours. For each kind of file it says
 how many are the same byte for byte, and names the first N that aren't.
-Archives with the same members, and Shake's own notes, are looked at more
-closely: what a file holds beside its content (times, sizes of a folder's
-listing) isn't a difference of the tools.
+Notes of Hadrian and Cabal are counted apart: they hold times, the load of
+the machine, or the paths of the tools, so they differ in any case.
 """
 
 import hashlib
@@ -17,12 +16,13 @@ from collections import defaultdict
 
 
 def files_below(top):
+    """All files by name. Where the file system ignores case, the program that comes first decides how a folder is written, so names are compared without case."""
     found = {}
     for folder, folders, names in os.walk(top):
         folders.sort()
         for name in names:
             path = os.path.join(folder, name)
-            found[os.path.relpath(path, top)] = path
+            found[os.path.relpath(path, top).lower()] = path
     return found
 
 
@@ -33,8 +33,15 @@ def content(path):
         return file.read()
 
 
+def is_note(name):
+    base = os.path.basename(name)
+    return base.startswith("stamp-") or base in ("setup-config", "config.log", ".shake.database", "package.cache")
+
+
 def kind_of(name):
     base = os.path.basename(name)
+    if is_note(name):
+        return "(notes)"
     if "." not in base.lstrip("."):
         return "(no extension)"
     return "." + base.rsplit(".", 1)[1]
@@ -55,18 +62,19 @@ def main(words):
             same[kind] += 1
         else:
             other[kind].append(name)
+    notes = same.pop("(notes)", 0), len(other.pop("(notes)", []))
     for kind in sorted(set(same) | set(other)):
         print(f"{same[kind]:5d} of {same[kind] + len(other[kind]):5d} the same  {kind}")
         for name in other[kind][:shown]:
-            print(f"        {name}")
-    for title, one, two in (("only theirs", a, b), ("only ours", b, a)):
+            print(f"        {os.path.relpath(a[name], theirs)}")
+    for title, top, one, two in (("only theirs", theirs, a, b), ("only ours", ours, b, a)):
         missing = sorted(set(one) - set(two))
         if missing:
             print(f"{len(missing)} {title}:")
             for name in missing[: 4 * shown]:
-                print(f"        {name}")
+                print(f"        {os.path.relpath(one[name], top)}")
     different = sum(map(len, other.values()))
-    print(f"{sum(same.values())} files the same, {different} not")
+    print(f"{sum(same.values())} files the same, {different} not; of {sum(notes)} notes with times and paths {notes[1]} differ")
     return 1 if different or set(a) != set(b) else 0
 
 

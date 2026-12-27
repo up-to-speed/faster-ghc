@@ -4,13 +4,13 @@ original's. The answers in plans.json are hashes; --why NAME runs the original t
 
     plans.py [--again] [--why] [NAME..]
 
-The packages are those in HACKAGE, by default /tmp/fghc-research.sw3Ezt/hackage (dev/setup.py fetches them).
+The packages are those in the folder that HACKAGE names, each unpacked as NAME-VERSION/NAME-VERSION.
 """
 import concurrent.futures, difflib, json, os, re, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import places
-HACKAGE = os.environ.get("HACKAGE", "/tmp/fghc-research.sw3Ezt/hackage")
+HACKAGE = places.hackage()
 WORK = places.WORK + "/plans"
 KEPT = places.HERE + "/plans.json"
 

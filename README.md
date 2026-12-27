@@ -3,14 +3,16 @@
 `fhc` builds Haskell projects that use cabal, without the wait. It takes the place of cabal, GHC, the linker, `alex`, `happy`, `hsc2hs`, `ghc-pkg` and `shake`, and is written in
 [Blood](https://github.com/anomalyco/blood).
 
-| Cubix, 138 modules, without optimization | cabal and GHC 9.8.4 | fhc |
+| Without optimization | cabal and GHC 9.8.4 | fhc |
 |---|---|---|
-| First build in a new checkout | 168 s | 5.7 s |
+| Cubix, 138 modules: first build in a new checkout | 168 s | 5.7 s |
 | The same in a new worktree, once another one is built | 168 s | 1 s |
 | Function changed in `Cubix.Language.Info`, which most modules need | 111 s | 1.4 s |
 | Function added to a module that no other one imports | 7.2 s | 0.2 s |
+| GHC 9.8.4 itself, 3,416 modules, with its own build system | not measured yet | 244 s |
 
-**Its compiler is a port of GHC 9.8.4 without optimization.** It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's. GHC still
+**Its compiler is a port of GHC 9.8.4 without optimization.** It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's.
+GHC itself comes out of it [the same to the last byte](docs/ghc.md). GHC still
 compiles single modules that ask for `-O` or do something rare, and words some errors. A second compiler is three times as fast but prints no warnings; `FHC_COMPILER=own` chooses it.
 
 **It needs a Mac with Apple silicon and GHC 9.8.4**, whose libraries and runtime system it uses. In projects with another GHC, fhc still does cabal's work and the linking, and that GHC compiles.

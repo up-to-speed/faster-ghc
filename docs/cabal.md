@@ -77,7 +77,7 @@ ask for a password. `out/cabal`, this program without fhc, clones everything: th
 - `session.py` runs 1250 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
   questions as the real ones do, note how they are called, and write small files.
-- `plans.py` plans 157 packages from Hackage and compares `plan.json`.
+- `plans.py` plans 157 packages from Hackage and compares `plan.json`. They have to lie in the folder `$HACKAGE`, unpacked as `NAME-VERSION/NAME-VERSION`.
 - `update.py` runs `cabal update`, downloads, and projects with parts from the network against a server of its own, which
   also sends files that are damaged, too short, wrongly signed or missing.
 - `lookup.py` runs the commands without a plan in the same way, with small repositories, a user's own package database, archives and

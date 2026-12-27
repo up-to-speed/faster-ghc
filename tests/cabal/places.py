@@ -24,6 +24,13 @@ INDEX = ".cache/cabal/packages/hackage.haskell.org"
 # The answers were recorded with an index of this size. Only ever something is added to it.
 INDEX_SIZE = 1047488000
 
+def hackage():
+    """The folder with packages from Hackage that some tests use, each unpacked as NAME-VERSION/NAME-VERSION. These tests are left out without it."""
+    folder = os.environ.get("HACKAGE") or os.environ.get("W", "") + "/hackage"
+    if os.path.isdir(folder): return folder
+    print("%s: left out, because HACKAGE names no folder with packages" % os.path.basename(sys.argv[0]))
+    sys.exit(0)
+
 def clone(a, b):
     os.makedirs(os.path.dirname(b), exist_ok=True)
     subprocess.run(["/bin/cp", "-cp", a, b], check=True)

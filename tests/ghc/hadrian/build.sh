@@ -7,6 +7,7 @@
 # ARGS     targets and options for Hadrian, such as `-j8 --flavour=quickest _build/stage0/bin/ghc`
 #
 # GHC names the real GHC 9.8.4 (its `bin/ghc`), OURS the directory with our programs `ghc`, `ghc-pkg` and `hsc2hs`. With ORIGINAL=1 the real GHC does all the work.
+# SHAKE_DATA is the folder with shake's data files, if HADRIAN doesn't know it.
 # WITHOUT is an option that no `ghc` gets to see, such as -haddock.
 #
 # STAGE1 says who does the work of the programs that Hadrian makes in `_build/stage0/bin` and then builds with:
@@ -17,11 +18,11 @@ set -e
 tree=$(cd "$1" && pwd -P); hadrian=$2; place=$3; shift 3
 mkdir -p "$place/home" "$place/bin"
 place=$(cd "$place" && pwd -P)
-real=$(dirname "$(dirname "$GHC")")
+real=$(dirname "$GHC")
 config=$tree/hadrian/cfg/system.config
-printf '#!/bin/sh\nexec %s/ghc-pkg --global-package-db %s/lib/ghc-9.8.4/lib/package.conf.d "$@"\n' "$OURS" "$real" > "$place/bin/ghc-pkg"
+printf '#!/bin/sh\nexec "%s/ghc-pkg" --global-package-db "%s" "$@"\n' "$OURS" "$("$GHC" --print-global-package-db)" > "$place/bin/ghc-pkg"
 program=$OURS/ghc; pkg=$place/bin/ghc-pkg
-if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/bin/ghc-pkg; fi
+if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/ghc-pkg; fi
 if [ -n "$WITHOUT$STAGE1" ]; then
     WITHOUT=${WITHOUT:--without-nothing}
     cat > "$place/bin/ghc" <<END
@@ -57,7 +58,7 @@ trap 'cp "$place/system.config" "$config"' EXIT
 trap 'exit 1' INT TERM
 sed -e "s|^system-ghc *=.*|system-ghc = $program|" -e "s|^system-ghc-pkg *=.*|system-ghc-pkg = $pkg|" "$place/system.config" > "$config"
 tools=$(sed -n 's|^ar *= *\(.*\)/ar$|\1|p' "$place/system.config" 2>/dev/null || true)
-env -i HOME="$place/home" LANG=en_US.UTF-8 PATH="$real/bin:$tools:/usr/bin:/bin:/usr/sbin:/sbin" hadrian_datadir="$tree/hadrian" shake_datadir="$SHAKE_DATA" \
+env -i HOME="$place/home" LANG=en_US.UTF-8 PATH="$real:$tools:/usr/bin:/bin:/usr/sbin:/sbin" hadrian_datadir="$tree/hadrian" ${SHAKE_DATA:+shake_datadir="$SHAKE_DATA"} \
     FHC_GHC="$GHC" FHC_CACHE="$place/cache" FHC_GHC_LOG="$place/commands.jsonl" FHC_GHC_WHY=1 \
     "$hadrian" --directory "$tree" "$@" > "$place/build.log" 2>&1 || { code=$?; tail -30 "$place/build.log"; echo "exit $code"; exit $code; }
 tail -4 "$place/build.log"

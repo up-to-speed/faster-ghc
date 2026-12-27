@@ -4,7 +4,7 @@ tools were called, the files that were made and the output with what the origina
 
     packages.py [--again] [--shown N] [--tests | --store] [--with OPTIONS] [NAME..]
 
-The packages are those in HACKAGE, by default /tmp/fghc-research.sw3Ezt/hackage (dev/setup.py fetches them), or only those
+The packages are those in the folder that HACKAGE names, each unpacked as NAME-VERSION/NAME-VERSION, or only those
 named. Those that need others from Hackage are left out, because nothing is downloaded. With --tests, so are test suites
 that need them or that lead to a cycle; the others are built too. With --store the packages come from their archives in the
 user's cache, which is only read, and are installed into a store for a small package that uses them all. OPTIONS are added
@@ -15,7 +15,7 @@ import json, os, shutil, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mock, places, session
 from places import CABAL, GHC, MOCK, OURS
-HACKAGE = os.environ.get("HACKAGE", "/tmp/fghc-research.sw3Ezt/hackage")
+HACKAGE = places.hackage()
 WORK = places.WORK + "/packages"
 
 def project(names, tested):

@@ -32,6 +32,10 @@ cabal also compiles the 24 modules again whose splices may use `Cubix.Language.I
 All of this was measured on Dec 26 with a charger too weak for the processors' full speed; with a strong one both programs take less. `tests/speed/cubix.py`
 makes the same changes and measures again.
 
+GHC 9.8.4 itself, 3,416 modules in two stages, built by its own build system with our `ghc`, `ghc-pkg` and `hsc2hs`: 4 min 4 s with six jobs at a time and without
+optimization. The original's time isn't measured yet. During 115 s of ours a single `configure` script runs and everything else waits. [ghc.md](ghc.md#building-ghc-with-it)
+says how to repeat it.
+
 ## Measure before and after
 
 `tests/speed/run.sh DEPS` prints one line for each measurement and how far it is from the saved numbers. It takes 40 s on a

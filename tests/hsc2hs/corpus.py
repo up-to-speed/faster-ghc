@@ -1,6 +1,7 @@
 """Compares our hsc2hs with the original on real .hsc files: corpus.py OURS WORK [--plainly] [NAME..]
 
-Needs the sources of GHC 9.8.4 and the packages of SOURCES (see places). Each file is converted by both programs with the options that
+The files are those below the folder that $W names: src/ghc/ghc-9.8.4 has GHC's source, src/ghc-testsuite its tests, hackage/NAME-VERSION/NAME-VERSION
+unpacked packages, and project a project that was built, with its packages from git. Each file is converted by both programs with the options that
 cabal would give, and output, messages, exit status and files left behind must be the same.
 """
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 
 GHC = Path(os.environ.get("GHC_DIR", "/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4"))
 CC = os.environ.get("HSC_CC", "/nix/store/xpja3ad45p55aryvgng6g9grp8yivvsd-clang-wrapper-19.1.7/bin/cc")
-RESEARCH = Path(os.environ.get("W", "/tmp/fghc-research.sw3Ezt"))
+RESEARCH = Path(os.environ["W"])
 LIBRARIES = GHC / "lib/ghc-9.8.4/lib/aarch64-osx-ghc-9.8.4"
 ORIGINAL = GHC / "bin/hsc2hs-ghc-9.8.4"
 TEMPLATE = GHC / "lib/ghc-9.8.4/lib/template-hsc.h"
