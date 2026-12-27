@@ -88,6 +88,8 @@ def tree(top, places_):
                 data = documents(p) if f.endswith("-docs.tar.gz") else open(p, "rb").read()
                 for a, b in places_: data = data.replace(a.encode(), b.encode())
                 if f.endswith(".log"): data = without_numbers(data.decode(errors="replace"))
+                # `cabal init` writes this year into a license.
+                if f.startswith("LICENSE"): data = data.replace(b"%d" % time.localtime().tm_year, b"YEAR")
                 out[r] = digest(data) + (" x" if os.access(p, os.X_OK) else "")
     return out
 

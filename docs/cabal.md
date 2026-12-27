@@ -12,8 +12,8 @@ its constraints it takes 44 ms instead of 1680. The rest of a build is GHC's tim
 
 The commands are `build`, `install`, `haddock`, `test`, `bench`, `run`, `repl`, `list-bin`, `exec`, `configure`, `freeze`,
 `update`, `sdist`, `check`, `path` and `clean`, also for scripts (`cabal run x.hs`) and for sessions without a project, and
-those that need no plan: `get`, `list`, `info`, `outdated`, `gen-bounds` and `format`. The other commands say that they aren't
-supported yet.
+those that need no plan: `init`, `get`, `list`, `info`, `outdated`, `gen-bounds` and `format`. The other commands say that they aren't
+supported.
 
 ## How it works
 
@@ -76,7 +76,7 @@ ask for a password. `out/cabal`, this program without fhc, clones everything: th
 puts hashes of paths into names and breaks lines at 80 columns. So the tests of all trees work in `/tmp/fhc-cabal-suite`, one tree after the other. It stays there if something
 differs.
 
-- `session.py` runs 1249 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
+- `session.py` runs 1281 commands in 26 made-up projects (`cases/`) and compares output, exit status, files, and the calls
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
   questions as the real ones do, note how they are called, and write small files.
 - `plans.py` plans 157 packages from Hackage and compares `plan.json`. They have to lie in the folder `$HACKAGE`, unpacked as `NAME-VERSION/NAME-VERSION`.
@@ -160,6 +160,10 @@ wrong directory when a test suite of the same package uses it.
 | What | Why |
 |---|---|
 | `upload`, `report` | The network takes their time, and they need the user's password for Hackage. |
+| `fetch` | It waits for the network, too, and `cabal build --only-download` gets what a project needs. |
+| `haddock-project` | It starts Haddock for each package, which takes nearly all of the time. |
+| `user-config` | One needs it once, after an upgrade of cabal. |
+| `man` | It prints cabal's manual page, which isn't about fhc. |
 | `v1-build` and all others that begin with `v1-` | They are cabal's old way of working, and it keeps them only for old scripts. |
 | packages with `signatures` (Backpack), the build type `Make` | None of the 157 packages that we test with has either. |
 | checkouts with darcs, Mercurial, Subversion and others | Those packages name 153 repositories, and 151 of them are git's. |
@@ -169,6 +173,5 @@ wrong directory when a test suite of the same package uses it.
 
 **Not there yet:**
 
-- the commands `init`, `user-config`, `fetch`, `man` and `haddock-project`
 - `build-info.json` and `--report-planning-failure`
 - anything but macOS on arm64, and other compilers than GHC

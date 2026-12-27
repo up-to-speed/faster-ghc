@@ -1,0 +1,485 @@
+// What `init -n` makes of the files that are there already: which modules a component has, what they import, and which packages have that. Port
+// of Distribution.Client.Init.NonInteractive.{Command,Heuristics}, of the scanner in Distribution.Client.Init.Utils and of moduleNameIndex in
+// Distribution.Simple.PackageIndex (cabal-install and Cabal 3.14.1.0, BSD-3-Clause).
+namespace fhc.cabal
+
+/// The most files that a package may have here. A directory that holds a link to itself has more.
+const INIT_FILES: u64 = 5_000_000
+
+// ---- Modules ----
+
+/// A place in the text of a module.
+struct ModuleScan {
+    text: str
+    at: u64 = 0
+    /// Where the text ends. White space at its end is left out as soon as white space matters.
+    end: u64
+}
+
+fn ModuleScan.of(text: str) -> ModuleScan { ModuleScan { text: text.clone(), end: text.len() } }
+
+/// Moves past white space, and leaves out that at the end.
+fn ModuleScan.trim(mut s: ModuleScan) {
+    while s.at < s.end {
+        let c = std.text.decode_char(s.text, s.at)
+        if !is_space(c.c) { break }
+        s.at += c.len
+    }
+    while s.end > s.at {
+        let from = s.end - 1
+        while from > s.at && s.text.byte(from) & 0xc0 == 0x80 { from -= 1 }
+        if !is_space(std.text.decode_char(s.text, from).c) { break }
+        s.end = from
+    }
+}
+
+/// Moves past `word` if it is here.
+fn ModuleScan.takes(mut s: ModuleScan, word: str) -> bool {
+    if s.at + word.len() > s.end { return false }
+    for k in 0..word.len() { if s.text.byte(s.at + k) != word.byte(k) { return false } }
+    s.at += word.len()
+    true
+}
+
+/// Moves past a comment up to the end of the line. One without words takes the next line with it, as in the original.
+fn ModuleScan.takes_comment(mut s: ModuleScan) -> bool {
+    if !s.takes("--") { return false }
+    s.trim()
+    while s.at < s.end && s.text.byte(s.at) != '\n' { s.at += 1 }
+    true
+}
+
+/// What follows up to one of the characters `stops`, without white space around it.
+fn ModuleScan.word(mut s: ModuleScan, stops: str) -> str {
+    s.trim()
+    let from = s.at
+    while s.at < s.end && !std.bytes.of_str(stops).contains(s.text.byte(s.at)) { s.at += 1 }
+    without_space(s.text[from..s.at].clone())
+}
+
+/// A text without the white space around it.
+fn without_space(text: str) -> str {
+    let s = ModuleScan.of(text)
+    s.trim()
+    s.text[s.at..s.end].clone()
+}
+
+/// The name after the first `module ` of a text, or nothing.
+fn module_in(text: str) -> str {
+    let s = ModuleScan.of(text)
+    while s.at < s.end {
+        if s.takes_comment() { continue }
+        if s.takes("module ") { return s.word("\n ") }
+        s.at += 1
+    }
+    ""
+}
+
+/// What follows each `import ` of a text.
+fn imports_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = ModuleScan.of(text)
+    while s.at < s.end {
+        if s.takes_comment() { continue }
+        if !s.takes("import ") {
+            s.at += 1
+            continue
+        }
+        s.trim()
+        let _ = s.takes("qualified ")
+        out.push(s.word("\n ("))
+    }
+    out
+}
+
+/// The extensions that a text turns on, as far as they stand on one line with commas right after them.
+fn extensions_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = ModuleScan.of(text)
+    while s.at < s.end {
+        if s.takes_comment() { continue }
+        if !s.takes("LANGUAGE") {
+            s.at += 1
+            continue
+        }
+        loop {
+            let word = s.word("\n ,#")
+            if is_all_alnum(word) { out.push(word) }
+            let more = s.at < s.end && s.text.byte(s.at) == ','
+            s.at = std.num.min(s.at + 1, s.end)
+            if !more { break }
+        }
+    }
+    out
+}
+
+/// Whether a text has nothing but letters and digits, and at least one of them.
+fn is_all_alnum(text: str) -> bool {
+    for c in text.chars() { if !is_alnum(c) { return false } }
+    text != ""
+}
+
+/// Whether a path could be that of a program's main file. For `.lhs` the original forgets to look at the name.
+fn is_main(path: str) -> bool { path.ends_with(".hs") && (path.contains("Main") || path.contains("main")) || path.ends_with(".lhs") }
+
+fn is_named_haskell(path: str) -> bool { path.ends_with(".hs") || path.ends_with(".lhs") }
+
+/// The tool that makes Haskell from files with an extension. Since 3.0 its package is named, too.
+fn tool_for(extension: str, spec: Spec) -> str {
+    let name = match extension {
+        ".gc" => "greencard", ".chs" => "chs", ".hsc" => "hsc2hs", ".x" => "alex", ".y" | ".ly" => "happy", ".cpphs" => "cpp", _ => return "",
+    }
+    if spec < Spec.of(3, 0) { name.clone() } else { "$name:$name" }
+}
+
+// ---- Files ----
+
+/// The files below the directory `path`, those of a directory before those of the directories in it.
+fn Init.files_below(i: Init, path: str) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    i.add_files(path, mut out)?
+    out
+}
+
+fn Init.add_files(i: Init, path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Halt } {
+    let dirs: Vec<str> = []
+    for name in i.names_in(path)? { if is_dir(in_dir(i.dir, in_dir(path, name))) { dirs.push(in_dir(path, name)) } else { out.push(in_dir(path, name)) } }
+    if out.len() > INIT_FILES { fail failed(BARE, "There are too many files below $path.") }
+    for d in dirs { i.add_files(d, mut out)? }
+}
+
+/// What is in a directory. The original leaves out every name that has nothing but dots.
+fn Init.names_in(i: Init, path: str) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let all = std.sys.Fs.list(in_dir(i.dir, path)) catch { e => fail .Failed { failure: io_failure(path, "getDirectoryContents:openDirStream", e.kind) } }
+    [e.name.clone() for e in all if e.name.replace(".", "") != ""]
+}
+
+/// The first directory of a list, or the usual one.
+fn first_of(dirs: Vec<str>, usual: str) -> str { if dirs.is_empty() { usual.clone() } else { dirs[0].clone() } }
+
+fn Init.text_of(i: Init, path: str) -> str needs { std.sys.Fs } fails { Halt } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(in_dir(i.dir, path)) catch { e => fail .Failed { failure: read_failure(path, "openFile", e.kind) } })
+}
+
+/// The module in a file, if the file is where it belongs. A file that doesn't name its module has one without a name.
+fn Init.module_of(i: Init, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let name = module_in(i.text_of(path)?)
+    if name == "" || path.replace("/", ".").replace("\\", ".").contains(name) { return .Some(name) }
+    print_line("Warning: found module that doesn't match directory structure: $name")
+    .None
+}
+
+/// The modules below a directory, if it is there: all, or those that don't look like a program's main file.
+fn Init.modules_below(i: Init, path: str, with_main: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let out: Vec<str> = []
+    if !is_dir(in_dir(i.dir, path)) { return out }
+    for f in i.files_below(path)? {
+        if !is_named_haskell(f) || !with_main && is_main(f) { continue }
+        if i.module_of(f)? is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+/// What the files of a package have.
+struct Signs { library: bool = false, program: bool = false, tests: bool = false }
+
+/// Looks at the files below a directory. Those below one called `test` or `tests` count as tests only.
+fn Init.look_around(i: Init, path: str, for_tests: bool, mut signs: Signs, mut seen: u64) needs { std.sys.Fs } fails { Halt } {
+    for name in i.names_in(path)? {
+        let inside = in_dir(path, name)
+        seen += 1
+        if seen > INIT_FILES { fail failed(BARE, "There are too many files below $path.") }
+        if is_dir(in_dir(i.dir, inside)) {
+            i.look_around(inside, for_tests || name == "test" || name == "tests", mut signs, mut seen)?
+            continue
+        }
+        if is_main(name) {
+            signs.tests = true
+            if !for_tests { signs.program = true }
+        }
+        // The original looks for directories with these names, but only among files.
+        if !for_tests && (name == "src" || name == "source") { signs.library = true }
+    }
+}
+
+// ---- Guesses ----
+
+/// Makes a package without asking. Port of `createProject` in Distribution.Client.Init.NonInteractive.Command.
+fn Init.guess_project(mut i: Init) -> NewProject needs { Machine } fails { Halt } {
+    let kind = i.asked_kind() ?? i.guess_kind()?
+    let p = i.guess_package()?
+    let p = i.fitting(p)
+    let parts: Vec<NewComponent> = []
+    if kind == "lib" || kind == "libandexe" { parts.push(i.guess_library(p.spec)?) }
+    if kind == "exe" || kind == "libandexe" {
+        let e = i.guess_program(p.spec)?
+        if kind == "libandexe" { e.depends.push(p.name.clone()) }
+        parts.push(e)
+    }
+    if kind != "exe" && i.flags.on("tests") {
+        let t = i.guess_tests(p.spec)?
+        if kind != "tests" { t.depends.push(p.name.clone()) }
+        parts.push(t)
+    }
+    NewProject { package: p, parts, no_comments: i.flags.on("no-comments") }
+}
+
+fn Init.guess_kind(i: Init) -> str needs { std.sys.Fs } fails { Halt } {
+    let root = i.package_dir()
+    let signs = Signs {}
+    let seen: u64 = 0
+    let name = last_name(root)
+    i.look_around(root, name == "test" || name == "tests", mut signs, mut seen)?
+    if signs.library { return if signs.program { "libandexe" } else { "lib" } }
+    if signs.tests && !signs.program { "tests" } else { "exe" }
+}
+
+/// The last part of a path.
+fn last_name(path: str) -> str {
+    let full = without_slash(path.clone())
+    let from: u64 = 0
+    for k in 0..full.len() { if full.byte(k) == '/' { from = k + 1 } }
+    full[from..full.len()].clone()
+}
+
+fn Init.guess_package(mut i: Init) -> NewPackage needs { Machine } fails { Halt } {
+    let spec = i.asked_spec() ?? i.guess_spec()?
+    let name = i.flags.get("package-name") ?? ""
+    if name == "" {
+        name = i.name_for(i.flags.get("package-dir") ?? last_name(i.dir))
+        if i.is_taken(name) { print_line("The name $name is already in use by another package on Hackage.") }
+    }
+    let (license, spdx) = i.plain_license()
+    NewPackage {
+        spec, name, version: i.flags.get("version") ?? "0.1.0.0", license, spdx, author: i.flags.get("author") ?? (i.ask_git("user.name") ?? "Unknown"),
+        email: i.flags.get("email") ?? (i.ask_git("user.email") ?? "Unknown"), homepage: i.flags.get("homepage") ?? "", synopsis: i.flags.get("synopsis") ?? "",
+        category: i.flags.get("category") ?? "", sources: in_order(i.flags.all("extra-source-file") ?? []),
+        documents: .Some(in_order(i.flags.all("extra-doc-file") ?? i.guess_documents()?)),
+    }
+}
+
+/// The format that the `cabal` on the PATH is made for.
+fn Init.guess_spec(i: Init) -> Spec needs { std.sys.Process } fails { Halt } {
+    let usual = Spec.of(3, 0)
+    let c = std.sys.command("cabal")
+    c.args = ["--version"]
+    c.cwd = i.dir.clone()
+    let out = std.sys.Process.run_status(c) catch { e => fail .Failed { failure: io_failure("cabal", "readCreateProcessWithExitCode: posix_spawnp", e.kind) } }
+    for word in words_of(out.stdout) {
+        // The first number is the version.
+        let from: u64 = 0
+        while from < word.len() && !is_digit(word.byte(from).to_u32()) { from += 1 }
+        if from == word.len() { continue }
+        let v = parse_version(word[from..word.len()]) ?? Version.of([])
+        if v.parts.len() != 3 && v.parts.len() != 4 { return usual }
+        return Spec.from_version(Version.of([v.parts[0], v.parts[1]])) ?? usual
+    }
+    usual
+}
+
+/// What git knows about the user: here, or else in general.
+fn Init.ask_git(i: Init, what: str) -> Option<str> needs { std.sys.Process } {
+    for place in ["--local", "--global"] {
+        let c = std.sys.command("git")
+        c.args = ["config", place.clone(), what.clone()]
+        c.cwd = i.dir.clone()
+        let out = std.sys.Process.run_status(c) catch { _ => return .None }
+        if place == "--local" && out.stdout == "" { continue }
+        return if place == "--local" || out.status is .Code { code: 0 } { .Some(without_space(out.stdout)) } else { .None }
+    }
+    .None
+}
+
+fn Init.guess_documents(i: Init) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    for name in i.names_in(i.package_dir())? {
+        let dot = name.len()
+        for k in 0..name.len() { if name.byte(k) == '.' { dot = k } }
+        let base = std.text.ascii_upper_str(name[0..dot].clone())
+        if base == "CHANGES" || base == "CHANGELOG" || base == "README" { out.push(name.clone()) }
+    }
+    if out.is_empty() { ["CHANGELOG.md"] } else { out }
+}
+
+/// The directories for a program. If one of the usual names is there, the original takes the package's own directory.
+fn Init.guess_program_dirs(i: Init) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let root = i.package_dir()
+    let there = i.names_in(root)?
+    let out = [in_dir(name, root) for name in ["app", "src-exe"] if there.contains(name)]
+    if out.is_empty() { ["app"] } else { out }
+}
+
+/// The main file in a directory.
+fn Init.guess_main(i: Init, path: str) -> str needs { std.sys.Fs } fails { Halt } {
+    if is_dir(in_dir(i.dir, path)) { for f in i.files_below(path)? { if is_main(f) { return f.clone() } } }
+    "Main.hs"
+}
+
+fn Init.guess_library(i: Init, spec: Spec) -> NewComponent needs { Machine } fails { Halt } {
+    let dirs = i.flags.all("source-dir") ?? ["src"]
+    let dir = first_of(dirs, "src")
+    let exposed = i.flags.all("expose-module") ?? i.guess_exposed(dir)?
+    if exposed.is_empty() { exposed = ["MyLib"] }
+    let modules = i.internal_modules()?
+    i.guess_rest(NewComponent { kind: .Library, dirs, language: i.flags.get("language") ?? "Haskell2010", exposed, modules }, dir, spec)?
+}
+
+fn Init.guess_exposed(i: Init, dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    if !is_dir(in_dir(i.dir, dir)) { return [] }
+    let all = i.modules_below(dir, true)?
+    let internal = i.internal_modules()?
+    [m.clone() for m in all if !internal.contains(m)]
+}
+
+/// The modules of a library that others can't import: those called `Internal` or `Utils`.
+fn Init.internal_modules(i: Init) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Halt } {
+    let dir = first_of(i.flags.all("source-dir") ?? [], "src")
+    let all = i.modules_below(in_dir(i.package_dir(), dir), true)?
+    [m.clone() for m in all if m == "Internal" || m == "Utils" || m.ends_with(".Internal") || m.ends_with(".Utils")]
+}
+
+fn Init.guess_program(i: Init, spec: Spec) -> NewComponent needs { Machine } fails { Halt } {
+    let dirs = i.flags.all("application-dir") ?? i.guess_program_dirs()?
+    let dir = first_of(dirs, "app")
+    let main = i.flags.get("main-is") ?? ""
+    if !is_haskell_file(main) { main = i.guess_main(dir)? }
+    let modules = i.modules_below(in_dir(i.package_dir(), first_of(i.flags.all("application-dir") ?? [], "app")), false)?
+    i.guess_rest(NewComponent { kind: .Executable, main, dirs, language: i.flags.get("language") ?? "Haskell2010", modules }, dir, spec)?
+}
+
+fn Init.guess_tests(i: Init, spec: Spec) -> NewComponent needs { Machine } fails { Halt } {
+    let dirs = i.flags.all("test-dir") ?? ["test"]
+    let dir = first_of(dirs, "test")
+    let main = i.guess_main(dir)?
+    let modules = i.modules_below(in_dir(i.package_dir(), dir), false)?
+    i.guess_rest(NewComponent { kind: .Test, main, dirs, language: i.flags.get("language") ?? "Haskell2010", modules }, dir, spec)?
+}
+
+/// Adds what the files in `dir` say about a component's extensions, dependencies and tools.
+fn Init.guess_rest(i: Init, c: NewComponent, dir: str, spec: Spec) -> NewComponent needs { Machine } fails { Halt } {
+    let out = c.clone()
+    let there = is_dir(in_dir(i.dir, dir))
+    let files = if there { i.files_below(dir)? } else { [] }
+    if i.flags.all("extension") is .Some(given) { out.extensions = given } else {
+        for f in files { if is_named_haskell(f) { for x in extensions_in(i.text_of(f)?) { if !out.extensions.contains(x) { out.extensions.push(x.clone()) } } } }
+    }
+    out.depends = i.flags.all("dependency") ?? i.guess_depends(files)?
+    out.tools = if i.flags.all("build-tool").is_some() { i.asked_tools() } else { [t.clone() for t in [tool_for(extension(f), spec) for f in files] if t != ""] }
+    out
+}
+
+// ---- Names and dependencies ----
+
+/// Whether the index has a package with this name.
+fn Init.is_taken(mut i: Init, name: str) -> bool { !i.packages.sources.versions(name).is_empty() }
+
+/// A name for a package, made of the last part of a path: `filePathToPkgName`. `1+2_foo-3` becomes `x12-foo3`.
+fn Init.name_for(i: Init, path: str) -> str needs { std.sys.Fs } {
+    let full = in_dir(i.dir, path)
+    let last = last_name(std.sys.Fs.resolve(full) catch { _ => std.path.normalize(full) })
+    let parts: Vec<str> = [""]
+    for c in last.chars() {
+        if is_alnum(c) { std.text.push_scalar(mut parts[parts.len() - 1], c) } else { parts.push("") }
+    }
+    parts.retain { p: str => p != "" }
+    if parts.is_empty() { return "x" }
+    let out = ""
+    for k in 0..parts.len() {
+        let digits = is_all_digits(parts[k])
+        // Each part between dashes needs a letter.
+        if k == 0 && digits { out.push("x") }
+        if k > 0 && !digits { out.push("-") }
+        out.push(parts[k])
+    }
+    out
+}
+
+fn is_all_digits(text: str) -> bool {
+    for k in 0..text.len() { if !is_digit(text.byte(k).to_u32()) { return false } }
+    true
+}
+
+/// For each module the units that have it and show it, the last in the order of their ids first: `moduleNameIndex`.
+fn Installed.providers(i: Installed) -> Map<str, Vec<u32>> {
+    let order: Vec<(str, u32)> = [(i.packages[k].unit.clone(), k.to_u32()) for k in 0..i.packages.len()]
+    order.sort()
+    let out: Map<str, Vec<u32>> = Map.new()
+    for n in 0..order.len() {
+        let id = order[order.len() - 1 - n].1
+        let p = i.packages[id.to_u64()]
+        if std.text.ascii_lower_str(p.field("exposed")) != "true" { continue }
+        let words = words_of(p.field("exposed-modules").replace(",", " "))
+        for k in 0..words.len() {
+            if words[k] == "from" || k > 0 && words[k - 1] == "from" { continue }
+            // `A from unit:B` is the other unit's module B under a name of this one. The original then takes this unit for one that has B.
+            if k + 2 < words.len() && words[k + 1] == "from" {
+                let parts = words[k + 2].split(":")
+                if parts.len() == 2 && parts[1] != words[k] { out.push_entry(parts[1].clone(), id) }
+            } else { out.push_entry(words[k].clone(), id) }
+        }
+    }
+    out
+}
+
+/// The dependencies that the imports in these files ask for: `dependenciesHeuristics`.
+fn Init.guess_depends(i: Init, files: Vec<str>) -> Vec<str> needs { Machine } fails { Halt } {
+    let own: Vec<str> = []
+    let imports: Vec<(str, str)> = []
+    for f in files {
+        if !is_named_haskell(f) || !is_file(in_dir(i.dir, f)) { continue }
+        let .Some(name) = i.module_of(f)? else { continue }
+        own.push(name.clone())
+        for m in imports_in(i.text_of(f)?) { imports.push((name.clone(), m.clone())) }
+    }
+    if i.flags.all("expose-module") is .Some(given) { own = given }
+    let wanted: Vec<(str, str)> = [("Prelude", "Prelude")]
+    let known: Set<str> = Set.new()
+    known.insert("Prelude")
+    for (from, m) in imports { if !own.contains(m) && known.insert(m.clone()) { wanted.push((from.clone(), m.clone())) } }
+    i.depends_for(wanted, false)
+}
+
+/// What has the Prelude: `getBaseDep`.
+fn Init.base(i: Init) -> Vec<str> needs { std.sys.Stdio } fails { Halt } { i.depends_for([("Prelude", "Prelude")], true) }
+
+/// Dependencies for modules, each of which comes with one that imports it: `retrieveDependencies`.
+fn Init.depends_for(i: Init, wanted: Vec<(str, str)>, silent: bool) -> Vec<str> needs { std.sys.Stdio } {
+    if !silent { i.tell("Info", "Guessing dependencies...") }
+    let out: Vec<str> = []
+    for (importer, module_) in wanted {
+        let (found, warnings) = i.package_for(importer, module_)
+        if !silent { for w in warnings { i.tell("Warn", w) } }
+        if found != "" && !out.contains(found) { out.push(found) }
+    }
+    out
+}
+
+/// The package that has a module, with a range of versions, or nothing if that isn't clear; and what to warn of: `chooseDep`.
+fn Init.package_for(i: Init, importer: str, module_: str) -> (str, Vec<str>) {
+    let units = i.providers.lookup(module_) ?? []
+    let names: Vec<str> = []
+    for u in units {
+        let name = i.installed.packages[u.to_u64()].package
+        if names.is_empty() || names[names.len() - 1] != name { names.push(name.clone()) }
+    }
+    if names.is_empty() { return ("", ["no package found providing $module_ in $importer."]) }
+    if names.len() > 1 {
+        return ("", ["multiple packages found providing $module_: ${std.text.join(names, ", ")}", "You will need to pick one and manually add it to the build-depends field."])
+    }
+    let version = i.installed.packages[units[0].to_u64()].version.clone()
+    for u in units { version = std.num.max(version, i.installed.packages[u.to_u64()].version.clone()) }
+    let warnings: Vec<str> = if units.len() > 1 { ["multiple versions of ${names[0]} provide $module_, choosing the latest."] } else { [] }
+    if (i.asked_spec() ?? Spec.of(3, 0)) >= Spec.of(2, 0) { return ("${names[0]} ^>=${version.text()}", warnings) }
+    // Formats before 2.0 don't have `^>=`.
+    let low = [version.parts[k] for k in 0..std.num.min(version.parts.len(), 2)]
+    let high = low.clone()
+    if high.len() == 2 { high[1] += 1 } else { high.push(1) }
+    ("${names[0]} >=${Version.of(low).text()} && <${Version.of(high).text()}", warnings)
+}
+
+test "what the guesses of init rest on" {
+    let text = "{-# LANGUAGE CPP, LambdaCase #-}\nmodule A.B where\nimport qualified Data.Map as M\nimport Data.List (sort)\n"
+    assert module_in(text) == "A.B" && imports_in(text).len() == 2 && extensions_in(text).len() == 2
+    assert last_name("/a/b/") == "b" && last_name("c") == "c" && extension("a/b.tar.gz") == ".gz" && extension("a.b/c") == ""
+    assert is_haskell_file("x/Main.lhs") && !is_haskell_file("Main.hs/") && is_main("app/Main.hs") && is_all_digits("12") && !is_all_digits("1a")
+}
