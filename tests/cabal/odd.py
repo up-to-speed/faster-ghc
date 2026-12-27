@@ -127,7 +127,7 @@ class Place:
         env = dict(places.environment(self.top + "/home", [STAND_INS + "/bin", STAND_INS + "/more"]), MOCK_LOG=log)
         said = self.run("build", "all", "--enable-tests", "--enable-benchmarks", "-j1", *[o.replace("$PWD", top[:-1]) for o in options], folder="b", env=env)
         calls = "\n".join(mock.calls(log, env, True, set())).split("\n")
-        places_ = [(os.path.realpath(self.top), "@TOP@"), (self.top, "@TOP@")]
+        places_ = [(os.path.realpath(self.top), "@TOP@"), (self.top, "@TOP@"), (os.path.realpath(STAND_INS), "@MOCK@"), (STAND_INS, "@MOCK@")]
         return said, self.read("dist-newstyle/cache/plan.json", "b") + calls + ["%s %s" % x for x in session.tree(top, places_).items()]
 
     def answer(self, kind, text, options=(), whole=False):
@@ -156,7 +156,9 @@ class Place:
             made = self.read("dist-newstyle/cache/plan.json") if said[0] == "0" else []
         self.usual.setdefault(kind, made)
         if made and not whole and text != self.whole.setdefault(kind, text): made = [x for x in difflib.unified_diff(self.usual[kind], made, lineterm="", n=0) if x[:2] not in ("--", "++", "@@")]
-        return "\n".join([said] + made).replace(os.path.realpath(self.top), "@TOP@").replace(self.top, "@TOP@")
+        out = "\n".join([said] + made)
+        for a, b in ((self.top, "@TOP@"), (STAND_INS, "@MOCK@"), (os.path.dirname(os.path.dirname(GHC)), "@GHC@")): out = out.replace(os.path.realpath(a), b).replace(a, b)
+        return out
 
 def answers(tasks, program):
     """What the program answers to each (kind, text, options). Some answers depend on what was there before, so the tasks of each

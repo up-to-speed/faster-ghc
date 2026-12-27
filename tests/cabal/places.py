@@ -1,9 +1,12 @@
 """Where the tests of cabal find programs, and the homes they use instead of the user's.
 
 The environment can name other programs: CABAL (the original), OURS (the program to test), MOCK (the stand-in for GHC's
-tools) and GHC. Everything the tests write goes to CABAL_TEST_WORK, by default out/.cabal in this tree.
+tools) and GHC. Everything the tests write goes to one folder, WORK, wherever this tree is: the original's answers depend on
+its name, because cabal puts hashes of paths into names, sorts by paths and breaks lines at 80 columns. So only one tree can
+run these tests at a time, and the others wait. CABAL_TEST_WORK names another folder, for tests without recorded answers.
+As a program this removes WORK, unless another test needs it.
 """
-import fcntl, hashlib, os, shutil, subprocess, sys
+import fcntl, hashlib, os, shutil, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 # Without links in the path: the answers were recorded that way.
@@ -13,7 +16,34 @@ CABAL = os.environ.get("CABAL", "/nix/store/dbq2gilicj3idjzfav8csyrn3jpvsk0r-cab
 GHC = os.environ.get("GHC", "/nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc")
 OURS = os.environ.get("OURS", TREE + "/out/cabal")
 MOCK = os.environ.get("MOCK", TREE + "/out/mock")
-WORK = os.environ.get("CABAL_TEST_WORK", TREE + "/out/.cabal")
+WORK = os.path.realpath(os.environ.get("CABAL_TEST_WORK", "/tmp/fhc-cabal-suite"))
+
+def alone(lock):
+    """Whether no other test has the lock. If so, nobody else gets it from now on."""
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: return False
+    return True
+
+def enter():
+    """Waits until no other tree works in WORK, and empties it if another one did. Gives the open file that keeps others out."""
+    lock = open(WORK + ".lock", "a+")
+    while True:
+        # Tests of one tree can run at the same time.
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        lock.seek(0)
+        if lock.read() == TREE and os.path.isdir(WORK): return lock
+        if alone(lock):
+            shutil.rmtree(WORK, ignore_errors=True)
+            os.mkdir(WORK, 0o700)
+            lock.seek(0)
+            lock.truncate()
+            lock.write(TREE)
+            lock.flush()
+        else:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            time.sleep(0.2)
+
+entered = enter()
 
 # nix wraps the original in a script that changes PATH.
 inner = os.path.join(os.path.dirname(os.path.realpath(CABAL)), ".cabal-wrapped")
@@ -71,7 +101,6 @@ def archive(home, name):
 def home():
     """The home that most tests use. It has no archives, so a program that wants to build a package from Hackage fails."""
     h = WORK + "/home"
-    os.makedirs(WORK, exist_ok=True)
     with open(WORK + "/home.lock", "w") as lock:
         # run.sh starts several tests at once. The first one makes the home.
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -85,3 +114,5 @@ def environment(home, tools=()):
     return {"HOME": home, "PATH": ":".join([*tools, "/usr/bin", "/bin"])}
 
 def digest(data): return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()[:16]
+
+if __name__ == "__main__" and alone(entered): shutil.rmtree(WORK)

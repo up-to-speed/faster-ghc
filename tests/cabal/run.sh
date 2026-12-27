@@ -16,4 +16,6 @@ fi
 mkdir -p out; status=0
 for t in session plans update proxy lookup format odd commits; do python3 "$here/$t.py" > "out/cabal-$t.txt" 2>&1 & eval "$t=\$!"; done
 for t in session plans update proxy lookup format odd commits; do eval "wait \$$t" || status=1; cat "out/cabal-$t.txt"; rm "out/cabal-$t.txt"; done
+# What a difference came from can be looked at in that folder.
+[ $status != 0 ] || python3 "$here/places.py"
 exit $status

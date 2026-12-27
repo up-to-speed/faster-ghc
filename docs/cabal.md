@@ -72,9 +72,11 @@ ask for a password. `out/cabal`, this program without fhc, clones everything: th
 
 ## Tests
 
-`tests/cabal/run.sh` takes 70 seconds on fast cores and doesn't need the original, whose answers are recorded:
+`tests/cabal/run.sh` takes 70 seconds on fast cores and doesn't need the original, whose answers are recorded. They depend on the folder's name, because cabal
+puts hashes of paths into names and breaks lines at 80 columns. So the tests of all trees work in `/tmp/fhc-cabal-suite`, one tree after the other. It stays there if something
+differs.
 
-- `session.py` runs 1250 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
+- `session.py` runs 1249 commands in 25 made-up projects (`cases/`) and compares output, exit status, files, and the calls
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
   questions as the real ones do, note how they are called, and write small files.
 - `plans.py` plans 157 packages from Hackage and compares `plan.json`. They have to lie in the folder `$HACKAGE`, unpacked as `NAME-VERSION/NAME-VERSION`.
@@ -125,7 +127,7 @@ On purpose:
 - `gen-bounds` ignores `nix: True` in the configuration. The original looks for a `shell.nix` then.
 - When a server that signs nothing is asked again for its list, it hears which version is at hand. The original sends the
   path of its note about the version instead, so such a server sends the list anew every time.
-- After a damaged `01-index.cache` or `01-index.tar.idx` the files are made anew. The original stops in some of these cases.
+- After a damaged `01-index.cache`, `01-index.tar.idx` or `noindex.cache` the files are made anew. The original stops in some of these cases.
 - The solver gives up after 400 million steps instead of running for hours.
 - A change in a file that a project file imports counts at once. The original goes on with what the file said before, until
   another file of the project changes. In the same way a change of `package-dbs` makes it solve anew, and

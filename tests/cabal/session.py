@@ -210,7 +210,7 @@ def main():
         if again or not os.path.exists(answers):
             json.dump(packed(plain(play(case, CABAL), case)), open(answers, "w"), indent=0, sort_keys=True)
             # What it left is kept, to look at.
-            top = os.path.join(WORK, case)
+            top = os.path.join(WORK, os.path.basename(case))
             shutil.rmtree(top + ".cabal", ignore_errors=True)
             os.rename(top, top + ".cabal")
         want = unpacked(json.load(open(answers)))
