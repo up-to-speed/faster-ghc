@@ -245,6 +245,32 @@ check "splices of two packages" 0 "!^GHC compiles .*Here.hs" "$fhc" build all
 check "run at the same time, each in its own directory" 0 "^together in name: +climb;together in name: +ropes;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao '[a-z]* in name: *[a-z]*' | sort -u | tr '\n' ';'"
 check "and so do threads that they start" 0 "^read by a thread: version: +0.3;read by a thread: version: +1;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao 'read by a thread: version: *[0-9.]*' | sort -u | tr '\n' ';'"
 
+# A splice that ends the server that runs it, the first time or the first two times.
+cat >ropes/src/Ropes/Stop.hs <<'END'
+module Ropes.Stop (stop) where
+import Foreign.C (CInt (..))
+foreign import ccall "_exit" exit :: CInt -> IO ()
+stop :: FilePath -> Int -> IO Int
+stop file times = do
+  appendFile file "x"
+  n <- length <$> readFile file
+  if n <= times then 0 <$ exit 1 else pure n
+END
+shaky() { # TIMES
+    rm -f "$tmp/stops"
+    printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Ropes.Shaky where\nimport Language.Haskell.TH.Syntax (lift, runIO)\nimport Ropes.Stop (stop)\nshaky :: Int\nshaky = $(runIO (stop "%s" %s) >>= lift)\n' "$tmp/stops" $1 >ropes/src/Ropes/Shaky.hs
+}
+sed -i '' 's/^import Ropes.Here/import Ropes.Shaky (); &/' ropes/src/Ropes.hs
+shaky 1; "$fhc" build all >"$tmp/out" 2>&1; code=$?
+check "a module is compiled again if the server for its splices stops" $code "Compiling Ropes.Shaky" cat "$tmp/out"
+check "by fhc" 0 "!^GHC compiles" cat "$tmp/out"
+shaky 2
+check "GHC gets it if the second one stops, too" 0 "^GHC compiles ropes/src/Ropes/Shaky.hs: .*the splice server stopped" "$fhc" build all
+sed -i '' 's/IO Int$/IO Integer/; s/pure n/pure (toInteger n)/' ropes/src/Ropes/Stop.hs
+"$fhc" build all >"$tmp/out" 2>&1; code=$?
+check "but not in the next build" $code "Compiling Ropes.Shaky" cat "$tmp/out"
+check "which fhc does itself" 0 "!^GHC compiles" cat "$tmp/out"
+
 sed -i '' 's/^  main-is:.*/&\n  ghc-options: -fwrite-ide-info -hiedir=.hie -haddock/' climb/climb.cabal
 check "fhc says that it writes no files for editors" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

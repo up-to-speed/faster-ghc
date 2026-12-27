@@ -101,7 +101,8 @@ leaves an object file alone that comes out the same again, so it sets the interf
 file that `write-ghc-environment-files` asks for. fhc's own programs contain the object files, and its splices load them.
 
 **Splices run in one process for each project** (`helper/Splice.hs`). It stays between builds, with the
-packages' libraries loaded. A package that is being built has a process of its own, which ends with the build.
+packages' libraries loaded. A package that is being built has a process of its own, which ends with the build. If the process stops while a module needs it,
+perhaps because of another module's splice, the module is compiled once more with a new one. GHC gets it only if that stops too, and the next build asks fhc first again.
 
 ## How the driver builds missing packages
 
