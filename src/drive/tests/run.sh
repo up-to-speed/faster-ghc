@@ -14,6 +14,8 @@ export FHC_CACHE=${FHC_CACHE:-$tmp/cache}
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home
+# Packages are optimized behind a build only where that is tested.
+export FHC_PACKAGES=plain
 cp -R "$here/project" "$tmp/project"
 chmod +x "$tmp/project/shapes/nested/discover.sh"
 export PATH=$PATH:$tmp/project/shapes/nested
@@ -484,6 +486,16 @@ check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run t
 check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
 rm -rf dist-newstyle/fhc
 check "another build finds them in the store" 0 "!Building 3" "$fhc" build all
+# Unless told otherwise, fhc also builds them with optimization, behind the first build, and goes over to those when all are there.
+optimized() { for _ in $(seq 1200); do grep -q '"end":"[a-z]' dist-newstyle/fhc/optimizing.json 2>/dev/null && break; sleep 0.1; done; cat dist-newstyle/fhc/optimizing.*; }
+later() { FHC_PACKAGES= "$fhc" "$@"; }
+later build all >/dev/null 2>&1
+check "another process optimizes them" 0 '"end":"done"' optimized
+check "then the project is compiled with those" 0 "^The packages that fhc has built are optimized now.*" later build all
+check "for once" 0 "^Up to date$" later build all
+check "and the program does the same" 0 '^\(82,"forty-two",\[1,4,9\]\)$' later run tie
+rm -rf dist-newstyle/fhc
+check "a new folder takes them at once" 0 "!optimized|Building 3" later build all
 printf 'knots :: Knot -> String\n' >>rope-1.0/src/Rope/Knot.hs; pack rope-1.0
 check "a package that doesn't compile is an error" 1 "^src/Rope/Knot.hs:[0-9]+:1: error:" "$fhc" build all
 check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all

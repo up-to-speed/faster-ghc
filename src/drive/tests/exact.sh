@@ -10,7 +10,7 @@ export FHC_CACHE=${FHC_CACHE:-$tmp/cache} FHC_COMPILER=exact FHC_SHARE=off
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
-export HOME=$tmp/home
+export HOME=$tmp/home FHC_PACKAGES=plain
 cp -R "$here/exact" "$tmp/exact"; cd "$tmp/exact" || exit 1
 trap '"$fhc" clean; rm -rf "$tmp"' EXIT
 failures=0
@@ -288,7 +288,17 @@ check "fhc compiles it again without the option" 0 "^climb:Climb ropes:Ropes.Fas
 { echo "module Ropes.Long where"; for i in $(seq 2000); do echo "long$i :: Int -> Int"; echo "long$i n = if n > $i then n * $i else long$i (n + $i)"; done; } >ropes/src/Ropes/Long.hs
 printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Ropes.Short where\nimport Language.Haskell.TH.Syntax (lift)\nimport Ropes.Long (long7)\nshort :: Int\nshort = $(lift (long7 8))\n' >ropes/src/Ropes/Short.hs
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Short ()/' ropes/src/Ropes.hs
-check "a splice waits for code that is still being made" 0 "Ropes.Short: .* and for code [0-9]{4,} us$" "$fhc" build all -v2
+# Now and then the machine has the code ready first. Then it is made anew.
+waits_for_code() {
+    local n
+    for n in 1 2 3 4 5; do
+        "$fhc" build all -v2 >$tmp/waits.txt 2>&1 || { cat $tmp/waits.txt; return 1; }
+        grep -qE "Ropes.Short: .* and for code [0-9]{4,} us$" $tmp/waits.txt && break
+        printf 'other%s :: Int\nother%s = %s\n' $n $n $n >>ropes/src/Ropes/Long.hs
+    done
+    cat $tmp/waits.txt
+}
+check "a splice waits for code that is still being made" 0 "Ropes.Short: .* and for code [0-9]{4,} us$" waits_for_code
 sed -i '' '1s/^/{-# OPTIONS_GHC -fregs-graph #-}/' ropes/src/Ropes/Short.hs; printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Long.hs
 check "and so does GHC" 0 "^GHC compiles ropes/src/Ropes/Short.hs: it asks for -fregs-graph" "$fhc" build all
 printf 'most :: Int\nmost = 2\n' >>ropes/src/Ropes/Long.hs

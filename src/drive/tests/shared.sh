@@ -9,7 +9,7 @@ export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
 if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
-export HOME=$tmp/home
+export HOME=$tmp/home FHC_PACKAGES=plain
 finish() { for d in one other/two other/three other/four other/five other/six other/seven other/eight other/nine; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0

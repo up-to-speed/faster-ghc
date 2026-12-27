@@ -10,12 +10,14 @@ struct PackagesOrder {
     /// How many modules to compile at once, and how much to say.
     jobs: u64
     verbosity: u64
-    /// Whether packages that ask for optimization themselves get it.
-    optimized: bool = false
     /// Whether fhc generates code itself.
     own_code: bool = true
+    /// Which part of the memory that builds may take is for this one: a half if it is 2.
+    share: u64 = 1
     /// Where to put the list of the libraries that macOS hasn't searched yet (`fhc.cabal.examine_listed`).
     unseen: str
+    /// Stands for the packages that the plan is about.
+    about: str = ""
 }
 
 /// The version of GHC whose code generator fhc has a port of.
@@ -23,8 +25,10 @@ const CODE_LIKE: str = "9.8.4"
 
 /// Has another process build the packages that these units of the project need and no store has.
 fn Build.build_packages(b: Build, needed: Vec<u64>) needs { Machine } fails { Broken, std.sys.IoError } {
-    let builder = PackageBuilder.chosen()
-    let order = PackagesOrder { plan: b.project.plan_order(b.request, b.plan.tools), units: [b.plan.units[i].id.clone() for i in needed], tools: b.plan.tools.clone(), jobs: b.jobs(), verbosity: b.report.verbosity, optimized: builder is .Optimized, own_code: !(builder is .ByGhc), unseen: b.unseen_libraries() }
+    let order = PackagesOrder {
+        plan: b.project.plan_order(b.request, b.plan.tools), units: [b.plan.units[i].id.clone() for i in needed], tools: b.plan.tools.clone(), jobs: b.jobs(),
+        verbosity: b.report.verbosity, own_code: !(b.request.package_builder() is .ByGhc), unseen: b.unseen_libraries(),
+    }
     let end = b.follow(order)?
     if order.own_code && has_stopped(end) {
         b.report.say("fhc's code generator has an error. GHC generates the code of the packages that are left.")
@@ -71,7 +75,7 @@ pub fn packages_process(file: str) -> u8 needs { Machine } fails { Broken, std.s
     let c = std.sys.command(helper(order.tools, "Compile")?)
     c.args = [order.tools.libdir.clone()]
     c.env = .Some(order.tools.environment(["FHC_PROGRAM=$me"]))
-    let unseen: Vec<str> = planned.make_packages(fhc.cabal.own_store(order.plan.own, planned.plan.compiler), order.units, fhc.cabal.Means { tools: order.tools.clone(), fhc: me.clone(), ghc: c, hands: order.jobs, memory: memory_limit(), most: most_memory(), optimized: order.optimized, own_code: order.own_code && order.tools.version == CODE_LIKE && order.tools.target.has_exact_code(), say: fhc.cabal.Say { level: order.verbosity.to_u8() } }) catch { fhc.cabal.Failure { text, .. } => fail Broken { text } }
+    let unseen: Vec<str> = planned.make_packages(fhc.cabal.own_store(order.plan.own, planned.plan.compiler), order.units, fhc.cabal.Means { tools: order.tools.clone(), fhc: me.clone(), ghc: c, hands: order.jobs, memory: memory_limit() / order.share, most: most_memory(), optimized: order.plan.optimized, own_code: order.own_code && order.tools.version == CODE_LIKE && order.tools.target.has_exact_code(), say: fhc.cabal.Say { level: order.verbosity.to_u8() } }) catch { fhc.cabal.Failure { text, .. } => fail Broken { text } }
     if !unseen.is_empty() && std.os.target() is .MacOs {
         std.sys.Fs.write_atomic(order.unseen, std.text.join(unseen, "\n"))?
         start_aside(me, ["--examine", order.unseen], "/")
@@ -81,3 +85,82 @@ pub fn packages_process(file: str) -> u8 needs { Machine } fails { Broken, std.s
 
 /// While a list of libraries is there, a process that `fhc --packages` left behind has macOS search them.
 fn Build.unseen_libraries(b: Build) -> str { "${b.project.state}/unseen-libraries" }
+
+// ---- Optimized packages, later ----
+
+/// What is known about the process that builds a project's packages once more, with optimization.
+@derive(std.Json)
+struct Optimizing {
+    /// Stands for the packages.
+    about: str
+    pid: u64
+    /// How it ended: `done`, `trouble`, or nothing yet.
+    end: str
+}
+
+fn Optimizing.file(p: Project) -> str { "${p.state}/optimizing.json" }
+
+fn Optimizing.read(p: Project) -> Optimizing needs { std.sys.Fs } {
+    let none = Optimizing { about: "", pid: 0, end: "" }
+    let text = std.sys.Fs.read_text(Optimizing.file(p)) catch { _ => { return none } }
+    std.json.decode(text) catch { _ => none }
+}
+
+/// Whether the process has yet to end.
+fn Optimizing.is_at_work(o: Optimizing) -> bool needs { std.sys.Process } { o.end == "" && o.pid != 0 && (try std.sys.Process.kill(o.pid, 0)) is .Ok(_) }
+
+/// Whether the plan uses packages that fhc has built without optimization.
+fn Plan.has_plain_packages(p: Plan) -> bool needs { std.sys.Env } { p.own != "" && !p.own.starts_with("${optimized_dir()}/") }
+
+/// Stands for the packages that fhc has built or will build for a plan, and for this fhc.
+fn Plan.own_packages(p: Plan) -> str needs { std.sys.Fs, std.sys.Process } {
+    let parts: Vec<str> = [this_fhc(), p.own.clone()]
+    for i in p.installed { if i.missing || i.conf.starts_with("${p.own}/") { parts.push(i.id.clone()) } }
+    digest(std.text.join(parts, "\n"))
+}
+
+/// Whether the packages of a plan have been built once more, with optimization, since it was made. Says so once.
+fn Project.has_better(p: Project, plan: Plan) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !plan.has_plain_packages() { return false }
+    let note = Optimizing.read(p)
+    if note.end != "done" || note.about != plan.own_packages() { return false }
+    // If something should be missing again, the next build starts over.
+    std.sys.Fs.remove(Optimizing.file(p)) catch { _ => () }
+    true
+}
+
+/// Tests of a program whose packages aren't optimized can take ten times as long, but optimizing takes a minute or more. So the packages are built without it at first, and
+/// then this has another process build them as cabal would, behind everything else that the machine does. The plan is made anew when all are there (`Plan.load`).
+fn Build.optimize_packages(b: Build) needs { Machine } {
+    if b.request.better_dir() == "" || !b.plan.has_plain_packages() { return }
+    let about = b.plan.own_packages()
+    let note = Optimizing.read(b.project)
+    if note.about == about && (note.end != "" || note.is_at_work()) { return }
+    let plan = PlanOrder { own: b.request.better_dir(), optimized: true, better: "", names: "", ..b.project.plan_order(b.request, b.plan.tools) }
+    let order = PackagesOrder {
+        plan, units: [], tools: b.plan.tools.clone(), jobs: std.num.max(1, b.jobs() / 2), verbosity: 2, share: 2, unseen: "${b.project.state}/unseen-optimized", about,
+    }
+    let file = "${b.project.state}/optimize-order.json"
+    std.sys.Fs.write_atomic(file, std.json.encode(order)) catch { _ => { return } }
+    b.report.detail("Another process builds this project's packages once more, with optimization: ${b.project.state}/optimizing.log")
+    start_aside("/usr/bin/nice", ["-n", "10", std.sys.Process.self_path() ?? "", "--optimize", file], b.project.root)
+}
+
+/// `fhc --optimize ORDER`: runs `fhc --packages` on the order, and notes how that ends.
+pub fn optimize_process(file: str) -> u8 needs { Machine } fails { std.sys.IoError } {
+    let order: PackagesOrder = std.json.decode(std.sys.Fs.read_text(file)?) catch { _ => { return 1 } }
+    let state = std.path.parent(file) catch { NotFound => { return 1 } }
+    let note = Optimizing { about: order.about.clone(), pid: std.sys.Process.pid().to_u64(), end: "" }
+    std.sys.Fs.write_atomic("$state/optimizing.json", std.json.encode(note))?
+    let c = std.sys.command(std.sys.Process.self_path() ?? "")
+    c.args = ["--packages", file.clone()]
+    c.cwd = order.plan.root.clone()
+    c.env = .Some(order.tools.environment([]))
+    let log: std.sys.Stream = .File { path: "$state/optimizing.log", append: false }
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log.clone(), own_group: false, reset_sigpipe: true })?
+    let good = (move child).close()?.status is .Code { code: 0 }
+    // The project's folder may be gone by now.
+    note.end = if good { "done" } else { "trouble" }
+    std.sys.Fs.write_atomic("$state/optimizing.json", std.json.encode(note))?
+    if good { 0 } else { 1 }
+}

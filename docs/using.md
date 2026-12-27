@@ -84,11 +84,12 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 
 - **fhc ignores `-O` settings in `.cabal` and project files**, because optimizing takes most of a build's time. Pass `-O1` if you want it. Results for `-O0` and `-O1` are
   kept side by side. A module of your project whose source asks for it (`{-# OPTIONS_GHC -O2 #-}`) is optimized in any case.
-- **Packages that aren't built yet aren't optimized either**, for example those of a new commit in `cabal.project`.
-  Even a package that asks for `-O2`, in its `.cabal` file or in a source file, doesn't get it. fhc keeps what it builds in
-  `~/.cache/fhc/store`. It uses the optimized packages in cabal's store too, but never writes there. If your
-  program runs too slowly that way, build once with `-O1` or with `FHC_PACKAGES=cabal`: the real cabal then builds the missing
-  packages into its own store, and fhc uses those from then on.
+- **Packages that no store has are built twice**, for example those of a new commit in `cabal.project`. First fhc builds them without optimization, so that your project can go on
+  after seconds. Then another process builds them with the optimization that cabal would give them, and as soon as all are there, the next build uses those. On a machine that has only GHC,
+  the first build of Cubix with its 89 packages takes 8 s, the optimized ones are ready 26 s later, and then its unit tests take 20 s instead of 200. cabal and GHC need more than
+  5 minutes to get there. `FHC_PACKAGES=optimized` waits for the optimized ones from the start, which suits CI, and `FHC_PACKAGES=plain` leaves it at the first ones.
+- **fhc keeps the packages that it builds in `~/.cache/fhc`.** It uses those in cabal's store too, but never writes there. With `FHC_PACKAGES=cabal` the real cabal builds the missing ones, into
+  its own store.
 - **Programs run on this machine only**, because they load all their packages as one library from `~/.cache/fhc/bundles`. For a program to give away, use `FHC=off cabal install`.
   Another process makes that library after a project's first build, and the next build that links something uses it. Until then programs take 0.2 s to start, and
   from then on 0.02 s. The library takes 100 MB, or 280 MB if a package needs GHC's own
@@ -216,5 +217,5 @@ Editors and other tools that look for `ghc` on PATH do find this one.
   differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`.
 - `FHC_PLANNER=cabal cabal build` has cabal choose the packages.
 - `FHC_PACKAGES=ghc cabal build` has GHC compile the missing packages, which fhc's exact compiler otherwise does as far as it can. To
-  build all of them again, delete `~/.cache/fhc/store`.
+  build all of them again, delete `store` and `optimized` in `~/.cache/fhc`.
 - `FHC=off cabal build` shows what cabal does.
