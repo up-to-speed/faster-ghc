@@ -13,14 +13,10 @@ chain, fhc, which is written in Blood and stands in for cabal and GHC. Its objec
 
 ([speed.md](speed.md) has all commands that Cubix's instructions name, and how this was measured.)
 
-## Your agents wait for GHC
-
-The compiler is most of what an edit waits for.
-
 ## Switch optimization off today
 
-**One line makes our second project build in 59 s instead of 511 s, with the tools you have.** Its first build waits for GHC's optimizer: of the 200 s that
-six modules of one of its components take, 89 % go to the simplifier. Add this to `cabal.project.local`:
+**One line makes our second project (74 modules, 155 packages) build in 59 s instead of 511 s, with the tools you have.** Its first build waits for GHC's optimizer: of the 200 s
+that six of its modules take, 89 % go to the simplifier. Add this to `cabal.project.local`:
 
 ```
 optimization: False
