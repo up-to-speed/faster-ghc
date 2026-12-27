@@ -180,6 +180,12 @@ It compiles about 0.9 million lines a second on one core. These are its stages o
   a loop over rows for each constructor or literal took 60% of this stage's time.
 - **Columns are counted from the last place asked for**, forward only, and eight bytes at a time when it is far.
 
+## The exact compiler leaves out what nobody can see
+
+- **Closed type families over long lists are worked out without a proof of each step** (`src/exact/core/quick_families.blood`). To find a type in a list of two hundred, GHC takes a
+  step for each type and proves every one. Without `-O` none of these proofs gets into a file. Cubix's `SuiMove.IPS.Trans` took 1.7 s with them and takes 0.8 now (on battery, at
+  2.5 GHz). Only what the module has already looked up is used this way, so that interface files are still read in GHC's order, and `-freduction-depth` stops at the same place.
+
 ## The exact compiler can make a big module's code on several processors
 
 `Session.compile` asks how many threads it may take (`fhc.exact.stg.Threads`) when it has the STG of a module, and divides the code generator's work if there is

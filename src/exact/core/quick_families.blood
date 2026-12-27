@@ -1,0 +1,446 @@
+/// Working out closed type families without a proof of each step.
+///
+/// To find a type in a list of two hundred takes a step for each of them. GHC writes every step into the proof that the application equals its result, and makes the
+/// proof smaller later. Without `-O` nobody gets to see one: no coercion goes into the interface, and there are none in the code. What can be seen is whether a proof is
+/// reflexive, and that depends on its two types alone (`optCoercion` makes `Refl` of all proofs between equal types). So one `UnivCo` stands for all steps here.
+///
+/// GHC's functions read interface files, and the order in which they do decides about numbers in the object file. So this part reads nothing. It works with the equations and types
+/// that those functions have looked at, and gives up when it meets anything else: they read nothing new either where it doesn't give up.
+namespace fhc.exact.core
+
+/// The equations that were used in this module, in a form that is quick to go through.
+pub struct QuickFamilies {
+    /// By the ids of axioms: 1 + the place in `families`, or 0
+    priv places: Vec<u32>
+    priv families: Vec<QuickFamily>
+    priv equations: Vec<QuickEquation>
+    /// Both sides of the equations, each application before its arguments, and the uniques of the variables on the left
+    priv left: Vec<QuickPattern>
+    priv right: Vec<QuickResult>
+    priv vars: Vec<u64>
+    /// While something is worked out: what the variables stand for, and the arguments of the families
+    priv bound: Vec<Ty>
+    priv args: Vec<Ty>
+    /// The last two types that were found equal. Each step for a list compares the kind of its elements with the same other one.
+    priv same: (Ty, Ty)
+}
+
+@derive(Copy)
+priv struct QuickFamily { first: u32, count: u32 }
+
+/// `left` and `right` are 1 + the place of that side, or 0 as long as it isn't known. An equation is `odd` if it has something that this part can't deal with.
+@derive(Copy)
+priv struct QuickEquation { branch: u32, left: u32 = 0, right: u32 = 0, vars: u32 = 0, n_vars: u32 = 0, odd: bool = false }
+
+@derive(Copy)
+priv enum QuickPattern {
+    /// A variable where it comes first, and where it comes again
+    New
+    Old { slot: u32 }
+    /// A type constructor before its `n` arguments
+    Con { tc: TyCon, n: u32 }
+    Literal { ty: Ty }
+}
+
+@derive(Copy)
+priv enum QuickResult {
+    Slot { slot: u32 }
+    Con { tc: TyCon, n: u32 }
+    Family { ax: Axiom, n: u32 }
+    /// `+` before its two arguments
+    Sum
+    Number { n: u64 }
+    Literal { ty: Ty }
+}
+
+/// Whether a side of an equation could be put into this form. `Later`: nothing has looked at some part of it yet.
+priv enum Learned { Yes, Later, Never }
+
+/// `Apart`: they are different whatever else becomes known. `Unknown`: that takes more than a look.
+priv enum Fit { Same, Apart, Unknown }
+
+/// What something came to. A number gets its type only at the end.
+@derive(Copy)
+priv enum Worked { Number { n: u64 }, Type { ty: Ty } }
+
+/// Where a part of a right side is: in the result itself, which GHC rewrites until nothing changes any more, in a sum, or in an argument of a family. GHC tries to use an equation before
+/// it works out the arguments. The result is the same, but not how deep it gets, so an argument with a family in it is left to GHC's functions.
+@derive(Copy)
+priv enum Part { Whole, Number, Argument }
+
+/// 1 + the depth of the innermost application so far, as `RewriteEnv.deepest` has it, and the number of equations that were used
+@derive(Copy)
+priv struct Work { deepest: u32 = 0, steps: u32 = 0 }
+
+/// How deep and how far this goes before it leaves the matter to GHC's functions.
+const MAX_QUICK_DEPTH: u32 = 3000
+const MAX_QUICK_STEPS: u32 = 1_000_000
+
+pub fn QuickFamilies.new() -> QuickFamilies { QuickFamilies { places: [], families: [], equations: [], left: [], right: [], vars: [], bound: [], args: [], same: (Ty {}, Ty {}) } }
+
+pub fn QuickFamilies.clear(mut q: QuickFamilies) { q = QuickFamilies.new() }
+
+priv fn QuickFamilies.find(q: QuickFamilies, ax: Axiom) -> u64 {
+    let at = ax.id.to_u64()
+    if at < q.places.len() { q.places[at].to_u64() } else { 0 }
+}
+
+/// Notes that `reduce_ty_fam_app` has used a closed family.
+pub fn Store.note_quick_family(mut s: Store, tc: TyCon) {
+    let ax: Axiom = match s.tycons[tc.id.to_u64()].details { .Family { flavour: .ClosedSyn { ax: x }, .. } => x, _ => Axiom {} }
+    if ax.id == 0 || s.quick.find(ax) != 0 || s.axioms[ax.id.to_u64()].unread { return }
+    let l = s.axioms[ax.id.to_u64()].branches
+    let first = s.quick.equations.len().to_u32()
+    for i in 0..l.len { s.quick.equations.push(QuickEquation { branch: l.from + i }) }
+    s.quick.families.push(QuickFamily { first, count: l.len })
+    while s.quick.places.len() <= ax.id.to_u64() { s.quick.places.push(0) }
+    s.quick.places[ax.id.to_u64()] = s.quick.families.len().to_u32()
+}
+
+/// What a closed family gives for these arguments, and 1 + the depth of the innermost application on the way there. `depth` is that of this one, and `limit` is `-freduction-depth`.
+/// None if there is something on the way that this part doesn't know: then only `reduce_ty_fam_app` can tell.
+pub fn Store.quick_family(mut s: Store, tc: TyCon, tys: Tys, depth: u32, limit: u32) -> Option<(Ty, u32)> {
+    let ax: Axiom = match s.tycons[tc.id.to_u64()].details { .Family { flavour: .ClosedSyn { ax: x }, .. } => x, _ => return .None }
+    if s.quick.find(ax) == 0 { return .None }
+    for i in 0..tys.len {
+        let t = s.ty_at(tys, i)
+        // Who flattens a type looks at all of it.
+        if !s.is_closed(t) || !s.is_settled(t) || s.known.flattened(t).id == 0 { return .None }
+    }
+    s.quick.args.clear()
+    s.quick.bound.clear()
+    for i in 0..tys.len { s.quick.args.push(s.ty_at(tys, i)) }
+    let w = Work {}
+    let found = s.work_out(mut w, ax, 0, depth)
+    if limit != 0 && w.deepest > limit + 1 { return .None }
+    match found {
+        .Some(.Number { n }) => .Some((s.small_nat_ty(n), w.deepest))
+        .Some(.Type { ty }) => .Some((ty, w.deepest))
+        .None => .None
+    }
+}
+
+/// Uses the first equation that fits the arguments from `from` on.
+priv fn Store.work_out(mut s: Store, mut w: Work, ax: Axiom, from: u64, depth: u32) -> Option<Worked> {
+    let known = s.quick.find(ax)
+    w.steps += 1
+    w.deepest = std.num.max(w.deepest, depth + 1)
+    if known == 0 || depth > MAX_QUICK_DEPTH || w.steps > MAX_QUICK_STEPS { return .None }
+    let f = s.quick.families[known - 1]
+    let base = s.quick.bound.len()
+    for i in f.first.to_u64()..(f.first + f.count).to_u64() {
+        if !s.learn_left(i) { return .None }
+        let e = s.quick.equations[i]
+        if s.branches[e.branch.to_u64()].lhs.len.to_u64() != s.quick.args.len() - from { return .None }
+        let at = e.left.to_u64() - 1
+        let fit: Fit = .Same
+        for k in from..s.quick.args.len() {
+            fit = s.fits(base, mut at, s.quick.args[k])
+            if !(fit is .Same) { break }
+        }
+        match fit {
+            .Same => {
+                if !s.learn_right(i) { return .None }
+                let place = s.quick.equations[i].right.to_u64() - 1
+                let out = s.result(mut w, base, mut place, depth + 1, .Whole)
+                s.quick.bound.truncate(base)
+                return out
+            }
+            // All equations before the one that fits must be apart from the arguments.
+            .Apart => s.quick.bound.truncate(base)
+            .Unknown => return .None
+        }
+    }
+    .None
+}
+
+/// What the right side at `at` comes to.
+priv fn Store.result(mut s: Store, mut w: Work, base: u64, mut at: u64, depth: u32, what: Part) -> Option<Worked> {
+    let r = s.quick.right[at]
+    at += 1
+    match r {
+        .Slot { slot } => {
+            let ty = s.quick.bound[base + slot.to_u64()]
+            if !(what is .Whole) { return .Some(.Type { ty }) }
+            let k = match s.known.rewritten(ty, .NomEq) { .Some(x) => x, .None => return .None }
+            if k.depth > 0 { w.deepest = std.num.max(w.deepest, depth + k.depth) }
+            .Some(.Type { ty: k.redn.ty })
+        }
+        .Number { n } => .Some(.Number { n })
+        .Literal { ty } => .Some(.Type { ty })
+        .Con { tc, n } => {
+            let items: Vec<Ty> = []
+            for _ in 0..n {
+                let one = s.result(mut w, base, mut at, depth, what)?
+                items.push(s.type_of(one))
+            }
+            let args = s.add_tys(items)
+            .Some(.Type { ty: s.mk_ty_con_app(tc, args) })
+        }
+        .Family { ax, n } => {
+            if what is .Argument { return .None }
+            let from = s.quick.args.len()
+            for _ in 0..n {
+                let one = s.result(mut w, base, mut at, depth, .Argument)?
+                let ty = s.type_of(one)
+                s.quick.args.push(ty)
+            }
+            let out = s.work_out(mut w, ax, from, depth)
+            s.quick.args.truncate(from)
+            out
+        }
+        .Sum => {
+            if what is .Argument { return .None }
+            w.deepest = std.num.max(w.deepest, depth + 1)
+            let first_waits = s.quick.right[at] is .Family { .. } | .Sum
+            let first = s.result(mut w, base, mut at, depth, .Number)?
+            let second_waits = s.quick.right[at] is .Family { .. } | .Sum
+            let second = s.result(mut w, base, mut at, depth, .Number)?
+            let a = s.number(first)?
+            let b = s.number(second)?
+            // `0 + x` is `x` before anybody works out `x`.
+            if a == 0 && second_waits || b == 0 && first_waits || a > 1 << 62 || b > 1 << 62 { return .None }
+            .Some(.Number { n: a + b })
+        }
+    }
+}
+
+priv fn Store.type_of(mut s: Store, w: Worked) -> Ty { match w { .Number { n } => s.small_nat_ty(n), .Type { ty } => ty } }
+
+/// The number that something came to, if it is one and not too large.
+priv fn Store.number(s: Store, w: Worked) -> Option<u64> { match w { .Number { n } => .Some(n), .Type { ty } => s.small_number(ty) } }
+
+priv fn Store.small_number(s: Store, t: Ty) -> Option<u64> {
+    match s.types[t.id.to_u64()] {
+        .Num { value } => if value.negative || value.len > 1 { .None } else if value.len == 0 { .Some(0) } else { .Some(s.limbs[value.from.to_u64()]) }
+        _ => .None
+    }
+}
+
+// ---- Comparing ----
+
+/// Compares a type with the pattern at `at`, which goes on to what follows it.
+priv fn Store.fits(mut s: Store, base: u64, mut at: u64, t: Ty) -> Fit {
+    let p = s.quick.left[at]
+    at += 1
+    match p {
+        .New => {
+            s.quick.bound.push(t)
+            .Same
+        }
+        .Old { slot } => s.fit_of(s.quick.bound[base + slot.to_u64()], t)
+        .Literal { ty } => s.fit_of(ty, t)
+        .Con { tc, n } => {
+            let (con, args) = match s.plain_app(t) { .Some(x) => x, .None => return .Unknown }
+            if !s.same_tycon(con, tc) { return .Apart }
+            if args.len != n { return .Unknown }
+            for i in 0..n {
+                let fit = s.fits(base, mut at, s.ty_at(args, i))
+                if !(fit is .Same) { return fit }
+            }
+            .Same
+        }
+    }
+}
+
+/// Compares two types without variables.
+priv fn Store.fit_of(mut s: Store, a: Ty, b: Ty) -> Fit {
+    if a == b || s.quick.same == (a, b) { return .Same }
+    match (s.types[a.id.to_u64()], s.types[b.id.to_u64()]) {
+        (.ConApp { tc: t1, args: l1 }, .ConApp { tc: t2, args: l2 }) => if l1.len == 0 && l2.len == 0 && s.same_tycon(t1, t2) { return .Same }
+        _ => {}
+    }
+    let fit = s.fit_of_expanded(s.without_synonym(a), s.without_synonym(b))
+    if fit is .Same { s.quick.same = (a, b) }
+    fit
+}
+
+priv fn Store.fit_of_expanded(mut s: Store, a: Ty, b: Ty) -> Fit {
+    match (s.types[a.id.to_u64()], s.types[b.id.to_u64()]) {
+        (.ConApp { tc: t1, args: l1 }, .ConApp { tc: t2, args: l2 }) => {
+            let plain = s.is_plain_tycon(t1) is .Yes && s.is_plain_tycon(t2) is .Yes
+            if !s.same_tycon(t1, t2) { return if plain { .Apart } else { .Unknown } }
+            if l1.len != l2.len { return .Unknown }
+            // With equal arguments they are equal, whatever the type constructor is.
+            for i in 0..l1.len {
+                let fit = s.fit_of(s.ty_at(l1, i), s.ty_at(l2, i))
+                if !(fit is .Same) { return if plain { fit } else { .Unknown } }
+            }
+            .Same
+        }
+        (.Num { .. }, .Num { .. }) | (.Str { .. }, .Str { .. }) | (.Char { .. }, .Char { .. }) => if s.eq_type(a, b) { .Same } else { .Apart }
+        // The kinds of what is compared, most of the time
+        (.Fun { af: f1, mult: m1, arg: a1, res: r1 }, .Fun { af: f2, mult: m2, arg: a2, res: r2 }) => {
+            if f1 == f2 && s.fit_of(m1, m2) is .Same && s.fit_of(a1, a2) is .Same && s.fit_of(r1, r2) is .Same { .Same } else { .Unknown }
+        }
+        _ => .Unknown
+    }
+}
+
+/// The type constructor and the arguments of a type, if it is an application of a type constructor that equals no other one.
+priv fn Store.plain_app(mut s: Store, t: Ty) -> Option<(TyCon, Tys)> {
+    let (tc, args) = match s.types[s.without_synonym(t).id.to_u64()] { .ConApp { tc: x, args: l } => (x, l), _ => return .None }
+    if s.is_plain_tycon(tc) is .Yes { .Some((tc, args)) } else { .None }
+}
+
+/// What a type stands for, as far as its outermost type constructor goes.
+priv fn Store.without_synonym(mut s: Store, whole: Ty) -> Ty {
+    let t = whole
+    for _ in 0..100 {
+        let tc = match s.types[t.id.to_u64()] { .ConApp { tc: x, .. } => x, _ => return t }
+        if !(s.tycons[tc.id.to_u64()].details is .Synonym { .. }) { return t }
+        let seen = s.core_view(t)
+        if seen.id == 0 { return t }
+        t = seen
+    }
+    t
+}
+
+/// Whether applications of a type constructor are equal only if they have the same one and equal arguments. `Type` and `Constraint` aren't quite apart for GHC, and it has another form for functions.
+priv fn Store.is_plain_tycon(s: Store, tc: TyCon) -> Learned {
+    match s.tycons[tc.id.to_u64()].details {
+        .Unloaded | .Tc { .. } => .Later
+        .Synonym { .. } | .Family { .. } => .Never
+        _ => match s.tycon_unique(tc) {
+            fhc.exact.builtin.TYPE_TYCON_KEY | fhc.exact.builtin.CONSTRAINT_TYCON_KEY | fhc.exact.builtin.FUN_TYCON_KEY => .Never
+            fhc.exact.builtin.TC_ARROW_TYCON_KEY | fhc.exact.builtin.CT_ARROW_TYCON_KEY | fhc.exact.builtin.CC_ARROW_TYCON_KEY => .Never
+            _ => .Yes
+        }
+    }
+}
+
+// ---- Equations ----
+
+/// Whether the left side of an equation is there. Puts it into this form if it can be.
+priv fn Store.learn_left(mut s: Store, i: u64) -> bool {
+    let e = s.quick.equations[i]
+    if e.left != 0 { return true }
+    if e.odd { return false }
+    let b = s.branches[e.branch.to_u64()]
+    let (at, vars) = (s.quick.left.len(), s.quick.vars.len())
+    let how: Learned = if b.cvs.len > 0 { .Never } else { .Yes }
+    for k in 0..b.lhs.len { if how is .Yes { how = s.learn_pattern(s.ty_at(b.lhs, k), vars) } }
+    if how is .Yes {
+        e.left = at.to_u32() + 1
+        e.vars = vars.to_u32()
+        e.n_vars = (s.quick.vars.len() - vars).to_u32()
+    } else {
+        s.quick.left.truncate(at)
+        s.quick.vars.truncate(vars)
+        e.odd = how is .Never
+    }
+    s.quick.equations[i] = e
+    e.left != 0
+}
+
+priv fn Store.learn_pattern(mut s: Store, t: Ty, vars: u64) -> Learned {
+    match s.types[t.id.to_u64()] {
+        .Var { v } => {
+            let unique = s.unique(v)
+            for i in vars..s.quick.vars.len() {
+                if s.quick.vars[i] == unique {
+                    s.quick.left.push(.Old { slot: (i - vars).to_u32() })
+                    return .Yes
+                }
+            }
+            s.quick.vars.push(unique)
+            s.quick.left.push(.New)
+            .Yes
+        }
+        .ConApp { tc, args } => {
+            let how = s.is_plain_tycon(tc)
+            if !(how is .Yes) { return how }
+            s.quick.left.push(.Con { tc, n: args.len })
+            for i in 0..args.len {
+                let one = s.learn_pattern(s.ty_at(args, i), vars)
+                if !(one is .Yes) { return one }
+            }
+            .Yes
+        }
+        .Num { .. } | .Str { .. } | .Char { .. } => {
+            s.quick.left.push(.Literal { ty: t })
+            .Yes
+        }
+        .Later { .. } => .Later
+        _ => .Never
+    }
+}
+
+/// The same for the right side of an equation whose left side is there.
+priv fn Store.learn_right(mut s: Store, i: u64) -> bool {
+    let e = s.quick.equations[i]
+    if e.right != 0 { return true }
+    if e.odd { return false }
+    let at = s.quick.right.len()
+    let how = s.learn_result(s.branches[e.branch.to_u64()].rhs, e)
+    if how is .Yes { e.right = at.to_u32() + 1 } else {
+        s.quick.right.truncate(at)
+        e.odd = how is .Never
+    }
+    s.quick.equations[i] = e
+    e.right != 0
+}
+
+priv fn Store.learn_result(mut s: Store, t: Ty, e: QuickEquation) -> Learned {
+    match s.types[t.id.to_u64()] {
+        .Var { v } => {
+            for i in 0..e.n_vars {
+                if s.quick.vars[(e.vars + i).to_u64()] == s.unique(v) {
+                    s.quick.right.push(.Slot { slot: i })
+                    return .Yes
+                }
+            }
+            .Never
+        }
+        .ConApp { tc, args } => {
+            match s.tycons[tc.id.to_u64()].details {
+                .Family { flavour: .ClosedSyn { ax }, .. } => {
+                    if ax.id == 0 { return .Never }
+                    s.quick.right.push(.Family { ax, n: args.len })
+                }
+                .Family { flavour: .BuiltIn { fam }, .. } => {
+                    if !is_sum(fam) || args.len != 2 { return .Never }
+                    s.quick.right.push(.Sum)
+                }
+                .Family { flavour: .Unread { .. }, .. } => return .Later
+                _ => {
+                    let how = s.is_plain_tycon(tc)
+                    if !(how is .Yes) { return how }
+                    if !s.is_kind_read(tc) { return .Later }
+                    s.quick.right.push(.Con { tc, n: args.len })
+                }
+            }
+            for i in 0..args.len {
+                let one = s.learn_result(s.ty_at(args, i), e)
+                if !(one is .Yes) { return one }
+            }
+            .Yes
+        }
+        .Num { .. } => {
+            s.quick.right.push(match s.small_number(t) { .Some(n) => .Number { n }, .None => .Literal { ty: t } })
+            .Yes
+        }
+        .Str { .. } | .Char { .. } => {
+            s.quick.right.push(.Literal { ty: t })
+            .Yes
+        }
+        .Later { .. } => .Later
+        _ => .Never
+    }
+}
+
+/// Whether somebody has looked at the kind of a type constructor, as `rewrite_args_tc` does.
+priv fn Store.is_kind_read(s: Store, tc: TyCon) -> bool {
+    let d = s.tycons[tc.id.to_u64()]
+    for i in 0..d.binders.len { if s.is_later(s.var_type(s.binder_at(d.binders, i).v)) { return false } }
+    let at = d.res_kind
+    for _ in 0..100 {
+        match s.types[at.id.to_u64()] {
+            .Later { .. } => return false
+            .Fun { res, .. } => at = res
+            .ConApp { tc: k, .. } => return !(s.tycons[k.id.to_u64()].details is .Unloaded)
+            _ => return true
+        }
+    }
+    false
+}
