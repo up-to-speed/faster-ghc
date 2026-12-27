@@ -70,6 +70,18 @@ ask for a password. `out/cabal`, this program without fhc, clones everything: th
 **C, C++ and assembler files of a component are compiled at the same time**, at most eight for each component, and one after another with
 `-j1`. Their messages come in the order of the files.
 
+## Plans like those of other versions
+
+**fhc plans the way the project's own cabal does, from version 3.10.3 to 3.18.2.** All of them choose the same packages, because their solvers work the same way.
+[`like.blood`](../src/cabal/plan/like.blood) says where their plans differ:
+
+- 3.10 leaves the compiler's abi out of the names of the store and of the packages in it.
+- 3.16 has a unit for each component of a package with a `configure` script, not one for all of it.
+- 3.18 gives GHC `-hide-all-packages` everywhere, which changes the names of all packages in the store.
+
+The versions also write the list of Hackage's packages in three layouts. We read them all, while the originals make the list anew. Only the planner knows other versions.
+All commands but builds are left to a cabal that isn't 3.14.1.0.
+
 ## Tests
 
 `tests/cabal/run.sh` takes 70 seconds on fast cores and doesn't need the original, whose answers are recorded. They depend on the folder's name, because cabal
@@ -80,6 +92,7 @@ differs.
   of GHC, `ar`, `ld` and so on. Stand-ins take the place of these programs (`src/cabal/mock.blood`): they answer
   questions as the real ones do, note how they are called, and write small files.
 - `plans.py` plans 157 packages from Hackage and compares `plan.json`. They have to lie in the folder `$HACKAGE`, unpacked as `NAME-VERSION/NAME-VERSION`.
+- `versions.py CABAL..` plans them with other versions of cabal, which you have to name, and with fhc's driver.
 - `update.py` runs `cabal update`, downloads, and projects with parts from the network against a server of its own, which
   also sends files that are damaged, too short, wrongly signed or missing.
 - `proxy.py` fetches the same without a proxy, through one that passes only https, and through one that passes only http.

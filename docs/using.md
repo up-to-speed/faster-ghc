@@ -182,8 +182,8 @@ fhc says so on standard error, then cabal gets the same words:
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). The real one is
 only started for commands that the port lacks, such as `fetch`, `user-config` and `upload`, and always with `FHC_PLANNER=cabal`.
 
-fhc chooses the versions of the packages you depend on itself, the way cabal 3.14.1.0 does. If your cabal is another
-version, or the project has something fhc's planner lacks, cabal chooses them and also builds the missing ones: `-v2` says
+fhc chooses the versions of the packages you depend on itself, and makes the plan that your cabal would make, if that is version 3.10.3, 3.12, 3.14, 3.16 or 3.18. If it is
+another one, or the project has something fhc's planner lacks, cabal chooses them and also builds the missing ones: `-v2` says
 why, and `FHC_PLANNER=cabal` always has cabal do it.
 
 ## The compiler and the tools without cabal

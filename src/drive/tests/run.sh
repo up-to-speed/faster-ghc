@@ -373,10 +373,10 @@ check "two builds at once take turns" 0 "^Up to date$" both
 "$fhc" clean; rm -rf dist-newstyle/fhc
 check "clean takes the links to programs away" 1 "" test -L $program/shapely
 check "a build after clean compiles everything" 0 "Compiling .*Data.Shape.Embedded" env FHC_SHARE=off "$fhc" build all
-if [ "$(cabal --numeric-version)" = 3.14.1.0 ]; then
+case $(cabal --numeric-version) in 3.10.3.0 | 3.1[2468].*)
     check "fhc plans without cabal" 1 "" test -d dist-newstyle/fhc/cabal/src
-    check "fhc's plan is cabal's" 0 "" diff "$tmp/plan" <(plan)
-fi
+    check "fhc's plan is cabal's" 0 "" diff "$tmp/plan" <(plan) ;;
+esac
 shim=$here/../../../bin/cabal
 # It starts out/fhc. If FHC_PROGRAM is another, that has something to do, and says -O0 where cabal says -O1.
 check "the shim builds with fhc" 0 "^Up to date$|^Build profile: .* -O0$" "$shim" build all
@@ -392,6 +392,10 @@ done
 mkdir "$tmp/same"; printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "cabal gets: $*"\n' >"$tmp/same/cabal"; chmod +x "$tmp/same/cabal"
 check "fhc's own cabal stands in for the same version" 0 "!cabal gets" env "PATH=$tmp/same:$PATH" "$fhc" path --store-dir
 check "the real cabal has the other commands" 0 "^cabal gets: user-config diff$" env "PATH=$tmp/same:$PATH" "$fhc" user-config diff
+mkdir "$tmp/newer"; sed s/3.14.1.0/3.16.1.0/ "$tmp/same/cabal" >"$tmp/newer/cabal"; chmod +x "$tmp/newer/cabal"
+newer() { PATH=$tmp/newer:$PATH "$fhc" build all && grep -o '"cabal-version":"[0-9.]*"' dist-newstyle/fhc/cabal/cache/plan.json; }
+check "fhc plans like another version of cabal" 0 '^"cabal-version":"3.16.1.0"$' newer
+check "and only plans in its place" 0 "^cabal gets: path --store-dir$" env "PATH=$tmp/newer:$PATH" "$fhc" path --store-dir
 
 # What fhc can't build goes to cabal: here a script that plans with the real one and otherwise only
 # says what it was asked.
