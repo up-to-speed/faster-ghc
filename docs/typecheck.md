@@ -17,15 +17,21 @@ where GHC's name has no prefix of its own. `tc.s` is the `Store` with names, typ
 | `setSrcSpan l m` | `let outer = tc.lcl; tc.at(l); ..; tc.lcl = outer` |
 | `newUnique` | `tc.new_unique()` |
 | `Bag a` | `Bag<T>`: `tc.s.hs.{unit_bag, join, snoc, cons, elems}` |
-| `failWithTc`, `addErrTc` | `fail tc.err("TcRnUnboundName")` |
+| `addErrTc err` | `tc.tc_err("TcRnX", CODE, "text with %", [.Name(n)])`: notes the error and goes on ([messages.md](messages.md)) |
+| `failWithTc err` | `fail tc.fail_with(..)` with the same arguments: notes it and gives up |
+| `failM` | `fail tc.stop_told()` |
+| an error whose words we haven't ported | `fail tc.err("TcRnX")` |
 | something we haven't ported | `fail tc.lacks("arrow notation")` |
-| `recoverM`, `attemptM`, `mapAndRecoverM` | just run the argument |
-| `addErrCtxt`, `traceTc`, everything that prints | left out |
-| `addDiagnostic` | `tc.warn("unused-imports", span)` |
+| `recoverM r m`, `attemptM`, `mapAndRecoverM` | `let a = tc.begin_attempt(); m catch { e => { tc.recover(a, e)?; r } }; tc.end_attempt(a)` |
+| `checkNoErrs m`, `askNoErrs m` | `let c = tc.begin_check(); ..; tc.end_check(c)?` or `tc.end_ask(c)` |
+| `addErrCtxt` | `tc.push_ctxt(what)`; `tc.leave(outer)` takes it off again |
+| `addDiagnostic` | `tc.warn_of("unused-imports", span, msg)` |
+| `traceTc` | left out |
 | `readMetaTyVar`, `writeMetaTyVar`, `CoercionHole`s | a variable's `MetaInfo` in the `Store`; `s.hole_value`, `s.set_hole_value` |
 
-**The first error ends the module.** GHC then compiles it again and words the message, so we never build one: `GHC.Tc.Errors` isn't ported. Where GHC
-tries something and goes on after a failure (`tcCheckGivens` of the pattern checker, `simplifyTop` of a hole), use `try .. catch`.
+**Go on after an error where GHC does.** It tells as many errors as it finds in one run, so every place where it catches a failure needs an attempt here
+(`tc/attempt.blood`). Only an error whose words we haven't ported ends the module at once: GHC then compiles it again and says everything. Where GHC tries something and only wants
+to know whether it failed (`tcCheckGivens` of the pattern checker, `simplifyTop` of a hole), use `try .. catch`.
 
 **Take unique numbers where GHC does, in its order**, even if the result is thrown away. The order in which GHC sorts bindings, constraints and
 free variables often is that of the numbers.

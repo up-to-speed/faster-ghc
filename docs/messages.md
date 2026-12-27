@@ -1,9 +1,9 @@
 # What the compiler tells the user
 
 A module with warnings or errors doesn't go to GHC: the exact compiler prints what `ghc -c` prints, to the byte. That covers every warning of `-Wall` in our corpus of Hackage
-packages, those that `-Werror` makes errors, and the errors that people run into most: names that aren't in scope, types that don't match, missing instances, missing modules, syntax
-errors. "Errors", below, lists the kinds, and those that still go to GHC, which compiles the module again and words them. So does every message that nobody has ported yet: nothing
-wrong is ever compiled silently.
+packages, those that `-Werror` makes errors, and nearly all errors: syntax, names, types, instances, missing modules, and wrong declarations of types, classes and instances.
+"Errors", below, lists the kinds, and the few that still go to GHC, which compiles the module again and words them. So does every message that nobody has ported yet: nothing wrong is
+ever compiled silently.
 
     let made = finish_module(mut m)?                 // fails with `NotCompiled { messages, .. }` if the module is refused: `messages` is all that GHC says about it, or
                                                      // empty if GHC has to say it
@@ -20,6 +20,8 @@ wrong is ever compiled silently.
 | `msg/unsolved` | `Tc/Errors` | which of the constraints that can't be solved are told, and in which order |
 | `msg/{mismatch,no_instance,unbound,holes}` | `Tc/Errors`, `Tc/Errors/Ppr`, `Rename/Unbound` | the reports about them: types that don't match, missing or ambiguous instances, names that aren't in scope and what GHC suggests, holes in types |
 | `msg/hole_fits` | `Tc/Errors/Hole` | the values in scope that fit into a typed hole |
+| `msg/tc_errors` | `Tc/Errors/Ppr`, `Tc/Errors/Types` | the errors of the type checker, whose words stand at the place that notices them |
+| `tc/deriv_errors` | `Tc/Errors/Ppr`, `Tc/Deriv/Utils` | why an instance can't be derived |
 | `tc/attempt` | `Tc/Utils/Monad` (`recoverM`, `checkNoErrs`, ..) | going on with the next declaration after an error |
 | `msg/report` | `Types/Error`, `Utils/Error`, `Driver/Errors` | order, first line, bullets, excerpt of the source |
 | `ppr/*` | `Utils/Ppr`, `Hs/*`, `Iface/Type`, `Core/Ppr`, `Types/Name/Ppr` | documents, and how types, expressions, patterns, declarations and Core are printed |
@@ -83,6 +85,12 @@ module are of these kinds:
 - **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
   without a binding, extensions that aren't on, operators without a clear precedence, `do` blocks with a wrong last statement, names used at the wrong stage of a splice. The texts are
   in `msg/rn_errors.blood`, "Perhaps you meant .." and the other suggestions in `msg/unbound.blood`.
+- **What the type checker refuses by itself:** wrong declarations of types, classes, families, instances and pattern synonyms, classes that can't be derived, kinds that don't match,
+  wrong numbers of arguments, types that an extension has to allow, foreign imports, record updates, imports that aren't safe. The code and the words stand where the error is noticed,
+  as a text with gaps (`msg/tc_errors.blood` says how it is written):
+
+      fail tc.fail_with("TcRnTyThingUsedWrong", 10969, "Type variable ‘%’ used as a type", [.Name(name)])
+
 - **Modules that aren't there** (`src/ghc/missing.blood`), with the packages that hide them and the modules with a similar name. Who runs the compiler says where a missing module could
   be: `Session.compile` asks its argument `explain`. Our `ghc` knows the packages already; the driver reads their databases at that moment.
 - **What the parser refuses** (`msg/parse_errors.blood`). The exact parser stops at the first token that it can't use, but GHC often objects somewhere else, because it reads patterns
@@ -94,12 +102,14 @@ module are of these kinds:
   `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. An unknown option still goes to GHC, because fhc has no list of all options.
 - **Warnings that `-Werror` makes errors.**
 
-Still with GHC: wrong declarations of types, classes and instances, modules that import themselves, and what the C preprocessor refuses.
+Still with GHC: differences between a module and its hs-boot file, modules that import themselves, a few errors of the desugarer (strict bindings at the top level, for example), and
+what the C preprocessor refuses.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
 Warnings are lost then, as with GHC. The renamer does the same with `tc.rn_err(why, error)`: a name that isn't in scope becomes an unbound name, and the declarations after it are
-renamed as well. **All other errors stop the module at once,** with `fail tc.err("TcRnX")`. Such a stop isn't told, and GHC compiles the module again.
+renamed as well. In the type checker, `tc.tc_err(..)` notes an error and goes on, and `fail tc.fail_with(..)` notes it and gives up the declaration, as GHC's `addErrTc` and
+`failWithTc` do. **An error without a text stops the module at once,** with `fail tc.err("TcRnX")`. Such a stop isn't told, and GHC compiles the module again.
 
 Two rules keep a list of errors complete:
 

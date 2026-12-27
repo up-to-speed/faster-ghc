@@ -187,7 +187,7 @@ pub fn Tc.tc_expr(mut tc: Tc, e: HsExpr, res: ExpType) -> HsExpr fails { Stop } 
             let new = tc.tc_record_binds(like, args[..], fields)?
             let whole = tc.bare_expr(.RecordCon { con_expr: tc.s.mk_hs_wrap(wrap, fun), con: LId.of(like.idp(), con.span), fields: new })
             let ret = tc.tc_wrap_result_mono(e, whole, ty, res)
-            tc.check_missing_fields(like, fields, args[..])?
+            tc.check_missing_fields(like, fields, args[..])
             ret
         }
         .RecordUpd { e: record, fields } => match tc.s.hs.record_update(fields) {
@@ -344,7 +344,12 @@ priv fn Tc.tc_record_binds(mut tc: Tc, con: ConLike, tys: [Ty], fields: RecordEx
         let sel = x.field.sel.name()
         let at = 0u32
         while at < labels.len && tc.s.field_at(labels, at).selector != sel { at += 1 }
-        if at == labels.len { fail tc.err("TcRnNotInScope") }
+        if at == labels.len {
+            // `badFieldConErr`: GHC goes on without the field.
+            let name = tc.s.con_like_name(con)
+            tc.rn_err("TcRnInvalidRecordField", .InvalidRecordField { con: name, label: tc.env_text(tc.rdr_occ(x.field.label)) })
+            continue
+        }
         let ty = tys[at.to_u64()]
         let around = tc.lcl.ctxt
         tc.push_ctxt(.Field { label: tc.s.field_at(labels, at).label })
@@ -361,12 +366,14 @@ priv fn Tc.tc_record_binds(mut tc: Tc, con: ConLike, tys: [Ty], fields: RecordEx
 }
 
 /// `checkMissingFields`
-priv fn Tc.check_missing_fields(mut tc: Tc, con: ConLike, fields: RecordExprs, tys: [Ty]) fails { Stop } {
+priv fn Tc.check_missing_fields(mut tc: Tc, con: ConLike, fields: RecordExprs, tys: [Ty]) {
     let labels = tc.s.con_like_field_labels(con)
     let n = tc.s.con_like_arity(con)
     let given = tc.s.hs.record_exprs(fields).fields
     let any = false
     let missing: Vec<(Str, Ty)> = []
+    let strict: Vec<(Str, Ty)> = []
+    let any_strict = false
     for i in 0..n {
         let there = false
         if labels.len > 0 {
@@ -374,13 +381,35 @@ priv fn Tc.check_missing_fields(mut tc: Tc, con: ConLike, fields: RecordExprs, t
             for k in 0..given.len { if tc.s.hs.record_expr(tc.s.hs.at(given, k)).field.sel.name() == sel { there = true } }
         }
         if there { continue }
-        if tc.s.con_like_field_is_strict(con, i) { fail tc.err("TcRnMissingStrictFields") }
+        if tc.s.con_like_field_is_strict(con, i) {
+            any_strict = true
+            if labels.len > 0 { strict.push((tc.s.field_at(labels, i).label, tys[i.to_u64()])) }
+            continue
+        }
         any = true
         if labels.len > 0 { missing.push((tc.s.field_at(labels, i).label, tys[i.to_u64()])) }
+    }
+    if any_strict {
+        tc.missing_strict_fields(con, strict[..])
+        if labels.len == 0 { return }
     }
     if !any { return }
     for i in 0..missing.len() { missing[i].1 = tc.s.zonk_tc_type(missing[i].1) }
     tc.warn_here("missing-fields", .MissingFields { con, fields: missing })
+}
+
+/// Constructors that need `strict` can't do without: GHC tells them all and goes on.
+@cold
+priv fn Tc.missing_strict_fields(mut tc: Tc, con: ConLike, strict: [(Str, Ty)]) {
+    let name = tc.s.con_like_name(con)
+    let pieces: Vec<Piece> = [.Name(name)]
+    let text = "Constructor ‘%’ does not have the required strict field(s)${if strict.len() > 0 { ":" } else { "" }}"
+    for i in 0..strict.len() {
+        text = "$text\n  % :: %"
+        pieces.push(.Str(strict[i].0))
+        pieces.push(.Type(tc.s.zonk_tc_type(strict[i].1)))
+    }
+    tc.tc_err("TcRnMissingStrictFields", 95909, text, pieces[..])
 }
 
 // ---- Static pointers ----
@@ -396,7 +425,15 @@ priv fn Tc.tc_static(mut tc: Tc, fvs: NameSet, e: HsExpr, res: ExpType) -> HsExp
     let wanted = tc.end_capture(c)
     let names: Vec<u32> = []
     tc.s.maps.values(fvs.map, mut names)
-    for n in names { if !tc.is_closed_name(fhc.exact.Map64 {}, NameId { id: n }) { fail tc.err("TcRnStaticFormNotClosed") } }
+    // `checkClosedInStaticForm`
+    for n in names {
+        let name = NameId { id: n }
+        let pieces: Vec<Piece> = [.Name(name)]
+        let why = tc.why_not_closed(fhc.exact.Map64 {}, name, mut pieces)
+        if why.len() == 0 { continue }
+        let text = "‘%’ is used in a static form but it is not closed because it\n${std.text.join(why, "\r")}"
+        tc.tc_err("TcRnStaticFormNotClosed", 88431, text, pieces[..])
+    }
     let typeable = tc.s.known_class(fhc.exact.builtin.TYPEABLE_CLASS_KEY)
     let orig = tc.add_origin(.Static)
     let ev = tc.emit_wanted_ev_var(orig, tc.s.mk_class_pred(typeable, tc.s.add_tys([tc.s.wired.lifted_type_kind, ty])))
@@ -410,20 +447,35 @@ priv fn Tc.tc_static(mut tc: Tc, fvs: NameSet, e: HsExpr, res: ExpType) -> HsExp
     tc.s.mk_hs_wrap_co(co, tc.bare_expr(.App { fun, arg }))
 }
 
-/// `checkClosed`: whether a name stands for something without free variables of this function; `seen` are names being looked at.
-priv fn Tc.is_closed_name(mut tc: Tc, seen: fhc.exact.Map64, name: NameId) -> bool {
-    match tc.lookup_lcl_env(name) {
-        .Some(.Id { info, .. }) => match info {
-            .ClosedLet => true
-            .NotLetBound => false
-            .NonClosedLet { rhs_names, closed_type } => {
-                let now = tc.s.maps.insert(seen, tc.unique_of(name), 1)
-                let names: Vec<u32> = []
-                tc.s.maps.values(rhs_names.map, mut names)
-                for n in names { if !tc.s.maps.has(now, tc.unique_of(NameId { id: n })) && !tc.is_closed_name(now, NameId { id: n }) { return false } }
-                closed_type
+/// `checkClosed` and `explain`: nothing if a name stands for something without free variables of this function, else the parts of a sentence that say why it
+/// doesn't. `seen` are names being looked at.
+priv fn Tc.why_not_closed(mut tc: Tc, seen: fhc.exact.Map64, name: NameId, mut pieces: Vec<Piece>) -> Vec<str> {
+    let .Some(.Id { v, info }) = tc.lookup_lcl_env(name) else { return [] }
+    match info {
+        .ClosedLet => []
+        .NotLetBound => ["is not let-bound."]
+        .NonClosedLet { rhs_names, closed_type } => {
+            let now = tc.s.maps.insert(seen, tc.unique_of(name), 1)
+            for n in tc.name_set_elems_stable(rhs_names) {
+                if tc.s.maps.has(now, tc.unique_of(n)) { continue }
+                let had = pieces.len()
+                pieces.push(.Name(n))
+                let reason = tc.why_not_closed(now, n, mut pieces)
+                if reason.len() == 0 {
+                    pieces.truncate(had)
+                    continue
+                }
+                let parts: Vec<str> = []
+                if reason[0].starts_with("uses ") { parts.push("uses ‘%’ which") } else { reason[0] = "uses ‘%’ which ${reason[0]}" }
+                for r in reason { parts.push(r.clone()) }
+                return parts
             }
+            if closed_type { return [] }
+            let vars: Vec<u32> = []
+            tc.s.maps.values(tc.s.ty_co_vars_of_type(tc.s.var_type(v)), mut vars)
+            let shown: Vec<Var> = [Var { id: x } for x in vars]
+            pieces.push(.QuotedVars(tc.s.add_vars(shown[..])))
+            ["has a non-closed type because it contains the", "type variables: %"]
         }
-        _ => true
     }
 }

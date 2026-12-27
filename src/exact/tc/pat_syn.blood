@@ -12,14 +12,31 @@ fn Tc.tc_pat_syn_decl(mut tc: Tc, span: Span, bind: PatSynBind, sigs: fhc.exact.
     tc.push_ctxt(.PatSyn { name: d.name.id.name() })
     let sig = tc.sig_of(sigs, d.name.id.name())
     let a = tc.begin_attempt()
-    // `recoverPSB` isn't ported.
     match tc.sig_node(sig) {
-        .Missing => tc.tc_infer_pat_syn_decl(d, prags, mut out) catch { e => fail e.untold() }
-        .PatSyn { sig: info } => tc.tc_check_pat_syn_decl(d, info, prags, mut out) catch { e => fail e.untold() }
+        .Missing => tc.tc_infer_pat_syn_decl(d, prags, mut out) catch { e => tc.recover_pat_syn(a, d, e)? }
+        .PatSyn { sig: info } => tc.tc_check_pat_syn_decl(d, info, prags, mut out) catch { e => tc.recover_pat_syn(a, d, e)? }
         _ => tc.s.panic("tcPatSynDecl")
     }
     tc.end_attempt(a)
     tc.leave(outer)
+}
+
+/// `recoverPSB`: in the place of a synonym that is wrong stands one that fits everything: `P :: forall a. a`.
+@cold
+priv fn Tc.recover_pat_syn(mut tc: Tc, a: Attempt, d: PatSynBindData, e: Stop) fails { Stop } {
+    tc.recover(a, e)?
+    let name = d.name.id.name()
+    let matcher = tc.new_implicit_binder(name, "$$m")
+    let alpha = tc.s.mk_template_ty_var(0, tc.s.wired.lifted_type_kind)
+    let univ = tc.s.add_binders([Binder { v: alpha, vis: .Specified }])
+    let result = tc.s.mk_ty_var_ty(alpha)
+    let matcher_ty = tc.s.mk_for_all_ty(alpha, .Specified, result)
+    tc.s.patsyns.push(PatSynData {
+        name, args: Tys {}, infix: d.args is .Infix { .. }, fields: fhc.exact.List {}, univ, req_theta: Tys {}, ex: Binders {}, prov_theta: Tys {}, result, matcher, matcher_ty
+        matcher_void: true, builder: NameId {}, builder_ty: Ty {}, builder_void: false
+    })
+    let ps = PatSyn { id: (tc.s.patsyns.len() - 1).to_u32() }
+    tc.tc_extend_global_env([.PatSyn { ps }])
 }
 
 /// `collectPatSynArgInfo`: the variables that are the synonym's arguments.
@@ -72,9 +89,9 @@ priv fn Tc.tc_infer_pat_syn_decl(mut tc: Tc, d: PatSynBindData, prags: PragEnv, 
     let capture = tc.begin_capture()
     let r = tc.simplify_infer(level, .NoRestrictions, [], tc.s.hs.list(names[..]), tc.s.add_tys(taus[..]), wanted)?
     let residual = tc.end_capture(capture)
-    let said = tc.begin_group()
-    let top_binds = tc.simplify_top_or_stop(residual)?
-    tc.end_group(said)
+    let check = tc.begin_check()
+    let top_binds = tc.simplify_top(residual)?
+    tc.end_check(check)?
     tc.add_top_ev_binds(tc.s.hs.bag_of(top_binds))
 
     let preds = tc.s.stack.len()
@@ -92,26 +109,42 @@ priv fn Tc.tc_infer_pat_syn_decl(mut tc: Tc, d: PatSynBindData, prags: PragEnv, 
     }
     let arg_tys: Vec<Ty> = []
     let arg_exprs: Vec<HsExpr> = []
+    let bound: Vec<Var> = []
     for a in args {
         let v = tc.s.zonk_id(a)
         arg_tys.push(tc.s.var_type(v))
         arg_exprs.push(tc.s.nl_hs_var(v))
+        bound.push(v)
     }
-    // `dependentArgErr`: types can't mention coercions that the pattern binds.
-    let all_tys = arg_tys.clone()
-    for v in dicts { all_tys.push(tc.s.var_type(v)) }
-    let free: Vec<u32> = []
-    tc.s.maps.values(tc.s.ty_co_vars_of_types(tc.s.add_tys(all_tys[..])), mut free)
-    for v in free { if tc.s.is_id(Var { id: v }) { fail tc.err("TcRnPatSynEscapedCoercion") } }
+    for v in dicts { bound.push(v) }
+    for v in bound { tc.no_coercions_in_type(v)? }
     let theta = tc.s.add_tys(prov_theta[..])
     let open = tc.candidate_q_ty_vars_of_types(theta)?
-    tc.do_not_quantify_ty_vars(open)?
+    tc.do_not_quantify_ty_vars(open, .ProvidedContext { theta })?
     let parts = PatSynParts {
         pat, univ: tc.flagged(r.tvs, .Inferred), req_theta: tc.s.var_types(r.given), req_binds: r.binds, req_dicts: r.given
         ex: tc.flagged(ex_tvs, .Inferred), ex_tys: tc.s.mk_ty_var_tys(ex_tvs), prov_theta: theta, prov_evs
         args: arg_exprs, arg_tys: tc.s.add_tys(arg_tys[..]), pat_ty
     }
     tc.tc_patsyn_finish(d, true, parts, prags, mut out)?
+}
+
+/// `dependentArgErr`: the type of what the pattern binds can't mention coercions that it binds, too.
+priv fn Tc.no_coercions_in_type(mut tc: Tc, v: Var) fails { Stop } {
+    let ty = tc.s.var_type(v)
+    let free = tc.s.ty_co_vars_of_type_list(ty)
+    let bad: Vec<Var> = []
+    for i in 0..free.len { if tc.s.is_id(tc.s.var_at(free, i)) { bad.push(tc.s.var_at(free, i)) } }
+    if bad.is_empty() { return () }
+    let lines: Vec<str> = [
+        "Iceland Jack!  Iceland Jack! Stop torturing me!"
+        "Pattern-bound variable\t% :: %"
+        "  has a type that mentions pattern-bound coercion${plural(bad.len().to_u32())}:\t%"
+        "Hint: use -fprint-explicit-coercions to see the coercions"
+        "Probable fix: add a pattern signature"
+    ]
+    let shown = tc.s.add_vars(bad[..])
+    fail tc.fail_with("TcRnPatSynEscapedCoercion", 88986, std.text.join(lines, "\n"), [.Name(tc.s.var_name(v)), .Type(ty), .VarNames(shown)])
 }
 
 /// `mkTyVarBinders`
@@ -142,18 +175,30 @@ priv fn Tc.tc_check_pat_syn_decl(mut tc: Tc, d: PatSynBindData, sig: TcPatSynInf
     // `tcSplitFunTysN`
     let arg_tys: Vec<Ty> = []
     let pat_ty = sig.body
-    for _ in names {
+    let linear = false
+    for i in 0..names.len() {
         match tc.s.tc_split_fun_ty(pat_ty) {
             .Some((arg, res)) => {
-                if !tc.s.is_many_ty(arg.mult) { fail tc.err("TcRnLinearPatSyn") }
+                if !tc.s.is_many_ty(arg.mult) { linear = true }
                 arg_tys.push(arg.ty)
                 pat_ty = res
             }
-            .None => fail tc.err("TcRnPatSynArityMismatch")
+            .None => {
+                let given = fhc.exact.ppr.speak_n_of(names.len().to_u32(), "argument")
+                let text = "Pattern synonym ‘%’ has $given\tbut its type signature has ${names.len() - i} fewer arrows"
+                fail tc.fail_with("TcRnPatSynArityMismatch", 18365, text, [.Name(name)])
+            }
         }
     }
     let in_result = tc.s.ty_co_vars_of_type(pat_ty)
-    for i in 0..sig.ex.len { if tc.s.in_set(in_result, tc.s.binder_at(sig.ex, i).v) { fail tc.err("TcRnPatSynExistentialInResult") } }
+    let bad: Vec<Var> = []
+    for i in 0..sig.ex.len { if tc.s.in_set(in_result, tc.s.binder_at(sig.ex, i).v) { bad.push(tc.s.binder_at(sig.ex, i).v) } }
+    if bad.len() > 0 {
+        let text = "«The result type of the signature for ‘%’,\rnamely ‘%’»\tmentions existential type variable${plural(bad.len().to_u32())} %"
+        let shown = tc.s.add_vars(bad[..])
+        fail tc.fail_with("TcRnPatSynExistentialInResult", 33973, text, [.Name(name), .Type(pat_ty), .QuotedVars(shown)])
+    }
+    if linear { fail tc.fail_with("TcRnLinearPatSyn", 15172, "Pattern synonyms do not support linear fields (GHC #18806):\t%", [.Type(sig.body)]) }
     // The variables without a `forall` are universal if the result or a required constraint needs them.
     let seeds = tc.s.maps.plus(in_result, tc.s.ty_co_vars_of_types(sig.req))
     for i in 0..sig.univ.len {
@@ -356,7 +401,7 @@ fn Tc.tc_pat_syn_builder_bind(mut tc: Tc, prags: PragEnv, bind: PatSynBind) -> V
         .Implicit => {
             let vars = fhc.exact.Map64 {}
             for a in args { vars = tc.s.maps.insert(vars, tc.unique_of(a.id.name()), 1) }
-            let body = tc.pat_to_expr(vars, d.pat)?
+            let body = tc.pat_to_expr(PatSynRhs { vars, name, pat: d.pat, args: d.args }, d.pat)?
             let pats = [tc.s.hs.add_pat(a.span, .Var { v: a }) for a in args]
             let one = tc.s.mk_match(tc.s.mk_prefix_fun_rhs(d.name), pats[..], body)
             tc.s.hs.add_match_group(Span {}, MatchGroupData { alts: tc.s.hs.list([one]), origin: .Generated { check: .SkipPmc } })
@@ -391,43 +436,75 @@ fn Tc.tc_pat_syn_builder_bind(mut tc: Tc, prags: PragEnv, bind: PatSynBind) -> V
 /// `nlWildPatName`
 priv fn Tc.gen_plain_wild_pat(mut tc: Tc) -> HsPat { tc.s.hs.add_pat(Span {}, .Wild { ty: Ty {} }) }
 
-/// `tcPatToExpr`: the expression that builds what the pattern matches; `vars` are the synonym's arguments.
-priv fn Tc.pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, pat: HsPat) -> HsExpr fails { Stop } {
+/// The right side of a pattern synonym that goes both ways, and the arguments (`vars` by their unique numbers)
+@derive(Copy)
+struct PatSynRhs { vars: fhc.exact.Map64, name: NameId, pat: HsPat, args: PatSynArgs }
+
+/// `PatSynUnboundVar`
+@cold
+priv fn Tc.unbound_in_pat_syn(mut tc: Tc, x: PatSynRhs, var: NameId) -> Stop {
+    let outer = tc.enter(tc.s.hs.pat_span(x.pat))
+    let text = "Invalid right-hand side of bidirectional pattern synonym ‘%’:\t‘%’ is not bound by the LHS of the pattern synonym\nRHS pattern: %"
+    let e = tc.fail_with("TcRnPatSynInvalidRhs", 28572, text, [.Name(x.name), .Name(var), .Pat(x.pat)])
+    tc.leave(outer)
+    e
+}
+
+/// `PatSynNotInvertible`: no expression builds what the pattern `bad` matches.
+@cold
+priv fn Tc.not_invertible(mut tc: Tc, x: PatSynRhs, bad: HsPat) -> Stop {
+    let outer = tc.enter(tc.s.hs.pat_span(x.pat))
+    let args = [Piece.Name(a.id.name()) for a in tc.s.hs.pat_syn_args(x.args)]
+    let head = "%${" %".repeat(args.len())}"
+    let pieces: Vec<Piece> = [.Name(x.name), .Pat(bad), .Pat(x.pat), .Name(x.name)]
+    for a in args { pieces.push(a) }
+    pieces.push(.Pat(x.pat))
+    pieces.push(.Name(x.name))
+    for a in args { pieces.push(a) }
+    let text = "Invalid right-hand side of bidirectional pattern synonym ‘%’:\tPattern ‘%’ is not invertible\nRHS pattern: %"
+    let hint = "Instead use an explicitly bidirectional pattern synonym, e.g.\t«pattern $head <- % where\t$head = ...»"
+    let e = tc.fail_with_hint("TcRnPatSynInvalidRhs", 69317, text, pieces[..], [hint])
+    tc.leave(outer)
+    e
+}
+
+/// `tcPatToExpr`: the expression that builds what the pattern matches, a part of the right side `x`.
+priv fn Tc.pat_to_expr(mut tc: Tc, x: PatSynRhs, pat: HsPat) -> HsExpr fails { Stop } {
     let span = tc.s.hs.pat_span(pat)
     let node: HsExprNode = match tc.s.hs.pat(pat) {
         .Con { con, args, .. } => match args {
-            .Prefix { pats, .. } => return tc.con_pat_to_expr(vars, span, con, [tc.s.hs.at(pats, i) for i in 0..pats.len][..])?
-            .Infix { left, right } => return tc.con_pat_to_expr(vars, span, con, [left, right])?
+            .Prefix { pats, .. } => return tc.con_pat_to_expr(x, span, con, [tc.s.hs.at(pats, i) for i in 0..pats.len][..])?
+            .Infix { left, right } => return tc.con_pat_to_expr(x, span, con, [left, right])?
             .Rec { fields } => {
                 let d = tc.s.hs.record_pats(fields)
                 let all: Vec<RecordExpr> = []
                 for i in 0..d.fields.len {
-                    let x = tc.s.hs.at(d.fields, i)
-                    let f = tc.s.hs.record_pat(x)
-                    let e = tc.pat_to_expr(vars, f.pat)?
-                    all.push(tc.s.hs.add_record_expr(tc.s.hs.record_pat_span(x), RecordExprData { field: f.field, e, pun: f.pun }))
+                    let given = tc.s.hs.at(d.fields, i)
+                    let f = tc.s.hs.record_pat(given)
+                    let e = tc.pat_to_expr(x, f.pat)?
+                    all.push(tc.s.hs.add_record_expr(tc.s.hs.record_pat_span(given), RecordExprData { field: f.field, e, pun: f.pun }))
                 }
                 let new = tc.s.hs.add_record_exprs(tc.s.hs.record_pats_span(fields), RecordExprsData { fields: tc.s.hs.list(all[..]), dotdot: d.dotdot })
                 .RecordCon { con_expr: HsExpr {}, con, fields: new }
             }
         }
-        .Sig { pat: inner, .. } | .Expanded { expanded: inner, .. } => return tc.pat_expr_at(span, tc.pat_to_expr(vars, inner)?)
+        .Sig { pat: inner, .. } | .Expanded { expanded: inner, .. } => return tc.pat_expr_at(span, tc.pat_to_expr(x, inner)?)
         .Splice { result, .. } => {
             if result.id == 0 { tc.s.panic("tcPatToExpr: invalid nested splice") }
-            return tc.pat_expr_at(span, tc.pat_to_expr(vars, result)?)
+            return tc.pat_expr_at(span, tc.pat_to_expr(x, result)?)
         }
         .Var { v } => {
-            if !tc.s.maps.has(vars, tc.unique_of(v.id.name())) { fail tc.err_at(tc.s.hs.pat_span(pat), "TcRnPatSynInvalidRhs") }
+            if !tc.s.maps.has(x.vars, tc.unique_of(v.id.name())) { fail tc.unbound_in_pat_syn(x, v.id.name()) }
             .Var { v }
         }
-        .Par { pat: inner } => .Par { e: tc.pat_to_expr(vars, inner)? }
-        .List { pats, .. } => .List { ty: Ty {}, items: tc.pats_to_exprs(vars, pats)? }
+        .Par { pat: inner } => .Par { e: tc.pat_to_expr(x, inner)? }
+        .List { pats, .. } => .List { ty: Ty {}, items: tc.pats_to_exprs(x, pats)? }
         .Tuple { pats, boxed, .. } => {
-            let l = tc.pats_to_exprs(vars, pats)?
+            let l = tc.pats_to_exprs(x, pats)?
             let all = [tc.s.hs.add_tup_arg(Span {}, .Present { e: tc.s.hs.at(l, i) }) for i in 0..l.len]
             .Tuple { args: tc.s.hs.list(all[..]), boxed }
         }
-        .Sum { pat: inner, alt, arity, .. } => .Sum { tys: Tys {}, alt, arity, e: tc.pat_expr_at(Span {}, tc.pat_to_expr(vars, inner)?) }
+        .Sum { pat: inner, alt, arity, .. } => .Sum { tys: Tys {}, alt, arity, e: tc.pat_expr_at(Span {}, tc.pat_to_expr(x, inner)?) }
         .Lit { lit } => .Lit { lit }
         .N { lit, neg, .. } => {
             if neg.id == 0 { .OverLit { lit } } else {
@@ -436,11 +513,11 @@ priv fn Tc.pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, pat: HsPat) -> HsExpr 
             }
         }
         .View { inverse, pat: inner, .. } => {
-            if inverse.id == 0 { fail tc.err_at(span, "TcRnPatSynInvalidRhs") }
-            let arg = tc.pat_expr_at(tc.generated_span(), tc.pat_to_expr(vars, inner)?)
+            if inverse.id == 0 { fail tc.not_invertible(x, pat) }
+            let arg = tc.pat_expr_at(tc.generated_span(), tc.pat_to_expr(x, inner)?)
             .App { fun: tc.wrap_gen_span(tc.s.hs.expr(inverse)), arg }
         }
-        _ => fail tc.err_at(span, "TcRnPatSynInvalidRhs")
+        _ => fail tc.not_invertible(x, pat)
     }
     tc.s.hs.add_expr(span, node)
 }
@@ -448,16 +525,16 @@ priv fn Tc.pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, pat: HsPat) -> HsExpr 
 /// A copy of the expression at another place: patterns around it leave nothing but theirs.
 priv fn Tc.pat_expr_at(mut tc: Tc, span: Span, e: HsExpr) -> HsExpr { tc.s.hs.add_expr(span, tc.s.hs.expr(e)) }
 
-priv fn Tc.pats_to_exprs(mut tc: Tc, vars: fhc.exact.Map64, pats: Seq<HsPat>) -> Seq<HsExpr> fails { Stop } {
+priv fn Tc.pats_to_exprs(mut tc: Tc, x: PatSynRhs, pats: Seq<HsPat>) -> Seq<HsExpr> fails { Stop } {
     let all: Vec<HsExpr> = []
-    for i in 0..pats.len { all.push(tc.pat_to_expr(vars, tc.s.hs.at(pats, i))?) }
+    for i in 0..pats.len { all.push(tc.pat_to_expr(x, tc.s.hs.at(pats, i))?) }
     tc.s.hs.list(all[..])
 }
 
 /// `mkPrefixConExpr`
-priv fn Tc.con_pat_to_expr(mut tc: Tc, vars: fhc.exact.Map64, span: Span, con: LId, pats: [HsPat]) -> HsExpr fails { Stop } {
+priv fn Tc.con_pat_to_expr(mut tc: Tc, x: PatSynRhs, span: Span, con: LId, pats: [HsPat]) -> HsExpr fails { Stop } {
     let args: Vec<HsExpr> = []
-    for p in pats { args.push(tc.pat_to_expr(vars, p)?) }
+    for p in pats { args.push(tc.pat_to_expr(x, p)?) }
     let e = tc.s.hs.add_expr(con.span, .Var { v: con })
     for a in args { e = tc.s.hs.add_expr(tc.combine_spans(tc.s.hs.expr_span(e), tc.s.hs.expr_span(a)), .App { fun: e, arg: a }) }
     tc.pat_expr_at(span, e)
