@@ -26,13 +26,11 @@ You need a Mac with Apple silicon, Apple's Command Line Tools, and GHC 9.8.4 wit
 
 ```sh
 git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc
-cd ~/faster-ghc
-tools/get-blood.sh   # once: fetches the Blood compiler into .toolchain
-. tools/env.sh
-blood build fhc.main -o out/fhc
+~/faster-ghc/tools/build.sh
 ```
 
-`bin/cabal` and `bin/fhc` start the program you just built. Nothing gets installed.
+The script fetches the Blood compiler into `.toolchain` and builds `out/fhc`, in about two minutes. `bin/cabal` and `bin/fhc` start that program. Nothing gets installed.
+After a `git pull`, run the script again.
 
 ## Switch it on for one project
 

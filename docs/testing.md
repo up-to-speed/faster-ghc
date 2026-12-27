@@ -1,0 +1,20 @@
+# Checking a change
+
+**Each part of fhc is compared with the program whose place it takes, byte for byte where files come out.** What the originals say is recorded, so most tests run without them.
+
+Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, say `. tools/env.sh` in bash or zsh, and run `blood check src`. Then test what you changed:
+
+| Changed | Run |
+|---|---|
+| The driver: `src/drive`, `helper` | `src/drive/tests/run.sh`, which builds an example project in every way that fhc has; again with `FHC_COMPILER=own` and `FHC_COMPILER=ghc`; then `exact.sh` and `shared.sh` beside it |
+| Which modules are compiled again | also `src/drive/tests/changes.py`: random edits, after each of which the files must be those of a build from nothing |
+| The exact compiler: `src/exact` | `tests/exact.sh`; [exact.md](exact.md#testing-whole-modules) says how to go on with whole packages, and [messages.md](messages.md) with warnings and errors |
+| The fast compiler: `src/compile`, `src/tc`, `src/gen` and others | `FHC_COMPILER=own src/drive/tests/run.sh` |
+| `src/cabal` | `tests/cabal/run.sh` |
+| `src/packages` | `tests/packages/run.sh PROJECT`, which builds the packages of a project with cabal and with fhc |
+| `src/alex`, `src/cpp`, `src/ghc`, `src/ghc_pkg`, `src/happy`, `src/hsc2hs`, `src/link`, `src/shake` | `tests/NAME/run.sh` |
+| Anything that should be faster | `tests/speed/run.sh` before and after ([speed.md](speed.md#measure-before-and-after)) |
+
+`FHC_PROGRAM=FILE` has the driver's tests use another build than `out/fhc`. The first lines of each script say what else it can do.
+
+**The hardest test is GHC itself.** `tools/build-ghc.sh` builds it with its own build system and our tools ([ghc.md](ghc.md#building-ghc-with-it)); the files must be those of a build with GHC's tools.

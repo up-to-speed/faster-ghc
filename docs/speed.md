@@ -135,7 +135,8 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
 - **It has 16 MB for new data for each of its 8 threads**, in pieces of 4 MB that a busy thread can take from an idle one. With GHC's usual
   4 MB, collecting garbage took a third of a splice's time.
 - **It tells GHC's linker which library a symbol is in.** GHC would search one library after another.
-- **GHC compiles only the modules with errors**, to confirm them: 1.4 s for the first error, 0.2 s for the next ones.
+- **fhc words errors itself**, so nobody waits for GHC to compile the module again. Of 152 typical mistakes in real modules (`tests/errors/project.py`), half were reported within
+  0.05 s; GHC alone took 0.15 s. For the few that fhc has no words for, GHC takes 1.4 s the first time and 0.2 s after that.
 
 ## With GHC behind the driver, one process does it all
 

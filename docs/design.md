@@ -63,7 +63,7 @@ module which ones it needs. They are in packs, one file for each package, which 
 `src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and
 declarations start anew for each module, so that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
 
-**GHC has the last word on errors that fhc can't word.** The exact compiler prints most type errors itself, in GHC's words. After any other error, and any
+**GHC has the last word on errors that fhc can't word.** The exact compiler prints nearly all errors itself, in GHC's words ([messages.md](messages.md)). After any other error, and any
 error of the fast compiler, GHC checks the same modules, and its messages are the ones shown. If GHC finds nothing wrong, it takes over: the whole
 project from the fast compiler, the module from the exact one.
 
