@@ -36,8 +36,8 @@ the user's own.
 - Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, and the few warnings whose text isn't
   ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does the others itself.
 - Modules with warnings if `GHC_COLORS` asks for other colours than GHC's own.
-- `--make` with an import that isn't there, with modules that import each other in a circle, or with something that GHC warns about before it compiles: modules that
-  aren't listed, packages that aren't needed.
+- `--make` with modules that import each other in a circle, or with something that GHC warns about before it compiles: modules that aren't listed, packages that
+  aren't needed.
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
 `FHC_GHC_LOG=FILE` adds a line of JSON for each command: how long it took, why the real GHC did it, directory and words.
