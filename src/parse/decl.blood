@@ -422,8 +422,10 @@ priv fn function_pragma(mut p: Parser, from: u32) -> u32 {
             if !eat(mut p, .Comma) { break }
         }
     }
+    let centre = tok(p)
     if kind is .PragmaScc && p.kind is .String { advance(mut p) }
     expect(mut p, .PragmaClose)
+    if kind is .PragmaScc { check_cost_centre(mut p, centre) }
     add_decl(mut p, .Pragma { pragma, name }, from)
 }
 
@@ -556,12 +558,14 @@ priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
     let args = fhc.ast.List {}
     let infix = false
     let is_record = false
+    let place = fhc.ast.Span { start: 0, end: 0 }
     if p.kind is .VarId {
         // `x :> y`
         infix = true
         let left_at = start(p)
         let left = take_name(mut p)
         let l = add_name(mut p, left, left_at)
+        let at = start(p)
         if eat(mut p, .Backquote) {
             name = take_name(mut p)
             expect(mut p, .Backquote)
@@ -570,6 +574,7 @@ priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
         } else {
             syntax_error(mut p)
         }
+        place = span_from(p, at)
         let right_at = start(p)
         let right = type_variable(mut p)
         let r = add_name(mut p, right, right_at)
@@ -580,6 +585,7 @@ priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
         let at = start(p)
         name = con_head(mut p)
         if name.sym == 0 { no_name(mut p) }
+        place = span_from(p, at)
         if p.kind is .DColon | .Comma {
             let id = add_name(mut p, name, at)
             keep(mut p, id)
@@ -629,7 +635,7 @@ priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
         pat = pattern_synonym_body(mut p)
         if eat(mut p, .Where) {
             dir = .Explicit
-            matches = builder_equations(mut p, name)
+            matches = builder_equations(mut p, name, place)
         }
     }
     let id = p.ast.patsyns.len().to_u32()
@@ -640,11 +646,13 @@ priv fn pattern_synonym(mut p: Parser, from: u32) -> u32 {
 /// GHC reads the right side as an expression, so a view pattern needs no parentheses there.
 priv fn pattern_synonym_body(mut p: Parser) -> u32 { pattern(mut p) }
 
-/// The equations after `where`, which define the constructor `name` as a function.
-priv fn builder_equations(mut p: Parser, name: fhc.ast.Name) -> fhc.ast.List {
+/// The equations after `where`, which define the constructor `name` as a function. `place` is where the synonym's declaration names it.
+priv fn builder_equations(mut p: Parser, name: fhc.ast.Name, place: fhc.ast.Span) -> fhc.ast.List {
     let block = open_block(mut p, false)
     let base = mark(p)
     let first = true
+    // GHC looks at the equations when it has read all of them (`mkPatSynMatchGroup`).
+    let fault: Vec<fhc.diag.Diag> = []
     while block_next(mut p, block, first) {
         first = false
         if !starts_decl(p) {
@@ -667,16 +675,73 @@ priv fn builder_equations(mut p: Parser, name: fhc.ast.Name) -> fhc.ast.List {
             infix = true
             let left = if head.sym == 0 { applied_pattern(mut p) } else { con_arguments(mut p, head, from) }
             keep(mut p, left)
-            if !at_con_operator(p) { syntax_error(mut p) }
+            if p.dead || !at_con_operator(p) || operator_symbol(p) != name.sym {
+                other_builder(mut p, before, name, mut fault)
+                continue
+            }
             let _ = con_operator(mut p)
             let right = applied_pattern(mut p)
             keep(mut p, right)
         }
         let pats = list_since(mut p, inner)
-        if !(p.kind is .Equal | .Bar) { let _ = odd_equation(mut p, before) }
+        if !(p.kind is .Equal | .Bar) {
+            other_builder(mut p, before, name, mut fault)
+            continue
+        }
         let rhs = right_side(mut p, .Equal)
         let m = add_match(mut p, pats, rhs, infix, from)
         keep(mut p, m)
     }
-    list_since(mut p, base)
+    let matches = list_since(mut p, base)
+    if fault.len() > 0 {
+        error_at(mut p, fault[0].code, fault[0].start, fault[0].end, fault[0].text)
+    } else if matches.len == 0 {
+        let shown = p.names.str_of(name.sym)
+        let text = "pattern synonym 'where' clause cannot be empty\nIn the pattern synonym declaration for:  $shown"
+        error_at(mut p, 13248, place.start, place.end, text)
+    }
+    matches
+}
+
+/// The name of the constructor operator at the current token
+priv fn operator_symbol(p: Parser) -> u32 { if p.kind is .Backquote { p.toks[p.at + 1].name } else { word(p) } }
+
+/// The constructor that the pattern `pat` begins with (0 if there is none), and whether it has fields in braces
+priv fn equation_head(p: Parser, pat: u32) -> (u32, bool) {
+    match p.ast.pats[pat.to_u64()] {
+        .Con { con, .. } => (con.sym, false)
+        .Record { con, .. } => (con.sym, true)
+        .Infix { items } => {
+            if items.len != 3 { return (0, false) }
+            match p.ast.pats[nth(p, items, 1).to_u64()] { .OpName { con } => (con.sym, false), _ => (0, false) }
+        }
+        _ => (0, false)
+    }
+}
+
+/// Reads a declaration after the `where` of the pattern synonym `name` that isn't one of its equations, and adds what GHC says about it to `fault`.
+@cold
+priv fn other_builder(mut p: Parser, before: Spot, name: fhc.ast.Name, mut fault: Vec<fhc.diag.Diag>) {
+    if before.dead { return }
+    go_back(mut p, before)
+    let from = start(p)
+    let id = declaration(mut p, .Local)
+    if p.dead { return }
+    let whole = source(p, from, p.end)
+    let code = 65536u32
+    let text = "pattern synonym 'where' clause must contain a single binding:\n$whole"
+    if p.ast.decls[id.to_u64()] is .PatBind { pat, .. } {
+        let (con, fields) = equation_head(p, pat)
+        if con != 0 && con != name.sym {
+            code = 24737
+            text = "pattern synonym 'where' clause must bind the pattern synonym's name ‘${p.names.str_of(name.sym)}’\n$whole"
+        } else if fields {
+            code = 28021
+            let at = p.ast.pat_spans[pat.to_u64()]
+            text = "record syntax not supported for pattern synonym declarations:\n${source(p, at.start, at.end)}"
+        } else if con != 0 {
+            code = fhc.diag.UNSUPPORTED
+        }
+    }
+    fault.push(fhc.diag.Diag { severity: .Error, code, start: from, end: p.end, text })
 }
