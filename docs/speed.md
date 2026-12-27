@@ -201,8 +201,9 @@ enough of it (`src/exact/backend/threads.blood`). The file is the same with any 
 - **A group of recursive functions stays with one thread**, so a module that is one big group gains nothing.
 - **Each thread keeps tables of its own**: with 4 threads `SuiMove.RawParse`, whose object file has 56 MB, takes 2.3 GB of memory instead of 1.4 GB.
 - **fhc divides a module only among processors that nobody uses** (`src/drive/free.blood`). It writes their number into memory that it shares with the
-  compilers, and each reads it when its code generator starts. After an edit in one of Cubix's four generated `RawParse` modules the code generator takes 30 to 65 ms instead
-  of 57 to 108. In a build of everything the code of `PythonTS.Modularized` takes 144 ms instead of 290.
+  compilers, and they look at it before each piece of the work: threads join when other modules are done, and leave when new ones begin. Modules whose code
+  is made at the same time get the same part each. After an edit in one of Cubix's four generated `RawParse` modules the code generator takes 30 to 65 ms
+  instead of 57 to 108. In a build of everything the code of `Haskell.Modularized`, which comes last, takes 0.31 s instead of 0.56 (at 2.5 GHz).
 
 ## The assembler's builder takes 15 ns for each line GHC would print
 

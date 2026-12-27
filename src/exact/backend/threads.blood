@@ -53,11 +53,15 @@ struct Piece {
 /// What the workers share.
 struct Shared {
     source: view fhc.exact.stgcmm.Source
+    /// `Threads.free`
+    free: Option<std.SharedRwHandle>
     chunks: Vec<Chunk>
     /// The next chunk that nobody has taken.
     next: std.sync.Atomic<u64>
     /// For each chunk, whether its groups have their static reference tables.
     done: Vec<std.sync.Latch>
+    /// For each thread, whether the one before it has a processor or has given up. Until then it needn't look for one.
+    turns: Vec<std.sync.Latch>
 }
 
 /// One thread's generators, with memory for all groups of a chunk.
@@ -80,10 +84,13 @@ fn Worker.new(source: view fhc.exact.stgcmm.Source) -> Worker {
 /// The object file of a module, made by several threads. The groups have these sizes.
 fn compile_with(threads: fhc.exact.stg.Threads, source: fhc.exact.stgcmm.Source, sizes: [u32], mut uniques: fhc.exact.Uniques, initializers: [fhc.exact.cmm.LabelInfo]) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused } {
     let chunks = chunks_of(sizes, threads)
-    let shared = Shared { source, done: [std.sync.Latch.new(1) for _ in 0..chunks.len()], chunks, next: std.sync.Atomic.new(0u64) }
+    let count = std.num.min(threads.count.to_u64(), chunks.len())
+    let shared = Shared {
+        source, free: threads.free, done: [std.sync.Latch.new(1) for _ in 0..chunks.len()], turns: [std.sync.Latch.new(1) for _ in 0..count], chunks: move chunks, next: std.sync.Atomic.new(0u64)
+    }
     let srts = std.sync.Mutex.new(fhc.exact.cmm.Srts.new(source.module_, source.options.ext_dyn_refs))
     let pieces: Vec<Piece> = []
-    let made = std.tasks.run_workers(std.num.min(threads.count.to_u64(), shared.chunks.len()), { _ => work(shared, srts) })
+    let made = std.tasks.run_workers(count, { i => work(i, shared, srts) })
     for list in move made { for piece in move list { pieces.push(move piece) } }
     pieces.sort_by({ a, b => a.at.cmp(b.at) })
     let _ = std.sync.Mutex.into_inner(move srts)
@@ -114,16 +121,35 @@ fn compile_with(threads: fhc.exact.stg.Threads, source: fhc.exact.stgcmm.Source,
     try { all.finish()? } catch { fhc.exact.asm.Refused { why } => fail Refused { why } }
 }
 
-/// What one thread does.
-priv fn work(shared: Shared, srts: std.sync.Mutex<fhc.exact.cmm.Srts>) -> Vec<Piece> {
-    let w = Worker.new(shared.source)
+/// What thread `i` does.
+priv fn work(i: u64, shared: Shared, srts: std.sync.Mutex<fhc.exact.cmm.Srts>) -> Vec<Piece> needs { std.tasks.Tasks } {
     let made: Vec<Piece> = []
-    while true {
+    if i > 0 { shared.turns[i].wait() }
+    let begins = shared.has_room(i)
+    if i + 1 < shared.turns.len() { shared.turns[i + 1].count_down() }
+    if !begins { return move made }
+    let w = Worker.new(shared.source)
+    loop {
         let k = shared.next.fetch_add(1, .Relaxed)
         if k >= shared.chunks.len() { break }
         made.push(w.piece(shared, srts, k))
+        if !shared.has_room(i) { break }
     }
     move made
+}
+
+/// Waits until a processor is free for thread `i`. False if nothing is left to do by then.
+priv fn Shared.has_room(s: Shared, i: u64) -> bool needs { std.tasks.Tasks } {
+    let .Some(free) = s.free else { return true }
+    if i == 0 { return true }
+    while s.next.load(.Relaxed) < s.chunks.len() {
+        let .Some(p) = free.try_pin() else { return false }
+        let now = p.load_u32_le(0).to_u64()
+        p.release()
+        if now >= i { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => return false }
+    }
+    false
 }
 
 /// The code of a chunk.
