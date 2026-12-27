@@ -47,12 +47,10 @@ import System.Posix.IO (dup, dupTo, fdToHandle, stdError, stdOutput)
 import System.Posix.Process (exitImmediately)
 
 import GHC
+import qualified GHC.Data.EnumSet as EnumSet
 import qualified GHC.Data.ShortText as ST
 import GHC.Data.FastString (mkFastString)
 import GHC.Driver.Config.Diagnostic
-#if __GLASGOW_HASKELL__ >= 908
-import GHC.Driver.DynFlags (optLevelFlags)
-#endif
 import GHC.Driver.Env
 import GHC.Driver.Errors (printMessages)
 import GHC.Driver.Hooks
@@ -394,7 +392,11 @@ hooks say base = emptyHooks {runPhaseHook = Just (PhaseHook phase)}
 
 -- | The options of a module without optimization and files for editors, as @Flags.keep_plain@ in @src/exact/flags/flags.blood@ has them.
 keepPlain :: DynFlags -> DynFlags
-keepPlain flags = (if any (`gopt` flags) [f | (levels, f) <- optLevelFlags, 0 `notElem` levels] then updOptLevel 0 flags else flags) `gopt_unset` Opt_WriteHie
+keepPlain flags = (if optimizes then plain else flags) `gopt_unset` Opt_WriteHie
+  where
+    plain = updOptLevel 0 flags
+    -- Whether -O0 would take something back. GHC 9.6 doesn't export its table of levels.
+    optimizes = not (all (`EnumSet.member` generalFlags plain) (EnumSet.toList (generalFlags flags)))
 
 withoutPreload :: HscEnv -> HscEnv
 withoutPreload env = env {hsc_unit_env = units {ue_home_unit_graph = unitEnv_map without (ue_home_unit_graph units)}}
