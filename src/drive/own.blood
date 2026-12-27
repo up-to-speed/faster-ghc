@@ -114,6 +114,8 @@ struct Note {
     record: str = ""
     /// `Answer.used`
     used: str = ""
+    /// `Answer.runnable`
+    runnable: str = ""
     /// The source that this compiler couldn't compile, with the options that it had then (`attempt`), and why.
     refused: str
     why: str
@@ -140,6 +142,8 @@ struct Shop {
     note: Vec<u64>
     /// By node, its `module_seed`.
     names: Vec<u64>
+    /// `Shop.symbol_starts`, only for the exact compiler
+    starts: Vec<u64>
     /// By node, whether the module may run code while it is compiled.
     runs: Vec<bool>
     /// The nodes that each node reaches through imports, in order. If one way leads to a module and another to its `hs-boot` file, the file is in `boots`.
@@ -341,9 +345,10 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     defer { let _ = (try free.close()).ok() }
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
-        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], free: free.handle(), headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
+        graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], starts: [], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], free: free.handle(), headers: move headers, shared: move shared, refusals: move refusals, reach: [], boots: [], suspect: [], unwanted: [], how: [], about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
         ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), shared_code: SharedCode.of(job), job: job.clone()
     }
+    if maker == .Exact { shop.starts = shop.symbol_starts() }
     let all = shop.survey(move notes)
     if all.len() > MAX_MODULES { fail Broken { text: "it has more than $MAX_MODULES modules" } }
     shop.forget_gone(mut all)
@@ -363,15 +368,17 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if (works.left > 0 || c_lanes > 0) && works.why == "" {
         if before != "" && maker == .Exact { job.report.detail("The exact compiler is used: $before") }
         let state = std.sync.Mutex.new(move works)
+        let book = std.sync.Mutex.new(CodeBook.new())
         let others = lanes + shop.ghc.lanes
         let over = std.sync.WaitFlag.new()
         scope {
             let watcher = fork { watch_all({ => state.with({ w => w.processes.clone() }) }, memory, over) }
-            let _ = std.tasks.run_workers(others + c_lanes, { i => if i < lanes { shop.lane(i, queues, state) } else if i < others { shop.lane_of_ghc(queues, state) } else { shop.lane_of_c(state) } })
+            let _ = std.tasks.run_workers(others + c_lanes, { i => if i < lanes { shop.lane(i, queues, state, book) } else if i < others { shop.lane_of_ghc(queues, state) } else { shop.lane_of_c(state) } })
             over.notify_all()
             watcher.join_ok()
         }
         over.close()
+        let _ = std.sync.Mutex.into_inner(move book)
         works = std.sync.Mutex.into_inner(move state)
     }
     let Queues { ours, ghc } = move queues
@@ -509,7 +516,7 @@ fn Shop.forget_gone(s: Shop, mut notes: Vec<Note>) needs { std.sys.Fs } {
     for i in 0..notes.len() {
         if here[i] || notes[i].made.is_empty() || !units.contains(notes[i].unit) { continue }
         for f in notes[i].made { std.sys.Fs.remove(f.path) catch { _ => () } }
-        std.sys.Fs.remove(record_of(notes[i].made[0].path)) catch { _ => () }
+        for f in [record_of(notes[i].made[0].path), runnable_of(notes[i].made[0].path)] { std.sys.Fs.remove(f) catch { _ => () } }
         notes[i].made = []
         notes[i].key = ""
     }
@@ -799,6 +806,7 @@ fn Works.finish(
         w.notes[at].below = if a.record == "" { "" } else { w.links_below(s, node) }
         w.notes[at].record = a.record.clone()
         w.notes[at].used = a.used.clone()
+        w.notes[at].runnable = a.runnable.clone()
         w.notes[at].key = if a.source == n.hash { w.key(s, node) } else { "" }
         w.notes[at].base = w.base(s, node)
         if (w.early.lookup(node) ?? a.iface) != a.iface {
@@ -812,7 +820,7 @@ fn Works.finish(
 }
 
 /// Compiles modules one after another, in a process that is started for the first. `lane` is its place among such lanes.
-fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>, book: std.sync.Mutex<CodeBook>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let child: Option<std.sys.IoChild> = .None
     loop {
         let _ = queues.ours.recv() catch { _ => break }
@@ -828,7 +836,7 @@ fn Shop.lane(s: Shop, lane: u64, queues: Queues, works: std.sync.Mutex<Works>) n
             if b.again is .None { s.find_near(mut b, works) }
         }
         if b.again is .Some(again) {
-            if s.stay(b, again, lane, mut code, mut child, queues, works) {
+            if s.stay(b, again, lane, mut code, mut child, queues, works, book) {
                 if b.unaffected { let _: () = works.with({ w => w.found += 1 }) }
                 continue
             }
@@ -899,7 +907,7 @@ fn Shop.splice_again(
 
 /// What is known about a module from the last build in this folder.
 fn Answer.of_note(n: Note) -> Answer {
-    Answer { files: [ f.path.clone() for f in n.files ], ran: n.ran.clone(), iface: n.iface.clone(), object: n.object.clone(), links: n.links.clone(), record: n.record.clone(), used: n.used.clone(), ..Answer.refuse("") }
+    Answer { files: [ f.path.clone() for f in n.files ], ran: n.ran.clone(), iface: n.iface.clone(), object: n.object.clone(), links: n.links.clone(), record: n.record.clone(), used: n.used.clone(), runnable: n.runnable.clone(), ..Answer.refuse("") }
 }
 
 /// Lets a process that compiles modules end by itself.

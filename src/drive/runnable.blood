@@ -1,0 +1,253 @@
+namespace fhc.drive
+
+// Which of the project's code the splices of a module can run. GHC compiles a module again when an object file has changed that its splices needed, and these are the files of nearly all modules below it. But most of that
+// code has nothing to do with the splices. What they can run follows from the object files (`fhc.link.Pieces`). If none of it has changed they would give the same again, and only the hashes of the files in the
+// module's interface are new.
+
+/// The project's code that a module's splices can run, as it was when they gave what is known of them.
+@derive(std.Eq)
+struct Runnable {
+    /// `fhc.exact.core.SpliceRecord.printed`
+    printed: str
+    modules: Vec<RunnableCode>
+}
+
+/// What of it is in one module, by `fhc.link.module_hash`: the hashes of the names of symbols, in order, and one of all that they stand for.
+@derive(std.Eq)
+struct RunnableCode { module_: u64, symbols: Vec<u64>, content: u64 }
+
+/// Where a module's `Runnable` is.
+fn runnable_of(iface: str) -> str { "$iface.runs" }
+
+fn Runnable.encode(r: Runnable) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(r.printed.len())
+    b.push_str(r.printed)
+    for m in r.modules {
+        for n in [m.module_, m.content, m.symbols.len()] { b.push_u64_le(n) }
+        for n in m.symbols { b.push_u64_le(n) }
+    }
+    b.into_vec()
+}
+
+/// The one in the file for the interface `iface`. None if that file hasn't the hash `had`.
+fn Runnable.read(iface: str, had: str) -> Option<Runnable> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(runnable_of(iface)) catch { _ => { return .None } }
+    if had == "" || digest(bytes) != had { return .None }
+    let from = 8 + std.bytes.load_u64_le(bytes, 0)
+    let r = Runnable { printed: std.text.from_utf8_lossy(bytes.view_of()[8..from]), modules: [] }
+    while from < bytes.len() {
+        let end = from + 24 + 8 * std.bytes.load_u64_le(bytes, from + 16)
+        let symbols: Vec<u64> = Vec.with_capacity((end - from) / 8)
+        loop (at: u64 = from + 24) {
+            if at == end { break }
+            symbols.push(std.bytes.load_u64_le(bytes, at))
+            continue(at + 8)
+        }
+        r.modules.push(RunnableCode { module_: std.bytes.load_u64_le(bytes, from), symbols: move symbols, content: std.bytes.load_u64_le(bytes, from + 8) })
+        from = end
+    }
+    .Some(move r)
+}
+
+/// The object files of this build that somebody has looked into.
+struct CodeBook {
+    files: Vec<fhc.link.Pieces>
+    /// By module, the place of its file there
+    places: Map<u64, u64>
+    /// By module, the hash of its file that interfaces have
+    hashes: Map<u64, fhc.exact.core.Fingerprint>
+}
+
+fn CodeBook.new() -> CodeBook { CodeBook { files: [], places: Map.new(), hashes: Map.new() } }
+
+/// The place of a module's object file, which must be there. None if it can't be taken apart.
+priv fn CodeBook.file(mut c: CodeBook, module_: u64, object: str) -> Option<u64> needs { std.sys.Fs } {
+    if c.places.lookup(module_) is .Some(at) { return .Some(at) }
+    let .Some(p) = fhc.link.Pieces.open(object) else { return .None }
+    c.files.push(move p)
+    c.places.insert(module_, c.files.len() - 1)
+    .Some(c.files.len() - 1)
+}
+
+/// A hash of what some symbols of a file stand for. None if one of them isn't there.
+priv fn CodeBook.content(mut c: CodeBook, file: u64, symbols: Vec<u64>) -> Option<u64> {
+    let all = std.bytes.Bytes.new()
+    for n in symbols {
+        let .Some(at) = c.files[file].look(n) else { return .None }
+        all.push_u64_le(c.files[file].found[at].content)
+    }
+    .Some(std.hash.xxh64(all.view_of(), 0))
+}
+
+/// What can run from some symbols on. `object_of` gives the object file of a module, nothing if that isn't there, or none if the module isn't the project's. None if it can't be said what can run.
+fn CodeBook.follow(mut c: CodeBook, from: Vec<fhc.link.KnownSymbol>, object_of: |u64| -> Option<str>) -> Option<Vec<RunnableCode>> needs { std.sys.Fs } {
+    let out: Vec<RunnableCode> = []
+    let places: Map<u64, u64> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let todo = from.clone()
+    while todo.try_pop() is .Some(x) {
+        if !seen.insert(x.name) { continue }
+        let .Some(object) = object_of(x.module_) else { continue }
+        if object == "" { return .None }
+        let .Some(file) = c.file(x.module_, object) else { return .None }
+        let .Some(at) = c.files[file].look(x.name) else { return .None }
+        for u in c.files[file].found[at].uses { if !seen.contains(u.name) { todo.push(if u.module_ == fhc.link.HERE { fhc.link.KnownSymbol { name: u.name, module_: x.module_ } } else { u }) } }
+        let place = places.lookup(x.module_) ?? out.len()
+        if place == out.len() {
+            places.insert(x.module_, place)
+            out.push(RunnableCode { module_: x.module_, symbols: [], content: 0 })
+        }
+        out[place].symbols.push(x.name)
+    }
+    for m in mut out {
+        m.symbols.sort()
+        let .Some(file) = c.places.lookup(m.module_) else { return .None }
+        let .Some(content) = c.content(file, m.symbols) else { return .None }
+        m.content = content
+    }
+    .Some(move out)
+}
+
+/// The first of these changed object files with code that splices can run and that is another now. Nothing if there is none.
+fn CodeBook.differs(mut c: CodeBook, r: Runnable, changed: Vec<ChangedCode>) -> str needs { std.sys.Fs } {
+    for x in changed { for m in r.modules {
+        if m.module_ != x.module_ { continue }
+        let .Some(file) = c.file(x.module_, x.object) else { return x.object.clone() }
+        if c.content(file, m.symbols) != .Some(m.content) { return x.object.clone() }
+    } }
+    ""
+}
+
+/// The object file of a module that is another one than before.
+struct ChangedCode { module_: u64, object: str }
+
+/// The hashes of such files as interfaces have them, by path. None if one can't be read.
+fn CodeBook.fingerprints(mut c: CodeBook, changed: Vec<ChangedCode>) -> Option<Map<str, fhc.exact.core.Fingerprint>> needs { std.sys.Fs } {
+    let out: Map<str, fhc.exact.core.Fingerprint> = Map.new()
+    for x in changed {
+        if !c.hashes.contains(x.module_) { c.hashes.insert(x.module_, fhc.exact.core.code_fingerprint(std.sys.Fs.read(x.object) catch { _ => { return .None } })) }
+        if c.hashes.get_cloned(x.module_) is .Some(hash) { out.insert(x.object.clone(), hash) }
+    }
+    .Some(move out)
+}
+
+/// What the names of the symbols of each node's module start with, as `fhc.link.module_hash`.
+fn Shop.symbol_starts(s: Shop) -> Vec<u64> { [ fhc.link.module_hash(std.bytes.of_str("${symbol_prefix(s.job.units[n.unit].id)}${symbol_prefix(n.header.name)}")) for n in s.graph.nodes ] }
+
+/// What the splices of a module can run, by the object files that are there now. None if nobody can say that: they may do input or output, for example. `code` is as in `Shop.wait_for`.
+fn Shop.what_can_run(s: Shop, b: Begun, again: Again, code: Vec<str>, book: std.sync.Mutex<CodeBook>) -> Option<Runnable> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(record_of(s.outputs(b.node).0)) catch { _ => { return .None } }
+    if digest(bytes) != again.record { return .None }
+    let .Some(r) = fhc.exact.core.SpliceRecord.decode(bytes) else { return .None }
+    if !r.knows_needs { return .None }
+    // Only what GHC would load for them can run.
+    let objects: Map<u64, str> = Map.new()
+    for i in 0..code.len() {
+        let n = s.reach[b.node][i]
+        if code[i] != "" && again.code.any({ x: Reached => x.number == b.task.imports[i].number }) { objects.insert(s.starts[n], s.outputs(n).1.clone()) } else if !objects.contains(s.starts[n]) { objects.insert(s.starts[n], "") }
+    }
+    let modules: Option<Vec<RunnableCode>> = book.with({ c => c.follow(r.needs, { m => objects.get_cloned(m) }) })
+    let .Some(found) = modules else { return .None }
+    .Some(Runnable { printed: r.printed.clone(), modules: found.clone() })
+}
+
+/// Keeps what the splices of a module can run beside its interface. Gives the hash of the file, or nothing if it can't be written.
+fn Runnable.keep(r: Runnable, iface: str) -> str needs { std.sys.Fs } {
+    let bytes = r.encode()
+    put_bytes(runnable_of(iface), bytes) catch { _ => { return "" } }
+    digest(bytes)
+}
+
+/// Why the splices of a module have to run again.
+struct CanRun { why: str }
+
+/// Lets a module be whose splices can't run what has changed of the code below it, but for the hashes of that code in its interface. `code` is as in `Shop.wait_for`.
+fn Shop.let_be(
+    s: Shop, b: Begun, again: Again, lane: u64, mut code: Vec<str>, works: std.sync.Mutex<Works>, book: std.sync.Mutex<CodeBook>
+) -> Answer needs { std.sys.Fs } fails { CanRun } {
+    let (iface, _) = s.outputs(b.node)
+    let missing: Vec<u32> = []
+    for had in again.code { for i in 0..code.len() { if b.task.imports[i].number == had.number && code[i] == "" { missing.push(had.number) } } }
+    if !missing.is_empty() { let _ = s.wait_for(b.node, missing, lane, mut code, works) }
+    let changed: Vec<ChangedCode> = []
+    for had in again.code { for i in 0..code.len() {
+        if b.task.imports[i].number != had.number || code[i] == had.object { continue }
+        if code[i] == "" { fail CanRun { why: "code is missing that they may need" } }
+        let n = s.reach[b.node][i]
+        changed.push(ChangedCode { module_: s.starts[n], object: s.outputs(n).1 })
+    } }
+    let a = Answer.refuse("")
+    let differs = ""
+    if Runnable.read(iface, b.known.runnable) is .Some(r) {
+        differs = book.with({ c => c.differs(r, changed) })
+        a.printed = r.printed.clone()
+        a.runnable = b.known.runnable.clone()
+    } else {
+        // The files that haven't changed say as much: if nothing in them leads to one that has, nothing did before.
+        let .Some(r) = s.what_can_run(b, again, code, book) else { fail CanRun { why: "nobody knows what they can run" } }
+        for x in changed { if r.modules.any({ m: RunnableCode => m.module_ == x.module_ }) { differs = x.object.clone() } }
+        a.printed = r.printed.clone()
+        if differs == "" { a.runnable = r.keep(iface) }
+    }
+    if differs != "" { fail CanRun { why: "they can run code of $differs, which has changed" } }
+    let known: Option<Map<str, fhc.exact.core.Fingerprint>> = book.with({ c => c.fingerprints(changed) })
+    let .Some(hashes) = known else { fail CanRun { why: "an object file can't be read" } }
+    let n = s.graph.nodes[b.node]
+    let found = 0u64
+    let new = fhc.exact.core.rehashed_iface(std.sys.Fs.read(iface) catch { _ => fail CanRun { why: "$iface can't be read" } }, s.job.units[n.unit].id, n.header.name, { path =>
+        let hash = hashes.get_cloned(path)
+        if hash is .Some(_) { found += 1 }
+        hash
+    })
+    let .Some(bytes) = new else { fail CanRun { why: "$iface can't be used" } }
+    if found != hashes.len() { fail CanRun { why: "$iface names other code" } }
+    put_bytes(iface, bytes) catch { _ => fail CanRun { why: "$iface can't be written" } }
+    a.ok = true
+    a.same = true
+    a.laps = "its splices can't run what has changed"
+    a
+}
+
+/// The module of a symbol for tests, and the symbol: a letter for each.
+priv fn symbol_of(module_: str, name: str) -> fhc.link.KnownSymbol {
+    fhc.link.KnownSymbol { name: std.hash.xxh64(std.bytes.of_str("_u_${module_}_${name}_info"), 0), module_: fhc.link.module_hash(std.bytes.of_str("u_${module_}_")) }
+}
+
+test "what splices can run, and whether it is the same" {
+    provide { std.sys.MemFs } {
+        try {
+            // A's `f` calls B's `g`, and B's `h` calls C's `k`, which no splice can run.
+            std.sys.Fs.write_atomic("/A", fhc.link.object_of_functions([("_u_A_f_info", 1, "_u_B_g_info"), ("_u_A_e_info", 2, "")]))?
+            std.sys.Fs.write_atomic("/B", fhc.link.object_of_functions([("_u_B_g_info", 3, "_u_P_p_info"), ("_u_B_h_info", 4, "_u_C_k_info")]))?
+            let (a, b, c) = (symbol_of("A", "f"), symbol_of("B", "g"), symbol_of("C", "k"))
+            let book = CodeBook.new()
+            let object_of: Map<u64, str> = Map.new()
+            for (m, file) in [(a, "/A"), (b, "/B"), (c, "")] { object_of.insert(m.module_, file.clone()) }
+            let from_h = symbol_of("B", "h")
+            assert book.follow([from_h], { m => object_of.get_cloned(m) }) is .None
+            let .Some(found) = book.follow([a], { m => object_of.get_cloned(m) }) else {
+                assert false
+                return
+            }
+            assert found.len() == 2 && found[0].module_ == a.module_ && found[0].symbols == [a.name] && found[1].module_ == b.module_ && found[1].symbols == [b.name]
+
+            let r = Runnable { printed: "said", modules: move found }
+            std.sys.Fs.write_atomic(runnable_of("/A.dyn_hi"), r.encode())?
+            assert Runnable.read("/A.dyn_hi", digest(r.encode())) == .Some(r.clone())
+            assert Runnable.read("/A.dyn_hi", "") is .None && Runnable.read("/A.dyn_hi", "0") is .None && Runnable.read("/B.dyn_hi", "0") is .None
+
+            // Other builds find B changed: first where the splices can't get, then in `g`, then without it. C isn't in what they can run.
+            let cases: Vec<(Vec<(str, u32, str)>, bool)> = [
+                ([("_u_B_new_info", 9, ""), ("_u_B_h_info", 5, ""), ("_u_B_g_info", 3, "_u_P_p_info")], true), ([("_u_B_g_info", 6, "_u_P_p_info")], false)
+                ([("_u_B_g_info", 3, "_u_P_q_info")], false), ([("_u_B_h_info", 4, "")], false)
+            ]
+            for (functions, same) in cases {
+                std.sys.Fs.write_atomic("/B", fhc.link.object_of_functions(functions))?
+                let later = CodeBook.new()
+                assert later.differs(r, [ChangedCode { module_: c.module_, object: "/C" }, ChangedCode { module_: b.module_, object: "/B" }]) == (if same { "" } else { "/B" })
+            }
+            assert book.fingerprints([ChangedCode { module_: b.module_, object: "/B" }]) is .Some(_) && book.fingerprints([ChangedCode { module_: c.module_, object: "/C" }]) is .None
+        } catch { std.sys.IoError { path, .. } => { assert path == "" } }
+    }
+}

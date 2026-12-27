@@ -120,11 +120,13 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
   for an object file only when a splice needs it.
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
 - **Only modules that see what is new in an interface are compiled again** (`src/drive/stay.blood`), not all that import it, and nobody is after a change inside a
-  function. A new function in `Cubix.Language.Info` concerns 7 of Cubix's 138 modules instead of 83, and the build takes 0.43 s instead of 1.08. A new field in a type there
-  concerns 1 instead of 83, and the build takes 0.27 s instead of 1.09. The project's other packages are no exception: when all of Cubix is built, 227 modules, that field used to
-  concern 33 modules, most of them in other packages. Now it is 1 there, too, and the build takes 1.0 s instead of 4.5 (on battery, at 2.5 GHz).
-- **If only code has changed that a module's splices ran, the splices run again and not the compiler** (`src/exact/th/record.blood`).
-  A change in a function of `Cubix.Language.Info` concerns the splices of 26 modules. They give the same as before, so none of these modules is compiled.
+  function. GHC compiles 83 of Cubix's 138 modules again after a new function in `Cubix.Language.Info`, or a new field in a type there. fhc compiles only that one. The project's
+  other packages are no exception: when all of Cubix is built, 227 modules, it is still 1 after the new field, and 2 after the new function. The second one includes a C header,
+  and CPP could put the function's name into it.
+- **Splices don't run again if they can't run what has changed** (`src/drive/runnable.blood`). In GHC's eyes any change in `Cubix.Language.Info` concerns the splices of 24 other
+  modules, because it loads the object files of all modules below them. But none of these splices can run anything of it. The build after such a change took 0.30 s
+  while they ran again, and takes 0.10 s now. What they can run is looked up when such code changes for the first time, so first builds don't wait for it.
+- **If they can, the splices run again and not the compiler** (`src/exact/th/record.blood`). Only if they give something else is their module compiled.
 - **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
   project's splices needed last time.
 - **All modules run their splices at the same time**, each in the directory of its package. The thread that serves a module has a current directory of its own

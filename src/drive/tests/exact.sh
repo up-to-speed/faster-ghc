@@ -30,7 +30,7 @@ check() {
     fi
 }
 # The interface and object files that a build left, in a folder of their own.
-keep() { rm -rf "$tmp/$1"; mkdir "$tmp/$1"; (cd $out && find . -name '*.dyn_*' ! -name '*.splices' -type f | cpio -pdm --quiet "$tmp/$1"); }
+keep() { rm -rf "$tmp/$1"; mkdir "$tmp/$1"; (cd $out && find . -name '*.dyn_*' ! -name '*.splices' ! -name '*.runs' -type f | cpio -pdm --quiet "$tmp/$1"); }
 # compare KEPT PATTERN COMMAND: runs a command on each of GHC's files $1 and the one in KEPT, $2. There have to be as many of both.
 compare() {
     local one=$1 pattern=$2 files
@@ -118,7 +118,7 @@ END
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Asks ()/' ropes/src/Ropes.hs
 check "a pattern synonym alone doesn't cover a type" 0 "Wincomplete-patterns" "$fhc" build all
 # The modules that a build compiles
-compiled() { "$fhc" build all -v2 >"$tmp/out" 2>&1; code=$?; grep -o '\] Compiling [A-Za-z.]*' "$tmp/out" | sed 's/.* //' | sort | tr '\n' ' '; [ $code = 0 ] || cat "$tmp/out"; return $code; }
+compiled() { "$fhc" build all -v2 >"$tmp/out" 2>&1; code=$?; grep -o '\] Compiling [A-Za-z0-9.]*' "$tmp/out" | sed 's/.* //' | sort | tr '\n' ' '; [ $code = 0 ] || cat "$tmp/out"; return $code; }
 sed -i '' 's/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
 check "a new function concerns only its module" 0 "^Ropes.Table $" compiled
 printf 'more :: Int\nmore = 1\n' >>ropes/src/Ropes/Asked.hs
@@ -128,7 +128,7 @@ check "one that exports the whole module is compiled, and those that import that
 sed -i '' 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
 check "a changed type concerns those that use it" 0 "^Climb Ropes Ropes.End (Ropes.End )?Ropes.Knot $" compiled
 sed -i '' 's/(Knot (..), knots)/(Knot (..), knots, loose)/' ropes/src/Ropes/Knot.hs; printf '\nloose :: Int\nloose = 1\n' >>ropes/src/Ropes/Knot.hs
-check "a new function doesn't concern another package that uses the module" 0 "^Ropes Ropes.Knot $" compiled
+check "a new function doesn't concern another package that uses the module, nor one that exports the whole of another module" 0 "^Ropes.Knot $" compiled
 sed -i '' 's/^loose :: Int$/loose :: Integer/' ropes/src/Ropes/Knot.hs
 check "nor does another type of something that it doesn't use" 0 "^Ropes.Knot $" compiled
 keep seen; "$fhc" clean; "$fhc" build all >"$tmp/out" 2>&1; keep anew
@@ -156,6 +156,54 @@ sed -i '' 's/(table, unseen)/(table)/; /^unseen/d; /^another/d' ropes/src/Ropes/
 sed -i '' 's/, unseen)/)/; /^unseen/d' ropes/src/Ropes/Macros.hs; sed -i '' '$d' ropes/src/Ropes/Macros.hs
 sed -i '' 's/ | Tight$//; s/, loose)/)/; /^loose/d' ropes/src/Ropes/Knot.hs; sed -i '' '$d' ropes/src/Ropes/Knot.hs
 for f in Table Macros Knot; do cmp "$here/exact/ropes/src/Ropes/$f.hs" ropes/src/Ropes/$f.hs || { echo "FAILED  $f.hs isn't what it was"; failures=$((failures + 1)); }; done
+
+# The splices of these modules run code of the second one, and none of the first: the third and the last module's `size`, and the fourth one's `kind`.
+printf 'module Ropes.Deeper (deeper) where\ndeeper :: Int\ndeeper = 1\n' >ropes/src/Ropes/Deeper.hs
+printf 'module Ropes.Deep (size, kind, more) where\nimport Ropes.Deeper\nsize, kind, more :: Int\nsize = 2\nkind = 1\nmore = deeper\n' >ropes/src/Ropes/Deep.hs
+cat >ropes/src/Ropes/Link1.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+module Ropes.Link1 (one) where
+import Language.Haskell.TH.Syntax (lift)
+import Ropes.Deep
+one :: Int
+one = $(lift size)
+END
+cat >ropes/src/Ropes/Link2.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+module Ropes.Link2 (two) where
+import Ropes.Deep
+import Ropes.Link1
+two :: $(if kind == 1 then [t| Int |] else [t| Integer |])
+two = fromIntegral one
+END
+cat >ropes/src/Ropes/Link3.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+module Ropes.Link3 (three) where
+import Language.Haskell.TH.Syntax (lift)
+import Ropes.Deep
+import Ropes.Link2
+three :: Int
+three = $(lift (length (filter even [1 .. 1000000 * size]))) + fromIntegral two
+END
+sed -i '' 's/^import Ropes.End$/import Ropes.End; import Ropes.Link3 ()/' ropes/src/Ropes.hs
+"$fhc" build all >/dev/null 2>&1
+sed -i '' 's/^deeper = 1/deeper = 1 + 0/' ropes/src/Ropes/Deeper.hs
+check "splices don't run again for code that only other functions use" 0 "^Ropes.Deeper $" compiled
+check "none at all" 0 "^3$" grep -c "Ropes.Link[123]: its splices can't run what has changed" "$tmp/out"
+sed -i '' 's/^size = 2/size = 1 + 1/' ropes/src/Ropes/Deep.hs
+check "splices give the same with changed code of a module far below" 0 "^Ropes.Deep $" compiled
+check "those that can run it run again" 0 "^2$" grep -c "Ropes.Link[13]: splices give the same again" "$tmp/out"
+check "and the others don't" 0 "Ropes.Link2: its splices can't run what has changed" cat "$tmp/out"
+printf 'unseen :: Int\nunseen = size + kind\n' >>ropes/src/Ropes/Deep.hs
+check "nor do any with a new function that they can't run" 0 "^Ropes.Deep $" compiled
+check "none of them" 0 "^3$" grep -c "Ropes.Link[123]: its splices can't run what has changed" "$tmp/out"
+sed -i '' 's/^kind = 1/kind = 2/' ropes/src/Ropes/Deep.hs
+check "one that makes something else now concerns those above it" 0 "^Ropes.Deep Ropes.Link2 Ropes.Link3 $" compiled
+check "and not one that can't run it" 0 "Ropes.Link1: its splices can't run what has changed" cat "$tmp/out"
+keep seen; "$fhc" clean; "$fhc" build all >"$tmp/out" 2>&1; keep anew
+for f in $(cd "$tmp/anew" && find . -name 'Link*.dyn_hi' -o -name 'Deep.dyn_hi' | sort); do cmp "$tmp/seen/$f" "$tmp/anew/$f" || echo "$f differs"; done >"$tmp/differ" 2>&1
+check "their interface files are those of a build from nothing, too" 0 "" bash -c "cat '$tmp/differ'; test ! -s '$tmp/differ'"
+sed -i '' 's/; import Ropes.Link3 ()//' ropes/src/Ropes.hs; rm ropes/src/Ropes/Deep*.hs ropes/src/Ropes/Link?.hs
 
 mkdir ropes/src/Extra; echo "module Extra.More where" >ropes/src/Extra/More.hs
 sed -i '' 's/^import Ropes.End$/import Ropes.End; import Extra.More ()/' ropes/src/Ropes.hs

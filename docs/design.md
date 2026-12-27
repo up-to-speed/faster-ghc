@@ -84,10 +84,15 @@ they are that would come out different from nothing, or wouldn't compile.
 
 An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone.
 
-**If only code has changed that a module's splices ran, the splices run again before the module does.** The exact compiler keeps what they said to the process
+**If code has changed that a module's splices can't run, the module stays.** GHC loads the object files of nearly all modules below a module before it runs its splices, and
+compiles the module again when one of them changes. Most of that code has nothing to do with the splices. What they can run follows from the object files: fhc starts from the symbols
+that the splices' own object files need, and follows relocations and jumps through the project's (`src/link/pieces.blood`, `src/drive/runnable.blood`). It does so when such a file has
+changed for the first time, and keeps hashes of what it found beside the module's interface. If the changed files have nothing of it, or have the same as before, the splices would
+give the same again, so only the hashes of these files in the interface are new. Splices that do input or output are left out of this.
+
+**If it is code that they can run, the splices run again before the module does.** The exact compiler keeps what they said to the process
 that runs them, beside the interface (`src/exact/th/record.blood`). That process gets the same messages again, now with the new code. While its answers are the
-same, the compiler would do the same as before, so if all of them are, the module's files stay, but for the hashes of that code in its interface. Otherwise the
-module is compiled.
+same, the compiler would do the same as before, so if all of them are, the module's files stay here, too. Otherwise the module is compiled.
 
 **Everybody else finds things where cabal puts them** (`src/drive/places.blood`), because scripts and agents know those places. Programs in `dist-newstyle/build` are
 links to fhc's, and test logs and `cache/plan.json` are there, too. When a link replaces a program that cabal has built, fhc deletes cabal's note about it and the program's `Main.o`,
@@ -109,9 +114,8 @@ file that `write-ghc-environment-files` asks for. fhc's own programs contain the
 packages' libraries loaded. A package that is being built has a process of its own, which ends with the build. If the process stops while a module needs it,
 perhaps because of another module's splice, the module is compiled once more with a new one. GHC gets it only if that stops too, and the next build asks fhc first again.
 
-The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back: that is about 20 changes to a module that
-all of Cubix needs. On macOS that linker also scatters an object's sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses
-of its own.
+The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back. On macOS that linker also scatters an object's
+sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses of its own.
 
 ## How the driver builds missing packages
 
