@@ -1,0 +1,757 @@
+/// Moves assignments to local registers down to where the registers are used, and into the expressions that use them. Only with `-O`.
+///
+/// Ported from GHC.Cmm.Sink. It goes through the blocks once, from the entry down. A list holds the assignments that have no place yet. Each statement takes
+/// what it needs from the list, and what it would change goes in front of it. What is left at the end of a block goes on to the blocks after it.
+namespace fhc.exact.cmm
+
+/// `AbsMem`: which memory an expression reads
+@derive(Copy)
+priv enum Memory {
+    None
+    Any
+    Heap
+    Stack
+    /// Bytes from `at` up to `at + size` above `Sp`
+    Slot { at: i64, size: i64 }
+}
+
+/// `Assignment`: an assignment that has no place yet. The register is its number.
+@derive(Copy)
+priv struct Waiting { reg: u32, value: u32, memory: Memory }
+
+/// A statement or the end of a block: `CmmNode O x`
+@derive(Copy)
+priv enum Statement { Middle { node: Node }, End { last: Last } }
+
+/// The pass, with its memory. Local registers are numbered in the order in which it meets them, and sets of them are bit sets of `words` words.
+pub struct Sink {
+    priv numbers: fhc.exact.Numbers
+    priv locals: Vec<LocalReg>
+    priv words: u64
+    /// For each block the registers that it reads before it sets them, those that it sets, and those that are live at its start.
+    priv reads: Vec<u64>
+    priv sets: Vec<u64>
+    priv live: Vec<u64>
+    /// The set at hand, and for each statement of the block at hand the registers that are live after it.
+    priv now: Vec<u64>
+    priv after: Vec<u64>
+    /// Registers that an expression or a statement mentions, by number.
+    priv found: Vec<u32>
+    /// How many blocks go to each block.
+    priv into: Vec<u32>
+    /// The assignments that come into each block, ranges of `coming`, and whether they are known.
+    priv sunk: Vec<fhc.exact.List>
+    priv known: Vec<bool>
+    priv coming: Vec<Waiting>
+    /// The list, the newest assignment last, and which of them go.
+    priv waiting: Vec<Waiting>
+    priv old: Vec<Waiting>
+    priv goes: Vec<bool>
+    priv dropped: Vec<Waiting>
+    // For `try_to_inline`: how often the statement uses each register, those that it uses, and the registers of assignments that it passed by.
+    priv uses: Vec<u32>
+    priv used: Vec<u32>
+    priv around: Vec<u64>
+    priv skipped: Vec<u64>
+    /// The live sets of the blocks that come next and that nothing else goes to, one after the other.
+    priv ahead: Vec<u64>
+}
+
+pub fn Sink.new() -> Sink {
+    Sink {
+        numbers: fhc.exact.Numbers.new(), locals: [], words: 0, reads: [], sets: [], live: [], now: [], after: [], found: [], into: [], sunk: [], known: []
+        coming: [], waiting: [], old: [], goes: [], dropped: [], uses: [], used: [], around: [], skipped: [], ahead: []
+    }
+}
+
+/// `cmmSink`
+pub fn Sink.run(mut s: Sink, mut f: Flow, mut g: Group, labels: Labels) {
+    f.refresh(g)
+    s.number_registers(f, g)
+    s.find_live(f, g)
+    let n = f.len()
+    fhc.exact.refill(mut s.sunk, n, fhc.exact.List {})
+    fhc.exact.refill(mut s.known, n, false)
+    s.coming.clear()
+    // `findJoinPoints`
+    fhc.exact.refill(mut s.into, n, 0)
+    for b in f.order {
+        let succ = f.succ[b.to_u64()]
+        for i in succ.from..succ.from + succ.len { s.into[f.succs[i.to_u64()].to_u64()] += 1 }
+    }
+    for i in 0..f.order.len() { s.block(mut f, mut g, labels, f.order[i].to_u64()) }
+    for b in 1..n { if f.place[b] == 0 { f.gone[b] = true } }
+}
+
+// ---- Sets of registers ----
+
+priv fn has(set: [u64], r: u32) -> bool { set[r.to_u64() / 64] & (1u64 << (r.to_u64() % 64)) != 0 }
+
+priv fn add(mut set: Vec<u64>, r: u32) { set[r.to_u64() / 64] = set[r.to_u64() / 64] | (1u64 << (r.to_u64() % 64)) }
+
+priv fn take_out(mut set: Vec<u64>, r: u32) { set[r.to_u64() / 64] = set[r.to_u64() / 64] & ~(1u64 << (r.to_u64() % 64)) }
+
+/// The number of a register.
+priv fn Sink.reg(mut s: Sink, r: LocalReg) -> u32 {
+    let n = s.numbers.add(r.unique)
+    if n.to_u64() == s.locals.len() { s.locals.push(r) }
+    n
+}
+
+/// Appends the registers that an expression uses to `found`, each as often as it does.
+priv fn Sink.find_in(mut s: Sink, g: Group, e: u32) {
+    match g.at(e) {
+        .Reg { reg: .Local { reg } } | .RegOff { reg: .Local { reg }, .. } => s.found.push(s.reg(reg))
+        .Load { addr, .. } => s.find_in(g, addr)
+        .MachOp { args, .. } => s.find_in_all(g, args)
+        _ => {}
+    }
+}
+
+priv fn Sink.find_in_all(mut s: Sink, g: Group, l: fhc.exact.List) { for i in l.from..l.from + l.len { s.find_in(g, g.words[i.to_u64()]) } }
+
+priv fn Sink.find_in_target(mut s: Sink, g: Group, target: u32) { if g.targets[target.to_u64()] is .Foreign { fun, .. } { s.find_in(g, fun) } }
+
+/// `foldLocalRegsUsed`: fills `found` with the registers that a statement uses.
+priv fn Sink.find_used(mut s: Sink, g: Group, step: Statement) {
+    s.found.clear()
+    match step {
+        .Middle { node } => match node {
+            .Assign { value, .. } => s.find_in(g, value)
+            .Store { addr, value, .. } => {
+                s.find_in(g, addr)
+                s.find_in(g, value)
+            }
+            .UnsafeCall { target, args, .. } => {
+                s.find_in_target(g, target)
+                s.find_in_all(g, args)
+            }
+            _ => {}
+        }
+        .End { last } => match last {
+            .Branch { .. } => {}
+            .CondBranch { cond, .. } => s.find_in(g, cond)
+            .Switch { on, .. } => s.find_in(g, on)
+            .Call { target, .. } => s.find_in(g, target)
+            .ForeignCall { target, args, .. } => {
+                s.find_in_target(g, target)
+                s.find_in_all(g, args)
+            }
+        }
+    }
+}
+
+/// `foldLocalRegsDefd`: fills `found` with the registers that a statement sets.
+priv fn Sink.find_set(mut s: Sink, g: Group, step: Statement) {
+    s.found.clear()
+    let results = match step {
+        .Middle { node: .Assign { reg: .Local { reg }, .. } } => {
+            s.found.push(s.reg(reg))
+            return
+        }
+        .Middle { node: .UnsafeCall { results, .. } } | .End { last: .ForeignCall { results, .. } } => results
+        _ => return
+    }
+    for i in results.from..results.from + results.len { s.found.push(s.reg(g.locals[i.to_u64()])) }
+}
+
+// ---- Liveness ----
+
+priv fn Sink.number_registers(mut s: Sink, f: Flow, g: Group) {
+    s.numbers.clear()
+    s.locals.clear()
+    s.locals.push(LocalReg { unique: 0, type_: b_word() })
+    s.found.clear()
+    for b in f.order {
+        let m = f.middle[b.to_u64()]
+        for i in m.from..m.from + m.len {
+            s.find_set(g, .Middle { node: g.nodes[i.to_u64()] })
+            s.find_used(g, .Middle { node: g.nodes[i.to_u64()] })
+        }
+        s.find_set(g, .End { last: f.last[b.to_u64()] })
+        s.find_used(g, .End { last: f.last[b.to_u64()] })
+    }
+    s.words = (s.locals.len() + 63) / 64
+    fhc.exact.refill(mut s.uses, s.locals.len(), 0)
+}
+
+/// `gen_killL`: takes `now` from after a statement to before it.
+priv fn Sink.before(mut s: Sink, g: Group, step: Statement) {
+    s.find_set(g, step)
+    for r in s.found { take_out(mut s.now, r) }
+    s.find_used(g, step)
+    for r in s.found { add(mut s.now, r) }
+}
+
+/// `cmmLocalLivenessL`: fills `live`.
+priv fn Sink.find_live(mut s: Sink, f: Flow, g: Group) {
+    let w = s.words
+    let n = f.len()
+    fhc.exact.refill(mut s.live, n * w, 0)
+    fhc.exact.refill(mut s.reads, n * w, 0)
+    fhc.exact.refill(mut s.sets, n * w, 0)
+    for b in f.order {
+        let at = b.to_u64() * w
+        // What it reads is what is live before it if nothing is after it.
+        fhc.exact.refill(mut s.now, w, 0)
+        s.note_sets(g, .End { last: f.last[b.to_u64()] }, at)
+        s.before(g, .End { last: f.last[b.to_u64()] })
+        let m = f.middle[b.to_u64()]
+        let i = m.from + m.len
+        while i > m.from {
+            i -= 1
+            s.note_sets(g, .Middle { node: g.nodes[i.to_u64()] }, at)
+            s.before(g, .Middle { node: g.nodes[i.to_u64()] })
+        }
+        for k in 0..w { s.reads[at + k] = s.now[k] }
+    }
+    let again = true
+    while again {
+        again = false
+        let i = f.order.len()
+        while i > 0 {
+            i -= 1
+            let b = f.order[i].to_u64()
+            s.live_after(f, b)
+            for k in 0..w {
+                let new = s.reads[b * w + k] | s.now[k] & ~s.sets[b * w + k]
+                if new != s.live[b * w + k] {
+                    s.live[b * w + k] = new
+                    again = true
+                }
+            }
+        }
+    }
+}
+
+priv fn Sink.note_sets(mut s: Sink, g: Group, step: Statement, at: u64) {
+    s.find_set(g, step)
+    for r in s.found { s.sets[at + r.to_u64() / 64] = s.sets[at + r.to_u64() / 64] | (1u64 << (r.to_u64() % 64)) }
+}
+
+/// Fills `now` with what is live at the end of a block.
+priv fn Sink.live_after(mut s: Sink, f: Flow, b: u64) {
+    let w = s.words
+    fhc.exact.refill(mut s.now, w, 0)
+    let succ = f.succ[b]
+    for i in succ.from..succ.from + succ.len {
+        let to = f.succs[i.to_u64()].to_u64() * w
+        for k in 0..w { s.now[k] = s.now[k] | s.live[to + k] }
+    }
+}
+
+// ---- One block ----
+
+priv fn Sink.block(mut s: Sink, mut f: Flow, mut g: Group, labels: Labels, b: u64) {
+    let w = s.words
+    let m = f.middle[b]
+    // `annotate`
+    fhc.exact.refill(mut s.after, m.len.to_u64() * w, 0)
+    s.live_after(f, b)
+    s.before(g, .End { last: f.last[b] })
+    let i = m.len
+    while i > 0 {
+        i -= 1
+        for k in 0..w { s.after[i.to_u64() * w + k] = s.now[k] }
+        s.before(g, .Middle { node: g.nodes[(m.from + i).to_u64()] })
+    }
+
+    s.waiting.clear()
+    let coming = s.sunk[b]
+    for i in coming.from..coming.from + coming.len {
+        let a = s.coming[i.to_u64()]
+        s.waiting.push(a)
+    }
+    let from = g.nodes.len().to_u32()
+    // `walk`
+    for i in 0..m.len {
+        let node = g.nodes[(m.from + i).to_u64()]
+        for k in 0..w { s.now[k] = s.after[i.to_u64() * w + k] }
+        if g.does_nothing(node) || s.is_dead(node) { continue }
+        std.mem.swap(mut s.old, mut s.waiting)
+        s.waiting.clear()
+        for k in 0..s.old.len() {
+            let a = s.old[k]
+            s.waiting.push(a)
+        }
+        let simple = g.map_step(labels, .Middle { node }, 0, 0)
+        let .Middle { node: new } = s.try_to_inline(mut g, labels, simple) else { continue }
+        if g.does_nothing(new) {
+            // GHC goes on with the list as it was before.
+            std.mem.swap(mut s.old, mut s.waiting)
+            continue
+        }
+        if new is .Assign { reg: .Local { reg }, value } {
+            let r = s.reg(reg)
+            s.waiting.push(Waiting { reg: r, value, memory: g.memory_of(labels, value) })
+            continue
+        }
+        s.drop_waiting(g, labels, .Middle { node: new }, false)
+        s.put_dropped(mut g)
+        g.nodes.push(new)
+    }
+
+    // The end of the block
+    s.live_after(f, b)
+    let simple = g.map_step(labels, .End { last: f.last[b] }, 0, 0)
+    let end = s.try_to_inline(mut g, labels, simple)
+    s.look_ahead(f, b)
+    s.drop_waiting(g, labels, end, true)
+    s.put_dropped(mut g)
+    if end is .End { last } { f.last[b] = last }
+    f.middle[b] = fhc.exact.List { from, len: g.nodes.len().to_u32() - from }
+
+    let succ = f.succ[b]
+    for i in succ.from..succ.from + succ.len {
+        let to = f.succs[i.to_u64()].to_u64()
+        if s.known[to] { continue }
+        s.known[to] = true
+        s.sunk[to] = s.those_needed(g, to)
+    }
+}
+
+/// `shouldDiscard`: whether nothing would notice if the statement weren't there. `now` is what is live after it.
+priv fn Sink.is_dead(mut s: Sink, node: Node) -> bool {
+    if node is .Assign { reg: .Local { reg }, .. } { return !has(s.now[..], s.reg(reg)) }
+    false
+}
+
+/// `noOpAssignment`: `r = r`
+priv fn Group.does_nothing(g: Group, node: Node) -> bool {
+    if node is .Assign { reg, value } { if g.at(value) is .Reg { reg: other } { return reg.same(other) } }
+    false
+}
+
+/// Writes the assignments in `dropped`, the oldest first, and forgets them.
+priv fn Sink.put_dropped(mut s: Sink, mut g: Group) {
+    while s.dropped.try_pop() is .Some(a) { g.nodes.push(.Assign { reg: .Local { reg: s.locals[a.reg.to_u64()] }, value: a.value }) }
+}
+
+/// Fills `ahead` with what is live at the start of each block that comes after this one and after no other, and `now` with what is live at the start of the
+/// others.
+priv fn Sink.look_ahead(mut s: Sink, f: Flow, b: u64) {
+    let w = s.words
+    fhc.exact.refill(mut s.now, w, 0)
+    s.ahead.clear()
+    let succ = f.succ[b]
+    for i in succ.from..succ.from + succ.len {
+        let to = f.succs[i.to_u64()].to_u64()
+        for k in 0..w {
+            let bits = s.live[to * w + k]
+            if s.into[to] > 1 { s.now[k] = s.now[k] | bits } else { s.ahead.push(bits) }
+        }
+    }
+}
+
+/// `dropAssignments`: moves the assignments that can't go past the statement from `waiting` to `dropped`, the newest first, with those that they need in turn.
+/// At the end of a block (`at_end`) also those that more than one block needs, unless they cost nothing.
+priv fn Sink.drop_waiting(mut s: Sink, g: Group, labels: Labels, step: Statement, at_end: bool) {
+    s.dropped.clear()
+    let i = s.waiting.len()
+    fhc.exact.refill(mut s.goes, i, false)
+    while i > 0 {
+        i -= 1
+        let a = s.waiting[i]
+        let goes = s.conflicts(g, labels, a, step)
+        if at_end {
+            if !goes { goes = !g.is_trivial(a.value) && s.is_needed_twice(a.reg) }
+            if !goes { goes = has(s.now[..], a.reg) }
+            if !goes { s.needs_ahead(g, a) }
+        }
+        if !goes { for d in s.dropped { if s.is_in_the_way(g, a, d) { goes = true } } }
+        if !goes { continue }
+        s.goes[i] = true
+        s.dropped.push(a)
+    }
+    s.sweep()
+}
+
+/// Takes those marked in `goes` out of `waiting`.
+priv fn Sink.sweep(mut s: Sink) {
+    let n = 0u64
+    for i in 0..s.waiting.len() {
+        if s.goes[i] { continue }
+        s.waiting[n] = s.waiting[i]
+        n += 1
+    }
+    s.waiting.truncate(n)
+}
+
+/// `live_in_multi`
+priv fn Sink.is_needed_twice(s: Sink, r: u32) -> bool {
+    let w = s.words
+    let n = 0u32
+    let i = 0u64
+    while i < s.ahead.len() {
+        if s.ahead[i + r.to_u64() / 64] & (1u64 << (r.to_u64() % 64)) != 0 { n += 1 }
+        i += w
+    }
+    n > 1
+}
+
+/// `upd`: a block that needs the register of an assignment needs what the assignment uses.
+priv fn Sink.needs_ahead(mut s: Sink, g: Group, a: Waiting) {
+    let w = s.words
+    s.found.clear()
+    s.find_in(g, a.value)
+    let i = 0u64
+    while i < s.ahead.len() {
+        if s.ahead[i + a.reg.to_u64() / 64] & (1u64 << (a.reg.to_u64() % 64)) != 0 {
+            for r in s.found { s.ahead[i + r.to_u64() / 64] = s.ahead[i + r.to_u64() / 64] | (1u64 << (r.to_u64() % 64)) }
+        }
+        i += w
+    }
+}
+
+/// `filterAssignments`: those that the block `to` needs, and those that can't go past them.
+priv fn Sink.those_needed(mut s: Sink, g: Group, to: u64) -> fhc.exact.List {
+    let w = s.words
+    s.dropped.clear()
+    let i = s.waiting.len()
+    while i > 0 {
+        i -= 1
+        let a = s.waiting[i]
+        let needed = s.live[to * w + a.reg.to_u64() / 64] & (1u64 << (a.reg.to_u64() % 64)) != 0
+        if !needed { for d in s.dropped { if s.is_in_the_way(g, a, d) { needed = true } } }
+        if needed { s.dropped.push(a) }
+    }
+    let from = s.coming.len().to_u32()
+    while s.dropped.try_pop() is .Some(a) { s.coming.push(a) }
+    fhc.exact.List { from, len: s.coming.len().to_u32() - from }
+}
+
+// ---- Inlining ----
+
+/// `tryToInline`: puts assignments into a statement that uses their registers, if that costs nothing: if nothing else uses the register, or if it is set to another
+/// register or a literal. `now` is what is live after the statement. Assignments that nothing needs any more are gone from `waiting`.
+priv fn Sink.try_to_inline(mut s: Sink, mut g: Group, labels: Labels, step: Statement) -> Statement {
+    let n = s.waiting.len()
+    if n == 0 { return step }
+    let w = s.words
+    s.find_used(g, step)
+    s.count_found()
+    fhc.exact.refill(mut s.around, w, 0)
+    for k in 0..w { s.around[k] = s.now[k] }
+    fhc.exact.refill(mut s.skipped, w, 0)
+    fhc.exact.refill(mut s.goes, n, false)
+    let out = step
+    let any_skipped = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let a = s.waiting[i]
+        s.found.clear()
+        s.find_in(g, a.value)
+        // `okToInline` only matters where calls of C functions change STG registers.
+        let may = !has(s.skipped[..], a.reg)
+        if any_skipped { for r in s.found { if has(s.skipped[..], r) { may = false } } }
+        if may {
+            let uses = s.uses[a.reg.to_u64()]
+            let is_live = has(s.around[..], a.reg)
+            if !is_live && uses == 0 {
+                s.goes[i] = true
+                continue
+            }
+            if !is_live && uses == 1 {
+                out = s.inlined(mut g, labels, out, a)
+                s.count_found()
+                s.goes[i] = true
+                continue
+            }
+            if g.is_trivial(a.value) { out = s.inlined(mut g, labels, out, a) }
+        }
+        for r in s.found { add(mut s.around, r) }
+        add(mut s.skipped, a.reg)
+        any_skipped = true
+    }
+    while s.used.try_pop() is .Some(r) { s.uses[r.to_u64()] = 0 }
+    s.sweep()
+    out
+}
+
+/// Counts the registers in `found`.
+priv fn Sink.count_found(mut s: Sink) {
+    for r in s.found {
+        s.uses[r.to_u64()] += 1
+        s.used.push(r)
+    }
+}
+
+/// `improveConditional (mapExpDeep inl_exp node)`
+priv fn Sink.inlined(s: Sink, mut g: Group, labels: Labels, step: Statement, a: Waiting) -> Statement {
+    let r = s.locals[a.reg.to_u64()].unique
+    let out = g.map_step(labels, step, r, a.value)
+    if out is .End { last: .CondBranch { cond, yes, no, likely } } {
+        if g.at(cond) is .MachOp { op: .Ne { .. } | .ULt { .. } | .SLt { .. }, args } {
+            let (x, y) = (g.items(args)[0], g.items(args)[1])
+            if g.is_comparison(x) && g.int_of(y) is .Some(value) && value == (fhc.exact.Int { lo: 1, hi: 0 }) {
+                let turned: Likely = match likely { .Yes => .No, .No => .Yes, .Unknown => .Unknown }
+                return .End { last: .CondBranch { cond: x, yes: no, no: yes, likely: turned } }
+            }
+        }
+    }
+    out
+}
+
+/// `mapExpDeep` on a statement: uses of the register with the unique `r` become `value`. With 0 instead this is `constantFoldNode`. Both fold constants everywhere.
+priv fn Group.map_step(mut g: Group, labels: Labels, step: Statement, r: u64, value: u32) -> Statement {
+    match step {
+        .Middle { node } => match node {
+            .Assign { reg, value: e } => .Middle { node: .Assign { reg, value: g.map_expr(labels, e, r, value) } }
+            .Store { addr, value: e, align } => {
+                let to = g.map_expr(labels, addr, r, value)
+                .Middle { node: .Store { addr: to, value: g.map_expr(labels, e, r, value), align } }
+            }
+            .UnsafeCall { target, results, args } => {
+                let fun = g.map_target(labels, target, r, value)
+                .Middle { node: .UnsafeCall { target: fun, results, args: g.map_exprs(labels, args, r, value) } }
+            }
+            _ => step
+        }
+        .End { last } => match last {
+            .Branch { .. } => step
+            .CondBranch { cond, yes, no, likely } => .End { last: .CondBranch { cond: g.map_expr(labels, cond, r, value), yes, no, likely } }
+            .Switch { on, targets } => .End { last: .Switch { on: g.map_expr(labels, on, r, value), targets } }
+            .Call { target, cont, regs, args, ret_args, ret_off } => .End { last: .Call { target: g.map_expr(labels, target, r, value), cont, regs, args, ret_args, ret_off } }
+            .ForeignCall { target, results, args, succ, ret_args, ret_off, interruptible } => {
+                let fun = g.map_target(labels, target, r, value)
+                .End { last: .ForeignCall { target: fun, results, args: g.map_exprs(labels, args, r, value), succ, ret_args, ret_off, interruptible } }
+            }
+        }
+    }
+}
+
+priv fn Group.map_target(mut g: Group, labels: Labels, target: u32, r: u64, value: u32) -> u32 {
+    if g.targets[target.to_u64()] is .Foreign { fun, conv, args, results, returns } {
+        let new = g.map_expr(labels, fun, r, value)
+        if new != fun {
+            g.targets.push(.Foreign { fun: new, conv, args, results, returns })
+            return (g.targets.len() - 1).to_u32()
+        }
+    }
+    target
+}
+
+/// `wrapRecExp`: changes an expression from the inside out. One that stays the same keeps its number.
+priv fn Group.map_expr(mut g: Group, labels: Labels, e: u32, r: u64, value: u32) -> u32 {
+    match g.at(e) {
+        .Load { addr, type_, align } => {
+            let new = g.map_expr(labels, addr, r, value)
+            if new == addr { e } else { g.expr(.Load { addr: new, type_, align }) }
+        }
+        .MachOp { op, args } => {
+            let new = g.map_exprs(labels, args, r, value)
+            let folded = match new.len {
+                1 => g.fold_unary(op, g.items(new)[0])
+                2 => g.fold_binary(op, g.items(new)[0], g.items(new)[1])
+                _ => 0
+            }
+            if folded != 0 { folded } else if new.from == args.from { e } else { g.expr(.MachOp { op, args: new }) }
+        }
+        .Reg { reg: .Local { reg } } => if r != 0 && reg.unique == r { value } else { e }
+        .RegOff { reg, offset } => {
+            if r == 0 { return if offset == 0 { g.expr(.Reg { reg }) } else { e } }
+            if reg is .Local { reg: x } && x.unique == r { return g.cmm_offset(labels, value, offset) }
+            e
+        }
+        _ => e
+    }
+}
+
+/// The same for a list. One in which nothing changes stays the same.
+priv fn Group.map_exprs(mut g: Group, labels: Labels, l: fhc.exact.List, r: u64, value: u32) -> fhc.exact.List {
+    for i in 0..l.len {
+        let old = g.words[(l.from + i).to_u64()]
+        let new = g.map_expr(labels, old, r, value)
+        if new == old { continue }
+        // From here on a new list. Its items come after all that `map_expr` appends to `words`.
+        let items: Vec<u32> = []
+        for k in 0..i { items.push(g.words[(l.from + k).to_u64()]) }
+        items.push(new)
+        for k in i + 1..l.len { items.push(g.map_expr(labels, g.words[(l.from + k).to_u64()], r, value)) }
+        return g.list(items)
+    }
+    l
+}
+
+/// `isTrivial`
+priv fn Group.is_trivial(g: Group, e: u32) -> bool {
+    match g.at(e) {
+        .Reg { reg: .Local { .. } } | .Lit { .. } => true
+        .Reg { reg: .Global { reg, .. } } => reg.is_real()
+        _ => false
+    }
+}
+
+/// `globalRegMaybe`: whether an STG register has a machine register.
+priv fn GlobalReg.is_real(r: GlobalReg) -> bool {
+    match r {
+        .BaseReg | .Sp | .Hp | .SpLim => true
+        .Vanilla { n } => n >= 1 && n <= 6
+        .Float { n } | .Double { n } => n >= 1 && n <= 4
+        .Xmm { n } => n >= 1 && n <= 2
+        _ => false
+    }
+}
+
+// ---- Conflicts ----
+
+/// `conflicts`: whether an assignment can't go past a statement.
+priv fn Sink.conflicts(mut s: Sink, g: Group, labels: Labels, a: Waiting, step: Statement) -> bool {
+    match step {
+        .Middle { node } => match node {
+            .Assign { reg: .Global { reg, .. }, .. } => {
+                if g.uses_global(a.value, reg) { return true }
+                match a.memory {
+                    .Heap => if reg == .Hp { return true }
+                    .Stack | .Slot { .. } => if reg == .Sp { return true }
+                    _ => {}
+                }
+            }
+            .Assign { reg: .Local { reg }, .. } => if g.uses_local(a.value, reg.unique) { return true }
+            .Store { addr, value, .. } => if a.memory.overlaps(g.memory_at(addr, g.expr_width(labels, value))) { return true }
+            .UnsafeCall { target, results, .. } => {
+                // The registers of STG that C functions don't save: none on arm64.
+                for i in results.from..results.from + results.len { if g.uses_local(a.value, g.locals[i.to_u64()].unique) { return true } }
+                if a.memory.overlaps(.Any) { return true }
+                if g.targets[target.to_u64()] is .Prim { op: .SuspendThread } && g.uses_table(a.value) { return true }
+            }
+            _ => {}
+        }
+        .End { last } => match last {
+            .Call { .. } => if g.uses_active(a.value) || a.memory.overlaps(.Any) { return true }
+            .ForeignCall { results, .. } => {
+                if g.uses_active(a.value) { return true }
+                for i in results.from..results.from + results.len { if g.uses_local(a.value, g.locals[i.to_u64()].unique) { return true } }
+            }
+            _ => {}
+        }
+    }
+    s.find_used(g, step)
+    for r in s.found { if r == a.reg { return true } }
+    false
+}
+
+/// `conflicts` for the assignment `d`, written out as a statement
+priv fn Sink.is_in_the_way(s: Sink, g: Group, a: Waiting, d: Waiting) -> bool {
+    g.uses_local(a.value, s.locals[d.reg.to_u64()].unique) || g.uses_local(d.value, s.locals[a.reg.to_u64()].unique)
+}
+
+/// `regUsedIn` for a local register
+priv fn Group.uses_local(g: Group, e: u32, unique: u64) -> bool {
+    match g.at(e) {
+        .Reg { reg: .Local { reg } } | .RegOff { reg: .Local { reg }, .. } => reg.unique == unique
+        .Load { addr, .. } => g.uses_local(addr, unique)
+        .MachOp { args, .. } => {
+            for i in args.from..args.from + args.len { if g.uses_local(g.words[i.to_u64()], unique) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// `globalRegUsedIn`. No two STG registers share a machine register on arm64.
+priv fn Group.uses_global(g: Group, e: u32, r: GlobalReg) -> bool {
+    match g.at(e) {
+        .Reg { reg: .Global { reg, .. } } | .RegOff { reg: .Global { reg, .. }, .. } => reg == r
+        .Load { addr, .. } => g.uses_global(addr, r)
+        .MachOp { args, .. } => {
+            for i in args.from..args.from + args.len { if g.uses_global(g.words[i.to_u64()], r) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether an expression uses one of `activeStgRegs`, which calls change.
+priv fn Group.uses_active(g: Group, e: u32) -> bool {
+    match g.at(e) {
+        .Reg { reg: .Global { reg, .. } } | .RegOff { reg: .Global { reg, .. }, .. } => reg.is_real()
+        .Load { addr, .. } => g.uses_active(addr)
+        .MachOp { args, .. } => {
+            for i in args.from..args.from + args.len { if g.uses_active(g.words[i.to_u64()]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether an expression uses an STG register that is only in the register table.
+priv fn Group.uses_table(g: Group, e: u32) -> bool {
+    match g.at(e) {
+        .Reg { reg: .Global { reg, .. } } | .RegOff { reg: .Global { reg, .. }, .. } => !reg.is_real()
+        .Load { addr, .. } => g.uses_table(addr)
+        .MachOp { args, .. } => {
+            for i in args.from..args.from + args.len { if g.uses_table(g.words[i.to_u64()]) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// `bothMems`
+priv fn Memory.with(a: Memory, b: Memory) -> Memory {
+    match a {
+        .None => b
+        .Any => if b is .None { a } else { .Any }
+        .Heap => if b is .None | .Heap { a } else { .Any }
+        .Stack => if b is .None | .Stack | .Slot { .. } { a } else { .Any }
+        .Slot { at, size } => match b {
+            .None => a
+            .Stack => .Stack
+            .Slot { at: other, size: more } => if at == other { .Slot { at, size: std.num.max(size, more) } } else { .Stack }
+            _ => .Any
+        }
+    }
+}
+
+/// `memConflicts`
+priv fn Memory.overlaps(a: Memory, b: Memory) -> bool {
+    if a is .None || b is .None { return false }
+    match a {
+        .Heap => !(b is .Stack | .Slot { .. })
+        .Stack => !(b is .Heap)
+        .Slot { at, size } => match b {
+            .Heap => false
+            .Slot { at: other, size: more } => if at < other { at + size > other } else { other + more > at }
+            _ => true
+        }
+        _ => true
+    }
+}
+
+/// `exprMem`
+priv fn Group.memory_of(g: Group, labels: Labels, e: u32) -> Memory {
+    match g.at(e) {
+        .Load { addr, type_, .. } => g.memory_at(addr, type_.whole_width()).with(g.memory_of(labels, addr))
+        .MachOp { args, .. } => {
+            let out = Memory.None
+            let i = args.len
+            while i > 0 {
+                i -= 1
+                out = g.memory_of(labels, g.items(args)[i.to_u64()]).with(out)
+            }
+            out
+        }
+        _ => .None
+    }
+}
+
+/// `loadAddr`: the memory of this width at an address
+priv fn Group.memory_at(g: Group, addr: u32, w: Width) -> Memory {
+    match g.at(addr) {
+        .Reg { reg } => reg.memory(0, w)
+        .RegOff { reg, offset } => reg.memory(offset, w)
+        _ => if g.uses_global(addr, .Sp) { .Stack } else { .Any }
+    }
+}
+
+/// `regAddr`
+priv fn Reg.memory(r: Reg, offset: i64, w: Width) -> Memory {
+    match r {
+        .Global { reg: .Sp, .. } => return .Slot { at: offset, size: w.bytes().to_i64() }
+        .Global { reg: .Hp | .CurrentTSO, .. } => return .Heap
+        _ => {}
+    }
+    if r.type_of().is_gc_ptr() { .Heap } else { .Any }
+}
