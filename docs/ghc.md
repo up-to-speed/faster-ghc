@@ -11,8 +11,7 @@ Build systems that call `ghc` for each module, as Hadrian and shake do, run on o
     out/ghc -c -this-unit-id main Lib.hs -o Lib.o
     out/ghc Main.hs && ./Main
 
-It needs the real GHC beside it, as `FHC_GHC` or as the next `ghc` in the search path. **What isn't ported, and every command with a mistake in
-it, goes to the real GHC with the same words**, so errors read as GHC's do. It keeps what it knows about GHC and its packages
+It needs the real GHC beside it, as `FHC_GHC` or as the next `ghc` in the search path. **What isn't ported goes to the real GHC with the same words.** It keeps what it knows about GHC and its packages
 in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 
 ## What it does itself
@@ -33,12 +32,22 @@ the user's own.
 
 ## What goes to the real GHC
 
-- `-e` and `--interactive`, `-prof`, options of plugins and hs-boot signatures, `-fvalidate-ide-info`.
-- Modules that the exact compiler refuses: `-O`, on the line or in a pragma, splices, and the few warnings whose text isn't
-  ported ([messages.md](messages.md)). `--make` has the real GHC compile only these and does the others itself.
-- Modules with warnings if `GHC_COLORS` asks for other colours than GHC's own.
-- `--make` with modules that import each other in a circle, or with something that GHC warns about before it compiles: modules that aren't listed, packages that
-  aren't needed.
+**Left to it on purpose**, because hardly anybody would gain from it:
+
+| What | Why |
+|---|---|
+| `-e`, `--interactive` | They run Haskell code inside of GHC, so GHC has to start anyway. |
+| `-prof` | One profiles a program once it is finished, not after each change, and then it should be optimized, too. |
+| plugins | A plugin is Haskell code that works on GHC's own data in memory. One of the 157 packages that we test with has one. |
+| signatures (Backpack) | None of the 157 packages has them. |
+| `-fvalidate-ide-info` | It has GHC look for mistakes of its own in the `.hie` files that it writes. |
+| a mistake in the options of the command or in a module's `OPTIONS_GHC` | GHC says what is wrong and does nothing else, which is quick. |
+
+**Not there yet:**
+
+- Modules with `-O`, on the line or in a pragma, or with splices, and the few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile
+  only these and does the others itself.
+- Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
 `FHC_GHC_LOG=FILE` adds a line of JSON for each command: how long it took, why the real GHC did it, directory and words.
@@ -65,6 +74,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 | `src/exact/hi/recompile.blood` | whether a module has to be compiled again | `GHC.Iface.Recomp` |
 | `graph.blood`, `depend.blood` | the modules that are reached through imports, and `-M` | `GHC.Driver.{Make,MakeFile}` |
 | `make.blood`, `lanes.blood` | `--make`: the order of the modules, and the processes that compile them | `GHC.Driver.Make` |
+| `remarks.blood`, `missing.blood` | what GHC says before it compiles: files and modules that aren't there or are there twice, circles, heads that are wrong, `-Wmissing-home-modules`, `-Wunused-packages` | `GHC.Driver.{Make,Errors}`, `GHC.Iface.Errors` |
 | `environment.blood` | package environments | `GHC`, `GHC.Driver.Session` |
 | `foreign.blood`, `link.blood` | the C compiler, `.cmm` files and the linker | `GHC.SysTools.{Tasks,Cpp}`, `GHC.Linker` |
 
@@ -74,7 +84,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 
 | What | How |
 |---|---|
-| 246 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 274 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |

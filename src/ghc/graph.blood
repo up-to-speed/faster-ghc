@@ -17,12 +17,17 @@ struct ModuleNode {
     imports: Vec<(str, str)>,
     /// Whether `--make` has it compiled for dynamic libraries, too, though no option says so
     dynamic_too: bool = false,
+    /// Whether GHC finds an error in its pragmas, its header or its imports.
+    wrong_head: bool = false,
 }
 
 /// `ModuleGraph`. The nodes are in the order of their names, a module before its `hs-boot` file.
 struct ModuleGraph {
     nodes: Vec<ModuleNode>,
     places: Map<str, u64>,
+    /// The errors that GHC finds while it looks for the modules, and whether they are about what the command line names. Then GHC tells no others.
+    wrong: Vec<fhc.exact.core.Told> = [],
+    wrong_roots: bool = false,
 }
 
 /// How a module's text is read: what the preprocessor hears
@@ -53,15 +58,27 @@ fn Flags.find_source(f: Flags, name: str) -> Option<(str, str)> needs { std.sys.
     .None
 }
 
-/// Reads a module's file up to its imports: `getPreprocessedImports`.
-fn ModuleNode.read(path: str, f: Flags, r: Reading) -> ModuleNode needs { std.sys.Fs } fails { NotOurs } {
+/// Reads a module's file up to its imports: `getPreprocessedImports`. `strict`: whether to look for errors there
+fn ModuleNode.read(path: str, f: Flags, r: Reading, strict: bool = false) -> ModuleNode needs { std.sys.Fs } fails { NotOurs } {
     let text = read_file(path)?
     let source = fhc.parse.prepare_with(path, text.clone(), r.options, r.macros)
-    // The compiler has words for wrong pragmas, but `--make` tells those of all modules at once.
-    if source.unknown_option != "" || source.failed() && f.mode != "c" { fail NotOurs { why: "the head of $path" } }
+    if source.unknown_option != "" { fail NotOurs { why: "the head of $path" } }
     let boot = source_kind(path) is .Boot
     let name = source.header.module_.clone()
-    let n = ModuleNode { name: name.clone(), boot, path: path.clone(), location: f.location(path, name, boot), text: move text, source: move source, source_imports: [], imports: [] }
+    // Whoever reads the head has found wrong extensions.
+    let odd = unknown_option([ x.text.clone() for x in source.header.flags if !x.text.starts_with("-X") ])
+    if odd != "" { fail NotOurs { why: "the unknown option $odd in $path" } }
+    let wrong_head = source.failed()
+    if strict && !wrong_head {
+        let end = if source.header.broken { source.text.len() } else { source.header.end.to_u64() }
+        let head = fhc.parse.read_head(source.text[..end], source.exts)
+        wrong_head = head.failed
+        // What stands behind the first strange thing is for the compiler.
+        source.header.imports.retain({ i => i.start < head.end })
+    }
+    let n = ModuleNode {
+        name: name.clone(), boot, path: path.clone(), location: f.location(path, name, boot), text: move text, source: move source, source_imports: [], imports: [], wrong_head
+    }
     let has_prelude = name == "Prelude"
     // GHC's parser gives the imports of a module's head from the last to the first.
     for k in 0..n.source.header.imports.len() {
@@ -83,31 +100,60 @@ fn ModuleNode.may_have_splices(n: ModuleNode) -> bool { n.source.exts.has(.Templ
 /// Whether an import can be about the unit's own module: it names no package, or this one.
 fn Flags.is_own_import(f: Flags, package: str) -> bool { package == "" || package == "this" || f.package_name == .Some(package.clone()) }
 
-/// `downsweep`: reads all modules that these files and modules reach.
-fn ModuleGraph.read(roots: Vec<str>, f: Flags, r: Reading, excluded: Vec<str>) -> ModuleGraph needs { std.sys.Fs, std.tasks.Tasks } fails { NotOurs } {
+/// Notes errors. `root`: whether they are about something that the command line names
+priv fn ModuleGraph.refuse(mut g: ModuleGraph, root: bool, errors: Vec<fhc.exact.core.Told>) {
+    if root && !g.wrong_roots {
+        g.wrong_roots = true
+        g.wrong.clear()
+    }
+    if root || !g.wrong_roots { g.wrong.append_cloned(errors) }
+}
+
+/// `downsweep`: reads all modules that these files and modules reach. `t` words what is wrong with them.
+fn ModuleGraph.read(roots: Vec<str>, f: Flags, r: Reading, excluded: Vec<str>, units: UnitState, t: Teller) -> ModuleGraph needs { Machine } fails { NotOurs, Stopped } {
     let g = ModuleGraph { nodes: [], places: Map.new() }
     // Files to read next. The first ones may have any name, all others are known by the module that they must have.
     let next: Vec<(str, str)> = []
     for x in roots {
-        if source_kind(x) is .Haskell | .Boot { next.push((x.clone(), "")) } else {
-            let .Some((base, end)) = f.find_source(x) else { fail NotOurs { why: "the module $x isn't there" } }
-            next.push(("$base.$end", x.clone()))
-        }
+        if source_kind(x) is .Haskell | .Boot {
+            if fhc.cabal.is_file(x) { next.push((x.clone(), "")) } else { g.refuse(true, [t.no_file(x)]) }
+        } else if f.find_source(x) is .Some((base, end)) { next.push(("$base.$end", x.clone())) } else { g.refuse(true, [t.no_module(x)]) }
     }
     let known: Set<str> = Set.new()
+    let root = true
+    // At most one, and only if a module's head is wrong
+    let bench: Vec<Bench> = []
     while !next.is_empty() {
-        let read = std.tasks.par_map_dynamic(next.view_of(), 1, { (item: (str, str)) -> Option<ModuleNode> => (try ModuleNode.read(item.0, f, r)).ok() })
+        let read = std.tasks.par_map_dynamic(next.view_of(), 1, { (item: (str, str)) -> Option<ModuleNode> => (try ModuleNode.read(item.0, f, r, true)).ok() })
         let more: Vec<(str, str)> = []
         let new: Vec<ModuleNode> = []
+        let twice: Map<str, Vec<str>> = Map.new()
         for i in 0..read.len() {
             let .Some(n) = std.mem.replace(mut read[i], .None) else { fail NotOurs { why: "the head of ${next[i].0}" } }
-            if next[i].1 != "" && n.name != next[i].1 { fail NotOurs { why: "${n.path} has another module" } }
+            if n.wrong_head {
+                if bench.is_empty() { bench.push(Bench.open(f, units, r.clone())?) }
+                g.refuse(root, bench[0].errors_in_head(n, f)?)
+                continue
+            }
+            if next[i].1 != "" && n.name != next[i].1 {
+                g.refuse(root, [t.other_name(n, next[i].1)])
+                continue
+            }
             let key = node_key(n.name, n.boot)
-            if g.places.lookup(key) is .Some(_) { fail NotOurs { why: "two files with the module ${n.name}" } }
+            if root { twice.push_entry(n.name.clone(), normalise(n.path)) }
+            if g.places.lookup(key) is .Some(_) {
+                if f.mode == "M" { fail NotOurs { why: "two files with the module ${n.name}" } }
+                continue
+            }
             known.insert(key.clone())
             g.places.insert(key, g.nodes.len() + new.len())
             new.push(move n)
         }
+        // `checkDuplicates`
+        let names = [ name.clone() for (name, files) in twice.entries() if files.len() > 1 ]
+        names.sort()
+        if !names.is_empty() { fail Stopped { said: t.shown([t.twice(names[0], (twice.lookup(names[0]) ?? []).clone())])? } }
+        root = false
         // A module's `hs-boot` file belongs to it, and the module to the file, wherever GHC would look for others.
         for n in new {
             let own = if n.boot { n.path[..n.path.len() - 5].clone() } else { "${n.path}-boot" }
@@ -130,6 +176,9 @@ fn ModuleGraph.read(roots: Vec<str>, f: Flags, r: Reading, excluded: Vec<str>) -
         next = move more
     }
     g.sort()
+    // `linkNodes`
+    if f.link == .Program && !(f.out is .None) && !f.no_main && g.place(f.main_module, false) is .None && !g.wrong_roots { g.wrong.push(t.no_main(f.main_module)) }
+    if !g.wrong.is_empty() { fail Stopped { said: t.shown(g.wrong)? } }
     g
 }
 
@@ -144,18 +193,25 @@ priv fn ModuleGraph.sort(mut g: ModuleGraph) {
 
 fn ModuleGraph.place(g: ModuleGraph, name: str, boot: bool) -> Option<u64> { g.places.get_cloned(node_key(name, boot)) }
 
-/// `nodeDependencies`: its own `hs-boot` file and the unit's modules that it imports
-fn ModuleGraph.depends(g: ModuleGraph, n: ModuleNode, f: Flags) -> Vec<u64> {
+/// `nodeDependencies`: its own `hs-boot` file and the unit's modules that it imports, one for each import
+fn ModuleGraph.depends_with_repeats(g: ModuleGraph, n: ModuleNode, f: Flags) -> Vec<u64> {
     let out: Vec<u64> = []
     if !n.boot && g.place(n.name, true) is .Some(i) { out.push(i) }
-    for (name, package) in n.source_imports { if f.is_own_import(package) && g.place(name, true) is .Some(i) && !out.contains(i) { out.push(i) } }
-    for (name, package) in n.imports { if f.is_own_import(package) && g.place(name, false) is .Some(i) && !out.contains(i) { out.push(i) } }
+    for (name, package) in n.source_imports { if f.is_own_import(package) && g.place(name, true) is .Some(i) { out.push(i) } }
+    for (name, package) in n.imports { if f.is_own_import(package) && g.place(name, false) is .Some(i) { out.push(i) } }
+    out
+}
+
+/// The same, each only once
+fn ModuleGraph.depends(g: ModuleGraph, n: ModuleNode, f: Flags) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in g.depends_with_repeats(n, f) { if !out.contains(i) { out.push(i) } }
     out
 }
 
 /// `topSortModuleGraph False`: the places of the nodes, each after those that it depends on. `linked` says whether there is a program to link at the end, which GHC
-/// counts among the nodes here. Modules that need each other are for the real GHC.
-fn ModuleGraph.order(g: ModuleGraph, f: Flags, linked: bool) -> Vec<u64> fails { NotOurs } {
+/// counts among the nodes here. If modules need each other, the second list has the first of these circles.
+fn ModuleGraph.order(g: ModuleGraph, f: Flags, linked: bool) -> (Vec<u64>, Vec<u64>) {
     // GHC numbers the nodes from the last to the first.
     let n = g.nodes.len()
     let extra: u64 = if linked { 1 } else { 0 }
@@ -171,11 +227,11 @@ fn ModuleGraph.order(g: ModuleGraph, f: Flags, linked: bool) -> Vec<u64> fails {
     d.components()
     let out: Vec<u64> = []
     for p in d.parts {
-        if d.is_cyclic(p) { fail NotOurs { why: "modules that import each other" } }
-        let v = d.members[p.from.to_u64()].to_u64()
-        if v >= extra { out.push(n - 1 - (v - extra)) }
+        let members = [ n - 1 - (d.members[k.to_u64()].to_u64() - extra) for k in p.from..p.from + p.len if d.members[k.to_u64()].to_u64() >= extra ]
+        if d.is_cyclic(p) { return (move out, move members) }
+        out.append_move(members)
     }
-    out
+    (move out, [])
 }
 
 /// The unit that offers a module to the command, and which module of which unit it is: `lookupModuleWithSuggestions`. Nothing if there is none or more than one.

@@ -1,0 +1,303 @@
+// What GHC says about the modules of a command before it compiles the first one: files that it can't use, modules that the command line should name, packages
+// that it needn't, and modules that need each other.
+//
+// Ported from GHC.Driver.Make (`depanalE`, `downsweep`, `warnMissingHomeModules`, `warnUnusedPackages`, `warnUnnecessarySourceImports`, `cyclicModuleErr`), GHC
+// (`guessTarget`), GHC.Driver.Errors.Ppr and GHC.Data.Graph.Directed (`findCycle`) of GHC 9.8.4.
+namespace fhc.ghc
+
+/// GHC says something and does nothing else.
+pub struct Stopped { said: str }
+
+/// How these messages look, and which warnings are on
+struct Teller { flags: fhc.exact.flags.Flags, style: fhc.exact.core.TellStyle, unit: str }
+
+fn Teller.of(f: Flags) -> Teller needs { std.sys.Env, std.sys.Stdio } {
+    let flags = fhc.exact.flags.Flags.new()
+    flags.add(f.session)
+    let style = fhc.exact.core.driver_style(flags, std.sys.Env.var("GHC_NO_UNICODE") is .Some(_), shows_colours())
+    Teller { flags: move flags, style, unit: f.unit.clone() }
+}
+
+fn Teller.is_on(t: Teller, warning: str) -> bool { t.flags.warnings.has_name(warning) }
+
+priv fn Teller.warning(t: Teller, mut p: fhc.exact.ppr.Ppr, warning: str, code: u32, body: fhc.exact.ppr.Doc) -> fhc.exact.core.Told {
+    let weight: fhc.exact.core.Weight = if t.flags.warnings.is_fatal_name(warning) { .WarningAsError } else { .Warning }
+    fhc.exact.core.driver_message(mut p, t.style, "", fhc.exact.core.driver_place(0, 0, 0), weight, code, warning, body)
+}
+
+priv fn Teller.error(t: Teller, mut p: fhc.exact.ppr.Ppr, code: u32, body: fhc.exact.ppr.Doc) -> fhc.exact.core.Told {
+    fhc.exact.core.driver_message(mut p, t.style, "", fhc.exact.core.driver_place(0, 0, 0), .Error, code, "", body)
+}
+
+/// The messages in GHC's order, as it prints them
+fn Teller.shown(t: Teller, all: Vec<fhc.exact.core.Told>) -> str needs { std.sys.Fs, std.sys.Env } fails { NotOurs } {
+    if all.is_empty() { return "" }
+    if t.style.odd { fail NotOurs { why: "messages that look otherwise" } }
+    if t.style.colours && has_own_colours() { fail NotOurs { why: "messages in the user's own colours" } }
+    std.text.join(fhc.exact.core.shown_with_source(fhc.exact.core.in_driver_order(all)), "")
+}
+
+/// The same for warnings: `printOrThrowDiagnostics`. If one of them is an error, GHC stops.
+fn Teller.shown_or_stop(t: Teller, all: Vec<fhc.exact.core.Told>) -> str needs { std.sys.Fs, std.sys.Env } fails { NotOurs, Stopped } {
+    let said = t.shown(all)?
+    if all.any({ x => x.error }) { fail Stopped { said } }
+    said
+}
+
+// ---- Files and modules that can't be used ----
+
+/// What `guessTarget` says about a word of the command line
+fn Teller.no_target(t: Teller, word: str) -> str {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let quoted = p.quotes(p.word(word))
+    let line = p.hsep([p.word("target"), quoted, p.word("is not a module name or a source file")])
+    "${std.text.from_utf8_lossy(p.render(line, t.style.columns))}\n"
+}
+
+/// `DriverFileNotFound`
+fn Teller.no_file(t: Teller, path: str) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let body = p.word("Can't find $path")
+    t.error(mut p, 49196, body)
+}
+
+/// `DriverModuleNotFound`
+fn Teller.no_module(t: Teller, name: str) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let quoted = p.quotes(p.word(name))
+    let body = p.hsep([p.word("module"), quoted, p.word("cannot be found locally")])
+    t.error(mut p, 82272, body)
+}
+
+/// `DriverRedirectedNoMain`
+fn Teller.no_main(t: Teller, name: str) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let quoted = p.quotes(p.word(name))
+    let second = p.beside(p.beside_space(p.word("There is no module named"), quoted), p.word("."))
+    let body = p.above(p.word("Output was redirected with -o, but no output will be generated."), second)
+    t.error(mut p, 95379, body)
+}
+
+/// `DriverDuplicatedModuleDeclaration`: `multiRootsErr`
+fn Teller.twice(t: Teller, name: str, files: Vec<str>) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let quoted = p.quotes(p.word("${t.unit}:$name"))
+    let docs: Vec<fhc.exact.ppr.Doc> = []
+    for f in files { docs.push(p.word(f)) }
+    let list = p.sep(docs)
+    let body = p.hsep([p.word("module"), quoted, p.word("is defined in multiple files:"), list])
+    t.error(mut p, 29235, body)
+}
+
+/// `DriverFileModuleNameMismatch`: the file of the module `wanted` has another one.
+fn Teller.other_name(t: Teller, n: ModuleNode, wanted: str) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let saw = p.quotes(p.word(n.name))
+    let expected = p.quotes(p.word(wanted))
+    let body = p.vcat([p.word("File name does not match module name:"), p.beside_space(p.word("Saw     :"), saw), p.beside_space(p.word("Expected:"), expected)])
+    let h = n.source.header
+    // Without a header GHC takes the beginning of the file.
+    let (path, at) = if h.at.end == 0 { (n.path.clone(), fhc.exact.core.driver_place(1, 1, 1)) } else { n.place(h.at.start, h.at.end) }
+    fhc.exact.core.driver_message(mut p, t.style, path, at, .Error, 28623, "", body)
+}
+
+/// The file and the place of some bytes in a module's head
+priv fn ModuleNode.place(n: ModuleNode, start: u32, end: u32) -> (str, fhc.exact.core.SpanData) {
+    let h = n.source.header
+    let from = h.place(n.source.text, start)
+    let to = h.place(n.source.text, end)
+    (if from.file == 0 { n.path.clone() } else { h.files[from.file.to_u64()].clone() }, fhc.exact.core.driver_place(from.line, from.col, to.col))
+}
+
+/// The errors that GHC finds in a wrong head of a module
+fn Bench.errors_in_head(mut b: Bench, n: ModuleNode, f: Flags) -> Vec<fhc.exact.core.Told> needs { Machine } fails { NotOurs } {
+    let how = b.source_of(n, f.session)
+    // They look as the command line says, whatever the module's own options are.
+    how.make = false
+    let task = fhc.exact.core.SessionModule { unit: 0, name: n.name.clone(), source: how, reached: [], boots: [], self_boot: [] }
+    let begun = try b.session.start(task, n.text.clone(), { _ => [] })
+    if begun is .Err(e) { if !e.messages.is_empty() { return e.messages.clone() } }
+    fail NotOurs { why: "the head of ${n.path}" }
+}
+
+// ---- Warnings ----
+
+/// What GHC warns of before it compiles anything: `one_unit_messages`. `targets` are the modules and files that the command line names.
+fn Teller.about_command(t: Teller, g: ModuleGraph, targets: Vec<str>, units: UnitState) -> Vec<fhc.exact.core.Told> {
+    let out: Vec<fhc.exact.core.Told> = []
+    if t.is_on("missing-home-modules") {
+        let missing = g.unlisted(targets)
+        if !missing.is_empty() { out.push(t.unlisted(missing)) }
+    }
+    if t.is_on("unused-packages") {
+        let vain = units.not_needed(g)
+        if !vain.is_empty() { out.push(t.not_needed(vain)) }
+    }
+    out
+}
+
+/// `warnMissingHomeModules`: the modules that the command reaches and doesn't name
+priv fn ModuleGraph.unlisted(g: ModuleGraph, targets: Vec<str>) -> Vec<str> {
+    let named: Set<str> = Set.new()
+    for t in targets { named.insert(if source_kind(t) is .Haskell | .Boot { fhc.cabal.without_extension(t) } else { t.clone() }) }
+    [ n.name.clone() for n in g.nodes if !named.contains(n.name) && !named.contains(fhc.cabal.without_extension(n.path)) ]
+}
+
+/// `DriverMissingHomeModules`
+priv fn Teller.unlisted(t: Teller, missing: Vec<str>) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let unit = p.quotes(p.word(t.unit))
+    let names: Vec<fhc.exact.ppr.Doc> = []
+    for m in missing { names.push(p.word(m)) }
+    let head = if t.flags.has(fhc.exact.flags.BUILDING_CABAL_PACKAGE) {
+        p.hsep([p.word("These modules are needed for compilation but not listed in your .cabal file's other-modules for"), unit, p.word(":")])
+    } else { p.hsep([p.word("Modules are not listed in options for"), unit, p.word("but needed for compilation:")]) }
+    let list = p.sep(names)
+    let body = p.hang(head, 4, list)
+    t.warning(mut p, "missing-home-modules", 32850, body)
+}
+
+/// `warnUnusedPackages`: the packages that an option names and no module imports from, each with that option, in the order of their units' names
+priv fn UnitState.not_needed(s: UnitState, g: ModuleGraph) -> Vec<(str, str)> {
+    let by_name: Map<str, Vec<Provider>> = Map.new()
+    for p in s.providers() { if p.is_visible() { by_name.push_entry(p.name.clone(), p.clone()) } }
+    let used: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    for n in g.nodes {
+        for i in n.source.header.imports { if i.module_ == "GHC.Prim" && !i.source { used.insert("ghc-prim") } }
+        for (name, package) in n.imports {
+            if !seen.insert("$name $package") { continue }
+            let .Some(all) = by_name.lookup(name) else { continue }
+            for u in s.givers(all, package) { used.insert(u.clone()) }
+        }
+    }
+    let out: Vec<(str, str, str)> = []
+    for (id, v) in s.visible.entries() {
+        let .Some(u) = s.units.lookup(id) else { continue }
+        if v.flag != "" && !used.contains(u.id) { out.push((u.id.clone(), "${u.raw.package}-${u.raw.version.text()}", v.flag.clone())) }
+    }
+    out.sort_by({ (a: (str, str, str), b: (str, str, str)) -> Ordering => a.0.cmp(b.0) })
+    [ (title.clone(), flag.clone()) for (_, title, flag) in out ]
+}
+
+/// `lookupModulePackage`: the units, by `id`, from which an import takes a module. `all` are those that give its name. An import can name a package.
+priv fn UnitState.givers(s: UnitState, all: Vec<Provider>, package: str) -> Vec<str> {
+    let found = [ p.clone() for p in all ]
+    if package != "" && package != "this" {
+        // `resolvePackageImport`: the first unit of a package with this name
+        found.sort_by({ (a: Provider, b: Provider) -> Ordering => a.unit.cmp(b.unit).then(a.module_.cmp(b.module_)) })
+        let unit = package.clone()
+        for p in found {
+            let units: Vec<str> = if p.is_own() { [p.unit.clone()] } else { [] }
+            units.append_cloned(p.passed_on_by())
+            let named = [ u.clone() for u in units if s.package_of(u) == package ]
+            if !named.is_empty() {
+                unit = named[0].clone()
+                break
+            }
+        }
+        found = [ p.of(unit) for p in found ]
+        found.retain({ p => p.is_visible() })
+    }
+    if found.len() != 1 { return [] }
+    if found[0].is_own() { [found[0].unit.clone()] } else { found[0].passed_on_by() }
+}
+
+priv fn UnitState.package_of(s: UnitState, id: str) -> str {
+    if s.places.lookup(id) is .Some(real) { if s.units.lookup(real) is .Some(u) { return u.raw.package.clone() } }
+    ""
+}
+
+/// `DriverUnusedPackages`
+priv fn Teller.not_needed(t: Teller, packages: Vec<(str, str)>) -> fhc.exact.core.Told {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let lines: Vec<fhc.exact.ppr.Doc> = []
+    for (title, flag) in packages { lines.push(p.word("- $title (exposed by flag $flag)")) }
+    let list = p.nest(2, p.vcat(lines))
+    let body = p.vcat([p.word("The following packages were specified via -package or -package-id flags,"), p.word("but were not needed for compilation:"), list])
+    t.warning(mut p, "unused-packages", 42258, body)
+}
+
+/// `warnUnnecessarySourceImports`: the `{-# SOURCE #-}` imports of modules that don't need the importing one in turn. `circles` are the modules in groups of those
+/// that need each other.
+fn Teller.vain_sources(t: Teller, g: ModuleGraph, circles: Vec<Vec<u64>>) -> Vec<fhc.exact.core.Told> {
+    let out: Vec<fhc.exact.core.Told> = []
+    for circle in circles {
+        let names = [ g.nodes[i].name.clone() for i in circle ]
+        for i in circle {
+            let n = g.nodes[i]
+            for x in n.source.header.imports {
+                if !x.source || !(x.package == "" || x.package == "this") || names.contains(x.module_) { continue }
+                let p = fhc.exact.core.driver_printer(t.style)
+                let quoted = p.quotes(p.word(x.module_))
+                let body = p.beside_space(p.word("{-# SOURCE #-} unnecessary in import of "), quoted)
+                let (path, at) = n.place(x.start, x.end)
+                let weight: fhc.exact.core.Weight = if t.flags.warnings.is_fatal_name("unused-imports") { .WarningAsError } else { .Warning }
+                out.push(fhc.exact.core.driver_message(mut p, t.style, path, at, weight, 88907, "unused-imports", body))
+            }
+        }
+    }
+    out
+}
+
+// ---- Modules that need each other ----
+
+/// `cyclicModuleErr`: `nodes` need each other, and no `hs-boot` file helps.
+fn Teller.circle(t: Teller, g: ModuleGraph, nodes: Vec<u64>, f: Flags) -> str {
+    let p = fhc.exact.core.driver_printer(t.style)
+    let path: Vec<fhc.exact.ppr.Doc> = []
+    for i in g.find_circle(nodes, f) {
+        let name = p.quotes(p.word(g.nodes[i].name))
+        path.push(p.hsep([p.word("module"), name, p.word("(${g.nodes[i].path})")]))
+    }
+    if path.is_empty() { return "" }
+    let lines: Vec<fhc.exact.ppr.Doc> = [p.word("Module graph contains a cycle:")]
+    if path.len() == 1 { lines.push(p.nest(2, p.beside_space(path[0], p.word("imports itself")))) } else {
+        lines.push(p.nest(8, path[0]))
+        lines.push(p.nest(8, p.beside_space(p.word("imports"), path[1])))
+        for i in 2..=path.len() { lines.push(p.nest(2, p.beside_space(p.word("which imports"), path[i % path.len()]))) }
+    }
+    let all = p.vcat(lines)
+    "${std.text.from_utf8_lossy(p.render(all, t.style.columns))}\n"
+}
+
+/// `findCycle`: the shortest way from a node back to itself, for one of those that need the fewest of the others
+priv fn ModuleGraph.find_circle(g: ModuleGraph, nodes: Vec<u64>, f: Flags) -> Vec<u64> {
+    let among: Set<u64> = Set.new()
+    for i in nodes { among.insert(i) }
+    let needs: Map<u64, Vec<u64>> = Map.new()
+    for i in nodes { needs.insert(i, [ k for k in g.depends_with_repeats(g.nodes[i], f) if among.contains(k) ]) }
+    let roots: Vec<(u64, u64)> = [ ((needs.lookup(nodes[at]) ?? []).len(), at) for at in 0..nodes.len() ]
+    roots.sort()
+    for (_, at) in roots {
+        let root = nodes[at]
+        // Each step is a node and the number of the step before it. A new round begins with those that were found last.
+        let steps: Vec<(u64, Option<u64>)> = [ (k, Option.None) for k in needs.lookup(root) ?? [] ]
+        let round = [ i for i in 0..steps.len() ]
+        let seen: Set<u64> = Set.new()
+        while !round.is_empty() {
+            let found: Vec<Vec<u64>> = []
+            for i in round {
+                let (node, _) = steps[i]
+                if node == root {
+                    let way: Vec<u64> = []
+                    let back = steps[i].1
+                    while back is .Some(k) {
+                        way.push(steps[k].0)
+                        back = steps[k].1
+                    }
+                    way.push(root)
+                    way.reverse()
+                    return way
+                }
+                if !seen.insert(node) { continue }
+                let from = steps.len()
+                for k in needs.lookup(node) ?? [] { steps.push((k, .Some(i))) }
+                found.push([ k for k in from..steps.len() ])
+            }
+            round.clear()
+            while found.try_pop() is .Some(next) { round.append_move(next) }
+        }
+    }
+    []
+}

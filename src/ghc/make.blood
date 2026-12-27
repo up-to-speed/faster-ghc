@@ -15,10 +15,10 @@ fn is_module_name(x: str) -> bool {
 }
 
 /// `guessTarget`: the source file that a word of the command line means, or the module's name
-fn target_of(word: str) -> str needs { std.sys.Fs } fails { NotOurs } {
+fn target_of(word: str, t: Teller) -> str needs { std.sys.Fs } fails { Stopped } {
     if source_kind(word) is .Haskell | .Boot { return word.clone() }
     for end in ["hs", "lhs"] { if fhc.cabal.is_file("$word.$end") { return "$word.$end" } }
-    if !is_module_name(word) { fail NotOurs { why: "$word is neither a file nor a module" } }
+    if !is_module_name(word) { fail Stopped { said: t.no_target(word) } }
     word.clone()
 }
 
@@ -28,53 +28,77 @@ struct Making {
     graph: ModuleGraph,
     /// By node: its own `hs-boot` file and what it imports (`ModuleGraph.depends`)
     needs_of: Vec<Vec<u64>>,
-    /// The steps in the order in which GHC takes and numbers them
+    /// The steps in the order in which GHC takes and numbers them, and how many it counts. They end before a circle.
     plan: Vec<u64>,
+    /// By node: its place in the plan
+    step_of: Vec<u64>,
+    counted: u64,
+    /// Modules that need each other. GHC compiles nothing that it would compile after them.
+    circle: Vec<u64>,
+    /// What GHC warns of before it compiles anything
+    remarks: str,
 }
 
+/// How many of the steps are modules
+fn Making.to_compile(m: Making) -> u64 { if m.links() { m.plan.len() - 1 } else { m.plan.len() } }
+
+/// Whether the last step links a program or a library.
+fn Making.links(m: Making) -> bool { !m.plan.is_empty() && m.plan[m.plan.len() - 1] == m.graph.nodes.len() }
+
 /// `doMake` for modules. `words` are those of the command line, for the modules that only the real GHC can compile.
-fn make(roots: Vec<str>, f: Flags, words: CommandWords, real: Original, s: Settings, units: UnitState) -> u8 needs { Machine } fails { NotOurs } {
+fn make(roots: Vec<str>, f: Flags, words: CommandWords, real: Original, s: Settings, units: UnitState) -> u8 needs { Machine } fails { NotOurs, Stopped } {
+    let t = Teller.of(f)
     let targets: Vec<str> = []
     for x in roots {
         if source_kind(x) is .Boot { fail NotOurs { why: "--make for an hs-boot file" } }
-        targets.push(target_of(x)?)
+        targets.push(target_of(x, t)?)
     }
-    let m = Making.of(targets, f, real, units)?
-    let outcomes = m.compile_all(words, real, s, units)?
+    let m = Making.of(targets, f, real, units, t)?
+    let outcomes: Vec<Outcome> = []
+    if m.to_compile() > 0 { outcomes = m.compile_all(words, real, s, units)? } else { m.begin() }
+    if !m.circle.is_empty() {
+        std.sys.Stdio.write_err_bytes(t.circle(m.graph, m.circle, m.f)) catch { _ => () }
+        return 1
+    }
     for o in outcomes { if o.became == .Wrong { return 1 } }
-    if m.plan.len() > m.graph.nodes.len() { m.link_all(s, units)? }
+    if m.links() { m.link_all(s, units)? }
     0
 }
 
+/// Says what GHC says before the first step.
+fn Making.begin(m: Making) needs { std.sys.Stdio } {
+    m.f.tell_environment()
+    if m.remarks != "" { std.sys.Stdio.write_err_bytes(m.remarks) catch { _ => () } }
+}
+
 /// Finds all modules, and the order in which GHC compiles them.
-priv fn Making.of(targets: Vec<str>, given: Flags, real: Original, units: UnitState) -> Making needs { Machine } fails { NotOurs } {
+priv fn Making.of(targets: Vec<str>, given: Flags, real: Original, units: UnitState, t: Teller) -> Making needs { Machine } fails { NotOurs, Stopped } {
     let f = given.clone()
-    let all = fhc.exact.flags.Flags.new()
-    all.add(f.session)
-    if all.lacks() is .Some(why) { fail NotOurs { why } }
+    if t.flags.lacks() is .Some(why) { fail NotOurs { why } }
     if f.lists_modules { fail NotOurs { why: "-hidden-module or -reexported-module with --make" } }
     if !(f.dyn_out is .None && f.dyn_iface_out is .None) || f.link is .Archive | .Merged { fail NotOurs { why: "this way of linking" } }
-    let g = ModuleGraph.read(targets, f, Reading.of(f, units)?, [])?
+    let g = ModuleGraph.read(targets, f, Reading.of(f, units)?, [], units, t)?
     // `linkNodes`
     let main = g.place(f.main_module, false)
     let linked = f.link != .Nothing && (!(main is .None) || f.no_main || f.link == .Dynamic)
-    if f.link == .Program && !linked && !(f.out is .None) { fail NotOurs { why: "-o for a program without a main module" } }
     // `guessOutputFile`
     if main is .Some(i) && f.out is .None { f.out = .Some(fhc.cabal.without_extension(g.nodes[i].path)) }
-    if all.warnings.has(fhc.exact.flags.WARN_MISSING_HOME_MODULES) && g.has_unlisted(targets) { fail NotOurs { why: "a warning about modules that aren't listed" } }
-    if all.warnings.has(fhc.exact.flags.WARN_UNUSED_PACKAGES) { fail NotOurs { why: "warnings about packages that aren't needed" } }
+    let remarks = t.shown_or_stop(t.about_command(g, targets, units))?
     let needs_of = [ g.depends(n, f) for n in g.nodes ]
+    if t.is_on("unused-imports") && g.nodes.any({ n => !n.source_imports.is_empty() }) { remarks.push(t.shown_or_stop(t.vain_sources(g, g.circles(needs_of)))?) }
     g.prepare_for_splices(needs_of, f, real)?
-    let plan = g.plan(needs_of, linked, all.warnings.has(fhc.exact.flags.WARN_UNUSED_IMPORTS))?
-    Making { f: move f, graph: move g, needs_of: move needs_of, plan: move plan }
+    let (plan, circle) = g.plan(needs_of, linked)
+    let counted = g.nodes.len() + (if linked { 1 } else { 0 })
+    // What the plan doesn't have comes after everything.
+    let step_of = Vec.filled(g.nodes.len() + 1, std.u64.MAX)
+    for step in 0..plan.len() { step_of[plan[step]] = step }
+    Making { f: move f, graph: move g, needs_of: move needs_of, plan: move plan, step_of: move step_of, counted, circle: move circle, remarks: move remarks }
 }
 
-/// Whether the command line reaches modules that it doesn't name: `warnMissingHomeModules`
-priv fn ModuleGraph.has_unlisted(g: ModuleGraph, targets: Vec<str>) -> bool {
-    let named: Set<str> = Set.new()
-    for t in targets { named.insert(if source_kind(t) is .Haskell { fhc.cabal.without_extension(t) } else { t.clone() }) }
-    for n in g.nodes { if !named.contains(n.name) && !named.contains(fhc.cabal.without_extension(n.path)) { return true } }
-    false
+/// The modules in groups of those that need each other if one doesn't look at `hs-boot` files
+priv fn ModuleGraph.circles(g: ModuleGraph, needs_of: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let n = g.nodes.len()
+    [ t.nodes.clone() for t in g.sorted([ n - 1 - k for k in 0..n ], needs_of, true) ]
 }
 
 /// `enableCodeGenWhen`: code that splices may run is made for dynamic libraries, too, because a GHC that uses such libraries itself loads it like one.
@@ -132,40 +156,35 @@ priv fn ModuleGraph.sorted(g: ModuleGraph, list: Vec<u64>, needs_of: Vec<Vec<u64
     out
 }
 
-/// `createBuildPlan`: the nodes in the order in which GHC compiles them, and last the program if there is one to link. `tell_sources` is for `-Wunused-imports`.
-priv fn ModuleGraph.plan(g: ModuleGraph, needs_of: Vec<Vec<u64>>, linked: bool, tell_sources: bool) -> Vec<u64> fails { NotOurs } {
+/// `createBuildPlan`: the nodes in the order in which GHC compiles them, and last the program if there is one to link. If modules need each other and no `hs-boot` file
+/// helps, the order ends there, and the second list has those modules.
+priv fn ModuleGraph.plan(g: ModuleGraph, needs_of: Vec<Vec<u64>>, linked: bool) -> (Vec<u64>, Vec<u64>) {
     let n = g.nodes.len()
     // `topSortModuleGraph` numbers the nodes from the last to the first.
     let all: Vec<u64> = if linked { [n] } else { [] }
     for k in 0..n { all.push(n - 1 - k) }
     let out: Vec<u64> = []
     if !g.nodes.any({ x => x.boot }) {
-        g.append_sorted(all, needs_of, mut out)?
-        return out
+        let circle = g.append_sorted(all, needs_of, false, mut out)
+        return (move out, move circle)
     }
     // Nodes that are in no cycle, the last one last. They wait here for the next cycle.
     let calm: Vec<u64> = []
     for t in g.sorted(all, needs_of, true) {
-        if tell_sources && g.has_vain_source(t) { fail NotOurs { why: "the warning about a SOURCE import that isn't needed" } }
         if !t.cyclic {
             calm.append_cloned(t.nodes)
             continue
         }
         calm.reverse()
-        g.append_sorted(g.with_boots(calm), needs_of, mut out)?
+        for (list, in_circle) in [(calm.clone(), false), (t.nodes.clone(), true)] {
+            let circle = g.append_sorted(g.with_boots(list), needs_of, in_circle, mut out)
+            if !circle.is_empty() { return (move out, move circle) }
+        }
         calm.clear()
-        g.append_sorted(g.with_boots(t.nodes), needs_of, mut out)?
     }
     calm.reverse()
-    g.append_sorted(g.with_boots(calm), needs_of, mut out)?
-    out
-}
-
-/// Whether a module has a `{-# SOURCE #-}` import of one that doesn't need it in turn: `warnUnnecessarySourceImports`
-priv fn ModuleGraph.has_vain_source(g: ModuleGraph, t: Together) -> bool {
-    let names = [ g.nodes[i].name.clone() for i in t.nodes if i < g.nodes.len() ]
-    for i in t.nodes { if i < g.nodes.len() { for (name, _) in g.nodes[i].source_imports { if !names.contains(name) { return true } } } }
-    false
+    let circle = g.append_sorted(g.with_boots(calm), needs_of, false, mut out)
+    (move out, move circle)
 }
 
 /// `select_boot_modules nodes ++ nodes`
@@ -176,17 +195,24 @@ priv fn ModuleGraph.with_boots(g: ModuleGraph, nodes: Vec<u64>) -> Vec<u64> {
     out
 }
 
-priv fn ModuleGraph.append_sorted(g: ModuleGraph, list: Vec<u64>, needs_of: Vec<Vec<u64>>, mut out: Vec<u64>) fails { NotOurs } {
-    for t in g.sorted(list, needs_of, false) {
-        if t.cyclic { fail NotOurs { why: "modules that import each other" } }
+/// Gives the modules of the first circle, if there is one. `whole`: then none of the list is compiled (`collapseSCC`), else those before the circle are.
+priv fn ModuleGraph.append_sorted(g: ModuleGraph, list: Vec<u64>, needs_of: Vec<Vec<u64>>, whole: bool, mut out: Vec<u64>) -> Vec<u64> {
+    let parts = g.sorted(list, needs_of, false)
+    if whole && parts.any({ t => t.cyclic }) {
+        let all: Vec<u64> = []
+        for t in parts { all.append_cloned(t.nodes) }
+        return all
+    }
+    for t in parts {
+        if t.cyclic { return t.nodes.clone() }
         out.append_cloned(t.nodes)
     }
-    return ()
+    []
 }
 
 /// `batchMsg` for a step: `[ 3 of 12] Compiling Main             ( Main.hs, Main.o ) [Source file changed]`
 fn Making.told(m: Making, step: u64, about: str, why: str) -> str {
-    let all = "${m.plan.len()}"
+    let all = "${m.counted}"
     let number = "${step + 1}"
     "[${std.text.repeat(" ", all.len() - number.len())}$number of $all] $about${if why == "" { "" } else { " [$why]" }}\n"
 }
