@@ -39,13 +39,14 @@ ever compiled silently.
 
 ## Order
 
-GHC prints four groups, one after the other. Within a group it sorts by place.
+GHC prints five groups, one after the other. Within a group it sorts by place.
 
 1. **The command line:** options that contradict each other (`when making flags consistent: ..`), extensions that Safe Haskell ignores, then deprecated or unknown options, the last one first.
    `ghc --make` says these once, `ghc -c` for every module; the driver prints them once for each component.
 2. **Misplaced pragmas**, those that stand after `module`. For these two groups the warnings count that the command line turned on, whatever the file's own pragmas say.
 3. **Options in the file's pragmas.**
-4. **All others:** those of the parser, the type checker, Safe Haskell and the desugarer (`end_of_warnings` marks where one ends).
+4. **What the desugarer says about the code of splices,** one splice after the other: GHC compiles and runs each as soon as it comes to it.
+5. **All others:** those of the parser, the type checker, Safe Haskell and the desugarer (`end_of_warnings` marks where one ends).
 
 **Of two warnings about the same place the later one comes first,** unless GHC collected some by themselves (`checkNoErrs`, `askNoErrs`): those go behind what was there before.
 `begin_group` and `end_group` mark such a stretch, `drop_group` is `discardWarnings`.
@@ -91,6 +92,9 @@ module are of these kinds:
 
       fail tc.fail_with("TcRnTyThingUsedWrong", 10969, "Type variable ‘%’ used as a type", [.Name(name)])
 
+- **What goes wrong in splices** (`th/run.blood`): an exception, with the code of the splice; what `fail`, `reportError` and `reportWarning` say; questions about names that have no
+  type yet (`reify`); a result that doesn't fit. The process that runs the splices sends the words of the exception (`helper/Splice.hs`). Two kinds stay with GHC, because their
+  texts show code as the package `template-haskell` prints it: a result that isn't a program (`ConE` with the name of a variable), and errors inside `reifyInstances`.
 - **Modules that aren't there** (`src/ghc/missing.blood`), with the packages that hide them and the modules with a similar name. Who runs the compiler says where a missing module could
   be: `Session.compile` asks its argument `explain`. Our `ghc` knows the packages already; the driver reads their databases at that moment.
 - **What the parser refuses** (`msg/parse_errors.blood`). The exact parser stops at the first token that it can't use, but GHC often objects somewhere else, because it reads patterns
@@ -101,9 +105,10 @@ module are of these kinds:
 - **Pragmas at the top of the file that GHC can't use** (`src/parse/header.blood`): an extension that doesn't exist, a `LANGUAGE` pragma that isn't a list of names, an
   `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. An unknown option still goes to GHC, because fhc has no list of all options.
 - **Warnings that `-Werror` makes errors.**
+- **What the desugarer refuses** (`Tc.ds_err`): strict and unlifted bindings at the top level, syntax that a quotation can't contain. The desugarer goes on to the end of the module and
+  then tells all its errors; warnings are lost.
 
-Still with GHC: differences between a module and its hs-boot file, modules that import themselves, a few errors of the desugarer (strict bindings at the top level, for example), and
-what the C preprocessor refuses.
+Still with GHC: differences between a module and its hs-boot file, modules that import themselves, and what the C preprocessor refuses.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
@@ -133,6 +138,7 @@ that is accepted always follow the pragmas.
 |---|---|
 | Small modules that GHC refuses: the whole output and the exit code of our `ghc -c` against GHC's | `tests/errors/run.sh` |
 | Small modules that bring each kind of warning: the whole output against that of `ghc -c`, byte for byte | `tests/compile/run.sh warnings options colours` |
+| Modules with splices: their files, and what is said about those that GHC refuses | `python3 -I tests/splices/run.py`; `own/` as an argument takes only our own modules |
 | Whole packages with `-Wall`, against `ghc --make` | `python3 -I tests/rn/warnings.py --texts PACKAGE..` |
 | The modules of GHC's test suite that it accepts with warnings, against GHC's own functions | `python3 -I tests/rn/suite/run.py --texts` |
 | The modules of GHC's test suite that it refuses: each message against GHC's | `python3 -I tests/rn/suite/run.py --refused` |

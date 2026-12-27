@@ -225,4 +225,4 @@ def flags_of(folder):
     for m in re.finditer(r'^([ \t]*)(?:default-)?extensions:(.*(?:\n\1[ \t]+[^:\n]*$)*)', library, re.M | re.I): flags += ['-X' + x for x in re.findall(r'[A-Z]\w+', re.sub(r'--.*', '', m[2]))]
     return flags
 
-main()
+if __name__ == '__main__': main()

@@ -705,7 +705,21 @@ data Told
 -- | Start line and column, end line and column.
 data Spot = Spot !Int !Int !Int !Int
 
-data Note = Note { isError :: Bool, at :: Maybe (String, Spot), text :: String }
+-- | A message of a splice, or about it.
+data Note = Note { saying :: Word8, at :: Maybe (String, Spot), text :: String }
+
+-- | What a note is, as @fhc.th.Note@ has it: a warning or an error that the splice reports, the exception that ended it, why fhc has no answer to a question,
+-- and a warning or an error of GHC's own type checker.
+warned, reported, threw, unanswered, checkerWarned, checkerReported :: Word8
+warned = 0
+reported = 1
+threw = 2
+unanswered = 3
+checkerWarned = 4
+checkerReported = 5
+
+isError :: Note -> Bool
+isError n = saying n `notElem` [warned, checkerWarned]
 
 opening :: Shared -> Fd -> Get Conn
 opening = openingWith False ((\exts -> [e | x <- exts, Just e <- [Map.lookup (if x == "CPP" then "Cpp" else x) byName]]) <$> listOf str)
@@ -933,8 +947,14 @@ attempt c o act = do
         Just IOEnvFailure -> pure ()
         _ | Just (_ :: SomeAsyncException) <- fromException e, fromException e /= Just HeapOverflow -> throwIO e
           | otherwise -> do
-              shown <- safely (displayException e)
-              noteHere c True ("Exception when trying to run compile-time code:\n  " ++ intercalate "\n  " (lines shown))
+              shown <- if exact c then showing e else do
+                shown <- safely (displayException e)
+                pure ("Exception when trying to run compile-time code:\n  " ++ intercalate "\n  " (lines shown))
+              noteHere c threw shown
+
+-- | An exception as GHC shows it. If showing it throws another one, GHC shows that instead (@safeShowException@).
+showing :: SomeException -> IO String
+showing e = (let s = show e in foldr seq () s `seq` pure s) `catch` showing
 
 -- | Showing an exception can throw another.
 safely :: String -> IO String
@@ -946,7 +966,7 @@ safely s = (length s `seq` pure s) `catch` \e -> do
 trailer :: Conn -> Out -> IO ()
 trailer c o = do
   ns <- takeAll (notes c)
-  listOut (\n -> boolOut (isError n) <> maybeOut (\(f, p) -> string f <> spotOut p) (at n) <> string (text n)) ns o
+  listOut (\n -> word8Out (saying n) <> maybeOut (\(f, p) -> string f <> spotOut p) (at n) <> string (text n)) ns o
   ds <- takeAll (tops c)
   decs (concat ds) o
   fs <- takeAll (files c)
@@ -964,11 +984,11 @@ note :: Conn -> Note -> IO ()
 note c n = modifyIORef' (notes c) (n :)
 
 -- | A message about the running splice.
-noteHere :: Conn -> Bool -> String -> IO ()
-noteHere c bad msg = do
+noteHere :: Conn -> Word8 -> String -> IO ()
+noteHere c what msg = do
   p <- readIORef (here c)
   file <- readIORef (hereIn c)
-  note c (Note bad (Just (file, p)) msg)
+  note c (Note what (Just (file, p)) msg)
 
 -- | Take over the messages that went to GHC's own type checker.
 collect :: Conn -> IO ()
@@ -982,7 +1002,7 @@ collect c = do
           spot = case errMsgSpan m of
             RealSrcSpan r _ -> Just (unpackFS (srcSpanFile r), Spot (srcSpanStartLine r) (srcSpanStartCol r) (srcSpanEndLine r) (srcSpanEndCol r))
             _ -> Nothing
-      note c (Note (errMsgSeverity m == SevError) spot shown)
+      note c (Note (if errMsgSeverity m == SevError then checkerReported else checkerWarned) spot shown)
   where
 #if __GLASGOW_HASKELL__ >= 906
     diagnosticMessage' d = diagnosticMessage (defaultDiagnosticOpts' d) d
@@ -1030,7 +1050,7 @@ instance Quasi S where
     n <- atomicModifyIORef' (uniques c) (\n -> (n + 1, n))
     pure (mkNameU s (fromIntegral n))
   -- A text that can't be computed is the splice's fault, so that has to come out here (@seqList@).
-  qReport bad msg = conn $ \c -> foldr seq () msg `seq` noteHere c bad msg
+  qReport bad msg = conn $ \c -> foldr seq () msg `seq` noteHere c (if bad then reported else warned) msg
   qRecover (S handler) (S main') = S $ \env -> do
     c <- unS (conn pure) env
     collect c
@@ -1145,7 +1165,7 @@ asking what question answer = conn $ \c -> do
     _ -> do
       (x, b) <- waitForAll c o answer $ \why -> do
         -- An empty reason means that fhc can't tell, but GHC might.
-        if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c True why
+        if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c unanswered why
         throwIO IOEnvFailure
       after <- readIORef (uniques c)
       let told' = case known' of

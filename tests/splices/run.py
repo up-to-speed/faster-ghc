@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""run.py [OPTIONS] [TEST..]: compiles the modules of GHC's test suite that have splices with fhc's exact compiler and compares the files with those of `ghc -c`.
+"""run.py [OPTIONS] [TEST..]: compiles the modules of GHC's test suite that have splices with fhc's exact compiler and compares the files with those of `ghc -c`. If both refuse a
+module, it compares what they say about it.
 
 A TEST is a piece of a test's name (`th/T59`); without one all are run that name TemplateHaskell or QuasiQuotes. Those in the folder `own` aren't GHC's: each is one
 module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and a summary. GHC's answers stay in out/splices/ghc; the first run needs some minutes for them, the next ones half a minute.
 
   -j N        processes at once (default 4); run this through dev/slot.py -n N
   --fhc FILE  the compiler (default out/fhc)
-  --lacks     also names what fhc leaves to GHC
+  --lacks     also names what fhc leaves to GHC, errors that it can't word included
   --flags F   more options for GHC and fhc, such as "-haddock"
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
   --tests DIR `testsuite/tests` of GHC's source"""
-import collections, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading
+import collections, difflib, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -212,7 +213,16 @@ def run(test, worker):
         if a['lacks']:
             count['left to GHC'] += 1
             if lacks: lines.append('%s: lacks %s%s' % (name, a['lacks'], '' if at else ' (GHC refuses it)'))
-        elif at is None: count['refused by both'] += 1
+        elif at is None:
+            mine, theirs = '\n\n'.join(a['messages']).strip().split('\n'), why.strip().split('\n')
+            if not a.get('final'):
+                count['refused by both, worded by GHC'] += 1
+                if lacks: lines.append('%s: GHC has to word %s' % (name, ' '.join(a['messages'])))
+            elif mine == theirs: count["refused in GHC's words"] += 1
+            else:
+                count['refused in other words'] += 1
+                lines.append("%s: refused in other words (-: GHC's)" % name)
+                lines += ['      ' + l for l in list(difflib.unified_diff(theirs, mine, lineterm='', n=0))[2:] if not l.startswith('@@')][:LINES]
         else:
             count['fhc refuses what GHC accepts'] += 1
             lines += ['%s: fhc refuses it' % name] + ['      ' + l for l in first('\n'.join(a['messages']))]
@@ -270,7 +280,7 @@ def main():
             total.update(count)
     print('%d modules of %d tests: %s' % (sum(total.values()), len(all_), ', '.join('%d %s' % (n, k) for k, n in total.most_common())))
     if not keep: shutil.rmtree(OUT + '/files', ignore_errors=True)
-    sys.exit(0 if not any(total[k] for k in ('different', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)
+    sys.exit(0 if not any(total[k] for k in ('different', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)
 
 
 if __name__ == '__main__': main()

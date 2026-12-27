@@ -130,12 +130,12 @@ and how long each step takes.
 ## Which compiler compiles your project
 
 **fhc's own compiler compiles nearly everything, and nobody can tell its files from GHC's.** It is a port of GHC 9.8.4 without optimization: the same object and
-interface files, the same warnings, and the same words for most errors. What it can't do, GHC does:
+interface files, the same warnings, and the same words for nearly all errors. What it can't do, GHC does:
 
 - **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -O.` Those are modules with options such as `-O2`, splices that do something rare,
-  such as adding declarations at the top of the module (`addTopDecls`), a warning that `-Werror` makes an error, or one of the few warnings that fhc can't word.
-- **Modules with errors that fhc has no words for**, such as a wrong `instance` or `deriving` clause. GHC then decides whether the error is real, and you read its message. fhc words
-  parse errors, missing modules, names that aren't in scope and most type errors itself, as GHC does.
+  such as adding declarations at the top of the module (`addTopDecls`), or one of the few warnings that fhc can't word.
+- **Modules with errors that fhc has no words for**, such as a declaration that doesn't fit the `hs-boot` file. GHC then decides whether the error is real, and you read its message.
+  fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
 - **Everything**, if the project uses another GHC than 9.8.4, if all of a component asks for optimization, profiling, a preprocessor (`-F`) or a plugin, or if GHC
   has to compile a module whose splices run code of another library of the project. fhc says so: `GHC compiles this project: …`
 

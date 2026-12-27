@@ -1,10 +1,10 @@
 /// Running splices. The splice's expression has the type `Q Exp`, `Q Pat`, `Q Type` or `Q [Dec]`. It becomes the object file of a module that has nothing else,
 /// and a process runs that and sends back the code (`SpliceHost`). GHC runs the same expression in its interpreter.
 ///
-/// A splice that fails, reports an error or asks for something that isn't ported is no error here: then GHC has to compile the module. Its warnings are among
-/// the module's.
+/// What a splice reports is among the module's messages, and so is the exception that ends it. GHC has to compile the module if a splice asks for something that
+/// isn't ported, or if its code can't be converted.
 ///
-/// Ported from GHC.Rename.Splice (`runRnSplice`), GHC.Tc.Gen.Splice (`runMeta'`) and GHC.Driver.Main (`hscCompileCoreExpr'`).
+/// Ported from GHC.Rename.Splice (`runRnSplice`), GHC.Tc.Gen.Splice (`runMeta'`, `qReport`) and GHC.Driver.Main (`hscCompileCoreExpr'`).
 namespace fhc.exact.core
 
 // What the process is told about the type of a splice.
@@ -42,7 +42,7 @@ pub fn Tc.run_splice(mut tc: Tc, flavour: SpliceFlavour, splice: HsSplice, e: Hs
             .Decls { decls: tc.s.hs.list(decls[..]) }
         }
     }
-    tc.end_splice(mut c.i, if flavour is .UntypedDeclSplice { HsSplice {} } else { splice })?
+    tc.end_splice(mut c.i, if flavour is .UntypedDeclSplice { HsSplice {} } else { splice }, tc.s.hs.expr_span(q))?
     out
 }
 
@@ -79,7 +79,7 @@ fn Tc.end_top_zonk(mut tc: Tc, move z: TopZonk) needs { SpliceHost } fails { Sto
 fn Tc.run_meta(mut tc: Tc, runs: u8, e: HsExpr) -> ThCode needs { SpliceHost } fails { Stop } {
     let span = tc.s.hs.expr_span(e)
     let code = tc.prepare_meta(e)?
-    let i = tc.send_meta(runs, span, code)?
+    let i = tc.send_meta(runs, span, code, e)?
     let origin: Origin = if tc.gbl.th_splice_warnings { .Source } else { .Generated { check: .SkipPmc } }
     ThCode.new(move i, span, origin)
 }
@@ -98,8 +98,8 @@ fn Tc.prepare_meta(mut tc: Tc, e: HsExpr) -> SpliceObject needs { SpliceHost } f
     code
 }
 
-/// Has a process run it. Gives the message with the result.
-fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject) -> fhc.th.In needs { SpliceHost } fails { Stop } {
+/// Has a process run it. Gives the message with the result. `shown` is the code for the message about an exception.
+fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject, shown: HsExpr) -> fhc.th.In needs { SpliceHost } fails { Stop } {
     if !tc.th.begun { tc.begin_splices(span)? }
     let at = tc.s.spans[span.id.to_u64()]
     let o = fhc.th.Out.new()
@@ -110,8 +110,12 @@ fn Tc.send_meta(mut tc: Tc, runs: u8, span: Span, code: SpliceObject) -> fhc.th.
     for n in [at.line, at.col, at.end_line, at.end_col] { o.number(n.to_u64()) }
     o.string(code.symbol)
     o.text(code.object)
+    tc.th.held.clear()
+    // `setSrcSpan expr_span`
+    let outer = tc.enter(span)
     let i = tc.converse(mut o)?
-    if i.byte() != 0 { fail tc.failed_splice(mut i) }
+    tc.leave(outer)
+    if i.byte() != 0 { fail tc.failed_splice(mut i, span, shown) }
     i
 }
 
@@ -120,8 +124,10 @@ priv fn Tc.ds_splice(mut tc: Tc, e: HsExpr) -> Expr fails { Stop } {
     tc.start_pmc()
     let tag = tc.ds.tag
     tc.ds.tag = 'a'
+    let from = tc.warnings.len()
     let core = tc.ds_expr(e)?
     tc.ds.tag = tag
+    tc.end_of_splice_messages(from)?
     tc.still_fine()?
     core
 }
@@ -233,14 +239,16 @@ priv fn Tc.converse(mut tc: Tc, mut o: fhc.th.Out) -> fhc.th.In needs { SpliceHo
         o.byte(0)
         let from = tc.warnings.len()
         let why: Option<str> = .None
+        let told = true
+        let a = tc.begin_attempt()
         tc.th_answer(question, move i, mut o) catch { e => {
             why = .Some(if e.error { e.why.clone() } else { "" })
+            told = e.told
             if !e.error { tc.th.lacked = e.why.clone() }
+            tc.recover(a, Stop { why: e.why.clone(), span: e.span, error: e.error, told: true })?
         } }
-        if tc.has_errs_since(from) {
-            if why is .None { why = .Some(tc.warnings[tc.warnings.len() - 1].why.clone()) }
-            tc.forget_since(from)
-        }
+        tc.end_attempt(a)
+        if tc.has_errs_since(from) { if told { why = .Some(tc.hold_messages(from)) } else { tc.forget_since(from) } }
         if why is .Some(text) {
             // The splice can go on after an error (`recover`), but not without something that we lack.
             o = fhc.th.Out.new()
@@ -253,20 +261,83 @@ priv fn Tc.converse(mut tc: Tc, mut o: fhc.th.Out) -> fhc.th.In needs { SpliceHo
     }
 }
 
-/// Why a splice has no result.
-priv fn Tc.failed_splice(tc: Tc, mut i: fhc.th.In) -> Stop {
-    if i.count() > 0 { tc.lacks("a splice that fails: ${i.note().text}") } else if tc.th.lacked != "" { tc.lacks("a splice that asks for more than fhc knows: ${tc.th.lacked}") } else { tc.lacks("a splice that fails") }
+/// What an answer is called that is an error with the number after it in `ThState.held`
+priv const HELD: str = "#"
+
+/// Takes away the messages since `from` until it is known whether the splice recovers from them. Gives what the splice process calls them.
+@cold
+priv fn Tc.hold_messages(mut tc: Tc, from: u64) -> str {
+    let l: Vec<Warning> = []
+    while tc.warnings.len() > from {
+        let w = tc.warnings.pop() catch { _ => break }
+        l.push(w)
+    }
+    l.reverse()
+    tc.forget_since(from)
+    tc.th.held.push(move l)
+    "$HELD${tc.th.held.len() - 1}"
 }
 
-/// What comes after the code of a splice (`trailer` in helper/Splice.hs). `waits` is an untyped splice whose result has yet to be type checked.
-fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice) needs { SpliceHost } fails { Stop } {
-    if i.short { fail tc.broken_th() }
-    // What isn't an error is a warning that can't be turned off.
+/// Notes what the splice said, in its order. `span` is where its expression stands, `shown` the code for the message about an exception. Gives what only GHC
+/// can tell, or nothing.
+priv fn Tc.tell_notes(mut tc: Tc, mut i: fhc.th.In, span: Span, shown: HsExpr) -> str {
+    let unknown = ""
     for _ in 0..i.count() {
         let n = i.note()
-        if n.is_error { fail tc.lacks("a splice that reports an error: ${n.text}") }
-        tc.warn("", tc.lcl.span)
+        let text = tc.s.intern(n.text)
+        // The exception is told where the splice stands (`fail_with_exn`).
+        let outer = tc.enter(if n.what == fhc.th.THREW { Span {} } else { span })
+        match n.what {
+            fhc.th.WARNED => {
+                let pieces: Vec<Piece> = [.Str(text)]
+                tc.warn_of("", tc.lcl.span, .Text { code: 39584, text: "%", pieces: move pieces, hints: [] })
+            }
+            fhc.th.REPORTED => tc.tc_err("TcRnTHError: ReportCustomQuasiError", 39584, "%", [.Str(text)])
+            fhc.th.THREW => {
+                let words = "Exception when trying to run compile-time code:\n  %"
+                if tc.th.after_all is .Some(_) { unknown = "throws an exception at the end of the module" } else if shown.id == 0 {
+                    tc.tc_err("TcRnTHError: SpliceThrewException", 87897, words, [.Str(text)])
+                } else { tc.tc_err("TcRnTHError: SpliceThrewException", 87897, "$words\nCode: %", [.Str(text), .Expr(shown)]) }
+            }
+            fhc.th.UNANSWERED => {
+                let number = std.text.strip_prefix(n.text, HELD) ?? ""
+                let at = std.num.parse_u64(number) catch { _ => tc.th.held.len() }
+                if at < tc.th.held.len() {
+                    let l = std.mem.take(mut tc.th.held[at])
+                    tc.warnings.append_move(move l)
+                } else { unknown = "asks for something: ${n.text}" }
+            }
+            fhc.th.CHECKER_WARNED => tc.warn("", tc.lcl.span)
+            _ => unknown = "tells GHC's type checker of an error: ${n.text}"
+        }
+        tc.leave(outer)
     }
+    unknown
+}
+
+/// The end of a splice without a result
+@cold
+priv fn Tc.failed_splice(mut tc: Tc, mut i: fhc.th.In, span: Span, shown: HsExpr) -> Stop {
+    let from = tc.warnings.len()
+    let unknown = tc.tell_notes(mut i, span, shown)
+    if unknown == "" {
+        if i.count() > 0 { unknown = "uses addTopDecls and fails" } else {
+            // Files that it depends on
+            let _ = i.texts()
+            let lacking = i.texts()
+            if lacking.len() > 0 { unknown = if tc.th.lacked == "" { "uses ${lacking[0]}" } else { "asks for more than fhc knows: ${tc.th.lacked}" } }
+        }
+    }
+    if unknown == "" && !tc.has_errs_since(from) { unknown = "fails" }
+    if unknown == "" { tc.stop_told() } else { tc.lacks("a splice that $unknown") }
+}
+
+/// What comes after the code of a splice (`trailer` in helper/Splice.hs). `waits` is an untyped splice whose result has yet to be type checked, `span` where its
+/// expression stands.
+fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice, span: Span) needs { SpliceHost } fails { Stop } {
+    if i.short { fail tc.broken_th() }
+    let unknown = tc.tell_notes(mut i, span, HsExpr {})
+    if unknown != "" { fail tc.lacks("a splice that $unknown") }
     if i.count() > 0 { fail tc.lacks("a splice that uses addTopDecls") }
     let files = i.texts()
     let lacking = i.texts()
@@ -313,9 +384,10 @@ pub fn Tc.run_finalizers(mut tc: Tc, from: ZonkMark) needs { SpliceHost } fails 
             o.text(tc.s.names.text_of(at.file.id))
             for n in [at.line, at.col, at.end_line, at.end_col] { o.number(n.to_u64()) }
             o.number(splice.to_u64())
+            tc.th.held.clear()
             let i = tc.converse(mut o)?
-            if i.byte() != 0 { fail tc.failed_splice(mut i) }
-            tc.end_splice(mut i, HsSplice {})?
+            if i.byte() != 0 { fail tc.failed_splice(mut i, Span {}, HsExpr {}) }
+            tc.end_splice(mut i, HsSplice {}, Span {})?
         }
         tc.lcl = outer
         tc.th.after_all = .None
