@@ -153,9 +153,22 @@ wrong directory when a test suite of the same package uses it.
 
 ## What is missing
 
-- the commands `haddock-project`, `init`, `fetch`, `upload`, `report`, `user-config`, and those whose names begin with `v1-`
-- packages with `signatures` (Backpack), and the build type `Make`
-- signed repositories at a `file:` address
-- checkouts with anything but git; downloads with anything but curl
-- `--semaphore`, `build-info.json`, `--report-planning-failure`, and the solver without backjumping
+`bin/cabal` gives a command that isn't here to the real cabal.
+
+**Left out on purpose**, because hardly anybody would gain from it:
+
+| What | Why |
+|---|---|
+| `upload`, `report` | The network takes their time, and they need the user's password for Hackage. |
+| `v1-build` and all others that begin with `v1-` | They are cabal's old way of working, and it keeps them only for old scripts. |
+| packages with `signatures` (Backpack), the build type `Make` | None of the 157 packages that we test with has either. |
+| checkouts with darcs, Mercurial, Subversion and others | Those packages name 153 repositories, and 151 of them are git's. |
+| downloads with anything but curl | Every Mac has curl. |
+| signed repositories at a `file:` address | Signatures protect what comes through a network. Archives on the own disk work as a `file+noindex:` repository. |
+| `--semaphore` | It shares the processors among several GHC processes. fhc has one schedule for the modules of all packages. |
+
+**Not there yet:**
+
+- the commands `init`, `user-config`, `fetch`, `man` and `haddock-project`
+- `build-info.json` and `--report-planning-failure`
 - anything but macOS on arm64, and other compilers than GHC
