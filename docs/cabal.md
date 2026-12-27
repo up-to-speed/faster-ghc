@@ -117,6 +117,9 @@ On purpose:
   each one if the server doesn't name versions.
 - An archive in the cache that doesn't match the index is downloaded again. The original says that it will do so, and then
   uses the damaged file.
+- `configure` scripts that autoconf has written ask the C compiler many questions at once, because they read `tools/config.site` first
+  ([ghc.md](ghc.md#building-ghc-with-it)): the one of `time` takes 4.9 s instead of 8.3 s, that of `network` 2.8 s instead of 5.0 s. They find out
+  the same. If the user has a file of their own for this, as `CONFIG_SITE` says, that one is used instead.
 - `Setup.hs` is compiled once and then kept until something it depends on changes. The original compiles it before each
   step.
 - pkg-config and other tools are only looked for when a package needs them, so a warning about a broken one that nobody

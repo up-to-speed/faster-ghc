@@ -21,7 +21,7 @@ for program in fhc:main ghc:ghc.main ghc-pkg:ghc_pkg.main hsc2hs:hsc2hs.main; do
 done
 
 cd "$tree"
-[ -f hadrian/cfg/system.config ] || ./configure GHC="$GHC"
+[ -f hadrian/cfg/system.config ] || CONFIG_SITE="$repo/tools/config.site" ./configure GHC="$GHC"
 cd hadrian
 "$repo/bin/cabal" build hadrian
 hadrian=$("$repo/bin/cabal" list-bin hadrian)

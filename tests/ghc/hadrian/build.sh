@@ -19,10 +19,14 @@ tree=$(cd "$1" && pwd -P); hadrian=$2; place=$3; shift 3
 mkdir -p "$place/home" "$place/bin"
 place=$(cd "$place" && pwd -P)
 real=$(dirname "$GHC")
+# The packages' `configure` scripts ask the C compiler many questions at once.
+site=$(cd "$(dirname "$0")/../../.." && pwd -P)/tools/config.site
 config=$tree/hadrian/cfg/system.config
 printf '#!/bin/sh\nexec "%s/ghc-pkg" --global-package-db "%s" "$@"\n' "$OURS" "$("$GHC" --print-global-package-db)" > "$place/bin/ghc-pkg"
 program=$OURS/ghc; pkg=$place/bin/ghc-pkg
-if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/ghc-pkg; fi
+if [ -n "$ORIGINAL" ]; then program=$GHC; pkg=$real/ghc-pkg; site=; fi
+rm -rf "$place/answers"
+mkdir "$place/answers"
 if [ -n "$WITHOUT$STAGE1" ]; then
     WITHOUT=${WITHOUT:--without-nothing}
     cat > "$place/bin/ghc" <<END
@@ -59,6 +63,6 @@ trap 'exit 1' INT TERM
 sed -e "s|^system-ghc *=.*|system-ghc = $program|" -e "s|^system-ghc-pkg *=.*|system-ghc-pkg = $pkg|" "$place/system.config" > "$config"
 tools=$(sed -n 's|^ar *= *\(.*\)/ar$|\1|p' "$place/system.config" 2>/dev/null || true)
 env -i HOME="$place/home" LANG=en_US.UTF-8 PATH="$real:$tools:/usr/bin:/bin:/usr/sbin:/sbin" hadrian_datadir="$tree/hadrian" ${SHAKE_DATA:+shake_datadir="$SHAKE_DATA"} \
-    FHC_GHC="$GHC" FHC_CACHE="$place/cache" FHC_GHC_LOG="$place/commands.jsonl" FHC_GHC_WHY=1 \
+    FHC_GHC="$GHC" FHC_CACHE="$place/cache" FHC_GHC_LOG="$place/commands.jsonl" FHC_GHC_WHY=1 ${site:+CONFIG_SITE="$site"} ${site:+FHC_ANSWERS="$place/answers"} \
     "$hadrian" --directory "$tree" "$@" > "$place/build.log" 2>&1 || { code=$?; tail -30 "$place/build.log"; echo "exit $code"; exit $code; }
 tail -4 "$place/build.log"

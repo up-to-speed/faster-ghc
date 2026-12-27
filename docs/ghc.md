@@ -75,6 +75,7 @@ for `-O` in a pragma: `ghc --make` reads the interface of an installed module on
 | What | How |
 |---|---|
 | 220 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
 | Whole packages with `--make`: anew, once more, and with a remark added to one module | `python3 -I tests/ghc/make.py PLACE ORDER.json.. [-- OPTION..]` |
@@ -100,8 +101,19 @@ It needs GHC 9.8.4 on PATH, as Hadrian does, 5 GB of disk, and once `cabal updat
 aren't there yet, runs GHC's `configure`, compiles Hadrian with `fhc` and then starts it. What stands behind the directory goes to Hadrian: `-j8`, a target such as
 `_build/stage0/bin/ghc`, or settings.
 
-**Both stages took 4 min 4 s** with six jobs at a time on an M4 Max, without `-haddock`. For 115 s of that time a single `configure` script runs, most of all that of
-`base`, and everything else waits for it.
+**Both stages take 3 min 5 s** with six jobs at a time on an M4 Max with a strong charger, without `-haddock`. The original's time isn't measured yet under the same
+conditions.
+
+**`configure` scripts ask the compiler everything at once.** Hadrian runs 13 of them, and while the one of `base` runs, nothing else can. Such a script starts the compiler for
+each single question: whether a function is there, whether a structure has a member, what the value of a constant is. Scripts that autoconf has written first read the file that
+`CONFIG_SITE` names, here `tools/config.site`. It asks all questions about the same headers in one program, and reads the values of constants from the assembler code instead of
+linking and running a program for each. The scripts find out and write the same as before, except for what `config.log` tells about the way there:
+
+| Script | Runs of the compiler | Time |
+|---|---|---|
+| `base` | 344, now 35 | 107 s, now 7.6 s |
+| `unix` | 181, now 33 | 26 s, now 6.0 s |
+| GHC's own | | 38 to 44 s, now 26 s |
 
 **Nothing is optimized.** The flavour is `quickest`, which GHC's developers use to try a change, and in the first stage `-O0` takes the place of `-O`, because
 our compiler doesn't optimize.
