@@ -127,6 +127,10 @@ printf '\nunseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Macros.hs; sed -i '' 's
 check "one that exports the whole module is compiled, and those that import that one aren't" 0 "^Ropes Ropes.Macros $" compiled
 sed -i '' 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
 check "a changed type concerns those that use it" 0 "^Climb Ropes Ropes.End (Ropes.End )?Ropes.Knot $" compiled
+sed -i '' 's/(Knot (..), knots)/(Knot (..), knots, loose)/' ropes/src/Ropes/Knot.hs; printf '\nloose :: Int\nloose = 1\n' >>ropes/src/Ropes/Knot.hs
+check "a new function doesn't concern another package that uses the module" 0 "^Ropes Ropes.Knot $" compiled
+sed -i '' 's/^loose :: Int$/loose :: Integer/' ropes/src/Ropes/Knot.hs
+check "nor does another type of something that it doesn't use" 0 "^Ropes.Knot $" compiled
 keep seen; "$fhc" clean; "$fhc" build all >"$tmp/out" 2>&1; keep anew
 for f in $(cd "$tmp/anew" && find . -name '*.dyn_hi*' | sort); do cmp "$tmp/seen/$f" "$tmp/anew/$f" || echo "$f differs"; done >"$tmp/differ" 2>&1
 check "the interface files are those of a build from nothing" 0 "" bash -c "cat '$tmp/differ'; test ! -s '$tmp/differ'"
@@ -149,7 +153,8 @@ sed -i '' 's/, another)/)/' ropes/src/Ropes/Table.hs
 check "and be right again" 0 "" compiled
 sed -i '' 's/; import Ropes.Asks ()//' ropes/src/Ropes.hs; rm ropes/src/Ropes/Ask*.hs
 sed -i '' 's/(table, unseen)/(table)/; /^unseen/d; /^another/d' ropes/src/Ropes/Table.hs
-sed -i '' 's/, unseen)/)/; /^unseen/d' ropes/src/Ropes/Macros.hs; sed -i '' '$d' ropes/src/Ropes/Macros.hs; sed -i '' 's/ | Tight$//' ropes/src/Ropes/Knot.hs
+sed -i '' 's/, unseen)/)/; /^unseen/d' ropes/src/Ropes/Macros.hs; sed -i '' '$d' ropes/src/Ropes/Macros.hs
+sed -i '' 's/ | Tight$//; s/, loose)/)/; /^loose/d' ropes/src/Ropes/Knot.hs; sed -i '' '$d' ropes/src/Ropes/Knot.hs
 for f in Table Macros Knot; do cmp "$here/exact/ropes/src/Ropes/$f.hs" ropes/src/Ropes/$f.hs || { echo "FAILED  $f.hs isn't what it was"; failures=$((failures + 1)); }; done
 
 mkdir ropes/src/Extra; echo "module Extra.More where" >ropes/src/Extra/More.hs

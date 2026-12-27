@@ -75,7 +75,8 @@ splices ran. Files that CPP and splices read are checked by time and size, then 
 aren't what they were and which names have come into the export list or left it (`src/exact/hi/change.blood`). A module is compiled again if its interface file says
 that it uses one of these declarations, if its text mentions one of these names, or if its splices asked about one of either. For all others only the hashes in the interface file change, to
 those that GHC would write now. A change without a name, for example an instance for another module's type, concerns every module that reaches it. GHC compares the
-declarations too, but compiles every module again that imports one with a new export list.
+declarations too, but compiles every module again that imports one with a new export list. For a module of another package an interface file has a single hash, so fhc keeps a list
+of its own of the names that are used from the project's other packages (`Store.used_elsewhere`).
 
 **fhc also sees changes that GHC misses.** GHC compares hashes, and some things are in none of them: COMPLETE pragmas, annotations of a module, whether an instance may overlap, the
 fixity of a pattern synonym or an associated type, and what an associated type is in an instance next to its class. When one of these changes, `ghc --make` and cabal leave modules as

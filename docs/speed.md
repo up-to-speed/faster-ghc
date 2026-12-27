@@ -66,11 +66,10 @@ loop inside a loop.
 - **Packages from git are fetched once**, all at the same time, and only the commits that are needed (`Checkouts` in
   `src/cabal/project/checkouts.blood`). fhc keeps the packed packages by commit, so the first build of a new worktree takes 0.3 s. cabal clones
   every repository with its history, one after another, and again for each worktree.
-- **What one worktree has compiled serves in the others** (`src/drive/shared.blood`): Cubix's 138 modules are ready in 0.8 s in a new worktree, against
-  2.6 s if they are compiled again. Keeping a module takes less than 1 ms, after everybody who waits for it has been told.
+- **What one worktree has compiled serves in the others** (`src/drive/shared.blood`): Cubix's 138 modules are ready in 0.2 s in a new worktree, against
+  1.1 s if they are compiled again. Keeping a module takes less than 1 ms, after everybody who waits for it has been told.
 - **In a new worktree, too, only the modules that see a change are compiled** (`src/drive/near.blood`). With a new field in a type of `Cubix.Language.Info`, the first build
-  compiles 3 modules instead of 85 and takes 0.44 s instead of 2.11; with a new exported function there it compiles 9 instead of 85 and takes 0.58 s instead of 1.96 (on battery, at
-  2.5 GHz).
+  compiles 3 modules instead of 85 and takes 0.40 s instead of 1.45; with a new exported function there it compiles 9 instead of 85 and takes 0.59 s instead of 1.22.
 - **Only new packages' interfaces are read.** fhc's compiler needs what all packages declare in one database (`helper/Export.hs`). When
   one package changes, a new database starts from the last one: 0.4 s for a new version of cubix (100 modules) instead of 2 s for all 220 packages.
 - **What GHC and the C compiler say about themselves is kept** as long as their files stay the same (`answers` in the cache).
@@ -122,7 +121,8 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
 - **Only modules that see what is new in an interface are compiled again** (`src/drive/stay.blood`), not all that import it, and nobody is after a change inside a
   function. A new function in `Cubix.Language.Info` concerns 7 of Cubix's 138 modules instead of 83, and the build takes 0.43 s instead of 1.08. A new field in a type there
-  concerns 1 instead of 83, and the build takes 0.27 s instead of 1.09.
+  concerns 1 instead of 83, and the build takes 0.27 s instead of 1.09. The project's other packages are no exception: when all of Cubix is built, 227 modules, that field used to
+  concern 33 modules, most of them in other packages. Now it is 1 there, too, and the build takes 1.0 s instead of 4.5 (on battery, at 2.5 GHz).
 - **If only code has changed that a module's splices ran, the splices run again and not the compiler** (`src/exact/th/record.blood`).
   A change in a function of `Cubix.Language.Info` concerns the splices of 26 modules. They give the same as before, so none of these modules is compiled.
 - **The process that runs splices starts before a module asks for it** (`Splicer.expect`), and stays. It loads the libraries that the
@@ -187,8 +187,8 @@ It compiles about 0.9 million lines a second on one core. These are its stages o
 ## The exact compiler leaves out what nobody can see
 
 - **Closed type families over long lists are worked out without a proof of each step** (`src/exact/core/quick_families.blood`). To find a type in a list of two hundred, GHC takes a
-  step for each type and proves every one. Without `-O` none of these proofs gets into a file. Cubix's `SuiMove.IPS.Trans` took 1.7 s with them and takes 0.8 now (on battery, at
-  2.5 GHz). Only what the module has already looked up is used this way, so that interface files are still read in GHC's order, and `-freduction-depth` stops at the same place.
+  step for each type and proves every one. Without `-O` none of these proofs gets into a file. Cubix's `SuiMove.IPS.Trans` took 1.0 s with them and takes 0.5 now.
+  Only what the module has already looked up is used this way, so that interface files are still read in GHC's order, and `-freduction-depth` stops at the same place.
 
 ## The exact compiler can make a big module's code on several processors
 
