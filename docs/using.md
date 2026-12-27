@@ -30,7 +30,7 @@ git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc
 ```
 
 The script fetches the Blood compiler into `.toolchain` and builds `out/fhc`, in about two minutes. `bin/cabal` and `bin/fhc` start that program. Nothing gets installed.
-After a `git pull`, run the script again.
+After a `git pull`, run the script again. If you forget it and fhc has become slower for that reason, `bin/cabal` says so.
 
 ## Switch it on for one project
 
@@ -78,57 +78,70 @@ fhc puts links to its own in their places.
 
 ## What changes for you
 
-- **Programs aren't optimized** unless you pass `-O1`. fhc ignores `-O` settings in `.cabal` and
-  project files, because optimizing takes most of a build's time. Results for `-O0` and `-O1` are
+Messages, exit codes and test logs follow cabal's and GHC's format. These things are different:
+
+### Programs aren't optimized
+
+- **fhc ignores `-O` settings in `.cabal` and project files**, because optimizing takes most of a build's time. Pass `-O1` if you want it. Results for `-O0` and `-O1` are
   kept side by side.
 - **Packages that aren't built yet aren't optimized either**, for example those of a new commit in `cabal.project`.
   Even a package that asks for `-O2`, in its `.cabal` file or in a source file, doesn't get it. fhc keeps what it builds in
   `~/.cache/fhc/store`. It uses the optimized packages in cabal's store too, but never writes there. If your
   program runs too slowly that way, build once with `-O1` or with `FHC_PACKAGES=cabal`: the real cabal then builds the missing
   packages into its own store, and fhc uses those from then on.
-- **Programs load all their packages as one library**, which another process makes after a project's
-  first build. The next build that links something uses it. Until then programs take 0.2 s to start, and
-  from then on 0.02 s. The library is in `~/.cache/fhc/bundles` and takes 100 MB, or 280 MB if a package needs GHC's own
+- **Programs run on this machine only**, because they load all their packages as one library from `~/.cache/fhc/bundles`. For a program to give away, use `FHC=off cabal install`.
+  Another process makes that library after a project's first build, and the next build that links something uses it. Until then programs take 0.2 s to start, and
+  from then on 0.02 s. The library takes 100 MB, or 280 MB if a package needs GHC's own
   library, once with `-threaded` and once without. Each project keeps a clone of it, which takes no space, so that its programs go on working if you delete the cache.
-  A copy of a program needs one of the two as well, so it works on this machine only; for a program to give away, use `FHC=off cabal install`. `FHC_BUNDLE=off` does without.
-  A new program's first start takes 0.1 to 0.4 s longer, because macOS searches it for malware. According to
+  `FHC_BUNDLE=off` does without.
+- **A new program's first start takes 0.1 to 0.4 s longer**, because macOS searches it for malware. According to
   [nextest's guide](https://nexte.st/docs/installation/macos/), macOS leaves that out for programs that your terminal starts, if you allow the terminal
   under System Settings > Privacy & Security > Developer Tools. fhc never changes that setting: whether you trust all that you start there is up to you.
-- **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
-  fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
+
+### Modules are compiled only when something they see has changed
+
 - **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
   what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text and options
-  and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`. The folder takes at most 2 GB, and no more than an eighth of
-  what the disk has free. A splice that reads a file and doesn't tell GHC so (`addDependentFile`) runs in every worktree. `FHC_SHARE=off`
-  does without all this.
+  and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`. A splice that reads a file and doesn't tell GHC so
+  (`addDependentFile`) runs in every worktree. `FHC_SHARE=off` does without all this.
+- **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
+  fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
+  After a new DEPRECATED pragma or a change of `-W` options they don't bring the warnings about compiled modules up to date; fhc does.
+
+### Other tools get their answers sooner
+
+- **Haskell Language Server answers in seconds**, in editors and for agents that look things up with it. For the first file of each component it asks cabal for a session, and the
+  real cabal has GHC build everything below that component first. In a new worktree of Cubix, the first file of `cubix-sui-move` took 4 min 47 s until the language server could
+  begin; with fhc it takes 11 s, and 1 s if another worktree is built already. Checking the file itself takes as long as before.
+- **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
+  exports: `:load *Module` interprets that module and shows all of it. The real cabal opens sessions with several components.
+- **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
+  the same; `cabal check` stays what it was.)
 - **Programs, test logs and sources are where cabal puts them**, so scripts that look there find them: links to the programs and the logs of test suites in
   `dist-newstyle/build/…`, the plan in `dist-newstyle/cache/plan.json`, and what comes from git in `dist-newstyle/src`. There the folders are called
   `cubix-0.8.0`; cabal's own names end in a hash.
-- **The output of each test suite stays in one piece.** Suites run at the same time, as with cabal, but cabal mixes their lines. In a terminal fhc runs them one after another, so that
-  each has it to itself; `| cat` makes them run at once there, too.
-- **`cabal repl` starts in seconds**, because GHCi loads what fhc has compiled and interprets only a program's main module. Of a compiled module it shows just the
-  exports: `:load *Module` interprets that module and shows all of it. The real cabal opens sessions with several components.
-- **Haskell Language Server answers in seconds, too**, in editors and for agents that look things up with it. For the first file of each component it asks cabal for a session, and the
-  real cabal has GHC build everything below that component first. In a new worktree of Cubix, the first file of `cubix-sui-move` took 4 min 47 s until the language server could
-  begin; with fhc it takes 11 s, and 1 s if another worktree is built already. Checking the file itself takes as long as before.
+- **`ghc`, `ghci` and `doctest` find the project's packages after a build** if the project says `write-ghc-environment-files: always`, as they do after cabal's.
 - **hiedb, weeder and stan find their `.hie` files** where `ghc-options: -fwrite-ide-info -hiedir=.hie` puts them, or without `-hiedir` where cabal does: in
   `extra-compilation-artifacts/hie` in the component's folder of `dist-newstyle/build`. They say the same as GHC's ([hie.md](hie.md)).
-- **Environment files for GHC name fhc's libraries.** If the project says `write-ghc-environment-files: always`, `ghc`, `ghci` and `doctest` find its packages after a
-  build, as they do after cabal's.
-- **Two builds of a project take turns.** The second one says that it waits. Builds in other worktrees don't wait for each other.
-- **`cabal typecheck` is new.** It reports type errors without producing programs. (`fhc check` is
-  the same; `cabal check` stays what it was.)
+- **The output of each test suite stays in one piece.** Suites run at the same time, as with cabal, but cabal mixes their lines. In a terminal fhc runs them one after another, so that
+  each has it to itself; `| cat` makes them run at once there, too.
+
+### Builds use memory and disk space within limits
+
+- **A build may use half of the machine's memory**, and at most 16 GB. A splice that allocates
+  for ever ends with an error that names its module, and doesn't freeze your Mac. `FHC_MEMORY=32` allows
+  32 GB. Programs you run have no limit, and neither do packages that the real cabal builds.
 - **A process stays behind** after a build, so the next one can start where it left off. It belongs to
   the project and exits after 20 minutes without work. The one that runs Template Haskell takes 150 MB, and up to
   2 GB in a big project after many edits of a module that all others need; then a new one takes its place. At most eight of these run at once, for all worktrees together.
   GHC, if the project needed it, takes 0.6 to 4 GB while it works and half of that afterwards. At most
   three GHC processes run at once. `FHC_SERVER=off` does without them.
-- **A build has a limit on memory**: half of what the machine has, and at most 16 GB. A splice that allocates
-  for ever ends with an error that names its module, and doesn't freeze your Mac. `FHC_MEMORY=32` allows
-  32 GB. Programs you run have no limit, and neither do packages that the real cabal builds.
+- **Two builds of a project take turns.** The second one says that it waits. Builds in other worktrees don't wait for each other.
+- **`~/.cache/fhc` holds what all projects share** (or `$FHC_CACHE`), and you may delete it: the next build makes again what it needs. It has the packages that fhc has built,
+  at most four of the libraries described above, and at most 2 GB of compiled modules, but no more than an eighth of what the disk has free. What fhc has read from the packages you use
+  takes 200 MB for a project with 240 of them, and goes 30 days after its last use.
 
-Messages, exit codes and test logs follow cabal's and GHC's format. `-v2` adds the commands fhc runs
-and how long each step takes.
+`-v2` shows the commands that fhc runs and how long each step takes.
 
 ## Which compiler compiles your project
 
@@ -181,8 +194,3 @@ why, and `FHC_PLANNER=cabal` always has cabal do it.
 - `FHC_PACKAGES=ghc cabal build` has GHC compile the missing packages, which fhc's exact compiler otherwise does as far as it can. To
   build all of them again, delete `~/.cache/fhc/store`.
 - `FHC=off cabal build` shows what cabal does.
-
-fhc compiles a few small helper programs with your GHC the first time it meets a GHC version, and
-keeps them in `~/.cache/fhc` (or in `$FHC_CACHE`), together with what it read from the packages you use: 30 MB for each set of packages,
-and, once the exact compiler has worked, a copy of each package's interface files. For a project with 240 packages those are 160 MB.
-All projects share them, and fhc deletes what nothing has used for 30 days.
