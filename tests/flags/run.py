@@ -312,6 +312,7 @@ def judge(case):
         why = left[1]
         what = 'refused' if real['exit'] and not plain['exit'] or REFUSED.search(real['err']) else 'left'
         return {'what': what, 'effect': effect, 'why': why}
+    if "panic! (the 'impossible' happened)" in real['err'] and ours['exit'] == real['exit']: return {'what': 'refused', 'effect': effect, 'why': 'GHC itself stops with a panic'}
     wrong = differences(real, ours)
     return {'what': 'different' if wrong else 'same', 'effect': effect, 'why': ', '.join(wrong)}
 

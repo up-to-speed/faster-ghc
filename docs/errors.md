@@ -21,6 +21,11 @@ words. Four of the ten are of the kinds that people make most, such as a missing
     tests/errors/packages.py show               # each mistake where fhc doesn't have GHC's words
 
 <!-- written by tests/errors/packages.py report --write -->
+**fhc reports 550 of 560 mistakes in GHC's words**, in modules of 56 packages. The mistakes are of 48 kinds.
+
+| The others | Mistakes | In |
+|---|---|---|
+| left to GHC | 10 | integer-conversion-0.1.1 |
 <!-- end of packages.py -->
 
 ## Codes

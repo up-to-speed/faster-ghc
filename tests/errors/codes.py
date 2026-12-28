@@ -40,12 +40,13 @@ def shown():
     return out, tests
 
 def known():
-    """{test: (kind, why)} of known.txt, where the kind is "ghc" or "wrong" """
+    """{test: (kind, why)} of known.txt for macOS, where the kind is "ghc" or "wrong" """
     out = {}
     for line in open(HERE + "/known.txt", encoding="utf-8"):
         if line.strip() and not line.startswith("#"):
             name, kind, why = line.rstrip("\n").split(None, 2)
-            out[name] = (kind[:-1], why)
+            name, _, system = name.partition("@")
+            if system in ("", "macos"): out[name] = (kind[:-1], why)
     return out
 
 def row(cells): return "| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |\n"

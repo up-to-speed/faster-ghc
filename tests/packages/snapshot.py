@@ -7,6 +7,7 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --compare           compiles every module that fhc compiled with `ghc -c`, too, and compares the files
     --tests             runs the test suites; what fails runs again as GHC builds it
     --plan              has the real cabal plan each package, too, and compares the plans
+    --with OPTION       gives GHC this option, too, for the modules of the package. The results go into a folder of their own beside results/ and don't count for the report
     --minutes M         begins nothing new after M minutes (default: 1)
     --first N           only the first N packages of the order
     --again [STATE..]   those that have a result with one of these states, such as `failed`; without a state all of them
@@ -18,6 +19,8 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
 snapshot.py show [STATE|NAME..]         the results: a line for each package, or all about those named
 snapshot.py in NAME COMMAND..           runs a command in the folder of a package that `run --keep` has left, in its sandbox and with its environment; `fhc` is the fhc to test
 snapshot.py report [--write]            the numbers and tables. --write puts them into docs/packages.md: this platform's numbers beside those of the others, and the tables if it's a Mac
+
+`plans.py` compares the plans for all packages of the snapshot, without building any.
 
 Several `run` can work side by side; each package is one's own. A result is a file in results/, so a run that is stopped goes on where it was.
 
@@ -41,7 +44,7 @@ import each
 PLACE = os.path.realpath(os.environ.get('FHC_SNAPSHOT_PLACE') or '/tmp/fhc-snapshot')
 SNAPSHOT = os.environ.get('FHC_SNAPSHOT') or 'lts-23'
 FHC = os.path.realpath(os.environ.get('FHC_PROGRAM') or ROOT + '/out/fhc')
-LIST, HOME, CACHE, WORK, RESULTS = (os.path.join(PLACE, x) for x in ('list', 'home', 'cache', 'work', 'results'))
+LIST, HOME, CACHE, WORK, RESULTS, PLANS = (os.path.join(PLACE, x) for x in ('list', 'home', 'cache', 'work', 'results', 'plans.json'))
 HACKAGE = HOME + '/.cache/cabal/packages/hackage.haskell.org'
 INDEX = HACKAGE + '/01-index.tar'
 MAC = sys.platform == 'darwin'
@@ -329,7 +332,7 @@ def footprint(pid):
 # One package.
 
 class Turn:
-    """A package's turn: a folder for it alone, a sandbox around all that happens there, and what comes of it in results/."""
+    """A package's turn: a folder for it alone, and a sandbox around all that happens there."""
     def __init__(self, snapshot, name):
         self.name, self.id = name, f'{name}-{snapshot.packages[name]["version"]}'
         self.folder = os.path.join(WORK, self.id)
@@ -346,16 +349,15 @@ class Turn:
         write(self.folder + '/owner', str(os.getpid()))
         return True
 
-    def take(self, words, keep):
-        """Has this program work on the package in the sandbox, with these options."""
+    def take(self, words, keep, program=os.path.abspath(__file__)):
+        """Has a program work on the package in the sandbox, with these options. What it has written into result.json."""
         f = self.folder
         write(f + '/sandbox', profile(f))
         os.mkdir(f + '/home')
         env = environment(f, f + '/home', FHC_SNAPSHOT=SNAPSHOT, FHC_SNAPSHOT_PLACE=PLACE, FHC_SNAPSHOT_PATH=MORE_PATH, FHC_PROGRAM=FHC)
         began, enter = time.strftime('%Y-%m-%d %H:%M:%S'), ['/usr/bin/sandbox-exec', '-f', f + '/sandbox'] if MAC else []
-        done = subprocess.run([*enter, sys.executable, '-I', os.path.abspath(__file__), 'work', self.name, *words], cwd=f, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
+        done = subprocess.run([*enter, sys.executable, '-I', program, 'work', self.name, *words], cwd=f, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
         result = read_json(f + '/result.json', None) or {'package': self.id, 'fhc': program_hash(), 'began': began, 'state': 'lost', 'why': (done.stdout + done.stderr)[-2000:]}
-        write(os.path.join(RESULTS, self.name + '.json'), json.dumps(result, indent=1))
         if not keep:
             for d in ('/private/tmp/fhc-' + user(f), f): shutil.rmtree(d, ignore_errors=True)
         return result
@@ -389,8 +391,9 @@ class Package:
 
     def project(self, tests, benchmarks):
         """The project is the package alone. All that it needs comes from the snapshot, and nothing is optimized."""
+        more = f'package {self.name}\n    ghc-options: {" ".join(self.options.more)}\n' if self.options.more else ''
         write(self.folder + '/cabal.project', f'packages: {self.id}\nindex-state: {self.snapshot.time}\noptimization: False\ntests: {tests}\nbenchmarks: {benchmarks}\n'
-              f'package *\n    optimization: False\n{self.snapshot.pins()}')
+              f'package *\n    optimization: False\n{more}{self.snapshot.pins()}')
 
     def command(self, name, words, seconds=None, **more):
         return run(words, self.folder, environment(self.folder, self.folder + '/home', **more), f'{self.folder}/log/{name}', seconds)
@@ -415,7 +418,7 @@ class Package:
             if not built.code and not built.why: break
             planless = built.code and re.search(r'Could not resolve dependencies|\[Cabal-7107\]', built.text)
             state, why = 'no plan' if planless else 'stopped' if built.why else 'failed', built.why or message(built.text)
-            original = None if planless else self.original(['build', 'all', f'-j{self.options.jobs}'])
+            original = None if planless else self.judge(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
             if original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
@@ -426,6 +429,14 @@ class Package:
         r['state'] = 'built'
         r['components'] = self.components()
         return True
+
+    def judge(self, built):
+        """What GHC says if fhc finds a mistake in a module, provided that it says the same. That takes seconds, because the other packages are there; cabal takes minutes from nothing."""
+        mistakes = set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', built.text, re.M))
+        if not mistakes: return None
+        got = self.command('build-ghc', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
+        if not got.code or mistakes != set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', got.text, re.M)): return None
+        return {'code': got.code, 'seconds': round(got.seconds, 2), 'why': message(got.text), 'by': 'GHC'}
 
     def components(self):
         """The components that the plan has for this package."""
@@ -446,11 +457,7 @@ class Package:
         """Has cabal plan the same project, and compares both files. Only names and hashes of its own store may differ."""
         r = self.original(['build', 'all', '--dry-run'])
         if r['code']: self.result['plan'] = r; return
-        def shape(path):
-            plan = read_json(path, {'install-plan': []})['install-plan']
-            return sorted(json.dumps([p.get(k) for k in ('type', 'pkg-name', 'pkg-version', 'style', 'flags', 'component-name', 'pkg-cabal-sha256', 'pkg-src-sha256')], sort_keys=True) for p in plan)
-        ours, theirs = shape(self.folder + '/dist-newstyle/cache/plan.json'), shape(self.folder + '/dist-original/cache/plan.json')
-        self.result['plan'] = {'same': ours == theirs, 'packages': len(theirs), 'only ours': [x for x in ours if x not in theirs][:5], 'only theirs': [x for x in theirs if x not in ours][:5]}
+        self.result['plan'] = compared_plans(self.folder)
 
     def compare_modules(self):
         """Compiles every module that fhc compiled itself with `ghc -c`, with the interfaces that fhc wrote for the others: so one difference doesn't bring others."""
@@ -541,6 +548,15 @@ def message(text):
     return '\n'.join(l[:300] for l in lines[at:at + 14])
 
 
+def compared_plans(folder):
+    """The plan of a project by fhc beside that by cabal. Only names and hashes of their own stores may differ."""
+    def shape(path):
+        plan = read_json(path, {'install-plan': []})['install-plan']
+        return sorted(json.dumps([p.get(k) for k in ('type', 'pkg-name', 'pkg-version', 'style', 'flags', 'component-name', 'pkg-cabal-sha256', 'pkg-src-sha256')], sort_keys=True) for p in plan)
+    ours, theirs = shape(folder + '/dist-newstyle/cache/plan.json'), shape(folder + '/dist-original/cache/plan.json')
+    return {'same': ours == theirs != [], 'packages': len(theirs), 'only ours': [x for x in ours if x not in theirs][:5], 'only theirs': [x for x in theirs if x not in ours][:5]}
+
+
 def is_alive(pid):
     try: os.kill(pid, 0)
     except ProcessLookupError: return False
@@ -572,7 +588,12 @@ def program_hash():
 # What came of it.
 
 def results():
-    return {f[:-5]: read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')}
+    return {f[:-5]: read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')} if os.path.isdir(RESULTS) else {}
+
+
+def plans(all_):
+    """How each plan compares with cabal's, whether the package was built, too, or only planned (`plans.py`): {package: plan}"""
+    return {n: r['plan'] for n, r in [*read_json(PLANS, {}).items(), *all_.items()] if 'same' in (r.get('plan') or {})}
 
 
 def states(r):
@@ -599,7 +620,7 @@ def line(r):
     if s := r.get('suites'): parts.append(f'{sum(not x["fhc"]["code"] for x in s.values())} of {len(s)} suites pass' + ''.join(f', {n}: ' + ("other than GHC's" if is_worse(x) else "as GHC's") for n, x in s.items() if 'ghc' in x))
     if 'plan' in r: parts.append('the same plan' if r['plan'].get('same') else 'another plan')
     if r['state'] in ('failed', 'stopped', 'lost', 'no plan'):
-        if r.get('original'): parts.append('cabal builds it' if not r['original']['code'] else 'cabal cannot either')
+        if r.get('original'): parts.append('cabal builds it' if not r['original']['code'] else f'{r["original"].get("by", "cabal")} cannot either')
         parts.append(' | '.join(r['why'].splitlines()[:3])[:300])
     return f'{states(r)[-1]:9} {r["package"]}: ' + '; '.join(parts)
 
@@ -632,12 +653,12 @@ def numbers(all_):
     compared = [r['compared'] for r in built if r.get('compared')]
     others = [(v['interface'], v['object']) for c in compared for v in c['others'].values()]
     suites = [x for r in built for x in r.get('suites', {}).values()]
-    plans = [r['plan'] for r in all_.values() if 'same' in r.get('plan', {})]
+    planned = plans(all_).values()
     return {'platform': PLATFORM, 'packages tried': len(all_), 'built with fhc': len(built), 'that only cabal with GHC builds': sum('ours' in states(r) for r in all_.values()),
             'modules compared with `ghc -c`': sum(c['modules'] for c in compared), 'both files the same, byte for byte': sum(c['same'] for c in compared),
             'the same but for numbers in names that nobody sees': others.count(('same', 'numbers')), 'different': sum(o != ('same', 'numbers') for o in others),
             'test suites run': len(suites), 'that did something else than when GHC builds them': sum(map(is_worse, suites)),
-            'plans compared with cabal\'s': len(plans), 'other plans than cabal\'s': sum(not p['same'] for p in plans)}
+            'plans compared with cabal\'s': len(planned), 'other plans than cabal\'s': sum(not p['same'] for p in planned)}
 
 
 def platforms(known):
@@ -677,7 +698,7 @@ def tables(s, all_):
            f'| different | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) != ("same", "numbers")):,} |', '',
            '| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
            f'| failed or took too long, as they do when GHC builds them | {count(lambda x: x["fhc"]["code"] and not is_worse(x), suites)} |', f'| did something else than when GHC builds them | {count(is_worse, suites)} |', '',
-           '| Plans | |', '|---|---|', f'| compared with cabal\'s | {count(lambda r: "same" in r.get("plan", {}))} |', f'| the same | {count(lambda r: r.get("plan", {}).get("same"))} |', '']
+           '| Plans | |', '|---|---|', f'| compared with cabal\'s | {len(plans(all_)):,} |', f'| the same | {sum(p["same"] for p in plans(all_).values()):,} |', '']
     out += table('Modules that GHC compiled', ('Reason', 'Modules', 'Packages', 'For example'), grouped(by_ghc))
     out += table('What fhc left to cabal', ('Reason', 'Packages', '', 'For example'), grouped([(r['package'], r['by cabal'].replace(re.sub(r'-[0-9.]+$', '', r['package']) + ' ', '', 1)) for r in built if 'by cabal' in r]))
     out += table('What only cabal with GHC builds', ('Package', 'Why'), [(r['package'], short(r['why'])) for r in rs if 'ours' in states(r)])
@@ -714,6 +735,7 @@ def obstacle(why):
 class Options:
     compare = tests = plan = keep = False
     minutes, first, jobs, again = 1.0, 0, 2, None
+    more = ()
 
 
 def options(words):
@@ -722,14 +744,15 @@ def options(words):
     while words:
         w = words.pop(0)
         if w in ('--compare', '--tests', '--plan', '--keep'): setattr(o, w[2:], True); how.append(w); continue
-        value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory') else ''
-        if w in ('-j', '--limit', '--suite', '--memory'): how += [w, value]
+        value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with') else ''
+        if w in ('-j', '--limit', '--suite', '--memory', '--with'): how += [w, value]
         if w == '--minutes': o.minutes = float(value)
         elif w == '--first': o.first = int(value)
         elif w == '-j': o.jobs = int(value)
         elif w == '--limit': Limits.seconds = int(value)
         elif w == '--suite': Limits.suite = int(value)
         elif w == '--memory': Limits.memory = int(value) << 30
+        elif w == '--with': o.more += (value,)
         elif w == '--again': o.again = []
         elif w.startswith('-'): sys.exit(f'snapshot.py has no option {w}.')
         elif o.again is not None and w in STATES: o.again.append(w)
@@ -743,12 +766,17 @@ def run_packages(words):
     unknown = [n for n in names if n not in s.packages]
     if unknown: sys.exit(f'{s.name} has no ' + ', '.join(unknown))
     if o.tests and services(): sys.exit(f'Something listens on the ports {services()}. Tests of packages could change data there: stop it, or leave out --tests.')
+    folder = RESULTS + re.sub(r'[^\w-]+', '_', ''.join(o.more))
+    os.makedirs(folder, exist_ok=True)
     for name in names or s.order[:o.first or None]:
         if time.time() - began > o.minutes * 60: break
-        before = read_json(os.path.join(RESULTS, name + '.json'), None)
+        before = read_json(os.path.join(folder, name + '.json'), None)
         if before and not names and (o.again is None or o.again and not set(o.again) & set(states(before)) or before.get('began', '') >= time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(began))): continue
         turn = Turn(s, name)
-        if turn.claim(): print(line(turn.take(how, o.keep)), flush=True)
+        if not turn.claim(): continue
+        r = turn.take(how, o.keep)
+        write(os.path.join(folder, name + '.json'), json.dumps(r, indent=1))
+        print(line(r), flush=True)
 
 
 def work(words):

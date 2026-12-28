@@ -36,14 +36,8 @@ RESULTS = os.path.join(snapshot.PLACE, 'mistakes')
 STATES = ('same', 'left', 'different', 'accepted', 'refused', 'gave up')
 
 
-class Options:
+class Options(snapshot.Options):
     count, seed, kinds, max, minutes, first, jobs, again, keep = 10, 1, '', 1000, 1.0, 0, 2, None, False
-
-
-def python():
-    """A Python that works in the sandbox, which lets nobody read this Mac's home folder. `/usr/bin/python3` is a program that looks for the real one."""
-    me = os.path.realpath(sys.executable)
-    return me if not me.startswith(os.path.realpath(os.path.expanduser('~')) + '/') else subprocess.run(['/usr/bin/python3', '-c', 'import sys; print(sys.executable)'], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def result_file(name, o): return os.path.join(RESULTS, f'{name}.{o.seed}.json')
@@ -56,12 +50,11 @@ def chosen_kinds(name, o):
     return ','.join(rnd.sample(list(edits.COMMON), 4) + rnd.sample(rare, 6))
 
 
-def work(s, name, o):
-    """Builds a package's library and programs, makes the mistakes and compares. The result has a list of cases, or says in `why` what went wrong."""
-    p = snapshot.Package(s, name, o)
-    if not p.claim(): return None
-    out, before = p.folder + '/mistakes', snapshot.read_json(result_file(name, o), {})
-    r = {'package': p.id, 'fhc': snapshot.program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'cases': [], 'why': ''}
+def work(words):
+    """What `run` starts in the sandbox of a package: builds its library and programs, makes the mistakes and compares. The result has a list of cases, or says in `why` what went wrong."""
+    o, (name,) = options(words)
+    p, before = snapshot.Package(snapshot.Snapshot(), name, o), snapshot.read_json(result_file(name, o), {})
+    out, r = p.folder + '/mistakes', {'package': p.id, 'fhc': snapshot.program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'cases': [], 'why': ''}
     try:
         p.prepare()
         p.project(False, False)
@@ -75,16 +68,14 @@ def work(s, name, o):
                 os.makedirs(f'{out}/src/{c["case"]}', exist_ok=True)
                 snapshot.write(f'{out}/src/{c["case"]}/{c["file"]}', c['source'])
                 snapshot.write(f'{out}/{c["case"]}.ghc', c['ghc'])
-            words = [python(), '-I', HERE + '/project.py', order, out, '-n', str(o.count), '--seed', str(o.seed), '--kinds', o.kinds or chosen_kinds(name, o), '--max', str(o.max), '-j', str(o.jobs), '--fhc', snapshot.FHC, '--json', out + '/cases.json']
-            told = p.command('mistakes', words, GHC=snapshot.tool('ghc'))
+            told = p.command('mistakes', [sys.executable, '-I', HERE + '/project.py', order, out, '-n', str(o.count), '--seed', str(o.seed), '--kinds', o.kinds or chosen_kinds(name, o),
+                                          '--max', str(o.max), '-j', str(o.jobs), '--fhc', snapshot.FHC, '--json', out + '/cases.json'], GHC=snapshot.tool('ghc'))
             r['cases'] = snapshot.read_json(out + '/cases.json', [])
             if told.why or not r['cases']: r['why'] = 'no mistakes made: ' + (told.why or told.text.strip()[-300:])
     finally:
-        if not o.keep:
-            p.clean()
-            for d in ('/private/tmp/fhc-' + snapshot.user(p.folder), p.folder): shutil.rmtree(d, ignore_errors=True)
-    snapshot.write(result_file(name, o), json.dumps(r, indent=1))
-    return r
+        if not o.keep: p.clean()
+        p.end_programs()
+    snapshot.write(p.folder + '/result.json', json.dumps(r, indent=1))
 
 
 def line(r):
@@ -92,8 +83,8 @@ def line(r):
     return f'{r["package"]}: ' + (', '.join(f'{count[x]} {x}' for x in STATES if count[x]) or r['why'].replace('\n', ' | ')[:300])
 
 
-def run(words):
-    o, names = Options(), []
+def options(words):
+    o, names, words = Options(), [], list(words)
     while words:
         w = words.pop(0)
         if w in ('--count', '--seed', '--max', '--first'): setattr(o, w[2:], int(words.pop(0)))
@@ -105,6 +96,11 @@ def run(words):
         elif w.startswith('-'): sys.exit(f'packages.py has no option {w}.')
         elif o.again is not None and w in STATES: o.again.append(w)
         else: names.append(re.sub(r'-[0-9.]+$', '', w))
+    return o, names
+
+
+def run(words):
+    o, names = options(words)
     os.makedirs(RESULTS, exist_ok=True)
     s, start = snapshot.Snapshot(), time.time()
     unknown = [n for n in names if n not in s.packages]
@@ -115,8 +111,11 @@ def run(words):
         before = snapshot.read_json(result_file(name, o), None)
         if o.again is None and before and not names: continue
         if o.again is not None and (not before or before['began'] >= began or before['fhc'] == snapshot.program_hash() or o.again and not any(c['state'] in o.again for c in before['cases'])): continue
-        r = work(s, name, o)
-        if r: print(line(r), flush=True)
+        turn = snapshot.Turn(s, name)
+        if not turn.claim(): continue
+        r = {'cases': [], **turn.take(['--count', str(o.count), '--seed', str(o.seed), '--max', str(o.max), '-j', str(o.jobs), *(['--kinds', o.kinds] if o.kinds else [])], o.keep, os.path.abspath(__file__))}
+        snapshot.write(result_file(name, o), json.dumps(r, indent=1))
+        print(line(r), flush=True)
 
 
 def results():
@@ -138,15 +137,19 @@ BEGIN, END = '<!-- written by tests/errors/packages.py report --write -->', '<!-
 
 def report(words):
     rs = [r for r in results() if r['cases']]
-    kinds = collections.defaultdict(collections.Counter)
+    kinds, states, where = set(), collections.Counter(), collections.defaultdict(collections.Counter)
     for r in rs:
-        for c in r['cases']: kinds[c['case'].split('_', 1)[1]][c['state']] += 1
-    all_ = sum(kinds.values(), collections.Counter())
-    judged = sum(n for x, n in all_.items() if x != 'gave up')
-    head = {'same': "GHC's words", 'left': 'left to GHC', 'different': 'other words', 'accepted': 'accepted wrongly', 'refused': 'refused wrongly'}
-    row = lambda name, c: f'| {name} | ' + ' | '.join(f'{c[x]:,}' for x in head) + ' |'
-    out = [f'{judged:,} mistakes in modules of {len(rs):,} packages:', '', '| Mistake | ' + ' | '.join(head.values()) + ' |', '|---|' + '---|' * len(head), row('**all**', all_)]
-    out += [row(k, c) for k, c in sorted(kinds.items(), key=lambda x: (-(sum(x[1].values()) - x[1]['same']), x[0]))]
+        for c in r['cases']:
+            if c['state'] == 'gave up': continue
+            kinds.add(c['case'].split('_', 1)[1])
+            states[c['state']] += 1
+            where[c['state']][r['package']] += 1
+    out = [f"**fhc reports {states['same']:,} of {sum(states.values()):,} mistakes in GHC's words**, in modules of {len(rs):,} packages. The mistakes are of {len(kinds)} kinds."]
+    rest = {'left': 'left to GHC', 'different': 'other words', 'accepted': 'accepted, but GHC refuses it', 'refused': 'refused, but GHC accepts it'}
+    if set(rest) & set(states): out += ['', '| The others | Mistakes | In |', '|---|---|---|']
+    for x, name in rest.items():
+        names = [k for k, _ in where[x].most_common()]
+        if names: out.append(f"| {name} | {states[x]:,} | {', '.join(names[:5])}{f' and {len(names) - 5} more packages' if len(names) > 5 else ''} |")
     text = '\n'.join(out) + '\n'
     if words != ['--write']: print(text); return
     page = open(PAGE, encoding='utf-8').read()
@@ -157,6 +160,7 @@ def main():
     words = sys.argv[1:]
     what = words.pop(0) if words else 'help'
     if what == 'run': run(words)
+    elif what == 'work': work(words)
     elif what == 'show': show(words)
     elif what == 'report': report(words)
     else: print(__doc__)

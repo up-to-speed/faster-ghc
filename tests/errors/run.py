@@ -21,7 +21,8 @@ Two kinds of tests, with the original's answer in NAME.txt:
       come after a command are written after it. `cabal` is fhc or the real one. Of its output the lines about progress are left out.
 
 known.txt names the tests where we don't have GHC's words, with the reason: `NAME ghc: WHY` if we leave the module to GHC, `NAME wrong: WHY` if
-we say something else. A test fails if it does anything but what that list says, also if it has GHC's words now.
+we say something else; `NAME@linux` and `NAME@macos` are for one system. A test fails if it does anything but what that list says, also if it has GHC's
+words now.
 
 TOOL=PROGRAM names a built `ghc`, FHC=PROGRAM a built `fhc`; else tests/build-tool.sh makes them. The real GHC 9.8.4 is GHC=PROGRAM, or the `ghc` on PATH.
 --accept in `builds` also needs cabal 3.14.1.0: CABAL=PROGRAM, or the `cabal` on PATH.
@@ -48,7 +49,8 @@ def known():
     for line in open(HERE + "/known.txt", encoding="utf-8"):
         if line.strip() and not line.startswith("#"):
             name, kind = line.split()[:2]
-            out[name] = {"ghc:": "left", "wrong:": "differs"}[kind]
+            name, _, system = name.partition("@")
+            if system in ("", {"darwin": "macos"}.get(sys.platform, sys.platform)): out[name] = {"ghc:": "left", "wrong:": "differs"}[kind]
     return out
 
 def environment(real):
