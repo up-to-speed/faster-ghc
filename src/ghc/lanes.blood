@@ -43,6 +43,8 @@ struct LaneTask {
     compiled: Vec<u64> = [],
     /// What splices of earlier modules have loaded
     loaded: fhc.exact.core.LoadedCode = fhc.exact.core.LoadedCode {},
+    /// How many temporary files GHC has named before it compiles the module
+    files: u64 = 0,
 }
 
 /// The compiler with the interface files of the unit that it has read so far
@@ -73,7 +75,10 @@ priv fn Workbench.held_file(mut w: Workbench, node: u64) -> u32 needs { std.sys.
 priv fn Workbench.compile(mut w: Workbench, t: LaneTask, f: Flags, s: Settings, units: UnitState) -> Outcome needs { Machine } {
     let ready = try w.prepare(t, f)
     match move ready {
-        .Ok((n, needed)) => w.bench.compile(n, needed, f, s, units)
+        .Ok((n, needed)) => {
+            w.bench.files_before = .Some(t.files.to_u32())
+            w.bench.compile(n, needed, f, s, units)
+        }
         .Err(NotOurs { why }) => Outcome { became: .Refused, said: why }
     }
 }
@@ -127,6 +132,9 @@ priv struct Upsweep {
     /// By node: how many of those that it needs aren't done, and which nodes need it
     waits: Vec<u64>,
     waiting: Vec<Vec<u64>>,
+    /// By node: those that only wait to know how many temporary files GHC names for it, and how many it has named before the first one
+    counting: Vec<Vec<u64>>,
+    files_at_first: u64,
     /// By node: what became of it
     outcomes: Vec<Option<Outcome>>,
     left: u64,
@@ -149,10 +157,19 @@ priv fn Upsweep.of(m: Making, lanes: u64) -> Upsweep {
             for k in all[i] { waiting[k].push(i) }
         }
     }
+    let counting: Vec<Vec<u64>> = [ [] for _ in 0..n ]
+    if m.f.target.format() == .Elf {
+        for step in 0..m.plan.len() {
+            let i = m.plan[step]
+            if i == n || !m.graph.nodes[i].may_have_c_code() { continue }
+            waits[i] += step
+            for k in m.plan[..step] { counting[k].push(i) }
+        }
+    }
     // What comes after a circle isn't compiled.
     let outcomes: Vec<Option<Outcome>> = [ .Some(Outcome { became: .Skipped }) for _ in 0..n ]
     for i in m.plan { if i < n { outcomes[i] = .None } }
-    Upsweep { waits: move waits, waiting: move waiting, outcomes: move outcomes, left: m.to_compile(), told: 0, begun: false, hopeless: "", processes: Vec.filled(lanes, 0u32) }
+    Upsweep { waits: move waits, waiting: move waiting, counting: move counting, files_at_first: m.files_at_first(), outcomes: move outcomes, left: m.to_compile(), told: 0, begun: false, hopeless: "", processes: Vec.filled(lanes, 0u32) }
 }
 
 /// Notes what became of a module, and tells what GHC would have told by now. Gives the modules that can be compiled now. Those that need one with errors aren't.
@@ -160,6 +177,7 @@ priv fn Upsweep.note(mut u: Upsweep, node: u64, o: Outcome, m: Making) -> Vec<u6
     let next: Vec<u64> = []
     u.outcomes[node] = .Some(o.clone())
     u.left -= 1
+    u.release(node, mut next)
     let after = u.waiting[node].clone()
     if o.became == .Same || o.became == .Compiled {
         for i in after {
@@ -171,6 +189,7 @@ priv fn Upsweep.note(mut u: Upsweep, node: u64, o: Outcome, m: Making) -> Vec<u6
             if u.outcomes[i] is .Some(_) { continue }
             u.outcomes[i] = .Some(Outcome { became: .Skipped })
             u.left -= 1
+            u.release(i, mut next)
             after.append_cloned(u.waiting[i])
         }
     }
@@ -181,6 +200,22 @@ priv fn Upsweep.note(mut u: Upsweep, node: u64, o: Outcome, m: Making) -> Vec<u6
         u.told += 1
     }
     next
+}
+
+/// Lets those go on that only have waited to know how many temporary files GHC names for this module.
+priv fn Upsweep.release(mut u: Upsweep, node: u64, mut next: Vec<u64>) {
+    let after = u.counting[node].clone()
+    for i in after {
+        u.waits[i] -= 1
+        if u.waits[i] == 0 && u.outcomes[i] is .None { next.push(i) }
+    }
+}
+
+/// Whether a module may have C code: for functions that C can call, and for imports as `capi` or `wrapper`. GHC gives the file with it a number that depends on all modules before it,
+/// and an ELF file says what its source was called.
+priv fn ModuleNode.may_have_c_code(n: ModuleNode) -> bool {
+    let text = std.text.from_utf8_lossy(n.text)
+    text.contains("foreign") && (text.contains("export") || text.contains("capi") || text.contains("wrapper"))
 }
 
 /// Prints what GHC says about a step of the plan: a line about the module if it was compiled, and then what the compiler said.
@@ -209,8 +244,8 @@ priv fn Making.at_hand(m: Making, i: u64, node: u64) -> u64 {
     if m.graph.nodes[i].boot && m.graph.place(m.graph.nodes[i].name, false) is .Some(proper) && m.step_of[proper] < m.step_of[node] { proper } else { i }
 }
 
-/// The same task with what has happened by now, if it needs to know that: the modules that are compiled, and those that splices have loaded before GHC comes to this
-/// module. Where an earlier module isn't done yet, GHC may have some object files in another order in the interface.
+/// The same task with what has happened by now, if it needs to know that: the modules that are compiled, those that splices have loaded before GHC comes to this module, and
+/// how many temporary files GHC has named by then. Where an earlier module isn't done yet, GHC may have some object files in another order in the interface.
 priv fn Upsweep.completed(u: Upsweep, move t: LaneTask, m: Making) -> LaneTask {
     let out = move t
     if m.f.is_on("write-ide-info", false) { out.compiled = [ i for i in out.reached if u.outcomes[i] is .Some(o) && o.became == .Compiled ] }
@@ -223,6 +258,11 @@ priv fn Upsweep.completed(u: Upsweep, move t: LaneTask, m: Making) -> LaneTask {
                 for x in o.loaded.units { if units.insert(x.clone()) { out.loaded.units.push(x.clone()) } }
             }
         }
+    }
+    out.files = u.files_at_first
+    for i in m.plan {
+        if i == out.node { break }
+        if i < u.outcomes.len() { out.files += if u.outcomes[i] is .Some(o) { o.files.to_u64() } else { files_of_module(m.graph.nodes[i].boot, m.f.dynamic_too || m.graph.nodes[i].dynamic_too, 0, 0).to_u64() } }
     }
     out
 }
@@ -284,7 +324,7 @@ fn Making.compile_all(m: Making, words: CommandWords, real: Original, s: Setting
     variables.push("$LANE=1")
     how.env = .Some(move variables)
     let queue: std.sync.Channel<u64> = std.sync.Channel.unbounded()
-    for i in m.plan { if i < n && m.needs_of[i].is_empty() { let _ = queue.send(i) } }
+    for i in m.plan { if i < n && u.waits[i] == 0 { let _ = queue.send(i) } }
     let state = std.sync.Mutex.new(move u)
     let over = std.sync.WaitFlag.new()
     let limit = fhc.drive.memory_limit()
@@ -382,7 +422,7 @@ priv fn Making.settled(m: Making, node: u64, o: Outcome, other: OneByOne) -> Out
     if out.stdout == "compilation IS NOT required\n" || is_found && out.status is .Code { code: 0 } && file_mark(object) == before { return Outcome { became: .Same } }
     // It has told once more what is wrong with the options.
     let said = if m.f.about_options != "" && out.stderr.starts_with(m.f.about_options) { out.stderr[m.f.about_options.len()..].clone() } else { out.stderr.clone() }
-    let last = Outcome { became: if out.status is .Code { code: 0 } { .Compiled } else { .Wrong }, why: o.why.clone(), said, printed: out.stdout.clone() }
+    let last = Outcome { became: if out.status is .Code { code: 0 } { .Compiled } else { .Wrong }, why: o.why.clone(), said, printed: out.stdout.clone(), files: files_of_module(n.boot, m.f.dynamic_too || n.dynamic_too, 0, 0) }
     if last.became == .Compiled && n.may_run_code() {
         let code = [ HomeCode { name: m.graph.nodes[k].name.clone(), object: m.f.code_for_splices(m.graph.nodes[k].location.object) } for k in m.task(node).reached if !m.graph.nodes[k].boot ]
         let iface = std.sys.Fs.read(n.location.iface) catch { _ => Vec.new<u8>() }
