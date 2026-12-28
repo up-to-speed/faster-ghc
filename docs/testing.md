@@ -10,6 +10,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, or into `tools/local.sh`, which git ig
 | Which modules are compiled again | also `src/drive/tests/changes.py`: random edits, after each of which the files must be those of a build from nothing. With `--ghc`, GHC compiles instead of fhc, as in projects with another GHC than 9.8.4 |
 | The exact compiler: `src/exact` | `tests/exact.sh`; [exact.md](exact.md#testing-whole-modules) says how to go on with whole packages, and [messages.md](messages.md) with warnings and errors |
 | Words of errors and warnings: `src/exact/msg`, `src/parse` | `tests/errors/run.py` ([errors.md](errors.md)), then [messages.md](messages.md#tests): GHC's own test suite, and mistakes made in real modules; `tests/errors/packages.py` makes them in the packages of a Stackage snapshot |
+| GHC's options: `src/exact/flags`, `src/ghc/{table,words,flags}.blood` | `tests/flags/run.py --page`: a module for each option, compiled by both, on the command line and in a pragma; it writes [flags.md](flags.md) |
 | Template Haskell: `src/exact/th`, `helper/Splice.hs` | `python3 -I tests/splices/run.py` compiles all modules with splices of GHC's test suite and our own ones |
 | The fast compiler: `src/compile`, `src/tc`, `src/gen` and others | `FHC_COMPILER=own src/drive/tests/run.sh` |
 | `src/cabal` | `tests/cabal/run.sh` |
@@ -17,6 +18,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, or into `tools/local.sh`, which git ig
 | `bin/tools` | `tests/tools/run.sh` |
 | `src/packages` | `tests/packages/run.sh PROJECT`, which builds the packages of a project with cabal and with fhc |
 | `src/alex`, `src/cpp`, `src/ghc`, `src/ghc_pkg`, `src/happy`, `src/hsc2hs`, `src/link`, `src/shake` | `tests/NAME/run.sh` |
+| What depends on the machine, on GHC's version or cabal's | `tests/platforms/run.sh` on each ([platforms.md](platforms.md)) |
 | Anything that should be faster | `tests/speed/run.sh` before and after ([speed.md](speed.md#measure-before-and-after)) |
 
 The tests start servers of fhc and end them again, but no other program: on a Mac `tests/all.sh` runs each test in a sandbox that allows signals only to its own processes.

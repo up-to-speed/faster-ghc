@@ -264,7 +264,10 @@ def answer(program, case, with_option=True):
         if case.pragma and with_option:
             text = open(place + '/' + main).read()
             open(place + '/' + main, 'w').write('{-# OPTIONS_GHC %s #-}\n%s' % (' '.join(words), text))
-        if case.first() is not None: start(program, ['-c', main] + case.first(), place)
+        if case.first() is not None:
+            # What ours leaves to GHC, GHC does.
+            _, _, err = start(program, ['-c', main] + case.first(), place)
+            if LEFT.search(err): start(GHC, ['-c', main] + case.first(), place)
         old = files_in(place)
         code, out, err = start(program, case.line(with_option), place)
         new = files_in(place)
