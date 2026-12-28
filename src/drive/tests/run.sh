@@ -564,6 +564,16 @@ sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = k
 # GHC names its copy of the text that the module's own preprocessor made.
 check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error:$(code GHC-39999)" "$fhc" build all
 
+# All libraries that a component needs can be there while a program that its build runs isn't.
+mkdir -p "$tmp/turned" "$tmp/packages/turner-1.0"; cd "$tmp/packages" || exit 1
+printf 'cabal-version: 2.4\nname: turner\nversion: 1.0\nexecutable turner\n  main-is: Turner.hs\n  build-depends: base\n  default-language: Haskell2010\n' >turner-1.0/turner.cabal
+printf 'import System.Environment\nmain :: IO ()\nmain = do\n  [_, from, to] <- getArgs\n  text <- readFile from\n  writeFile to (text ++ "turned = 7\\n")\n' >turner-1.0/Turner.hs
+pack turner-1.0; cd "$tmp/turned" || exit 1
+printf 'packages: ., ../packages/turner-1.0.tar.gz\n' >cabal.project
+printf 'cabal-version: 2.4\nname: turned\nversion: 1\nexecutable turned\n  main-is: Main.hs\n  build-depends: base\n  build-tool-depends: turner:turner\n  default-language: Haskell2010\n' >turned.cabal
+printf '{-# OPTIONS_GHC -F -pgmF turner #-}\nmodule Main where\nmain :: IO ()\nmain = print turned\nturned :: Int\n' >Main.hs
+check "a package with nothing but a program for the build is built, too" 0 "^7$" "$fhc" run -v0 turned
+
 # cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
 mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
 printf 'packages: .\n' >cabal.project
@@ -644,6 +654,23 @@ fi
 check "then there is nothing to do" 0 '^Up to date$' "$fhc" build all
 change twice/Twice.hs 's/^by = /by = 1 : /'
 check "nothing is built that needs it while it doesn't compile" 1 '^Failed to build twice-1.0 \(which is required by exe:made from made-1.0\)' "$fhc" build all
+"$fhc" clean; cd "$tmp/project" || exit 1
+
+# A document with code in it: the package names the program that takes the code out, as markdown-unlit does. All modules of its library go through another program.
+mkdir -p "$tmp/document/bin"; cd "$tmp/document" || exit 1
+printf 'packages: .\n' >cabal.project
+{ described document library; printf 'base\n  exposed-modules: Lib\n  ghc-options: -F -pgmF=same\ntest-suite readme\n  type: exitcode-stdio-1.0\n  default-language: Haskell2010\n  main-is: README.lhs\n  build-depends: base, document\n  ghc-options: -pgmL=fences -optL haskell\n'; } >document.cabal
+printf 'module Lib where\nlib :: Int\nlib = 1\n' >Lib.hs
+printf '# Title\n\n> no code\n\n```haskell\nimport Lib\nmain :: IO ()\nmain = print lib\n```\n' >README.lhs
+printf '#!/bin/sh\nawk -v start="\\`\\`\\`$1" -v name="$3" '"'"'!on && $0 == start { on = 1; print "#line " (NR + 1) " \\"" name "\\""; next } on && /^```/ { on = 0 } on { print }'"'"' "$4" >"$5"\n' >bin/fences
+printf '#!/bin/sh\ncp "$2" "$3"\n' >bin/same; chmod +x bin/*; before_document=$PATH; PATH=$PATH:$tmp/document/bin
+check "the code of a document is compiled" 0 '^1$' "$fhc" run -v0 test:readme
+change Lib.hs 's/Int/Integer/; s/= 1/= 20000000000000000000000/'
+check "and again when the type of something changes that it imports" 0 '^20000000000000000000000$' "$fhc" run -v0 test:readme
+[ -n "$FHC_COMPILER" ] || check "fhc compiles it itself" 0 '!GHC compiles|rror' "$fhc" build all --enable-tests -v2
+change README.lhs 's/print lib/print lob/'
+check "a mistake is shown where it stands in the document" 1 '^README.lhs:8:14: error' "$fhc" build all --enable-tests
+PATH=$before_document
 "$fhc" clean; cd "$tmp/project" || exit 1
 
 # The imports of a module can stand in a C header.
