@@ -14,7 +14,7 @@ linked in the same way, but that fhc links with GHC's shared libraries where cab
 them only if it needs them.
 
 Needs GHC 9.8.4 and cabal 3.14.1.0 on PATH, and a C compiler. $FHC_PROGRAM names the fhc to test (default: out/fhc), $FHC_KINDS_RESULTS the folder for results (default: out/kinds)."""
-import json, os, re, shutil, subprocess, sys, tempfile
+import glob, json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +75,7 @@ def environment(home):
 
 
 FOLDERS = []  # those of all cases
+HELPERS = []  # folders with fhc's helper programs, for the caches of all cases
 
 
 class Place:
@@ -84,11 +85,13 @@ class Place:
         shutil.rmtree(self.folder, ignore_errors=True)
         if not keep: FOLDERS.append(self.folder)
         self.project, self.home = self.folder + '/project', self.folder + '/home'
-        os.makedirs(self.home + '/.config/cabal'); os.makedirs(self.home + '/none'); os.makedirs(self.project)
+        for d in ('/.config/cabal', '/none', '/fhc'): os.makedirs(self.home + d)
+        os.makedirs(self.project)
         # All that the packages need comes with GHC. The real cabal finds a `configure` script for a Makefile only in the project's folder.
         with open(self.home + '/.config/cabal/config', 'w') as f: f.write(f'repository none\n  url: file+noindex://{self.home}/none\n')
         for p in packages: shutil.copytree(f'{PROJECT}/{p}', f'{self.project}/{p}' if len(packages) > 1 or p != 'made' else self.project, dirs_exist_ok=True)
         with open(self.project + '/cabal.project', 'w') as f: f.write('packages: ' + ('.' if packages == ['made'] else ' '.join(packages)) + '\n')
+        for f in HELPERS: subprocess.run(['cp', '-cR' if sys.platform == 'darwin' else '-R', f, self.home + '/fhc/'], check=True)
         self.environment = environment(self.home)
         self.environment['PKG_CONFIG_PATH'] = self.project + '/tiny/pc'
 
@@ -100,6 +103,16 @@ class Place:
         """Without what differs from run to run."""
         text = re.sub(r'/incoming/new-\d+', '/incoming/new-N', text.replace(self.project, 'PROJECT').replace(self.home, 'HOME').replace(self.folder, 'FOLDER'))
         return re.sub(r'\b\d+\.\d+ ?(s|ms|seconds)\b', 'TIME', text)
+
+
+def compile_helpers():
+    """Has fhc compile its helper programs once for all cases. It does so behind the first build with a cache, where each takes a gigabyte of memory: too much if all cases do it."""
+    place = Place('helpers', SHAPES, '')
+    place.run([FHC, 'build', 'shapes:lib:shapes'])
+    until = time.time() + 120
+    while time.time() < until and not all(glob.glob(f'{place.home}/fhc/*/{name}/{name}') for name in ('Export', 'Splice')): time.sleep(0.2)
+    place.run([FHC, 'clean'])
+    HELPERS.extend(sorted({os.path.dirname(os.path.dirname(f)) for name in ('Export', 'Splice') for f in glob.glob(f'{place.home}/fhc/*/{name}/{name}')}))
 
 
 REST = 'the rest: '  # before the reason if fhc has built most of it
@@ -255,6 +268,7 @@ def main():
         else: names.append(w)
     chosen = [c for c in CASES if not names or any(n in c for n in names)]
     wrong = left = 0
+    if not record: compile_helpers()
     with ThreadPoolExecutor(jobs) as pool:
         for name, result in zip(chosen, pool.map(lambda c: do_case(c, ['cabal'] if record else [FHC], keep), chosen)):
             got, reasons = result

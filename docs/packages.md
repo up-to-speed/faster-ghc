@@ -180,6 +180,27 @@ components and all files that people use have to be those of the real cabal and 
 | targets of other commands | 45 | yes | by cabal: cshapes is a foreign library; listed is a test suite of type detailed |
 <!-- end of kinds -->
 
+## Options of cabal
+
+`tests/packages/options.py` tries every option that `cabal build --help` lists, with values that show what it does: once with the original cabal and once with fhc. Both have to end in the same
+way, say the same and leave the same files, and so has the program that they build: it prints what options can change.
+
+<!-- written by tests/packages/options.py --table --write -->
+**fhc builds with 137 of the 178 options that `cabal build --help` lists**, and leaves the command to cabal if one of the others is given. The result is the same but for 4 of the samples, which are named below.
+
+| Left to cabal | Why |
+|---|---|
+| `-h`, `--help`, `--ghcjs`, `--uhc`, `--haskell-suite`, `--with-hc-pkg`, `-p`, `--enable-library-profiling`, `--enable-static`, `--enable-executable-static`, `--enable-profiling`, `--enable-profiling-shared`, `--enable-executable-profiling`, `--profiling-detail`, `--enable-build-info`, `--enable-split-objs`, `--package-db`, `--ipid`, `--cid`, `--instantiate-with`, `--enable-coverage`, `--enable-library-coverage`, `--enable-relocatable`, `--coverage-for`, `--with-PROG`, `--PROG-options`, `--cabal-lib-version`, `--enable-documentation`, `--doc-index-file`, `--dry-run`, `--only-download`, `--build-summary`, `--build-log`, `--remote-build-reporting`, `--report-planning-failure`, `--enable-per-component`, `--disable-per-component`, `--run-tests`, `--haddock-for-hackage`, `--test-fail-when-no-test-suites`, `--only-configure` | an option that fhc lacks |
+
+- `--gcc-options=-DSIZE=(`: another message.
+- `--ld-options=-Wl,-nonsense`: another message.
+
+Different on purpose:
+
+- `--disable-library-vanilla`: cabal then links programs with a static library that it has not made; fhc makes none in any case.
+- `--ghc-options=-nonsense`: cabal notices while it configures that GHC has no such option, as its last line says; fhc notices when it compiles.
+<!-- end of options -->
+
 ## Try it yourself
 
     export FHC_SNAPSHOT_PLACE=/tmp/fhc-snapshot

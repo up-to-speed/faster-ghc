@@ -14,7 +14,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, or into `tools/local.sh`, which git ig
 | Template Haskell: `src/exact/th`, `helper/Splice.hs` | `python3 -I tests/splices/run.py` compiles all modules with splices of GHC's test suite and our own ones |
 | The fast compiler: `src/compile`, `src/tc`, `src/gen` and others | `FHC_COMPILER=own src/drive/tests/run.sh` |
 | `src/cabal` | `tests/cabal/run.sh`; for the planner also `tests/packages/plans.py run`, which has cabal plan the packages of a Stackage snapshot, too |
-| How the driver reads targets, or what it leaves to cabal | `tests/packages/kinds.py`: all kinds of components, targets and ways to link, compared with the real cabal ([packages.md](packages.md)) |
+| How the driver reads targets, or what it leaves to cabal | `tests/packages/kinds.py`: all kinds of components, targets and ways to link, compared with the real cabal; `tests/packages/options.py`: every option of `cabal build` ([packages.md](packages.md)) |
 | How builds of large projects go on | `tests/packages/projects.py run` with projects from GitHub ([packages.md](packages.md#projects-from-github)) |
 | `bin/tools` | `tests/tools/run.sh` |
 | `src/packages` | `tests/packages/run.sh PROJECT`, which builds the packages of a project with cabal and with fhc |
