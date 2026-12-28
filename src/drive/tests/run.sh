@@ -77,8 +77,8 @@ printf '#!/bin/sh\nexit 1\n' >"$tmp/gnu/cp"; chmod +x "$tmp/gnu/cp"
 check "a first build compiles everything" 0 "Linking .*shapely" env FHC_PLANNER=cabal "PATH=$tmp/gnu:$PATH" "$fhc" build all
 [ $failures = 0 ] || exit 1
 check "cabal's git checkouts are reused" 0 "" test -d dist-newstyle/fhc/cabal/src/fetched
-# Only fhc's own planner says where files would be installed.
-plan() { sed -E 's/"time":[0-9]*//g; s/"dirs":\[[^]]*\]//g; s/"sense":"[^"]*"//' dist-newstyle/fhc/plan.json; }
+# Only fhc's own planner says where files would be installed, and what settings say about each package.
+plan() { python3 -I -c 'import json; bare = lambda x: {k: bare(v) for k, v in x.items() if k not in ("time", "dirs", "sense", "settings")} if isinstance(x, dict) else [bare(v) for v in x] if isinstance(x, list) else x; print(json.dumps(bare(json.load(open("dist-newstyle/fhc/plan.json"))), indent=1))'; }
 plan >"$tmp/plan"
 # `other` is a compiler that isn't used here.
 other=ghc
@@ -362,6 +362,74 @@ sed 's/in two/in one/' "$tmp/found/two/Words.hs" >"$tmp/found/one/Words.hs"
 check "and one in the first folder the place of both" 0 '^plain in one$' found
 rm "$tmp/found/one/Words.hs"
 check "until it is gone" 0 '^plain in two$' found
+# What the project's settings say about programs, tools and suites. alex is a script here that makes a module of the words it gets. A folder is meant from the package's folder on, and
+# what is said about a package by its name counts more than the command line.
+mkdir -p "$tmp/told/tools" "$tmp/told/p/"{app,inc}; cd "$tmp/told" || exit 1
+cat >tools/alex <<'END'
+#!/bin/sh
+[ "$1" = --version ] && { echo "Alex version 3.5.1, (c) 2003 Chris Dornan and Simon Marlow"; exit; }
+words=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift ;; -*) words="$words $1" ;; esac; shift; done
+printf 'module Lexer where\ntold :: String\ntold = "%s"\n' "$words" >"$out"
+END
+printf '#!/bin/sh\necho "wrapped: ${1##*/} with ${p_datadir##*/told/}"; exec "$@"\n' >tools/wrapper; chmod +x tools/alex tools/wrapper
+cat >cabal.project <<END
+packages: ./p
+extra-prog-path: $tmp/told/tools
+test-options: --all=\$pkgid
+test-show-details: failures
+program-options
+  alex-options: --all
+package p
+  alex-options: --own
+  hsc2hs-options: --define=TOLD=5
+  gcc-options: -DALSO=6
+  extra-include-dirs: inc
+  ld-options: -Wl,-rpath,/told/by/settings
+  test-options: --suite=\$test-suite
+  test-log: told-\$test-suite-\$result.log
+  benchmark-options: --for=\$benchmark
+if impl(ghc >= 9)
+  package p
+    ghc-options: -DCONDITION=8
+END
+cat >p/p.cabal <<'END'
+cabal-version: 3.0
+name: p
+version: 1.0
+common all
+  build-depends: base
+  default-language: Haskell2010
+executable p
+  import: all
+  main-is: Main.hs
+  hs-source-dirs: app
+  other-modules: Lexer, Size
+test-suite t
+  import: all
+  type: exitcode-stdio-1.0
+  main-is: Words.hs
+benchmark b
+  import: all
+  type: exitcode-stdio-1.0
+  main-is: Words.hs
+END
+echo "-- for alex" >p/app/Lexer.x; echo "#define HEADER 7" >p/inc/told.h
+printf 'module Size where\nsize, also :: Int\nsize = #{const TOLD}\nalso = #{const ALSO}\n' >p/app/Size.hsc
+printf '{-# LANGUAGE CPP #-}\nmodule Main (main) where\nimport Lexer\nimport Size\n#include "told.h"\nmain :: IO ()\nmain = putStrLn (told ++ " " ++ show [size, also, HEADER, CONDITION])\n' >p/app/Main.hs
+printf 'import System.Environment\nmain :: IO ()\nmain = getArgs >>= putStrLn . ("told " ++) . unwords\n' >p/Words.hs
+loads_from() { [ "$(otool -l "$("$fhc" list-bin p)" | grep -c "path /told/by/settings ")" = 1 ]; }
+check "settings say what tools are told, and where they and headers are" 0 "^ -g --all --own \[5,6,7,8\]$" "$fhc" run -v0 p
+check "so does the command line" 0 "^ -g --all --more --own \[5,6,7,8\]$" "$fhc" run -v0 p --alex-options=--more
+mac && check "and settings what the linker is told" 0 "" loads_from
+check "settings say how to show what a suite prints" 0 "!^told" "$fhc" test all
+check "unless the command line does, and what suites are told" 0 "^told --all=p-1.0 --more --suite=t$" "$fhc" test all --test-show-details=direct --test-options=--more
+check "a suite's log has the name that they give it" 0 "/p-1.0/t/t/test/told-t-pass.log$" find dist-newstyle/build -name "told-*"
+check "a program that starts suites, and where their package has its data" 0 "^wrapped: t with \./p/\.$" "$fhc" test all --test-show-details=direct --test-wrapper="$tmp/told/tools/wrapper"
+check "benchmarks have options of their own" 0 "^told --more=osx --for=b$|^told --more=linux --for=b$" "$fhc" bench all --benchmark-options='--more=$os'
+cd "$tmp/project" || exit 1
+check "what cabal doesn't take is refused in its words" 1 "invalid argument to option .--jobs.: The jobs value should be a" "$fhc" build --jobs=many
+check "so is a folder that isn't there" 1 "^The given project directory .nowhere. does not exist" "$fhc" build --project-dir=nowhere
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo

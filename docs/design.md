@@ -114,6 +114,9 @@ there, and without a repository in that folder git takes the project's own.
 with the project, so no store can have it, and cabal does the same. The planning process unpacks its archive in `dist-newstyle/fhc/cabal/src/NAME-VERSION`. From then on it is like one
 of the project's own packages, but options for those don't concern it, and `all` doesn't name it.
 
+**The planner tells the driver what the settings say about each package** (`src/drive/settings.blood`), because it has read them all: `cabal.project` and the files beside it, with their
+conditions, the user's own configuration, and the command line. What a file says about a package by its name counts more than the command line does, as with cabal.
+
 **What only cabal can build doesn't take the rest of the project with it.** `Unit.why_cabal` says whether that is so for a component; a command goes to cabal only if one of its targets
 needs such a component. `Build.leave_rest` takes these targets out of a `cabal build` first, and cabal gets them by name when the others are built (`Unsupported.words`). It
 leaves the command whole if cabal's part needs more than half of all components, since cabal would compile most of the project a second time.

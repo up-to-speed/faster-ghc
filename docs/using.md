@@ -84,6 +84,9 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 
 - **fhc ignores `-O` settings in `.cabal` and project files**, because optimizing takes most of a build's time. Pass `-O1` if you want it. Results for `-O0` and `-O1` are
   kept side by side. A module of your project whose source asks for it (`{-# OPTIONS_GHC -O2 #-}`) is optimized in any case.
+- **fhc ignores settings for files that it doesn't make**: `library-profiling`, `static`, `shared`, `library-for-ghci`, `split-sections`, `executable-stripping`, `library-stripping`,
+  `build-info` and `documentation`. It follows the others in project files, in `~/.config/cabal/config` and on the command line, such as `test-options`, `extra-include-dirs` or
+  `alex-options`.
 - **Packages that no store has are built twice**, for example those of a new commit in `cabal.project`. First fhc builds them without optimization, so that your project can go on
   after seconds. Then another process builds them with the optimization that cabal would give them, and as soon as all are there, the next build uses those. On a machine that has only GHC,
   the first build of Cubix with its 89 packages takes 8 s, the optimized ones are ready 26 s later, and then its unit tests take 20 s instead of 200. cabal and GHC need more than
@@ -181,6 +184,7 @@ fhc says so on standard error, then cabal gets the same words:
 - **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
 - **Packages** of the project with a `Setup.hs` or a `configure` script of their own (`build-type: Custom` or `Configure`).
   Those you depend on fhc builds itself.
+- **Packages** whose settings ask for `profiling`, `coverage` or `executable-static`.
 - **Components** that are foreign libraries or `detailed` test suites, or that have signatures
   (Backpack), `.chs` files (`c2hs`) or `-prof`.
 - **Projects** with a package whose `cabal-version` is newer than the Cabal library that comes with the project's GHC.
