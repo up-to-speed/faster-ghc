@@ -185,7 +185,7 @@ def run(name, sections, depends, settings, home, fetched=None, hidden=None):
     whole = "tag: v1" not in sections and "tag: main" not in sections and "branch" not in sections and "tag" in sections and "command" not in sections
     for turn in (1, 2):
         builddir = f"{p}/dist-newstyle/fhc/{turn}/cabal"
-        order = {"root": p, "words": words + ["--builddir=" + builddir], "cabals": [p + "/app/app.cabal"], "checkouts": p + "/dist-newstyle/src", "kept": kept, "answers": "", "own": "", "names": "", "environment": builddir + "/environment-file", "from_git": builddir + "/from-git.json"}
+        order = {"like": "3.14.1.0", "root": p, "words": words + ["--builddir=" + builddir], "cabals": [p + "/app/app.cabal"], "checkouts": p + "/dist-newstyle/src", "kept": kept, "answers": "", "own": "", "names": "", "optimized": False, "better": "", "environment": builddir + "/environment-file", "from_git": builddir + "/from-git.json"}
         write(TOP + "/order.json", json.dumps(order))
         now = {**env, "PATH": os.path.dirname(places.GHC) + ":" + TOP + "/nogit:/bin"} if turn == 2 and whole else env
         # A server that reads this file fails.
@@ -249,6 +249,29 @@ def damaged(home):
     kept = open(p + "/app/Main.hs").read() == "changed\n"
     return [] if first.returncode == 0 and second.returncode != 0 and kept else [f"status {first.returncode}, then {second.returncode}, the project's own files are {'as they were' if kept else 'RESET'}: {second.stderr[-300:]}"]
 
+def unfinished(home, commit):
+    """Checkouts of the wanted commit without their submodules, as an interrupted build leaves them, in both places where the driver's planner looks for some that it can use."""
+    p, kept, builddir = TOP + "/p", TOP + "/kept", TOP + "/p/dist-newstyle/fhc/cabal"
+    env = places.environment(home, [os.path.dirname(places.GHC)])
+    project(p, section("file://" + REPOS + "/tools", commit, "two"), "two")
+    problems = []
+    subprocess.run([places.OURS, "build", "all", "--dry-run"], cwd=p, env=env, check=True, capture_output=True)
+    whole = {os.path.basename(f).split("-", 1)[1]: places.digest(open(f, "rb").read()) for f in glob.glob(p + "/dist-newstyle/src/*.tar.gz")}
+    name = os.path.basename(glob.glob(p + "/dist-newstyle/src/tools-*/")[0].rstrip("/"))
+    shutil.rmtree(p + "/dist-newstyle")
+    order = {"like": "3.14.1.0", "root": p, "words": ["build", "all", "--dry-run", "--builddir=" + builddir], "cabals": [p + "/app/app.cabal"], "checkouts": p + "/dist-newstyle/src", "kept": kept, "answers": "", "own": "", "names": "", "optimized": False, "better": "", "environment": builddir + "/env.json", "from_git": builddir + "/from-git.json"}
+    write(TOP + "/order.json", json.dumps(order))
+    for where in (p + "/dist-newstyle/src", builddir + "/src"):
+        shutil.rmtree(kept, ignore_errors=True)
+        shutil.rmtree(p + "/dist-newstyle", ignore_errors=True)
+        os.makedirs(where)
+        git(where, "clone", "-q", "file://" + REPOS + "/tools", name)
+        git(where + "/" + name, "checkout", "-q", commit)
+        r = subprocess.run([FHC, "--planner", TOP + "/order.json"], cwd=p, env=env, capture_output=True, text=True)
+        now = {os.path.basename(f).split("-", 1)[1]: places.digest(open(f, "rb").read()) for f in glob.glob(kept + "/*/*.tar.gz")}
+        if r.returncode != 0 or now != whole: problems.append(f"in {where[len(p) + 1:]}: status {r.returncode}, {r.stderr.strip()[-300:]}\n    {now}\n    {whole}")
+    return problems
+
 def main():
     wanted = sys.argv[1:]
     shutil.rmtree(TOP, ignore_errors=True)
@@ -273,6 +296,11 @@ def main():
         problems = damaged(home)
         bad += bool(problems)
         for x in problems: print(f"a damaged checkout: {x}")
+    if not wanted or "an unfinished checkout" in wanted:
+        count += 1
+        problems = unfinished(home, ids["first"])
+        bad += bool(problems)
+        for x in problems: print(f"an unfinished checkout: {x}")
     os.remove(home + "/.gitconfig")
     print(f"commits: {count - bad} of {count} projects the same")
     shutil.rmtree(TOP, ignore_errors=True)
