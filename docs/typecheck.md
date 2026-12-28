@@ -80,6 +80,7 @@ time ([hi.md](hi.md) has the rules for interface files). In the type checker thi
   the synonyms in the constructors' fields. So ask with `s.tycon_roles(tc)`; `s.tycon(tc).roles` may have only what is written down.
 - **The text of a type-level string or a label gets its number when something first looks at it**: `CmpSymbol`, a key in one of the solver's maps, two equal types (also a type and itself: `Store.compare_same`), the
   name of an instance, the evidence for `KnownSymbol` in a splice. The solver's maps stand in the order of these numbers, so in a record that sorts its labels from the last to the first, `#f3` comes before `#f2`.
+  Strings from interface files got theirs when GHC opened the file, unless the module's own source has a name with the same text: `x ^. _2 + x ^. _1` puts `"_2"` first (`Store.string_key`).
   `Store.follow_texts` in `core/type_map.blood` switches this on for modules with such texts. All other texts get their numbers when GHC reads the source (`Parser.source_texts`: names, implicit
   parameters, C functions) or an interface file, and those of names and string literals in what a splice has made when it is converted. The equations of a closed family are compared with those before
   them when the declaration is checked (`isDominatedBy`), but which of them contradict an equation GHC only asks when that one first applies (`cab_incomps` is lazy; `Store.apartness_check`).

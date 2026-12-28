@@ -452,7 +452,8 @@ check "and fhc compiles that module itself" 0 "!^GHC compiles" cat "$tmp/out"
 change 's/2 \*/3 */' scaled.c; change 's/21/21 + 0/' app/Uses.hs
 check "the next splice calls the C code of then" 0 "^63$" "$fhc" run uses
 # What options want to see of splices: on standard output, or in files where cabal has GHC put them.
-"$fhc" clean; mkdir -p "$tmp/dumps/src"; cd "$tmp/dumps" || exit 1
+"$fhc" clean
+mkdir -p "$tmp/dumps/src"; cd "$tmp/dumps" || exit 1
 echo 'packages: .' >cabal.project
 printf 'cabal-version: 2.2\nname: dumps\nversion: 1\nlibrary\n  default-language: Haskell2010\n  hs-source-dirs: src\n  build-depends: base, template-haskell\n  exposed-modules: Shown Filed\n' >dumps.cabal
 cat >src/Shown.hs <<'END'
@@ -481,4 +482,29 @@ check "GHC dumps the same" 0 "" diff "$tmp/ghcs" "$tmp/own"
 check "and leaves nothing beside the sources" 0 "^Filed.hs Shown.hs $" bash -c "ls src | tr '\n' ' '"
 change 's/^three = .*/three = $(stringE "3")/' src/Shown.hs
 check "the dump is also there if the module is wrong" 1 '======> "3"$' "$fhc" build all
+# One process compiles several modules, each as if it were the only one. When the type of `t` is known, GHC goes on with `Has "_2"` and `Has "_1"` in the order in which this module has said
+# `_2` and `_1`. The module before it says them the other way round.
+"$fhc" clean; mkdir "$tmp/texts"; cd "$tmp/texts" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: texts\nversion: 1\nlibrary\n  default-language: GHC2021\n  build-depends: base\n  exposed-modules: Fields Before After\n' >texts.cabal
+cat >Fields.hs <<'END'
+{-# LANGUAGE DataKinds, FunctionalDependencies #-}
+module Fields where
+import GHC.TypeLits (Symbol)
+data Label (l :: Symbol) = Get
+class Has l x t | l t -> x where get :: Label l -> t -> x
+instance Show a => Has "_1" a (a, b) where get _ (a, _) = a
+instance Show b => Has "_2" b (a, b) where get _ (_, b) = b
+_1 :: Has "_1" x t => t -> x
+_1 = get (Get @"_1")
+_2 :: Has "_2" x t => t -> x
+_2 = get (Get @"_2")
+class Pair t a b | t -> a b, a b -> t where pair :: a -> b -> t
+instance Pair (a, b) a b where pair a b = (a, b)
+apply :: (t -> c) -> t -> c
+apply f = f
+END
+printf 'module Before where\nimport Fields\nboth :: (Show a, Show b) => (a, b) -> (a, b)\nboth t = (_1 t, _2 t)\n' >Before.hs
+printf 'module After where\nimport Before ()\nimport Fields\nswapped :: (Show a, Show b) => a -> b -> (b, a)\nswapped a b = apply (\\t -> (_2 t, _1 t)) (pair a b)\n' >After.hs
+check "what a process has compiled before doesn't show in a module" 0 "object same 3$" bash -c "'$fhc' build -v0 -j1 && python3 -I '$root/tests/packages/each.py' '$tmp/texts'"
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
