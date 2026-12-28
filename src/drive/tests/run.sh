@@ -590,6 +590,36 @@ sed -i.bak 's/build-depends: base/&, made/; s/turner:turner/&, cpphs:cpphs/' tur
 { printf '{-# LANGUAGE CPP #-}\n'; sed 's/print turned/print (turned, eight, new)/' Main.hs | awk '{ print } /^module/ { print "import Made" } /^main =/ { print "new :: Bool\n#if MIN_TOOL_VERSION_cpphs(1,20,0) && !MIN_TOOL_VERSION_cpphs(1,21,0)\nnew = True\n#else\nnew = False\n#endif" }'; } >Main.new && mv Main.new Main.hs
 check "a package with a Setup.hs that needs a library, and the version of a tool" 0 "^\(7,8,True\)$" "$fhc" run -v0 turned
 
+# A package from elsewhere can use one of the project's packages. No store can have it, so cabal builds it with the project, and so does fhc. Options for the project's own packages don't
+# concern it.
+mkdir -p "$tmp/guests/"{core,app} "$tmp/packages/guest-1.0/src"; cd "$tmp/packages" || exit 1
+printf 'cabal-version: 2.4\nname: guest\nversion: 1.0\nlibrary\n  exposed-modules: Guest\n  hs-source-dirs: src\n  build-depends: base, core\n  default-language: Haskell2010\n' >guest-1.0/guest.cabal
+printf 'executable mark\n  main-is: Mark.hs\n  build-depends: base, guest\n  default-language: Haskell2010\n' >>guest-1.0/guest.cabal
+printf '{-# LANGUAGE CPP #-}\nmodule Guest (guest) where\nimport Core\nguest :: String\nguest = "guest of " ++ core\n#ifdef EVERY\n  ++ ", every"\n#endif\n#ifdef OWN\n  ++ ", own"\n#endif\n' >guest-1.0/src/Guest.hs
+printf 'import Guest\nimport System.Environment\nmain :: IO ()\nmain = do\n  [_, from, to] <- getArgs\n  text <- readFile from\n  writeFile to (text ++ "mark = " ++ show guest ++ "\\n")\n' >guest-1.0/Mark.hs
+pack guest-1.0; cd "$tmp/guests" || exit 1
+printf 'packages: core app ../packages/guest-1.0.tar.gz\nprogram-options\n  ghc-options: -DOWN\npackage *\n  ghc-options: -DEVERY\n' >cabal.project
+printf 'cabal-version: 2.4\nname: core\nversion: 1\nlibrary\n  exposed-modules: Core\n  build-depends: base\n  default-language: Haskell2010\n' >core/core.cabal
+printf 'module Core (core) where\ncore :: String\ncore = "core"\n' >core/Core.hs
+printf 'cabal-version: 2.4\nname: app\nversion: 1\nexecutable app\n  main-is: Main.hs\n  other-modules: Marked\n  build-depends: base, guest\n  build-tool-depends: guest:mark\n  default-language: Haskell2010\n' >app/app.cabal
+printf '{-# LANGUAGE CPP #-}\nmodule Main (main) where\nimport Guest\nimport Marked\nmain :: IO ()\nmain = print (guest, mark == guest\n#ifdef OWN\n  , "own"\n#endif\n  )\n' >app/Main.hs
+printf '{-# OPTIONS_GHC -F -pgmF mark #-}\nmodule Marked (mark) where\nmark :: String\n' >app/Marked.hs
+# GHC doesn't notice that a program named by `-pgmF` has changed.
+fits=True; [ "$FHC_COMPILER" = ghc ] && fits='(True|False)'
+check "a package from elsewhere that uses the project's is built by fhc" 0 "!leaving this to cabal$(served && echo '|rror')" "$fhc" build all -v2
+check "with the options for all packages" 0 '^\("guest of core, every",True,"own"\)$' "$fhc" run -v0 app
+printf 'module Core (core) where\ncore :: String\ncore = "a new core"\n' >core/Core.hs
+check "a change in the project's package reaches it" 0 "^\(\"guest of a new core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
+check "a build after that has nothing to do" 0 '!Compiling' "$fhc" build all
+printf 'module Core (core) where\ncore :: Int\ncore = 1\n' >core/Core.hs
+check "what no longer fits is an error in its files" 1 "guest-1.0/src/Guest.hs:5:[0-9]+: error:$(code GHC-83865)" "$fhc" build all
+check "in cabal's words" 1 '^Failed to build guest-1.0' "$fhc" build all
+printf 'module Core (core) where\ncore :: String\ncore = "core"\n' >core/Core.hs
+sed -i.bak 's/guest of/new guest of/' "$tmp/packages/guest-1.0/src/Guest.hs"; (cd "$tmp/packages" && pack guest-1.0)
+check "a new archive is unpacked" 0 "^\(\"new guest of core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
+rm -rf dist-newstyle/fhc/cabal/src
+check "and so is one whose files are gone" 0 "^\(\"new guest of core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
+
 # cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
 mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
 printf 'packages: .\n' >cabal.project

@@ -107,6 +107,10 @@ links to fhc's, and test logs and `cache/plan.json` are there, too. When a link 
 so that the real cabal links it again. Packages from git are unpacked in `dist-newstyle/src/NAME-VERSION`, never under the name of cabal's checkout: cabal runs `git reset --hard`
 there, and without a repository in that folder git takes the project's own.
 
+**A package from elsewhere that uses one of the project's packages is built with the project** (`src/packages/guests.blood`), such as `wai-logger` in the project of `wai`. It changes
+with the project, so no store can have it, and cabal does the same. The planning process unpacks its archive in `dist-newstyle/fhc/cabal/src/NAME-VERSION`. From then on it is like one
+of the project's own packages, but options for those don't concern it, and `all` doesn't name it.
+
 **GHCi gets these files as they are.** `cabal repl` (`src/drive/repl.blood`) brings the component and all below it up to date, then starts `ghc --interactive` with the
 component's modules as targets. GHCi takes a module's files only if it has the same options that the compiler had, and if the object file isn't older than the interface. fhc
 leaves an object file alone that comes out the same again, so it sets the interface's time back (`trust`). Errors are left to GHCi, which compiles again what failed.
