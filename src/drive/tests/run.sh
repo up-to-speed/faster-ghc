@@ -573,22 +573,22 @@ printf 'packages: ., ../packages/turner-1.0.tar.gz\n' >cabal.project
 printf 'cabal-version: 2.4\nname: turned\nversion: 1\nexecutable turned\n  main-is: Main.hs\n  build-depends: base\n  build-tool-depends: turner:turner\n  default-language: Haskell2010\n' >turned.cabal
 printf '{-# OPTIONS_GHC -F -pgmF turner #-}\nmodule Main where\nmain :: IO ()\nmain = print turned\nturned :: Int\n' >Main.hs
 check "a package with nothing but a program for the build is built, too" 0 "^7$" "$fhc" run -v0 turned
-# A module can ask for the versions of the tools that cabal knows and its component names. And a package can have a `Setup.hs` of its own that needs more than GHC's packages.
-# What its tests need is of no interest.
+# A module can ask for the versions of the tools that cabal knows and its component names. And a package can have a `Setup.hs` of its own that needs more than GHC's packages:
+# here one from cabal's store and one from fhc's. What the package's tests need is of no interest.
 mkdir -p "$tmp/packages/cpphs-1.20.3" "$tmp/packages/bench-1.0" "$tmp/packages/made-1.0"; cd "$tmp/packages" || exit 1
 printf 'cabal-version: 2.4\nname: cpphs\nversion: 1.20.3\nexecutable cpphs\n  main-is: Main.hs\n  build-depends: base\n  default-language: Haskell2010\n' >cpphs-1.20.3/cpphs.cabal
 printf 'main :: IO ()\nmain = putStrLn "cpphs 1.20.3"\n' >cpphs-1.20.3/Main.hs
 printf 'cabal-version: 2.4\nname: bench\nversion: 1.0\nlibrary\n  exposed-modules: Bench\n  build-depends: base\n  default-language: Haskell2010\n' >bench-1.0/bench.cabal
 printf 'module Bench (word) where\nword :: String\nword = "eight"\n' >bench-1.0/Bench.hs
-printf 'cabal-version: 2.4\nname: made\nversion: 1.0\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal, bench\nlibrary\n  exposed-modules: Made\n  build-depends: base\n  default-language: Haskell2010\n' >made-1.0/made.cabal
+printf 'cabal-version: 2.4\nname: made\nversion: 1.0\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal, bench, strand\nlibrary\n  exposed-modules: Made\n  build-depends: base\n  default-language: Haskell2010\n' >made-1.0/made.cabal
 printf 'test-suite unit\n  type: exitcode-stdio-1.0\n  main-is: Unit.hs\n  build-depends: base, nobody-needs-this\n  default-language: Haskell2010\n' >>made-1.0/made.cabal
-printf 'import Bench\nimport Distribution.Simple\nmain :: IO ()\nmain = writeFile "Made.hs" ("module Made where\\n" ++ word ++ " :: Int\\n" ++ word ++ " = 8\\n") >> defaultMain\n' >made-1.0/Setup.hs
+printf 'import Bench\nimport Distribution.Simple\nimport Strand\nmain :: IO ()\nmain = writeFile "Made.hs" ("module Made where\\n" ++ word ++ " :: Int\\n" ++ word ++ " = " ++ show (none + 8) ++ "\\n") >> defaultMain\n' >made-1.0/Setup.hs
 printf 'module Made where\n' >made-1.0/Made.hs
 pack cpphs-1.20.3 bench-1.0 made-1.0; cd "$tmp/turned" || exit 1
-printf 'packages: ., ../packages/turner-1.0.tar.gz, ../packages/cpphs-1.20.3.tar.gz, ../packages/bench-1.0.tar.gz, ../packages/made-1.0.tar.gz\n' >cabal.project
+printf 'packages: ., ../packages/turner-1.0.tar.gz, ../packages/cpphs-1.20.3.tar.gz, ../packages/bench-1.0.tar.gz, ../packages/made-1.0.tar.gz, ../packages/strand-1.0.tar.gz\n' >cabal.project
 sed -i.bak 's/build-depends: base/&, made/; s/turner:turner/&, cpphs:cpphs/' turned.cabal
 { printf '{-# LANGUAGE CPP #-}\n'; sed 's/print turned/print (turned, eight, new)/' Main.hs | awk '{ print } /^module/ { print "import Made" } /^main =/ { print "new :: Bool\n#if MIN_TOOL_VERSION_cpphs(1,20,0) && !MIN_TOOL_VERSION_cpphs(1,21,0)\nnew = True\n#else\nnew = False\n#endif" }'; } >Main.new && mv Main.new Main.hs
-check "a package with a Setup.hs that needs a library, and the version of a tool" 0 "^\(7,8,True\)$" "$fhc" run -v0 turned
+check "a package with a Setup.hs that needs libraries, and the version of a tool" 0 "^\(7,8,True\)$" "$fhc" run -v0 turned
 
 # A package from elsewhere can use one of the project's packages. No store can have it, so cabal builds it with the project, and so does fhc. Options for the project's own packages don't
 # concern it.
