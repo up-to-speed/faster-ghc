@@ -40,7 +40,7 @@ priv fn may_compile(words: Vec<str>) -> bool needs { std.sys.Fs } {
 /// Whether a word of the command line stands for a module of Haskell: `isHaskellishTarget`
 priv fn means_haskell(word: str) -> bool { source_kind(word) is .Haskell | .Boot || is_module_name(word) || fhc.cabal.extension(word) == "" }
 
-/// Does a command of GHC. What isn't ported, and every command that has an error in it, is done by the real GHC, in the place of this process.
+/// Does a command of GHC. What isn't ported is done by the real GHC, in the place of this process.
 pub fn run(words: Vec<str>) -> u8 needs { Machine } {
     let start = std.perf.now_ns()
     let ghc = Original.find()
@@ -75,43 +75,60 @@ priv fn note(words: Vec<str>, why: str, start: u64) needs { Machine } {
 priv fn work(words: Vec<str>, original: Option<Original>) -> u8 needs { Machine } fails { NotOurs } {
     let .Some(ghc) = original else { fail NotOurs { why: "it isn't there" } }
     let c = CommandWords.read(words)?
+    if !c.wrong_modes.is_empty() { return refuse(usage_error(std.text.join(c.wrong_modes, "\n"))) }
     if is_among(c.mode, QUESTIONS[..]) || c.mode.starts_with("-print-") {
-        std.sys.Stdio.write_out(ghc.answer(words)?) catch { _ => return 1 }
+        let answer = ghc.answer(words)?
+        std.sys.Stdio.write_out(answer) catch { _ => return 1 }
         return 0
     }
     let f = Flags.read(c)?
+    if !c.wrong_values.is_empty() { return refuse(usage_error(std.text.join(c.wrong_values, "\n"))) }
     let library_dir = ghc.library_dir(words)?
     let s = Settings.read(library_dir)?
     f.target = s.code_target()?
     f.read_environment()?
-    if c.mode == "-abi-hash" { return print_abi_hash(c.inputs, f, UnitState.read(f, library_dir)?)? }
-    let sources: Vec<str> = []
-    for word in c.inputs {
-        let path = normalise(word)
-        if c.mode != "c" && means_haskell(path) {
-            sources.push(path)
-            continue
-        }
-        if !fhc.cabal.is_file(path) { fail NotOurs { why: "$path isn't there" } }
-        match source_kind(path) {
-            .Object => f.link_inputs.insert(given_objects(f), path.clone()) catch { _ => {} }
-            .Other => fail NotOurs { why: "$path" }
-            _ => sources.push(path.clone())
+    // A lane belongs to a command that has done this.
+    if std.sys.Env.var(LANE) is .None {
+        f.look_at_options() catch {
+            Stopped { said } => return f.stop_with(said)
+            NotOurs { why } => fail NotOurs { why }
         }
     }
-    f.check_outputs(sources)?
+    // `-optimise` is an option for GHC's interpreter to GHC, but the unknown one beside it comes first.
+    if f.not_ours != "" && c.unknown().is_empty() { fail NotOurs { why: f.not_ours.clone() } }
     let units = UnitState.read(f, library_dir)?
+    if units.wrong != "" { return f.stop_with(units.wrong) }
+    let (files, objects) = c.files()
+    let wrong = f.wrong_files(c.unknown(), files, objects)?
+    if wrong != "" { return f.stop_with(wrong) }
+    if c.mode == "-abi-hash" { return print_abi_hash(c.inputs, f, units)? }
+    let sources: Vec<str> = []
+    // The linker says it if one of them isn't there. Without a linker nobody asks for them.
+    if f.links() { for path in objects { f.link_inputs.insert(given_objects(f), path.clone()) catch { _ => {} } } }
+    for path in files {
+        if c.mode != "c" && means_haskell(path) || c.mode == "c" && !fhc.cabal.is_file(path) {
+            sources.push(path.clone())
+            continue
+        }
+        if source_kind(path) is .Other | .Object { fail NotOurs { why: "$path" } }
+        sources.push(f.there(path)?)
+    }
+    f.check_outputs(sources)?
     let haskell = [p.clone() for p in sources if means_haskell(p)]
     match c.mode {
         "c" => {
             if given_objects(f) > 0 || sources.is_empty() { fail NotOurs { why: "-c without sources" } }
-            // Modules in one command see what the ones before them have loaded.
-            if haskell.len() > 1 { fail NotOurs { why: "several modules" } }
+            // GHC compiles all before the first that isn't there. Modules in one command see what the ones before them have loaded.
+            let there: u64 = 0
+            while there < sources.len() && fhc.cabal.is_file(sources[there]) { there += 1 }
+            if [ p.clone() for p in sources[..there] if means_haskell(p) ].len() > 1 { fail NotOurs { why: "several modules" } }
             for p in sources {
+                if !fhc.cabal.is_file(p) { return f.stop_with(command_line_error("does not exist: $p")) }
                 if haskell.contains(p) {
                     if compile_module(p, f, s, units)? is .None { return 1 }
                     // That is told now.
                     f.loaded_environment = ""
+                    f.about_options = ""
                     f.said = ""
                     continue
                 }
@@ -163,7 +180,13 @@ priv fn work(words: Vec<str>, original: Option<Original>) -> u8 needs { Machine 
     }
 }
 
-/// What GHC does with a command that it refuses
+/// What GHC does with a command that it doesn't understand
+priv fn refuse(said: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(said) catch { _ => () }
+    1
+}
+
+/// What GHC does with a command that it refuses later
 priv fn Flags.stop_with(f: Flags, said: str) -> u8 needs { std.sys.Stdio } {
     f.tell_environment()
     std.sys.Stdio.write_err_bytes(said) catch { _ => () }
@@ -177,11 +200,45 @@ priv fn given_objects(f: Flags) -> u64 {
     n
 }
 
-/// `checkOptions`: what GHC refuses
+/// `parseTargetFiles`: the files and modules to compile, and those that only the linker gets
+priv fn CommandWords.files(c: CommandWords) -> (Vec<str>, Vec<str>) {
+    let all = [ normalise(w) for w in c.inputs if !w.starts_with("-") ]
+    ([ p.clone() for p in all if !is_for_linker(p) ], [ p.clone() for p in all if is_for_linker(p) ])
+}
+
+/// `looks_like_an_input` says no.
+priv fn is_for_linker(path: str) -> bool { source_kind(path) is .Object && !is_module_name(path) && fhc.cabal.extension(path) != "" }
+
+/// Whether the command may end with the linker
+priv fn Flags.links(f: Flags) -> bool { f.mode is "" | "-make" && f.link != .Nothing }
+
+priv fn Flags.there(f: Flags, path: str) -> str needs { std.sys.Fs } fails { NotOurs } { if fhc.cabal.is_file(path) { path.clone() } else { fail NotOurs { why: "$path isn't there" } } }
+
+/// `checkOptions`: why GHC refuses the words of a command that aren't options: `unknown` look like some.
+priv fn Flags.wrong_files(mut f: Flags, unknown: Vec<str>, files: Vec<str>, objects: Vec<str>) -> str needs { std.sys.Fs } fails { NotOurs } {
+    if !unknown.is_empty() { return about_unknown(unknown) }
+    let makes = f.mode is "" | "-make"
+    for (path, option) in [(f.iface_out.clone(), "-ohi"), (f.dyn_iface_out.clone(), "-dynohi")] {
+        if path is .Some(_) && (makes || files.len() > 1) { return usage_error("$option can only be used when compiling a single source file") }
+    }
+    if files.len() > 1 && f.out is .Some(_) && !makes && f.mode != "c" { return usage_error("can't apply -o to multiple source files") }
+    if !f.links() && !objects.is_empty() { f.about_options.push("Warning: the following files would be used as linker inputs, but linking is not being done: ${std.text.join(objects, " ")}\n") }
+    if files.is_empty() && (objects.is_empty() || !f.links()) && f.mode != "-abi-hash" { return usage_error("no input files") }
+    // `verifyOutputFiles`
+    for (path, option) in [(f.out.clone(), "-o"), (f.iface_out.clone(), "-ohi")] {
+        if path is .Some(p) && !fhc.cabal.is_dir(fhc.cabal.dir_of(p)) {
+            let shown: Vec<u8> = []
+            fhc.haskell.push_show_string(mut shown, std.bytes.of_str(p))
+            return command_line_error("error: directory portion of ${std.text.from_utf8_lossy(shown)} does not exist (used with \"$option\" option.)")
+        }
+    }
+    ""
+}
+
+/// What isn't done here
 priv fn Flags.check_outputs(f: Flags, sources: Vec<str>) needs { std.sys.Fs } fails { NotOurs } {
     if f.mode == "c" && sources.len() > 1 && !(f.out is .None && f.iface_out is .None) { fail NotOurs { why: "one output for several sources" } }
-    if f.mode != "c" && !(f.iface_out is .None) { fail NotOurs { why: "-ohi without -c" } }
-    for path in [f.out.clone(), f.iface_out.clone(), f.dyn_out.clone(), f.dyn_iface_out.clone()] {
+    for path in [f.dyn_out.clone(), f.dyn_iface_out.clone()] {
         if path is .Some(p) && !fhc.cabal.is_dir(fhc.cabal.dir_of(p)) { fail NotOurs { why: "the directory of $p isn't there" } }
     }
     return ()
