@@ -12,9 +12,9 @@ one() {
     for options in "" "-package base" "-hide-all-packages -package base" "-package base -fno-version-macros" "-dynamic-too" "-dynamic-too -package base"; do
         n=$((n + 1)); mkdir $n.ghc $n.ours
         # shellcheck disable=SC2086
-        "$ghc" -c -O0 $options -optc-Wmissing-prototypes $f -o $n.ghc/A.o -ohi $n.ghc/A.hi 2>&1 | sed 's/ghc[0-9]*_0/ghcN_0/' > $n.ghc/words
+        "$ghc" -c -O0 $options -optc-Wmissing-prototypes $f -o $n.ghc/A.o -ohi $n.ghc/A.hi 2>&1 | sed 's|ghc[0-9]*_[0-9]*/|ghcN_0/|' > $n.ghc/words
         # shellcheck disable=SC2086
-        FHC_GHC=$ghc FHC_GHC_ONLY=1 "$ours" -c -O0 $options -optc-Wmissing-prototypes $f -o $n.ours/A.o -ohi $n.ours/A.hi 2>&1 | sed 's/ghc[0-9]*_0/ghcN_0/' > $n.ours/words
+        FHC_GHC=$ghc FHC_GHC_ONLY=1 "$ours" -c -O0 $options -optc-Wmissing-prototypes $f -o $n.ours/A.o -ohi $n.ours/A.hi 2>&1 | sed 's|ghc[0-9]*_[0-9]*/|ghcN_0/|' > $n.ours/words
         if grep -q 'ghc_[0-9]*\.c' $n.ghc/words && diff -r $n.ghc $n.ours > diff; then echo same; else echo "different: $f $1 $options"; head -6 diff; fi
     done > ../$1.said
 }

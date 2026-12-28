@@ -6,14 +6,14 @@ GHC 9.8.4. The program writes the tables below: what it has found so far.
 <!-- the platforms, written by tests/packages/snapshot.py report --write -->
 | | macOS on arm64 |
 |---|---|
-| packages tried | 1,276 |
-| built with fhc | 1,198 |
+| packages tried | 2,260 |
+| built with fhc | 2,126 |
 | that only cabal with GHC builds | 0 |
 | modules compared with `ghc -c` | 1,771 |
 | both files the same, byte for byte | 1,771 |
 | the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
-| test suites run | 71 |
+| test suites run | 84 |
 | that did something else than when GHC builds them | 0 |
 | plans compared with cabal's | 620 |
 | other plans than cabal's | 0 |
@@ -35,23 +35,23 @@ The packages that the most others need come first. A package that cabal and GHC 
 ## The Mac in detail
 
 <!-- written by tests/packages/snapshot.py report --write -->
-fhc has tried 1,276 of the 3,184 packages in lts-23.28, those first that the most others need.
+fhc has tried 2,260 of the 3,184 packages in lts-23.28, those first that the most others need. For 63 of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.
 
 | Packages | |
 |---|---|
-| built with fhc | 1,198 |
-| .. where GHC compiled nothing | 1,165 |
-| .. which fhc left to cabal | 16 |
-| .. with these components | 1,194 libraries, 14 sublibraries, 71 programs, 797 test suites, 167 benchmarks |
+| built with fhc | 2,126 |
+| .. where GHC compiled nothing | 2,057 |
+| .. which fhc left to cabal | 29 |
+| .. with these components | 2,096 libraries, 35 sublibraries, 238 programs, 1,319 test suites, 259 benchmarks |
 | built by cabal with GHC, but not by fhc | 0 |
-| that nobody can build here | 78 |
-| time for all components of one: half of them take less than | 0.4 s |
-| 19 of 20 take less than | 5.3 s |
+| that nobody can build here | 134 |
+| time for all components of one: half of them take less than | 0.3 s |
+| 19 of 20 take less than | 4.8 s |
 
 | Modules of these packages | |
 |---|---|
-| all, with tests and benchmarks | 17,993 |
-| compiled by GHC | 61 |
+| all, with tests and benchmarks | 28,892 |
+| compiled by GHC | 144 |
 | compared with `ghc -c` | 1,771 |
 | both files the same, byte for byte | 1,771 |
 | the same but for numbers in names that nobody sees | 0 |
@@ -59,9 +59,9 @@ fhc has tried 1,276 of the 3,184 packages in lts-23.28, those first that the mos
 
 | Test suites of these packages | |
 |---|---|
-| run | 71 |
-| passed | 62 |
-| failed or took too long, as they do when GHC builds them | 9 |
+| run | 84 |
+| passed | 71 |
+| failed or took too long, as they do when GHC builds them | 13 |
 | did something else than when GHC builds them | 0 |
 
 | Plans | |
@@ -73,39 +73,59 @@ fhc has tried 1,276 of the 3,184 packages in lts-23.28, those first that the mos
 
 | Reason | Modules | Packages | For example |
 |---|---|---|---|
-| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 16 | 1 | clash-prelude-1.8.2 |
-| it asks for -fplugin GHC.TypeLits.Normalise | 15 | 4 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 34 | 4 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.Normalise | 17 | 5 | clash-prelude-1.8.2 |
+| type checker: a splice that uses addCorePlugin | 15 | 3 | generic-optics-2.2.1.0 |
+| it asks for -fplugin Test.Inspection.Plugin | 10 | 4 | generic-lens-2.2.2.0 |
 | it asks for -fplugin GHC.TypeLits.Extra.Solver | 9 | 1 | clash-prelude-1.8.2 |
-| it asks for -ddump-simpl | 6 | 2 | clash-prelude-1.8.2 |
+| it asks for -ddump-simpl | 7 | 3 | clash-prelude-1.8.2 |
+| type checker: a splice that uses a question that fhc can't answer | 7 | 1 | aeson-typescript-0.6.4.0 |
+| type checker: a splice that uses addTopDecls | 7 | 2 | apecs-physics-0.4.6 |
+| fhc sees an error: .. error: Could not find module | 6 | 1 | distributed-process-tests-0.5.2 |
 | it asks for -fplugin Test.Tasty.Inspection.Plugin | 6 | 4 | infinite-list-0.1.2 |
-| it asks for -fplugin Test.Inspection.Plugin | 2 | 2 | generic-lens-2.2.2.0 |
+| it asks for -fplugin GHC.TypeLits.Presburger | 4 | 2 | ghc-typelits-presburger-0.7.4.2 |
+| fhc sees an error: .. error: .. file not found | 3 | 2 | cryptonite-openssl-0.7 |
+| it is compiled with -fplugin Debug.Breakpoint | 3 | 1 | breakpoint-0.1.5.0 |
+| it asks for -F | 2 | 2 | generic-arbitrary-1.0.1.2 |
+| it asks for -fplugin Data.Type.Natural.Presburger.MinMaxSolver | 2 | 1 | type-natural-1.3.0.2 |
 | type checker: a splice that uses reifyAnnotations | 2 | 1 | clash-prelude-1.8.2 |
 | dependent-sum-0.7.2.0-inplace is compiled with -trust base | 1 | 1 | dependent-sum-0.7.2.0 |
-| it asks for -F | 1 | 1 | generic-arbitrary-1.0.1.2 |
+| fast-builder-0.1.5.0-inplace-aeson is compiled with -g | 1 | 1 | fast-builder-0.1.5.0 |
+| fhc sees an error: .. error: 'sysexits.h' file not found | 1 | 1 | exit-codes-1.0.0 |
+| fhc sees an error: .. error: TcRnUnsolved: (GHC.Prim.~# GHC.Types.Type - (f_aHL $ (GHC.Types.List a_aHQ)) -) (known_tycon: the interface isn't there) | 1 | 1 | generic-data-functions-0.6.0 |
 | it asks for -ddump-rule-rewrites | 1 | 1 | concise-0.1.0.1 |
-| it asks for -fplugin GHC.TypeLits.Presburger | 1 | 1 | ghc-typelits-presburger-0.7.4.2 |
+| it asks for -fhpc | 1 | 1 | inspection-testing-0.5.0.3 |
+| it asks for -fplugin Effectful.Plugin | 1 | 1 | effectful-plugin-1.1.0.4 |
+| it asks for -fplugin Plugin.TypeCheck.Nat.Simple | 1 | 1 | typecheck-plugin-nat-simple-0.1.0.9 |
 | it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
-| type checker: a splice that uses addTopDecls | 1 | 1 | inline-c-0.9.1.10 |
+| type checker: in a splice: no type Clash.Netlist.Types.HasIdentifierSet (no type Clash.Netlist.Types.HasIdentifierSet) | 1 | 1 | clash-lib-1.8.2 |
+| type checker: known_tycon: the interface isn't there | 1 | 1 | composition-1.0.2.2 |
+| type checker: no type Clash.Core.Term.Term | 1 | 1 | clash-lib-1.8.2 |
 
 ### What fhc left to cabal
 
 | Reason | Packages |  | For example |
 |---|---|---|---|
-| has build-type Custom | 9 | 9 | entropy-0.4.1.11 |
+| has build-type Custom | 20 | 20 | Agda-2.7.0.1 |
 | has build-type Configure | 5 | 5 | curl-1.3.8 |
 | src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | 1 | bz2-1.0.1.2 |
+| src/Codec/Compression/Heatshrink/Internal.chs needs a preprocessor fhc doesn't run | 1 | 1 | heatshrink-0.1.0.0 |
+| src/Exomizer/Extern/Args.chs needs a preprocessor fhc doesn't run | 1 | 1 | exomizer-1.0.0 |
 | the project asks for -fhpc | 1 | 1 | xml-picklers-0.3.6 |
 
 ### What nobody can build here
 
 | Reason | Packages |  | For example |
 |---|---|---|---|
-| a library for `pkg-config` is missing | 47 | 47 | alsa-seq-0.6.0.9 |
-| no plan fits this Mac | 17 | 17 | authenticate-1.3.5.2 |
-| a C library is missing | 6 | 6 | X11-1.10.3 |
-| a C header is missing | 4 | 4 | bzlib-conduit-0.3.0.4 |
+| a library for `pkg-config` is missing | 83 | 83 | Chart-cairo-1.9.4.1 |
+| a C library is missing | 23 | 23 | ALUT-2.4.0.3 |
+| a C header is missing | 12 | 12 | bnb-staking-csvs-0.2.2.0 |
+| a package that it needs can't be built here | 7 | 7 | Clipboard-2.3.2.2 |
+| no plan fits this Mac | 3 | 3 | haskoin-store-data-1.4.0 |
 | a program is missing, such as `mysql_config` | 2 | 2 | mysql-0.2.1 |
-| a package that it needs can't be built here | 1 | 1 | zip-2.1.0 |
+| Error: setup: ******************************************************************************** The configuration process failed to locate your CUDA installation | 1 | 1 | cuda-0.11.0.1 |
+| In file included from freetype2/src/gzip/ftgzip.c:73:0: error: In file included from freetype2/src/gzip/zlib.h:34:0: error: .. | 1 | 1 | freetype2-0.2.0 |
+| cbits/cycles.c:55:2: error: error: Unsupported OS/architecture/compiler! 55 \| #error Unsupported OS/architecture/compiler! \| ^ \| 55 \| #error Unsupported OS/arch | 1 | 1 | gauge-0.2.5 |
 | it isn't for macOS | 1 | 1 | lzma-clib-5.2.2 |
 <!-- end -->
 

@@ -11,7 +11,8 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
                         With `--with -ddump-splices --with -ddump-to-file` and --compare the files with dumps are compared, too
     --minutes M         begins nothing new after M minutes (default: 1)
     --first N           only the first N packages of the order
-    --again [STATE..]   those that another fhc has left in one of these states, such as `failed`; without a state all that it has built
+    --again [STATE..]   those that another fhc has left in one of these states, such as `failed`; without a state all that it has built. With --compare, `uncompared` are
+                        those whose modules haven't been compared, also if this fhc has built them
     -j N                processes at once for each package (default: 2)
     --limit S           seconds that one command may take (default: 900)
     --suite S           seconds that a test suite may take (default: 60)
@@ -365,6 +366,10 @@ class Turn:
         return result
 
 
+# What the solver says about a version that it can't take because of what another package asks for, whichever of the two it has chosen first
+CONFLICT = re.compile(r'(?:rejecting: |conflict: )([A-Za-z][\w-]*?)(?:-|; |==)(\d[\d., ]*?)(?:/installed\S*?)?(?: \(conflict: |, )([A-Za-z][\w-]*) => ([A-Za-z][\w-]*)')
+
+
 class Package:
     """Works on one package, inside of its sandbox, and notes in `result` what comes of it."""
     def __init__(self, snapshot, name, options):
@@ -373,6 +378,7 @@ class Package:
         self.id = f'{name}-{self.about["version"]}'
         self.folder = os.path.join(WORK, self.id)
         self.linking = threading.Lock()
+        self.first, self.loose = [], set()
         self.result = {'package': self.id, 'fhc': program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'state': ''}
 
     def work(self):
@@ -394,7 +400,9 @@ class Package:
     def project(self, tests, benchmarks):
         """The project is the package alone. All that it needs comes from the snapshot, and nothing is optimized."""
         more = f'package {self.name}\n    ghc-options: {" ".join(self.options.more)}\n' if self.options.more else ''
-        write(self.folder + '/cabal.project', f'packages: {self.id}\nindex-state: {self.snapshot.time}\noptimization: False\ntests: {tests}\nbenchmarks: {benchmarks}\n'
+        if self.loose: more += ''.join(f'{field}: {", ".join(f"{user}:{used}" for user, used in sorted(self.loose))}\n' for field in ('allow-newer', 'allow-older'))
+        archives = [f'home/.cache/cabal/packages/hackage.haskell.org/{n}/{v}/{n}-{v}.tar.gz' for n in self.first if n != self.name for v in [self.snapshot.packages[n]['version']]]
+        write(self.folder + '/cabal.project', f'packages: {" ".join([self.id, *archives])}\nindex-state: {self.snapshot.time}\noptimization: False\ntests: {tests}\nbenchmarks: {benchmarks}\n'
               f'package *\n    optimization: False\n{more}{self.snapshot.pins()}')
 
     def command(self, name, words, seconds=None, **more):
@@ -411,7 +419,39 @@ class Package:
                 try: os.kill(pid, signal.SIGKILL)
                 except OSError: pass
 
+    def undo_changes(self):
+        """Finds the packages whose version bounds leave the library without a plan although Stackage has built these versions together: on Hackage, those who maintain a package can change its
+        bounds later. Takes their descriptions as they were first published, and if that isn't enough ignores the bounds. True if there is a plan then."""
+        about = self.snapshot.packages
+        for _ in range(12):
+            self.project(False, False)
+            got = self.command('changes', [FHC, 'build', 'all', '--dry-run'], seconds=60)
+            if not got.code: return bool(self.first)
+            found = {(user, used) for name, versions, user, used in CONFLICT.findall(got.text)
+                     if name == used and user in about and (used in self.snapshot.installed or used in about and about[used]['version'] in re.split('[, ]+', versions))} - self.loose
+            if not found:
+                # What is left is the real reason.
+                if self.first: self.result['why'] = message(got.text)
+                break
+            for user, used in sorted(found):
+                if user in self.first: self.loose.add((user, used)); continue
+                self.first.append(user)
+                if user == self.name:
+                    shutil.rmtree(f'{self.folder}/{self.id}')
+                    self.command('unpack-first', [FHC, 'get', self.id, '--pristine'])
+        self.first, self.loose = [], set()
+        return False
+
     def build(self):
+        """Builds all components. If there is no plan even for the library, it undoes changes to version bounds and tries again."""
+        done = self.build_most()
+        if self.result['state'] == 'no plan' and self.undo_changes():
+            for key in ('why', 'original', 'without'): self.result.pop(key, None)
+            self.result.update({'state': '', 'first': self.first, 'loose': [f'{user}:{used}' for user, used in sorted(self.loose)]})
+            done = self.build_most()
+        return done
+
+    def build_most(self):
         """Builds all components. Without the benchmarks if there is no plan with them, or if cabal and GHC can't build them either, and then without the tests. True if that went well."""
         r = self.result
         for tests, benchmarks in ((True, True), (True, False), (False, False)):
@@ -466,7 +506,7 @@ class Package:
         """Compiles every module that fhc compiled itself with `ghc -c`, with the interfaces that fhc wrote for the others: so one difference doesn't bring others."""
         exact = self.folder + '/dist-newstyle/fhc/exact'
         order = read_json(exact + '/order.json', None)
-        if not order: return
+        if not order: self.result['compared'] = {'modules': 0, 'same': 0, 'others': {}, 'seconds': 0}; return
         units, out, began = order['units'], self.folder + '/compared', time.time()
         given = {k.split(' ', 1)[0] + ' ' + k.split(' ', 1)[1] for k in self.result['by_ghc']}
         each.GHC = tool('ghc')
@@ -545,9 +585,12 @@ def told(text):
 
 
 def message(text):
-    """The first lines of what went wrong, without what a build says all the time."""
+    """The first lines of what went wrong, without what a build says all the time. A line that begins with 200 other characters is a program's command line."""
     lines = [l.rstrip() for l in text.splitlines() if not re.match(r'\[time\]|Running: |\[ *\d+ of \d+\]|Compiling |Linking |ld: warning|In order|Build profile| - |Configuring|Preprocessing|Building|Installing', l)]
-    at = next((i for i, l in enumerate(lines) if re.search(r'\berror\b|\bError\b|Could not|cannot|can\'t|fatal|Missing|not found', l)), max(len(lines) - 8, 0))
+    starts = [l[:200] for l in lines]
+    # First what calls itself an error, then what only sounds like one.
+    at = next((i for words in (r'\b[eE]rror:(?! \[Cabal-7125\])|\bfatal\b', r'\berror\b|\bError\b|Could not|cannot|can\'t|Missing|not found') for i, l in enumerate(starts) if re.search(words, l)),
+        max(len(lines) - 8, 0))
     return '\n'.join(l[:300] for l in lines[at:at + 14])
 
 
@@ -609,6 +652,7 @@ def states(r):
     if any(m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
     if r.get('plan', {}).get('same') is False: found.append('plan')
     if (r.get('original') or {'code': 1})['code'] == 0: found.append('ours')
+    if r.get('state') == 'built' and r.get('modules') and 'compared' not in r and 'by cabal' not in r: found.insert(0, 'uncompared')
     return found
 
 
@@ -685,8 +729,10 @@ def tables(s, all_):
     kinds = {}
     for r in built:
         for c in r['components']: kinds[c.split(':')[0] if c != 'lib' else 'library'] = kinds.get(c.split(':')[0] if c != 'lib' else 'library', 0) + 1
+    first = sum(1 for r in rs if r.get('first'))
     words = {'library': 'libraries', 'lib': 'sublibraries', 'flib': 'foreign libraries', 'exe': 'programs', 'test': 'test suites', 'bench': 'benchmarks', 'setup': ''}
-    out = [f'fhc has tried {len(rs):,} of the {len(s.packages):,} packages in {s.name}, those first that the most others need.', '', '| Packages | |', '|---|---|',
+    out = [f'fhc has tried {len(rs):,} of the {len(s.packages):,} packages in {s.name}, those first that the most others need.'
+           + (f' For {first:,} of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.' if first else ''), '', '| Packages | |', '|---|---|',
            f'| built with fhc | {len(built):,} |',
            f'| .. where GHC compiled nothing | {count(lambda r: not r["by_ghc"] and "all by GHC" not in r and "by cabal" not in r, built)} |',
            f'| .. which fhc left to cabal | {count(lambda r: "by cabal" in r, built)} |',
@@ -737,6 +783,7 @@ def obstacle(why):
     for pattern, words in ((r'pkg-config package|The pkg-config', 'a library for `pkg-config` is missing'), (r'Missing \(or bad\) (?:header file|C librar)|Missing dependency on a foreign library|library not found for', 'a C library is missing'),
                            (r'configure: error: .*(?:not found|cannot be built)', 'a C library is missing'), (r"file not found|\.h' file", 'a C header is missing'),
                            (r"The program '\S+' is required but it could not be found", 'a program is missing, such as `mysql_config`'),
+                           (r'could not execute: \S+', "its description doesn't name a program that it runs, such as `hspec-discover`"),
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),
                            (r"it can't be built", "a package that it needs can't be built here")):
         if re.search(pattern, why): return words
@@ -783,7 +830,9 @@ def run_packages(words):
     for name in names or s.order[:o.first or None]:
         if time.time() - began > o.minutes * 60: break
         before = read_json(os.path.join(folder, name + '.json'), None)
-        if before and not names and (o.again is None or o.again and not set(o.again) & set(states(before)) or before.get('fhc') == this): continue
+        if before and not names:
+            in_these = o.again is not None and (not o.again or set(o.again) & set(states(before)))
+            if not in_these or before.get('fhc') == this and not (o.compare and 'uncompared' in o.again and 'uncompared' in states(before)): continue
         turn = Turn(s, name)
         if not turn.claim(): continue
         r = turn.take(how, o.keep)
@@ -797,7 +846,7 @@ def work(words):
     Package(Snapshot(), names[0], o).work()
 
 
-STATES = ('built', 'failed', 'stopped', 'lost', 'no plan', 'ghc', 'cabal', 'test', 'wrong', 'different', 'plan', 'ours')
+STATES = ('uncompared', 'built', 'failed', 'stopped', 'lost', 'no plan', 'ghc', 'cabal', 'test', 'wrong', 'different', 'plan', 'ours')
 
 
 def show(words):
