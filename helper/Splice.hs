@@ -1231,8 +1231,10 @@ waitForAll c o answer none = do
       i <- input (modules c) id b
       when (exact c) (runGet eight i >>= writeIORef (uniques c))
       status <- runGet word8 i
+      -- An error after which GHC goes on with an answer, such as that a name is ambiguous
+      when (status == 2) (runGet str i >>= noteHere c unanswered)
       n <- readIORef (offset i)
-      x <- if status == 0 then runGet answer i else runGet str i >>= none
+      x <- if status /= 1 then runGet answer i else runGet str i >>= none
       pure (x, B.drop n b)
 
 -- | Put a question from a splice to fhc. Splices ask the same over and over, such as what a type is that
@@ -1253,13 +1255,16 @@ asking what question answer = conn $ \c -> do
       writeIORef (uniques c) (before + count)
       input (modules c) (\u -> if u - first < count then u - first + before else u) b >>= runGet answer
     _ -> do
+      said <- length <$> readIORef (notes c)
       (x, b) <- answered c o answer
       after <- readIORef (uniques c)
+      saidNow <- length <$> readIORef (notes c)
       let told' = case known' of
             _ | before == after -> Same (unsafeCoerce x)
             Nothing -> Once
             _ -> Again before (after - before) b
-      x <$ modifyIORef' (answers c) (Map.insert key told')
+      -- An answer that comes with an error brings it each time.
+      x <$ when (said == saidNow) (modifyIORef' (answers c) (Map.insert key told'))
 
 -- | The same about something that splices change: the answer can be another one the next time.
 askingAnew :: Word8 -> Put -> Get a -> S a
