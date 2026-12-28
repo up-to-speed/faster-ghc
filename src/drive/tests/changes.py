@@ -84,8 +84,8 @@ class Module:
     def __init__(self, name, pkg):
         self.name, self.pkg, self.imports, self.hides, self.passes, self.hidden = name, pkg, {}, {}, set(), set()
         self.ents, self.listed, self.comments, self.th, self.bad, self.gone, self.warned = [], False, 0, False, None, False, None
-        # Whether only its own package may import it
-        self.inner = False
+        # Whether only its own package may import it, and whether it uses a package that isn't the project's
+        self.inner, self.maps = False, False
 
 
 class Project:
@@ -104,6 +104,8 @@ class Project:
         self.versions, self.sizes = {p: 1 for p in PACKAGES}, {p: [1, 100] for p in PACKAGES}
         self.big, self.extension = {p: False for p in PACKAGES}, {p: None for p in PACKAGES}
         self.tool = 1
+        # Options that `cabal.project` has for a package
+        self.above = {p: [] for p in PACKAGES}
         for _ in range(count): self.new_module()
 
     # -- What there is
@@ -423,6 +425,7 @@ class Project:
         head.append(f"module {m.name}{f' {{-# DEPRECATED {chr(34)}{m.warned}{chr(34)} #-}}' if m.warned else ''}{where} where")
         head += [f'#include "h{h}.h"' for h in macros]
         said = {t[0] for x in m.ents if not E(x).dead and E(x).kind == "fun" for t in E(x).a["terms"]}
+        if m.maps: head.append("import qualified Data.Map.Strict as Map"); r += [f"size{i} :: Int", f"size{i} = Map.size (Map.fromList [(1 :: Int, 'x')])"]
         if "paths" in said: head += [f"import qualified Paths_{PACKAGES[m.pkg]} as Paths", "import Data.Version (versionBranch)"]
         if "tool" in said:
             if "CPP" in lang: r = [line.replace("(@@)", "1") for line in r]
@@ -437,13 +440,13 @@ class Project:
         return "\n".join(head + [""] + r) + "\n"
 
     def all_files(self):
-        flags = "".join(f"package {p}\n  flags: +big\n" for p in PACKAGES if self.big[p])
-        out = {"cabal.project": "packages: low mid top tool\n" + flags, "low/src/Low/Base.hs": BASE}
+        about = {p: ["  flags: +big"] * self.big[p] + [f"  ghc-options: {' '.join(self.above[p])}"] * bool(self.above[p]) for p in PACKAGES}
+        out = {"cabal.project": "packages: low mid top tool\n" + "".join("\n".join([f"package {p}", *lines, ""]) for p, lines in about.items() if lines), "low/src/Low/Base.hs": BASE}
         for q, p in enumerate(PACKAGES):
             listed = [m for i, m in enumerate(self.mods) if m.pkg == q and not m.gone and (i != self.lost or self.listed_still)]
             own, inner = [m.name for m in listed if not m.inner], [m.name for m in listed if m.inner]
             if q == 0: low = ["Low.Base"] + own
-            below, sizes = self.direct(q), self.sizes[p]
+            below, sizes, more = self.direct(q), self.sizes[p], ["containers"] * any(m.maps for m in listed)
             others = ", ".join(f"{n} as Under.{n}" for n in low)
             mixins = [f"  mixins: low ({others})"] if q == 2 and self.way == "mixin" else []
             passed = {"passed": ", ".join(low), "others passed": ", ".join(f"low:{n} as Under.{n}" for n in low)}.get(self.way) if q == 1 else None
@@ -451,7 +454,7 @@ class Project:
                 "cabal-version: 3.0", f"name: {p}", f"version: {self.versions[p]}.0", "build-type: Simple", "extra-source-files: data/*.txt include/*.h", "flag big", "  default: False", "  manual: True", "library", "  default-language: GHC2021", "  hs-source-dirs: src",
                 "  default-extensions: TypeFamilies PatternSynonyms ViewPatterns UndecidableInstances" + (f" {self.extension[p]}" if self.extension[p] else ""), "  include-dirs: include",
                 "  if flag(big)", f"    cpp-options: -DSIZE={sizes[1]}", "  else", f"    cpp-options: -DSIZE={sizes[0]}", f"  autogen-modules: Paths_{p}", *(["  build-tool-depends: tool:counter"] if q else []), "  ghc-options: " + " ".join(["-Wall"] + self.options[p]),
-                "  build-depends: " + ", ".join(["base", "template-haskell"] + below), "  exposed-modules: " + " ".join((["Low.Base"] if q == 0 else []) + own)] + [f"  other-modules: Paths_{p} " + " ".join(inner)] + mixins + ([f"  reexported-modules: {passed}"] if passed else []) + ([
+                "  build-depends: " + ", ".join(["base", "template-haskell"] + more + below), "  exposed-modules: " + " ".join((["Low.Base"] if q == 0 else []) + own)] + [f"  other-modules: Paths_{p} " + " ".join(inner)] + mixins + ([f"  reexported-modules: {passed}"] if passed else []) + ([
                     "executable show-all", "  default-language: GHC2021", "  main-is: Main.hs", "  build-depends: base, " + ", ".join(below + ["top"])] + mixins if q == 2 else [])) + "\n"
             for h, v in self.headers.items(): out[f"{p}/include/h{h}.h"] = f"#define H{h} {v}\n"
             for d, v in self.files.items(): out[f"{p}/data/d{d}.txt"] = v
@@ -485,7 +488,7 @@ main = do {{ _ : from : to : _ <- getArgs; text <- readFile from; writeFile to (
         r = self.rnd
         kind = r.choice(["body"] * 3 + ["type", "pragma", "sig", "term", "term", "unterm", "new", "new", "new", "drop", "drop", "cons", "cons", "field", "strict", "record", "derive", "abstract", "newt", "syn", "default", "extra", "minimal", "super",
                          "clsbody", "inst", "over", "fam", "faminst", "fix", "fix", "op", "th", "th", "header", "file", "hide", "listed", "style", "style", "import", "unimport", "pass", "module", "unmodule", "comment", "touch", "option", "clash",
-                         "shadow", "complete", "pat", "gen", "warned", "bad", "lost", "move", "move", "datafam", "assoc", "derived", "derived", "way", "inner", "version", "size", "size", "big", "extension", "package", "tool"])
+                         "shadow", "complete", "pat", "gen", "warned", "bad", "lost", "move", "move", "datafam", "assoc", "derived", "derived", "way", "inner", "version", "size", "size", "big", "extension", "package", "tool", "rename", "library", "above"])
         if kind in self.left_out: return None
         if kind == "body" and (e := self.some("fun")): e.a["c"] += r.randint(1, 5); return f"body of {self.called(e)}"
         if kind == "type" and (e := self.some("fun")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of {self.called(e)}"
@@ -558,9 +561,14 @@ main = do {{ _ : from : to : _ <- getArgs; text <- readFile from; writeFile to (
             above = [n.pkg for k, n in enumerate(self.mods) if i in n.imports and not n.gone]
             places = [q for q in range(max([self.mods[j].pkg for j in m.imports if not self.mods[j].gone], default=0), min(above, default=2) + 1) if q != m.pkg]
             if places: old, m.pkg = m.pkg, r.choice(places); return f"{m.name} moves from {PACKAGES[old]} to {PACKAGES[m.pkg]}"
+        if kind == "rename": m = self.mods[self.spot()]; old, m.name = m.name, m.name + "x"; return f"{old} is {m.name} now"
+        if kind == "library": m = self.mods[self.spot()]; m.maps = not m.maps; return f"{m.name} uses containers: {m.maps}"
         if kind == "comment": m = self.mods[self.spot()]; m.comments = max(0, m.comments + r.choice([1, 1, 2, -1])); return f"comments in {m.name}: {m.comments}"
         if kind == "touch": return "touch"
-        if kind == "option" and r.random() < 0.5: p = r.choice(PACKAGES); self.options[p] = [] if self.options[p] else [r.choice(["-Wno-name-shadowing", "-Wno-unused-imports", "-Widentities", "-Wmissing-export-lists"])]; return f"options of {p}: {self.options[p]}"
+        if kind in ("option", "above") and r.random() < 0.5:
+            p, given = r.choice(PACKAGES), self.options if kind == "option" else self.above
+            given[p] = [] if given[p] else [r.choice(["-Wno-name-shadowing", "-Wno-unused-imports", "-Widentities", "-Wmissing-export-lists"])]
+            return f"options of {p}{' in cabal.project' if kind == 'above' else ''}: {given[p]}"
         if kind == "clash" and (e := self.some("fun", lambda e: e.name.startswith("helper"))): self.mods[e.mod].hidden ^= {e.id}; return f"{self.called(e)} is exported: {e.id not in self.mods[e.mod].hidden}"
         if kind == "shadow":
             i = self.spot(); n = "y%d" % r.randint(1, 3); old = [e for e in self.alive("fun", i) if e.name == n]
@@ -591,7 +599,7 @@ class Tree:
     def __init__(self, fhc, share, ghc):
         self.fhc, self.tmp, self.ghc = fhc, os.path.realpath(tempfile.mkdtemp()), ghc
         self.made, self.other = "fhc/o0" if ghc else "fhc/exact", f"again-{os.getpid()}"
-        self.dir, self.said = os.path.join(self.tmp, "project"), {}
+        self.dir, self.said, self.versions, self.others = os.path.join(self.tmp, "project"), {}, {}, {}
         os.makedirs(self.dir); os.makedirs(os.path.join(self.tmp, "home"))
         self.env = {**os.environ, "PWD": self.dir, "FHC_HOME": os.path.dirname(fhc), "FHC_COMPILER": "ghc" if ghc else "exact", "FHC_CACHE": os.environ.get("FHC_CACHE", os.path.join(self.tmp, "cache")), **({} if share else {"FHC_SHARE": "off"})}
         self.text = {}
@@ -611,10 +619,21 @@ class Tree:
     def move(self, step):
         """Goes on in an empty folder."""
         subprocess.run([self.fhc, "clean"], cwd=self.dir, env=self.env, capture_output=True); shutil.rmtree(self.dir)
-        self.dir, self.text = os.path.join(self.tmp, f"tree{step}"), {}
+        self.dir, self.text, self.others = os.path.join(self.tmp, f"tree{step}"), {}, {}
         os.makedirs(self.dir); self.env["PWD"] = self.dir
 
+    def version_of(self, package):
+        found = re.search(r"^version: *(\S+)", self.text.get(f"{package}/{package}.cabal", ""), re.M)
+        return found[1] if found else ""
+
     def build(self, new=False):
+        # Each version of a package has a build folder of its own, in which its modules wait with what was said about them.
+        for p in {f.split("/")[0] for f in self.text if f.endswith(".cabal")}:
+            before, now = self.versions.get(p), self.version_of(p)
+            if before not in (None, now):
+                self.others[p, before] = {f: w for f, w in self.said.items() if f.startswith(p + "/")}
+                self.said = {f: w for f, w in self.said.items() if not f.startswith(p + "/")} | self.others.pop((p, now), {})
+            self.versions[p] = now
         code, out = self.run()
         if not self.ghc and (whole := re.search(r"^GHC compiles this project.*", out, re.M)): raise SystemExit(whole[0])
         done = set(re.findall(r"\] Compiling (\S+)", out))
@@ -744,7 +763,7 @@ def main():
     # GHC has no other names for modules if it compiles several packages in one session.
     if a.ghc: WAYS[:] = ["direct", "passed"]
     # After these GHC leaves modules alone that it would compile in another way, or with other warnings, from nothing.
-    project = Project(rnd, a.modules, {"complete", "assoc", "warned", "option"} if a.ghc else set())
+    project = Project(rnd, a.modules, {"complete", "assoc", "warned", "option", "above"} if a.ghc else set())
     project.repair()
     if a.write:
         for f, t in project.all_files().items(): q = os.path.join(a.write, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
@@ -753,11 +772,15 @@ def main():
     place = tempfile.mkdtemp(); shutil.copytree(os.path.join(os.environ.get("FHC_HOME", ROOT), "helper"), os.path.join(place, "helper"))
     fhc = shutil.copy(os.environ.get("FHC_PROGRAM", os.path.join(ROOT, "out/fhc")), place)
     tree, bad, failed, compiled, skipped, files, start = Tree(fhc, a.share or a.new, a.ghc), 0, 0, 0, 0, 0, time.time()
+    # Earlier states of the project that it can go back to, as after `git checkout`
+    past = []
     try:
         for step in range(a.steps + 1):
             old = dict(tree.text)
             did, touch = [], []
-            if step:
+            if len(past) > 2 and rnd.random() < 0.1:
+                at, project = rnd.choice(past[:-1]); project = copy.deepcopy(project); project.rnd, broken = rnd, False; did = [f"everything is as after step {at}"]
+            elif step:
                 want = rnd.choice([1, 1, 1, 2, 3])
                 while len(did) < want:
                     if e := project.edit(): did.append(e)
@@ -770,6 +793,7 @@ def main():
                 stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle", tree.made)) if f.endswith("M0.dyn_hi"))[0]
                 with open(os.path.join(tree.dir, "dist-newstyle", tree.made, stale), "r+b") as o: o.seek(-1, 2); last = o.read(1); o.seek(-1, 2); o.write(bytes([last[0] ^ 1]))
             if os.environ.get("SAY"): print(f"step {step}: {'; '.join(did)}: status {code}, compiled {len(done)}" + ("" if code == 0 else "\n" + "\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:2])), flush=True)
+            if log := os.environ.get("LOG"): os.makedirs(log, exist_ok=True); open(os.path.join(log, f"{a.seed}-{step}.txt"), "w").write(f"{'; '.join(did)}\nstatus {code}\n{out}")
             compiled += len(done); skipped += sum(not m.gone for m in project.mods) + 2 - len(done)
             if step == 0 or step % a.every == 0 or step == a.steps:
                 code2, out2 = tree.afresh()
@@ -809,14 +833,14 @@ def main():
                     sys.stdout.flush()
                     # Go on from what is right, so that one mistake isn't reported at every step.
                     shutil.rmtree(os.path.join(tree.dir, "dist-newstyle"), ignore_errors=True); os.rename(os.path.join(tree.tmp, "fresh"), os.path.join(tree.dir, "dist-newstyle"))
-                    tree.said = warnings(out2)
+                    tree.said, tree.others = warnings(out2), {}
                     if a.new: shutil.rmtree(os.path.join(tree.env["FHC_CACHE"], "modules"), ignore_errors=True)
             if code != 0:
                 if step == 0: print("\n".join(re.findall(r"^\S+ error:.*\n(?:[ \t].*\n)*|^Error: .*", out, re.M)[:6])); print("the first build fails"); return 2
                 if broken or rnd.random() < 0.5: project, broken = copy.deepcopy(good), False; project.rnd = rnd
                 else: broken = True
                 project.mend()
-            else: good, broken = copy.deepcopy(project), False
+            else: good, broken = copy.deepcopy(project), False; past = (past + [(step, good)])[-8:]
     finally:
         tree.close(); shutil.rmtree(place, ignore_errors=True)
     print(f"seed {a.seed}: {a.steps} edits, {failed} with errors on both sides; {bad} wrong; {compiled} modules compiled, {skipped} left alone; {files} files compared; {time.time() - start:.0f} s")
