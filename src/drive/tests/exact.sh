@@ -410,4 +410,30 @@ check "they come back with the next module that is compiled" 0 "climb/.hie/Main.
 "$fhc" clean; FHC_COMPILER=ghc-modules "$fhc" build all >"$tmp/out" 2>&1
 for f in climb/.hie/Main.hie $usual/Ropes/Calls.hie; do check "GHC writes the same bytes into ${f##*/}" 0 "" cmp $f "$tmp/hie/${f##*/}"; done
 check "fhc's fast compiler says that it doesn't write them" 0 "it ignores -fwrite-ide-info and -haddock of exe:climb" env FHC_COMPILER=own "$fhc" build all
+
+# Code that runs while a module is compiled can be in modules of another package that it doesn't import: a plugin, and what an imported module reaches only by an hs-boot file.
+"$fhc" clean; mkdir -p "$tmp/parts/parts/src/Parts" "$tmp/parts/user"; cd "$tmp/parts" || exit 1
+echo 'packages: parts user' >cabal.project
+printf 'cabal-version: 2.2\nname: parts\nversion: 1\nlibrary\n  default-language: Haskell2010\n  hs-source-dirs: src\n  build-depends: base, ghc\n  exposed-modules: Parts.Plugin Parts.Words Parts.Low Parts.High\n' >parts/parts.cabal
+printf 'cabal-version: 2.2\nname: user\nversion: 1\nexecutable user\n  default-language: Haskell2010\n  build-depends: base, parts, template-haskell\n  main-is: Main.hs\n  other-modules: Here There\n' >user/user.cabal
+cat >parts/src/Parts/Plugin.hs <<'END'
+module Parts.Plugin (plugin) where
+import GHC.Plugins
+import Parts.Words (saying)
+plugin :: Plugin
+plugin = defaultPlugin { installCoreToDos = \_ passes -> passes <$ putMsgS ("the plugin says " ++ saying) }
+END
+printf 'module Parts.Words (saying) where\nsaying :: String\nsaying = "yes"\n' >parts/src/Parts/Words.hs
+printf 'module Parts.High where\nhigh :: Integer\n' >parts/src/Parts/High.hs-boot
+printf 'module Parts.High (high, higher) where\nimport Parts.Low (low)\nhigh, higher :: Integer\nhigh = 41\nhigher = low\n' >parts/src/Parts/High.hs
+printf 'module Parts.Low (low) where\nimport {-# SOURCE #-} Parts.High (high)\nlow :: Integer\nlow = high + 1\n' >parts/src/Parts/Low.hs
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Here where\nimport Language.Haskell.TH\nimport Parts.Low\nhere :: Integer\nhere = $(litE (integerL low))\n' >user/Here.hs
+sed 's/Here/There/; s/^here/there/; 1s/^/{-# OPTIONS_GHC -fregs-graph #-}/' user/Here.hs >user/There.hs
+printf '{-# OPTIONS_GHC -fplugin=Parts.Plugin #-}\nmodule Main (main) where\nimport Here\nimport There\nmain :: IO ()\nmain = print (here, there)\n' >user/Main.hs
+check "GHC loads a plugin of the project" 0 "^the plugin says yes$" "$fhc" build all
+check "splices run code behind an hs-boot file of another package, in both compilers" 0 "^\(42,42\)$" "$fhc" run user
+change 's/yes/no/' parts/src/Parts/Words.hs
+check "a plugin whose code has changed runs again" 0 "^the plugin says no$" "$fhc" build all
+change 's/41/42/' parts/src/Parts/High.hs
+check "and so do those splices" 0 "^\(43,43\)$" "$fhc" run user
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

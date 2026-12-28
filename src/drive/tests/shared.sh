@@ -138,6 +138,17 @@ change 's/^\( *\)Ropes.Table$/&\n\1Ropes.Made\n\1Ropes.Maker/' ropes/ropes.cabal
 check "a warning names a type that isn't in scope" 0 "maker :: Ropes.Made.Stuff$" "$fhc" build all
 folder nine; change 's/(make)/(make, Stuff)/' ropes/src/Ropes/Made.hs
 check "and is worded anew in a new folder where the type is in scope" 0 "maker :: Stuff$" "$fhc" build all
+# What was said here about a module no longer holds when it comes back without a warning.
+printf 'module Ropes.Taker (taker) where\nimport Ropes.Made\ntaker :: Stuff\ntaker = make\n' >ropes/src/Ropes/Taker.hs
+change 's/^\( *\)Ropes.Maker$/&\n\1Ropes.Taker/' ropes/ropes.cabal
+cp ropes/src/Ropes/Made.hs "$tmp/plain"; compiled >/dev/null
+printf '{-# DEPRECATED make "use Stuff" #-}\n' >>ropes/src/Ropes/Made.hs
+check "a function is deprecated" 0 "Taker.hs:4:9: warning: .GHC-68441" "$fhc" build all
+cp "$tmp/plain" ropes/src/Ropes/Made.hs
+check "a module that comes back without its warning is called compiled" 0 "^compiled: Ropes.Taker $" compiled
+printf '{-# DEPRECATED make "use Stuff" #-}\n' >>ropes/src/Ropes/Made.hs; compiled >/dev/null
+sed 's/(make, /(make, unseen, /' "$tmp/plain" >ropes/src/Ropes/Made.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Made.hs
+check "so it is beside a new function that it doesn't use" 0 "^compiled: Ropes.Made Ropes.Taker $" compiled
 
 # With the same text an import can lead to another package's module, or to none.
 mkdir -p "$tmp/moves/one/low/src" "$tmp/moves/one/high/src"; cd "$tmp/moves/one" || exit 1

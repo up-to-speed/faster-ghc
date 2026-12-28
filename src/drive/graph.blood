@@ -24,10 +24,12 @@ pub struct Node {
     pub header: Header
     /// Whether it may run code while it is compiled, though its extensions don't tell (`may_run_code`).
     pub runs: bool
+    /// Whether its options ask for a plugin that is in another unit of the project. Then only GHC can compile it.
+    pub plugged: bool = false
     /// Whether this is an `.hs-boot` file.
     pub boot: bool
     /// The nodes it imports, as indexes into `Graph.nodes`. Its own `hs-boot` file is one of them, if some module imports that. So are modules of which it only reaches the
-    /// `hs-boot` file, if GHC would have compiled them by then (`Builder.follow_make`).
+    /// `hs-boot` file, if GHC would have compiled them by then (`Builder.follow_make`, `Builder.follow_units`), and those with its plugins.
     pub imports: Vec<u64>
     /// Those of them whose names it passes on: `module N` in its export list stands for all that it may call `N.x`.
     pub passes: Vec<u64> = []
@@ -139,6 +141,7 @@ fn Builder.add_twins(mut b: Builder) {
     }
     if !some { return }
     b.follow_make()
+    b.follow_units()
     b.order.clear()
     for i in 0..b.nodes.len() { b.state[i] = 0 }
     for i in 0..b.nodes.len() { b.visit(i) }
@@ -173,6 +176,52 @@ fn Builder.follow_make(mut b: Builder) {
         let after = g.also_after(plan)
         for k in 0..nodes.len() { for proper in after[k] { b.nodes[nodes[k]].imports.push(nodes[proper]) } }
     }
+}
+
+/// A unit is compiled after the whole of another one that it uses. So where its imports lead only to the `hs-boot` file of a module there, it has the module itself:
+/// GHC reads that one's interface, and splices can run its code.
+fn Builder.follow_units(mut b: Builder) {
+    let users: Vec<Vec<u64>> = [ [] for _ in 0..b.nodes.len() ]
+    for i in 0..b.nodes.len() { for d in b.nodes[i].imports { users[d].push(i) } }
+    // The module that is added may lead to other files.
+    let more = true
+    while more {
+        more = false
+        for whole in 0..b.nodes.len() {
+            let .Some(boot) = b.nodes[whole].twin else { continue }
+            let seen = Vec.filled(b.nodes.len(), false)
+            let todo: Vec<u64> = [boot]
+            while todo.try_pop() is .Some(at) {
+                for user in users[at].clone() {
+                    if b.nodes[user].unit == b.nodes[boot].unit {
+                        if !seen[user] {
+                            seen[user] = true
+                            todo.push(user)
+                        }
+                    } else if !b.nodes[user].imports.contains(whole) {
+                        b.nodes[user].imports.push(whole)
+                        users[whole].push(user)
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The modules with plugins that GHC's options ask for.
+fn plugins_in(options: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..options.len() {
+        let o = options[i]
+        if o == "-fplugin" && i + 1 < options.len() { out.push(options[i + 1].clone()) }
+        if o.starts_with("-fplugin=") { out.push(o["-fplugin=".len()..].clone()) }
+    }
+    out
+}
+
+test "plugins that options ask for" {
+    assert plugins_in(["-O", "-fplugin=A.B", "-fplugin", "C", "-fplugin-opt", "C:x", "-fplugin"]) == ["A.B", "C"]
 }
 
 /// Puts a node into the order after all that it imports.
@@ -315,7 +364,7 @@ struct Text { hash: str, size: u64, runs: bool, header: Header, doubtful: bool }
 fn Text.of(u: Source, file: str) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = std.sys.Fs.read(file)?
     let (hash, size, runs) = (digest(text), text.len(), may_run_code(text))
-    if file.contains(".lhs") { text = unlit(text) }
+    if fhc.parse.is_literate(file) { text = unlit(text) }
     let h = header(text)
     let doubtful = fhc.cabal.is_on("CPP", false, u.options, h) && (depends_on_cpp(text) || u.has_imports_in_headers(text, file))
     Text { hash, size, runs, header: move h, doubtful }
@@ -392,7 +441,7 @@ fn Source.for_cpp(u: Source, target: fhc.target.Target, headers: Vec<str>, own: 
 fn Preprocessors.header_of(p: Preprocessors, u: Source, unit: u64, file: str) -> Option<Header> needs { std.sys.Fs } {
     let .Some(ready) = p.ready[unit] else { return .None }
     let text = std.sys.Fs.read(file) catch { _ => return .None }
-    if file.contains(".lhs") { text = unlit(text) }
+    if fhc.parse.is_literate(file) { text = unlit(text) }
     let first = header(text)
     if !p.complete[unit] && !included(text).is_empty() || first.options.any({ o: str => is_for_cpp(o) }) { return .None }
     // What comes after the last import only matters if it brings some.
@@ -408,7 +457,7 @@ fn Preprocessors.settle(mut p: Preprocessors, sources: [Source], installed: [Ins
         if p.header_of(u, unit, file) is .Some(h) { return h.clone() }
     }
     let text = std.sys.Fs.read(file) catch { _ => return first.clone() }
-    if file.contains(".lhs") { text = unlit(text) }
+    if fhc.parse.is_literate(file) { text = unlit(text) }
     let made = fhc.cpp.run(text, fhc.cpp.Options { path: file.clone(), ..u.for_cpp(p.target, p.headers[unit].clone(), first.options) })
     if made.unsure { first.clone() } else { header(made.text) }
 }
@@ -497,6 +546,19 @@ fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], u
             // Several packages can offer the same module.
             if !found.contains(n) { found.push(n) }
             if h.passes_on(i) { passes.push(n) }
+        }
+    }
+    let asked = plugins_in(h.options)
+    asked.append_move(plugins_in(sources[unit].options))
+    for name in asked {
+        for other in 0..sources.len() {
+            if other == unit || !sources[unit].depends.contains(sources[other].id) { continue }
+            let .Some(o) = b.offered(sources, unit, other, name) else { continue }
+            let .Some(owner) = o.at else { continue }
+            let .Some(n) = b.add(sources, installed, owner, o.module_, false)? else { continue }
+            if !found.contains(n) { found.push(n) }
+            b.nodes[me].plugged = true
+            b.nodes[me].runs = true
         }
     }
     b.nodes[me].imports = move found
@@ -670,6 +732,23 @@ test "a module waits for one that it reaches only by its hs-boot file, if GHC ha
         let (egg, user) = (g.node_of("/a/Egg.hs"), g.node_of("/a/User.hs"))
         assert g.nodes[user].imports.contains(egg) && g.nodes[g.node_of("/a/Late.hs")].imports.contains(egg) && egg < user
         assert g.nodes[g.node_of("/a/Loop.hs")].imports == [g.node_of("/a/Egg.hs-boot")]
+    }
+}
+
+test "a module of another unit is there itself if imports lead only to its hs-boot file, and so is one with a plugin" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        for (file, text) in [("/a/Egg.hs", "module Egg where\nimport Hen\nimport Nest\n"), ("/a/Egg.hs-boot", "module Egg where\n"), ("/a/Hen.hs", "module Hen where\nimport {-# SOURCE #-} Egg\n"), ("/a/Nest.hs", "module Nest where\nimport {-# SOURCE #-} Tree\n")
+            ("/a/Tree.hs", "module Tree where\nimport Nest\n"), ("/a/Tree.hs-boot", "module Tree where\n"), ("/a/Plug.hs", "module Plug where\n"), ("/b/User.hs", "{-# OPTIONS_GHC -fplugin Plug #-}\nmodule User where\nimport Hen\n"), ("/b/Last.hs", "module Last where\nimport User\n")] {
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            std.sys.Fs.write_atomic(file, text)?
+        }
+        let a = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: [], source_dirs: ["/a"], modules: ["Hen", "Egg", "Nest", "Tree", "Plug"], main: "", objects: [], inputs: [], depends: [] }
+        let b = Source { id: "b", package: "b", version: "1", component: "lib", dir: "/b", out: "/o/b", options: [], source_dirs: ["/b"], modules: ["User", "Last"], main: "", objects: [], inputs: [], depends: ["a"] }
+        let g = Graph.of([a, b], [], fhc.target.Target {}, [], "/")?
+        let user = g.nodes[g.node_of("/b/User.hs")]
+        for file in ["/a/Hen.hs", "/a/Egg.hs", "/a/Tree.hs", "/a/Plug.hs"] { assert user.imports.contains(g.node_of(file)) }
+        assert user.imports.len() == 4 && user.plugged && user.runs && g.nodes[g.node_of("/b/Last.hs")].imports == [g.node_of("/b/User.hs")]
+        assert g.nodes[g.node_of("/a/Hen.hs")].imports == [g.node_of("/a/Egg.hs-boot")] && !g.nodes[g.node_of("/b/Last.hs")].plugged
     }
 }
 

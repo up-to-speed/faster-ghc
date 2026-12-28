@@ -103,7 +103,7 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 
 - **What one worktree has compiled serves in the others**, and again when you come back to an earlier version of a file. fhc keeps
   what the exact compiler (see below) makes of each module in `~/.cache/fhc/modules`, and takes it wherever the module has the same text and options
-  and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`. A splice that reads a file and doesn't tell GHC so
+  and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`, unless it had warnings here before and has none now. A splice that reads a file and doesn't tell GHC so
   (`addDependentFile`) runs in every worktree. `FHC_SHARE=off` does without all this.
 - **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
   fixity of a pattern synonym or associated type, or associated type in an instance next to its class. The same goes for a name in `reexported-modules` that now stands for another module of
@@ -154,7 +154,8 @@ interface files, the same warnings, and the same words for nearly all errors. Wh
   such as adding declarations at the top of the module (`addTopDecls`), or one of the few warnings that fhc can't word.
 - **Modules with errors that fhc has no words for**, such as a declaration that doesn't fit the `hs-boot` file. GHC then decides whether the error is real, and you read its message.
   fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
-- **Components with an option that only GHC knows**, such as a plugin or a preprocessor (`-F`): `GHC compiles app-1-inplace-app: it is compiled with -F.`
+- **Components with an option that only GHC knows**, such as a plugin: `GHC compiles app-1-inplace-app: it is compiled with -fplugin Plugin.` Programs that make the text of
+  modules are no reason: fhc runs `hspec-discover` (`-F -pgmF`), `markdown-unlit` (`-pgmL`) and their like itself.
 - **Everything**, if the project uses another GHC than 9.8.4, or if more than half of its modules are in such components, because one GHC for all of them is faster then:
   `GHC compiles this project: …`
 

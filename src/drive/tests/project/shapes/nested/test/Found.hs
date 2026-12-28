@@ -1,1 +1,1 @@
-{-# OPTIONS_GHC -F -pgmF discover.sh #-}
+{-# OPTIONS_GHC -F -pgmF=discover.sh #-}
