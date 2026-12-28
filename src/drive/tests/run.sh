@@ -335,6 +335,7 @@ undo
 if [ "$FHC_COMPILER" != ghc ]; then
 edit $internal "^foreign import" "import Data.Shape (); foreign import"
 check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1 .which is required by exe:shapely from app-1.0.\\. $" on_one_line
+GHC_NO_UNICODE=1 check "and with ASCII quotes, if GHC would print those" 1 "module \`Data.Shape' .shapes/src/Data/Shape.hs. +imports module \`Data.Shape.Internal'" on_one_line
 undo
 edit app/app.cabal "base, app$" "base, app, directory, unix|  ghc-options: -Wunused-packages -Werror"
 tr '|' '\n' <app/app.cabal >"$tmp/app.cabal"; cp "$tmp/app.cabal" app/app.cabal; echo "-- a comment for this" >>shapes/extras/Data/Shape/Extras.hs
