@@ -65,8 +65,8 @@ stop() {
 }
 # Whether fhc's server works with this GHC. With others cabal and GHC do everything themselves.
 served() { case "$(ghc --numeric-version)" in 9.6.* | 9.8.* | 9.10.* | 9.12.* | 9.14.*) ;; *) return 1 ;; esac; }
-# code NAME: what follows "error:" in GHC's messages, as a pattern. Before 9.6 no error had such a name.
-code() { case "$(ghc --numeric-version)" in 9.4.*) ;; *) echo " \\[$1\\]" ;; esac; }
+# code NAME: what follows "error:" in GHC's messages, as a pattern. Before 9.6 no error had such a name, and in 9.6 that of a missing module has none.
+code() { case "$(ghc --numeric-version) $1" in 9.4.* | 9.6.*\ GHC-87110) ;; *) echo " \\[$1\\]" ;; esac; }
 # change FILE SCRIPT…: sed that writes into the file, which each system has its own option for
 change() { cp "$1" "$tmp/unchanged"; local file=$1; shift; sed "$@" "$tmp/unchanged" >"$file"; }
 
