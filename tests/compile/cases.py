@@ -134,7 +134,7 @@ class Case:
 
 def main():
     tool = os.path.abspath(sys.argv[1])
-    there = sorted(n for n in os.listdir(HERE) if os.path.isdir(HERE + '/' + n))
+    there = sorted(n for n in os.listdir(HERE) if os.path.isdir(HERE + '/' + n) and n != '__pycache__')
     names = [os.path.basename(os.path.normpath(a)) for a in sys.argv[2:]] or there
     good = True
     for name in names:

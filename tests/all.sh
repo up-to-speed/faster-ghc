@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."; command -v blood ghc > /dev/null || . tools/env.sh
 # On a Mac each test runs in a sandbox in which it can send signals only to its own processes. IN_JAIL says that there is one already: they can't be put into each other.
 rules='(version 1) (allow default) (deny signal) (allow signal (target same-sandbox)) (allow process-exec (literal "/bin/ps") (with no-sandbox))'
 safely() { if [ "$(uname)" = Darwin ] && [ -z "$IN_JAIL" ]; then IN_JAIL=1 sandbox-exec -p "$rules" "$@"; else "$@"; fi; }
-names="unit exact driver driver-exact driver-own driver-ghc driver-shared cabal tools ghc ghc_pkg hsc2hs cpp link asm alex happy shake"
+names="unit exact driver driver-exact driver-own driver-ghc driver-shared cabal tools ghc ghc_pkg hsc2hs cpp link asm alex happy shake errors flags packages"
 if [ "$1" = --one ]; then
     s=$SECONDS; log=out/all/$2.txt
     case $2 in
@@ -14,6 +14,9 @@ if [ "$1" = --one ]; then
         driver) safely bash src/drive/tests/run.sh ;;
         driver-own | driver-ghc) export FHC_COMPILER=${2#driver-}; safely bash src/drive/tests/run.sh ;;
         driver-exact | driver-shared) safely bash "src/drive/tests/${2#driver-}.sh" ;;
+        errors) TOOL=$PWD/bin/tools/ghc FHC=$PWD/out/fhc safely python3 tests/errors/run.py --quiet ;;
+        flags) safely python3 tests/flags/run.py ;;
+        packages) FHC_PROGRAM=$PWD/out/fhc safely python3 tests/packages/kinds.py ;;
         *) export FHC_PROGRAM=$PWD/out/fhc; safely bash "tests/$2/run.sh" ;;
     esac > "$log" 2>&1
     code=$?
@@ -31,5 +34,8 @@ mkdir -p out/all/bin; rm -f out/all/failed
 # Two builds in one tree stop each other, so those of all tests take turns.
 printf '#!/bin/sh\nexec %s "%s" "%s" "$@"\n' "$(command -v flock || echo lockf -k)" "$PWD/out/all/turn" "$(command -v blood)" > out/all/bin/blood
 chmod +x out/all/bin/blood; export PATH=$PWD/out/all/bin:$PATH
+# Room for so many processes besides those that run now: a program that starts itself again and again stops there, not when the machine has none left. On Linux threads count, too.
+if [ "$(uname)" = Linux ]; then room=4000 threads=-L; else room=700 threads=; fi
+ulimit -u $(($(ps $threads -U "$(id -u)" -o pid= | wc -l) + room)) 2> /dev/null
 printf '%s\n' "$@" | xargs -P "${AT_ONCE:-2}" -I NAME bash tests/all.sh --one NAME
 [ ! -e out/all/failed ]
