@@ -64,6 +64,13 @@ git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc
 
 `tools/get-blood.sh` fetches the Blood compiler for the machine and checks its checksum.
 
+**[Cubix](https://github.com/cubix-framework/cubix) builds from nothing in 57 seconds** in a fresh Debian 12 container on a Mac (arm64), with the 89 packages that it needs. The next build says `Up to date`
+after a hundredth of a second, and the unit tests pass. Besides the packages above it needs `zlib1g-dev` and, on a machine without SSH keys for GitHub, this line. Both are the same with cabal.
+
+```sh
+git config --global url."https://github.com/".insteadOf git@github.com:
+```
+
 ## Test a machine
 
 ```sh
