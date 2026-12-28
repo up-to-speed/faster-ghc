@@ -35,13 +35,17 @@ GHC's table of texts showed this order. `ghc --make` has no fixed one: there it 
 | What | How |
 |---|---|
 | Eight modules with a comment at every kind of place | `tests/compile/run.sh haddock`, and `tests/ghc/run.sh docs` for our `ghc` |
-| Comments around splices | `python3 -I tests/splices/run.py --flags -haddock own/`; without `own/` GHC's own test suite |
+| Comments around splices, and those that splices read and write | `python3 -I tests/splices/run.py --flags -haddock own/`; without `own/` GHC's own test suite |
 | Whole packages | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. -- -haddock` |
 
 **With `-haddock`, 2,149 of 2,164 modules are GHC's in every byte of the interface and the object, and none differs:** 1,345 of 1,352 modules of 145 Hackage packages
 and 804 of 812 modules of GHC's own `ghc` package. Of the other 15, 14 ask for `-O`, which our compiler couldn't do yet then, or for options such as `-ddump-simpl`, and
 one has a splice that the program for this comparison can't run.
 
-## What is missing
+## Comments that splices read and write
 
-- **`putDoc` and `getDoc` in splices.** A module that uses them with `-haddock` goes to GHC.
+- **`putDoc`** gives a declaration, an argument, an instance or the module a text. It takes the place of the comment in the source, and the last one counts. It has no place in a
+  file, so the interface file marks it as made by a splice.
+- **`getDoc`** gives such a text, else the comment in the source. For a name of another module it gives what that module's interface file says.
+
+Without `-haddock` GHC keeps neither, so `getDoc` finds only comments of other modules.

@@ -1144,16 +1144,19 @@ instance Quasi S where
   qPutQ x = conn $ \c -> modifyIORef' (saved c) (Map.insert (typeOf x) (toDyn x))
   qIsExtEnabled e = conn (pure . elem e . extensions)
   qExtsEnabled = conn (pure . extensions)
-  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters. GHC refuses it for things of other modules.
-  qPutDoc place _ = conn (pure . exact) >>= \e -> when e $ flip (asking 10) (pure ()) $ case place of
-    ModuleDoc -> word8Out 0 <> string ""
-    DeclDoc n -> word8Out 1 <> string (pprint n) <> name n
-    ArgDoc n _ -> word8Out 1 <> string (pprint n) <> name n
-    InstDoc t -> case classOf t of
-      Nothing -> word8Out 2 <> string (pprint t)
-      Just n -> word8Out 3 <> string (pprint t) <> instancesOf n (argumentsOf t)
-  -- Installed packages can have some.
-  qGetDoc _ = lacks "getDoc"
+  -- The other compiler writes no documentation. GHC refuses it for things of other modules.
+  qPutDoc place text = conn (pure . exact) >>= \e -> when e $ askingAnew 10 (string text <> docPlace place) (pure ())
+  qGetDoc place = conn (pure . exact) >>= \e -> if e then askingAnew 12 (docPlace place) (maybeOf str) else lacks "getDoc"
+
+-- | What a comment is about, for the exact compiler: also as the text that its messages show.
+docPlace :: DocLoc -> Put
+docPlace place = case place of
+  ModuleDoc -> word8Out 0 <> string ""
+  DeclDoc n -> word8Out 1 <> string (pprint n) <> name n
+  ArgDoc n i -> word8Out 2 <> string (pprint n) <> number i <> name n
+  InstDoc t -> case classOf t of
+    Nothing -> word8Out 3 <> string (pprint t)
+    Just n -> word8Out 4 <> string (pprint t) <> instancesOf n (argumentsOf t)
 
 -- | A class or family with types, for the exact compiler: also as the texts that its messages show.
 instancesOf :: Name -> [Type] -> Put
@@ -1244,16 +1247,27 @@ asking what question answer = conn $ \c -> do
       writeIORef (uniques c) (before + count)
       input (modules c) (\u -> if u - first < count then u - first + before else u) b >>= runGet answer
     _ -> do
-      (x, b) <- waitForAll c o answer $ \why -> do
-        -- An empty reason means that fhc can't tell, but GHC might.
-        if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c unanswered why
-        throwIO IOEnvFailure
+      (x, b) <- answered c o answer
       after <- readIORef (uniques c)
       let told' = case known' of
             _ | before == after -> Same (unsafeCoerce x)
             Nothing -> Once
             _ -> Again before (after - before) b
       x <$ modifyIORef' (answers c) (Map.insert key told')
+
+-- | The same about something that splices change: the answer can be another one the next time.
+askingAnew :: Word8 -> Put -> Get a -> S a
+askingAnew what question answer = conn $ \c -> do
+  at' <- readIORef (current c)
+  o <- asked c what (number at' <> question)
+  fst <$> answered c o answer
+
+-- | The answer to a question that is written.
+answered :: Conn -> Out -> Get a -> IO (a, B.ByteString)
+answered c o answer = waitForAll c o answer $ \why -> do
+  -- An empty reason means that fhc can't tell, but GHC might.
+  if null why then modifyIORef' (lacking c) ("a question that fhc can't answer" :) else noteHere c unanswered why
+  throwIO IOEnvFailure
 
 -- ---------------------------------------------------------------------------------------------
 -- Writing
