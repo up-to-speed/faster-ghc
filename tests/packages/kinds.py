@@ -45,7 +45,7 @@ CASES = {
     'bundled libraries': (['bundled'], ['build all', 'run show-bundled']),
     'pkg-config': (['tiny'], ['build all', 'run show-tiny', 'build all -f large', 'build all --constraint="tiny +large"']),
     'Backpack': (['backpack/pattern', 'backpack/plain', 'backpack/user'], ['build all', 'run pattern-user']),
-    'modules under other names': (['passed/low', 'passed/high', 'passed/renamed'], ['build all', 'run renamed', 'run exe:renamed', 'run passed']),
+    'modules under other names': (['passed/low', 'passed/high', 'passed/renamed'], ['build all', 'run renamed', 'run exe:renamed', 'run passed', 'run by-name']),
     'tools of the project': (['tools/digits', 'tools/counted'], ['build all --enable-tests', 'run show-counted', 'test all']),
     'several packages': (['shapes', 'mixed', 'configured'], ['build all', 'build mixed', 'build all:exes', 'run mixer', 'test all']),
     'coverage': (SHAPES, ['test spec --enable-coverage', 'test all --enable-coverage']),
