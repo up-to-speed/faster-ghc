@@ -20,6 +20,7 @@ def read(path):
 
 def shape(data):
     """An object file without the numbers in local names: sections with their references, and symbols."""
+    if data[:4] == b'\x7fELF': return shape_of_elf(data)
     if data[:4] != b'\xcf\xfa\xed\xfe': return data
     at, sections, symbols = 32, [], []
     for _ in range(struct.unpack_from('<I', data, 16)[0]):
@@ -43,6 +44,28 @@ def shape(data):
             place, word = struct.unpack_from('<iI', data, relocations + 8 * i)
             refs.append((place, word >> 24, symbols[word & 0xffffff] if word >> 27 & 1 else word & 0xffffff))
         out.append((name, address, size, align, flags, b'' if zero else data[offset:offset + size], refs))
+    return out, symbols
+
+
+def shape_of_elf(data):
+    at, = struct.unpack_from('<Q', data, 40)
+    count, names = struct.unpack_from('<HH', data, 60)
+    # name, type, flags, address, offset, size, link, info, alignment, size of an entry
+    heads = [struct.unpack_from('<IIQQQQIIQQ', data, at + 64 * i) for i in range(count)]
+    def text(table, i):
+        start = heads[table][4] + i
+        return data[start:data.index(b'\0', start)]
+    symbols, out = [], []
+    for h in heads:
+        if h[1] != 2: continue
+        for name, info, other, section, value, size in struct.iter_unpack('<IBBHQQ', data[h[4]:h[4] + h[5]]):
+            name = text(h[6], name)
+            symbols.append((name if info >> 4 else NUMBER.sub(rb'\1\2#', name), info, other, section, value, size))
+    for h in heads:
+        if h[1] in (2, 3): continue
+        inside = b'' if h[1] == 8 else data[h[4]:h[4] + h[5]]
+        if h[1] == 4: inside = [(place, what & 0xffffffff, symbols[what >> 32], more) for place, what, more in struct.iter_unpack('<QQq', inside)]
+        out.append((text(names, h[0]), h[1], h[2], h[5], h[6:], inside))
     return out, symbols
 
 
@@ -70,7 +93,8 @@ class Module:
         file = os.path.relpath(self.file, self.dir) if self.file.startswith(self.dir + '/') else self.file
         r = subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, file, '-o', self.out + '.dyn_o', '-ohi', self.out + '.dyn_hi'],
                            cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
-        if r.returncode: return 'GHC fails', '', r.stderr.split('\n')[:8]
+        # The second is what GHC says all the time when Rosetta runs it.
+        if r.returncode: return 'GHC fails', '', [l for l in r.stderr.split('\n') if l.strip() and 'setlocale: ' not in l and 'Ticker: poll failed' not in l][:8]
         notes = []
         mine, theirs = read(self.iface), read(self.out + '.dyn_hi')
         iface = 'same' if mine == theirs else 'different'

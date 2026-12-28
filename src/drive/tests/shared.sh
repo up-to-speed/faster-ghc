@@ -8,7 +8,10 @@ tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1
 export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
-if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+mac() { [ "$(uname)" = Darwin ]; }
+if [ -d "$HOME/.cache/cabal/packages" ]; then cp $(mac && echo -c) -R "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+# change SCRIPT FILE: edits a file in place.
+change() { if mac; then sed -i '' "$@"; else sed -i "$@"; fi; }
 export HOME=$tmp/home FHC_PACKAGES=plain
 finish() { for d in one other/two other/three other/four other/five other/six other/seven other/eight other/nine; do [ -d "$tmp/$d" ] && cd "$tmp/$d" && "$fhc" clean; done; rm -rf "$tmp"; }
 trap finish EXIT
@@ -30,6 +33,10 @@ check() {
 # Which modules a build compiles, in one line.
 compiled() { "$fhc" build all "$@" >"$tmp/out" 2>&1 || { cat "$tmp/out"; return 1; }; echo "compiled: $(sed -n 's/.*\] Compiling \([^ ]*\) .*/\1/p' "$tmp/out" | sort | tr '\n' ' ')"; }
 
+arch=$(ghc --info | sed -n 's/.*"target arch","\([^"]*\)".*/\1/p')
+# For x86-64 fhc leaves modules that ask for optimization to GHC, and what GHC compiles isn't shared: `Quick` here.
+quick=; if [ "$arch" = ArchX86_64 ]; then quick='Ropes.Quick '; fi
+
 cp -R "$here/exact" "$tmp/one"; cd "$tmp/one" || exit 1
 # Two splices that read a file. One says so.
 echo first >ropes/word.txt
@@ -42,19 +49,19 @@ word :: String
 word = $(addDependentFile "word.txt" >> runIO (readFile "word.txt") >>= litE . stringL . head . lines)
 END
 sed 's/Ropes.Word/Ropes.Secret/; s/addDependentFile "word.txt" >> //' ropes/src/Ropes/Word.hs >ropes/src/Ropes/Secret.hs
-sed -i '' 's/^import Ropes.End$/import Ropes.End; import qualified Ropes.Word; import qualified Ropes.Secret/' ropes/src/Ropes.hs
-sed -i '' 's/^module Ropes (/module Ropes (words2, /' ropes/src/Ropes.hs
-sed -i '' 's/^report = \[/report = [words2, /; s/^import Ropes (total)/import Ropes (total, words2)/' climb/src/Climb.hs
+change 's/^import Ropes.End$/import Ropes.End; import qualified Ropes.Word; import qualified Ropes.Secret/' ropes/src/Ropes.hs
+change 's/^module Ropes (/module Ropes (words2, /' ropes/src/Ropes.hs
+change 's/^report = \[/report = [words2, /; s/^import Ropes (total)/import Ropes (total, words2)/' climb/src/Climb.hs
 printf '\nwords2 :: String\nwords2 = Ropes.Word.word ++ " " ++ Ropes.Secret.word ++ " " ++ show (deep 1)\nforeign import ccall "deep" deep :: Int -> Int\n' >>ropes/src/Ropes.hs
-sed -i '' 's/^\( *\)Ropes.Table$/&\n\1Ropes.Word\n\1Ropes.Secret/' ropes/ropes.cabal
+change 's/^\( *\)Ropes.Table$/&\n\1Ropes.Word\n\1Ropes.Secret/' ropes/ropes.cabal
 # C code with a header that isn't in one of the package's `include-dirs` itself.
 mkdir -p ropes/cbits/inner
 echo '#define DEPTH 40' >ropes/cbits/inner/deep.h
 printf '#include "inner/deep.h"\nlong deep(long n) { return DEPTH + n; }\n' >ropes/cbits/deep.c
-sed -i '' 's|^  other-modules:|  c-sources:          cbits/deep.c\n&|' ropes/ropes.cabal
+change 's|^  other-modules:|  c-sources:          cbits/deep.c\n&|' ropes/ropes.cabal
 
 # Another folder with the same sources.
-folder() { mkdir -p "$tmp/other"; rsync -a --exclude dist-newstyle "$tmp/one/" "$tmp/other/$1"; cd "$tmp/other/$1" || exit 1; }
+folder() { mkdir -p "$tmp/other/$1"; tar -C "$tmp/one" --exclude dist-newstyle -cf - . | tar -C "$tmp/other/$1" -xf -; cd "$tmp/other/$1" || exit 1; }
 
 "$fhc" build all >"$tmp/first" 2>&1; code=$?
 check "a first build compiles everything" 0 "Compiling Ropes.Table" bash -c "cat '$tmp/first'; exit $code"
@@ -64,7 +71,7 @@ check "without sharing, another folder compiles everything too" 0 "Ropes.Table" 
 unset FHC_SHARE
 cp -R dist-newstyle/fhc/exact "$tmp/alone"; rm -rf dist-newstyle
 # GHC compiles Fast. Calls has a C header, and nobody knows what Secret reads.
-check "with it, only what can't be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
+check "with it, only what can't be shared" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret $" compiled
 same() { (cd "$1" && find . -name "${2:-*.dyn_*}" -type f | sort) >"$tmp/files"; [ -s "$tmp/files" ] && while read -r f; do cmp "$1/$f" "dist-newstyle/fhc/exact/$f" || return 1; done <"$tmp/files"; }
 check "all files are the same as without" 0 "" same "$tmp/alone"
 check "the program runs" 0 "^first first 41$" "$fhc" run climb
@@ -78,7 +85,7 @@ echo '#define DEPTH 40' >ropes/cbits/inner/deep.h
 check "what comes back needs no C compiler" 0 "Compiling cbits/deep.c: done before" "$fhc" build all -v2
 
 echo "waste x = ()" >>ropes/strands/Ropes/Strand.hs
-sed -i '' '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Strand.hs
+change '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Strand.hs
 check "a changed module is compiled" 0 "^compiled: Ropes.Strand $" compiled
 warning="^ropes/strands/Ropes/Strand.hs:[0-9]+:7: warning: .GHC-40910. .-Wunused-matches.$"
 cp ropes/strands/Ropes/Strand.hs "$tmp/one/ropes/strands/Ropes/Strand.hs"
@@ -88,33 +95,34 @@ sed 's/LENGTH 40/LENGTH 42/' ropes/include/length.h >"$tmp/length.h"; cat "$tmp/
 check "a changed header reaches CPP" 0 "Ropes.Macros" compiled
 cp "$tmp/one/ropes/include/length.h" ropes/include/length.h
 check "what comes back needs no compiler" 0 "^compiled: $" compiled
-sed -i '' 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
+change 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
 check "changed code reaches the splices that run it" 0 "Ropes.Spliced" compiled
 cp ropes/src/Ropes/Table.hs "$tmp/one/ropes/src/Ropes/Table.hs"
 check "elsewhere neither is compiled again: the splices are kept with the code that they ran" 0 "" elsewhere
 
 folder five
-check "a further folder gets all that can be shared" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
-sed -i '' 's/i \* i \* i/i * i * i + 0/' ropes/src/Ropes/Table.hs
+check "a further folder gets all that can be shared" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret $" compiled
+change 's/i \* i \* i/i * i * i + 0/' ropes/src/Ropes/Table.hs
 check "splices that came from another folder run again with changed code, and their module isn't compiled" 0 "^compiled: Ropes.Table $" compiled
 cp ropes/src/Ropes/Table.hs "$tmp/one/ropes/src/Ropes/Table.hs"
 cp -R dist-newstyle/fhc/exact "$tmp/changed"
 folder six
-check "that module is kept with the changed code, too" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret $" compiled
+check "that module is kept with the changed code, too" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret $" compiled
 check "with the same object files" 0 "" same "$tmp/changed" '*.dyn_o'
 check "and the same records of splices" 0 "" same "$tmp/changed" '*.splices'
-sed -i '' 's/i \* i + 0/i * i + 0 + 0/' ropes/src/Ropes/Table.hs
+change 's/i \* i + 0/i * i + 0 + 0/' ropes/src/Ropes/Table.hs
 check "and its splices can run again there" 0 "^compiled: Ropes.Table $" compiled
 
 # A change before anything was built in a folder: nothing fits, but most modules don't see the change.
 folder seven
-sed -i '' 's/i \* i + 0/i * i + 0 + 0 + 0/' ropes/src/Ropes/Table.hs
-check "with a changed function in a new folder, only its module is compiled" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Table $" compiled
+change 's/i \* i + 0/i * i + 0 + 0 + 0/' ropes/src/Ropes/Table.hs
+check "with a changed function in a new folder, only its module is compiled" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret Ropes.Table $" compiled
 folder eight
-sed -i '' 's/i \* i + 0/i * i + 0 + 0 + 0/; s/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
-sed -i '' 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
-check "with a new function and a changed type, only those that use the type" 0 "^compiled: Climb Ropes Ropes.Calls Ropes.End (Ropes.End )?Ropes.Fast Ropes.Knot Ropes.Secret Ropes.Table $" compiled -v2
-check "what splices can run is known from the folder before: here it isn't what has changed" 0 "Ropes.Spliced: its splices can't run what has changed" cat "$tmp/out"
+change 's/i \* i + 0/i * i + 0 + 0 + 0/; s/(table)/(table, unseen)/' ropes/src/Ropes/Table.hs; printf 'unseen :: Int\nunseen = 1\n' >>ropes/src/Ropes/Table.hs
+change 's/^data Knot = .*/& | Tight/' ropes/src/Ropes/Knot.hs
+check "with a new function and a changed type, only those that use the type" 0 "^compiled: Climb Ropes Ropes.Calls Ropes.End (Ropes.End )?Ropes.Fast Ropes.Knot ${quick}Ropes.Secret Ropes.Table $" compiled -v2
+# fhc looks into object files only on Macs with Apple silicon.
+mac && [ "$arch" = ArchAArch64 ] && check "what splices can run is known from the folder before: here it isn't what has changed" 0 "Ropes.Spliced: its splices can't run what has changed" cat "$tmp/out"
 check "the program runs with all of them" 0 "^first first 41$" "$fhc" run climb
 cp -R dist-newstyle/fhc/exact "$tmp/near"; rm -rf dist-newstyle
 export FHC_SHARE=off
@@ -126,13 +134,13 @@ check "to the same interface files" 0 "" same "$tmp/near" '*.dyn_hi'
 cd "$tmp/one" || exit 1
 printf 'module Ropes.Made (make) where\ndata Stuff = Stuff\nmake :: Stuff\nmake = Stuff\n' >ropes/src/Ropes/Made.hs
 printf '{-# OPTIONS_GHC -Wmissing-signatures #-}\nmodule Ropes.Maker (maker) where\nimport Ropes.Made\nmaker = make\n' >ropes/src/Ropes/Maker.hs
-sed -i '' 's/^\( *\)Ropes.Table$/&\n\1Ropes.Made\n\1Ropes.Maker/' ropes/ropes.cabal
+change 's/^\( *\)Ropes.Table$/&\n\1Ropes.Made\n\1Ropes.Maker/' ropes/ropes.cabal
 check "a warning names a type that isn't in scope" 0 "maker :: Ropes.Made.Stuff$" "$fhc" build all
-folder nine; sed -i '' 's/(make)/(make, Stuff)/' ropes/src/Ropes/Made.hs
+folder nine; change 's/(make)/(make, Stuff)/' ropes/src/Ropes/Made.hs
 check "and is worded anew in a new folder where the type is in scope" 0 "maker :: Stuff$" "$fhc" build all
 
 folder three; echo second >ropes/word.txt
-check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast Ropes.Secret Ropes.Word $" compiled
+check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret Ropes.Word $" compiled
 check "and get its content" 0 "^second second 41$" "$fhc" run climb
 for f in "$FHC_CACHE"/modules/*/*/*.o; do echo damaged >"$f"; done
 folder four

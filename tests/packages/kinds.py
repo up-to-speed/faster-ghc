@@ -21,6 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 PROJECT, RECORDED = HERE + '/kinds/project', HERE + '/kinds/recorded'
 RESULTS = os.environ.get('FHC_KINDS_RESULTS') or ROOT + '/out/kinds'
 FHC = os.path.realpath(os.environ.get('FHC_PROGRAM') or ROOT + '/out/fhc')
+LOCALE = 'en_US.UTF-8' if sys.platform == 'darwin' else 'C.UTF-8'
 
 SHAPES = ['shapes']
 ALL_TARGETS = '''all shapes shapes:lib:shapes lib:shapes shapes:shapes corners lib:colors colors draw exe:draw shapes:exe:draw hidden spec test:spec shapes:test:spec listed
@@ -61,7 +62,7 @@ PLANNED = ('targets of build', 'wrong targets')
 
 def environment(home):
     keep = {k: os.environ[k] for k in ('PATH', 'DEVELOPER_DIR', 'SDKROOT', 'TMPDIR') if k in os.environ}
-    return {**keep, 'HOME': home, 'USER': 'kinds-' + str(os.getpid()), 'LANG': 'en_US.UTF-8', 'LC_ALL': 'en_US.UTF-8', 'TERM': 'dumb', 'FHC_CACHE': home + '/fhc', 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain'}
+    return {**keep, 'HOME': home, 'USER': 'kinds-' + str(os.getpid()), 'LANG': LOCALE, 'LC_ALL': LOCALE, 'TERM': 'dumb', 'FHC_CACHE': home + '/fhc', 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain'}
 
 
 class Place:

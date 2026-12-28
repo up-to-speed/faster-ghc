@@ -205,7 +205,7 @@ HOME = OUT + '/home'
 
 
 def environment(ours):
-    env = {'HOME': HOME, 'LC_ALL': 'en_US.UTF-8', 'PATH': os.path.dirname(GHC) + ':/usr/bin:/bin:/usr/sbin:/sbin', 'TMPDIR': os.environ.get('TMPDIR', '/tmp')}
+    env = {'HOME': HOME, 'LC_ALL': 'en_US.UTF-8' if sys.platform == 'darwin' else 'C.UTF-8', 'PATH': os.path.dirname(GHC) + ':/usr/bin:/bin:/usr/sbin:/sbin', 'TMPDIR': os.environ.get('TMPDIR', '/tmp')}
     if ours: env.update(FHC_GHC=GHC, FHC_GHC_ONLY='1', FHC_GHC_WHY='1', FHC_CACHE=OUT + '/cache')
     return env
 

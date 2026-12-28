@@ -17,7 +17,7 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --keep              leaves a package's folder in work/, with all logs
 snapshot.py show [STATE|NAME..]         the results: a line for each package, or all about those named
 snapshot.py in NAME COMMAND..           runs a command in the folder of a package that `run --keep` has left, in its sandbox and with its environment; `fhc` is the fhc to test
-snapshot.py report [--write]            the numbers and tables; --write puts them into docs/packages.md
+snapshot.py report [--write]            the numbers and tables. --write puts them into docs/packages.md: this platform's numbers beside those of the others, and the tables if it's a Mac
 
 Several `run` can work side by side; each package is one's own. A result is a file in results/, so a run that is stopped goes on where it was.
 
@@ -28,7 +28,7 @@ as those of pkg-config and other programs that packages look for. GHC 9.8.4 and 
 
 The packages are other people's programs. On a Mac, all that happens with one of them happens in one sandbox, which `run` starts for it: without network except for servers on this
 Mac, with write access only to the package's folder and the cache, without a look at your home folder, and with signals only for processes in the same sandbox."""
-import calendar, ctypes, errno, hashlib, json, mmap, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import calendar, ctypes, errno, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +45,7 @@ LIST, HOME, CACHE, WORK, RESULTS = (os.path.join(PLACE, x) for x in ('list', 'ho
 HACKAGE = HOME + '/.cache/cabal/packages/hackage.haskell.org'
 INDEX = HACKAGE + '/01-index.tar'
 MAC = sys.platform == 'darwin'
+LOCALE = 'en_US.UTF-8' if MAC else 'C.UTF-8'
 
 
 # The snapshot: what is in it, and in which order.
@@ -183,7 +184,7 @@ def environment(folder, home, **more):
     """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
     kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
-    return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': 'en_US.UTF-8', 'LC_ALL': 'en_US.UTF-8',
+    return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
 
@@ -605,13 +606,44 @@ def line(r):
 
 PAGE = ROOT + '/docs/packages.md'
 BEGIN, END = '<!-- written by tests/packages/snapshot.py report --write -->', '<!-- end -->'
+FIRST, LAST = '<!-- the platforms, written by tests/packages/snapshot.py report --write -->', '<!-- end of the platforms -->'
+# A file with the numbers of each platform that `report --write` has run on
+NUMBERS = HERE + '/results'
+PLATFORM = ('macOS' if MAC else 'Linux') + ' on ' + {'aarch64': 'arm64', 'x86_64': 'x86-64'}.get(platform.machine(), platform.machine())
 
 
 def report(words):
-    text = tables(Snapshot(), results())
-    if words != ['--write']: print(text); return
-    page = read(PAGE).decode()
-    write(PAGE, page[:page.index(BEGIN) + len(BEGIN)] + '\n' + text + page[page.index(END):])
+    s, all_ = Snapshot(), results()
+    own = numbers(all_)
+    if words != ['--write']: print('\n'.join(platforms([own])) + '\n\n' + tables(s, all_)); return
+    os.makedirs(NUMBERS, exist_ok=True)
+    write(f'{NUMBERS}/{PLATFORM.lower().replace(" on ", "-")}.json', json.dumps(own, indent=1) + '\n')
+    known = [read_json(os.path.join(NUMBERS, f), {}) for f in sorted(os.listdir(NUMBERS)) if f.endswith('.json')]
+    page = put(read(PAGE).decode(), FIRST, LAST, '\n'.join(platforms(sorted(known, key=lambda n: -n['packages tried']))) + '\n')
+    write(PAGE, put(page, BEGIN, END, tables(s, all_)) if MAC else page)
+
+
+def put(page, begin, end, text): return page[:page.index(begin) + len(begin)] + '\n' + text + page[page.index(end):]
+
+
+def numbers(all_):
+    """What the results of this platform come to."""
+    built = [r for r in all_.values() if r['state'] == 'built']
+    compared = [r['compared'] for r in built if r.get('compared')]
+    others = [(v['interface'], v['object']) for c in compared for v in c['others'].values()]
+    suites = [x for r in built for x in r.get('suites', {}).values()]
+    plans = [r['plan'] for r in all_.values() if 'same' in r.get('plan', {})]
+    return {'platform': PLATFORM, 'packages tried': len(all_), 'built with fhc': len(built), 'that only cabal with GHC builds': sum('ours' in states(r) for r in all_.values()),
+            'modules compared with `ghc -c`': sum(c['modules'] for c in compared), 'both files the same, byte for byte': sum(c['same'] for c in compared),
+            'the same but for numbers in names that nobody sees': others.count(('same', 'numbers')), 'different': sum(o != ('same', 'numbers') for o in others),
+            'test suites run': len(suites), 'that did something else than when GHC builds them': sum(map(is_worse, suites)),
+            'plans compared with cabal\'s': len(plans), 'other plans than cabal\'s': sum(not p['same'] for p in plans)}
+
+
+def platforms(known):
+    """A table with a column for each platform."""
+    return ['| | ' + ' | '.join(n['platform'] for n in known) + ' |', '|' + '---|' * (len(known) + 1),
+            *(f'| {k} | ' + ' | '.join(f'{n[k]:,}' for n in known) + ' |' for k in known[0] if k != 'platform')]
 
 
 def tables(s, all_):

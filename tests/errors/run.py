@@ -53,7 +53,7 @@ def known():
 
 def environment(real):
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "LC_ALL") if k in os.environ}
-    return dict(env, FHC_GHC=real, FHC_CACHE=os.environ.get("FHC_CACHE", TREE + "/out/fhc-cache"), HOME=OUT + "/home", TERM="dumb", LANG="en_US.UTF-8")
+    return dict(env, FHC_GHC=real, FHC_CACHE=os.environ.get("FHC_CACHE", TREE + "/out/fhc-cache"), HOME=OUT + "/home", TERM="dumb", LANG="en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
 
 def said(command, folder, env):
     try:

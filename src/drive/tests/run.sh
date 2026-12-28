@@ -2,7 +2,7 @@
 # Builds the example project beside this script in all the ways fhc has, and checks what comes out.
 # Needs ghc and cabal on PATH, and fhc built: `blood build fhc.main -o out/fhc`.
 # Usage: run.sh [WORD]    runs the checks whose names contain WORD, after those they rely on
-# FHC_COMPILER chooses the compiler, as for fhc. It is `ghc` where fhc has no compiler of its own: with another GHC than 9.8.4, and off macOS on arm64.
+# FHC_COMPILER chooses the compiler, as for fhc. It is `ghc` where fhc has no compiler of its own: with another GHC than 9.8.4, and on Windows.
 { # bash reads all of this before it runs anything, so the file can be edited meanwhile.
 here=$(cd "$(dirname "$0")" && pwd)
 fhc=${FHC_PROGRAM:-$here/../../../out/fhc}
@@ -27,7 +27,10 @@ finish() { "$fhc" clean; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
 # Whether fhc's own compilers can do the work of this GHC
-ported() { [ "$(ghc --numeric-version)" = 9.8.4 ] && [ "$(ghc --print-target-platform)" = aarch64-apple-darwin ]; }
+ported() {
+    [ "$(ghc --numeric-version)" = 9.8.4 ] || return 1
+    case "$(ghc --print-target-platform)" in aarch64-apple-darwin | x86_64-apple-darwin | aarch64-*-linux* | x86_64-*-linux*) ;; *) return 1 ;; esac
+}
 ported || export FHC_COMPILER=ghc
 
 # check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
@@ -36,6 +39,8 @@ check() {
     shift 3
     case "$name" in *"$only"*) ;; *) "$@" >/dev/null 2>&1; return ;; esac
     out=$("$@" 2>&1); code=$?
+    # Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+    case "$out" in *"Ticker: poll failed"*) out=$(perl -0pe 's/\S+: Ticker: poll failed: Interrupted system call: Interrupted system call\s//g' <<<"$out") ;; esac
     local good=1
     [ "$code" = "$want" ] || good=0
     if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$out" && good=0
@@ -530,8 +535,8 @@ printf 'packages: strand-1.0.tar.gz, tie, rope-1.0.tar.gz, knot-1.0.tar.gz\n' >c
 printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Tie.hs\n  build-depends: base, knot\n  default-language: Haskell2010\n' >tie/tie.cabal
 printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
 "$fhc" build all -v2 >log 2>&1
-# Elsewhere fhc has no linker of its own yet and builds one package after another, as cabal does.
-if mac; then check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
+# Where fhc can't generate code it builds one package after another, as cabal does, except on a Mac.
+if mac || ported; then check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
 else check "fhc builds packages that no store has, as cabal does" 0 "^ *Completed +knot-1.0 \(lib\)$" cat log; fi
 ported && check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
 check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run tie
