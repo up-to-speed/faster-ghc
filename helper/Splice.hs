@@ -268,13 +268,17 @@ client shared fd = go Nothing
       o <- output (exact c)
       number 1 o
       when (exact c) (fixed 0 o)
+      listen (apart c) (stdouts (common c))
       watched shared fd (act o)
       when (exact c) $ do
         p <- peek (start o)
         readIORef (uniques c) >>= pokeByteOff p 5
       -- What splices printed. Several modules may run splices at once; then any of them may
       -- pass on the text.
-      drain (stdouts (common c)) >>= \t -> bytesOf t o
+      (t, errors) <- drain (stdouts (common c))
+      if apart c then bytesOf t o >> bytesOf errors o else do
+        bytesOf (t <> errors) o
+        when (exact c) (bytesOf B.empty o)
       send fd o
       release o
 
@@ -391,33 +395,44 @@ foreign import ccall unsafe "chdir" c_chdir :: CString -> IO CInt
 ownDirectory _ = pure False
 #endif
 
--- | Standard output and error of the process go to a file without a name, for what splices print.
--- It holds the bytes from the last `drain` on.
-type Captured = MVar Fd
+-- | Standard output of the process goes to a file without a name, for what splices print, and so
+-- does standard error, unless a client wants it apart: then it goes to the second file. Each holds
+-- the bytes from the last `drain` on.
+type Captured = MVar (Fd, Fd)
 
 capture :: IO Captured
 capture = do
   dir <- getTemporaryDirectory
-  (file, h) <- openBinaryTempFile dir "splice.out"
-  hClose h
-  fd <- openFd file ReadWrite defaultFileFlags {append = True}
-  removeFile file
-  _ <- dupTo fd stdOutput
+  let nameless = do
+        (file, h) <- openBinaryTempFile dir "splice.out"
+        hClose h
+        openFd file ReadWrite defaultFileFlags {append = True} <* removeFile file
+  both <- nameless
+  errors <- nameless
+  _ <- dupTo both stdOutput
   -- Messages of the runtime linker go there too.
-  _ <- dupTo fd stdError
+  _ <- dupTo both stdError
   hSetBuffering stdout LineBuffering
-  newMVar fd
+  newMVar (both, errors)
 
--- | Everything printed since the last time.
-drain :: Captured -> IO B.ByteString
-drain c = withMVar c $ \fd -> do
+-- | Say where standard error goes from now on. Of clients that want different things at the same
+-- time, the last one gets its way.
+listen :: Bool -> Captured -> IO ()
+listen wanted c = withMVar c $ \(both, errors) -> void (dupTo (if wanted then errors else both) stdError)
+
+-- | Everything printed since the last time, and what went to the second file.
+drain :: Captured -> IO (B.ByteString, B.ByteString)
+drain c = withMVar c $ \(both, errors) -> do
   hFlush stdout
   hFlush stderr
-  size <- fromIntegral . fileSize <$> getFdStatus fd
-  if size == 0 then pure B.empty else do
-    _ <- fdSeek fd AbsoluteSeek 0
-    text <- BI.createAndTrim size (\p -> fromIntegral <$> fdReadBuf fd p (fromIntegral size))
-    text <$ setFdSize fd 0
+  (,) <$> taken both <*> taken errors
+  where
+    taken fd = do
+      size <- fromIntegral . fileSize <$> getFdStatus fd
+      if size == 0 then pure B.empty else do
+        _ <- fdSeek fd AbsoluteSeek 0
+        text <- BI.createAndTrim size (\p -> fromIntegral <$> fdReadBuf fd p (fromIntegral size))
+        text <$ setFdSize fd 0
 
 -- ---------------------------------------------------------------------------------------------
 -- Loading code
@@ -683,6 +698,8 @@ data Conn = Conn
   { common :: Shared
   , exact :: Bool
     -- ^ Whether the exact compiler is at the other end.
+  , apart :: Bool
+    -- ^ Whether it wants to have what splices print to standard error as a text of its own.
   , sock :: Fd
   , unit :: String
   , modul :: String
@@ -777,6 +794,7 @@ openingWith whole getExtensions s fd = do
   m <- str
   file <- str
   on <- getExtensions
+  streams <- if whole then (/= 0) <$> word8 else pure False
   base <- word
   which <- word64
   objs <- listOf ((\p f n -> (p, Code p f n (B.null p))) <$> chunk <*> str <*> word64)
@@ -785,7 +803,7 @@ openingWith whole getExtensions s fd = do
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
     mine <- ownDirectory dir
     free' <- newIORef False
-    Conn s whole fd u m file dir vars mine free' on
+    Conn s whole streams fd u m file dir vars mine free' on
       <$> newIORef (Map.fromList objs) <*> pure which
       <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []

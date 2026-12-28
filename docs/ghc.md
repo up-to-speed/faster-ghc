@@ -70,10 +70,13 @@ order. Up to three modules, or modules that all wait for each other, are compile
 in some tables, because `ghc --make` goes on counting from one module to the next. The interface files are the same. Code can differ, too, where some modules ask
 for `-O` in a pragma: `ghc --make` reads the interface of an installed module only once, with or without the bodies that can be inlined, as the first module needs it.
 
+On Linux every program names a temporary file of GHC's, `ghc_3.c` for instance, and so does every object with C code of its own. The number says how many such files GHC has made
+before, so it depends on all modules that come first. A module that may have C code therefore waits for them there, and the names come out as GHC's.
+
 **Splices, quasi-quotes and annotations run in a server**, the one that `fhc` has for projects ([design.md](design.md)). The first command that needs one starts it for the
 directory in which the command runs. It stays for the next commands, so a build that calls `ghc -c` for each module waits only once until the libraries are loaded. The
 server makes way for a new one when a package that it has loaded is built anew, and it ends after 20 minutes without work. At most eight of them run at once, those of `fhc`
-included. With `FHC_SERVER=off` the real GHC compiles such modules.
+included. With `FHC_SERVER=off` the real GHC compiles such modules. What splices print to standard output and to standard error comes out there again.
 
 An interface file names the object files that splices needed, those first that splices of earlier modules had loaded already. When `--make` compiles several modules with splices
 at once, that order can be another one than with `ghc --make`, as it can with `ghc --make -j`.
@@ -98,7 +101,7 @@ at once, that order can be another one than with `ghc --make`, as it can with `g
 
 | What | How |
 |---|---|
-| 332 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 388 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | Splices in modules of GHC's test suite, each module with a command of its own | `python3 -I tests/splices/run.py --command out/ghc` |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
