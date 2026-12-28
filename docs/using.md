@@ -7,10 +7,10 @@ Cubix, with the commands its agents use (138 modules, without optimization, on a
 
 | | cabal and GHC 9.8.4 | fhc |
 |---|---|---|
-| First build in a new checkout | 168 s | 5.7 s |
-| The same in a new worktree, once another one is built | 168 s | 1 s |
-| Function changed in its core module, which most others need | 111 s | 1.4 s |
-| Function added to a module that no other one imports | 7.2 s | 0.2 s |
+| First build in a new checkout | 166 s | 1.1 s |
+| The same in a new worktree, once another one is built | 166 s | 0.15 s |
+| Function changed in its core module, which most others need | 87 s | 0.1 s |
+| Function added to a module that no other one imports | 7.6 s | 0.1 s |
 | Nothing changed | 0.19 s | 0.01 s |
 
 **A project that asks for optimization gains more.** Another one of ours, 74 modules with `-O2`, takes 511 s with cabal, 59 s with cabal and `-O0`, and 1.2 s with fhc, which ignores
@@ -176,12 +176,16 @@ fhc says so on standard error, then cabal gets the same words:
 
 - **Commands**: `haddock`, `install`, `exec`, `update` and the rest.
 - **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
-- **Packages** with a custom `Setup.hs`, or a `cabal-version` newer than the Cabal library that
-  comes with the project's GHC.
+- **Packages** of the project with a `Setup.hs` or a `configure` script of their own (`build-type: Custom` or `Configure`).
+  Those you depend on fhc builds itself.
 - **Components** that are foreign libraries or `detailed` test suites, or that have signatures
-  (Backpack), `.chs` files (`c2hs`) or `-prof`. fhc still builds the others when you name them.
+  (Backpack), `.chs` files (`c2hs`) or `-prof`.
+- **Projects** with a package whose `cabal-version` is newer than the Cabal library that comes with the project's GHC.
 - **Projects with a compiler plugin of their own**, or a mixin for one of their own packages, if the GHC isn't 9.8.4: then one GHC process compiles all packages, and it can do neither.
 - **Targets** that name nothing in the project: cabal has the words for that.
+
+**One package or component of that kind doesn't slow down the others.** cabal only gets commands that need it. For `cabal build all`, fhc builds everything else first and hands cabal
+the rest, as in `build fancy`. If that is more than half of the work, cabal gets the whole command.
 
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). If the project's GHC is 9.8.4, the port has fhc compile and link in GHC's
 place, which gives the same files in much less time; [ghc.md](ghc.md#what-goes-to-the-real-ghc) says what still goes to GHC. With `FHC_COMPILER=ghc` GHC does all of it. The real cabal is

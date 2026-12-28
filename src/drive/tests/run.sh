@@ -454,7 +454,7 @@ printf '#!/bin/sh\ncase " $* " in *" --dry-run "*) exec "%s" "$@";; esac\necho "
 chmod +x "$tmp/gnu/cabal"; rm "$tmp/gnu/cp"
 printf '\nforeign-library ffi\n  type: native-shared\n  build-depends: base\n  other-modules: Ffi\n  hs-source-dirs: ffi\n  default-language: Haskell2010\n' >>app/app.cabal
 mkdir app/ffi; echo "module Ffi where" >app/ffi/Ffi.hs
-check "cabal builds a foreign library" 0 "^cabal gets: build all$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all
+check "cabal builds a foreign library, and only that" 0 "^cabal gets: build app:flib:ffi$" env "PATH=$tmp/gnu:$PATH" "$fhc" build all
 check "fhc still builds the rest" 0 "!cabal gets" env "PATH=$tmp/gnu:$PATH" "$fhc" build shapes shapely
 printf '#!/bin/sh\necho /another/ghc\n' >"$tmp/another-ghc"; chmod +x "$tmp/another-ghc"
 check "cabal gets an editor's session with another GHC" 0 "^cabal gets: --builddir=x v2-repl --with-compiler $tmp/another-ghc --with-hc-pkg ghc-pkg lib:shapes$" env "PATH=$tmp/gnu:$PATH" "$fhc" --builddir=x v2-repl --with-compiler "$tmp/another-ghc" --with-hc-pkg ghc-pkg lib:shapes
@@ -619,6 +619,42 @@ sed -i.bak 's/guest of/new guest of/' "$tmp/packages/guest-1.0/src/Guest.hs"; (c
 check "a new archive is unpacked" 0 "^\(\"new guest of core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
 rm -rf dist-newstyle/fhc/cabal/src
 check "and so is one whose files are gone" 0 "^\(\"new guest of core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
+# A repository has its archive, which nobody has fetched yet. The server ends when it is asked to, but at the latest after a minute.
+mkdir -p "$tmp/web/"{package,guest/1.0}; cp "$tmp/packages/guest-1.0.tar.gz" "$tmp/web/package"; cp "$tmp/packages/guest-1.0/guest.cabal" "$tmp/web/guest/1.0"; (cd "$tmp/web" && tar czf 00-index.tar.gz guest)
+cat >"$tmp/serve.py" <<'END'
+import functools, http.server, socketserver, sys, threading
+# Not an HTTPServer: that asks for this machine's name first, which can take half a minute.
+server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1]))
+print(server.server_address[1], flush=True)
+end = threading.Timer(60, server.shutdown)
+end.daemon = True
+end.start()
+server.serve_forever()
+END
+python3 -I "$tmp/serve.py" "$tmp/web" >"$tmp/port" 2>"$tmp/web.log" & web=$!
+for _ in {1..100}; do [ -s "$tmp/port" ] && break; sleep 0.1; done
+printf 'packages: core app\nrepository web\n  url: http://127.0.0.1:%s/\n  secure: False\nactive-repositories: web\n' "$(cat "$tmp/port")" >cabal.project
+fetched() { (unset http_proxy HTTP_PROXY all_proxy ALL_PROXY; "$fhc" update web >/dev/null 2>&1; "$fhc" build all -v2); }
+check "its archive is fetched if it isn't there" 0 "!leaving this to cabal$(served && echo '|rror')" fetched
+check "once" 0 '^1$' grep -c "GET /package/guest-1.0.tar.gz" "$tmp/web.log"
+check "and has what it should have" 0 '^\("new guest of core",(True|False)\)$' "$fhc" run -v0 app
+[ "${web:-0}" -gt 1 ] && kill "$web"
+
+# A package with a `Setup.hs` of its own is cabal's. That doesn't make the others so.
+mkdir -p "$tmp/hooked/"{plain,fancy}; cd "$tmp/hooked" || exit 1
+printf 'packages: plain fancy\n' >cabal.project
+printf 'cabal-version: 2.4\nname: plain\nversion: 1\nlibrary\n  exposed-modules: Plain\n  hs-source-dirs: src\n  build-depends: base\n  default-language: Haskell2010\n' >plain/plain.cabal
+printf 'executable plain\n  main-is: Main.hs\n  build-depends: base, plain\n  default-language: Haskell2010\n' >>plain/plain.cabal
+mkdir plain/src; printf 'module Plain where\nplain :: Int\nplain = 5\n' >plain/src/Plain.hs; printf 'import Plain\nmain :: IO ()\nmain = print plain\n' >plain/Main.hs
+printf 'cabal-version: 2.4\nname: fancy\nversion: 1\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal\nlibrary\n  exposed-modules: Fancy\n  build-depends: base\n  default-language: Haskell2010\n' >fancy/fancy.cabal
+printf 'import Distribution.Simple\nmain :: IO ()\nmain = writeFile "Fancy.hs" "module Fancy where\\nfancy :: Int\\nfancy = 6\\n" >> defaultMain\n' >fancy/Setup.hs
+printf 'module Fancy where\n' >fancy/Fancy.hs
+check "a package with a Setup.hs doesn't concern a program that doesn't need it" 0 "!leaving this to cabal" "$fhc" run -v2 plain
+check "nor the build of its package" 0 "!leaving this to cabal" "$fhc" build plain -v2
+check "a build of everything leaves it to cabal" 0 "^fhc: leaving this to cabal: fancy has build-type Custom.$" "$fhc" build all
+check "which builds only that" 0 "^fancy$" sh -c 'ls dist-newstyle/build/*/ghc-*/*/build/*.hi dist-newstyle/build/*/ghc-*/*/noopt/build/*.hi 2>/dev/null | sed "s,.*/,,; s/.hi$//" | tr A-Z a-z'
+printf 'module Plain where\nplain :: Bool\nplain = 5\n' >plain/src/Plain.hs
+check "it gets nothing to do if the rest doesn't compile" 1 "!leaving this to cabal" "$fhc" build all
 
 # cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
 mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
