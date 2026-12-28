@@ -382,6 +382,19 @@ def downloads_from_mirrors(w):
     w.server.ranges = False
     w.fetch(four=["404"])
 
+def other_curls(w):
+    """Downloads with a `curl` that doesn't know `--parallel`, and with one that mixes a progress meter into what it was asked to print. Nothing answers under the mirror's address."""
+    w.repo.mirrors = [w.server.url + "nowhere/"]
+    os.makedirs(w.home + "/tools")
+    w.more = {"PATH": w.home + "/tools:/usr/bin:/bin:" + os.path.dirname(GHC)}
+    parallel = "case \" $* \" in *\" --parallel \"*) %s ;; esac\nexec /usr/bin/curl \"$@\"\n"
+    for how in ["echo 'curl: option --parallel: is unknown' >&2; exit 2",
+                "/usr/bin/curl \"$@\" 2>&1 > /dev/null | sed 's/^/100 --  1359k     0    89    32  --:--:-- --:--:-- --:--:-- 2692k      /' >&2; exit 0"]:
+        with open(w.home + "/tools/curl", "w") as f: f.write("#!/bin/sh\n" + parallel % how)
+        os.chmod(w.home + "/tools/curl", 0o755)
+        w.fetch()
+        w.fetch("--keep-going", four=["404"])
+
 def unsigned(w):
     """A repository without signatures."""
     lib = "library\n  default-language: Haskell2010\n"
@@ -513,7 +526,7 @@ def addresses(w):
     for words in [["URL/tool-1.0.tar.gz"], ["URL/tool-1.0.tar.gz", "nosuch"], ["x:y"], ["foo-1.0", "URL/tool-1.0.tar.gz"], ["URL/no.tar.gz"], ["--lib", "URL/dir/lib-1.0.tar.gz"], ["foo"], ["foo:x"]]:
         w.run(["install", "--dry-run", "--installdir=" + w.home + "/bin", *[x.replace("URL/", w.server.url) for x in words]], "empty")
 
-TRIED = [imports, addresses, downloads, downloads_from_mirrors, unsigned, unsigned_downloads, news, arguments, nothing_configured, first_keys, wrong_once, wrong_always, bad_json, signatures, new_keys, unsigned_new_keys, mirrors, no_ranges, damaged_files, another_index, too_old, reading, odd_entries, old_index_first]
+TRIED = [imports, addresses, downloads, downloads_from_mirrors, other_curls, unsigned, unsigned_downloads, news, arguments, nothing_configured, first_keys, wrong_once, wrong_always, bad_json, signatures, new_keys, unsigned_new_keys, mirrors, no_ranges, damaged_files, another_index, too_old, reading, odd_entries, old_index_first]
 
 def play(what, program, world):
     w = world(program)
