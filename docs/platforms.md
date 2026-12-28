@@ -38,7 +38,8 @@ A project whose GHC compiles for another machine (`with-compiler: aarch64-linux-
 
 ## Set it up on Linux
 
-It needs GHC, a C compiler, `curl` and `tar`. Everything else is as on a Mac ([using.md](using.md)):
+It needs GHC, `git`, `curl`, `tar`, and to build fhc Clang 16 or newer with lld: the packages `clang` and `lld` on Ubuntu 24.04, `clang-19` and `lld-19` on Debian 12. fhc itself uses only GHC and the C
+compiler that GHC calls. Everything else is as on a Mac ([using.md](using.md)):
 
 ```sh
 git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc

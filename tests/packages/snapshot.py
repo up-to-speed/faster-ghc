@@ -183,7 +183,7 @@ def count_dependents(about):
 def environment(folder, home, **more):
     """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
-    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
+    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'LIBRARY_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
     return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
