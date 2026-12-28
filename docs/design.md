@@ -47,11 +47,12 @@ made yet, so GHC gets the object files on its command line.
 
 **What the exact compiler makes of a module serves in every folder** (`src/drive/shared.blood`). A module's entry in `~/.cache/fhc/modules` is found by all
 that is known before compiling: this fhc, the packages, options, text, and the hashes of the interfaces that it reaches. It lists what only compiling
-showed: the files that CPP and splices read, and the modules whose code splices ran, with their hashes. If those are the same here, the module is taken. Object files don't depend
+showed, with their hashes: the files that CPP, splices and the C compiler read, and the modules whose code splices ran. It also lists where a header was looked for before it was found
+(`src/drive/passed_over.blood`), because one that another folder has there would be taken instead. If all is the same here, the module is taken. Object files don't depend
 on the folder and are copied as clones, which take no space. Interface files name headers and object files by their full paths and have a hash of the
 options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. The record of its splices comes along, so
 they can run again alone here, too, and a module whose splices gave the same with changed code is kept once more, with the hashes of that code. A module
-stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), or if GHC compiled it.
+stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), if it asks CPP whether there is a file (`__has_include`), or if GHC compiled it.
 
 **If no entry fits, one with other imports may** (`src/drive/near.blood`). For each text of a module the cache also has the hashes of all interfaces with which its last
 eight results were compiled, and it keeps these interfaces. So fhc can tell what has changed below a module since a result was made, and treats the result like the module's files from an earlier
@@ -85,8 +86,11 @@ declarations too, but compiles every module again that imports one with a new ex
 of its own of the names that are used from the project's other packages (`Store.used_elsewhere`).
 
 **fhc also sees changes that GHC misses.** GHC compares hashes, and some things are in none of them: COMPLETE pragmas, annotations of a module, whether an instance may overlap, the
-fixity of a pattern synonym or an associated type, and what an associated type is in an instance next to its class. When one of these changes, `ghc --make` and cabal leave modules as
-they are that would come out different from nothing, or wouldn't compile.
+fixity of a pattern synonym or an associated type, what an associated type is in an instance next to its class, and the headers that the C code of a module includes. When one of these changes, `ghc --make`
+and cabal leave modules as they are that would come out different from nothing, or wouldn't compile. The same goes for a new header that comes before the one that a module included.
+
+**A file that appears can matter as much as one that changes.** A new `one/M.hs` takes the place of `two/M.hs` if `hs-source-dirs` names `one` first. So a build also notes where it looked for each module and header before it
+found one (`src/drive/passed_over.blood`), and "nothing to do" means that nothing is there still. cabal does so for modules.
 
 An object file that stays can differ from a new one in the numbers of local labels, because a module's names count, too. The same happens when GHC leaves a module alone.
 

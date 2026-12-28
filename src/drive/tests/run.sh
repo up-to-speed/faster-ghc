@@ -349,6 +349,19 @@ lost() { (cd "$tmp/lost" && "$fhc" build all); }
 check "the module that cabal writes needs no place in the list" 0 "Compiling Here" lost
 rm "$tmp/lost/Gone.hs"; edit "$tmp/lost/p.cabal" "  other-modules: Gone" ""
 check "a module is compiled again when the file of one that it imports is gone" 1 "Here.hs:2:1: error:$(code GHC-87110)" lost
+# A file that wasn't there takes the place of another one: a plain one beside a literate one, or one in a source folder that comes first.
+mkdir -p "$tmp/found/one" "$tmp/found/two"
+printf 'cabal-version: 3.0\nname: p\nversion: 0.1\nexecutable p\n  main-is: Main.hs\n  other-modules: Words\n  hs-source-dirs: one two\n  build-depends: base\n  default-language: Haskell2010\n' >"$tmp/found/p.cabal"
+printf 'module Main where\nimport Words\nmain :: IO ()\nmain = putStrLn it\n' >"$tmp/found/one/Main.hs"
+printf '> module Words where\n> it :: String\n> it = "literate in two"\n' >"$tmp/found/two/Words.lhs"
+found() { (cd "$tmp/found" && "$fhc" run -v0 p); }
+check "a literate module in a second source folder" 0 '^literate in two$' found
+printf 'module Words where\nit :: String\nit = "plain in two"\n' >"$tmp/found/two/Words.hs"
+check "a new file beside it takes its place" 0 '^plain in two$' found
+sed 's/in two/in one/' "$tmp/found/two/Words.hs" >"$tmp/found/one/Words.hs"
+check "and one in the first folder the place of both" 0 '^plain in one$' found
+rm "$tmp/found/one/Words.hs"
+check "until it is gone" 0 '^plain in two$' found
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo

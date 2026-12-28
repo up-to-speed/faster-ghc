@@ -170,6 +170,26 @@ check "to the same files" 0 "" same "$tmp/moved"
 cd "$tmp/moves/three" || exit 1; describe low Low ""; rm low/src/Mover.hs
 check "in a third folder the module is gone: what imports it can't be compiled" 1 "High.hs:3:1: error: .GHC-87110." "$fhc" build all
 
+# A header can stand in front of the one that was found somewhere else. The C code that a module brings along is made with headers, too, and a module can ask whether there is one.
+mkdir -p "$tmp/heads/one/app" "$tmp/heads/one/near" "$tmp/heads/one/far" "$tmp/heads/one/c"; cd "$tmp/heads/one" || exit 1
+echo 'packages: .' >cabal.project; touch near/other.h
+printf 'cabal-version: 3.0\nname: heads\nversion: 1.0\nexecutable heads\n  default-language: Haskell2010\n  hs-source-dirs: app\n  main-is: Main.hs\n  other-modules: Asks Code Words\n  include-dirs: near far\n  c-sources: c/deep.c\n  build-depends: base\n' >heads.cabal
+printf '{-# LANGUAGE CPP #-}\n#include "words.h"\nmodule Words where\nsaid :: String\nsaid = WORDS\n' >app/Words.hs; echo '#define WORDS "far"' >far/words.h
+printf '{-# LANGUAGE CPP #-}\nmodule Asks where\nasks :: String\n#if __has_include("asks.h")\nasks = "there"\n#else\nasks = "none"\n#endif\n' >app/Asks.hs
+printf '{-# LANGUAGE CApiFFI #-}\nmodule Code where\nimport Foreign.C.Types\nforeign import capi "code.h value CODE" code :: CInt\n' >app/Code.hs; echo '#define CODE 1' >far/code.h
+printf '#include "deep.h"\nlong deep(void) { return DEEP; }\n' >c/deep.c; echo '#define DEEP 2' >far/deep.h
+printf 'module Main where\nimport Asks\nimport Code\nimport Words\nforeign import ccall "deep" deep :: IO Int\nmain :: IO ()\nmain = deep >>= \\n -> putStrLn (unwords [said, asks, show code, show n])\n' >app/Main.hs
+for d in two three four; do cp -R . "$tmp/heads/$d"; done
+check "a project with headers" 0 "^far none 1 2$" "$fhc" run -v0 heads
+echo '#define WORDS "near"' >near/words.h; echo '#define CODE 3' >far/code.h
+check "a header in front of the one that was found is noticed, and a changed one for the C code of a module" 0 "^near none 3 2$" "$fhc" run -v0 heads
+cd "$tmp/heads/two" || exit 1
+check "with the same headers all serves elsewhere but the module that asks for one" 0 "^compiled: Asks $" compiled
+cd "$tmp/heads/three" || exit 1; echo '#define WORDS "beside"' >app/words.h; echo '#define CODE 4' >near/code.h; echo '#define DEEP 5' >c/deep.h; touch near/asks.h
+check "with others in front of them nothing does" 0 "^beside there 4 5$" "$fhc" run -v0 heads
+cd "$tmp/heads/four" || exit 1; echo '#define CODE 6' >far/code.h
+check "nor does a module's C code with another header" 0 "^far none 6 2$" "$fhc" run -v0 heads
+
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret Ropes.Word $" compiled
 check "and get its content" 0 "^second second 41$" "$fhc" run climb

@@ -107,7 +107,8 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
   (`addDependentFile`) runs in every worktree. `FHC_SHARE=off` does without all this.
 - **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
   fixity of a pattern synonym or associated type, or associated type in an instance next to its class. The same goes for a name in `reexported-modules` that now stands for another module of
-  the same package. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
+  the same package. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing. Nor does GHC notice a changed header that the C code of a `capi` import includes, or a new
+  header that now comes before the one that a module included.
   After a new DEPRECATED pragma or a change of `-W` options they don't bring the warnings about compiled modules up to date; fhc does.
 
 ### Other tools get their answers sooner
