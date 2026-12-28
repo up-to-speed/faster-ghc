@@ -404,3 +404,14 @@ laterInScrutinee !a !b z0 t0 s0 = go a b z0 t0 s0
     go x y z (More _ _ t) s = go x (y + 3) z t s
     go x y z (Under t) s = case same z x of !u -> go (x + 1) y u t s
     go _ _ _ _ _ = 0
+
+-- An array copied at a place that is a literal: GHC looks at the place, so the register that has it gets its number before those of the code around it.
+
+data Row s a = Row (MutableArray# s a) (SmallMutableArray# s a)
+
+copyInRow, copySmall :: Row s a -> State# s -> State# s
+copyInRow (Row m _) s = case copyMutableArray# m 5# m 7# 8# s of s1 -> copyMutableArray# m 0# m 3# 2# s1
+copySmall (Row _ m) s = copySmallMutableArray# m 1# m 2# 3# s
+
+copyBetween :: Row s a -> Row s a -> Int -> State# s -> State# s
+copyBetween x y (I# i) s = case x of { Row m _ -> case y of { Row n _ -> case copyMutableArray# m 5# n i 8# s of s1 -> copyMutableArray# n i m 7# 8# s1 } }
