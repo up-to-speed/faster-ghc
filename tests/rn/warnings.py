@@ -13,7 +13,7 @@ stay in out/warnings/PACKAGE.ghc.
                  desugarer warns, too (default: out/compile-tool). GHC compiles with `--make` here, and then knows where the names of the package's other
                  modules are; what it says of that is left out. So are packages in front of module names, because the tool doesn't know the visible ones.
   --show N       how many differences of a module (default 6)
-  -j N           packages at a time (default 3); run it through dev/slot.py -n N"""
+  -j N           packages at a time (default 3)"""
 import concurrent.futures, glob, os, re, shutil, subprocess, sys, tempfile, types
 
 HERE = os.path.dirname(os.path.realpath(__file__))

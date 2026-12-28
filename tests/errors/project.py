@@ -14,7 +14,7 @@ and .ours); GHC isn't asked again about a module that is there already.
   --splices    only modules that may have splices
   --plain      no mistakes: each module once as it is
   --alone      without GHC: prints what fhc leaves to GHC and what it accepts
-  -j N         processes at once (default 4); run this through dev/slot.py -n N
+  -j N         processes at once (default 4)
   --fhc FILE   the compiler (default out/fhc)
   --json FILE  writes all about each mistake to FILE, for packages.py
   --lines N    lines of each difference (default 12)"""

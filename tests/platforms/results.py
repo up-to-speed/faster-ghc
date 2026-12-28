@@ -12,7 +12,8 @@ RESULTS = os.path.join(HERE, 'results')
 PAGE = os.path.join(TREE, 'docs/platforms.md')
 BEGIN, END = '<!-- tests/platforms/run.sh writes this table -->', '<!-- end of the table -->'
 # The columns: what they are about, and the tests whose checks they count
-COLUMNS = [('The example project', ['driver']), ('Plans', ['cabal']), ('Generators and tools', ['alex', 'happy', 'hsc2hs', 'ghc_pkg', 'shake', 'cpp', 'tools']), ('Files', ['ghc'])]
+COLUMNS = [('The example project', ['driver', 'driver-own', 'driver-exact', 'driver-shared', 'driver-ghc']), ('Plans', ['cabal']), ('Errors', ['errors']), ('Files', ['ghc']),
+           ('Generators and tools', ['alex', 'happy', 'hsc2hs', 'ghc_pkg', 'shake', 'cpp', 'tools'])]
 SYSTEMS = {'apple-darwin': 'macOS', 'linux': 'Linux', 'unknown-linux': 'Linux', 'mingw32': 'Windows', 'unknown-mingw32': 'Windows'}
 PROCESSORS = {'aarch64': 'arm64', 'x86_64': 'x86-64'}
 
@@ -60,6 +61,8 @@ def count(text):
         elif line.startswith('FAILED  '):
             every += 1
             bad.append(re.sub(r': exit status \d+, wanted.*', '', line[8:]))
+        # The words are GHC's as well if fhc leaves the module to it.
+        elif m := re.match(r"(\d+) tests: (\d+) with GHC's words, (\d+) left to GHC", line): good, every = good + int(m[2]) + int(m[3]), every + int(m[1])
         elif re.match(r'\S', line) and (m := re.search(r'\b(\d+) of (\d+)\b', line)): good, every = good + int(m[1]), every + int(m[2])
     return good, every, bad
 

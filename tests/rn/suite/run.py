@@ -7,7 +7,7 @@ A PART is a piece of a folder's path in `testsuite/tests`: `rename`, `typecheck/
 GHC's answers go to `out/suite/ghc`; the trees that ours are equal to are deleted at once, because all together take 3 GB. Ours go to
 `out/suite/ours.txt`, a line for each module as src/exact/rn/suite/main.blood says; what isn't run this time stays there from the last time.
 
-  -j N         processes at once (default 4); run this through dev/slot.py -n N
+  -j N         processes at once (default 4)
   --bad        only modules that neither were the same nor refused by both the last time
   --again      ask GHC once more
   --show N     how many differences of each tree

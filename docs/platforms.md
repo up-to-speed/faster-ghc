@@ -10,8 +10,9 @@ The table with the results for each machine isn't here yet. These are its rows:
 - **The example project** (`src/drive/tests/run.sh`) is built, changed, broken, repaired, tested and run in all the ways that fhc has. A check fails if the result, the messages or what is compiled again
   are wrong. With another GHC than 9.8.4, and off macOS on arm64, the checks about fhc's own compilers are left out.
 - **Plans** (`tests/cabal`): fhc's answers against those recorded from cabal 3.14.1.0, for 157 packages from Hackage, whole sessions, updates, and damaged files.
-- **Generators and tools**: alex, happy, hsc2hs, ghc-pkg, shake and the C preprocessor against the originals.
+- **Errors** (`tests/errors`): what modules and projects with a mistake print, word for word against GHC and cabal.
 - **Files** (`tests/ghc`): what `fhc --as-ghc` writes and says, byte for byte against GHC.
+- **Generators and tools**: alex, happy, hsc2hs, ghc-pkg, shake and the C preprocessor against the originals.
 
 [packages.md](packages.md) says for each platform how many modules of other people's packages come out as GHC's, byte for byte.
 

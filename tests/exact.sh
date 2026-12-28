@@ -1,7 +1,8 @@
 #!/bin/bash
 # exact.sh: the tests of the exact compiler that don't compile whole packages: unit tests, compile cases (tests/compile), refused modules (tests/errors) and the
 # suites of single stages, all at the same time. Takes about a minute, most of it for building one program that has all tools in it (src/exact/tools). What each suite prints is in
-# out/suites/NAME.txt. SLOT is put before each command: on a machine with other work, SLOT="python3 -I dev/slot.py" waits until there is room.
+# out/suites/NAME.txt. SLOT is put before each command, followed by `-n` and
+# the number of processes: on a machine with other work it can be a program that waits until there is room.
 cd "$(dirname "$0")/.."; command -v blood > /dev/null || . tools/env.sh
 mkdir -p out/suites; begin=$SECONDS
 slot() { n=$1; shift; if [ -n "$SLOT" ]; then $SLOT -n $n "$@"; else "$@"; fi; }

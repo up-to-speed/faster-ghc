@@ -70,7 +70,7 @@ class Compiler:
         real = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
         self.folder, self.real = folder, os.path.realpath(real)
         self.ours = os.path.realpath(os.environ.get('TOOL') or ROOT + '/bin/tools/ghc')
-        program = ROOT + '/out/fhc' if self.ours.endswith('/bin/tools/ghc') else self.ours
+        program = self.ours.removesuffix('/bin/tools/ghc') + '/out/fhc' if self.ours.endswith('/bin/tools/ghc') else self.ours
         if not os.path.exists(program): sys.exit(f'{program} is missing: build it with tools/build.sh')
         self.build = digest(content(program))
         env = {k: os.environ[k] for k in ('PATH', 'TMPDIR') if k in os.environ}
