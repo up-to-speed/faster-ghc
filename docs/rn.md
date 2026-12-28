@@ -72,5 +72,4 @@ unless finding them costs time; ask `tc.gbl.warnings.has_name(flag)` before you 
 
 ## What is missing
 
-- **Errors that wait until the program runs** (`-fdefer-type-errors` and its relatives), because GHC puts the texts of its messages into the program.
 - **`OverloadedRecordUpdate` and `signature` files.**

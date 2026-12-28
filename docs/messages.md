@@ -20,6 +20,7 @@ ever compiled silently.
 | `msg/unsolved` | `Tc/Errors` | which of the constraints that can't be solved are told, and in which order |
 | `msg/{mismatch,no_instance,unbound,holes}` | `Tc/Errors`, `Tc/Errors/Ppr`, `Rename/Unbound` | the reports about them: types that don't match, missing or ambiguous instances, names that aren't in scope and what GHC suggests, holes in types |
 | `msg/hole_fits` | `Tc/Errors/Hole` | the values in scope that fit into a typed hole |
+| `msg/late` | `Tc/Errors`, `Tc/Types/EvTerm`, `Core/SimpleOpt` | errors that wait until the program gets there |
 | `msg/tc_errors` | `Tc/Errors/Ppr`, `Tc/Errors/Types` | the errors of the type checker, whose words stand at the place that notices them |
 | `tc/deriv_errors` | `Tc/Errors/Ppr`, `Tc/Deriv/Utils` | why an instance can't be derived |
 | `tc/attempt` | `Tc/Utils/Monad` (`recoverM`, `checkNoErrs`, ..) | going on with the next declaration after an error |
@@ -29,8 +30,9 @@ ever compiled silently.
 
 - **A warning is a value until the module is done.** `tc.warn_of(flag, place, msg)` notes it without contexts, `warn_here` and `warn_at` with those of the place. GHC has the same two kinds
   (`addDiagnostic` and `addDiagnosticTc`), and which one it calls decides whether the message has bullets. A flag of `""` is a warning that has none.
-- **Nothing is worded unless its flag is on.** The text is made at the end (`tell_warnings`), when all types are known. What can change until then (types with unification variables)
-  is zonked and tidied when the warning is noted, as in GHC.
+- **Nothing is worded unless its flag is on.** The text is made at the end (`tell_warnings`), because it may need interface files, and GHC reads them only then. The types in it are those of the
+  time when the warning is noted: they are zonked and tidied then, as in GHC. But the last zonking changes types where they are, these too. So a message notes how many such changes there were
+  (`Warning.since`), and while its text is made, the later ones are taken back (`core/changes`).
 - **Contexts are a chain.** `push_ctxt(what)` adds one, `leave` and `pop_ctxt` take it off. A context holds nodes and names, never text, so the type checker pays one entry of a vector for it.
 - **A message that nobody has ported is `.Unported`,** and a document that can't be printed like GHC's sets `p.is_partial`. Then the text is empty. Never print a guess.
 - **Names are printed as the module sees them:** `NameStyle.InScope { gres }` is GHC's `NamePprCtx`. A name that isn't in scope gets its module in front. If the user couldn't import that
@@ -61,7 +63,10 @@ GHC prints five groups, one after the other. Within a group it sorts by place.
 
 Two options have a warning of their own, but always leave the module to GHC: `-fpackage-trust` without a Safe Haskell flag, and the old names of extensions (`-fffi`, `-farrows`).
 
-A module with an error that waits until the program runs (`-fdefer-type-errors`, `-fdefer-typed-holes`) goes to GHC as a whole, not only for the text: the program has to contain the message.
+**Errors can wait until the program gets there** (`-fdefer-type-errors`, `-fdefer-typed-holes`, `-fdefer-out-of-scope-variables`). Then the compiler only warns, and the program has the text
+once more: in the place of the evidence that is missing stands a call of `typeError` with it (`Tc.error_term`). That text has no hints, and "(deferred type error)" below it. GHC makes it when its
+simple optimiser or the simplifier gets there, and what it reads for it gives numbers to names; `msg/late` goes through the program in the same order. Errors in types never wait, nor do those that
+the renamer finds.
 
 The driver itself warns about modules that are missing from the `.cabal` file (`-Wmissing-home-modules`). It also warns about packages that no module needs
 (`-Wunused-packages`), but counts a package as used if only a branch of an `#if` needs it.
