@@ -17,7 +17,7 @@ case "$(uname -sm)" in
     echo "Blood $ver has no compiler for $(uname -sm); docs/platforms.md says where fhc runs" >&2; exit 1 ;;
 esac
 [ -x "$dir/blood" ] && { echo "already installed: $dir"; exit 0; }
-tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+tmp="$(mktemp -d)" || exit 1; trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$ver/blood-$ver-$platform.tar.gz" -o "$tmp/blood.tgz"
 if command -v sha256sum >/dev/null; then check=sha256sum; else check="shasum -a 256"; fi
 echo "$sum  $tmp/blood.tgz" | $check -c - >/dev/null

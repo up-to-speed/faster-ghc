@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 . tools/env.sh
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 fhc=$FHC_PROGRAM
 if [ -z "$fhc" ]; then
     fhc=$tmp/fhc

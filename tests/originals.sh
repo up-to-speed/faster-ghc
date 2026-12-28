@@ -3,7 +3,7 @@
 # Fetches the sources from Hackage. Needs GHC and cabal on the PATH. Puts each into ORIGINALS/VERSION.
 set -e -o pipefail
 tool=$1; mkdir -p "$2"; to=$(cd "$2" && pwd); shift 2
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 for v in "$@"; do
     mkdir "$tmp/$v"; cd "$tmp/$v"
     packages=$tool-$v

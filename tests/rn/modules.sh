@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 ulimit -s 65520
 root=$PWD
 tool=${TOOL:-$root/out/module-tool}
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/dump" "$work/o"
 cd tests/rn/modules || exit 1

@@ -9,7 +9,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); project=$(cd "$1" && pwd) || exit 1; shift
 cd "$here/../.."; command -v blood > /dev/null || . tools/env.sh
-tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1; trap 'rm -rf "$tmp"' EXIT
 blood build fhc.main -o "$tmp/fhc" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 export FHC_HOME=$PWD FHC_CACHE=$tmp/cache
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config" && cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"

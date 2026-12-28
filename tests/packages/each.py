@@ -8,6 +8,8 @@ import json, os, re, shutil, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
+# The environment that GHC gets, if not this program's own.
+ENVIRONMENT = None
 # `_LcAbC_info`, `_sX1_closure`, `lvl_rX2`: the number of a local name is a letter and digits to base 62.
 NUMBER = re.compile(rb'(?<![0-9A-Za-z])(_?L?)([a-zA-Z])[0-9a-zA-Z]+(?=_|$)')
 
@@ -49,7 +51,7 @@ def shown(path):
     return text.split('\n')
 
 
-def lines_that_differ(a, b, most=6):
+def lines_that_differ(a, b, most):
     x, y = shown(a), shown(b)
     in_x, in_y = set(x), set(y)
     return ['      GHC  ' + l for l in x if l not in in_y][:most] + ['      fhc  ' + l for l in y if l not in in_x][:most]
@@ -61,18 +63,18 @@ class Module:
         self.iface, self.object, self.words = m['iface'], m['object'], words
         self.dir, self.out = unit['dir'], '%s/%s/%s%s' % (out, unit['id'], m['name'], '-boot' if m['boot'] else '')
 
-    def compare(self):
-        """How the files differ from GHC's: a pair of words, and lines to print."""
+    def compare(self, most=6):
+        """How the files differ from GHC's: a pair of words, and lines to print, `most` of each compiler's."""
         os.makedirs(os.path.dirname(self.out), exist_ok=True)
         # As the driver names it: it is in strings of the program.
         file = os.path.relpath(self.file, self.dir) if self.file.startswith(self.dir + '/') else self.file
-        r = subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '-w', '@' + self.words, file, '-o', self.out + '.dyn_o', '-ohi', self.out + '.dyn_hi'],
-                           cwd=self.dir, capture_output=True, text=True, errors='replace')
+        r = subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, file, '-o', self.out + '.dyn_o', '-ohi', self.out + '.dyn_hi'],
+                           cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
         if r.returncode: return 'GHC fails', '', r.stderr.split('\n')[:8]
         notes = []
         mine, theirs = read(self.iface), read(self.out + '.dyn_hi')
         iface = 'same' if mine == theirs else 'different'
-        if mine != theirs: notes += lines_that_differ(self.out + '.dyn_hi', self.iface)
+        if mine != theirs: notes += lines_that_differ(self.out + '.dyn_hi', self.iface, most)
         if self.boot: return iface, 'same', notes
         mine, theirs = read(self.object), read(self.out + '.dyn_o')
         object_ = 'same' if mine == theirs else 'numbers' if shape(mine) == shape(theirs) else 'different'

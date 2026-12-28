@@ -8,7 +8,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 . tools/env.sh
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 blood build fhc.alex.main -o "$tmp/alex" --dev > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 status=0
 python3 -I tests/generators.py check alex "$tmp/alex" $1 || status=1

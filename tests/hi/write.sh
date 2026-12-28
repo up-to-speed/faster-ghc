@@ -11,7 +11,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 sh tests/build-tool.sh fhc.exact.core.hitool.main "$tmp/hi" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 tools/oracle/stages/build.sh "$PWD/out/stages" 2> /dev/null
 out/stages --builtin "$tmp/builtin"

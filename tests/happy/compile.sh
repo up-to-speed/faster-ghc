@@ -3,7 +3,7 @@
 # error if a parser does something else than it should.
 happy=$1 ghc=$2
 here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 good=0 all=0
 
 # try NAME WANTED COMMAND: runs the command in a new directory, and then the program t that it makes. With WANTED, that

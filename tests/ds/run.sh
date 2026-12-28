@@ -10,7 +10,7 @@ set -e
 cd "$(dirname "$0")/../.."
 command -v blood > /dev/null || . tools/env.sh
 ulimit -s 65520
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 sh tests/build-tool.sh fhc.exact.core.dstool.main "$tmp/ds" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 [ $# = 0 ] || tools/oracle/stages/build.sh
 

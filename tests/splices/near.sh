@@ -3,7 +3,7 @@
 # 4 GB from each other and ends the process; if it ever stops doing that, Near.c isn't needed any longer. Only for macOS. Needs `ghc` and `cc`.
 [ "$(uname)" = Darwin ] || { echo "ok      (nothing to test here: only macOS scatters an object's parts)"; exit 0; }
 cd "$(dirname "$0")/near" || exit 1
-out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+out=$(mktemp -d) || exit 1; trap 'rm -rf "$out"' EXIT
 export MACOSX_DEPLOYMENT_TARGET=11.3   # as GHC's own programs, or the linker warns
 for source in parts.c fill.c ../../../helper/Near.c; do cc -Wall -c $source -o "$out/$(basename $source .c).o" || exit 1; done
 ghc -v0 -dynamic -threaded -package-env - -package ghci -outputdir "$out" Load.hs "$out/fill.o" "$out/Near.o" -o "$out/load" || exit 1

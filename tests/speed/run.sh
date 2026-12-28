@@ -9,7 +9,7 @@
 # Times differ by 10% and more from run to run, instruction counts by 0.2%: look at those first.
 cd "$(dirname "$0")/../.." || exit 1
 command -v blood > /dev/null || . tools/env.sh
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 for tool in fhc.main:fhc fhc.linktool.main:linktool fhc.speed.main:stages fhc.speed.backend.main:backend fhc.exact.cmm.tool.main:cmm fhc.exact.ncg.tool.main:ncg fhc.exact.asm.tool.main:asm; do
     blood build "${tool%:*}" -o "$tmp/${tool#*:}" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

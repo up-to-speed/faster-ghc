@@ -9,7 +9,7 @@
 # About one file in a hundred is too much for GHC: it writes instructions that don't exist. Ours must hand over the same files.
 cd "$(dirname "$0")/../.."
 export real=${GHC:-$(command -v ghc)} ours=${OURS:-$PWD/out/ghc} random=$PWD/tests/ncg/random_cmm.py
-export tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; export tmp; trap 'rm -rf "$tmp"' EXIT
 one() {
     mkdir "$tmp/$1"; cd "$tmp/$1"; level=-O$(($1 % 2 * 2))
     python3 -I "$random" "$1" 5 > r.cmm

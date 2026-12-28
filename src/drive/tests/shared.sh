@@ -4,7 +4,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 fhc=${FHC_PROGRAM:-$root/out/fhc}
-tmp=$(cd "$(mktemp -d)" && pwd -P)
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1
 export FHC_CACHE=$tmp/cache FHC_COMPILER=exact
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"

@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 here=$PWD/tests/link
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 . tools/env.sh
 blood build fhc.linktool.main -o "$tmp/link" --dev > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk

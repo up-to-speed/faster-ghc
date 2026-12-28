@@ -7,7 +7,7 @@
 # GHC=PROGRAM                    the GHC that compiles Shakefiles; without it the first `ghc` in the search path
 set -e
 cd "$(dirname "$0")/../.."
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 if [ -z "$OURS" ]; then
     . tools/env.sh
     blood build fhc.shake.main.main -o "$tmp/shake" --dev > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

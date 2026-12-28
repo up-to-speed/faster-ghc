@@ -3,7 +3,7 @@
 # end with an error if they find other tokens than they should.
 alex=$1 ghc=$2; shift 2
 here=$(cd "$(dirname "$0")" && pwd)
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 good=0 all=0
 for version in "${@:-3.5.4.2}"; do
     for t in tokens unicode tokens_monad_bytestring; do

@@ -8,7 +8,7 @@
 # OURS=PROGRAM       tests that program instead of building one
 set -e
 cd "$(dirname "$0")/../.."
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
 if [ -z "$OURS" ]; then
     . tools/env.sh
     blood build fhc.ghc_pkg.main -o "$tmp/ghc-pkg-program" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

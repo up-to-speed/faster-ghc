@@ -178,8 +178,10 @@ fhc says so on standard error, then cabal gets the same words:
   comes with the project's GHC.
 - **Components** that are foreign libraries or `detailed` test suites, or that use Backpack, `c2hs`
   or `-prof`. fhc still builds the others when you name them.
+- **Targets** that name nothing in the project: cabal has the words for that.
 
-If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). The real one is
+If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). If the project's GHC is 9.8.4, the port has fhc compile and link in GHC's
+place, which gives the same files in much less time; [ghc.md](ghc.md#what-goes-to-the-real-ghc) says what still goes to GHC. With `FHC_COMPILER=ghc` GHC does all of it. The real cabal is
 only started for commands that the port lacks, such as `fetch`, `user-config` and `upload`, and always with `FHC_PLANNER=cabal`.
 
 fhc chooses the versions of the packages you depend on itself, and makes the plan that your cabal would make, if that is version 3.10.3, 3.12, 3.14, 3.16 or 3.18. If it is

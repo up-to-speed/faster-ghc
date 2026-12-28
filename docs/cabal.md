@@ -52,6 +52,9 @@ compiled. The driver (`src/drive`) uses `plan_project` of this folder to plan, a
 the store. A program that wants a whole command calls `fhc.cabal.main.run`; `fhc.cabal.has_command` says whether there is
 one for these words.
 
+**fhc can compile in GHC's place.** If `run` gets the path of fhc, it calls `fhc --as-ghc` wherever it would call GHC 9.8.4, except for sessions and documentation.
+`Compiler.by_stand_in` puts it there only when a command starts, so names, hashes and messages stay those of GHC.
+
 **GHC's own ghc-pkg and hsc2hs run inside this program** (`src/ghc_pkg`, `src/hsc2hs`), which saves 50 ms for each unit and 230 ms
 for each `.hsc` file. A component's `.hsc` files are converted at the same time. `setup/inside.blood` recognises both programs by the
 scripts that GHC installs. Any other program in their place is started, and so is hsc2hs itself for a file with a mistake in it.

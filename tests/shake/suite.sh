@@ -5,7 +5,7 @@
 set -u
 program=$1 source=$2
 shift 2
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 1
 mkdir "$work/home"
 cp -R "$source" "$work/shake"
 chmod -R u+w "$work/shake"

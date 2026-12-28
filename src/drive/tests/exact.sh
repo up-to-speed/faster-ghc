@@ -4,7 +4,7 @@
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 fhc=${FHC_PROGRAM:-$root/out/fhc}
-tmp=$(cd "$(mktemp -d)" && pwd -P)
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1
 # Without shared modules: with them, a second run of this test would find what the first one compiled.
 export FHC_CACHE=${FHC_CACHE:-$tmp/cache} FHC_COMPILER=exact FHC_SHARE=off
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
@@ -79,6 +79,13 @@ sed -i '' '1s/^/{-# OPTIONS_GHC -Wunused-matches #-} /' ropes/strands/Ropes/Stra
 warned() { "$fhc" build all >"$tmp/out" 2>&1 && ! grep "^GHC compiles" "$tmp/out" && cat "$tmp/out"; }
 check "a warning needs no GHC, and has the path from the project's directory" 0 "^ropes/strands/Ropes/Strand.hs:[0-9]+:7: warning: \[GHC-40910\] \[-Wunused-matches\]$" warned
 sed -i '' '1s/^{-# OPTIONS_GHC -Wunused-matches #-} //; $d' ropes/strands/Ropes/Strand.hs
+
+# `script` gives a program a terminal.
+at_terminal() { TERM=xterm script -q /dev/null "$@" </dev/null | tr -d '\r' | grep $'\e'; }
+same_colours() { at_terminal "$fhc" build all | sed 's|ropes/src|src|' >"$tmp/colours"; (cd ropes && at_terminal ghc -fno-code src/Ropes/Calls.hs) | diff "$tmp/colours" - && cat "$tmp/colours"; }
+echo "wrong = not 'x'" >>ropes/src/Ropes/Calls.hs
+check "at a terminal errors have GHC's colours" 0 "31merror" same_colours
+sed -i '' '$d' ropes/src/Ropes/Calls.hs
 
 # What is new in an interface concerns only the modules that see it. The others get its hashes, so their interface files are those of a build from nothing.
 cat >ropes/src/Ropes/Asked.hs <<'END'

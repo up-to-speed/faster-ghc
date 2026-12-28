@@ -2,17 +2,20 @@
 # Builds the example project beside this script in all the ways fhc has, and checks what comes out.
 # Needs ghc and cabal on PATH, and fhc built: `blood build fhc.main -o out/fhc`.
 # Usage: run.sh [WORD]    runs the checks whose names contain WORD, after those they rely on
-# FHC_COMPILER chooses the compiler, as for fhc. With another GHC than 9.8.4 on PATH, for which fhc has no compiler of its own, set it to `ghc`.
+# FHC_COMPILER chooses the compiler, as for fhc. It is `ghc` where fhc has no compiler of its own: with another GHC than 9.8.4, and off macOS on arm64.
 { # bash reads all of this before it runs anything, so the file can be edited meanwhile.
 here=$(cd "$(dirname "$0")" && pwd)
 fhc=${FHC_PROGRAM:-$here/../../../out/fhc}
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || exit 1
 umask 022
 only=${1:-}
 export FHC_CACHE=${FHC_CACHE:-$tmp/cache}
 # A home folder of their own: cabal and fhc write logs, stores and caches there. It has a copy of the package index.
 mkdir -p "$tmp/home/.cache/cabal" "$tmp/home/.config"
-if [ -d "$HOME/.cache/cabal/packages" ]; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+mac() { [ "$(uname)" = Darwin ]; }
+if [ -d "$HOME/.cache/cabal/packages" ]; then
+    if mac; then cp -cR "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; else cp -R "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
+fi
 export HOME=$tmp/home
 # Packages are optimized behind a build only where that is tested.
 export FHC_PACKAGES=plain
@@ -24,7 +27,8 @@ finish() { "$fhc" clean; rm -rf "$tmp"; }
 trap finish EXIT
 failures=0
 # Whether fhc's own compilers can do the work of this GHC
-ported() { [ "$(ghc --numeric-version)" = 9.8.4 ]; }
+ported() { [ "$(ghc --numeric-version)" = 9.8.4 ] && [ "$(ghc --print-target-platform)" = aarch64-apple-darwin ]; }
+ported || export FHC_COMPILER=ghc
 
 # check NAME EXIT-STATUS PATTERN COMMAND…: PATTERN has to match the output; `!X` means X must not.
 check() {
@@ -56,6 +60,8 @@ stop() {
 }
 # Whether fhc's server works with this GHC. With others cabal and GHC do everything themselves.
 served() { case "$(ghc --numeric-version)" in 9.6.* | 9.8.* | 9.10.* | 9.12.* | 9.14.*) ;; *) return 1 ;; esac; }
+# change FILE SCRIPT…: sed that writes into the file, which each system has its own option for
+change() { cp "$1" "$tmp/unchanged"; local file=$1; shift; sed "$@" "$tmp/unchanged" >"$file"; }
 
 internal=shapes/src/Data/Shape/Internal.hs
 # Something cabal fetched, and a cp like GNU's, which refuses macOS's options.
@@ -64,7 +70,8 @@ printf '#!/bin/sh\nexit 1\n' >"$tmp/gnu/cp"; chmod +x "$tmp/gnu/cp"
 check "a first build compiles everything" 0 "Linking .*shapely" env FHC_PLANNER=cabal "PATH=$tmp/gnu:$PATH" "$fhc" build all
 [ $failures = 0 ] || exit 1
 check "cabal's git checkouts are reused" 0 "" test -d dist-newstyle/fhc/cabal/src/fetched
-plan() { sed 's/"time":[0-9]*//g' dist-newstyle/fhc/plan.json; }
+# Only fhc's own planner says where files would be installed.
+plan() { sed -E 's/"time":[0-9]*//g; s/"dirs":\[[^]]*\]//g; s/"sense":"[^"]*"//' dist-newstyle/fhc/plan.json; }
 plan >"$tmp/plan"
 # `other` is a compiler that isn't used here.
 other=ghc
@@ -116,7 +123,8 @@ printf 'module Hopeless where\nhope :: Int\nhope = 0\n' >"$tmp/hopeless/Hopeless
 hopeless() { (cd "$tmp/hopeless" && "$fhc" "$@"); }
 check "a package is built without test suites that nothing fits" 0 "Compiling Hopeless" hopeless build all
 check "that isn't planned anew each time" 0 "^Up to date$" hopeless build all
-check "with cabal's words for those who want the tests" 1 "Error: \[Cabal-7107\]" hopeless test all
+check "with cabal's words for those who want the tests" 1 "because the solver picked a plan that does not include the test suites" hopeless test all
+check "or insist on them" 1 "Error: \[Cabal-7107\]" hopeless build all --enable-tests
 check "and they change nothing" 0 "^Up to date$" hopeless build all
 hopeless clean
 # Two suites that wait for each other: only if both run at once does either pass.
@@ -168,7 +176,8 @@ check "also if it is shown as it comes" 0 "$meeting" pair test all --test-show-d
 check "a program runs with arguments" 0 "^hello$" "$fhc" run shapely -- hello
 check "C files find the headers of other packages in the project" 0 "^twice 18.0$" "$fhc" run shapely
 check "-v0 prints only the program's output" 0 "!Up to date" "$fhc" run -v0 shapely -- hello
-place=dist-newstyle/build/$(uname -m | sed s/arm64/aarch64/)-osx/ghc-$(ghc --numeric-version)/app-1.0
+platform=$(ghc --print-target-platform)
+place=dist-newstyle/build/${platform%%-*}-$(if mac; then echo osx; else echo linux; fi)/ghc-$(ghc --numeric-version)/app-1.0
 check "list-bin names the place where cabal puts the program" 0 "/$place/x/shapely/build/shapely/shapely$" "$fhc" list-bin shapely
 program=$place/x/shapely/build/shapely
 check "the program is there" 0 "^hello$" $program/shapely hello
@@ -214,7 +223,7 @@ if [ -z "$FHC_COMPILER" ]; then
     check "also those of a library with C code" 0 "^Data.Shape.Greeting$" for_editor shapes/src/Data/Shape/Greeting.hs '/^Data/p'
     check "whose modules GHC finds" 0 "^Circle 1.0$" noted -e "Data.Shape.Circle 1"
     check "a file stands for its component when it is built, too" 0 "!GHC|cabal" "$fhc" build shapes/src/Data/Shape.hs
-    check "a file that no component has is left to cabal" 1 "leaving this to cabal" "$fhc" build shapes/nested/discover.sh
+    check "about a file that no component has cabal says that it is no script" 1 "Cabal-7121" "$fhc" build shapes/nested/discover.sh
 fi
 # A GHC whose programs run on another machine. No fhc has a part in such a project yet, nor has its port of cabal.
 mkdir -p "$tmp/other"
@@ -245,12 +254,14 @@ if [ "$FHC_COMPILER" = ghc ]; then
 fi
 
 shapely=$(readlink "$("$fhc" list-bin shapely)")
-# Another process makes one library of all packages, and the next build that links uses it.
 relink() { rm "$shapely"; echo "-- once more" >>$internal; "$fhc" build all; }
+libraries() { if mac; then otool -L "$1"; else readelf -d "$1"; fi; }
+# Another process makes one library of all packages, and the next build that links uses it. Only fhc's own linker does so.
+if mac; then
 bundled() {
     for _ in $(seq 60); do
         FHC_BUNDLE=always relink >/dev/null || return 1
-        otool -L "$shapely" | grep packages.dylib && return
+        libraries "$shapely" | grep packages.dylib && return
         sleep 1
     done
     return 1
@@ -259,20 +270,23 @@ check "programs load their packages as one library" 0 "^.@rpath/[0-9a-f]+/packag
 check "programs run with it" 0 "^hello$" "$fhc" run shapely -- hello
 check "test suites pass with it" 0 "Test suite app-test: PASS" "$fhc" test all
 check "with it there is nothing to do" 0 "^Up to date$" "$fhc" build all
-library=$(otool -L "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p')
+library=$(libraries "$shapely" | sed -n 's|.*@rpath/\(.*\)/packages.dylib.*|\1|p')
 # Another one that waits for its turn would make it again.
-sleep 15
+for _ in $(seq 90); do ps -Ao command= | grep -q "[-]-bundle .*$(basename "$tmp")" || break; sleep 1; done
 mv "$FHC_CACHE/bundles/$library" "$tmp/library"
 check "a program that nobody builds goes on working when the cache has lost its library" 0 "^hello$" "$shapely" hello
 check "a program whose library is gone is linked again" 0 "Linking" "$fhc" build shapely
 check "and runs" 0 "^hello$" "$fhc" run shapely -- hello
 mv "$tmp/library" "$FHC_CACHE/bundles/$library"
+fi
 export FHC_BUNDLE=off
 check "programs can do without it" 0 "Linking" relink
-check "then they load each package's own library" 0 "libHS(base|ghc-internal)-" otool -L "$shapely"
+check "then they load each package's own library" 0 "libHS(base|ghc-internal)-" libraries "$shapely"
+if mac; then
 # A devenv shell points DEVELOPER_DIR to a folder of Nix without a compiler, and the first clang on PATH doesn't find its own headers.
 in_devenv() { rm -rf "$FHC_CACHE/start"; cp "$tmp/gnu/cp" "$tmp/gnu/clang"; DEVELOPER_DIR=$tmp/gnu PATH=$tmp/gnu:$PATH relink; }
 check "in a devenv shell a program links that is the first with its runtime options" 0 "Linking" in_devenv
+fi
 unset FHC_BUNDLE
 
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
@@ -292,8 +306,8 @@ check "a changed header reaches hsc2hs" 1 "limit: FAILED" "$fhc" test shapes-tes
 undo
 shape=shapes/src/Data/Shape.hs; cp $shape "$tmp/shape"; cp $internal "$tmp/internal"
 more() { echo "#define SHAPES_MORE $1" >shapes/include/more.h; }
-more 3; sed -i '' -e 's/^versionText ::/#include "more.h"\
-&/' -e 's/SHAPES_EXTRA/SHAPES_MORE/' $shape
+more 3; change $shape -e 's/^versionText ::/#include "more.h"\
+&/' -e 's/SHAPES_EXTRA/SHAPES_MORE/'
 check "a module gets the headers that it includes" 0 "cpp: ok" "$fhc" test shapes-test
 more 4; echo "more = 'x'" >>$internal
 check "a header that changes together with a module reaches CPP" 1 "cpp: FAILED" "$fhc" test shapes-test
@@ -307,12 +321,12 @@ check "a changed C file is compiled" 1 "area: FAILED" "$fhc" test shapes-test
 undo
 edit shapes/cbits/area.c return retrun
 on_one_line() { "$fhc" build all >"$tmp/out" 2>&1; local code=$?; tr '\n' ' ' <"$tmp/out"; return $code; }
-check "an error in C code is shown, with the component" 1 "area.c:[0-9]+:[0-9]+: .*retrun.* Failed to build shapes-0.2.1\\." on_one_line
+check "an error in C code is shown, with the component" 1 "area.c:[0-9]+:[0-9]+: .*retrun.* Failed to build shapes-0.2.1 .which is required by exe:shapely from app-1.0.\\." on_one_line
 undo
 # GHC itself names whole paths, and the last component.
 if [ "$FHC_COMPILER" != ghc ]; then
 edit $internal "^foreign import" "import Data.Shape (); foreign import"
-check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1\\. $" on_one_line
+check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1 .which is required by exe:shapely from app-1.0.\\. $" on_one_line
 undo
 edit app/app.cabal "base, app$" "base, app, directory, unix|  ghc-options: -Wunused-packages -Werror"
 tr '|' '\n' <app/app.cabal >"$tmp/app.cabal"; cp "$tmp/app.cabal" app/app.cabal; echo "-- a comment for this" >>shapes/extras/Data/Shape/Extras.hs
@@ -360,7 +374,7 @@ check "packages that no module needs are named" 0 "^      - text-[0-9.]+ .expose
 if [ "$FHC_COMPILER" != own ]; then
     echo "unused = 'x'" >>$internal
     check "a warning names its own flag, and no group of flags" 0 "warning: (\[GHC-40910\] )?\[-Wunused-top-binds\]$" "$fhc" build lib:shapes --ghc-options=-Wunused-top-binds
-    sed -i '' '$d' $internal
+    change $internal '$d'
 fi
 check "a forced build compiles everything" 0 "Compiling .*Data.Shape.Embedded" "$fhc" build all --ghc-options=-fforce-recomp
 check "a build after a forced one has nothing to do" 0 "^Up to date$" "$fhc" build all
@@ -399,6 +413,21 @@ done
 mkdir "$tmp/same"; printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "cabal gets: $*"\n' >"$tmp/same/cabal"; chmod +x "$tmp/same/cabal"
 check "fhc's own cabal stands in for the same version" 0 "!cabal gets" env "PATH=$tmp/same:$PATH" "$fhc" path --store-dir
 check "the real cabal has the other commands" 0 "^cabal gets: user-config diff$" env "PATH=$tmp/same:$PATH" "$fhc" user-config diff
+# Scripts and links of the user's with the name cabal or ghc that start fhc, or its stand-in. fhc took some for the real cabal, and they started each other without end.
+mkdir "$tmp/direct" "$tmp/around" "$tmp/as-ghc"; ln -s "$shim" "$tmp/link-to-shim"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$fhc" >"$tmp/direct/cabal"
+printf '#!/bin/sh\nfor file in "%s"; do "$file" "$@"; done\n' "$tmp/link-to-shim" >"$tmp/around/cabal"
+printf '#!/bin/sh\nexec "%s" --as-ghc "$@"\n' "$fhc" >"$tmp/as-ghc/ghc"; chmod +x "$tmp/direct/cabal" "$tmp/around/cabal" "$tmp/as-ghc/ghc"
+mkdir "$tmp/link"; ln -s "$fhc" "$tmp/link/cabal"
+for way in direct around link; do
+    check "a script that starts fhc isn't taken for cabal ($way)" 0 "^Up to date$|^Build profile: .* -O0$" env "PATH=$tmp/$way:$PATH" cabal build all
+    check "what fhc leaves to cabal goes to the next one ($way)" 0 "^cabal gets: user-config diff$" env "PATH=$tmp/$way:$tmp/same:$PATH" cabal user-config diff
+    check "if there is no other, fhc says so ($way)" 1 "no cabal was found on the PATH" env "PATH=$tmp/$way:/usr/bin:/bin" cabal user-config diff
+done
+check "with fhc switched off the stand-in and such a script stop soon" 127 "is a script that starts this one again" env FHC=off "PATH=$tmp/around:$PATH" cabal user-config diff
+check "a script that starts fhc isn't taken for GHC" 0 "^Up to date$" env "PATH=$tmp/as-ghc:$PATH" "$fhc" build all
+check "nor by fhc's ghc" 0 "^The Glorious Glasgow Haskell Compilation System, version 9" env "PATH=$tmp/as-ghc:$PATH" ghc --version
+check "twenty that wait for each other are too many" 1 "wait for each other" env FHC_DEPTH=20 "$fhc" build all
 mkdir "$tmp/newer"; sed s/3.14.1.0/3.16.1.0/ "$tmp/same/cabal" >"$tmp/newer/cabal"; chmod +x "$tmp/newer/cabal"
 newer() { PATH=$tmp/newer:$PATH "$fhc" build all && grep -o '"cabal-version":"[0-9.]*"' dist-newstyle/fhc/cabal/cache/plan.json; }
 check "fhc plans like another version of cabal" 0 '^"cabal-version":"3.16.1.0"$' newer
@@ -494,7 +523,9 @@ printf 'packages: strand-1.0.tar.gz, tie, rope-1.0.tar.gz, knot-1.0.tar.gz\n' >c
 printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Tie.hs\n  build-depends: base, knot\n  default-language: Haskell2010\n' >tie/tie.cabal
 printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
 "$fhc" build all -v2 >log 2>&1
-check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
+# Elsewhere fhc has no linker of its own yet and builds one package after another, as cabal does.
+if mac; then check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
+else check "fhc builds packages that no store has, as cabal does" 0 "^ *Completed +knot-1.0 \(lib\)$" cat log; fi
 ported && check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
 check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run tie
 check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all

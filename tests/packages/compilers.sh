@@ -9,7 +9,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); project=$(cd "$1" && pwd) || exit 1; shift
 cd "$here/../.."
-tmp=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1; trap 'rm -rf "$tmp"' EXIT
 fhc=${FHC_PROGRAM:-$tmp/fhc}
 if [ -z "${FHC_PROGRAM:-}" ]; then
     command -v blood > /dev/null || . tools/env.sh

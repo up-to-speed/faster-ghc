@@ -6,7 +6,7 @@
 { # bash reads all of this before it runs anything, so the file can be edited meanwhile.
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
-tmp=$(cd "$(mktemp -d)" && pwd -P)
+tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1
 only=${1:-}
 others=$PATH
 export HOME=$tmp/home FHC_CACHE=$tmp/cache
