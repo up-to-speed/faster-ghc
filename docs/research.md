@@ -1,6 +1,6 @@
 # Can Haskell builds be fast?
 
-**Yes. An agent that opens a new worktree of Cubix can have it built in a second, and sees the effect of an edit in 0.2 to 2 seconds.** That takes a new build
+**Yes. An agent that opens a new worktree of Cubix can have it built in a second, and sees the effect of an edit in 0.1 to 0.7 seconds.** That takes a new build
 chain, fhc, which is written in Blood and stands in for cabal and GHC. Its object and interface files are GHC's, byte for byte.
 
 | Cubix, 138 modules, without optimization | cabal and GHC 9.8.4 | fhc |
