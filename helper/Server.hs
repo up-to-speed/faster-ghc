@@ -203,7 +203,7 @@ main = do
       names <- liftIO (newIORef Map.empty)
       pushLogHookM (const (logTo root names out))
       ready <- tryGhc $ do
-        (targets, dirs) <- openUnits (read jobs) (pairs rest)
+        (targets, dirs) <- openUnits (takeDirectory socket) (read jobs) (pairs rest)
         work <- newWork dirs
         modifySession $ \env -> env {hsc_hooks = hooks work}
         getSession >>= \env -> liftIO (readAhead env readBefore)
@@ -322,12 +322,15 @@ type Targets = Map.Map UnitId [Target]
 
 -- | Set up every component as a home unit. This follows @initMulti@ in GHC's own driver. Also says
 -- which directory each belongs to.
-openUnits :: Int -> [(FilePath, FilePath)] -> Ghc (Targets, Map.Map UnitId FilePath)
-openUnits jobs units = do
+--
+-- GHC doesn't follow the headers that lie in its folder for temporary files. That is @/tmp@ on Linux, where a project may be too, so it gets a
+-- folder of its own: @temporary@.
+openUnits :: FilePath -> Int -> [(FilePath, FilePath)] -> Ghc (Targets, Map.Map UnitId FilePath)
+openUnits temporary jobs units = do
   start <- getSessionDynFlags
   startLogger <- getLogger
   -- Shared libraries only: the same objects serve linking and Template Haskell.
-  (dynamic, _, _) <- parseDynamicFlags startLogger start [mkGeneralLocated "fhc" "-dynamic"]
+  (dynamic, _, _) <- parseDynamicFlags startLogger start (map (mkGeneralLocated "fhc") ["-dynamic", "-tmpdir", temporary])
   fhc <- liftIO (mfilter (not . null) <$> lookupEnv "FHC_PROGRAM")
   let initial = maybe id callFhc fhc dynamic
         { ghcMode = CompManager
