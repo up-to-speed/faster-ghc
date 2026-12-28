@@ -3,31 +3,31 @@
 GHC 9.8.4 has 1,662 options; `ghc --show-options` lists them. They come from the command line, from `ghc-options` in a `.cabal` file, and from `OPTIONS_GHC` pragmas. fhc does one of two
 things with each:
 
-- **It follows the option itself** (1,321 options). The object files, interface files, messages and exit codes are those of GHC, byte for byte. 100 of them change nothing in what
+- **It follows the option itself** (1,358 options). The object files, interface files, messages and exit codes are those of GHC, byte for byte. 101 of them change nothing in what
   `ghc` writes, and each has a reason below.
-- **It lets GHC compile the module** (250 options). The result is GHC's again, only later. 65 more need GHC only together with others, such as `-dsuppress-all`, which matters
+- **It lets GHC compile the module** (210 options). The result is GHC's again, only later. 70 more need GHC only together with others, such as `-dsuppress-all`, which matters
   for dumps alone.
 
-25 options are an error on their own, and GHC says so itself. With 1 the result is still another one than GHC's. No option is ignored silently: for each one there is a small module on which it matters, and both compilers get it, on
+24 options are an error on their own, and GHC says so itself. No option is ignored silently: for each one there is a small module on which it matters, and both compilers get it, on
 the command line and in a pragma. `FHC_GHC_WHY=1` prints the reason whenever our `ghc` command ([ghc.md](ghc.md)) leaves something to GHC, and `fhc build -v2` does the same.
 
 <!-- written by tests/flags/page.py -->
-| Options | All | fhc does the same | They change nothing | fhc or GHC | GHC | An error | Different |
-|---|---|---|---|---|---|---|---|
-| Language extensions | 305 | 297 | 2 |  | 4 | 2 |  |
-| Warnings | 580 | 543 | 17 |  | 16 | 4 |  |
-| How messages look | 92 | 44 | 6 | 4 | 38 |  |  |
-| Files that come out | 49 | 30 | 2 | 2 | 13 | 2 |  |
-| Packages | 29 | 11 | 6 | 1 | 5 | 6 |  |
-| The preprocessor and other programs | 55 | 22 | 18 | 4 | 10 | 1 |  |
-| Linking | 52 | 34 | 15 |  | 1 | 1 | 1 |
-| Profiling, coverage and debugging | 43 | 9 |  | 14 | 20 |  |  |
-| What goes on inside GHC | 165 | 3 | 4 | 37 | 121 |  |  |
-| Several modules | 16 | 11 | 2 | 1 | 1 | 1 |  |
-| GHCi, plugins and other code generators | 30 | 8 | 14 | 1 | 6 | 1 |  |
-| Modes | 45 | 32 |  |  | 9 | 4 |  |
-| Code and optimization | 201 | 177 | 14 | 1 | 6 | 3 |  |
-| **All** | 1,662 | 1,221 | 100 | 65 | 250 | 25 | 1 |
+| Options | All | fhc does the same | They change nothing | fhc or GHC | GHC | An error |
+|---|---|---|---|---|---|---|
+| Language extensions | 305 | 298 | 2 |  | 3 | 2 |
+| Warnings | 580 | 543 | 17 |  | 16 | 4 |
+| How messages look | 92 | 78 | 7 | 4 | 3 |  |
+| Files that come out | 49 | 30 | 2 | 2 | 13 | 2 |
+| Packages | 29 | 11 | 6 | 1 | 5 | 6 |
+| The preprocessor and other programs | 55 | 22 | 18 | 4 | 10 | 1 |
+| Linking | 52 | 35 | 15 |  | 1 | 1 |
+| Profiling, coverage and debugging | 43 | 9 |  | 14 | 20 |  |
+| What goes on inside GHC | 165 | 3 | 4 | 38 | 120 |  |
+| Several modules | 16 | 11 | 2 | 1 | 1 | 1 |
+| GHCi, plugins and other code generators | 30 | 8 | 14 | 1 | 6 | 1 |
+| Modes | 45 | 32 |  |  | 9 | 4 |
+| Code and optimization | 201 | 177 | 14 | 5 | 3 | 2 |
+| **All** | 1,662 | 1,257 | 101 | 70 | 210 | 24 |
 
 ## What packages use
 
@@ -39,34 +39,29 @@ The most common options, and all others that GHC has to follow and at least four
 | 928 | `-threaded` | fhc |  |
 | 728 | `-rtsopts` | fhc |  |
 | 630 | `-with-rtsopts=..` | fhc |  |
-| 448 | `-F` | GHC | programs that make the text of a module: `fhc build` runs those that a module asks for, our `ghc` command doesn't yet |
-| 446 | `-pgmF` | fhc or GHC | programs that make the text of a module: `fhc build` runs those that a module asks for, our `ghc` command doesn't yet |
+| 448 | `-F` | GHC | programs that make the text of a module: fhc runs those that a module asks for; those on the command line are left to GHC |
+| 446 | `-pgmF` | fhc or GHC | programs that make the text of a module: fhc runs those that a module asks for; those on the command line are left to GHC |
 | 428 | `-Wcompat` | fhc |  |
 | 412 | `-O2` | fhc |  |
 | 333 | `-Wincomplete-uni-patterns` | fhc |  |
 | 305 | `-Wincomplete-record-updates` | fhc |  |
 | 296 | `-Wredundant-constraints` | fhc |  |
 | 220 | `-Wpartial-fields` | fhc |  |
-| 43 | `-optF` | fhc or GHC | programs that make the text of a module: `fhc build` runs those that a module asks for, our `ghc` command doesn't yet |
-| 30 | `-pgmL` | GHC | programs that make the text of a module: `fhc build` runs those that a module asks for, our `ghc` command doesn't yet |
+| 43 | `-optF` | fhc or GHC | programs that make the text of a module: fhc runs those that a module asks for; those on the command line are left to GHC |
+| 30 | `-pgmL` | GHC | programs that make the text of a module: fhc runs those that a module asks for; those on the command line are left to GHC |
 | 26 | `-auto-all` | fhc or GHC | profiling |
-| 19 | `-fdefer-type-errors` | GHC | errors that only happen when the program runs |
+| 19 | `-fdefer-type-errors` | fhc or GHC | errors that only happen when the program runs: a module that has one is left to GHC |
 | 17 | `-dsuppress-all` | fhc or GHC | only for dumps |
 | 17 | `-ddump-splices` | GHC | dumps: what GHC tells about its own work |
 | 13 | `-ddump-simpl` | GHC | dumps: what GHC tells about its own work |
 | 13 | `-caf-all` | fhc or GHC | profiling |
 | 11 | `-fsimpl-tick-factor=..` | fhc or GHC | GHC stops when the simplifier has worked too long |
 | 11 | `-ddump-to-file` | GHC | dumps: what GHC tells about its own work |
-| 10 | `-fglasgow-exts` | GHC | messages in another form than the usual one |
-| 9 | `-Wno-deferred-type-errors` | GHC | errors that only happen when the program runs |
+| 9 | `-Wno-deferred-type-errors` | GHC | errors that only happen when the program runs: a module that has one is left to GHC |
 | 9 | `-fllvm` | an error of GHC's | LLVM |
 | 9 | `-fprof-auto-exported` | fhc or GHC | profiling |
-| 9 | `-freverse-errors` | GHC | messages in another form than the usual one |
-| 8 | `-fprint-potential-instances` | GHC | messages in another form than the usual one |
-| 7 | `-fprint-explicit-kinds` | GHC | messages in another form than the usual one |
 | 6 | `-dsuppress-idinfo` | fhc or GHC | only for dumps |
 | 5 | `-dno-suppress-type-signatures` | fhc or GHC | only for dumps |
-| 5 | `-fshow-warning-groups` | GHC | messages in another form than the usual one |
 | 5 | `-prof` | GHC | profiling |
 | 4 | `-dcore-lint` | GHC | checks of GHC's own work that print something |
 | 4 | `-fconstraint-solver-iterations=..` | an error of GHC's |  |
@@ -79,15 +74,17 @@ The most common options, and all others that GHC has to follow and at least four
 
 | Why | Options |
 |---|---|
-| programs that make the text of a module: `fhc build` runs those that a module asks for, our `ghc` command doesn't yet | `-F`, `-pgmL`, `-pgmF`, `-optL`, `-optF` |
+| programs that make the text of a module: fhc runs those that a module asks for; those on the command line are left to GHC | `-F`, `-pgmL`, `-pgmF`, `-optL`, `-optF` |
 | profiling | `-prof`, `-(no-)auto-all`, `-(no-)auto`, `-(no-)caf-all`, `-f(no-)prof-auto`, `-fprof-auto-top`, `-fprof-auto-exported`, `-fprof-auto-calls`, `-fprof-callers`, `-f(no-)prof-cafs`, `-f(no-)prof-count-entries`, `-f(no-)prof-late`, `-f(no-)prof-manual`, `-f(no-)prof-late-inline` |
 | ticky-ticky profiling | `-ticky`, `-ticky-allocd`, `-ticky-LNE`, `-ticky-ap-thunk`, `-ticky-dyn-thunk`, `-ticky-tag-checks` |
 | debug information | `-ddump-debug`, `-g` |
 | coverage | `-hpcdir`, `-ddump-hpc`, `-ddump-ticked`, `-fhpc` |
 | the table of closures for heap profiles | `-dipe-stats`, `-fdistinct-constructor-tables`, `-finfo-table-map` |
-| errors that only happen when the program runs | `-fdefer-type-errors`, `-fdefer-typed-holes`, `-fdefer-out-of-scope-variables`, `-Wtyped-holes`, `-Wdeferred-type-errors`, `-Wdeferred-out-of-scope-variables`, `-Wno-typed-holes`, `-Wno-deferred-type-errors`, `-Wno-deferred-out-of-scope-variables`, `-Wwarn=typed-holes`, `-Wwarn=deferred-type-errors`, `-Wwarn=deferred-out-of-scope-variables`, `-Wno-error=typed-holes`, `-Wno-error=deferred-type-errors`, `-Wno-error=deferred-out-of-scope-variables` |
-| messages in another form than the usual one | `-fmax-errors`, `-freverse-errors`, `-ddump-json`, `-dppr-debug`, `-fglasgow-exts`, `-fprint-explicit-foralls`, `-fprint-explicit-kinds`, `-fprint-explicit-coercions`, `-fprint-explicit-runtime-reps`, `-fprint-equality-relations`, `-f(no-)print-axiom-incomps`, `-fprint-unicode-syntax`, `-fprint-expanded-synonyms`, `-fprint-potential-instances`, `-fprint-redundant-promotion-ticks`, `-f(no-)print-typechecker-elaboration`, `-fshow-warning-groups`, `-fno-diagnostics-show-caret`, `-fno-helpful-errors`, `-fno-show-error-context` |
-| the suggestions for a hole in another form than the usual one | `-f(no-)max-valid-hole-fits`, `-f(no-)max-refinement-hole-fits`, `-f(no-)refinement-level-hole-fits`, `-fsort-by-subsumption-hole-fits`, `-f(no-)abstract-refinement-hole-fits`, `-f(no-)show-hole-matches-of-hole-fits`, `-f(no-)show-type-app-vars-of-hole-fits`, `-fshow-docs-of-hole-fits`, `-f(no-)unclutter-valid-hole-fits`, `-fno-show-hole-constraints`, `-fno-show-valid-hole-fits`, `-fno-sort-valid-hole-fits`, `-fno-sort-by-size-hole-fits`, `-fno-show-provenance-of-hole-fits`, `-fno-show-type-of-hole-fits`, `-fno-show-type-app-of-hole-fits` |
+| errors that only happen when the program runs: a module that has one is left to GHC | `-f(no-)defer-type-errors`, `-fdefer-typed-holes`, `-fdefer-out-of-scope-variables`, `-Wtyped-holes`, `-Wdeferred-type-errors`, `-Wdeferred-out-of-scope-variables`, `-Wno-typed-holes`, `-Wno-deferred-type-errors`, `-Wno-deferred-out-of-scope-variables`, `-Wwarn=typed-holes`, `-Wwarn=deferred-type-errors`, `-Wwarn=deferred-out-of-scope-variables`, `-Wno-error=typed-holes`, `-Wno-error=deferred-type-errors`, `-Wno-error=deferred-out-of-scope-variables` |
+| messages in a form that only GHC knows | `-ddump-json`, `-dppr-debug`, `-fprint-unicode-syntax`, `-f(no-)print-typechecker-elaboration` |
+| only GHC knows how to print coercions | `-fprint-explicit-coercions` |
+| only shows in what `-ddump-tc` prints | `-f(no-)print-axiom-incomps` |
+| the documentation of what fits into a hole | `-fshow-docs-of-hole-fits` |
 | only for dumps | `-dumpdir`, `-ddump-file-prefix`, `-dhex-word-literals`, `-dsuppress-all`, `-dkeep-comments`, `-d(no-)debug-output`, `-d(no-)ppr-case-as-let`, `-d(no-)ppr-ticks`, `-d(no-)suppress-ticks`, `-d(no-)suppress-stg-free-vars`, `-d(no-)suppress-stg-exts`, `-d(no-)suppress-stg-reps`, `-d(no-)suppress-coercions`, `-d(no-)suppress-coercion-types`, `-d(no-)suppress-idinfo`, `-d(no-)suppress-unfoldings`, `-d(no-)suppress-module-prefixes`, `-d(no-)suppress-timestamps`, `-d(no-)suppress-type-applications`, `-d(no-)suppress-type-signatures`, `-d(no-)suppress-uniques`, `-d(no-)suppress-var-kinds`, `-d(no-)suppress-core-sizes`, `-f(no-)dump-with-ways` |
 | dumps: what GHC tells about its own work | `-v`, `-Rghc-timing`, `-dstg-stats`, `-ddump-cmm`, `-ddump-cmm-from-stg`, `-ddump-cmm-raw`, `-ddump-cmm-verbose`, `-ddump-cmm-verbose-by-proc`, `-ddump-cmm-cfg`, `-ddump-cmm-cbe`, `-ddump-cmm-switch`, `-ddump-cmm-proc`, `-ddump-cmm-sp`, `-ddump-cmm-sink`, `-ddump-cmm-caf`, `-ddump-cmm-procmap`, `-ddump-cmm-split`, `-ddump-cmm-info`, `-ddump-cmm-cps`, `-ddump-cmm-opt`, `-ddump-cmm-thread-sanitizer`, `-ddump-cfg-weights`, `-ddump-core-stats`, `-ddump-asm`, `-ddump-js`, `-ddump-asm-native`, `-ddump-asm-liveness`, `-ddump-asm-regalloc`, `-ddump-asm-conflicts`, `-ddump-asm-regalloc-stages`, `-ddump-asm-stats`, `-ddump-llvm`, `-ddump-c-backend`, `-ddump-deriv`, `-ddump-ds`, `-ddump-ds-preopt`, `-ddump-foreign`, `-ddump-inlinings`, `-ddump-verbose-inlinings`, `-ddump-rule-firings`, `-ddump-rule-rewrites`, `-ddump-simpl-trace`, `-ddump-occur-anal`, `-ddump-parsed`, `-ddump-parsed-ast`, `-ddump-rn`, `-ddump-rn-ast`, `-ddump-simpl`, `-ddump-simpl-iterations`, `-ddump-spec`, `-ddump-spec-constr`, `-ddump-prep`, `-ddump-late-cc`, `-ddump-stg-from-core`, `-ddump-stg-unarised`, `-ddump-stg-final`, `-ddump-stg-cg`, `-ddump-stg`, `-ddump-stg-tags`, `-ddump-call-arity`, `-ddump-exitify`, `-ddump-stranal`, `-ddump-str-signatures`, `-ddump-cpranal`, `-ddump-cpr-signatures`, `-ddump-tc`, `-ddump-tc-ast`, `-ddump-hie`, `-ddump-types`, `-ddump-rules`, `-ddump-cse`, `-ddump-float-out`, `-ddump-full-laziness`, `-ddump-float-in`, `-ddump-liberate-case`, `-ddump-static-argument-transformation`, `-ddump-worker-wrapper`, `-ddump-rn-trace`, `-ddump-if-trace`, `-ddump-cs-trace`, `-ddump-tc-trace`, `-ddump-ec-trace`, `-ddump-splices`, `-dth-dec-file`, `-ddump-rn-stats`, `-ddump-opt-cmm`, `-ddump-simpl-stats`, `-ddump-bcos`, `-dsource-stats`, `-dverbose-core2core`, `-dverbose-stg2stg`, `-ddump-hi`, `-ddump-minimal-imports`, `-ddump-mod-cycles`, `-ddump-mod-map`, `-ddump-timings`, `-ddump-view-pattern-commoning`, `-ddump-to-file`, `-ddump-hi-diffs`, `-ddump-rtti`, `-dshow-passes`, `-dfaststring-stats`, `-ddump-faststrings`, `-drule-check`, `-dinline-check` |
 | checks of GHC's own work that print something | `-dlint`, `-dcore-lint`, `-dlinear-core-lint`, `-dannot-lint` |
@@ -122,6 +119,7 @@ Neither the files nor the messages of `ghc` look different with them:
 | nothing without a package database of the user's own, and the tests have none | `-(no-)user-package-db` |
 | only for several packages in one run (`-unit`) | `-this-package-name`, `-hidden-module`, `-reexported-module` |
 | only for plugins | `-hide-all-plugin-packages` |
+| GHC doesn't switch on again what `-funclutter-valid-hole-fits` switched off | `-fno-unclutter-valid-hole-fits` |
 | how the optimizer works: the tested modules come out the same, for GHC too | `-fstrictness-before`, `-ffloat-all-lams` |
 | GHC checks its own work, and finds nothing | `-dstg-lint`, `-dcmm-lint`, `-dasm-lint`, `-f(no-)validate-ide-info` |
 | only for GHCi and byte code | `-fhistory-size`, `-f(no-)ghci-history`, `-f(no-)ghci-leak-check`, `-f(no-)ghci-sandbox`, `-f(no-)unoptimized-core-for-interpreter`, `-f(no-)show-loaded-modules`, `-f(no-)prefer-byte-code` |
@@ -145,10 +143,9 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 
 | Options | What they change | Who | In a module |
 |---|---|---|---|
-| `-fglasgow-exts`, `-fpackage-trust`, `-XAlternativeLayoutRuleTransitional` | whether it is an error, messages | GHC | GHC |
-| `-fno-glasgow-exts` | whether it is an error, messages | fhc | an error of GHC's |
+| `-f(no-)glasgow-exts`, `-f(no-)th`, `-f(no-)fi`, `-f(no-)ffi`, `-f(no-)arrows`, `-f(no-)implicit-prelude`, `-f(no-)bang-patterns`, `-f(no-)monomorphism-restriction`, `-f(no-)extended-default-rules`, `-f(no-)implicit-params`, `-f(no-)scoped-type-variables`, `-f(no-)allow-undecidable-instances`, `-f(no-)allow-incoherent-instances`, `-X(No)AllowAmbiguousTypes`, `-X(No)Arrows`, `-X(No)BangPatterns`, `-X(No)BinaryLiterals`, `-X(No)CApiFFI`, `-X(No)CPP`, `-X(No)CUSKs`, `-X(No)ConstrainedClassMethods`, `-X(No)ConstraintKinds`, `-X(No)DataKinds`, `-X(No)DatatypeContexts`, `-X(No)DefaultSignatures`, `-X(No)DeriveAnyClass`, `-X(No)DeriveDataTypeable`, `-X(No)DeriveFoldable`, `-X(No)DeriveFunctor`, `-X(No)DeriveGeneric`, `-X(No)DeriveLift`, `-X(No)DeriveTraversable`, `-X(No)DerivingStrategies`, `-X(No)DerivingVia`, `-X(No)DisambiguateRecordFields`, `-X(No)DoAndIfThenElse`, `-X(No)BlockArguments`, `-X(No)DoRec`, `-X(No)DuplicateRecordFields`, `-X(No)FieldSelectors`, `-X(No)EmptyCase`, `-X(No)EmptyDataDecls`, `-X(No)EmptyDataDeriving`, `-X(No)ExistentialQuantification`, `-X(No)ExplicitForAll`, `-X(No)ExplicitNamespaces`, `-X(No)ExtendedDefaultRules`, `-X(No)ExtendedLiterals`, `-X(No)FlexibleContexts`, `-X(No)FlexibleInstances`, `-X(No)ForeignFunctionInterface`, `-X(No)FunctionalDependencies`, `-X(No)GADTSyntax`, `-X(No)GADTs`, `-X(No)GHCForeignImportPrim`, `-X(No)GeneralizedNewtypeDeriving`, `-X(No)GeneralisedNewtypeDeriving`, `-X(No)ImplicitParams`, `-X(No)ImplicitPrelude`, `-X(No)ImportQualifiedPost`, `-X(No)ImpredicativeTypes`, `-X(No)IncoherentInstances`, `-X(No)TypeFamilyDependencies`, `-X(No)InstanceSigs`, `-X(No)ApplicativeDo`, `-X(No)InterruptibleFFI`, `-X(No)KindSignatures`, `-X(No)LambdaCase`, `-X(No)LiberalTypeSynonyms`, `-X(No)LinearTypes`, `-X(No)MagicHash`, `-X(No)MonadComprehensions`, `-X(No)MonoLocalBinds`, `-X(No)DeepSubsumption`, `-X(No)MonomorphismRestriction`, `-X(No)MultiParamTypeClasses`, `-X(No)MultiWayIf`, `-X(No)NumericUnderscores`, `-X(No)NPlusKPatterns`, `-X(No)NamedFieldPuns`, `-X(No)NamedWildCards`, `-X(No)NegativeLiterals`, `-X(No)HexFloatLiterals`, `-XNondecreasingIndentation`, `-X(No)NullaryTypeClasses`, `-X(No)NumDecimals`, `-X(No)OverloadedLabels`, `-X(No)OverloadedLists`, `-X(No)OverloadedStrings`, `-X(No)PackageImports`, `-X(No)ParallelListComp`, `-X(No)PartialTypeSignatures`, `-X(No)PatternSignatures`, `-X(No)PatternSynonyms`, `-X(No)PolyKinds`, `-X(No)PolymorphicComponents`, `-X(No)QuantifiedConstraints`, `-X(No)PostfixOperators`, `-X(No)QuasiQuotes`, `-X(No)QualifiedDo`, `-X(No)Rank2Types`, `-X(No)RankNTypes`, `-X(No)RebindableSyntax`, `-X(No)OverloadedRecordDot`, `-X(No)RecordPuns`, `-X(No)RecordWildCards`, `-X(No)RecursiveDo`, `-X(No)RelaxedLayout`, `-X(No)RoleAnnotations`, `-X(No)ScopedTypeVariables`, `-X(No)StandaloneDeriving`, `-X(No)StarIsType`, `-X(No)StaticPointers`, `-X(No)StrictData`, `-X(No)TemplateHaskell`, `-X(No)TemplateHaskellQuotes`, `-X(No)StandaloneKindSignatures`, `-X(No)TraditionalRecordSyntax`, `-X(No)TransformListComp`, `-X(No)TupleSections`, `-X(No)TypeAbstractions`, `-X(No)TypeApplications`, `-X(No)TypeData`, `-XTypeInType`, `-X(No)TypeFamilies`, `-X(No)TypeOperators`, `-X(No)TypeSynonymInstances`, `-X(No)UnboxedTuples`, `-X(No)UnboxedSums`, `-X(No)UndecidableInstances`, `-X(No)UndecidableSuperClasses`, `-X(No)UnicodeSyntax`, `-X(No)UnliftedDatatypes`, `-X(No)UnliftedFFITypes`, `-X(No)UnliftedNewtypes`, `-X(No)ViewPatterns`, `-XNoNondecreasingIndentation`, `-XNoOverloadedRecordUpdate`, `-XSafe` | whether it is an error, messages | fhc | fhc |
+| `-fpackage-trust`, `-XAlternativeLayoutRuleTransitional` | whether it is an error, messages | GHC | GHC |
 | `-fno-safe-infer`, `-fno-safe-haskell`, `-X(No)ParallelArrays`, `-XRelaxedPolyRec`, `-XNoAlternativeLayoutRule`, `-XNoAutoDeriveTypeable`, `-XUnsafe`, `-XTrustworthy` | interface | fhc | fhc |
-| `-f(no-)th`, `-f(no-)fi`, `-f(no-)ffi`, `-f(no-)arrows`, `-f(no-)implicit-prelude`, `-f(no-)bang-patterns`, `-f(no-)monomorphism-restriction`, `-f(no-)extended-default-rules`, `-f(no-)implicit-params`, `-f(no-)scoped-type-variables`, `-f(no-)allow-undecidable-instances`, `-f(no-)allow-incoherent-instances`, `-X(No)AllowAmbiguousTypes`, `-X(No)Arrows`, `-X(No)BangPatterns`, `-X(No)BinaryLiterals`, `-X(No)CApiFFI`, `-X(No)CPP`, `-X(No)CUSKs`, `-X(No)ConstrainedClassMethods`, `-X(No)ConstraintKinds`, `-X(No)DataKinds`, `-X(No)DatatypeContexts`, `-X(No)DefaultSignatures`, `-X(No)DeriveAnyClass`, `-X(No)DeriveDataTypeable`, `-X(No)DeriveFoldable`, `-X(No)DeriveFunctor`, `-X(No)DeriveGeneric`, `-X(No)DeriveLift`, `-X(No)DeriveTraversable`, `-X(No)DerivingStrategies`, `-X(No)DerivingVia`, `-X(No)DisambiguateRecordFields`, `-X(No)DoAndIfThenElse`, `-X(No)BlockArguments`, `-X(No)DoRec`, `-X(No)DuplicateRecordFields`, `-X(No)FieldSelectors`, `-X(No)EmptyCase`, `-X(No)EmptyDataDecls`, `-X(No)EmptyDataDeriving`, `-X(No)ExistentialQuantification`, `-X(No)ExplicitForAll`, `-X(No)ExplicitNamespaces`, `-X(No)ExtendedDefaultRules`, `-X(No)ExtendedLiterals`, `-X(No)FlexibleContexts`, `-X(No)FlexibleInstances`, `-X(No)ForeignFunctionInterface`, `-X(No)FunctionalDependencies`, `-X(No)GADTSyntax`, `-X(No)GADTs`, `-X(No)GHCForeignImportPrim`, `-X(No)GeneralizedNewtypeDeriving`, `-X(No)GeneralisedNewtypeDeriving`, `-X(No)ImplicitParams`, `-X(No)ImplicitPrelude`, `-X(No)ImportQualifiedPost`, `-X(No)ImpredicativeTypes`, `-X(No)IncoherentInstances`, `-X(No)TypeFamilyDependencies`, `-X(No)InstanceSigs`, `-X(No)ApplicativeDo`, `-X(No)InterruptibleFFI`, `-X(No)KindSignatures`, `-X(No)LambdaCase`, `-X(No)LiberalTypeSynonyms`, `-X(No)LinearTypes`, `-X(No)MagicHash`, `-X(No)MonadComprehensions`, `-X(No)MonoLocalBinds`, `-X(No)DeepSubsumption`, `-X(No)MonomorphismRestriction`, `-X(No)MultiParamTypeClasses`, `-X(No)MultiWayIf`, `-X(No)NumericUnderscores`, `-X(No)NPlusKPatterns`, `-X(No)NamedFieldPuns`, `-X(No)NamedWildCards`, `-X(No)NegativeLiterals`, `-X(No)HexFloatLiterals`, `-XNondecreasingIndentation`, `-X(No)NullaryTypeClasses`, `-X(No)NumDecimals`, `-X(No)OverloadedLabels`, `-X(No)OverloadedLists`, `-X(No)OverloadedStrings`, `-X(No)PackageImports`, `-X(No)ParallelListComp`, `-X(No)PartialTypeSignatures`, `-X(No)PatternSignatures`, `-X(No)PatternSynonyms`, `-X(No)PolyKinds`, `-X(No)PolymorphicComponents`, `-X(No)QuantifiedConstraints`, `-X(No)PostfixOperators`, `-X(No)QuasiQuotes`, `-X(No)QualifiedDo`, `-X(No)Rank2Types`, `-X(No)RankNTypes`, `-X(No)RebindableSyntax`, `-X(No)OverloadedRecordDot`, `-X(No)RecordPuns`, `-X(No)RecordWildCards`, `-X(No)RecursiveDo`, `-X(No)RelaxedLayout`, `-X(No)RoleAnnotations`, `-X(No)ScopedTypeVariables`, `-X(No)StandaloneDeriving`, `-X(No)StarIsType`, `-X(No)StaticPointers`, `-X(No)StrictData`, `-X(No)TemplateHaskell`, `-X(No)TemplateHaskellQuotes`, `-X(No)StandaloneKindSignatures`, `-X(No)TraditionalRecordSyntax`, `-X(No)TransformListComp`, `-X(No)TupleSections`, `-X(No)TypeAbstractions`, `-X(No)TypeApplications`, `-X(No)TypeData`, `-XTypeInType`, `-X(No)TypeFamilies`, `-X(No)TypeOperators`, `-X(No)TypeSynonymInstances`, `-X(No)UnboxedTuples`, `-X(No)UnboxedSums`, `-X(No)UndecidableInstances`, `-X(No)UndecidableSuperClasses`, `-X(No)UnicodeSyntax`, `-X(No)UnliftedDatatypes`, `-X(No)UnliftedFFITypes`, `-X(No)UnliftedNewtypes`, `-X(No)ViewPatterns`, `-XNoNondecreasingIndentation`, `-XNoOverloadedRecordUpdate`, `-XSafe` | whether it is an error, messages | fhc | fhc |
 | `-f(no-)allow-overlapping-instances`, `-X(No)LexicalNegation`, `-X(No)OverlappingInstances`, `-XHaskell98`, `-XHaskell2010`, `-XGHC2021` | messages | fhc | fhc |
 | `-XAlternativeLayoutRule` | interface | GHC | GHC |
 | `-XAutoDeriveTypeable`, `-X(No)PatternGuards`, `-XNoRelaxedPolyRec`, `-XNoTypeInType` | messages, interface | fhc | fhc |
@@ -173,13 +170,13 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 
 | Options | What they change | Who | In a module |
 |---|---|---|---|
-| `-fmax-errors`, `-freverse-errors`, `-f(no-)max-valid-hole-fits`, `-f(no-)max-refinement-hole-fits`, `-f(no-)refinement-level-hole-fits`, `-fprint-explicit-foralls`, `-fprint-explicit-kinds`, `-fprint-explicit-coercions`, `-fprint-explicit-runtime-reps`, `-fprint-equality-relations`, `-fprint-unicode-syntax`, `-fprint-expanded-synonyms`, `-fprint-potential-instances`, `-fprint-redundant-promotion-ticks`, `-fshow-warning-groups`, `-fsort-by-subsumption-hole-fits`, `-f(no-)show-hole-matches-of-hole-fits`, `-f(no-)show-type-app-vars-of-hole-fits`, `-fshow-docs-of-hole-fits`, `-funclutter-valid-hole-fits`, `-fno-diagnostics-show-caret`, `-fno-helpful-errors`, `-fno-show-error-context`, `-fno-show-hole-constraints`, `-fno-show-valid-hole-fits`, `-fno-sort-valid-hole-fits`, `-fno-sort-by-size-hole-fits`, `-fno-show-provenance-of-hole-fits`, `-fno-show-type-of-hole-fits`, `-fno-show-type-app-of-hole-fits` | messages | GHC | GHC |
-| `-fno-max-errors`, `-fno-reverse-errors`, `-fdiagnostics-show-caret`, `-fhelpful-errors`, `-fshow-error-context`, `-fno-print-explicit-kinds`, `-fno-print-explicit-coercions`, `-fno-print-explicit-runtime-reps`, `-fno-print-equality-relations`, `-fno-print-unicode-syntax`, `-fno-print-expanded-synonyms`, `-fno-print-potential-instances`, `-fno-print-redundant-promotion-ticks` | messages | fhc | GHC |
-| `-dppr-user-length`, `-dppr-cols`, `-fdiagnostics-color=auto`, `-fdiagnostics-color=always`, `-fdiagnostics-color=never`, `-f(no-)max-relevant-binds`, `-fmax-uncovered-patterns`, `-fmax-pmcheck-iterations`, `-f(no-)building-cabal-package`, `-f(no-)error-spans`, `-f(no-)hide-source-paths`, `-fshow-hole-constraints`, `-f(no-)show-valid-substitutions`, `-fshow-valid-hole-fits`, `-fsort-valid-hole-fits`, `-fsort-by-size-hole-fits`, `-fshow-provenance-of-hole-fits`, `-fshow-type-of-hole-fits`, `-fshow-type-app-of-hole-fits`, `-fno-print-explicit-foralls`, `-fno-show-warning-groups`, `-fno-sort-by-subsumption-hole-fits`, `-fno-show-docs-of-hole-fits` | messages | fhc | fhc |
+| `-f(no-)max-errors`, `-f(no-)reverse-errors`, `-dppr-user-length`, `-dppr-cols`, `-fdiagnostics-color=auto`, `-fdiagnostics-color=always`, `-fdiagnostics-color=never`, `-f(no-)max-relevant-binds`, `-f(no-)max-valid-hole-fits`, `-f(no-)max-refinement-hole-fits`, `-f(no-)refinement-level-hole-fits`, `-fmax-uncovered-patterns`, `-fmax-pmcheck-iterations`, `-f(no-)building-cabal-package`, `-f(no-)diagnostics-show-caret`, `-f(no-)error-spans`, `-f(no-)helpful-errors`, `-f(no-)print-explicit-foralls`, `-f(no-)print-explicit-kinds`, `-f(no-)print-explicit-runtime-reps`, `-f(no-)print-equality-relations`, `-f(no-)print-expanded-synonyms`, `-f(no-)print-potential-instances`, `-f(no-)print-redundant-promotion-ticks`, `-f(no-)show-warning-groups`, `-f(no-)hide-source-paths`, `-f(no-)show-error-context`, `-f(no-)show-hole-constraints`, `-f(no-)show-valid-substitutions`, `-f(no-)show-valid-hole-fits`, `-f(no-)sort-valid-hole-fits`, `-f(no-)sort-by-size-hole-fits`, `-f(no-)sort-by-subsumption-hole-fits`, `-f(no-)abstract-refinement-hole-fits`, `-f(no-)show-hole-matches-of-hole-fits`, `-f(no-)show-provenance-of-hole-fits`, `-f(no-)show-type-of-hole-fits`, `-f(no-)show-type-app-of-hole-fits`, `-f(no-)show-type-app-vars-of-hole-fits`, `-funclutter-valid-hole-fits`, `-fno-show-docs-of-hole-fits` | messages | fhc | fhc |
 | `-fmax-pmcheck-models`, `-f(no-)enable-th-splice-warnings` | messages, code | fhc | fhc |
-| `-f(no-)defer-diagnostics`, `-f(no-)keep-going`, `-f(no-)show-loaded-modules` | nothing | fhc | fhc |
+| `-f(no-)defer-diagnostics`, `-f(no-)keep-going`, `-f(no-)show-loaded-modules`, `-fno-unclutter-valid-hole-fits` | nothing | fhc | fhc |
+| `-fprint-explicit-coercions`, `-fprint-unicode-syntax` | messages | GHC | fhc |
 | `-f(no-)print-axiom-incomps`, `-f(no-)print-typechecker-elaboration` | messages | fhc or GHC | fhc or GHC |
-| `-f(no-)abstract-refinement-hole-fits`, `-fno-unclutter-valid-hole-fits` | nothing | GHC | GHC |
+| `-fshow-docs-of-hole-fits` | messages | GHC | GHC |
+| `-fno-print-explicit-coercions`, `-fno-print-unicode-syntax` | messages | fhc | GHC |
 
 ### Files that come out
 
@@ -279,8 +276,7 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 | `-staticlib` | messages, one more library, no program | GHC | fhc |
 | `-dylib-install-name`, `-f(no-)link-rts` | files | fhc | fhc |
 | `-L` | whether it is an error, messages | fhc | fhc or GHC |
-| `-l`, `-framework` | whether it is an error, messages | fhc | fhc |
-| `-no-auto-link-packages` | whether it is an error, messages | **different** | fhc |
+| `-l`, `-framework`, `-no-auto-link-packages` | whether it is an error, messages | fhc | fhc |
 | `-rtsopts=all`, `-rtsopts=none`, `-rtsopts=ignore`, `-rtsopts=ignoreAll` | program | fhc | GHC |
 | `-rtsopts=some` | nothing | fhc | GHC |
 | `-main-is` | interface, code, program | fhc | fhc |
@@ -313,11 +309,11 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 
 | Options | What they change | Who | In a module |
 |---|---|---|---|
-| `-Rghc-timing`, `-dstg-stats`, `-ddump-cmm-cfg`, `-ddump-cmm-cbe`, `-ddump-cmm-switch`, `-ddump-cmm-sp`, `-ddump-cmm-sink`, `-ddump-cmm-caf`, `-ddump-cmm-info`, `-ddump-cmm-thread-sanitizer`, `-ddump-cfg-weights`, `-ddump-core-stats`, `-ddump-asm`, `-ddump-asm-native`, `-ddump-asm-liveness`, `-ddump-asm-regalloc`, `-ddump-asm-regalloc-stages`, `-ddump-asm-stats`, `-ddump-deriv`, `-ddump-ds`, `-ddump-ds-preopt`, `-ddump-foreign`, `-ddump-inlinings`, `-ddump-verbose-inlinings`, `-ddump-rule-firings`, `-ddump-rule-rewrites`, `-ddump-simpl-trace`, `-ddump-occur-anal`, `-ddump-parsed`, `-ddump-parsed-ast`, `-dkeep-comments`, `-ddump-rn`, `-ddump-simpl`, `-ddump-simpl-iterations`, `-ddump-spec`, `-ddump-spec-constr`, `-ddump-prep`, `-ddump-late-cc`, `-ddump-stg-from-core`, `-ddump-stg-unarised`, `-ddump-stg-final`, `-ddump-stg-cg`, `-ddump-stg`, `-ddump-stg-tags`, `-ddump-call-arity`, `-ddump-exitify`, `-ddump-stranal`, `-ddump-str-signatures`, `-ddump-cpranal`, `-ddump-cpr-signatures`, `-ddump-tc`, `-ddump-tc-ast`, `-ddump-hie`, `-ddump-types`, `-ddump-rules`, `-ddump-cse`, `-ddump-float-out`, `-ddump-full-laziness`, `-ddump-float-in`, `-ddump-liberate-case`, `-ddump-static-argument-transformation`, `-ddump-worker-wrapper`, `-ddump-if-trace`, `-ddump-cs-trace`, `-ddump-ec-trace`, `-ddump-splices`, `-ddump-rn-stats`, `-ddump-simpl-stats`, `-ddump-bcos`, `-dsource-stats`, `-dverbose-stg2stg`, `-ddump-hi`, `-ddump-hpc`, `-ddump-ticked`, `-ddump-mod-map`, `-ddump-hi-diffs`, `-dfaststring-stats`, `-ddump-json`, `-dppr-debug`, `-ddump-faststrings`, `-dinline-check`, `-dppr-ticks` | messages | GHC | GHC |
+| `-Rghc-timing`, `-dstg-stats`, `-ddump-cmm-cfg`, `-ddump-cmm-cbe`, `-ddump-cmm-switch`, `-ddump-cmm-sp`, `-ddump-cmm-sink`, `-ddump-cmm-caf`, `-ddump-cmm-info`, `-ddump-cmm-thread-sanitizer`, `-ddump-cfg-weights`, `-ddump-core-stats`, `-ddump-asm`, `-ddump-asm-native`, `-ddump-asm-liveness`, `-ddump-asm-regalloc`, `-ddump-asm-regalloc-stages`, `-ddump-asm-stats`, `-ddump-deriv`, `-ddump-ds`, `-ddump-ds-preopt`, `-ddump-foreign`, `-ddump-inlinings`, `-ddump-verbose-inlinings`, `-ddump-rule-firings`, `-ddump-rule-rewrites`, `-ddump-simpl-trace`, `-ddump-occur-anal`, `-ddump-parsed`, `-ddump-parsed-ast`, `-dkeep-comments`, `-ddump-rn`, `-ddump-simpl`, `-ddump-simpl-iterations`, `-ddump-spec`, `-ddump-spec-constr`, `-ddump-prep`, `-ddump-late-cc`, `-ddump-stg-from-core`, `-ddump-stg-unarised`, `-ddump-stg-final`, `-ddump-stg-cg`, `-ddump-stg`, `-ddump-stg-tags`, `-ddump-call-arity`, `-ddump-exitify`, `-ddump-stranal`, `-ddump-str-signatures`, `-ddump-cpranal`, `-ddump-cpr-signatures`, `-ddump-tc`, `-ddump-tc-ast`, `-ddump-hie`, `-ddump-types`, `-ddump-rules`, `-ddump-cse`, `-ddump-float-out`, `-ddump-full-laziness`, `-ddump-float-in`, `-ddump-liberate-case`, `-ddump-static-argument-transformation`, `-ddump-worker-wrapper`, `-ddump-if-trace`, `-ddump-cs-trace`, `-ddump-ec-trace`, `-ddump-splices`, `-ddump-rn-stats`, `-ddump-simpl-stats`, `-ddump-bcos`, `-dsource-stats`, `-dverbose-stg2stg`, `-ddump-hi`, `-ddump-hpc`, `-ddump-ticked`, `-ddump-mod-map`, `-ddump-hi-diffs`, `-dfaststring-stats`, `-ddump-json`, `-dppr-debug`, `-ddump-faststrings`, `-dinline-check` | messages | GHC | GHC |
 | `-dep-suffix` | `Makefile` | fhc |  |
 | `-dep-makefile` | more files, no `Makefile` | fhc |  |
 | `-ddump-file-prefix` | more files, no files | GHC | GHC |
-| `-dhex-word-literals`, `-dsuppress-all`, `-d(no-)ppr-case-as-let`, `-d(no-)suppress-ticks`, `-d(no-)suppress-stg-free-vars`, `-d(no-)suppress-stg-exts`, `-d(no-)suppress-coercions`, `-d(no-)suppress-coercion-types`, `-d(no-)suppress-idinfo`, `-d(no-)suppress-unfoldings`, `-d(no-)suppress-module-prefixes`, `-d(no-)suppress-type-applications`, `-d(no-)suppress-type-signatures`, `-d(no-)suppress-uniques`, `-d(no-)suppress-core-sizes`, `-dno-ppr-ticks`, `-dno-suppress-stg-reps` | messages | fhc or GHC | fhc or GHC |
+| `-dhex-word-literals`, `-dsuppress-all`, `-d(no-)ppr-case-as-let`, `-d(no-)ppr-ticks`, `-d(no-)suppress-ticks`, `-d(no-)suppress-stg-free-vars`, `-d(no-)suppress-stg-exts`, `-d(no-)suppress-coercions`, `-d(no-)suppress-coercion-types`, `-d(no-)suppress-idinfo`, `-d(no-)suppress-unfoldings`, `-d(no-)suppress-module-prefixes`, `-d(no-)suppress-type-applications`, `-d(no-)suppress-type-signatures`, `-d(no-)suppress-uniques`, `-d(no-)suppress-core-sizes`, `-dno-suppress-stg-reps` | messages | fhc or GHC | fhc or GHC |
 | `-ddump-cmm`, `-ddump-cmm-from-stg`, `-ddump-cmm-raw`, `-ddump-cmm-verbose`, `-ddump-cmm-verbose-by-proc`, `-ddump-cmm-cps`, `-ddump-cmm-opt`, `-ddump-rn-trace`, `-ddump-tc-trace`, `-ddump-opt-cmm`, `-dverbose-core2core`, `-ddump-timings`, `-dshow-passes`, `-drule-check` | messages, code | GHC | GHC |
 | `-ddump-cmm-proc`, `-ddump-cmm-procmap`, `-ddump-cmm-split`, `-ddump-js`, `-ddump-asm-conflicts`, `-ddump-llvm`, `-ddump-c-backend`, `-ddump-mod-cycles`, `-ddump-view-pattern-commoning`, `-ddump-rtti`, `-ddump-debug`, `-d(no-)debug-output`, `-ddisable-js-minifier` | nothing | GHC | GHC |
 | `-ddump-rn-ast` | messages, interface | GHC | GHC |
@@ -346,17 +342,18 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 | `-i` | whether it is an error, messages | fhc | GHC |
 | `-fignore-optim-changes` | messages, no interface, no code | fhc | fhc |
 | `-fno-ignore-optim-changes` | messages, one more interface, one more code | fhc | fhc |
-| `-unit` | whether it is an error, messages | an error of GHC's | **different** |
+| `-unit` | whether it is an error, messages | an error of GHC's | an error of GHC's |
 
 ### GHCi, plugins and other code generators
 
 | Options | What they change | Who | In a module |
 |---|---|---|---|
 | `-fplugin-opt`, `-fplugin`, `-ffrontend-opt`, `-fplugin-library` | whether it is an error, messages | fhc | an error of GHC's |
-| `-fplugin-trustworthy`, `-fbyte-code`, `-fbreak-points`, `-fno-byte-code-and-object-code` | nothing | GHC | GHC |
+| `-fplugin-trustworthy`, `-fbreak-points`, `-fno-byte-code-and-object-code` | nothing | GHC | GHC |
 | `-fclear-plugins`, `-fhistory-size`, `-fasm`, `-f(no-)ghci-history`, `-f(no-)ghci-leak-check`, `-f(no-)ghci-sandbox`, `-f(no-)unoptimized-core-for-interpreter`, `-f(no-)prefer-byte-code` | nothing | fhc | fhc |
 | `-fllvm-pass-vectors-in-regs`, `-fvia-c`, `-fvia-C` | messages | fhc | fhc |
 | `-fllvm` | whether it is an error, messages | an error of GHC's | an error of GHC's |
+| `-fbyte-code` | nothing | GHC | fhc or GHC |
 | `-fobject-code` | one more interface, one more code | fhc or GHC | fhc or GHC |
 | `-fexternal-interpreter` | interface | GHC | fhc |
 | `-fbyte-code-and-object-code` | interface | GHC | GHC |
@@ -385,16 +382,19 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 | `-Onot`, `-f(no-)rewrite-rules` | messages, interface, code | fhc | fhc |
 | `-O`, `-fsimplifier-phases`, `-fmax-simplifier-iterations`, `-fdmd-unbox-width`, `-fspec-constr-count`, `-fspec-constr-recursive`, `-f(no-)liberate-case-threshold`, `-ffloat-lam-args`, `-funfolding-creation-threshold`, `-funfolding-use-threshold`, `-funfolding-fun-discount`, `-funfolding-dict-discount`, `-fmax-worker-args`, `-f(no-)PIC`, `-f(no-)call-arity`, `-f(no-)cmm-elim-common-blocks`, `-f(no-)cmm-sink`, `-f(no-)cse`, `-f(no-)stg-lift-lams`, `-f(no-)dicts-cheap`, `-f(no-)do-eta-reduction`, `-f(no-)do-lambda-eta-expansion`, `-f(no-)eager-blackholing`, `-f(no-)enable-rewrite-rules`, `-f(no-)expose-all-unfoldings`, `-f(no-)full-laziness`, `-f(no-)local-float-out`, `-f(no-)local-float-out-top-level`, `-f(no-)ignore-asserts`, `-f(no-)ignore-interface-pragmas`, `-f(no-)irrefutable-tuples`, `-f(no-)late-dmd-anal`, `-f(no-)late-specialise`, `-f(no-)liberate-case`, `-f(no-)loopification`, `-f(no-)omit-interface-pragmas`, `-f(no-)omit-yields`, `-f(no-)pre-inlining`, `-f(no-)spec-constr`, `-f(no-)spec-constr-keen`, `-f(no-)specialise`, `-f(no-)specialize`, `-f(no-)specialise-aggressively`, `-f(no-)specialize-aggressively`, `-f(no-)polymorphic-specialisation`, `-f(no-)inline-generics`, `-f(no-)inline-generics-aggressively`, `-f(no-)static-argument-transformation`, `-f(no-)strictness`, `-f(no-)unbox-small-strict-fields`, `-f(no-)unbox-strict-fields`, `-f(no-)worker-wrapper-cbv`, `-f(no-)num-constant-folding`, `-fno-case-merge`, `-fno-case-folding`, `-fno-stg-cse`, `-fno-cpr-anal`, `-fno-float-in`, `-fno-regs-graph`, `-fno-regs-iterative`, `-fno-cross-module-specialise`, `-fno-cross-module-specialize`, `-fno-worker-wrapper`, `-fno-solve-constant-dicts` | interface, code | fhc | fhc |
 | `-fbinary-blob-threshold`, `-fqcs-expansion-fuel`, `-fstrictness-before`, `-ffloat-all-lams`, `-fproc-alignment`, `-fblock-layout-weights`, `-fmax-inline-memcpy-insns`, `-fmax-inline-memset-insns`, `-f(no-)cmm-static-pred`, `-f(no-)expose-internal-symbols`, `-f(no-)family-application-cache` | nothing | fhc | fhc |
-| `-fsimpl-tick-factor` | whether it is an error, messages | fhc or GHC | fhc or GHC |
+| `-fsimpl-tick-factor`, `-fno-defer-type-errors` | whether it is an error, messages | fhc or GHC | fhc or GHC |
 | `-f(no-)spec-constr-threshold`, `-fno-spec-constr-count`, `-fstg-lift-lams-rec-args`, `-fstg-lift-lams-rec-args-any`, `-fstg-lift-lams-non-rec-args`, `-fstg-lift-lams-non-rec-args-any`, `-f(no-)stg-lift-lams-known`, `-funfolding-case-threshold`, `-funfolding-case-scaling`, `-fmax-inline-alloc-size`, `-f(no-)exitification`, `-f(no-)external-dynamic-refs`, `-f(no-)optimal-applicative-do`, `-f(no-)check-prim-bounds`, `-f(no-)core-constant-folding`, `-f(no-)fast-pap-calls`, `-f(no-)cmm-control-flow`, `-fno-cmm-thread-sanitizer` | code | fhc | fhc |
 | `-freduction-depth`, `-fgivens-expansion-fuel`, `-fwanteds-expansion-fuel`, `-fcontext-stack`, `-ftype-function-depth`, `-fno-alignment-sanitisation` | whether it is an error, messages | fhc | fhc |
-| `-fconstraint-solver-iterations`, `-falignment-sanitisation`, `-fno-defer-type-errors` | whether it is an error, messages | an error of GHC's | an error of GHC's |
-| `-funfolding-keeness-factor`, `-f(no-)PIE`, `-fno-defer-typed-holes`, `-fno-defer-out-of-scope-variables`, `-fno-dmd-tx-dict-sel`, `-fno-fun-to-thunk` | messages | fhc | fhc |
-| `-fdefer-type-errors` | whether it is an error, messages | GHC | GHC |
-| `-fdefer-typed-holes`, `-fdefer-out-of-scope-variables` | messages | GHC | GHC |
+| `-fconstraint-solver-iterations`, `-falignment-sanitisation` | whether it is an error, messages | an error of GHC's | an error of GHC's |
+| `-funfolding-keeness-factor`, `-f(no-)PIE`, `-fno-dmd-tx-dict-sel`, `-fno-fun-to-thunk` | messages | fhc | fhc |
+| `-fdefer-type-errors` | whether it is an error, messages, code | fhc or GHC | fhc or GHC |
+| `-fdefer-typed-holes` | messages, code | fhc or GHC | fhc or GHC |
+| `-fdefer-out-of-scope-variables` | code, messages | fhc or GHC | fhc or GHC |
 | `-fdmd-tx-dict-sel`, `-ffun-to-thunk` | messages, interface | fhc | fhc |
 | `-fregs-graph`, `-fregs-iterative` | interface, code | GHC | GHC |
 | `-fcmm-thread-sanitizer` | code | GHC | GHC |
+| `-fno-defer-typed-holes` | messages, code | fhc | fhc |
+| `-fno-defer-out-of-scope-variables` | code, messages | fhc | fhc |
 
 ## How the options are tested
 

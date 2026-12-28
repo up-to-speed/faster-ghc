@@ -4,13 +4,43 @@
 /// Something fits if its type can be used where the hole stands, and if the constraints that this needs can be solved, together with those around the hole that are about
 /// the same type variables. What the trial filled in is taken back.
 ///
-/// Ported from GHC.Tc.Errors.Hole. Not ported: fits that have holes themselves (`-frefinement-level-hole-fits`), their documentation, sorting them by which one is
-/// more general, plugins.
+/// With `-frefinement-level-hole-fits` GHC also looks for functions that fit once they have some arguments, each of which is a new hole.
+///
+/// Ported from GHC.Tc.Errors.Hole. Not ported: the documentation of fits, plugins.
 namespace fhc.exact.core
 
-/// `HoleFit`: something in scope, its type, and the type arguments that it needs in this place
+/// `HoleFitSortingAlg`
 @derive(Copy)
-pub struct HoleFit { pub from: FitFrom, pub name: NameId, pub ty: Ty, pub args: Tys = Tys {} }
+pub enum FitOrder { None, Size, Generality }
+
+/// What options say about holes in expressions (`HoleFitDispConfig` and others)
+@derive(Copy)
+pub struct HoleStyle {
+    /// `-fshow-hole-constraints`, `-fshow-valid-hole-fits`
+    pub constraints: bool = true
+    pub fits: bool = true
+    /// `-fmax-valid-hole-fits`, `-fmax-refinement-hole-fits`: how many of them a message tells; .None: all
+    pub most: Option<u32> = .Some(6)
+    pub most_refined: Option<u32> = .Some(6)
+    /// `-frefinement-level-hole-fits`: how many arguments a fit may lack
+    pub level: u32 = 0
+    /// `-fabstract-refinement-hole-fits`: also those where the types of these arguments stay open
+    pub open_too: bool = false
+    pub order: FitOrder = .Size
+    /// `-fshow-type-app-of-hole-fits`, `-fshow-type-app-vars-of-hole-fits`
+    pub type_args: bool = true
+    pub type_vars: bool = false
+    /// `-fshow-type-of-hole-fits`, `-fshow-provenance-of-hole-fits`, `-fshow-hole-matches-of-hole-fits`
+    pub types: bool = true
+    pub places: bool = true
+    pub matches: bool = true
+    /// `-fshow-docs-of-hole-fits`, which nobody has ported: GHC has to print the message.
+    pub docs: bool = false
+}
+
+/// `HoleFit`: something in scope, its type, the type arguments that it needs in this place, and the types of the arguments that it lacks (`hfMatches`)
+@derive(Copy)
+pub struct HoleFit { pub from: FitFrom, pub name: NameId, pub ty: Ty, pub args: Tys = Tys {}, pub matches: Tys = Tys {} }
 
 /// `HoleFitCandidate`: where it comes from
 @derive(Copy)
@@ -23,35 +53,66 @@ pub enum FitFrom {
     Scope { gre: Gre }
 }
 
-/// `Fits`: the best ones, and whether there are more
-pub struct HoleFits { pub fits: Vec<HoleFit> = [], pub more: bool = false }
-
-/// `-fmax-valid-hole-fits`
-const MAX_FITS: u64 = 6
+/// `ValidHoleFits`: the best ones, and whether there are more; the same for those that lack arguments
+pub struct HoleFits { pub fits: Vec<HoleFit> = [], pub more: bool = false, pub refined: Vec<HoleFit> = [], pub more_refined: bool = false }
 
 /// Whether the solver works for a hole. Then an equality that can't hold ends its work at once (`tcs_abort_on_insoluble`).
 @derive(Copy, Eq)
 pub enum Trial { None, Open, Failed }
 
 /// What all trials for one hole share: `TypedHole` without the hole. `around` are the implications around it, the outermost first.
-priv struct HoleTrial { ty: Ty, around: Vec<Implic>, wanted: Vec<Unsolved>, level: u32, origin: CtOrigin }
+priv struct HoleTrial { around: Vec<Implic>, wanted: Vec<Unsolved>, level: u32, origin: CtOrigin }
 
 /// `findValidHoleFits`, for a hole of type `ty`. `wanted` are the other constraints of its level. `names` gets the names of the type variables that the fits have.
 /// `lost`: a trial needed something that nobody has ported.
 fn Tc.valid_hole_fits(mut tc: Tc, mut names: TidyEnv, around: [Implic], wanted: [Unsolved], loc: Loc, ty: Ty, mut lost: bool) -> HoleFits {
+    let style = tc.tell.holes
     let level = if around.len() == 0 { tc.lcl.level } else { tc.implic(around[around.len() - 1]).level }
-    let trial = HoleTrial { ty, around: around.to_vec(), wanted: tc.relevant_wanted(ty, wanted), level, origin: tc.add_origin(.ExprHole { rdr: Rdr {} }) }
-    let (near, far) = tc.hole_candidates(loc, ty)
-    let local = tc.fits_among(trial, near, mut lost)
-    let global = tc.fits_among(trial, far, mut lost)
-    // `zonkSubs`
-    for i in 0..local.len() { local[i] = tc.tidy_fit(mut names, local[i]) }
-    for i in 0..global.len() { global[i] = tc.tidy_fit(mut names, global[i]) }
-    let all = tc.sorted_fits(local)
-    all.append_move(tc.sorted_fits(global))
-    let more = all.len() > MAX_FITS
-    all.truncate(MAX_FITS)
-    HoleFits { fits: move all, more }
+    let trial = HoleTrial { around: around.to_vec(), wanted: tc.relevant_wanted(ty, wanted), level, origin: tc.add_origin(.ExprHole { rdr: Rdr {} }) }
+    let tried = tc.hole_candidates(loc, ty)
+    // What isn't sorted needn't be found.
+    let sorts = !(style.order is .None)
+    let (found, more) = tc.fits_among(trial, ty, [], tried, if sorts { .None } else { style.most }, mut lost)
+    let fits = tc.fits_in_order(mut names, found, style.order, mut lost)
+    let out = HoleFits { more: cut(mut fits, style.most) || more }
+    out.fits = move fits
+    if style.level == 0 { return out }
+
+    let all: Vec<HoleFit> = []
+    for n in 0..style.level {
+        // `mkRefTy`
+        let missing: Vec<Var> = []
+        for _ in 0..n + 1 {
+            let kind = tc.new_open_type_kind()
+            let outer = tc.lcl.level
+            tc.lcl.level = tc.loc(loc).env.level
+            missing.push(tc.new_flexi_ty_var(kind))
+            tc.lcl.level = outer
+        }
+        let want = tc.s.mk_vis_fun_tys_many(tc.s.mk_ty_var_tys(tc.s.add_vars(missing)), ty)
+        let (some, stopped) = tc.fits_among(trial, want, missing, tried, if sorts { .None } else { style.most_refined }, mut lost)
+        all.append_move(some)
+        if stopped { out.more_refined = true }
+    }
+    // Last come those that need the hole's own type as an argument.
+    let (first, last) = (Vec.new<HoleFit>(), Vec.new<HoleFit>())
+    for x in tc.fits_in_order(mut names, all, style.order, mut lost) {
+        let same = false
+        for i in 0..x.args.len { if tc.s.tc_eq_type(ty, tc.s.ty_at(x.args, i)) { same = true } }
+        if same { last.push(x) } else { first.push(x) }
+    }
+    first.append_move(last)
+    if cut(mut first, style.most_refined) { out.more_refined = true }
+    out.refined = move first
+    out
+}
+
+/// `possiblyDiscard`: takes away what is too much. Whether there was too much
+priv fn cut(mut fits: Vec<HoleFit>, most: Option<u32>) -> bool {
+    let .Some(n) = most else { return false }
+    let more = fits.len() > n.to_u64()
+    fits.truncate(n.to_u64())
+    more
 }
 
 /// `relevantCtEvidence`: the constraints that share a type variable with the hole
@@ -63,7 +124,7 @@ priv fn Tc.relevant_wanted(mut tc: Tc, ty: Ty, wanted: [Unsolved]) -> Vec<Unsolv
 }
 
 /// What GHC tries: what the module binds or declares, then the rest. Names that others hide don't count.
-priv fn Tc.hole_candidates(mut tc: Tc, loc: Loc, ty: Ty) -> (Vec<HoleFit>, Vec<HoleFit>) {
+priv fn Tc.hole_candidates(mut tc: Tc, loc: Loc, ty: Ty) -> Vec<HoleFit> {
     let near: Vec<HoleFit> = []
     // `getLocalBindings`. A variable whose type wasn't known yet when it was bound hides others, but isn't tried.
     let hiding = fhc.exact.Map64 {}
@@ -82,6 +143,7 @@ priv fn Tc.hole_candidates(mut tc: Tc, loc: Loc, ty: Ty) -> (Vec<HoleFit>, Vec<H
         }
     }
     let far: Vec<HoleFit> = []
+    tc.order_env()
     for g in tc.global_rdr_env_elts() {
         let x = tc.gre(g)
         let fit = HoleFit { from: .Scope { gre: g }, name: x.name, ty: Ty {} }
@@ -96,32 +158,40 @@ priv fn Tc.hole_candidates(mut tc: Tc, loc: Loc, ty: Ty) -> (Vec<HoleFit>, Vec<H
     }
     // Only what the module binds can have the type of a variable that is bound around the hole.
     let v = tc.s.get_ty_var(ty)
-    if v.id != 0 && tc.s.is_skolem_ty_var(v) { return (near, []) }
-    let all: Vec<HoleFit> = []
+    if v.id != 0 && tc.s.is_skolem_ty_var(v) { return near }
     for con in [
-        tc.s.tuple_data_con(.Boxed, 0), tc.s.tuple_data_con(.Unboxed, 0)
+        tc.s.tuple_data_con(.Boxed, 0), tc.s.tuple_data_con(.Unboxed, 0), tc.s.tuple_data_con(.Boxed, 1)
         tc.s.known_datacon(fhc.exact.builtin.NIL_DATACON_KEY), tc.s.known_datacon(fhc.exact.builtin.CONS_DATACON_KEY)
-    ] { all.push(HoleFit { from: .Syntax, name: tc.s.datacon_header(con).name, ty: tc.s.data_con_nonlinear_type(con) }) }
-    all.append_move(far)
-    (near, all)
+    ] { near.push(HoleFit { from: .Syntax, name: tc.s.datacon_header(con).name, ty: tc.s.data_con_nonlinear_type(con) }) }
+    near.append_move(far)
+    near
 }
 
-/// `tcFilterHoleFits`
-priv fn Tc.fits_among(mut tc: Tc, trial: HoleTrial, tried: [HoleFit], mut lost: bool) -> Vec<HoleFit> {
+/// `hfIsLcl`: whether the module itself binds or declares it
+priv fn Tc.is_own_fit(tc: Tc, x: HoleFit) -> bool { match x.from { .Around => true, .Syntax => false, .Scope { gre } => tc.gre(gre).local } }
+
+/// `tcFilterHoleFits`: what fits where something of type `want` is wanted. `missing`: the types of the arguments that it may lack, which are the first ones of `want`.
+/// GHC stops when it has `most` of them; then this also tells whether something was left to try.
+priv fn Tc.fits_among(mut tc: Tc, trial: HoleTrial, want: Ty, missing: [Var], tried: [HoleFit], most: Option<u32>, mut lost: bool) -> (Vec<HoleFit>, bool) {
     let dull = [tc.module_named("base", "GHC.Err").id, tc.module_named("base", "Unsafe.Coerce").id]
     let out: Vec<HoleFit> = []
+    let limit = if most is .Some(n) { n.to_u64() } else { tried.len() }
+    if limit == 0 { return (out, false) }
     for x in tried {
+        if out.len() == limit { return (out, true) }
         // `not_trivial`: `error` and the like would always fit.
         let home = tc.s.names.names[x.name.id.to_u64()].module_
         if !(x.from is .Around) && (home == dull[0] || home == dull[1]) { continue }
         let said = tc.begin_group()
         let ty = if x.ty.id != 0 { x.ty } else { tc.type_of_value(x.name) }
-        if ty.id != 0 && !tc.has_errs_since(said) { if tc.fits_hole(trial, ty, mut lost) is .Some(args) { out.push(HoleFit { ty, args, ..x }) } }
+        if ty.id != 0 && !tc.has_errs_since(said) {
+            if tc.fits_hole(trial, want, missing, ty, mut lost) is .Some((args, matches)) { out.push(HoleFit { from: x.from, name: x.name, ty, args, matches }) }
+        }
         // `tryTcDiscardingErrs`
         tc.forget_since(said)
         tc.end_group(said)
     }
-    out
+    (out, false)
 }
 
 /// `tcLookup`, for what has a value: the type of a variable or of a data constructor, or 0
@@ -135,23 +205,56 @@ priv fn Tc.type_of_value(mut tc: Tc, name: NameId) -> Ty {
     match thing { .Id { v } => tc.s.var_type(v), .DataCon { con } => tc.s.data_con_nonlinear_type(con), _ => Ty {} }
 }
 
-/// `fitsHole`: the type arguments with which something of this type fits, if it does
-priv fn Tc.fits_hole(mut tc: Tc, trial: HoleTrial, ty: Ty, mut lost: bool) -> Option<Tys> {
-    // `withoutUnification`
-    let open: Vec<Var> = []
-    let free = tc.s.ty_co_vars_of_types_list(tc.s.add_tys([trial.ty, ty]))
-    for i in 0..free.len {
-        let v = tc.s.var_at(free, i)
-        if tc.s.is_flexi(v) { open.push(v) }
-    }
-    let out: Option<Tys> = .None
-    if tc.check_hole_fit(trial, ty, mut lost) is .Some(wrap) {
+/// `fitsHole`: the type arguments with which something of type `ty` fits, if it does, and the types of the arguments that it lacks
+priv fn Tc.fits_hole(mut tc: Tc, trial: HoleTrial, want: Ty, missing: [Var], ty: Ty, mut lost: bool) -> Option<(Tys, Tys)> {
+    let free = tc.s.ty_co_vars_of_types_list(tc.s.add_tys([want, ty]))
+    let open = tc.open_vars(free)
+    let out: Option<(Tys, Tys)> = .None
+    if tc.check_hole_fit(trial, want, ty, mut lost) is .Some(wrap) {
         let args: Vec<Ty> = []
         tc.type_args_of(wrap, mut args)
-        out = .Some(tc.s.zonk_tc_types(tc.s.add_tys(args)))
+        let given = tc.s.zonk_tc_types(tc.s.add_tys(args))
+        let matches = tc.s.zonk_tc_types(tc.s.mk_ty_var_tys(tc.s.add_vars(missing)))
+        if missing.len() == 0 || tc.tell.holes.open_too || tc.are_known(given, matches, free) { out = .Some((given, matches)) }
     }
     for v in open { tc.s.empty_meta_ty_var(v) }
     out
+}
+
+/// Whether it's clear what a fit needs: `matches`, the types of the arguments that it lacks, and its type arguments don't have a variable in their place that nobody knows but the trial.
+/// `known`: the variables that were there before
+priv fn Tc.are_known(mut tc: Tc, args: Tys, matches: Tys, known: Vars) -> bool {
+    for i in 0..matches.len {
+        let v = tc.s.get_ty_var(tc.s.ty_at(matches, i))
+        if v.id != 0 && tc.s.is_flexi(v) { return false }
+    }
+    for i in 0..args.len {
+        let v = tc.s.get_ty_var(tc.s.ty_at(args, i))
+        if v.id == 0 { continue }
+        let found = false
+        for k in 0..known.len { if tc.s.var_at(known, k) == v { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// `withoutUnification`: those of these variables that a trial may fill in. Afterwards they have to be empty again.
+priv fn Tc.open_vars(tc: Tc, vars: Vars) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for i in 0..vars.len {
+        let v = tc.s.var_at(vars, i)
+        if tc.s.is_flexi(v) { out.push(v) }
+    }
+    out
+}
+
+/// `tcSubsumes`: whether something of type `ty` can be used wherever something of type `want` is wanted
+priv fn Tc.subsumes(mut tc: Tc, want: Ty, ty: Ty, mut lost: bool) -> bool {
+    let trial = HoleTrial { around: [], wanted: [], level: tc.lcl.level, origin: tc.add_origin(.ExprHole { rdr: Rdr {} }) }
+    let open = tc.open_vars(tc.s.ty_co_vars_of_types_list(tc.s.add_tys([want, ty])))
+    let fits = tc.check_hole_fit(trial, want, ty, mut lost) is .Some(_)
+    for v in open { tc.s.empty_meta_ty_var(v) }
+    fits
 }
 
 /// `unfoldWrapper`: the types that something is applied to, the first one first
@@ -166,13 +269,13 @@ priv fn Tc.type_args_of(tc: Tc, wrap: Wrapper, mut out: Vec<Ty>) {
     }
 }
 
-/// `tcCheckHoleFit`: how to make a value of type `ty` one of the hole's type, if that is possible
-priv fn Tc.check_hole_fit(mut tc: Tc, trial: HoleTrial, ty: Ty, mut lost: bool) -> Option<Wrapper> {
-    if tc.s.eq_type(trial.ty, ty) { return .Some(Wrapper {}) }
+/// `tcCheckHoleFit`: how to make a value of type `ty` one of type `want`, if that is possible
+priv fn Tc.check_hole_fit(mut tc: Tc, trial: HoleTrial, want: Ty, ty: Ty, mut lost: bool) -> Option<Wrapper> {
+    if tc.s.eq_type(want, ty) { return .Some(Wrapper {}) }
     let level = tc.lcl.level
     tc.lcl.level = trial.level
     let outer = tc.begin_capture()
-    let wrap = tc.tc_sub_type_sigma(trial.origin, .ExprSig { report: Span {} }, ty, trial.ty)
+    let wrap = tc.tc_sub_type_sigma(trial.origin, .ExprSig { report: Span {} }, ty, want)
     let needs = tc.end_capture(outer)
     tc.lcl.level = level
     if needs.is_empty() && trial.wanted.is_empty() { return .Some(wrap) }
@@ -238,15 +341,33 @@ priv fn Store.is_another_head(mut s: Store, role: Role, tc: TyCon, t: TyNode) ->
 /// `zonkSub`
 priv fn Tc.tidy_fit(mut tc: Tc, mut names: TidyEnv, x: HoleFit) -> HoleFit {
     let ty = tc.tidy_now(mut names, x.ty)
-    let (next, args) = tc.s.tidy_open_types(names, x.args)
-    names = next
-    HoleFit { ty, args, ..x }
+    let (next, matches) = tc.s.tidy_open_types(names, x.matches)
+    let (last, args) = tc.s.tidy_open_types(next, x.args)
+    names = last
+    HoleFit { from: x.from, name: x.name, ty, args, matches }
 }
 
-/// `sortHoleFitsBySize`: those with small type arguments first, the others by the numbers of their names
-priv fn Tc.sorted_fits(mut tc: Tc, fits: [HoleFit]) -> Vec<HoleFit> {
-    let keyed: Vec<(u32, u64, HoleFit)> = []
+/// `zonkSubs` and `sortFits`: what the module binds or declares comes first.
+priv fn Tc.fits_in_order(mut tc: Tc, mut names: TidyEnv, found: [HoleFit], order: FitOrder, mut lost: bool) -> Vec<HoleFit> {
+    let fits: Vec<HoleFit> = []
+    for x in found { fits.push(tc.tidy_fit(mut names, x)) }
+    if order is .None { return fits }
+    let own = 0u64
+    while own < fits.len() && tc.is_own_fit(fits[own]) { own += 1 }
+    let out = tc.sorted_fits(fits[..own], order, mut lost)
+    out.append_move(tc.sorted_fits(fits[own..], order, mut lost))
+    out
+}
+
+/// `sortHoleFitsBySize`: those with small type arguments first; of these those that lack fewer arguments, and then by the numbers of their names (`Ord HoleFit`).
+/// `sortHoleFitsByGraph` gets them in this order, too.
+priv fn Tc.sorted_fits(mut tc: Tc, fits: [HoleFit], order: FitOrder, mut lost: bool) -> Vec<HoleFit> {
+    let keyed: Vec<(u32, u32, u64, HoleFit)> = []
     for x in fits {
+        if order is .Generality {
+            keyed.push((0, x.matches.len, tc.unique_of(x.name), x))
+            continue
+        }
         // `nubBy tcEqType`
         let args: Vec<Ty> = []
         for i in 0..x.args.len {
@@ -256,44 +377,112 @@ priv fn Tc.sorted_fits(mut tc: Tc, fits: [HoleFit]) -> Vec<HoleFit> {
             if !seen { args.push(t) }
         }
         let size = tc.s.p_size_types(fhc.exact.Map64 {}, PatersonSize {}, tc.s.add_tys(args))
-        keyed.push((if size.family.id != 0 { 0xFFFFFFFF } else { size.size }, tc.unique_of(x.name), x))
+        keyed.push((if size.family.id != 0 { 0xFFFFFFFF } else { size.size }, x.matches.len, tc.unique_of(x.name), x))
     }
-    keyed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)))
-    [x.2 for x in keyed]
+    keyed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(b.2)))
+    let sorted = [x.3 for x in keyed]
+    if order is .Generality { tc.by_generality(sorted, mut lost) } else { sorted }
+}
+
+/// `sortHoleFitsByGraph`: what can be used in fewer places comes first.
+priv fn Tc.by_generality(mut tc: Tc, fits: [HoleFit], mut lost: bool) -> Vec<HoleFit> {
+    // `graphFromEdges` numbers them by their names. Of several with one name, which lack different numbers of arguments, the last one comes first.
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0..fits.len() { keyed.push((tc.unique_of(fits[i].name), i)) }
+    keyed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| b.1.cmp(a.1)))
+    let order: Vec<u64> = [x.1 for x in keyed]
+    let names: Vec<u64> = [x.0 for x in keyed]
+    let edges: Vec<Vec<u64>> = []
+    for at in order {
+        let out: Vec<u64> = []
+        for x in fits { if tc.subsumes(fits[at].ty, x.ty, mut lost) { out.push(vertex_of(names, tc.unique_of(x.name))) } }
+        edges.push(out)
+    }
+    let done = Vec.filled(fits.len(), false)
+    let last: Vec<u64> = []
+    for v in 0..fits.len() { visit(edges, v, mut done, mut last) }
+    let (own, other) = (Vec.new<HoleFit>(), Vec.new<HoleFit>())
+    for k in 0..last.len() {
+        let x = fits[order[last[last.len() - 1 - k]]]
+        if tc.is_own_fit(x) { own.push(x) } else { other.push(x) }
+    }
+    own.append_move(other)
+    own
+}
+
+/// `key_vertex` of `graphFromEdges`
+priv fn vertex_of(names: [u64], name: u64) -> u64 {
+    let (from, to) = (0u64, names.len())
+    while from < to {
+        // The middle one of `from` to `to - 1`
+        let mid = from + (to - 1 - from) / 2
+        if names[mid] == name { return mid }
+        if name < names[mid] { to = mid } else { from = mid + 1 }
+    }
+    0
+}
+
+/// `postOrd`: a vertex after all that it leads to
+priv fn visit(edges: [Vec<u64>], v: u64, mut done: Vec<bool>, mut out: Vec<u64>) {
+    if done[v] { return }
+    done[v] = true
+    for w in edges[v] { visit(edges, w, mut done, mut out) }
+    out.push(v)
 }
 
 // ---- Texts ----
 
 /// `pprValidHoleFits`
 fn Tc.ppr_hole_fits(mut tc: Tc, mut p: fhc.exact.ppr.Ppr, x: HoleFits) -> fhc.exact.ppr.Doc {
-    if x.fits.is_empty() { return fhc.exact.ppr.Doc {} }
-    let lines: Vec<fhc.exact.ppr.Doc> = []
-    for f in x.fits { lines.push(tc.ppr_hole_fit(mut p, f)) }
-    if x.more { lines.push(p.word("(Some hole fits suppressed; use -fmax-valid-hole-fits=N or -fno-max-valid-hole-fits)")) }
-    p.hang(p.word("Valid hole fits include"), 2, p.vcat(lines))
+    let docs: Vec<fhc.exact.ppr.Doc> = []
+    for (fits, more, what) in [(x.fits.clone(), x.more, ""), (x.refined.clone(), x.more_refined, "refinement ")] {
+        if fits.is_empty() { continue }
+        let lines: Vec<fhc.exact.ppr.Doc> = []
+        for f in fits { lines.push(tc.ppr_hole_fit(mut p, f)) }
+        let option = if what == "" { "max-valid-hole-fits" } else { "max-refinement-hole-fits" }
+        if more { lines.push(p.word("(Some ${what}hole fits suppressed; use -f$option=N or -fno-$option)")) }
+        docs.push(p.hang(p.word("Valid ${what}hole fits include"), 2, p.vcat(lines)))
+    }
+    p.vcat(docs)
 }
 
 /// `pprHoleFit`
 priv fn Tc.ppr_hole_fit(mut tc: Tc, mut p: fhc.exact.ppr.Ppr, x: HoleFit) -> fhc.exact.ppr.Doc {
+    let style = tc.tell.holes
     let name = tc.ppr_prefix_name(mut p, x.name)
-    let shown = p.hsep([name, p.word("::"), tc.ppr_top_type(mut p, x.ty)])
-    if x.args.len > 0 {
+    let ty = if style.types { p.beside_space(p.word("::"), tc.ppr_top_type(mut p, x.ty)) } else { fhc.exact.ppr.Doc {} }
+    let shown = p.beside_space(name, ty)
+    if x.matches.len > 0 {
+        let missing: Vec<fhc.exact.ppr.Doc> = []
+        for i in 0..x.matches.len {
+            missing.push(if style.matches { p.parens(p.beside_space(p.word("_ ::"), tc.ppr_top_type(mut p, tc.s.ty_at(x.matches, i)))) } else { p.word("_") })
+        }
+        shown = p.beside_space(name, p.sep(missing))
+        if style.types { shown = p.above(shown, p.nest(2, p.hsep([p.word("where"), name, ty]))) }
+    }
+    if x.args.len > 0 && (style.type_args || style.type_vars) {
         // `unwrapTypeVars`: also those behind arguments. An argument for a variable that nobody can name isn't shown.
         let args: Vec<fhc.exact.ppr.Doc> = []
+        let pairs: Vec<fhc.exact.ppr.Doc> = []
         let at = x.ty
         let i = 0u32
         while true {
             let (vars, inside) = tc.s.split_for_alls(at, .All)
             for k in 0..vars.len {
                 if i == x.args.len { break }
-                if tc.s.binder_at(vars, k).vis is .Specified { args.push(p.beside(p.word("@"), tc.ppr_type(mut p, APP_PREC, tc.s.ty_at(x.args, i)))) }
+                let b = tc.s.binder_at(vars, k)
+                let arg = tc.ppr_type(mut p, APP_PREC, tc.s.ty_at(x.args, i))
+                if b.vis is .Specified { args.push(p.beside(p.word("@"), arg)) }
+                pairs.push(p.hsep([tc.ppr_name(mut p, tc.s.var_name(b.v)), p.word("~"), arg]))
                 i += 1
             }
             let .Fun { res, .. } = tc.s.ty(tc.s.core_full_view(inside)) else { break }
             at = res
         }
-        shown = p.above(shown, p.nest(2, p.hsep([p.word("with"), name, p.sep(args)])))
+        let with_ = if style.type_args || !style.types { p.beside_space(name, p.sep(args)) } else { p.sep(p.punctuate(p.word(","), pairs)) }
+        shown = p.above(shown, p.nest(2, p.beside_space(p.word("with"), with_)))
     }
+    if !style.places { return shown }
     let from = match x.from { .Scope { gre } => tc.ppr_provenance(mut p, gre, .All), .Syntax => p.word("bound at <wired into compiler>"), _ => p.beside_space(p.word("bound at"), tc.ppr_start(mut p, tc.span_of(x.name))) }
     p.hang(shown, 2, p.parens(from))
 }

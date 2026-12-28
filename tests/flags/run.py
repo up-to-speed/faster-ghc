@@ -391,7 +391,7 @@ def look_for(wanted, jobs):
         for effect, l in places.items(): print('    %s: %s%s' % (effect, ', '.join(l[:6]), ' and %d others' % (len(l) - 6) if len(l) > 6 else ''))
 
 
-def page(): sys.exit('not written yet')
+def page(): os.execv(sys.executable, [sys.executable, '-I', HERE + '/page.py'])
 
 
 if __name__ == '__main__': main()

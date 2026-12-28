@@ -69,7 +69,17 @@ The driver itself warns about modules that are missing from the `.cabal` file (`
 ## Colours
 
 `ModuleSource.colours` says whether messages go to a terminal that shows colours; `-fdiagnostics-color=always` and `=never` beat it. The colours are GHC's own. If the user has chosen others
-(`GHC_COLORS`, `GHC_COLOURS`), a module with warnings must go to GHC, and so it does with `-fno-diagnostics-show-caret`, `-freverse-errors`, `-fmax-errors=N`, `-dsuppress-*` and `-ddump-*`.
+(`GHC_COLORS`, `GHC_COLOURS`), a module with warnings must go to GHC.
+
+## Options about how messages look
+
+`Details` and `TellStyle` in `msg/report.blood` have what these options ask for: kinds, `forall`s, representations and ticks that messages usually leave out (`-fprint-*`), names without
+their modules (`-dsuppress-*`), all instances that might fit, the groups of a warning, the last error first (`-freverse-errors`), only some errors (`-fmax-errors=N`), no lines of source
+(`-fno-diagnostics-show-caret`). **Errors follow the options of the command line and warnings those of the module's pragma, too**, as GHC's do if it compiles one module. What the type
+checker looks for depends on the module's options: fits for a hole, similar names (`-fno-helpful-errors`), representations that it leaves open.
+
+GHC still has to print messages with `-fprint-unicode-syntax`, `-fprint-typechecker-elaboration`, `-dppr-debug`, `-ddump-json` and `-fshow-docs-of-hole-fits`, and, with
+`-fprint-explicit-coercions`, those that have a coercion in a type.
 
 ## Errors
 
@@ -80,8 +90,7 @@ module are of these kinds:
   an equation, `TypeError` and `Unsatisfiable`, implicit parameters, representations that aren't fixed. Variables and constructors that aren't in scope in an expression belong
   here, too, because GHC takes them for holes.
 - **Typed holes** (`_`, `_x`) with their type, the variables around them and the values that fit (`msg/hole_fits.blood`). fhc tries every value in scope as GHC does, by checking
-  the hole's type against its type. Options that change this list (`-frefinement-level-hole-fits`, `-fmax-valid-hole-fits`, `-fsort-by-subsumption-hole-fits`, ..) leave the module
-  to GHC.
+  the hole's type against its type. With `-frefinement-level-hole-fits=N` it also finds functions that fit once they have up to N arguments.
 - **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
   without a binding, extensions that aren't on, operators without a clear precedence, `do` blocks with a wrong last statement, names used at the wrong stage of a splice. The texts are
   in `msg/rn_errors.blood`, "Perhaps you meant .." and the other suggestions in `msg/unbound.blood`.
