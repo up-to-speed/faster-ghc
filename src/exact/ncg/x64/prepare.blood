@@ -1,0 +1,173 @@
+/// Rewrites Cmm expressions the way GHC does before it selects instructions: `folded` first, then `native`.
+///
+/// Ported from GHC.StgToCmm.CgUtils (`fixStgRegisters`), GHC.CmmToAsm (`cmmToCmm`) and
+/// GHC.CmmToAsm.PIC (`cmmMakeDynamicReference`).
+namespace fhc.exact.ncg.x64
+
+/// The machine register of an STG register, if it has one (`globalRegMaybe`).
+pub fn real_reg(reg: fhc.exact.cmm.GlobalReg) -> Option<u32> {
+    match reg {
+        .BaseReg => .Some(13)
+        .Sp => .Some(RBP)
+        .Hp => .Some(12)
+        .SpLim => .Some(15)
+        .MachSp => .Some(RSP)
+        .Vanilla { n } => {
+            match n {
+                1 => .Some(RBX)
+                2 => .Some(14)
+                3 => .Some(RSI)
+                4 => .Some(RDI)
+                5 => .Some(8)
+                6 => .Some(9)
+                _ => .None
+            }
+        }
+        .Float { n } | .Double { n } | .Xmm { n } | .Ymm { n } | .Zmm { n } => {
+            if n >= 1 && n <= 6 { .Some(XMM0 + n.to_u32()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether the register is one that lives in the register table.
+fn in_table(reg: fhc.exact.cmm.GlobalReg) -> bool { real_reg(reg) is .None && reg != .PicBaseReg }
+
+/// The address of an STG register in the register table.
+fn Gen.table_address(mut n: Gen, reg: fhc.exact.cmm.GlobalReg) -> u32 {
+    let base: fhc.exact.cmm.Reg = .Global { reg: .BaseReg, type_: fhc.exact.cmm.b_word() }
+    n.g.expr(fhc.exact.cmm.cmm_reg_off(base, fhc.exact.ncg.table_offset(reg)))
+}
+
+fn Gen.table_load(mut n: Gen, reg: fhc.exact.cmm.GlobalReg) -> u32 {
+    let addr = n.table_address(reg)
+    n.g.expr(.Load { addr, type_: reg.spill_type(), align: .Natural })
+}
+
+/// The arguments of an operation after `change`.
+fn Gen.changed_args(mut n: Gen, args: fhc.exact.List, folds: bool) -> Option<([u32; 3], bool)> {
+    let new: [u32; 3] = [0u32; 3]
+    if args.len > 3 {
+        n.refuse("an operation with more than three arguments")
+        return .None
+    }
+    let changed = false
+    for i in 0..args.len.to_u64() {
+        let old = n.g.items(args)[i]
+        new[i] = if folds { n.folded(old) } else { n.native(old, .Data) }
+        if new[i] != old { changed = true }
+    }
+    .Some((new, changed))
+}
+
+/// `e` with loads for the STG registers that have no machine register, and with constants folded if that is on.
+fn Gen.folded(mut n: Gen, e: u32) -> u32 {
+    match n.g.at(e) {
+        .Reg { reg: .Global { reg, .. } } => if in_table(reg) { n.table_load(reg) } else { e }
+        .RegOff { reg, offset } => {
+            if !(reg is .Global { reg: r, .. } && in_table(r)) { return e }
+            let from = n.g.expr(.Reg { reg })
+            let loaded = n.folded(from)
+            let by = n.g.expr(fhc.exact.cmm.int_lit(offset, reg.width()))
+            if n.config.constant_folding { return n.g.mach_op_fold(.Add { w: reg.width() }, [loaded, by]) }
+            n.g.op2(.Add { w: reg.width() }, loaded, by)
+        }
+        .Load { addr, type_, align } => {
+            let new = n.folded(addr)
+            if new == addr { e } else { n.g.expr(.Load { addr: new, type_, align }) }
+        }
+        .MachOp { op, args } => {
+            let count = args.len.to_u64()
+            let .Some((new, changed)) = n.changed_args(args, true) else { return e }
+            let folded = if n.config.constant_folding { n.g.fold(op, new[0..count]) } else { 0 }
+            if folded != 0 { return folded }
+            if !changed { return e }
+            let list = n.g.list(new[0..count])
+            n.g.expr(.MachOp { op, args: list })
+        }
+        _ => e
+    }
+}
+
+/// `ReferenceKind`
+@derive(Copy, Eq)
+enum Reference { Data, Call, Jump }
+
+/// `cmmExprNative`: `e` with its labels as this system wants to have them.
+fn Gen.native(mut n: Gen, e: u32, kind: Reference) -> u32 {
+    match n.g.at(e) {
+        .Load { addr, type_, align } => {
+            let new = n.native(addr, .Data)
+            if new == addr { e } else { n.g.expr(.Load { addr: new, type_, align }) }
+        }
+        .MachOp { op, args } => {
+            let .Some((new, changed)) = n.changed_args(args, false) else { return e }
+            if !changed { return e }
+            let list = n.g.list(new[0..args.len.to_u64()])
+            n.g.expr(.MachOp { op, args: list })
+        }
+        .Lit { lit } => {
+            match lit {
+                .Block { id } => {
+                    let label = n.labels.info_table_of(id)
+                    n.reference(label, kind)
+                }
+                .Label { label } => n.reference(label, kind)
+                .LabelOff { label, offset } => {
+                    let base = n.reference(label, kind)
+                    if n.g.at(base) is .MachOp { op, args } {
+                        // `PicBaseReg + label`
+                        let (pic, to) = (n.g.items(args)[0], n.g.items(args)[1])
+                        if n.g.at(to) is .Lit { lit } {
+                            let moved = n.g.expr(.Lit { lit: fhc.exact.cmm.cmm_offset_lit(lit, offset) })
+                            return n.g.op2(op, pic, moved)
+                        }
+                    }
+                    let by = n.g.expr(fhc.exact.cmm.int_lit(offset, .W64))
+                    n.g.mach_op_fold(.Add { w: .W64 }, [base, by])
+                }
+                _ => e
+            }
+        }
+        _ => e
+    }
+}
+
+/// `cmmMakeDynamicReference`, with `howToAccessLabel`
+fn Gen.reference(mut n: Gen, label: fhc.exact.cmm.Label, kind: Reference) -> u32 {
+    let direct = n.g.expr(.Lit { lit: .Label { label } })
+    if n.labels.info(label) is .DynamicLinker { .. } { return direct }
+    let relative = n.config.pic || n.config.external_dynamic_refs
+    let is_elf = n.config.target.format() == .Elf
+    if is_elf && !relative { return direct }
+    let dynamic = n.labels.dynamic(n.names, label, n.config.this_module, n.config.external_dynamic_refs)
+    if kind == .Call {
+        if !is_elf || !dynamic || !n.config.pic { return direct }
+        let stub = n.labels.of(.DynamicLinker { kind: .CodeStub, base: label })
+        return n.g.expr(.Lit { lit: .Label { label: stub } })
+    }
+    if !dynamic {
+        if kind == .Jump || !relative { return direct }
+        return n.beside_code(.GotSymbolOffset, label)
+    }
+    if !relative {
+        n.refuse("a symbol from elsewhere without -fPIC")
+        return direct
+    }
+    let addr = n.beside_code(.GotSymbolPtr, label)
+    n.g.expr(.Load { addr, type_: fhc.exact.cmm.b_word(), align: .Natural })
+}
+
+/// `cmmMakePicReference`: an address relative to the code.
+fn Gen.beside_code(mut n: Gen, kind: fhc.exact.cmm.DynamicPart, base: fhc.exact.cmm.Label) -> u32 {
+    let label = n.labels.of(.DynamicLinker { kind, base })
+    let to = n.g.expr(.Lit { lit: .Label { label } })
+    let pic = n.g.expr(.Reg { reg: .Global { reg: .PicBaseReg, type_: fhc.exact.cmm.b_word() } })
+    n.g.op2(.Add { w: .W64 }, pic, to)
+}
+
+/// `cmmExprConFold`
+fn Gen.prepared(mut n: Gen, e: u32, kind: Reference) -> u32 {
+    let new = n.folded(e)
+    n.native(new, kind)
+}

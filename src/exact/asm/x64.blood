@@ -1,0 +1,510 @@
+/// What only code for Intel's processors needs. A jump takes two bytes if its goal is near and five or six if it isn't, so nobody knows where things are before all code is there.
+///
+/// Until then each jump and each alignment in code counts as one byte, and its `Stretch` says what it is. `Asm.settle` gives each of them the length that clang or GNU's assembler
+/// would choose, and moves everything to its final place.
+///
+/// Ported from LLVM 19 (`MCAssembler.cpp`, `X86AsmBackend.cpp`, `X86MachObjectWriter.cpp`) and binutils 2.40 (`write.c`, `config/tc-i386.c`).
+namespace fhc.exact.asm
+
+/// Something in code whose length isn't known yet: a jump or an alignment
+@derive(Copy)
+struct Stretch {
+    at: u32
+    /// The symbol that a jump goes to
+    target: u32 = 0
+    /// The last symbol with an entry in the symbol table before a jump
+    atom: u32 = 0
+    /// What the address after an alignment is a multiple of; 0 for a jump
+    align: u32 = 0
+    /// The number of a jump's condition as the processor has it, or `ALWAYS`
+    cond: u8 = 0
+    /// How many bytes it takes in the end
+    size: u8 = 0
+}
+
+/// The condition of a `jmp`: none
+pub const ALWAYS: u8 = 16
+
+/// How an instruction gets at a label.
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// It has the distance to the label.
+    Straight
+    /// It has the distance to the label's entry in the global offset table: `movq l@GOTPCREL(%rip), %r`. The linker may turn it into a `leaq` of the label.
+    Load
+    /// Another instruction with such a distance that the linker may replace, with a REX prefix
+    WithRex
+    /// The same without one
+    Short
+    /// Any other instruction with such a distance
+    Entry
+}
+
+/// Whether the file is for Intel's processors
+@inline
+fn Asm.is_intel(a: Asm) -> bool { a.target.arch == .X64 }
+
+/// `.align`: goes on at a multiple of `to` bytes. In code, instructions that do nothing fill the space.
+pub fn Asm.align_to(mut a: Asm, to: u64) {
+    if to > a.open.align { a.open.align = to }
+    a.open.pad(to)
+}
+
+fn Part.pad(mut p: Part, to: u64) {
+    let at = p.bytes.len()
+    if p.section != .Text {
+        while p.bytes.len() % to != 0 { p.bytes.push(0) }
+        return
+    }
+    let n = p.stretches.len()
+    let is_done = at == 0 || n > 0 && p.stretches[n - 1].align.to_u64() >= to && p.stretches[n - 1].at.to_u64() + 1 == at
+    if is_done { return }
+    p.stretches.push(Stretch { at: at.to_u32(), align: to.to_u32() })
+    p.bytes.push(0)
+}
+
+/// One byte of an instruction
+@inline
+pub fn Asm.code(mut a: Asm, byte: u8) {
+    a.open.has_code = true
+    a.open.bytes.push(byte)
+}
+
+/// A number in an instruction, in 1, 2, 4 or 8 bytes
+pub fn Asm.code_number(mut a: Asm, value: i64, bytes: u64) {
+    let v = value.to_u64()
+    match bytes {
+        1 => a.open.bytes.push((v & 0xFF).to_u8())
+        2 => a.open.bytes.push_u16_le((v & 0xFFFF).to_u16())
+        4 => a.open.bytes.push_u32_le((v & 0xFFFF_FFFF).to_u32())
+        _ => a.open.bytes.push_u64_le(v)
+    }
+}
+
+/// `jmp`, or with a condition `jcc`, to a label or a block
+pub fn Asm.jump_to(mut a: Asm, cond: u8, to: Target) {
+    let target = a.goal(to)
+    a.open.has_code = true
+    a.open.stretches.push(Stretch { at: a.open.bytes.len().to_u32(), target, atom: a.open.atom, cond })
+    a.open.bytes.push(0)
+}
+
+/// `call` of a label
+pub fn Asm.call_to(mut a: Asm, label: u32) {
+    let target = a.mention(label)
+    a.code(0xE8)
+    a.hole(.Far, target, a.open.atom, -4)
+    a.open.bytes.push_u32_le(0)
+}
+
+/// `l+by(%rip)`: four bytes with the distance to a label from the end of the instruction, which comes `behind` bytes later.
+pub fn Asm.distance(mut a: Asm, label: u32, by: i64, behind: u64, way: Way) {
+    if a.elf && way != .Straight {
+        // `lex_got`: GNU's assembler names the table before what is in it.
+        let table = a.symbol(b"_GLOBAL_OFFSET_TABLE_")
+        if !a.symbols[table.to_u64()].mentioned {
+            a.symbols[table.to_u64()].mentioned = true
+            a.mentioned.push(table)
+        }
+    }
+    let target = a.mention(label)
+    let hole: Hole = match way {
+        .Straight => .Distance
+        .Load => .GotLoad
+        .WithRex => .GotRex
+        .Short => .GotShort
+        .Entry => .Got
+    }
+    a.hole(hole, target, a.open.atom, by - 4 - behind.to_i64())
+    a.open.bytes.push_u32_le(0)
+}
+
+/// `l+by` as a number of 32 bits in an instruction, which the processor makes one of 64 with its sign or without
+pub fn Asm.low_half(mut a: Asm, label: u32, by: i64, signed: bool) {
+    let target = a.mention(label)
+    a.hole(if signed { .LowSigned } else { .Low }, target, 0, by)
+    a.open.bytes.push_u32_le(0)
+}
+
+/// `.quad` of a block's address, or of its distance from a table
+pub fn Asm.table_entry(mut a: Asm, block: u32, table: Option<u32>) {
+    let target = a.symbol_of_block(block)
+    if table is .Some(label) {
+        let from = a.mention(label)
+        a.hole(.PointerDiff, target, from, 0)
+    } else {
+        a.hole(.Pointer, target, 0, 0)
+    }
+    a.open.bytes.push_u64_le(0)
+}
+
+/// The symbol for the goal of a jump
+fn Asm.goal(mut a: Asm, to: Target) -> u32 {
+    match to {
+        .Label { label } => a.mention(label)
+        .Block { block } => a.symbol_of_block(block)
+        .Reg { .. } => {
+            a.refuse("a register has no distance")
+            0
+        }
+    }
+}
+
+/// Blocks are private symbols without a name here, so jumps and tables treat them like labels.
+fn Asm.symbol_of_block(mut a: Asm, block: u32) -> u32 {
+    let i = block.to_u64()
+    while a.blocks.len() <= i { a.blocks.push(0) }
+    if a.blocks[i] == 0 {
+        let s = a.new_symbol(b"")
+        a.symbols[s.to_u64()].private_ = true
+        a.symbols[s.to_u64()].mentioned = true
+        a.blocks[i] = s.to_u64()
+    }
+    a.blocks[i].to_u32()
+}
+
+/// `Lblock:`
+fn Asm.begin_block(mut a: Asm, block: u32) {
+    let s = a.symbol_of_block(block).to_u64()
+    if a.symbols[s].part != 0 {
+        let why = "block $block is already defined"
+        a.refuse(why)
+    }
+    a.symbols[s].part = a.now.to_u32() + 1
+    a.symbols[s].at = a.open.bytes.len().to_u32()
+    a.symbols[s].atom = a.open.atom
+}
+
+// Lengths
+
+/// How far the things in a part move: `by[i]` bytes if `i` stretches come before them
+struct Moves { at: Vec<u32>, by: Vec<i64> }
+
+/// How many stretches come before a place
+fn Moves.before(m: Moves, at: u32) -> u64 {
+    let low = 0u64
+    let high = m.at.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if m.at[middle] < at { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Where a place ends up
+fn Moves.to(m: Moves, at: u32) -> u32 { (at.to_i64() + m.by[m.before(at)]).to_u32() }
+
+/// Gives every jump and alignment its length, and moves everything to its final place.
+fn Asm.settle(mut a: Asm) {
+    let moves: Vec<Moves> = []
+    for p in 0..a.parts.len() {
+        let list = std.mem.take(mut a.parts[p].stretches)
+        let m = Moves { at: [ s.at for s in list ], by: Vec.filled(list.len() + 1, 0) }
+        if !list.is_empty() {
+            a.lengthen(p, mut list, mut m)
+            a.rewrite(p, list, m)
+        }
+        moves.push(move m)
+    }
+    for i in 1..a.symbols.len() {
+        let s = a.symbols[i]
+        if s.part == 0 { continue }
+        let part = s.part.to_u64() - 1
+        let at = moves[part].to(s.at)
+        a.symbols[i].at = at
+        if s.size != 0 { a.symbols[i].size = moves[part].to(s.size) - at }
+    }
+}
+
+/// Whether something in this part and atom has a distance to `target` that only the linker knows. It may move atoms on macOS.
+fn Asm.is_open(a: Asm, part: u64, atom: u32, target: u32) -> bool {
+    a.place(target).part.to_u64() != part + 1 || !a.elf && a.symbols[target.to_u64()].atom != atom
+}
+
+/// How long a jump is whose goal isn't near
+fn long(cond: u8) -> u8 { if cond == ALWAYS { 5 } else { 6 } }
+
+/// Finds the length of each jump and alignment of a part.
+fn Asm.lengthen(mut a: Asm, part: u64, mut list: Vec<Stretch>, mut m: Moves) {
+    // How many stretches come before the goal of each jump, and where it is; `u64.MAX` if it is long in any case. How many alignments come before each stretch
+    let goals: Vec<u64> = Vec.with_capacity(list.len())
+    let places: Vec<i64> = Vec.with_capacity(list.len())
+    let regions: Vec<u32> = Vec.with_capacity(list.len() + 1)
+    let area = 0u32
+    for i in 0..list.len() {
+        let s = list[i]
+        regions.push(area)
+        if s.align != 0 {
+            area += 1
+            goals.push(0)
+            places.push(0)
+            continue
+        }
+        let t = a.meant(s.target)
+        let open = a.is_open(part, s.atom, t)
+        let at = a.place(t).at
+        if a.place(t).part == 0 && a.symbols[t.to_u64()].private_ { a.refuse("a jump goes to a block that isn't there") }
+        goals.push(if open { u64.MAX } else { m.before(at) })
+        places.push(at.to_i64())
+        list[i].size = if open { long(s.cond) } else { 2 }
+    }
+    regions.push(area)
+    if a.elf { lengthen_like_gnu(mut list, mut m, goals, places, regions) } else { lengthen_like_clang(mut list, mut m, goals, places) }
+}
+
+/// The bytes from a place to the next multiple of `align`
+@inline
+fn space(at: i64, align: u32) -> u8 { (((at + align.to_i64() - 1) & ~(align.to_i64() - 1)) - at).to_u8() }
+
+/// Where each stretch is if all have the lengths that `list` says
+fn lay_out(mut list: Vec<Stretch>, mut m: Moves) {
+    let by = 0i64
+    for i in 0..list.len() {
+        m.by[i] = by
+        if list[i].align != 0 { list[i].size = space(list[i].at.to_i64() + by, list[i].align) }
+        by += list[i].size.to_i64() - 1
+    }
+    m.by[list.len()] = by
+}
+
+/// `MCAssembler::layout`: all jumps that are too short in one layout become longer, then there is a new layout, until none is.
+fn lengthen_like_clang(mut list: Vec<Stretch>, mut m: Moves, goals: [u64], places: [i64]) {
+    loop {
+        lay_out(mut list, mut m)
+        let changed = false
+        for i in 0..list.len() {
+            let s = list[i]
+            if s.align != 0 || s.size != 2 { continue }
+            let far = places[i] + m.by[goals[i]] - (s.at.to_i64() + m.by[i] + 2)
+            if far < -128 || far > 127 {
+                list[i].size = long(s.cond)
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// `relax_segment` with `relax_frag`: a jump that becomes longer moves what comes behind it at once. For goals further on, of which it isn't known yet how far they move, GNU's
+/// assembler assumes that they move as far as the jump, unless there is an alignment in between.
+fn lengthen_like_gnu(mut list: Vec<Stretch>, mut m: Moves, goals: [u64], places: [i64], regions: [u32]) {
+    lay_out(mut list, mut m)
+    loop {
+        let changed = false
+        let by = 0i64
+        for i in 0..list.len() {
+            let s = list[i]
+            let moved = by - m.by[i]
+            m.by[i] = by
+            let size = s.size
+            if s.align != 0 { size = space(s.at.to_i64() + by, s.align) } else if s.size == 2 {
+                let from = s.at.to_i64() + by + 1
+                let goal = goals[i]
+                let to = places[i] + m.by[goal]
+                let stays = false
+                if goal > i && moved != 0 {
+                    if moved < 0 || regions[goal] == regions[i] { to += moved } else if to < from { stays = true }
+                }
+                if !stays && (to - from < -127 || to - from > 128) { size = long(s.cond) }
+            }
+            changed = changed || size != s.size
+            list[i].size = size
+            by += size.to_i64() - 1
+        }
+        m.by[list.len()] = by
+        if !changed { return }
+    }
+}
+
+/// Puts the jumps and the `nop`s where their stretches are, and moves the holes.
+fn Asm.rewrite(mut a: Asm, part: u64, list: [Stretch], m: Moves) {
+    let old = std.mem.take(mut a.parts[part].bytes)
+    let holes = std.mem.take(mut a.parts[part].fixups)
+    let out: Vec<u8> = Vec.with_capacity_u8(old.len() + list.len() * 4)
+    let filled: Vec<Fixup> = Vec.with_capacity(holes.len() + list.len())
+    // GNU's assembler finds out about the holes of these jumps after all others.
+    let later: Vec<Fixup> = []
+    let from = 0u64
+    let next = 0u64
+    for i in 0..list.len() + 1 {
+        let end = if i < list.len() { list[i].at.to_u64() } else { old.len() }
+        while next < holes.len() && holes[next].at.to_u64() < end {
+            let f = holes[next]
+            filled.push(Fixup { at: (f.at.to_u64() - from + out.len()).to_u32(), ..f })
+            next += 1
+        }
+        out.push_bytes(old[from..end])
+        if i == list.len() { break }
+        from = end + 1
+        let s = list[i]
+        if s.align != 0 { fill(mut out, s.size.to_u64(), if a.elf { 11 } else { 10 }) } else if s.size == 2 {
+            let far = m.to(a.place(a.meant(s.target)).at).to_i64() - out.len().to_i64() - 2
+            out.push(if s.cond == ALWAYS { 0xEB } else { 0x70 + s.cond })
+            out.push((far & 0xFF).to_u8())
+        } else {
+            if s.cond == ALWAYS { out.push(0xE9) } else {
+                out.push(0x0F)
+                out.push(0x80 + s.cond)
+            }
+            let t = a.meant(s.target)
+            if a.is_open(part, s.atom, t) {
+                let hole = Fixup { at: out.len().to_u32(), target: t, base: s.atom, hole: .Far, by: -4 }
+                if a.elf { later.push(hole) } else { filled.push(hole) }
+                out.push_u32_le(0)
+            } else {
+                let far = m.to(a.place(t).at).to_i64() - out.len().to_i64() - 4
+                out.push_u32_le((far & 0xFFFF_FFFF).to_u32())
+            }
+        }
+    }
+    filled.append_move(later)
+    a.parts[part].bytes = move out
+    a.parts[part].fixups = move filled
+}
+
+/// Instructions that do nothing and take so many bytes. The first ones are as long as the assembler makes them: 11 bytes for GNU's (`i386_output_nops`), 10 for clang
+/// (`writeNopData`).
+fn fill(mut out: Vec<u8>, bytes: u64, longest: u64) {
+    let left = bytes
+    while left > 0 {
+        let size = std.num.min(left, longest)
+        out.push_bytes(match size {
+            1 => b"\x90"[0..]
+            2 => b"\x66\x90"[0..]
+            3 => b"\x0F\x1F\x00"[0..]
+            4 => b"\x0F\x1F\x40\x00"[0..]
+            5 => b"\x0F\x1F\x44\x00\x00"[0..]
+            6 => b"\x66\x0F\x1F\x44\x00\x00"[0..]
+            7 => b"\x0F\x1F\x80\x00\x00\x00\x00"[0..]
+            8 => b"\x0F\x1F\x84\x00\x00\x00\x00\x00"[0..]
+            9 => b"\x66\x0F\x1F\x84\x00\x00\x00\x00\x00"[0..]
+            10 => b"\x66\x2E\x0F\x1F\x84\x00\x00\x00\x00\x00"[0..]
+            _ => b"\x66\x66\x2E\x0F\x1F\x84\x00\x00\x00\x00\x00"[0..]
+        })
+        left -= size
+    }
+}
+
+// Relocations on Linux
+
+priv const X64_64: u64 = 1
+priv const X64_PC32: u64 = 2
+priv const X64_PLT32: u64 = 4
+priv const X64_GOTPCREL: u64 = 9
+priv const X64_32: u64 = 10
+priv const X64_32S: u64 = 11
+priv const X64_PC64: u64 = 24
+priv const X64_GOTPCRELX: u64 = 41
+priv const X64_REX_GOTPCRELX: u64 = 42
+
+/// `fixup_segment` and `tc_gen_reloc`: fills a hole, or adds the relocation for it.
+fn Asm.fill_elf_x64(mut a: Asm, part: u64, f: Fixup, s: u32) {
+    let to = a.place(s)
+    let others_see = a.symbols[s.to_u64()].external
+    match f.hole {
+        .Far | .Distance => {
+            // The linker may replace a symbol that others see. Jumps to one go to this one all the same, and have no hole.
+            if to.part.to_u64() == part + 1 && !others_see {
+                a.put(part, f.at.to_u64(), false, to.at.to_i64() - f.at.to_i64() + f.by)
+            } else {
+                a.relocate(part, f.at, if f.hole == .Far && (to.part == 0 || others_see) { X64_PLT32 } else { X64_PC32 }, s, f.by, false)
+            }
+        }
+        .Got | .GotLoad | .GotRex | .GotShort => {
+            // It needs the symbol itself, not its section.
+            if a.symbols[s.to_u64()].private_ {
+                a.symbols[s.to_u64()].private_ = false
+                a.kept.push(s)
+            }
+            a.parts[part].relocs.push(f.at.to_u64())
+            a.parts[part].relocs.push(s.to_u64() << 32 | (match f.hole { .Got => X64_GOTPCREL, .GotShort => X64_GOTPCRELX, _ => X64_REX_GOTPCRELX }))
+            a.parts[part].relocs.push(f.by.to_u64())
+        }
+        .Pointer => a.relocate(part, f.at, X64_64, s, f.by, false)
+        .Word | .Low => a.relocate(part, f.at, X64_32, s, f.by, false)
+        .LowSigned => a.relocate(part, f.at, X64_32S, s, f.by, false)
+        .PointerDiff | .WordDiff => a.fill_difference(part, f, s, X64_PC64, X64_PC32)
+        _ => a.refuse("this processor has no such instruction")
+    }
+}
+
+// Relocations on macOS
+
+priv const X64_UNSIGNED: u32 = 0
+priv const X64_SIGNED: u32 = 1
+priv const X64_BRANCH: u32 = 2
+priv const X64_GOT_LOAD: u32 = 3
+priv const X64_GOT: u32 = 4
+priv const X64_SUBTRACTOR: u32 = 5
+priv const X64_SIGNED_1: u32 = 6
+priv const X64_SIGNED_2: u32 = 7
+priv const X64_SIGNED_4: u32 = 8
+
+/// `RecordX86_64Relocation`: fills one hole and adds its relocations.
+fn Asm.fill_macho_x64(mut a: Asm, part: u64, f: Fixup) {
+    let s = a.meant(f.target)
+    match f.hole {
+        .Distance | .Far | .Got | .GotLoad | .GotRex | .GotShort => {
+            let near = f.hole is .Distance | .Far
+            if near && !a.is_open(part, f.base, s) {
+                a.put(part, f.at.to_u64(), false, a.place(s).at.to_i64() - f.at.to_i64() + f.by)
+                return
+            }
+            let kind = match f.hole {
+                .Far => X64_BRANCH
+                .GotLoad => X64_GOT_LOAD
+                // What comes behind the hole in the instruction, less what is added to the label
+                .Distance => match 0 - f.by - 4 {
+                    1 => X64_SIGNED_1
+                    2 => X64_SIGNED_2
+                    4 => X64_SIGNED_4
+                    _ => X64_SIGNED
+                }
+                _ => X64_GOT
+            }
+            let (entry, more) = a.reloc_x64(f.at, kind, s, true, 2)
+            let beyond = more + f.by + 4
+            // Without a symbol to name, the file has the distance as it would be if the sections stayed where they are.
+            if entry >> 59 & 1 == 0 { beyond -= a.parts[part].address.to_i64() + f.at.to_i64() + 4 }
+            a.parts[part].relocs.push(entry)
+            a.put(part, f.at.to_u64(), false, beyond)
+        }
+        .Pointer | .Word => {
+            let (entry, more) = a.reloc_x64(f.at, X64_UNSIGNED, s, false, if f.hole == .Pointer { 3 } else { 2 })
+            a.parts[part].relocs.push(entry)
+            a.put(part, f.at.to_u64(), f.hole == .Pointer, more + f.by)
+        }
+        .PointerDiff | .WordDiff => {
+            let wide = f.hole == .PointerDiff
+            let t = a.meant(f.base)
+            let to = a.place(s)
+            let from = a.place(t)
+            if s == t || to.part != 0 && to.part == from.part && a.symbols[s.to_u64()].atom == a.symbols[t.to_u64()].atom {
+                a.put(part, f.at.to_u64(), wide, to.at.to_i64() - from.at.to_i64() + f.by)
+                return
+            }
+            if a.atom(s) == a.atom(t) && a.atom(s) != 0 { a.refuse("unsupported relocation with identical base") }
+            let scale: u32 = if wide { 3 } else { 2 }
+            let (minus, less) = a.reloc_x64(f.at, X64_SUBTRACTOR, t, false, scale)
+            let (plus, more) = a.reloc_x64(f.at, X64_UNSIGNED, s, false, scale)
+            a.parts[part].relocs.push(minus)
+            a.parts[part].relocs.push(plus)
+            a.put(part, f.at.to_u64(), wide, more - less + f.by)
+        }
+        _ => a.refuse("32-bit absolute addressing is not supported in 64-bit mode")
+    }
+}
+
+/// A relocation entry for a symbol, and what the file adds to it: how far the symbol is beyond the one that the entry can name. If there is none before it in its section, the entry
+/// names the section, and the symbol's address is added.
+fn Asm.reloc_x64(mut a: Asm, at: u32, kind: u32, symbol: u32, relative: bool, scale: u32) -> (u64, i64) {
+    let base = a.atom(symbol)
+    if base != 0 { return (a.reloc(at, kind, base, relative, scale), a.beyond(symbol, base)) }
+    let place = a.place(symbol)
+    if place.part == 0 {
+        a.lonely(symbol)
+        return (0, 0)
+    }
+    let word = place.part | (if relative { 1 << 24 } else { 0 }) | scale << 25 | kind << 28
+    (at.to_u64() | word.to_u64() << 32, a.parts[place.part.to_u64() - 1].address.to_i64() + place.at.to_i64())
+}

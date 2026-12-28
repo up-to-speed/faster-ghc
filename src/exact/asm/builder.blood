@@ -84,6 +84,8 @@ struct Symbol {
     later: LaterName = .No
     /// The assembler's own symbol for the start of a part (`Asm.start_part`).
     start: bool = false
+    /// For such a symbol: a relocation names it. For Intel, GNU's assembler leaves out the others.
+    used: bool = false
     /// The part the symbol is defined in, counted from 1; 0 if it isn't defined (here).
     part: u32 = 0
     at: u32 = 0
@@ -98,7 +100,7 @@ struct Symbol {
     /// Its name starts with `L`, or with `.L` for Linux, so it has no entry in the symbol table.
     private_: bool = false
     kind: SymbolKind = .Untold
-    /// `.size`
+    /// `.size`. For Intel, the place where the thing ends, until `Asm.settle` has run
     size: u32 = 0
 }
 
@@ -119,6 +121,18 @@ enum Hole {
     Word
     PointerDiff
     WordDiff
+    // The rest is for Intel (`Way`). `base` is the symbol of the atom that the hole is in, and `by` has the distance from the hole to the end of the instruction in it.
+    /// `call`, `jmp`, `jcc`: a 32-bit distance
+    Far
+    /// `l(%rip)`
+    Distance
+    Got
+    GotLoad
+    GotRex
+    GotShort
+    /// 32 bits of an address
+    Low
+    LowSigned
 }
 
 @derive(Copy)
@@ -136,8 +150,10 @@ struct Part {
     section: Section
     bytes: Vec<u8>
     fixups: Vec<Fixup>
-    /// Whether anything asked for alignment, which is always 8.
-    aligned: bool
+    /// The jumps and alignments in Intel's code, in their order
+    stretches: Vec<Stretch> = []
+    /// What the address of the section is a multiple of: 0 if nothing asked for it
+    align: u64
     has_code: bool
     /// The last symbol with an entry in the symbol table defined here, or 0.
     atom: u32
@@ -169,7 +185,7 @@ pub struct Asm {
     symbols: Vec<Symbol>
     /// The symbol of each label, 0 if it has no name yet.
     labels: Vec<u32>
-    /// The place of each block, as its part (from 1) and the offset below; 0 if it isn't defined.
+    /// The place of each block, as its part (from 1) and the offset below; 0 if it isn't defined. For Intel, the block's symbol; 0 if nothing has named it
     blocks: Vec<u64>
     /// Finds a symbol by its name: a hash table with open addressing, and how many symbols are in it.
     table: Vec<u32>
@@ -184,7 +200,7 @@ pub struct Asm {
 }
 
 fn Part.new(section: Section) -> Part {
-    Part { section, bytes: [], fixups: [], aligned: false, has_code: false, atom: 0, address: 0, relocs: [] }
+    Part { section, bytes: [], fixups: [], align: 0, has_code: false, atom: 0, address: 0, relocs: [] }
 }
 
 pub fn Asm.new(target: fhc.target.Target) -> Asm {
@@ -204,12 +220,13 @@ pub fn Asm.new(target: fhc.target.Target) -> Asm {
     a
 }
 
-/// Adds a section. The assembler puts a symbol of its own at the start of each: `ltmp0`, `ltmp1`.. for macOS, and one without a name for Linux.
+/// Adds a section. The assembler puts a symbol of its own at the start of each: `ltmp0`, `ltmp1`.. for macOS on arm64, and one without a name for Linux. For macOS on Intel there
+/// is none in the file; here it stands for having no symbol to name.
 fn Asm.start_part(mut a: Asm, section: Section) {
     let n = a.parts.len()
     a.parts.push(Part.new(section))
     let name = "ltmp$n"
-    let s = if a.elf { a.new_symbol(b"") } else { a.symbol(std.bytes.of_str(name)) }
+    let s = if a.elf || a.is_intel() { a.new_symbol(b"") } else { a.symbol(std.bytes.of_str(name)) }
     a.parts[n].start = s
     a.symbols[s.to_u64()].start = true
     a.symbols[s.to_u64()].mentioned = true
@@ -331,6 +348,10 @@ pub fn Asm.label(mut a: Asm, label: u32) {
 
 /// `Lblock:`
 pub fn Asm.block(mut a: Asm, block: u32) {
+    if a.is_intel() {
+        a.begin_block(block)
+        return
+    }
     let i = block.to_u64()
     while a.blocks.len() <= i { a.blocks.push(0) }
     if a.blocks[i] != 0 {
@@ -360,7 +381,8 @@ pub fn Asm.kind(mut a: Asm, label: u32, kind: SymbolKind) {
 /// `.size l, .-l`, for Linux
 pub fn Asm.size(mut a: Asm, label: u32) {
     let s = a.mention(label).to_u64()
-    a.symbols[s].size = a.open.bytes.len().to_u32() - a.symbols[s].at
+    let end = a.open.bytes.len().to_u32()
+    a.symbols[s].size = if a.is_intel() { end } else { end - a.symbols[s].at }
 }
 
 // Sections and data
@@ -396,7 +418,7 @@ fn Asm.new_mark(mut a: Asm, kind: SymbolKind, part: u64, at: u32, last: u32) -> 
 /// Whether it only says that code or data begins
 fn Symbol.is_mark(s: Symbol) -> bool { s.kind is .DataBegins | .CodeBegins | .Dropped }
 
-/// `pprSectionAlign`: the section's directive and `.balign 8`.
+/// `pprSectionAlign`: the section's directive and `.balign 8`, or for Intel's strings, which have their own, `.align 1`.
 pub fn Asm.section(mut a: Asm, section: Section) {
     if a.open.section != section {
         let at = 0u64
@@ -406,7 +428,12 @@ pub fn Asm.section(mut a: Asm, section: Section) {
         std.mem.swap(mut a.open, mut a.parts[at])
         a.now = at
     }
-    a.open.aligned = true
+    if a.is_intel() {
+        // On macOS the number is a power of two.
+        a.align_to(if section != .CString { 8 } else if a.elf { 1 } else { 2 })
+        return
+    }
+    a.open.align = 8
     a.begin(if section == .Text { .CodeBegins } else { .DataBegins })
     align(mut a.open.bytes, section == .Text)
 }
@@ -639,6 +666,7 @@ pub fn Asm.end_of_module(mut a: Asm, about: str) {
 pub fn Asm.finish(move a: Asm) -> Vec<u8> fails { Refused } {
     if a.refused != "" { fail Refused { why: a.refused } }
     a.close()
+    if a.is_intel() { a.settle() }
     if a.elf { a.elf_file()? } else { a.macho_file()? }
 }
 

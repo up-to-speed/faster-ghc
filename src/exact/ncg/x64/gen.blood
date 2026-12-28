@@ -1,0 +1,159 @@
+/// GHC's native code generator for x86-64 at `-O0`: from raw Cmm to assembler text, or to the assembler.
+///
+/// One procedure goes through the same steps as with arm64 (`fhc.exact.ncg`), in files with the same names, and
+/// through one more: `cfg` weighs the ways from one block to the next, which decides about the order of the blocks.
+///
+/// Ported from GHC.CmmToAsm and the modules below it.
+namespace fhc.exact.ncg.x64
+
+@derive(Copy)
+pub struct Config {
+    /// The module being compiled, as an index into `Names.modules`.
+    pub this_module: u32
+    pub target: fhc.target.Target
+    /// `-fPIC`: always on macOS, and for shared libraries.
+    pub pic: bool
+    /// `-fexternal-dynamic-refs`, which `-dynamic` turns on: code goes through the global offset table for
+    /// everything that may be in another library.
+    pub external_dynamic_refs: bool = false
+    /// Whether to fold constants. With `-O` others have done that.
+    pub constant_folding: bool = true
+    /// `ncgProcAlignment`: what the address of every function is a multiple of. 0 if nobody asks.
+    pub proc_align: u32 = 0
+    /// `ncgInlineThresholdMemcpy`, `ncgInlineThresholdMemset`: up to so many instructions take the place of a call.
+    pub inline_copy: u32 = 32
+    pub inline_set: u32 = 32
+}
+
+/// GHC refuses the code too, or fhc can't do it yet.
+pub struct Refused { pub why: str }
+
+/// A virtual register.
+@derive(Copy)
+struct VReg {
+    /// Orders the registers where GHC goes through a set or a map of them.
+    unique: u64
+    float: bool
+}
+
+/// A basic block: a range of instructions.
+@derive(Copy)
+struct Block {
+    unique: u64
+    from: u32 = 0
+    len: u32 = 0
+    /// Where its info table is in `Group.raw_infos`, plus 1; 0 for none.
+    info: u32 = 0
+    /// Whether any block that the procedure's start or an info table leads to jumps here.
+    reached: bool = false
+}
+
+/// A number that code reads from memory: 4 or 8 bytes.
+@derive(Copy)
+struct Constant { label: fhc.exact.cmm.Label, bits: u64, format: Format }
+
+/// The table of a `switch`: a range of `table_targets`, which has `NO_BLOCK` for the numbers without a block.
+@derive(Copy)
+struct JumpTable { label: fhc.exact.cmm.Label, from: u32, len: u32 }
+
+/// The code generator. It keeps its memory from one group to the next.
+pub struct Gen {
+    config: Config
+    names: view fhc.exact.Names
+    // What belongs to the caller, here only while `group` runs.
+    labels: fhc.exact.cmm.Labels
+    uniques: fhc.exact.Uniques
+    g: fhc.exact.cmm.Group
+    /// The first thing that went wrong.
+    why: Option<str>
+
+    // The procedure being compiled
+    supply: fhc.exact.Supply
+    ins: Vec<Ins>
+    blocks: Vec<Block>
+    /// The blocks in the order of GHC's list.
+    order: Vec<u32>
+    /// From uniques of blocks to indexes into `blocks`.
+    block_of: fhc.exact.ncg.Table
+    /// The block that instructions are for just now.
+    here: u32
+    vregs: Vec<VReg>
+    /// From uniques of Cmm's local registers to their virtual registers.
+    locals: fhc.exact.ncg.Table
+    /// Instructions waiting to be put in another order, and which ones belong together.
+    spare: Vec<Ins>
+    pieces: Vec<Piece>
+    /// How far the C stack pointer has moved.
+    delta: i64
+    constants: Vec<Constant>
+    tables: Vec<JumpTable>
+    table_targets: Vec<u32>
+
+    cfg: Cfg
+    live: Liveness
+    alloc: Alloc
+    layout: Layout
+    /// How many blocks the assembler has had from earlier procedures
+    blocks_before: u32
+    name: Vec<u8>
+}
+
+pub fn Gen.new(config: Config, names: view fhc.exact.Names) -> Gen {
+    Gen {
+        config, names, labels: fhc.exact.cmm.Labels.new(), uniques: fhc.exact.Uniques.new()
+        g: fhc.exact.cmm.Group.new(), why: .None, supply: fhc.exact.Supply.none(), ins: [], blocks: [], order: []
+        block_of: fhc.exact.ncg.Table.new(), here: 0, vregs: [], locals: fhc.exact.ncg.Table.new(), spare: [], pieces: [], delta: 0
+        constants: [], tables: [], table_targets: [], cfg: Cfg.new(), live: Liveness.new(), alloc: Alloc.new(), layout: Layout.new()
+        blocks_before: 0, name: []
+    }
+}
+
+/// Starts again for another assembler.
+pub fn Gen.forget(mut n: Gen) {
+    n.blocks_before = 0
+    n.why = .None
+}
+
+/// Remembers the first reason why there can be no code.
+fn Gen.refuse(mut n: Gen, why: str) { if n.why is .None { n.why = .Some(why.clone()) } }
+
+/// Compiles a group and adds it to `out`. Adds expressions to the group, and labels.
+pub fn Gen.group(
+    mut n: Gen, mut out: Out, mut labels: fhc.exact.cmm.Labels, mut uniques: fhc.exact.Uniques, mut g: fhc.exact.cmm.Group
+) fails { Refused } {
+    std.mem.swap(mut n.labels, mut labels)
+    std.mem.swap(mut n.uniques, mut uniques)
+    std.mem.swap(mut n.g, mut g)
+    let decls = std.mem.take(mut n.g.decls)
+    let mark = n.uniques.mark()
+    let folds_like = n.g.arch
+    n.g.arch = .X64
+    for decl in decls {
+        // See `fhc.exact.ncg.Ncg.group`.
+        n.uniques.release(mark)
+        let supply = n.uniques.supply('n')
+        let (mine, rest) = n.uniques.split(supply)
+        n.supply = mine
+        supply = rest
+        n.labels.look_at_decl(mut n.uniques, decl)
+        match decl {
+            .Data { section, statics } => n.emit_data(mut out, section, statics)
+            .RawProc { infos, label, graph, .. } => {
+                n.select(infos, graph)
+                if n.blocks.len() > 0 && n.why is .None { n.allocate(mut supply) }
+                if n.why is .None {
+                    n.arrange()
+                    n.emit_proc(mut out, label)
+                }
+            }
+            .Proc { .. } => n.refuse("the procedure's info tables have not been built")
+        }
+    }
+    n.uniques.release(mark)
+    n.g.arch = folds_like
+    n.g.decls = move decls
+    std.mem.swap(mut n.labels, mut labels)
+    std.mem.swap(mut n.uniques, mut uniques)
+    std.mem.swap(mut n.g, mut g)
+    if n.why is .Some(why) { fail Refused { why: why.clone() } }
+}

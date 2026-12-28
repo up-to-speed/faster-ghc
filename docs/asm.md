@@ -1,8 +1,8 @@
 # The assembler
 
-`fhc.exact.asm` turns what GHC's code generator emits into the Mach-O object GHC gets from its assembler (clang 19.1.7),
-byte for byte, without starting a process. Code generation calls a builder; `.s` files go through a text front end to the
-same builder.
+`fhc.exact.asm` turns what GHC's code generator emits into the object file GHC gets from its assembler, byte for byte,
+without starting a process: Mach-O as clang 19.1.7 writes it, and ELF as GNU's `as` 2.40 does. Code generation calls a
+builder; `.s` files for macOS go through a text front end to the same builder.
 
 ## The builder, for the code generator
 
@@ -38,6 +38,17 @@ let object = a.finish()?                        // Vec<u8>
 
 Nothing needs printing for `.ident`, `.type`, `.size` or comments. Anything the assembler would refuse makes `finish` fail.
 
+## Kinds of object files
+
+The builder keeps sections, labels and references; `Options.target` says for whom. `encode.blood` has arm64's instructions and `x64.blood` how those of x86-64 grow and shrink with the distances of
+their jumps (their bytes come from `src/exact/ncg/x64/encode.blood`). `macho.blood` and `elf.blood` write the file. What differs is in them, for example:
+
+- ELF keeps what is added to an address beside the reference (`.rela.text`), Mach-O in the code itself or in a second entry.
+- GNU's assembler lists a section's own symbol on x86-64 only if a reference needs it, on arm64 always.
+- On x86-64 it lists the references of jumps after all others, clang in the order of the code.
+
+`join.blood` puts the parts of a module that several threads have generated into one file.
+
 ## As a program
 
 `fhc --assemble` takes the arguments GHC gives clang to assemble a file, and `src/exact/asm/tool` is the same as a program
@@ -49,6 +60,8 @@ text is 70% of that. The builder alone needs 15 ns for each line GHC would have 
 it records the calls that the files stand for and makes them again without reading.
 
 ## Tests
+
+What follows is about macOS on arm64. For the others `tests/ncg/x64_objects.py` compares whole files, and `tests/packages/snapshot.py --compare` does so for the modules of real packages.
 
 `tests/asm/run.sh` compares objects with clang's byte for byte: a module from GHC and a file with every instruction form.
 Given clang 19.1.7 it also compares files of random instructions. During development it was also run on everything GHC

@@ -1,0 +1,412 @@
+/// Turns instructions into the bytes that clang and GNU's assembler choose for the text that `print` writes.
+///
+/// The processor often has several forms for the same instruction. Both assemblers take the shortest one, but for a few exceptions that the comments name.
+namespace fhc.exact.ncg.x64
+
+/// The processor's numbers of GHC's first eight registers
+priv const NUMBERS: [u32; 8] = [0, 3, 1, 2, 6, 7, 5, 4]
+
+fn number_of(r: u32) -> u32 { if r >= XMM0 { r - XMM0 } else if r >= 8 { r } else { NUMBERS[r.to_u64()] } }
+
+/// An operation as the processor has it.
+@derive(Copy)
+struct Code {
+    /// A byte before all others: 0x66, 0xF2 or 0xF3; 0 for none
+    first: u8 = 0
+    /// Whether it needs to be told that the operands have 64 bits
+    wide: bool = false
+    /// Its own bytes, up to three, the first one highest
+    op: u32
+    /// Whether an operand is one of `%sil`, `%dil`, `%bpl` and `%spl`, which without a REX prefix would be other registers
+    needs_rex: bool = false
+}
+
+/// An operation on integers. `op` is the one for 8 bits; the next one is for more.
+fn code(f: Format, op: u32) -> Code {
+    match f {
+        .II8 => Code { op }
+        .II16 => Code { first: 0x66, op: op + 1 }
+        .II64 => Code { wide: true, op: op + 1 }
+        _ => Code { op: op + 1 }
+    }
+}
+
+/// The same for operations that don't have a form for 8 bits
+fn code_without_8(f: Format, op: u32) -> Code { Code { op, ..code(f, op) } }
+
+/// An operation on floating-point numbers of one precision, which the first byte tells
+fn float_code(f: Format, op: u32) -> Code { Code { first: if f == .FF32 { 0xF3 } else { 0xF2 }, op } }
+
+fn is_odd_byte(f: Format, o: Operand) -> bool { f == .II8 && o.kind == .Reg && o.reg >= 4 && o.reg < 8 }
+
+fn fits_8(v: i64) -> bool { v >= -128 && v <= 127 }
+
+/// What an operation makes of a number that is written with or without its sign
+fn with_sign(f: Format, v: i64) -> i64 {
+    match f {
+        .II8 => (v << 56) >> 56
+        .II16 => (v << 48) >> 48
+        .II32 => (v << 32) >> 32
+        _ => v
+    }
+}
+
+/// How many bytes an immediate takes if it isn't a short one
+fn immediate_bytes(f: Format) -> u64 {
+    match f {
+        .II8 => 1
+        .II16 => 2
+        _ => 4
+    }
+}
+
+/// Makes sure that the assembler knows the name of a label. Gives the number it has there, and whether it stands for the label's entry in the global offset table.
+fn Gen.named(mut n: Gen, mut asm: fhc.exact.asm.Asm, label: fhc.exact.cmm.Label) -> (u32, bool) {
+    let l = label
+    let through = false
+    if n.labels.info(label) is .DynamicLinker { kind, base } {
+        l = base
+        through = kind == .GotSymbolPtr
+    }
+    if !asm.is_named(l.id) {
+        let (kind, unique) = fhc.exact.ncg.later_name(n.labels.info(l))
+        if fhc.exact.is_of_group(unique) {
+            asm.name_later(l.id, kind, unique)
+        } else {
+            n.name.clear()
+            n.labels.push_name(n.names, l, n.config.target, mut n.name)
+            asm.name(l.id, n.name)
+        }
+    }
+    (l.id, through)
+}
+
+/// Writes an operation with a register, or a number that belongs to the operation, and an operand that is a register or in memory. `behind` more bytes of the instruction come after that.
+fn Gen.put_code(mut n: Gen, mut asm: fhc.exact.asm.Asm, c: Code, reg: u32, other: Operand, behind: u64) {
+    if c.first != 0 { asm.code(c.first) }
+    let rex = (if c.wide { 8u32 } else { 0 }) | (if reg >= 8 { 4 } else { 0 }) | high_bits(other)
+    if rex != 0 || c.needs_rex { asm.code((0x40 | rex).to_u8()) }
+    if c.op > 0xFFFF { asm.code((c.op >> 16).to_u8()) }
+    if c.op > 0xFF { asm.code((c.op >> 8 & 0xFF).to_u8()) }
+    asm.code((c.op & 0xFF).to_u8())
+    let way: fhc.exact.asm.Way = if c.op == 0x8B && c.wide { .Load } else if c.first == 0x66 || !may_be_replaced(c.op, reg) { .Entry } else if rex != 0 { .WithRex } else { .Short }
+    // `want_disp32`: only `lea` for 64 bits minds the sign of a label's address.
+    n.put_place(mut asm, reg, other, behind, way, c.op != 0x8D || c.wide)
+}
+
+/// The bits of a REX prefix for the registers of an operand: 1 for the base or the only one, 2 for the index
+fn high_bits(o: Operand) -> u32 {
+    let base = o.reg != NO_REG && o.reg != RIP && number_of(o.reg) >= 8
+    let index = o.index != NO_REG && number_of(o.index) >= 8
+    (if base { 1u32 } else { 0 }) | (if index { 2 } else { 0 })
+}
+
+/// Whether the linker knows how to write an instruction with an address from the global offset table in a shorter way: `mov`, `test`, `add` and its like, `call` and `jmp`
+fn may_be_replaced(op: u32, reg: u32) -> bool { op == 0x8B || op == 0x85 || op & ~0x38 == 0x03 || op == 0xFF && (reg == 2 || reg == 4) }
+
+/// The bytes that name a register and an operand: ModR/M, SIB and the displacement
+fn Gen.put_place(mut n: Gen, mut asm: fhc.exact.asm.Asm, reg: u32, o: Operand, behind: u64, way: fhc.exact.asm.Way, signed: bool) {
+    let field = (reg & 7) << 3
+    if o.kind == .Reg {
+        asm.code((0xC0 | field | number_of(o.reg) & 7).to_u8())
+        return
+    }
+    if o.reg == RIP {
+        if o.num != .Label { n.refuse("a distance without a label") }
+        asm.code((field | 5).to_u8())
+        let (label, through) = n.named(mut asm, fhc.exact.cmm.Label { id: o.label })
+        asm.distance(label, o.value, behind, if through { way } else { .Straight })
+        return
+    }
+    // Without a base there are always 32 bits. `%rbp` and `%r13` need a displacement, `%rsp` and `%r12` the second byte.
+    let base = if o.reg == NO_REG { 5u32 } else { number_of(o.reg) & 7 }
+    let bytes: u64 = if o.reg == NO_REG || o.num == .Label { 4 } else if o.value == 0 && base != 5 { 0 } else if fits_8(o.value) { 1 } else { 4 }
+    let mode: u32 = if o.reg == NO_REG { 0 } else { match bytes { 0 => 0, 1 => 0x40, _ => 0x80 } }
+    if o.reg == NO_REG || o.index != NO_REG || base == 4 {
+        let index = if o.index == NO_REG { 4u32 } else { number_of(o.index) & 7 }
+        let scale: u32 = if o.index == NO_REG { 0 } else { match o.scale { 1 => 0, 2 => 0x40, 4 => 0x80, _ => 0xC0 } }
+        asm.code((mode | field | 4).to_u8())
+        asm.code((scale | index << 3 | base).to_u8())
+    } else {
+        asm.code((mode | field | base).to_u8())
+    }
+    if o.num == .Label {
+        let (label, _) = n.named(mut asm, fhc.exact.cmm.Label { id: o.label })
+        asm.low_half(label, o.value, signed)
+    } else if bytes != 0 {
+        if !fits_32(o.value) { n.refuse("a displacement of more than 32 bits") }
+        asm.code_number(o.value, bytes)
+    }
+}
+
+/// An immediate in its long form. One of 64 bits is made from 32 with their sign.
+fn Gen.put_immediate(mut n: Gen, mut asm: fhc.exact.asm.Asm, f: Format, o: Operand) {
+    if o.num == .Label {
+        let (label, _) = n.named(mut asm, fhc.exact.cmm.Label { id: o.label })
+        asm.low_half(label, o.value, f == .II64)
+        return
+    }
+    if f == .II64 && !fits_32(o.value) { n.refuse("an immediate of more than 32 bits") }
+    asm.code_number(o.value, immediate_bytes(f))
+}
+
+/// `mov`
+fn Gen.put_mov(mut n: Gen, mut asm: fhc.exact.asm.Asm, f: Format, src: Operand, dst: Operand) {
+    if f.is_float() {
+        if dst.kind == .Reg { n.put_code(mut asm, float_code(f, 0x0F10), number_of(dst.reg), src, 0) } else { n.put_code(mut asm, float_code(f, 0x0F11), number_of(src.reg), dst, 0) }
+        return
+    }
+    let odd = is_odd_byte(f, src) || is_odd_byte(f, dst)
+    if src.kind == .Mem {
+        n.put_code(mut asm, Code { needs_rex: odd, ..code(f, 0x8A) }, number_of(dst.reg), src, 0)
+        return
+    }
+    if src.kind == .Reg {
+        n.put_code(mut asm, Code { needs_rex: odd, ..code(f, 0x88) }, number_of(src.reg), dst, 0)
+        return
+    }
+    let whole = f == .II64 && src.num != .Label && !fits_32(src.value)
+    if dst.kind == .Reg && (f != .II64 || whole) {
+        // The register is a part of the operation.
+        let r = number_of(dst.reg)
+        if f == .II16 { asm.code(0x66) }
+        let rex = (if whole { 8u32 } else { 0 }) | r >> 3
+        if rex != 0 || odd { asm.code((0x40 | rex).to_u8()) }
+        asm.code(((if f == .II8 { 0xB0u32 } else { 0xB8 }) | r & 7).to_u8())
+        if whole { asm.code_number(src.value, 8) } else { n.put_immediate(mut asm, f, src) }
+        return
+    }
+    n.put_code(mut asm, code(f, 0xC6), 0, dst, immediate_bytes(f))
+    n.put_immediate(mut asm, f, src)
+}
+
+/// `add` (0), `or` (1), `adc` (2), `sbb` (3), `and` (4), `sub` (5), `xor` (6), `cmp` (7)
+fn Gen.put_arith(mut n: Gen, mut asm: fhc.exact.asm.Asm, which: u32, f: Format, src: Operand, dst: Operand) {
+    let odd = is_odd_byte(f, src) || is_odd_byte(f, dst)
+    if src.kind == .Mem {
+        n.put_code(mut asm, Code { needs_rex: odd, ..code(f, which << 3 | 2) }, number_of(dst.reg), src, 0)
+        return
+    }
+    if src.kind == .Reg {
+        n.put_code(mut asm, Code { needs_rex: odd, ..code(f, which << 3) }, number_of(src.reg), dst, 0)
+        return
+    }
+    let small = with_sign(f, src.value)
+    if f != .II8 && src.num != .Label && fits_8(small) {
+        n.put_code(mut asm, code_without_8(f, 0x83), which, dst, 1)
+        asm.code_number(small, 1)
+    } else if dst.is_reg(RAX) {
+        n.put_code_alone(mut asm, code(f, which << 3 | 4))
+        n.put_immediate(mut asm, f, src)
+    } else {
+        n.put_code(mut asm, Code { needs_rex: odd, ..code(f, 0x80) }, which, dst, immediate_bytes(f))
+        n.put_immediate(mut asm, f, src)
+    }
+}
+
+/// An operation that has its operands in itself
+fn Gen.put_code_alone(n: Gen, mut asm: fhc.exact.asm.Asm, c: Code) {
+    if c.first != 0 { asm.code(c.first) }
+    if c.wide { asm.code(0x48) }
+    asm.code(c.op.to_u8())
+}
+
+/// An operation with one operand, and a number that belongs to the operation
+fn Gen.put_one(mut n: Gen, mut asm: fhc.exact.asm.Asm, f: Format, op: u32, which: u32, o: Operand) {
+    n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, o), ..code(f, op) }, which, o, 0)
+}
+
+/// `shl` (4), `shr` (5), `sar` (7)
+fn Gen.put_shift(mut n: Gen, mut asm: fhc.exact.asm.Asm, which: u32, f: Format, src: Operand, dst: Operand) {
+    if src.kind != .Imm { n.put_one(mut asm, f, 0xD2, which, dst) } else if src.value == 1 { n.put_one(mut asm, f, 0xD0, which, dst) } else {
+        n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, dst), ..code(f, 0xC0) }, which, dst, 1)
+        asm.code_number(src.value, 1)
+    }
+}
+
+/// An operation on floating-point numbers whose result is in a register
+fn Gen.put_float(mut n: Gen, mut asm: fhc.exact.asm.Asm, f: Format, op: u32, src: Operand, dst: Operand) { n.put_code(mut asm, float_code(f, op), number_of(dst.reg), src, 0) }
+
+/// The number of a condition
+fn condition(c: Cond) -> u8 {
+    match c {
+        .Always => fhc.exact.asm.ALWAYS
+        .Overflow => 0
+        .LtU | .Carry => 2
+        .GeU => 3
+        .Eq => 4
+        .Ne => 5
+        .LeU => 6
+        .GtU => 7
+        .Parity => 10
+        .NoParity => 11
+        .Lt => 12
+        .Ge => 13
+        .Le => 14
+        .Gt => 15
+    }
+}
+
+/// `pprInstr`, in bytes
+fn Gen.encode(mut n: Gen, mut asm: fhc.exact.asm.Asm, i: Ins) {
+    if i.lock { asm.code(0xF0) }
+    let (f, src, dst) = (i.format, i.src, i.dst)
+    match i.op {
+        .Delta | .Constant => {}
+        .Mov => {
+            if src.kind == .Imm && src.num == .Int && src.value == 0 && dst.kind == .Reg {
+                n.put_arith(mut asm, 6, if f == .II64 { .II32 } else { f }, dst, dst)
+            } else {
+                n.put_mov(mut asm, f, src, dst)
+            }
+        }
+        .Cmov => n.put_code(mut asm, code_without_8(f, 0x0F40 | condition(i.cond).to_u32()), number_of(dst.reg), src, 0)
+        .Movzx => match f {
+            .II8 => n.put_code(mut asm, Code { op: 0x0FB6, needs_rex: is_odd_byte(f, src) }, number_of(dst.reg), src, 0)
+            .II16 => n.put_code(mut asm, Code { op: 0x0FB7 }, number_of(dst.reg), src, 0)
+            .II32 => n.put_mov(mut asm, .II32, src, dst)
+            _ => n.refuse("a number of 64 bits has nothing to fill")
+        }
+        .Movsx => match f {
+            .II8 => n.put_code(mut asm, Code { op: 0x0FBE, wide: true }, number_of(dst.reg), src, 0)
+            .II16 => n.put_code(mut asm, Code { op: 0x0FBF, wide: true }, number_of(dst.reg), src, 0)
+            .II32 => n.put_code(mut asm, Code { op: 0x63, wide: true }, number_of(dst.reg), src, 0)
+            _ => n.refuse("a number of 64 bits has nothing to fill")
+        }
+        .Lea => {
+            let alone = src.kind == .Mem && src.num == .Int && src.value == 0 && src.scale == 1 && src.index != NO_REG && src.reg < XMM0
+            if alone && dst.is_reg(src.reg) {
+                n.put_arith(mut asm, 0, f, in_reg(src.index), dst)
+            } else if alone && dst.is_reg(src.index) {
+                n.put_arith(mut asm, 0, f, in_reg(src.reg), dst)
+            } else if is_step(i) {
+                n.encode(mut asm, ins(.Add, f, Operand { kind: .Imm, num: src.num, label: src.label, value: src.value }, dst))
+            } else {
+                n.put_code(mut asm, code_without_8(f, 0x8D), number_of(dst.reg), src, 0)
+            }
+        }
+        .Add => {
+            let small = src.kind == .Imm && src.num == .Int
+            if f.is_float() { n.put_float(mut asm, f, 0x0F58, src, dst) }
+            else if small && src.value == -1 { n.put_one(mut asm, f, 0xFE, 1, dst) }
+            else if small && src.value == 1 { n.put_one(mut asm, f, 0xFE, 0, dst) }
+            else { n.put_arith(mut asm, 0, f, src, dst) }
+        }
+        .Adc => n.put_arith(mut asm, 2, f, src, dst)
+        .Sub | .SubCc => if f.is_float() { n.put_float(mut asm, f, 0x0F5C, src, dst) } else { n.put_arith(mut asm, 5, f, src, dst) }
+        .AddCc => n.put_arith(mut asm, 0, f, src, dst)
+        .Imul | .Imul2 => {
+            // With one operand it multiplies `%rax`.
+            if src.kind == .None || dst.kind == .None { n.put_one(mut asm, f, 0xF6, 5, if src.kind == .None { dst } else { src }) }
+            else if src.kind != .Imm { n.put_code(mut asm, code_without_8(f, 0x0FAF), number_of(dst.reg), src, 0) }
+            else if src.num != .Label && fits_8(with_sign(f, src.value)) {
+                n.put_code(mut asm, code_without_8(f, 0x6B), number_of(dst.reg), dst, 1)
+                asm.code_number(src.value, 1)
+            } else {
+                n.put_code(mut asm, code_without_8(f, 0x69), number_of(dst.reg), dst, immediate_bytes(f))
+                n.put_immediate(mut asm, f, src)
+            }
+        }
+        .Mul | .Mul2 => if f.is_float() { n.put_float(mut asm, f, 0x0F59, src, dst) } else { n.put_one(mut asm, f, 0xF6, 4, if src.kind == .None { dst } else { src }) }
+        .Fdiv => n.put_float(mut asm, f, 0x0F5E, src, dst)
+        .Div => n.put_one(mut asm, f, 0xF6, 6, if src.kind == .None { dst } else { src })
+        .Idiv => n.put_one(mut asm, f, 0xF6, 7, if src.kind == .None { dst } else { src })
+        .And => match f {
+            .FF32 => n.put_code(mut asm, Code { op: 0x0F54 }, number_of(dst.reg), src, 0)
+            .FF64 => n.put_code(mut asm, Code { first: 0x66, op: 0x0F54 }, number_of(dst.reg), src, 0)
+            _ => n.put_arith(mut asm, 4, and_format(i), src, dst)
+        }
+        .Or => n.put_arith(mut asm, 1, f, src, dst)
+        .Xor => match f {
+            .FF32 => n.put_code(mut asm, Code { op: 0x0F57 }, number_of(dst.reg), src, 0)
+            .FF64 => n.put_code(mut asm, Code { first: 0x66, op: 0x0F57 }, number_of(dst.reg), src, 0)
+            _ => n.put_arith(mut asm, 6, f, src, dst)
+        }
+        .Not => n.put_one(mut asm, f, 0xF6, 2, dst)
+        .Neg => n.put_one(mut asm, f, 0xF6, 3, dst)
+        .Bswap => {
+            let r = number_of(dst.reg)
+            let rex = (if f == .II64 { 8u32 } else { 0 }) | r >> 3
+            if rex != 0 { asm.code((0x40 | rex).to_u8()) }
+            asm.code(0x0F)
+            asm.code((0xC8 | r & 7).to_u8())
+        }
+        .Shl => n.put_shift(mut asm, 4, f, src, dst)
+        .Sar => n.put_shift(mut asm, 7, f, src, dst)
+        .Shr => n.put_shift(mut asm, 5, f, src, dst)
+        .Cvtss2sd => n.put_float(mut asm, .FF32, 0x0F5A, src, dst)
+        .Cvtsd2ss => n.put_float(mut asm, .FF64, 0x0F5A, src, dst)
+        .Cvttss2si | .Cvttsd2si | .Cvtsi2ss | .Cvtsi2sd => {
+            if !(f is .II32 | .II64) { n.refuse("no conversion of integers of 8 or 16 bits") }
+            let single = i.op is .Cvttss2si | .Cvtsi2ss
+            let from_float = i.op is .Cvttss2si | .Cvttsd2si
+            n.put_code(mut asm, Code { wide: f == .II64, ..float_code(if single { .FF32 } else { .FF64 }, if from_float { 0x0F2C } else { 0x0F2A }) }, number_of(dst.reg), src, 0)
+        }
+        .Fma => {
+            // A VEX prefix has the bits of REX the other way round, and the register in the middle.
+            let bits = (if number_of(dst.reg) >= 8 { 4u32 } else { 0 }) | high_bits(src)
+            asm.code(0xC4)
+            asm.code(((~bits & 7) << 5 | 2).to_u8())
+            asm.code(((if f == .FF64 { 0x80u32 } else { 0 }) | (~number_of(i.more) & 15) << 3 | 1).to_u8())
+            asm.code(0xA9 + 2 * dst.scale)
+            n.put_place(mut asm, number_of(dst.reg), src, 0, .Entry, true)
+        }
+        .Sqrt => n.put_float(mut asm, f, 0x0F51, src, dst)
+        .Test => {
+            let f = test_format(i)
+            if src.kind != .Imm {
+                let (reg, other) = if src.kind == .Mem { (dst, src) } else { (src, dst) }
+                n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, src) || is_odd_byte(f, dst), ..code(f, 0x84) }, number_of(reg.reg), other, 0)
+            } else {
+                // It has no form with a short number.
+                if dst.is_reg(RAX) { n.put_code_alone(mut asm, code(f, 0xA8)) }
+                else { n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, dst), ..code(f, 0xF6) }, 0, dst, immediate_bytes(f)) }
+                n.put_immediate(mut asm, f, src)
+            }
+        }
+        .Cmp => match f {
+            .FF32 => n.put_code(mut asm, Code { op: 0x0F2E }, number_of(dst.reg), src, 0)
+            .FF64 => n.put_code(mut asm, Code { first: 0x66, op: 0x0F2E }, number_of(dst.reg), src, 0)
+            _ => n.put_arith(mut asm, 7, f, src, dst)
+        }
+        .Setcc => n.put_code(mut asm, Code { op: 0x0F90 | condition(i.cond).to_u32(), needs_rex: is_odd_byte(.II8, dst) }, 0, dst, 0)
+        .Push => match src.kind {
+            .Reg => {
+                let r = number_of(src.reg)
+                if r >= 8 { asm.code(0x41) }
+                asm.code((0x50 | r & 7).to_u8())
+            }
+            .Imm => {
+                let short = src.num != .Label && fits_8(src.value)
+                asm.code(if short { 0x6A } else { 0x68 })
+                if short { asm.code_number(src.value, 1) } else { n.put_immediate(mut asm, .II64, src) }
+            }
+            _ => n.put_code(mut asm, Code { op: 0xFF }, 6, src, 0)
+        }
+        .Jmp | .JmpTable | .Call => {
+            if src.kind != .Imm {
+                n.put_code(mut asm, Code { op: 0xFF }, if i.op == .Call { 2 } else { 4 }, src, 0)
+                return
+            }
+            if src.num != .Label || src.value != 0 { n.refuse("a jump to a number") }
+            let (label, _) = n.named(mut asm, fhc.exact.cmm.Label { id: src.label })
+            if i.op == .Call { asm.call_to(label) } else { asm.jump_to(fhc.exact.asm.ALWAYS, .Label { label }) }
+        }
+        .Jcc => asm.jump_to(condition(i.cond), .Block { block: n.blocks_before + i.more })
+        .Cltd => match f {
+            .II8 => n.put_code_alone(mut asm, Code { first: 0x66, op: 0x98 })
+            _ => n.put_code_alone(mut asm, code_without_8(f, 0x99))
+        }
+        .Bsf => n.put_code(mut asm, code_without_8(f, 0x0FBC), number_of(dst.reg), src, 0)
+        .Bsr => n.put_code(mut asm, code_without_8(f, 0x0FBD), number_of(dst.reg), src, 0)
+        .Prefetch => n.put_code(mut asm, Code { op: 0x0F18 }, match i.more { 0 => 0, 1 => 3, 2 => 2, _ => 1 }, src, 0)
+        .Xadd => n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, src), ..code(f, 0x0FC0) }, number_of(src.reg), dst, 0)
+        .Cmpxchg => n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, src), ..code(f, 0x0FB0) }, number_of(src.reg), dst, 0)
+        .Xchg => n.put_code(mut asm, Code { needs_rex: is_odd_byte(f, dst), ..code(f, 0x86) }, number_of(dst.reg), src, 0)
+        .Mfence => {
+            asm.code(0x0F)
+            asm.code(0xAE)
+            asm.code(0xF0)
+        }
+    }
+}

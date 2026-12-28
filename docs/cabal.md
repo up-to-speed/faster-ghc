@@ -190,4 +190,4 @@ wrong directory when a test suite of the same package uses it.
 **Not there yet:**
 
 - `build-info.json` and `--report-planning-failure`
-- anything but macOS on arm64, and other compilers than GHC
+- Windows, and other compilers than GHC

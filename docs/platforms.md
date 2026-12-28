@@ -1,7 +1,7 @@
 # Where fhc runs
 
-**fhc runs on macOS and Linux, on arm64 and x86-64. It compiles by itself on a Mac with Apple silicon and GHC 9.8.4; everywhere else it does cabal's work, and your GHC compiles.**
-A project then builds in one GHC process that stays alive, with the modules of all its packages side by side, and "nothing to do" takes a hundredth of a second.
+**fhc runs on Macs with Apple silicon and on Linux, on arm64 and x86-64. With GHC 9.8.4 it compiles by itself on all three, to the same files as GHC.**
+With another GHC it does cabal's work, and your GHC compiles: in one process that stays alive, with the modules of all packages side by side. "Nothing to do" takes a hundredth of a second everywhere.
 
 <!-- tests/platforms/run.sh writes this table -->
 The table with the results for each machine isn't here yet. These are its rows:
@@ -13,17 +13,26 @@ The table with the results for each machine isn't here yet. These are its rows:
 - **Generators and tools**: alex, happy, hsc2hs, ghc-pkg, shake and the C preprocessor against the originals.
 - **Files** (`tests/ghc`): what `fhc --as-ghc` writes and says, byte for byte against GHC.
 
+[packages.md](packages.md) says for each platform how many modules of other people's packages come out as GHC's, byte for byte.
+
 ## What fhc does itself on each platform
 
-| | macOS on arm64 | macOS on x86-64 | Linux on arm64 | Linux on x86-64 |
-|---|---|---|---|---|
-| cabal's commands, plans, `Up to date` | yes | yes | yes | yes |
-| Compiling Haskell | GHC 9.8.4: yes; others: GHC | GHC | GHC | GHC |
-| C preprocessor for Haskell modules | yes | the C compiler | the C compiler | the C compiler |
-| Assembler | yes | the C compiler | the C compiler | the C compiler |
-| Linking programs and libraries | yes | GHC | GHC | GHC |
-| Packages that no store has | all at once, module by module | one after another, as cabal | one after another, as cabal | one after another, as cabal |
-| alex, happy, hsc2hs, ghc-pkg, shake | yes | yes | yes | yes |
+| | macOS on arm64 | Linux on arm64 | Linux on x86-64 |
+|---|---|---|---|
+| cabal's commands, plans, `Up to date` | yes | yes | yes |
+| Compiling Haskell with GHC 9.8.4 | yes | yes | `-O0`; GHC compiles modules with `-O` |
+| Compiling Haskell with other GHCs | GHC | GHC | GHC |
+| C preprocessor for Haskell modules | yes | the C compiler | the C compiler |
+| Object files | Mach-O | ELF | ELF |
+| Linking programs and libraries | yes | the C compiler that GHC calls | the C compiler that GHC calls |
+| Packages that no store has | all at once, module by module | the same | the same |
+| Splices when code below them has changed | run again only if they can run that code | run again | run again |
+| alex, happy, hsc2hs, ghc-pkg, shake | yes | yes | yes |
+
+**An Intel Mac can't run fhc**, because Blood makes no programs for it. But GHC for Intel runs on a Mac with Apple silicon, and with that one fhc compiles as for Linux on x86-64: `-O0` by itself, and
+the C compiler links.
+
+In a container that forbids `unshare`, as Docker's do by default, splices of different packages wait for each other instead of running at the same time.
 
 A project whose GHC compiles for another machine (`with-compiler: aarch64-linux-gnu-ghc`) goes to the real cabal, and fhc says so.
 
@@ -58,7 +67,7 @@ Nothing works there yet. In the order in which it would have to be done:
    would have to be the static ones, which GHC's own linker loads for splices.
 4. **Paths**: drives, `\`, names that differ only in case, the limit of 260 characters, and command lines that are too long for the system and go into files. Unit ids are shorter; `src/cabal` knows them.
 5. **Packages with a `configure` script** need MSYS2's shell, which GHC for Windows doesn't bring along.
-6. **The own compiler**: code for x86-64 with Windows' rules for C calls (four arguments in registers, 32 bytes of room above the return address, ten more registers that a function keeps), names of
+6. **The own compiler**: Windows' rules for C calls in the generator for x86-64 (four arguments in registers, 32 bytes of room above the return address, ten more registers that a function keeps), names of
    functions from other libraries (`__imp_`), and COFF object files. GHC merges the C code of a module into its object with `ar`, not with a linker.
 
-Steps 1 to 4 would bring what Linux has now.
+After steps 1 to 4 GHC could compile behind fhc, as it does with other versions of GHC.

@@ -1,0 +1,1042 @@
+/// Instruction selection: from Cmm to x86-64 instructions on virtual registers.
+///
+/// The code comes out in GHC's order, and temporaries get their uniques in GHC's order, because the
+/// register allocator's choices depend on both. GHC first makes an expression's code and then picks the
+/// register for the result; here the register is reserved before (`slot`), so that the code can be
+/// written straight away, and gets its unique when GHC would take one (`fill`).
+///
+/// Ported from GHC.CmmToAsm.X86.CodeGen and GHC.CmmToAsm.Monad.
+namespace fhc.exact.ncg.x64
+
+/// Where a value is. `fixed`: it already was in a register (`Fixed`), so nothing has been written to
+/// the one the caller offered.
+@derive(Copy)
+struct Value { fixed: bool, format: Format, reg: u32 }
+
+fn any(format: Format, dst: u32) -> Value { Value { fixed: false, format, reg: dst } }
+
+// ---- Types ----
+
+/// `cmmTypeFormat`
+fn Gen.format(mut n: Gen, t: fhc.exact.cmm.Type) -> Format {
+    if t.lanes != 0 { n.refuse("vectors need the LLVM code generator") }
+    if t.cat == .Float { float_format(t.width) } else { n.int_format(t.width) }
+}
+
+/// `intFormat`
+fn Gen.int_format(mut n: Gen, w: fhc.exact.cmm.Width) -> Format {
+    match w {
+        .W8 => .II8
+        .W16 => .II16
+        .W32 => .II32
+        .W64 => .II64
+        _ => {
+            n.refuse("an integer of more than 64 bits")
+            .II64
+        }
+    }
+}
+
+/// `floatFormat`
+fn float_format(w: fhc.exact.cmm.Width) -> Format { if w == .W32 { .FF32 } else { .FF64 } }
+
+// ---- Registers ----
+
+/// Reserves a virtual register.
+fn Gen.slot(mut n: Gen) -> u32 {
+    n.vregs.push(VReg { unique: 0, float: false })
+    FIRST_VIRTUAL + (n.vregs.len() - 1).to_u32()
+}
+
+/// Undoes `slot` for a register nobody used, unless another one has been made since.
+fn Gen.give_back(mut n: Gen, r: u32) {
+    let last = n.vregs.len() - 1
+    if r == FIRST_VIRTUAL + last.to_u32() { n.vregs.truncate(last) }
+}
+
+/// Gives a reserved register its unique and its class.
+fn Gen.fill(mut n: Gen, r: u32, format: Format) {
+    let unique = n.uniques.take(mut n.supply)
+    n.vregs[(r - FIRST_VIRTUAL).to_u64()] = VReg { unique, float: format.is_float() }
+}
+
+/// `getNewRegNat`
+fn Gen.temp(mut n: Gen, format: Format) -> u32 {
+    let r = n.slot()
+    n.fill(r, format)
+    r
+}
+
+/// `getRegisterReg`
+fn Gen.register(mut n: Gen, reg: fhc.exact.cmm.Reg) -> u32 {
+    match reg {
+        .Local { reg: r } => n.local(r)
+        .Global { reg: r, .. } => {
+            if real_reg(r) is .Some(number) { return number }
+            n.refuse("an STG register that has no machine register")
+            0
+        }
+    }
+}
+
+/// `getLocalRegReg`
+fn Gen.local(mut n: Gen, r: fhc.exact.cmm.LocalReg) -> u32 {
+    let known = n.locals.get(r.unique)
+    if known != fhc.exact.ncg.NO_REG { return known }
+    let new = n.slot()
+    n.vregs[(new - FIRST_VIRTUAL).to_u64()] = VReg { unique: r.unique, float: r.type_.is_float() }
+    n.locals.set(r.unique, new)
+    new
+}
+
+fn Gen.push(mut n: Gen, i: Ins) { n.ins.push(i) }
+
+/// `getSomeReg`
+fn Gen.some(mut n: Gen, e: u32) -> u32 {
+    let dst = n.slot()
+    let v = n.eval(e, dst)
+    if v.fixed { n.give_back(dst) } else { n.fill(dst, v.format) }
+    v.reg
+}
+
+/// `getAnyReg`, for a register that is known already
+fn Gen.into(mut n: Gen, e: u32, dst: u32) {
+    let v = n.eval(e, dst)
+    if v.fixed { n.push(mov(v.format, in_reg(v.reg), in_reg(dst))) }
+}
+
+/// `getNonClobberedReg`: not one of the registers that code for something else may write.
+fn Gen.safe(mut n: Gen, e: u32) -> u32 {
+    let dst = n.slot()
+    let v = n.eval(e, dst)
+    if v.fixed && !is_clobbered_by_code(v.reg) {
+        n.give_back(dst)
+        return v.reg
+    }
+    n.fill(dst, v.format)
+    if v.fixed { n.push(mov(v.format, in_reg(v.reg), in_reg(dst))) }
+    dst
+}
+
+// ---- Operands ----
+
+/// Whether the number, as one of 64 bits, is what 32 bits make when their sign is extended (`is32BitInteger`).
+fn fits_32(value: i64) -> bool { value <= 0x7FFF_FFFF && value >= -0x8000_0000 }
+
+/// `is32BitLit`
+fn is_short(lit: fhc.exact.cmm.Lit) -> bool {
+    match lit {
+        .Int { value, width: .W64 } => fits_32(value.lo.to_i64())
+        .LabelOff { offset, .. } | .LabelDiffOff { offset, .. } => fits_32(offset)
+        _ => true
+    }
+}
+
+/// `litToImm`
+fn Gen.immediate(mut n: Gen, lit: fhc.exact.cmm.Lit) -> Operand {
+    match lit {
+        .Int { value, width } => integer(value.narrow_s(width.bits()).to_i64())
+        .Label { label } => Operand { kind: .Imm, num: .Label, label: label.id }
+        .LabelOff { label, offset } => Operand { kind: .Imm, num: .Label, label: label.id, value: offset }
+        _ => {
+            n.refuse("a literal that can't be in an instruction")
+            int(0)
+        }
+    }
+}
+
+/// `ripRel`: the address of a label, relative to the code.
+fn Gen.beside(mut n: Gen, lit: fhc.exact.cmm.Lit) -> Operand {
+    let o = n.immediate(lit)
+    o.kind = .Mem
+    o.reg = RIP
+    o
+}
+
+/// `memConstant`: puts a number into memory.
+fn Gen.constant(mut n: Gen, bits: u64, format: Format) -> Operand {
+    let unique = n.uniques.take(mut n.supply)
+    let label = n.labels.of(.LocalBlock { unique })
+    n.push(Ins { op: .Constant, more: n.constants.len().to_u32() })
+    n.constants.push(Constant { label, bits, format })
+    n.beside(.Label { label })
+}
+
+/// What `getOperand` does with literals. Those that need a register are left to the caller.
+fn Gen.literal_operand(mut n: Gen, e: u32) -> Option<Operand> {
+    let lit = if n.g.at(e) is .Lit { lit } { lit } else { return .None }
+    if lit is .Float { bits, zero, width } {
+        if zero { return .None }
+        return .Some(n.constant(bits, float_format(width)))
+    }
+    if is_short(lit) { .Some(n.immediate(lit)) } else { .None }
+}
+
+/// `getOperand`
+fn Gen.operand(mut n: Gen, e: u32) -> Operand {
+    if n.literal_operand(e) is .Some(o) { return o }
+    if n.g.at(e) is .Load { addr, .. } { return n.address(addr) }
+    in_reg(n.some(e))
+}
+
+/// `getNonClobberedOperand`: one that stays the same whatever code comes between.
+fn Gen.safe_operand(mut n: Gen, e: u32) -> Operand {
+    if n.literal_operand(e) is .Some(o) { return o }
+    if n.g.at(e) is .Load { addr, .. } {
+        let from = n.address(addr)
+        if !is_allocatable(from.reg) && !is_allocatable(from.index) { return from }
+        let tmp = n.temp(.II64)
+        n.push(ins(.Lea, .II64, from, in_reg(tmp)))
+        return at(tmp, 0)
+    }
+    in_reg(n.safe(e))
+}
+
+/// `regClobbered`
+fn is_allocatable(r: u32) -> bool { r < FIRST_VIRTUAL && bit(r) & ALLOCATABLE != 0 }
+
+/// `getRegOrMem`
+fn Gen.reg_or_mem(mut n: Gen, e: u32) -> Operand {
+    if n.g.at(e) is .Load { addr, .. } { return n.address(addr) }
+    in_reg(n.safe(e))
+}
+
+/// `isOperand`
+fn Gen.is_operand(n: Gen, e: u32) -> bool {
+    match n.g.at(e) {
+        .Load { .. } => true
+        .Lit { lit } => is_short(lit)
+        _ => false
+    }
+}
+
+/// The factor of an index: `e` is a register shifted to the left by 0 to 3.
+fn Gen.scaled(n: Gen, e: u32) -> Option<(u32, u8)> {
+    if n.g.at(e) is .MachOp { op: .Shl { .. }, args } {
+        if n.g.at(n.g.items(args)[1]) is .Lit { lit: .Int { value, .. } } {
+            if value.hi == 0 && value.lo <= 3 { return .Some((n.g.items(args)[0], 1u8 << value.lo.to_u8())) }
+        }
+    }
+    .None
+}
+
+/// `getAmode`: the address `e` as an operand.
+fn Gen.address(mut n: Gen, e: u32) -> Operand {
+    match n.g.at(e) {
+        .RegOff { reg, offset } => {
+            let sum = n.untangled(reg, offset)
+            return n.address(sum)
+        }
+        .MachOp { op: o, args } => {
+            if args.len == 2 {
+                let (x, y) = (n.g.items(args)[0], n.g.items(args)[1])
+                if n.sum_address(o, x, y) is .Some(found) { return found }
+            }
+        }
+        .Lit { lit } => {
+            if lit is .Label { .. } | .LabelOff { .. } | .LabelDiffOff { .. } { return n.beside(lit) }
+            if is_short(lit) {
+                let o = n.immediate(lit)
+                o.kind = .Mem
+                return o
+            }
+        }
+        _ => {}
+    }
+    at(n.some(e), 0)
+}
+
+/// `mangleIndexTree`
+fn Gen.untangled(mut n: Gen, reg: fhc.exact.cmm.Reg, offset: i64) -> u32 {
+    let w = reg.width()
+    let x = n.g.expr(.Reg { reg })
+    let by = n.g.expr(fhc.exact.cmm.int_lit(offset, w))
+    n.g.op2(.Add { w }, x, by)
+}
+
+/// The rules of `getAmode` for `x + y` and `x - y`.
+fn Gen.sum_address(mut n: Gen, o: fhc.exact.cmm.MachOp, x: u32, y: u32) -> Option<Operand> {
+    let (at_x, at_y) = (n.g.at(x), n.g.at(y))
+    if o is .Sub { .. } {
+        if at_y is .Lit { lit: .Int { value, width } } {
+            if is_short(.Int { value, width }) { return .Some(at(n.some(x), value.neg().lo.to_i64())) }
+        }
+        return .None
+    }
+    if !(o is .Add { .. }) { return .None }
+    if at_y is .Lit { lit } {
+        if at_x is .Reg { reg: .Global { reg: .PicBaseReg, .. } } { return .Some(n.beside(lit)) }
+        if is_short(lit) {
+            let base = n.some(x)
+            let place = n.immediate(lit)
+            place.kind = .Mem
+            place.reg = base
+            return .Some(place)
+        }
+        if at_x is .MachOp { op: .Shl { .. }, .. } {
+            let turned = n.g.op2(o, y, x)
+            return .Some(n.address(turned))
+        }
+        return .None
+    }
+    if n.scaled(y) is .Some((index, scale)) {
+        if at_x is .RegOff { reg, offset } {
+            let base = n.g.expr(.Reg { reg })
+            return .Some(n.indexed(base, index, scale, offset))
+        }
+        return .Some(n.indexed(x, index, scale, 0))
+    }
+    if at_y is .MachOp { op: .Add { .. }, args } {
+        let (shifted, by) = (n.g.items(args)[0], n.g.items(args)[1])
+        if n.g.at(by) is .Lit { lit: .Int { value, .. } } {
+            if n.scaled(shifted) is .Some((index, scale)) {
+                let offset = value.lo.to_i64()
+                if scale != 8 || fits_32(offset) { return .Some(n.indexed(x, index, scale, offset)) }
+            }
+        }
+    }
+    .Some(n.indexed(x, y, 1, 0))
+}
+
+/// `x86_complex_amode`
+fn Gen.indexed(mut n: Gen, base: u32, index: u32, scale: u8, by: i64) -> Operand {
+    let b = n.safe(base)
+    let i = n.some(index)
+    Operand { kind: .Mem, scale, reg: b, index: i, value: by }
+}
+
+// ---- Expressions ----
+
+/// `getRegister`: writes the code for `e`, with its value in `dst` unless it is in a register already.
+fn Gen.eval(mut n: Gen, e: u32, dst: u32) -> Value {
+    match n.g.at(e) {
+        .Lit { lit } => n.literal(lit, dst)
+        .Load { addr, type_, .. } => {
+            let format = n.format(type_)
+            let from = n.address(addr)
+            n.push(mov(format, from, in_reg(dst)))
+            any(format, dst)
+        }
+        .Reg { reg } => {
+            let format = n.format(reg.type_of())
+            Value { fixed: true, format, reg: n.register(reg) }
+        }
+        .RegOff { reg, offset } => {
+            let sum = n.untangled(reg, offset)
+            n.eval(sum, dst)
+        }
+        .MachOp { op: o, args } => {
+            let at = args.from.to_u64()
+            if args.len == 1 { return n.unary(o, n.g.words[at], dst) }
+            if args.len == 2 { return n.binary(o, n.g.words[at], n.g.words[at + 1], dst) }
+            if args.len == 3 { return n.ternary(o, n.g.words[at], n.g.words[at + 1], n.g.words[at + 2], dst) }
+            n.refuse("an operation without arguments")
+            any(.II64, dst)
+        }
+        .StackSlot { .. } | .Missing => {
+            n.refuse("a stack slot without a place")
+            any(.II64, dst)
+        }
+    }
+}
+
+fn Gen.literal(mut n: Gen, lit: fhc.exact.cmm.Lit, dst: u32) -> Value {
+    match lit {
+        .Int { value, width } => {
+            let format = n.int_format(width)
+            if value.is_zero() {
+                n.push(ins(.Xor, if format == .II64 { .II32 } else { format }, in_reg(dst), in_reg(dst)))
+                return any(format, dst)
+            }
+            // Writing 32 bits clears the upper half.
+            let short = width == .W64 && value.hi == 0 && value.lo <= 0xFFFF_FFFF
+            let from = n.immediate(lit)
+            n.push(mov(if short { .II32 } else { format }, from, in_reg(dst)))
+            any(format, dst)
+        }
+        .Float { bits, zero, width } => {
+            let format = float_format(width)
+            if width != .W32 && width != .W64 { n.refuse("a floating point literal of this width") }
+            if zero {
+                n.push(ins(.Xor, format, in_reg(dst), in_reg(dst)))
+            } else {
+                let from = n.constant(bits, format)
+                n.push(mov(format, from, in_reg(dst)))
+            }
+            any(format, dst)
+        }
+        .Label { .. } | .LabelOff { .. } => {
+            let from = n.beside(lit)
+            n.push(ins(.Lea, .II64, from, in_reg(dst)))
+            any(.II64, dst)
+        }
+        .Vec { .. } | .LabelDiffOff { .. } | .Block { .. } | .HighStackMark => {
+            n.refuse("a literal that can't be in an expression")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// How a conversion fills the bits above the old ones.
+@derive(Copy, Eq)
+enum Extend { Zeros, Sign, Nothing }
+
+/// An operation with one argument.
+fn Gen.unary(mut n: Gen, o: fhc.exact.cmm.MachOp, x: u32, dst: u32) -> Value {
+    match o {
+        .Not { w } | .SNeg { w } => {
+            let format = n.int_format(w)
+            n.into(x, dst)
+            n.push(Ins { op: if o is .Not { .. } { .Not } else { .Neg }, format, dst: in_reg(dst) })
+            any(format, dst)
+        }
+        .FNeg { w } => {
+            let format = float_format(w)
+            n.into(x, dst)
+            n.with_mask(.Xor, format, if w == .W32 { 0x8000_0000 } else { 0x8000_0000_0000_0000 }, dst)
+            any(format, dst)
+        }
+        .UUConv { from, to } => n.converted(.Zeros, from, to, x, dst)
+        .SSConv { from, to } => n.converted(.Sign, from, to, x, dst)
+        .XXConv { from, to } => n.converted(.Nothing, from, to, x, dst)
+        .SFConv { from, to } => {
+            let from_format = n.int_format(from)
+            let a = n.operand(x)
+            n.push(ins(if to == .W32 { .Cvtsi2ss } else { .Cvtsi2sd }, from_format, a, in_reg(dst)))
+            any(float_format(to), dst)
+        }
+        .FSConv { from, to } => {
+            let format = n.int_format(to)
+            let a = n.operand(x)
+            n.push(ins(if from == .W32 { .Cvttss2si } else { .Cvttsd2si }, format, a, in_reg(dst)))
+            any(format, dst)
+        }
+        .FFConv { from, to } => {
+            if from == to { n.refuse("a conversion of a floating point number to its own type") }
+            let r = n.some(x)
+            n.push(ins(if to == .W32 { .Cvtsd2ss } else { .Cvtss2sd }, float_format(to), in_reg(r), in_reg(dst)))
+            any(float_format(to), dst)
+        }
+        _ => {
+            n.refuse("an operation the native code generator doesn't know")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// Changes a floating point number with a mask that comes from memory.
+fn Gen.with_mask(mut n: Gen, o: Op, format: Format, mask: u64, dst: u32) {
+    let from = n.constant(mask, if format == .FF32 { .II32 } else { .II64 })
+    let tmp = n.temp(format)
+    n.push(mov(format, from, in_reg(tmp)))
+    n.push(ins(o, format, in_reg(tmp), in_reg(dst)))
+}
+
+/// Conversions between integers.
+fn Gen.converted(mut n: Gen, extend: Extend, from: fhc.exact.cmm.Width, to: fhc.exact.cmm.Width, x: u32, dst: u32) -> Value {
+    let (old, new) = (n.int_format(from), n.int_format(to))
+    if from == to || from == .W64 && to == .W32 {
+        // `conversionNop`
+        let v = n.eval(x, dst)
+        return Value { fixed: v.fixed, format: old, reg: v.reg }
+    }
+    if to < from {
+        // `toI8Reg`, `toI16Reg`
+        n.into(x, dst)
+        return any(old, dst)
+    }
+    let o: Op = match extend { .Zeros => .Movzx, .Sign => .Movsx, .Nothing => .Mov }
+    if to is .W32 | .W64 && extend != .Nothing {
+        if n.g.at(x) is .Load { addr, .. } {
+            let a = n.address(addr)
+            n.push(ins(if old == .II32 && extend == .Zeros { .Mov } else { o }, old, a, in_reg(dst)))
+            return any(new, dst)
+        }
+    }
+    // `integerExtend`
+    let r = n.some(x)
+    n.push(ins(o, old, in_reg(r), in_reg(dst)))
+    any(new, dst)
+}
+
+/// An operation with two arguments.
+fn Gen.binary(mut n: Gen, o: fhc.exact.cmm.MachOp, x: u32, y: u32, dst: u32) -> Value {
+    if comparison(o) is .Some(c) {
+        if c.float { return n.float_truth(c, x, y, dst) }
+        return n.int_truth(c.cond, x, y, dst)
+    }
+    match o {
+        .FAdd { w } => n.general(.Add, float_format(w), x, y, dst)
+        .FSub { w } => n.general(.Sub, float_format(w), x, y, dst)
+        .FMul { w } => n.general(.Mul, float_format(w), x, y, dst)
+        .FQuot { w } => n.general(.Fdiv, float_format(w), x, y, dst)
+        .Add { w } => {
+            if n.g.at(x) is .Reg { reg: .Global { reg: .PicBaseReg, .. } } {
+                if n.g.at(y) is .Lit { lit } {
+                    let from = n.beside(lit)
+                    n.push(ins(.Lea, .II64, from, in_reg(dst)))
+                    return any(.II64, dst)
+                }
+            }
+            if n.g.at(y) is .Lit { lit: .Int { value, .. } } {
+                let by = value.lo.to_i64()
+                if fits_32(by) && w != .W8 { return n.moved(w, x, by, dst) }
+            }
+            n.trivial(.Add, w, true, x, y, dst)
+        }
+        .Sub { w } => {
+            if n.g.at(y) is .Lit { lit: .Int { value, .. } } {
+                let by = value.neg().lo.to_i64()
+                if fits_32(by) && w != .W8 { return n.moved(w, x, by, dst) }
+            }
+            n.trivial(.Sub, w, false, x, y, dst)
+        }
+        .Mul { w: .W8 } => {
+            // `imulW8`
+            let a = n.safe(x)
+            n.into(y, RAX)
+            n.push(Ins { op: .Imul2, format: .II8, src: in_reg(a) })
+            Value { fixed: true, format: .II8, reg: RAX }
+        }
+        .Mul { w } => n.trivial(.Imul, w, true, x, y, dst)
+        .And { w } => n.trivial(.And, w, true, x, y, dst)
+        .Or { w } => n.trivial(.Or, w, true, x, y, dst)
+        .Xor { w } => n.trivial(.Xor, w, true, x, y, dst)
+        .SQuot { w } => n.divided(w, true, RAX, x, y)
+        .SRem { w } => n.divided(w, true, RDX, x, y)
+        .UQuot { w } => n.divided(w, false, RAX, x, y)
+        .URem { w } => n.divided(w, false, RDX, x, y)
+        .SMulMayOflo { w } => n.mul_may_overflow(w, x, y)
+        .Shl { w } => n.shifted(.Shl, w, x, y, dst)
+        .UShr { w } => n.shifted(.Shr, w, x, y, dst)
+        .SShr { w } => n.shifted(.Sar, w, x, y, dst)
+        _ => {
+            n.refuse("an operation the native code generator doesn't know")
+            any(.II64, dst)
+        }
+    }
+}
+
+/// `add_int`: `x + by`
+fn Gen.moved(mut n: Gen, w: fhc.exact.cmm.Width, x: u32, by: i64, dst: u32) -> Value {
+    let format = n.int_format(w)
+    let r = n.some(x)
+    n.push(ins(.Lea, format, at(r, by), in_reg(dst)))
+    any(format, dst)
+}
+
+/// `trivialCode`: one instruction, which changes its second operand. `reversible`: the arguments may change places.
+fn Gen.trivial(mut n: Gen, o: Op, w: fhc.exact.cmm.Width, reversible: bool, x: u32, y: u32, dst: u32) -> Value {
+    let format = n.int_format(w)
+    if reversible {
+        if n.g.at(x) is .Lit { lit } {
+            if is_short(lit) {
+                n.into(y, dst)
+                let a = n.immediate(lit)
+                n.push(ins(o, format, a, in_reg(dst)))
+                return any(format, dst)
+            }
+        }
+    }
+    n.general(o, format, x, y, dst)
+}
+
+/// `genTrivialCode`
+fn Gen.general(mut n: Gen, o: Op, format: Format, x: u32, y: u32, dst: u32) -> Value {
+    let b = n.safe_operand(y)
+    let tmp = n.slot()
+    // `y` is in the register that `x` goes to, or its address needs that.
+    let clash = b.uses(dst)
+    if clash { n.push(mov(format, b, in_reg(tmp))) }
+    n.into(x, dst)
+    n.fill(tmp, format)
+    n.push(ins(o, format, if clash { in_reg(tmp) } else { b }, in_reg(dst)))
+    any(format, dst)
+}
+
+/// `div_code`: the quotient comes out in rax, the remainder in rdx.
+fn Gen.divided(mut n: Gen, w: fhc.exact.cmm.Width, signed: bool, result: u32, x: u32, y: u32) -> Value {
+    if w == .W8 {
+        let widen: fhc.exact.cmm.MachOp = if signed { .SSConv { from: .W8, to: .W16 } } else { .UUConv { from: .W8, to: .W16 } }
+        let wide_x = n.g.op1(widen, x)
+        let wide_y = n.g.op1(widen, y)
+        return n.divided(.W16, signed, result, wide_x, wide_y)
+    }
+    let format = n.int_format(w)
+    let b = n.reg_or_mem(y)
+    n.into(x, RAX)
+    n.push(widening(signed, format))
+    n.push(Ins { op: if signed { .Idiv } else { .Div }, format, src: b })
+    Value { fixed: true, format, reg: result }
+}
+
+/// Fills rdx for a division of the number in rax.
+fn widening(signed: bool, format: Format) -> Ins {
+    if signed { Ins { op: .Cltd, format } } else { ins(.Xor, format, in_reg(RDX), in_reg(RDX)) }
+}
+
+/// `imulMayOflo`: not zero if the product doesn't fit.
+fn Gen.mul_may_overflow(mut n: Gen, w: fhc.exact.cmm.Width, x: u32, y: u32) -> Value {
+    let a = n.safe(x)
+    if w == .W8 {
+        let b = n.safe(y)
+        n.push(ins(.Movsx, .II8, in_reg(a), in_reg(a)))
+        n.push(ins(.Movsx, .II8, in_reg(b), in_reg(b)))
+        n.push(ins(.Imul, .II32, in_reg(b), in_reg(a)))
+        n.push(ins(.Movsx, .II8, in_reg(a), in_reg(RAX)))
+        n.push(ins(.Cmp, .II16, in_reg(a), in_reg(RAX)))
+        n.push(setcc(.Ne, RAX))
+        return Value { fixed: true, format: .II8, reg: RAX }
+    }
+    let format = n.int_format(w)
+    n.into(y, RAX)
+    n.push(Ins { op: .Imul2, format, src: in_reg(a) })
+    n.push(ins(.Sar, format, int(w.bits().to_i64() - 1), in_reg(RAX)))
+    n.push(ins(.Sub, format, in_reg(RDX), in_reg(RAX)))
+    Value { fixed: true, format, reg: RAX }
+}
+
+/// `shift_code`
+fn Gen.shifted(mut n: Gen, o: Op, w: fhc.exact.cmm.Width, x: u32, y: u32, dst: u32) -> Value {
+    let format = n.int_format(w)
+    if n.g.at(y) is .Lit { lit } {
+        if lit is .Int { value, .. } {
+            if fhc.exact.Int.of_u64(w.bits().to_u64()).le(value) {
+                return n.literal(.Int { value: fhc.exact.Int {}, width: w }, dst)
+            }
+        }
+        n.into(x, dst)
+        let by = n.immediate(lit)
+        n.push(ins(o, format, by, in_reg(dst)))
+        return any(format, dst)
+    }
+    let tmp = n.slot()
+    n.into(x, tmp)
+    n.fill(tmp, format)
+    n.into(y, RCX)
+    n.push(ins(o, format, in_reg(RCX), in_reg(tmp)))
+    Value { fixed: true, format, reg: tmp }
+}
+
+/// `genFMA3Code`
+fn Gen.ternary(mut n: Gen, o: fhc.exact.cmm.MachOp, x: u32, y: u32, z: u32, dst: u32) -> Value {
+    if o is .Fma { sign, w } {
+        let format = float_format(w)
+        let b = n.safe(y)
+        let c = n.safe_operand(z)
+        let tmp = n.slot()
+        let clash = b == dst || c.uses(dst)
+        let to = if clash { tmp } else { dst }
+        n.into(x, to)
+        n.fill(tmp, format)
+        let i = Ins { op: .Fma, format, more: b, src: c, dst: in_reg(to) }
+        i.dst.scale = sign.code()
+        n.push(i)
+        if clash { n.push(mov(format, in_reg(tmp), in_reg(dst))) }
+        return any(format, dst)
+    }
+    n.refuse("an operation the native code generator doesn't know")
+    any(.II64, dst)
+}
+
+fn fhc.exact.cmm.FmaSign.code(s: fhc.exact.cmm.FmaSign) -> u8 {
+    match s { .MAdd => 0, .MSub => 1, .NMAdd => 2, .NMSub => 3 }
+}
+
+// ---- Conditions ----
+
+/// A condition, for integers or for floating point numbers
+@derive(Copy)
+struct Compared { cond: Cond, float: bool, turned: bool = false }
+
+/// The condition of a comparison (`machOpToCond`). `turned`: with its arguments the other way round.
+fn comparison(o: fhc.exact.cmm.MachOp) -> Option<Compared> {
+    let c: Compared = match o {
+        .Eq { .. } => Compared { cond: .Eq, float: false }
+        .Ne { .. } => Compared { cond: .Ne, float: false }
+        .SGt { .. } => Compared { cond: .Gt, float: false }
+        .SGe { .. } => Compared { cond: .Ge, float: false }
+        .SLt { .. } => Compared { cond: .Lt, float: false }
+        .SLe { .. } => Compared { cond: .Le, float: false }
+        .UGt { .. } => Compared { cond: .GtU, float: false }
+        .UGe { .. } => Compared { cond: .GeU, float: false }
+        .ULt { .. } => Compared { cond: .LtU, float: false }
+        .ULe { .. } => Compared { cond: .LeU, float: false }
+        .FEq { .. } => Compared { cond: .Eq, float: true }
+        .FNe { .. } => Compared { cond: .Ne, float: true }
+        .FGt { .. } => Compared { cond: .Gt, float: true }
+        .FGe { .. } => Compared { cond: .Ge, float: true }
+        .FLt { .. } => Compared { cond: .Gt, float: true, turned: true }
+        .FLe { .. } => Compared { cond: .Ge, float: true, turned: true }
+        _ => return .None
+    }
+    .Some(c)
+}
+
+/// `condIntCode`: compares, and says what to ask for afterwards.
+fn Gen.compare(mut n: Gen, cond: Cond, x: u32, y: u32) -> Cond {
+    let (at_x, at_y) = (n.g.at(x), n.g.at(y))
+    if at_y is .Lit { lit } {
+        if at_x is .Load { addr, type_, .. } {
+            if is_short(lit) {
+                let a = n.address(addr)
+                let format = n.format(type_)
+                let b = n.immediate(lit)
+                n.push(ins(.Cmp, format, b, a))
+                return cond
+            }
+        }
+        if lit is .Int { value, width } {
+            if value.is_zero() {
+                let format = n.int_format(width)
+                if at_x is .MachOp { op: .And { .. }, args } {
+                    let (z, with) = (n.g.items(args)[0], n.g.items(args)[1])
+                    if n.g.at(with) is .Lit { lit: .Int { value: mask, width: w } } {
+                        if is_short(.Int { value: mask, width: w }) {
+                            let r = n.some(z)
+                            n.push(ins(.Test, format, integer(mask.lo.to_i64()), in_reg(r)))
+                            return cond
+                        }
+                    }
+                }
+                let r = n.some(x)
+                n.push(ins(.Test, format, in_reg(r), in_reg(r)))
+                return cond
+            }
+        }
+    }
+    let format = n.format(n.g.expr_type(n.labels, x))
+    if n.is_operand(y) {
+        let a = n.safe(x)
+        let b = n.operand(y)
+        n.push(ins(.Cmp, format, b, in_reg(a)))
+        return cond
+    }
+    if n.is_operand(x) {
+        if cond.flipped() is .Some(other) {
+            let b = n.safe(y)
+            let a = n.operand(x)
+            n.push(ins(.Cmp, format, a, in_reg(b)))
+            return other
+        }
+    }
+    let b = n.safe(y)
+    let a = n.reg_or_mem(x)
+    n.push(ins(.Cmp, format, in_reg(b), a))
+    cond
+}
+
+/// `condFltCode`
+fn Gen.compare_floats(mut n: Gen, c: Compared, x: u32, y: u32) -> Cond {
+    let (first, second) = if c.turned { (y, x) } else { (x, y) }
+    let a = n.safe(first)
+    let b = n.operand(second)
+    let format = float_format(n.g.expr_width(n.labels, first))
+    n.push(ins(.Cmp, format, b, in_reg(a)))
+    c.cond.unsigned()
+}
+
+/// `condIntReg`
+fn Gen.int_truth(mut n: Gen, cond: Cond, x: u32, y: u32, dst: u32) -> Value {
+    let c = n.compare(cond, x, y)
+    let tmp = n.temp(.II8)
+    n.push(setcc(c, tmp))
+    n.push(ins(.Movzx, .II8, in_reg(tmp), in_reg(dst)))
+    any(.II32, dst)
+}
+
+/// `condFltReg`: a comparison with something that is not a number sets the parity flag.
+fn Gen.float_truth(mut n: Gen, compared: Compared, x: u32, y: u32, dst: u32) -> Value {
+    let c = n.compare_floats(compared, x, y)
+    let tmp1 = n.temp(.II64)
+    let tmp2 = n.temp(.II64)
+    n.push(setcc(c, tmp1))
+    let last = tmp1
+    if c is .Eq | .Ne {
+        n.push(setcc(if c == .Ne { .Parity } else { .NoParity }, tmp2))
+        n.push(ins(if c == .Ne { .Or } else { .And }, .II8, in_reg(tmp1), in_reg(tmp2)))
+        last = tmp2
+    }
+    n.push(ins(.Movzx, .II8, in_reg(last), in_reg(dst)))
+    any(.II32, dst)
+}
+
+// ---- Statements ----
+
+/// `cmmTopCodeGen` for a procedure: fills `ins`, `blocks`, `order` and `vregs`, and the graph of the blocks.
+fn Gen.select(mut n: Gen, infos: fhc.exact.List, graph: fhc.exact.cmm.Graph) {
+    n.ins.clear()
+    n.blocks.clear()
+    n.order.clear()
+    n.block_of.clear()
+    n.vregs.clear()
+    n.locals.clear()
+    n.constants.clear()
+    n.tables.clear()
+    n.table_targets.clear()
+    n.cfg.clear()
+    n.delta = 0
+    let first = graph.blocks.from.to_u64()
+    let count = graph.blocks.len.to_u64()
+    if count == 0 { return }
+    // The entry comes first, the others follow by unique.
+    n.new_block(graph.entry)
+    for i in 0..count {
+        let id = n.g.blocks[first + i].id
+        if id != graph.entry { n.new_block(id) }
+    }
+    for i in 0..infos.len {
+        let at = (infos.from + i).to_u64()
+        let b = n.block_of.get(n.g.raw_infos[at].block)
+        if b != fhc.exact.ncg.NO_REG { n.blocks[b.to_u64()].info = at.to_u32() + 1 }
+    }
+    // GHC makes a block's code when it needs it, which is in the order of the list.
+    for i in 0..count { if n.g.blocks[first + i].id == graph.entry { n.block(n.g.blocks[first + i]) } }
+    for i in 0..count {
+        let b = n.g.blocks[first + i]
+        if b.id != graph.entry { n.block(b) }
+    }
+}
+
+/// A number for a block that has no code yet.
+fn Gen.new_block(mut n: Gen, unique: u64) -> u32 {
+    let number = n.blocks.len().to_u32()
+    n.blocks.push(Block { unique })
+    n.block_of.set(unique, number)
+    number
+}
+
+/// `basicBlockCodeGen`
+fn Gen.block(mut n: Gen, b: fhc.exact.cmm.Block) {
+    n.open(n.block_of.get(b.id))
+    for i in 0..b.middle.len.to_u64() { n.statement(n.g.nodes[b.middle.from.to_u64() + i]) }
+    n.last(b.last)
+    n.close()
+}
+
+/// `NEWBLOCK`: what follows belongs to another block.
+fn Gen.open(mut n: Gen, number: u32) {
+    n.here = number
+    n.order.push(number)
+    n.blocks[number.to_u64()].from = n.ins.len().to_u32()
+}
+
+fn Gen.close(mut n: Gen) {
+    let at = n.here.to_u64()
+    n.blocks[at].len = n.ins.len().to_u32() - n.blocks[at].from
+}
+
+/// `cmmStmtConFold`, then `stmtToInstrs`, for a statement in the middle of a block.
+fn Gen.statement(mut n: Gen, s: fhc.exact.cmm.Node) {
+    match s {
+        .Comment { .. } | .Tick | .Unwind => {}
+        .Assign { reg, value } => {
+            if reg is .Global { reg: r, .. } && in_table(r) {
+                let addr = n.table_address(r)
+                n.store(addr, value)
+                return
+            }
+            let from = n.prepared(value, .Data)
+            if n.g.at(from) is .Reg { reg: r } && r.same(reg) { return }
+            n.assign(reg, from)
+        }
+        .Store { addr, value, .. } => n.store(addr, value)
+        .UnsafeCall { target, results, args } => n.call(target, results, args)
+    }
+}
+
+/// `assignReg_IntCode`, `assignReg_FltCode`
+fn Gen.assign(mut n: Gen, reg: fhc.exact.cmm.Reg, value: u32) {
+    let dst = n.register(reg)
+    let type_ = reg.type_of()
+    if !type_.is_float() {
+        if n.g.at(value) is .Load { addr, .. } {
+            let format = n.format(type_)
+            let from = n.address(addr)
+            n.push(mov(format, from, in_reg(dst)))
+            return
+        }
+    }
+    n.into(value, dst)
+}
+
+fn Gen.store(mut n: Gen, addr: u32, value: u32) {
+    let to = n.prepared(addr, .Data)
+    let from = n.prepared(value, .Data)
+    let type_ = n.g.expr_type(n.labels, from)
+    let format = n.format(type_)
+    if type_.is_float() {
+        // `assignMem_FltCode`
+        let r = n.safe(from)
+        let place = n.address(to)
+        n.push(mov(format, in_reg(r), place))
+        return
+    }
+    n.store_int(format, to, from)
+}
+
+/// `assignMem_IntCode`
+fn Gen.store_int(mut n: Gen, format: Format, to: u32, value: u32) {
+    if n.g.at(value) is .MachOp { op: o, args } {
+        if o is .Add { .. } | .Sub { .. } {
+            let (x, y) = (n.g.items(args)[0], n.g.items(args)[1])
+            if n.g.at(x) is .Load { addr, .. } {
+                if n.g.at(y) is .Lit { lit: .Int { value: by, .. } } {
+                    let by = by.lo.to_i64()
+                    if (format != .II64 || fits_32(by)) && n.g.same_expr(to, addr) {
+                        let place = n.address(to)
+                        n.push(ins(if o is .Add { .. } { .Add } else { .Sub }, format, int(by), place))
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let mark = n.ins.len()
+    let place = n.address(to)
+    let middle = n.ins.len()
+    let from = NOTHING
+    if n.g.at(value) is .Lit { lit } { if is_short(lit) { from = n.immediate(lit) } }
+    if from.kind == .None { from = in_reg(n.safe(value)) }
+    // The code of the value comes first, although GHC makes it last.
+    if middle > mark && n.ins.len() > middle { n.exchange(mark, middle) }
+    n.push(mov(format, from, place))
+}
+
+/// Puts the instructions from `mark` to `middle` behind the ones that follow them.
+fn Gen.exchange(mut n: Gen, mark: u64, middle: u64) {
+    n.spare.clear()
+    for i in mark..middle { n.spare.push(n.ins[i]) }
+    let count = n.ins.len() - middle
+    for i in 0..count { n.ins[mark + i] = n.ins[middle + i] }
+    for i in 0..n.spare.len() { n.ins[mark + count + i] = n.spare[i] }
+}
+
+/// How a block ends.
+fn Gen.last(mut n: Gen, s: fhc.exact.cmm.Last) {
+    match s {
+        .Branch { to } => n.branch(to)
+        .CondBranch { cond, yes, no, likely } => {
+            let e = n.prepared(cond, .Data)
+            if n.g.at(e) is .Lit { lit: .Int { value, .. } } {
+                n.branch(if value.is_zero() { no } else { yes })
+                return
+            }
+            n.conditional(e, yes, no, likely)
+        }
+        .Switch { on, targets } => n.switch(on, targets)
+        .Call { target, cont, regs, .. } => {
+            if cont != 0 {
+                let to = n.target(cont)
+                n.edge(n.here, to, CALL_WEIGHT, .Other)
+            }
+            let passed = 0u32
+            for i in 0..regs.len.to_u64() {
+                if real_reg(n.g.globals[regs.from.to_u64() + i]) is .Some(r) { passed = passed | bit(r) }
+            }
+            let e = n.prepared(target, .Jump)
+            // `genJump`
+            let to = match n.g.at(e) {
+                .Load { addr, .. } => n.address(addr)
+                .Lit { lit } => n.immediate(lit)
+                _ => in_reg(n.some(e))
+            }
+            n.push(Ins { op: .Jmp, more: passed, src: to })
+        }
+        .ForeignCall { .. } => n.refuse("a safe foreign call that hasn't been taken apart")
+    }
+}
+
+/// The number of a block of the procedure.
+fn Gen.target(mut n: Gen, unique: u64) -> u32 {
+    let block = n.block_of.get(unique)
+    if block == fhc.exact.ncg.NO_REG {
+        n.refuse("a jump to a block that isn't in the procedure")
+        return 0
+    }
+    block
+}
+
+fn Gen.branch(mut n: Gen, to: u64) {
+    let block = n.target(to)
+    n.edge(n.here, block, BRANCH_WEIGHT, .Branch)
+    n.push(jcc(.Always, block))
+}
+
+/// `genCondBranch`
+fn Gen.conditional(mut n: Gen, e: u32, yes: u64, no: u64, likely: fhc.exact.cmm.Likely) {
+    if n.g.at(e) is .MachOp { op: o, args } {
+        if comparison(o) is .Some(c) {
+            let (x, y) = (n.g.items(args)[0], n.g.items(args)[1])
+            let (to_yes, to_no) = (n.target(yes), n.target(no))
+            n.condition_edges(n.here, to_yes, to_no, likely, if c.float { .Floats } else { .Integers })
+            if !c.float {
+                let cond = n.compare(c.cond, x, y)
+                n.push(jcc(cond, to_yes))
+                n.push(jcc(.Always, to_no))
+                return
+            }
+            let cond = n.compare_floats(c, x, y)
+            if cond is .Eq { n.push(jcc(.Parity, to_no)) }
+            n.push(jcc(cond, to_yes))
+            if cond is .Ne { n.push(jcc(.Parity, to_yes)) }
+            n.push(jcc(.Always, to_no))
+            // `adjustEdgeWeight`
+            let at = n.cfg.find(n.here, to_no).to_u64()
+            n.cfg.edges[at].weight = n.cfg.edges[at].weight + 3
+            return
+        }
+    }
+    n.refuse("a condition that isn't a comparison")
+}
+
+/// `genSwitch`: a jump through a table.
+fn Gen.switch(mut n: Gen, on: u32, targets: fhc.exact.cmm.SwitchTargets) {
+    let e = n.prepared(on, .Data)
+    // `switchTargetsToTable`
+    let start = if targets.lo.is_negative() || fhc.exact.Int.of_i64(1).lt(targets.lo) { targets.lo } else { fhc.exact.Int {} }
+    let size = targets.hi.sub(start)
+    if size.is_negative() || !size.fits_i64() || size.lo > 0xFF_FFFF {
+        n.refuse("a jump table of this size")
+        return
+    }
+    let from = n.table_targets.len().to_u32()
+    let next = 0u64
+    let default = if targets.default == 0 { NO_BLOCK } else { n.target(targets.default) }
+    for i in 0..size.lo + 1 {
+        let value = start.add(fhc.exact.Int.of_u64(i))
+        while next < targets.cases.len.to_u64() && n.g.cases[targets.cases.from.to_u64() + next].value.lt(value) { next += 1 }
+        let to = default
+        if next < targets.cases.len.to_u64() {
+            let c = n.g.cases[targets.cases.from.to_u64() + next]
+            if c.value == value { to = n.target(c.to) }
+        }
+        n.table_targets.push(to)
+    }
+    let weight = if targets.cases.len.to_u64() + (if targets.default == 0 { 0u64 } else { 1 }) > 10 { -1i64 } else { SWITCH_WEIGHT }
+    if targets.default != 0 { n.edge(n.here, default, weight, .Other) }
+    for i in 0..targets.cases.len.to_u64() {
+        let to = n.target(n.g.cases[targets.cases.from.to_u64() + i].to)
+        n.edge(n.here, to, weight, .Other)
+    }
+
+    let moved = n.g.cmm_offset(n.labels, e, start.neg().lo.to_i64())
+    let width = n.g.expr_width(n.labels, e)
+    let index = n.g.op1(.UUConv { from: width, to: .W64 }, moved)
+    let i = if n.config.pic { n.safe(index) } else { n.some(index) }
+    let unique = n.uniques.take(mut n.supply)
+    let label = n.labels.of(.LocalBlock { unique })
+    let table = 0u32
+    if n.config.pic {
+        let reference = n.reference(label, .Data)
+        table = n.some(reference)
+        n.push(ins(.Add, .II64, Operand { kind: .Mem, scale: 8, reg: table, index: i }, in_reg(table)))
+    } else {
+        let start_of_table = n.temp(.II64)
+        table = n.temp(.II64)
+        n.push(ins(.Lea, .II64, n.beside(.Label { label }), in_reg(start_of_table)))
+        n.push(mov(.II64, Operand { kind: .Mem, scale: 8, reg: start_of_table, index: i }, in_reg(table)))
+    }
+    n.push(Ins { op: .JmpTable, more: n.tables.len().to_u32(), src: in_reg(table) })
+    n.tables.push(JumpTable { label, from, len: n.table_targets.len().to_u32() - from })
+}

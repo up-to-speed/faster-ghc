@@ -21,8 +21,8 @@ all packages. When packages change later, fhc reads only the new ones, which tak
 
 ## Build fhc
 
-You need a Mac with Apple silicon, Apple's Command Line Tools, and GHC 9.8.4 with its libraries, from Nix, ghcup or anywhere else. With another GHC, that one compiles
-([below](#which-compiler-compiles-your-project)).
+You need GHC 9.8.4 with its libraries, from Nix, ghcup or anywhere else, and a Mac with Apple silicon and Apple's Command Line Tools, or [Linux](platforms.md) with a C compiler. With another GHC, that
+one compiles ([below](#which-compiler-compiles-your-project)).
 
 ```sh
 git clone -b fhc https://github.com/up-to-speed/faster-ghc ~/faster-ghc

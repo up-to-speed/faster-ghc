@@ -15,7 +15,8 @@
 GHC itself comes out of it [the same to the last byte](docs/ghc.md). GHC still
 compiles single modules that do something rare, and words a few rare errors. A second compiler is three times as fast but prints no warnings; `FHC_COMPILER=own` chooses it.
 
-**It needs a Mac with Apple silicon and GHC 9.8.4**, whose libraries and runtime system it uses. In projects with another GHC, fhc still does cabal's work and the linking, and that GHC compiles.
+**It needs GHC 9.8.4**, whose libraries and runtime system it uses, on a Mac with Apple silicon or [on Linux](docs/platforms.md). In projects with another GHC, fhc still does cabal's work, and that
+GHC compiles.
 
 **To use it**, build it and put `bin` on PATH: [docs/using.md](docs/using.md) says how, and what changes for you.
 

@@ -1,7 +1,7 @@
 # The native code generator
 
 `fhc.exact.ncg` turns raw Cmm into calls of [the assembler](asm.md). The object files are the ones GHC 9.8.4 writes for
-arm64 macOS, byte for byte, for static and for shared libraries. It is a port of `GHC.CmmToAsm`: GHC's output depends on
+macOS and Linux on arm64, byte for byte, for static and for shared libraries. [Intel's processors](#intels-processors) have a generator of their own. It is a port of `GHC.CmmToAsm`: GHC's output depends on
 the order in which it numbers registers and goes through sets of them, so the port does the same work in the same order.
 
 ## Using it
@@ -33,6 +33,23 @@ such instructions; clang refuses them then.
 
 Constant folding is shared with the Cmm passes: `fhc.exact.cmm.Group.fold` in `src/exact/cmm/opt.blood` (`GHC.Cmm.Opt`). With `-O` those have done it already, and
 `Config.constant_folding` is off.
+
+## Intel's processors
+
+`src/exact/ncg/x64` does the same for x86-64, on macOS and Linux. It is a port of `CmmToAsm/X86` in the same steps, so its files have the same names as those above, and these differ:
+
+| File | Does | GHC |
+|---|---|---|
+| `ins.blood` | the instructions, which registers each reads and writes, and how a virtual register becomes a real one | `X86/Instr.hs` |
+| `calls.blood` | calls of C functions and what GHC does with such a call itself (`popcnt`, `memcpy`, atomic operations) | `X86/CodeGen.hs` |
+| `cfg.blood`, `layout.blood` | which jumps lead where, and the final order of the blocks | `CFG.hs`, `BlockLayout.hs` |
+| `emit.blood`, `encode.blood` | the assembler's calls and the bytes of each instruction, chosen as clang and GNU's assembler choose them | `X86/Ppr.hs` |
+| `print.blood` | the text that GHC would write, for the tests | `X86/Ppr.hs` |
+
+**It works at `-O0`. GHC compiles modules with `-O` for these processors.** There, and only there, GHC then orders the blocks by how likely it thinks each jump is, which isn't ported. Modules that may
+use newer instructions (`-msse4.2`, `-mavx`, `-mbmi2` and the like) go to GHC, too.
+
+`tests/ncg/x64.py` compares the text with GHC's, and `tests/ncg/x64_objects.py` the object files with those of clang or GNU's assembler, for GHC's dumps of real modules and for random Cmm.
 
 ## Uniques
 

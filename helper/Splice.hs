@@ -379,6 +379,14 @@ ownDirectory :: FilePath -> IO Bool
 ownDirectory dir = (== 0) <$> withFilePath dir c_pthread_chdir_np
 
 foreign import ccall unsafe "pthread_chdir_np" c_pthread_chdir_np :: CString -> IO CInt
+#elif defined(linux_HOST_OS)
+ownDirectory dir = do
+  -- `CLONE_FS`: from here on this thread shares its directory with no other. Some containers forbid that.
+  r <- c_unshare 0x200
+  if r /= 0 then pure False else (== 0) <$> withFilePath dir c_chdir
+
+foreign import ccall unsafe "unshare" c_unshare :: CInt -> IO CInt
+foreign import ccall unsafe "chdir" c_chdir :: CString -> IO CInt
 #else
 ownDirectory _ = pure False
 #endif
@@ -609,27 +617,46 @@ owners t symbols = Map.fromList [(path code, code) | name' <- symbols, code <- o
     -- Both the names of modules and those in them can hold an underscore, so try them all.
     owner name' = [code | i <- B.elemIndices 95 name', Just code <- [Map.lookup (BU.unsafeTake (i + 1) name') t]]
 
--- | The symbols that an object file refers to and doesn't define, without their leading
--- underscore.
+-- | The symbols that an object file refers to and doesn't define, on macOS without their leading underscore.
 undefinedSymbols :: FilePath -> IO [B.ByteString]
 undefinedSymbols file = do
   b <- B.readFile file
-  let word32At i = foldr (\k n -> n `unsafeShiftL` 8 .|. fromIntegral (B.index b (i + k))) 0 [0 .. 3] :: Word32
-      at i = fromIntegral (word32At i) :: Int
+  let number bytes i = foldr (\k n -> n `unsafeShiftL` 8 .|. fromIntegral (B.index b (i + k))) 0 [0 .. bytes - 1] :: Int
+      at = number 4
+      nameAt = B.takeWhile (/= 0) . (`B.drop` b)
+      -- Mach-O, macOS's format
       commands i n
         | n == 0 = []
         | at i == 2 = [(at (i + 8), at (i + 12), at (i + 16))]
         | otherwise = commands (i + at (i + 4)) (n - 1 :: Int)
-  if B.length b < 32 || word32At 0 /= 0xFEEDFACF
-    then throwIO (ErrorCall (file ++ " is not an object file"))
-    else pure
-      [ B.takeWhile (/= 0) (B.drop (strings + at entry + 1) b)
-      | (symbols, count, strings) <- commands 32 (at 16)
-      , i <- [0 .. count - 1]
-      , let entry = symbols + 16 * i
-      -- An external symbol that no section holds.
-      , BU.unsafeIndex b (entry + 4) .&. 0x0F == 1
-      ]
+      inMachO =
+        [ nameAt (strings + at entry + 1)
+        | (symbols, count, strings) <- commands 32 (at 16)
+        , i <- [0 .. count - 1]
+        , let entry = symbols + 16 * i
+        -- An external symbol that no section holds.
+        , BU.unsafeIndex b (entry + 4) .&. 0x0F == 1
+        ]
+      -- ELF, the format of Linux and others
+      sections = number 8 40
+      header k = sections + 64 * k
+      placeOf k = number 8 (header k + 24)
+      -- With many sections the first one has their number.
+      howMany = if number 2 60 /= 0 then number 2 60 else number 8 (sections + 32)
+      inElf =
+        [ nameAt (placeOf (at (header k + 40)) + at entry)
+        | k <- [0 .. howMany - 1]
+        , at (header k + 4) == 2
+        -- Those that no other file sees come first.
+        , i <- [at (header k + 44) .. number 8 (header k + 32) `div` 24 - 1]
+        , let entry = placeOf k + 24 * i
+        , number 2 (entry + 6) == 0
+        ]
+  if B.length b < 64 then notOne else case at 0 of
+    0xFEEDFACF -> pure inMachO
+    0x464C457F -> pure inElf
+    _ -> notOne
+  where notOne = throwIO (ErrorCall (file ++ " is not an object file"))
 
 -- | The value a symbol stands for.
 symbolValue :: Conn -> Table -> String -> IO a

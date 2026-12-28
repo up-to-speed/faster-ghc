@@ -1,0 +1,250 @@
+/// The ways from one block of a procedure to another, each with a weight: the heavier, the more GHC wants the
+/// second block right behind the first.
+///
+/// Ported from GHC.CmmToAsm.CFG. With `-O` GHC also guesses how often each way is taken (`staticPredCfg`), which isn't here.
+namespace fhc.exact.ncg.x64
+
+/// What makes the code go this way (`TransitionSource`), as far as somebody asks for it
+@derive(Copy, Eq)
+enum Cause {
+    Branch
+    /// A comparison of integers, and one of floating point numbers
+    Integers
+    Floats
+    /// `CmmSwitch`, `CmmCall`
+    Other
+    /// `AsmCodeGen`
+    Code
+}
+
+@derive(Copy)
+struct Edge { to: u32, next: u32, weight: i64, cause: Cause }
+
+struct Cfg {
+    /// The first edge of each block, as a place in `edges`, or `NO_EDGE`. The edges of a block are linked in the order of
+    /// their targets' uniques.
+    first: Vec<u32>
+    edges: Vec<Edge>
+    /// The blocks that the allocator has put between two others: from, between, to.
+    between: Vec<(u32, u32, u32)>
+    // For the search
+    start: Vec<u32>
+    end: Vec<u32>
+    stack: Vec<(u32, u32)>
+}
+
+const NO_EDGE: u32 = 0xFFFF_FFFF
+
+// `defaultWeights`
+const BRANCH_WEIGHT: i64 = 1000
+const CONDITION_WEIGHT: i64 = 800
+const LIKELY_WEIGHT: i64 = 900
+const UNLIKELY_WEIGHT: i64 = 300
+const SWITCH_WEIGHT: i64 = 1
+const CALL_WEIGHT: i64 = -10
+const INFO_TABLE_PENALTY: i64 = 300
+const BACK_EDGE_BONUS: i64 = 400
+
+fn Cfg.new() -> Cfg { Cfg { first: [], edges: [], between: [], start: [], end: [], stack: [] } }
+
+fn Cfg.clear(mut c: Cfg) {
+    c.first.clear()
+    c.edges.clear()
+    c.between.clear()
+}
+
+/// `addEdge`: a new way, or another weight and cause for one that is there.
+fn Gen.edge(mut n: Gen, from: u32, to: u32, weight: i64, cause: Cause) {
+    while n.cfg.first.len() < n.blocks.len() { n.cfg.first.push(NO_EDGE) }
+    let unique = n.blocks[to.to_u64()].unique
+    let before = NO_EDGE
+    let at = n.cfg.first[from.to_u64()]
+    while at != NO_EDGE {
+        let e = n.cfg.edges[at.to_u64()]
+        if e.to == to {
+            n.cfg.edges[at.to_u64()] = Edge { weight, cause, ..e }
+            return
+        }
+        if n.blocks[e.to.to_u64()].unique > unique { break }
+        before = at
+        at = e.next
+    }
+    let new = n.cfg.edges.len().to_u32()
+    n.cfg.edges.push(Edge { to, next: at, weight, cause })
+    if before == NO_EDGE { n.cfg.first[from.to_u64()] = new } else { n.cfg.edges[before.to_u64()].next = new }
+}
+
+/// `delEdge`
+fn Cfg.remove(mut c: Cfg, from: u32, to: u32) {
+    let before = NO_EDGE
+    let at = c.first[from.to_u64()]
+    while at != NO_EDGE {
+        let e = c.edges[at.to_u64()]
+        if e.to == to {
+            if before == NO_EDGE { c.first[from.to_u64()] = e.next } else { c.edges[before.to_u64()].next = e.next }
+            return
+        }
+        before = at
+        at = e.next
+    }
+}
+
+/// `getEdgeInfo`: the place of the edge in `edges`, or `NO_EDGE`.
+fn Cfg.find(c: Cfg, from: u32, to: u32) -> u32 {
+    let at = c.first[from.to_u64()]
+    while at != NO_EDGE && c.edges[at.to_u64()].to != to { at = c.edges[at.to_u64()].next }
+    at
+}
+
+/// The two ways of a condition.
+fn Gen.condition_edges(mut n: Gen, from: u32, yes: u32, no: u32, likely: fhc.exact.cmm.Likely, cause: Cause) {
+    let (weight_yes, weight_no) = match likely {
+        .Unknown => (CONDITION_WEIGHT, CONDITION_WEIGHT)
+        .Yes => (LIKELY_WEIGHT, UNLIKELY_WEIGHT)
+        .No => (UNLIKELY_WEIGHT, LIKELY_WEIGHT)
+    }
+    n.edge(from, no, weight_no, cause)
+    n.edge(from, yes, weight_yes, cause)
+}
+
+/// `addImmediateSuccessor`: `node` now ends with a jump to `follower`, which goes on wherever `node` went before.
+fn Gen.immediate_successor(mut n: Gen, node: u32, follower: u32) {
+    let old = n.cfg.first[node.to_u64()]
+    n.cfg.first[node.to_u64()] = NO_EDGE
+    n.edge(node, follower, BRANCH_WEIGHT, .Code)
+    while old != NO_EDGE {
+        let e = n.cfg.edges[old.to_u64()]
+        if e.to == follower { n.cfg.remove(node, follower) }
+        n.edge(follower, e.to, e.weight, e.cause)
+        old = e.next
+    }
+}
+
+/// `addNodesBetween`, for the blocks in `cfg.between`
+fn Gen.nodes_between(mut n: Gen) {
+    let found: Vec<Edge> = []
+    for (from, _, to) in n.cfg.between {
+        let at = n.cfg.find(from, to)
+        if at == NO_EDGE {
+            n.refuse("a way that isn't in the graph of the blocks")
+            return
+        }
+        found.push(n.cfg.edges[at.to_u64()])
+    }
+    for i in 0..found.len() {
+        let (from, between, to) = n.cfg.between[i]
+        n.cfg.remove(from, to)
+        n.edge(between, to, BRANCH_WEIGHT, .Code)
+        n.edge(from, between, found[i].weight, found[i].cause)
+    }
+}
+
+/// Marks the blocks that can be reached from the start (`revPostorder`), and forgets the ways from the others.
+fn Gen.find_reached(mut n: Gen) {
+    while n.cfg.first.len() < n.blocks.len() { n.cfg.first.push(NO_EDGE) }
+    let todo: Vec<u32> = [0]
+    n.blocks[0].reached = true
+    loop {
+        let b = todo.pop() catch { _ => break }
+        let at = n.cfg.first[b.to_u64()]
+        while at != NO_EDGE {
+            let e = n.cfg.edges[at.to_u64()]
+            if !n.blocks[e.to.to_u64()].reached {
+                n.blocks[e.to.to_u64()].reached = true
+                todo.push(e.to)
+            }
+            at = e.next
+        }
+    }
+    for b in 0..n.blocks.len() { if !n.blocks[b].reached { n.cfg.first[b] = NO_EDGE } }
+}
+
+/// `optimizeCFG`
+fn Gen.weigh(mut n: Gen) {
+    while n.cfg.first.len() < n.blocks.len() { n.cfg.first.push(NO_EDGE) }
+    n.increase_back_edges()
+    // `penalizeInfoTables`: the code of a block with an info table can't be put behind other code.
+    let ways: Vec<u32> = Vec.filled(n.blocks.len(), 0)
+    for b in 0..n.blocks.len() {
+        let at = n.cfg.first[b]
+        while at != NO_EDGE {
+            let e = n.cfg.edges[at.to_u64()]
+            if n.blocks[e.to.to_u64()].info != 0 {
+                n.cfg.edges[at.to_u64()].weight = e.weight - INFO_TABLE_PENALTY
+            } else if e.cause != .Other {
+                ways[e.to.to_u64()] = ways[e.to.to_u64()] + 1
+            }
+            at = e.next
+        }
+    }
+    // `favourFewerPreds`: of two equal ways, the one to the block that fewer others lead to
+    for b in 0..n.blocks.len() {
+        let one = n.cfg.first[b]
+        if one == NO_EDGE { continue }
+        let two = n.cfg.edges[one.to_u64()].next
+        if two == NO_EDGE || n.cfg.edges[two.to_u64()].next != NO_EDGE { continue }
+        let (first, second) = (n.cfg.edges[one.to_u64()], n.cfg.edges[two.to_u64()])
+        if first.weight != second.weight { continue }
+        let (to_first, to_second) = (ways[first.to.to_u64()], ways[second.to.to_u64()])
+        if to_first == to_second { continue }
+        let more = if to_first < to_second { 1i64 } else { -1 }
+        n.cfg.edges[one.to_u64()].weight = first.weight + more
+        n.cfg.edges[two.to_u64()].weight = second.weight - more
+    }
+}
+
+/// `increaseBackEdgeWeight`, with `classifyEdges`: finds the jumps back to a block that led there.
+fn Gen.increase_back_edges(mut n: Gen) {
+    let count = n.blocks.len()
+    n.cfg.start.clear()
+    n.cfg.end.clear()
+    for _i in 0..count {
+        n.cfg.start.push(0)
+        n.cfg.end.push(0)
+    }
+    let time = 1u32
+    n.cfg.start[0] = time
+    n.cfg.stack.clear()
+    n.cfg.stack.push((0, n.cfg.first[0]))
+    while n.cfg.stack.len() > 0 {
+        let top = n.cfg.stack.len() - 1
+        let (b, at) = n.cfg.stack[top]
+        if at == NO_EDGE {
+            time += 1
+            n.cfg.end[b.to_u64()] = time
+            n.cfg.stack.truncate(top)
+            continue
+        }
+        let e = n.cfg.edges[at.to_u64()]
+        n.cfg.stack[top] = (b, e.next)
+        if n.cfg.start[e.to.to_u64()] != 0 { continue }
+        time += 1
+        n.cfg.start[e.to.to_u64()] = time
+        n.cfg.stack.push((e.to, n.cfg.first[e.to.to_u64()]))
+    }
+    for b in 0..count {
+        if n.cfg.start[b] == 0 { continue }
+        let at = n.cfg.first[b]
+        while at != NO_EDGE {
+            let e = n.cfg.edges[at.to_u64()]
+            let to = e.to.to_u64()
+            if n.cfg.start[b] > n.cfg.start[to] && n.cfg.end[b] < n.cfg.end[to] {
+                n.cfg.edges[at.to_u64()].weight = if e.weight <= 0 { 0 } else { e.weight + BACK_EDGE_BONUS }
+            }
+            at = e.next
+        }
+    }
+}
+
+/// The block that should come right behind `b` (`mkNode` of GHC.CmmToAsm.BlockLayout), or `NO_BLOCK`.
+fn Cfg.follower(c: Cfg, b: u32) -> u32 {
+    let count = 0u32
+    let best = NO_EDGE
+    let at = c.first[b.to_u64()]
+    while at != NO_EDGE {
+        count += 1
+        if best == NO_EDGE || c.edges[at.to_u64()].weight > c.edges[best.to_u64()].weight { best = at }
+        at = c.edges[at.to_u64()].next
+    }
+    if count == 0 || count > 2 || c.edges[best.to_u64()].weight <= 0 { NO_BLOCK } else { c.edges[best.to_u64()].to }
+}

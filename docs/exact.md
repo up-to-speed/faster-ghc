@@ -1,6 +1,6 @@
 # The exact compiler
 
-`src/exact` compiles a module to the same bytes as GHC 9.8.4 does on arm64 macOS: the same `.o`, the same `.hi`, with `-O0`, `-O` and `-O2`.
+`src/exact` compiles a module to the same bytes as GHC 9.8.4: the same `.o`, the same `.hi`. On arm64, for macOS and Linux, it does so with `-O0`, `-O` and `-O2`, on x86-64 with `-O0`.
 It is a port of GHC's own pipeline, one stage at a time. Every stage takes and returns plain data, and for every boundary
 there is a program that asks GHC for the real data, so each stage is written and tested on its own.
 
@@ -19,7 +19,7 @@ there is a program that asks GHC for the real data, so each stage is written and
 | STG to Cmm | `stgcmm` | `StgToCmm` | STG → Cmm |
 | Cmm passes | `cmm` | `Cmm/{Pipeline,LayoutStack,ProcPoint,Info,Info/Build,...}` | Cmm → raw Cmm |
 | Native code | `ncg` | `CmmToAsm`, `Cmm/Opt` | raw Cmm → instructions |
-| Assembler | `asm` | clang's assembler | instructions → `.o` |
+| Assembler | `asm` | clang's assembler; for Linux GNU's | instructions → `.o` |
 | Interfaces, writing | `hi` | `Iface/{Make,Recomp}` | tidied module → `.hi` |
 
 `src/exact/backend` runs the stages from Core to STG to the assembler as one function. **`src/exact/compile` runs all of them**: `start_module` reads the options and
@@ -77,8 +77,8 @@ occurrence analysis, tidying, CorePrep. It never writes unfoldings into interfac
 ## How to port
 
 - One GHC module becomes one file (or a few) with a first line `/// Ported from GHC.X.Y.` and the same function names in snake_case.
-  A reader should be able to hold both side by side. Leave out what `-O0` on arm64 macOS can never reach (profiling, ticky, other
-  platforms, `-g`, debug assertions) and say so in one line where it is cut.
+  A reader should be able to hold both side by side. Leave out what macOS and Linux on arm64 and x86-64 can never reach (profiling, ticky, other
+  platforms, `-g`, debug assertions) and say so in one line where it is cut. What differs between them asks `fhc.target.Target`.
 - Laziness, knots and closures become explicit state: a `mut` struct for the monad, ids instead of recursive values, enums instead of
   stored functions. Data structures may be faster ones, if the order of iteration is preserved.
 - Shared types are in `src/exact/base.blood`, `src/exact/cmm/cmm.blood`, `src/exact/stg/stg.blood`, `src/exact/core/*.blood`, `src/exact/hs/tree.blood`. Whoever needs a change to one

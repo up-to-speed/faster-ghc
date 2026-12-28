@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""random_cmm.py SEED PROCEDURES: prints a Cmm file with procedures of random code.
+"""random_cmm.py SEED PROCEDURES [x64]: prints a Cmm file with procedures of random code.
 
 Uses every operation that GHC 9.8.4 can compile for arm64, at every width, on local registers, memory and constants,
 with enough live variables to run out of machine registers. Every 25th seed adds a procedure that needs more stack
-slots than GHC has room for without moving the stack pointer."""
+slots than GHC has room for without moving the stack pointer. With `x64` it leaves out the operations for which GHC
+writes instructions that x86-64 doesn't have."""
 import random, sys
 
 INT = [8, 16, 32, 64]
@@ -77,7 +78,7 @@ class Proc:
         if k < .78: return '%%fneg(%s)' % self.float(w, depth - 1)
         if k < .84: return '%%%s(%s)' % (r.choice(['fmadd', 'fmsub', 'fnmadd', 'fnmsub']), ', '.join(self.float(w, depth - 1) for _ in range(3)))
         if k < .90: return '%%f2f%d(%s)' % (w, self.float(96 - w, depth - 1))
-        return '%%i2f%d(%s)' % (w, self.int(r.choice(INT), depth - 1))
+        return '%%i2f%d(%s)' % (w, self.int(r.choice(INT[2:] if X64 else INT), depth - 1))
 
     def condition(self, depth, any_=True):
         r = self.r
@@ -156,7 +157,7 @@ class Proc:
         if k == 2: return '%s(%s) = prim %%memcmp(%s, %s, %s, 1);\n' % (pad, r.choice(self.ints[32]), self.address(1), self.address(1), self.int(64, 1))
         if k == 3: return '%s(%s) = prim %%popcnt%d(%s);\n' % (pad, x, w, v())
         if k == 4: return '%s(%s) = prim %%cmpxchg%d(%s, %s, %s);\n' % (pad, x, w, a, v(), v())
-        if k == 5: return '%s(%s) = prim %%xchg%d(%s, %s);\n' % (pad, x, w, a, v())
+        if k == 5 and (w == 64 or not X64): return '%s(%s) = prim %%xchg%d(%s, %s);\n' % (pad, x, w, a, v())
         if k == 6: return '%s(%s) = prim %%%s%d(%s);\n' % (pad, x, r.choice(['load_relaxed', 'load_acquire', 'load_seqcst']), w, a)
         if k == 7: return '%sprim %%%s%d(%s, %s);\n' % (pad, r.choice(['store_release', 'store_seqcst']), w, a, v())
         if k == 8: return '%s(%s) = prim %%fetch_%s%d(%s, %s);\n' % (pad, x, r.choice(['add', 'sub', 'and', 'nand', 'or', 'xor']), w, a, v())
@@ -200,6 +201,7 @@ def many(r):
     return out + ''.join('    s = s ^ x%d;\n' % i for i in range(0, n, 7)) + '    return (s);\n}\n'
 
 
+X64 = sys.argv[3:] == ['x64']
 r = random.Random(int(sys.argv[1]))
 print('#include "Cmm.h"\nimport CLOSURE outside;\nsection "data" { datum: W_ 1; W_ 2; bits32 3; bits16 4; bits8 5; bits8 6; float64 1.5; float32 2.5; }')
 for i in range(int(sys.argv[2])): print(Proc(r, 'proc%d' % i).text())

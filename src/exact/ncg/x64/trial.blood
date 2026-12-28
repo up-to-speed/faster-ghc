@@ -1,0 +1,368 @@
+/// Random code for tests. `tool` writes it as text and as an object file, and a real assembler says whether both are the same.
+///
+/// It has every instruction that `select` can make, with all operands that the processor allows.
+namespace fhc.exact.ncg.x64
+
+/// Numbers that look random (xorshift): the same ones for the same seed
+struct Dice { state: u64 }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state >> 8
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+fn Dice.often(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+fn Dice.label(mut d: Dice, all: Vec<fhc.exact.cmm.Label>) -> fhc.exact.cmm.Label { all[d.below(all.len())] }
+
+/// A number of at most so many bits, often one at the edge between a short and a long form
+fn Dice.number(mut d: Dice, bits: u32) -> i64 {
+    let edges: [i64; 16] = [0, 1, -1, 2, 7, 8, 16, 63, 64, 126, 127, 128, -127, -128, -129, 255]
+    let v = if d.often(60) { edges[d.below(16)] } else {
+        let some = ((d.next() & 0xFFFF_FFFF) >> d.below(32)).to_i64()
+        if d.often(50) { -some } else { some }
+    }
+    if bits == 8 { (v << 56) >> 56 } else if bits == 16 { (v << 48) >> 48 } else if bits == 32 { (v << 32) >> 32 } else { v }
+}
+
+/// What the instructions can name
+struct Trial {
+    dice: Dice
+    /// Data and functions of other files
+    far: Vec<fhc.exact.cmm.Label> = []
+    /// Their entries in the global offset table
+    entries: Vec<fhc.exact.cmm.Label> = []
+    /// Data and procedures of this file
+    near: Vec<fhc.exact.cmm.Label> = []
+    /// What can be called
+    code: Vec<fhc.exact.cmm.Label> = []
+    /// Whether an address of 32 bits can stand for a label
+    has_low_addresses: bool
+    blocks: u64 = 1
+}
+
+const EVERY: u32 = 15
+const BUT_BYTES: u32 = 14
+const LONG: u32 = 12
+
+/// One of the sizes in a set: 1 for bytes, 2 for 16 bits, 4 for 32, 8 for 64
+fn Trial.format(mut t: Trial, set: u32) -> Format {
+    loop {
+        let k = t.dice.below(4).to_u32()
+        if set >> k & 1 == 0 { continue }
+        return match k { 0 => .II8, 1 => .II16, 2 => .II32, _ => .II64 }
+    }
+}
+
+fn Trial.float(mut t: Trial) -> Format { if t.dice.often(50) { .FF32 } else { .FF64 } }
+
+fn Trial.reg(mut t: Trial) -> Operand { in_reg(t.dice.below(16).to_u32()) }
+
+fn Trial.xmm(mut t: Trial) -> Operand { in_reg(XMM0 + t.dice.below(16).to_u32()) }
+
+fn Trial.memory(mut t: Trial) -> Operand {
+    let index = t.dice.below(15).to_u32()
+    if index == RSP { index = 15 }
+    let scale: u8 = match t.dice.below(4) { 0 => 1, 1 => 2, 2 => 4, _ => 8 }
+    let base = t.dice.below(16).to_u32()
+    let value = t.dice.number(32)
+    match t.dice.below(12) {
+        0 | 1 | 2 | 3 => at(base, value)
+        4 | 5 => Operand { index, scale, ..at(base, value) }
+        6 => Operand { index, scale, ..at(NO_REG, value) }
+        7 | 8 => {
+            let label = t.dice.label(t.near)
+            Operand { num: .Label, label: label.id, ..at(RIP, if t.dice.often(50) { 0 } else { value % 4096 }) }
+        }
+        9 | 10 => {
+            let label = t.dice.label(t.entries)
+            Operand { num: .Label, label: label.id, ..at(RIP, 0) }
+        }
+        _ => {
+            if !t.has_low_addresses { return at(base, 0) }
+            let label = t.dice.label(if t.dice.often(50) { t.near } else { t.far })
+            Operand { num: .Label, label: label.id, ..at(base, if t.dice.often(50) { 0 } else { value % 4096 }) }
+        }
+    }
+}
+
+/// An immediate that isn't longer than 32 bits
+fn Trial.immediate(mut t: Trial, f: Format) -> Operand {
+    let value = t.dice.number(std.num.min(f.bytes() * 8, 32))
+    // GHC writes some numbers without their sign.
+    if value < 0 && f != .II64 && t.dice.often(50) { value += (1u64 << (f.bytes() * 8)).to_i64() }
+    if t.dice.often(50) { int(value) } else { integer(value) }
+}
+
+fn Trial.either(mut t: Trial) -> Operand { if t.dice.often(50) { t.reg() } else { t.memory() } }
+
+fn Trial.float_or_memory(mut t: Trial) -> Operand { if t.dice.often(50) { t.xmm() } else { t.memory() } }
+
+fn Trial.condition(mut t: Trial) -> Cond {
+    match t.dice.below(14) {
+        0 => .Eq
+        1 => .Ge
+        2 => .GeU
+        3 => .Gt
+        4 => .GtU
+        5 => .Le
+        6 => .LeU
+        7 => .Lt
+        8 => .LtU
+        9 => .Ne
+        10 => .Carry
+        11 => .Overflow
+        12 => .Parity
+        _ => .NoParity
+    }
+}
+
+/// Two operands as most operations have them: at most one is in memory, and an immediate comes first
+fn Trial.pair(mut t: Trial, op: Op, f: Format) -> Ins {
+    match t.dice.below(5) {
+        0 => ins(op, f, t.reg(), t.reg())
+        1 => ins(op, f, t.memory(), t.reg())
+        2 => ins(op, f, t.reg(), t.memory())
+        3 => ins(op, f, t.immediate(f), t.reg())
+        _ => ins(op, f, t.immediate(f), t.memory())
+    }
+}
+
+/// What is jumped to or called
+fn Trial.target(mut t: Trial) -> Operand {
+    match t.dice.below(4) {
+        0 => t.reg()
+        1 => t.memory()
+        _ => {
+            let label = t.dice.label(t.code)
+            Operand { kind: .Imm, num: .Label, label: label.id }
+        }
+    }
+}
+
+fn Trial.instruction(mut t: Trial) -> Ins {
+    match t.dice.below(46) {
+        0 | 1 | 2 => {
+            let f = t.format(EVERY)
+            t.pair(.Mov, f)
+        }
+        3 => mov(.II64, integer(t.dice.next().to_i64() << 8 | 255), t.reg())
+        4 => mov(t.float(), t.float_or_memory(), t.xmm())
+        5 => mov(t.float(), t.xmm(), t.memory())
+        6 => Ins { cond: t.condition(), ..ins(.Cmov, t.format(BUT_BYTES), t.either(), t.reg()) }
+        7 => ins(.Movzx, t.format(7), t.either(), t.reg())
+        8 => ins(.Movsx, t.format(7), t.either(), t.reg())
+        9 | 10 => {
+            let from = t.memory()
+            // An address from the offset table isn't one that `lea` can work out.
+            if from.reg == RIP { from = at(RBX, from.value) }
+            let to = if t.dice.often(30) && from.reg < XMM0 { in_reg(from.reg) } else { t.reg() }
+            ins(.Lea, t.format(LONG), from, to)
+        }
+        11 | 12 => {
+            let f = t.format(EVERY)
+            t.pair(.Add, f)
+        }
+        13 => {
+            let f = t.format(EVERY)
+            t.pair(.Adc, f)
+        }
+        14 => {
+            let f = t.format(EVERY)
+            t.pair(.Sub, f)
+        }
+        15 => {
+            let f = t.format(EVERY)
+            t.pair(if t.dice.often(50) { .AddCc } else { .SubCc }, f)
+        }
+        16 => {
+            let f = t.format(BUT_BYTES)
+            ins(.Imul, f, if t.dice.often(50) { t.either() } else { t.immediate(f) }, t.reg())
+        }
+        17 => ins(.Imul2, t.format(EVERY), t.either(), NOTHING)
+        18 => ins(.Mul2, t.format(EVERY), t.either(), NOTHING)
+        19 => ins(.Div, t.format(EVERY), t.either(), NOTHING)
+        20 => ins(.Idiv, t.format(EVERY), t.either(), NOTHING)
+        21 | 22 => {
+            let f = t.format(EVERY)
+            t.pair(.And, f)
+        }
+        23 => {
+            let f = t.format(EVERY)
+            t.pair(.Or, f)
+        }
+        24 => {
+            let f = t.format(EVERY)
+            t.pair(.Xor, f)
+        }
+        25 => ins(if t.dice.often(50) { .And } else { .Xor }, t.float(), t.float_or_memory(), t.xmm())
+        26 => ins(if t.dice.often(50) { .Not } else { .Neg }, t.format(EVERY), NOTHING, t.either())
+        27 => ins(.Bswap, t.format(LONG), NOTHING, t.reg())
+        28 | 29 => {
+            let f = t.format(EVERY)
+            let op: Op = match t.dice.below(3) { 0 => .Shl, 1 => .Sar, _ => .Shr }
+            let by = if t.dice.often(30) { in_reg(RCX) } else { int(t.dice.below((f.bytes() * 8).to_u64()).to_i64()) }
+            ins(op, f, by, t.either())
+        }
+        30 => ins(if t.dice.often(50) { .Cvtss2sd } else { .Cvtsd2ss }, .FF64, t.float_or_memory(), t.xmm())
+        31 => ins(if t.dice.often(50) { .Cvttss2si } else { .Cvttsd2si }, t.format(LONG), t.float_or_memory(), t.reg())
+        32 => ins(if t.dice.often(50) { .Cvtsi2ss } else { .Cvtsi2sd }, t.format(LONG), t.either(), t.xmm())
+        33 => {
+            let to = t.xmm()
+            to.scale = t.dice.below(4).to_u8()
+            Ins { more: XMM0 + t.dice.below(16).to_u32(), ..ins(.Fma, t.float(), t.float_or_memory(), to) }
+        }
+        34 => {
+            let op: Op = match t.dice.below(5) { 0 => .Add, 1 => .Sub, 2 => .Mul, 3 => .Fdiv, _ => .Sqrt }
+            ins(op, t.float(), t.float_or_memory(), t.xmm())
+        }
+        35 => {
+            let f = t.format(EVERY)
+            let i = t.pair(.Test, f)
+            // `test` has its operand in memory last.
+            if i.src.kind == .Mem { ins(.Test, f, i.dst, i.src) } else { i }
+        }
+        36 | 37 => {
+            let f = t.format(EVERY)
+            t.pair(.Cmp, f)
+        }
+        38 => ins(.Cmp, t.float(), t.float_or_memory(), t.xmm())
+        39 => Ins { cond: t.condition(), ..ins(.Setcc, .II8, NOTHING, t.either()) }
+        40 => match t.dice.below(3) {
+            0 => ins(.Push, .II64, t.reg(), NOTHING)
+            1 => ins(.Push, .II64, t.immediate(.II64), NOTHING)
+            _ => ins(.Push, .II64, t.memory(), NOTHING)
+        }
+        41 => ins(if t.dice.often(70) { .Call } else { .Jmp }, .II64, t.target(), NOTHING)
+        42 => match t.dice.below(3) {
+            0 => ins(.Cltd, t.format(EVERY), NOTHING, NOTHING)
+            1 => ins(.Mfence, .II64, NOTHING, NOTHING)
+            _ => Ins { more: t.dice.below(4).to_u32(), ..ins(.Prefetch, .II64, t.memory(), NOTHING) }
+        }
+        43 => ins(if t.dice.often(50) { .Bsf } else { .Bsr }, t.format(BUT_BYTES), t.either(), t.reg())
+        44 => match t.dice.below(3) {
+            0 => Ins { lock: true, ..ins(.Xadd, t.format(EVERY), t.reg(), t.memory()) }
+            1 => Ins { lock: true, ..ins(.Cmpxchg, t.format(EVERY), t.reg(), t.memory()) }
+            _ => ins(.Xchg, .II64, t.memory(), t.reg())
+        }
+        _ => jcc(t.condition(), t.dice.below(t.blocks).to_u32())
+    }
+}
+
+/// A unique for a label that nothing else has
+fn trial_unique(k: u64) -> u64 { (0x74 << 56) | (k + 1) }
+
+/// Adds a file of random data and procedures to `out`. The same seed gives the same file again.
+pub fn Gen.trial(mut n: Gen, mut out: Out, seed: u64, size: u64) fails { Refused } {
+    let t = Trial { dice: Dice { state: seed * 7919 + 88172645463325252 }, has_low_addresses: n.is_elf() && !n.config.pic }
+    for k in 0..6u64 {
+        let data = n.labels.rts(n.names, "far_data_$k", .Data)
+        let code = n.labels.c_function(n.names, "far_code_$k")
+        for l in [data, code] {
+            t.far.push(l)
+            t.entries.push(n.labels.of(.DynamicLinker { kind: .GotSymbolPtr, base: l }))
+        }
+        t.code.push(code)
+        if n.is_elf() && n.config.pic { t.code.push(n.labels.of(.DynamicLinker { kind: .CodeStub, base: code })) }
+    }
+    let procedures = 1 + t.dice.below(5)
+    for k in 0..procedures {
+        let l = n.labels.rts(n.names, "trial_$k", if k % 2 == 0 { .Code } else { .Entry })
+        t.near.push(l)
+        t.code.push(l)
+    }
+    let data: Vec<fhc.exact.cmm.Label> = []
+    for k in 0..4u64 { data.push(if k % 2 == 0 { n.labels.of(.StringLit { unique: trial_unique(k) }) } else { n.labels.rts(n.names, "data_$k", .Data) }) }
+    t.near.append_cloned(data)
+    let next = 100u64
+    let halves = 2u64
+    n.trial_data(mut t, mut out, data, 0, halves)
+    for k in 0..procedures {
+        let l = t.near[k]
+        n.trial_proc(mut t, mut next, size)
+        n.emit_proc(mut out, l)
+    }
+    n.trial_data(mut t, mut out, data, halves, data.len())
+    if n.why is .Some(why) { fail Refused { why: why.clone() } }
+}
+
+/// Data with some of these labels
+fn Gen.trial_data(mut n: Gen, mut t: Trial, mut out: Out, labels: Vec<fhc.exact.cmm.Label>, from: u64, to: u64) {
+    for k in from..to {
+        let items = fhc.exact.List { from: n.g.statics.len().to_u32() }
+        for _ in 0..1 + t.dice.below(5) { n.trial_static(mut t) }
+        items.len = n.g.statics.len().to_u32() - items.from
+        let kind: fhc.exact.cmm.SectionType = match t.dice.below(4) { 0 => .Data, 1 => .ReadOnlyData, 2 => .RelocatableReadOnlyData, _ => .Data }
+        n.emit_data(mut out, fhc.exact.cmm.Section { kind, label: labels[k] }, .Raw { label: labels[k], items })
+    }
+}
+
+fn Gen.trial_static(mut n: Gen, mut t: Trial) {
+    let s: fhc.exact.cmm.Static = match t.dice.below(5) {
+        0 => .Lit { lit: .Label { label: t.dice.label(t.near) } }
+        1 => .Lit { lit: .LabelOff { label: t.dice.label(t.far), offset: t.dice.number(16) & 0xFFF } }
+        2 => .Uninitialised { bytes: 1 + t.dice.below(20).to_u32() }
+        _ => {
+            let width: fhc.exact.cmm.Width = match t.dice.below(4) { 0 => .W8, 1 => .W16, 2 => .W32, _ => .W64 }
+            .Lit { lit: .Int { value: fhc.exact.Int.of_i64(t.dice.number(32)), width } }
+        }
+    }
+    n.g.statics.push(s)
+}
+
+/// Fills in what `emit_proc` reads.
+fn Gen.trial_proc(mut n: Gen, mut t: Trial, mut next: u64, size: u64) {
+    n.blocks.clear()
+    n.order.clear()
+    n.ins.clear()
+    n.constants.clear()
+    n.tables.clear()
+    n.table_targets.clear()
+    n.layout.tables.clear()
+    n.alloc.out.clear()
+    n.alloc.placed.clear()
+    n.g.raw_infos.clear()
+    t.blocks = 1 + t.dice.below(30)
+    let with_infos = t.dice.often(70)
+    for b in 0..t.blocks {
+        next += 1
+        n.blocks.push(Block { unique: trial_unique(next) })
+        let info = 0u32
+        if with_infos && (b == 0 || t.dice.often(20)) {
+            let items = fhc.exact.List { from: n.g.statics.len().to_u32(), len: 1 + t.dice.below(3).to_u32() }
+            for _ in 0..items.len { n.g.statics.push(.Lit { lit: .Int { value: fhc.exact.Int.of_i64(t.dice.number(32)), width: .W64 } }) }
+            next += 1
+            n.g.raw_infos.push(fhc.exact.cmm.RawInfo { block: n.blocks[b].unique, label: n.labels.of(.BlockInfo { unique: trial_unique(next) }), items })
+            info = n.g.raw_infos.len().to_u32()
+        }
+        let from = n.alloc.out.len().to_u32()
+        for _ in 0..t.dice.below(1 + size) { n.alloc.out.push(t.instruction()) }
+        // A block ends with a jump, but for some that go on in the next one.
+        if t.dice.often(80) {
+            let to = t.dice.below(t.blocks).to_u32()
+            if t.dice.often(50) { n.alloc.out.push(jcc(t.condition(), t.dice.below(t.blocks).to_u32())) }
+            n.alloc.out.push(jcc(.Always, to))
+        }
+        n.alloc.placed.push(Placed { number: b.to_u32(), from, len: n.alloc.out.len().to_u32() - from, info })
+    }
+    if t.dice.often(30) {
+        next += 1
+        let table = JumpTable { label: n.labels.of(.AsmTemp { unique: trial_unique(next) }), from: 0, len: 1 + t.dice.below(9).to_u32() }
+        for _ in 0..table.len { n.table_targets.push(if t.dice.often(20) { NO_BLOCK } else { t.dice.below(t.blocks).to_u32() }) }
+        n.tables.push(table)
+        n.layout.tables.push(0)
+    }
+    for k in 0..t.dice.below(3) {
+        next += 1
+        let format: Format = match t.dice.below(4) { 0 => .FF32, 1 => .FF64, 2 => .II32, _ => .II64 }
+        let bits = if format.bytes() == 4 { t.dice.next() & 0xFFFF_FFFF } else { t.dice.next() }
+        n.constants.push(Constant { label: n.labels.of(.AsmTemp { unique: trial_unique(next) }), bits, format })
+        n.ins.push(Ins { op: .Constant, more: k.to_u32() })
+    }
+    n.order.push(0)
+    n.blocks[0].len = n.ins.len().to_u32()
+}
