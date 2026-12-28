@@ -138,8 +138,8 @@ class World:
         # The names of archives have a hash of the address.
         for a in self.addresses: text = text.replace(hashlib.sha256(a.encode()).hexdigest(), "HASH")
         step = json.loads(text)
-        # What DNS says depends on the network.
-        step["err"] = "".join(l for l in step["err"].splitlines(True) if "_mirrors lookup" not in l and "No mirrors found" not in l)
+        # What DNS says depends on the network. The reason can be on a line of its own.
+        step["err"] = re.sub(r"[^\n]*_mirrors lookup[^\n]*\n(\([^\n]*\)\n)?|[^\n]*No mirrors found[^\n]*\n", "", step["err"])
         # Where in its source a Haskell program gave up.
         step["err"] = re.sub(r"\nCallStack \(from HasCallStack\):(\n  .*)*", "", step["err"])
         step["err"] = under_its_name(step["err"])

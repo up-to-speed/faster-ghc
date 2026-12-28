@@ -65,6 +65,8 @@ stop() {
 }
 # Whether fhc's server works with this GHC. With others cabal and GHC do everything themselves.
 served() { case "$(ghc --numeric-version)" in 9.6.* | 9.8.* | 9.10.* | 9.12.* | 9.14.*) ;; *) return 1 ;; esac; }
+# code NAME: what follows "error:" in GHC's messages, as a pattern. Before 9.6 no error had such a name.
+code() { case "$(ghc --numeric-version)" in 9.4.*) ;; *) echo " \\[$1\\]" ;; esac; }
 # change FILE SCRIPT…: sed that writes into the file, which each system has its own option for
 change() { cp "$1" "$tmp/unchanged"; local file=$1; shift; sed "$@" "$tmp/unchanged" >"$file"; }
 
@@ -94,10 +96,10 @@ echo "-- a comment" >>$internal
 check "a package compiles while another one that hides modules isn't wanted" 0 "!rror" "$fhc" build shapes
 check "test suites pass" 0 "Test suite app-test: PASS" "$fhc" test all
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
-check "GHC words the first error, and the file is named from the project's directory" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+check "GHC words the first error, and the file is named from the project's directory" 1 "^$internal:[0-9:-]+: error:$(code GHC-83865)" "$fhc" build all
 undo
 [ "$FHC_COMPILER" = ghc ] || check "GHC's server isn't needed" 1 "" test -e dist-newstyle/fhc/server
-check "a program writes a suite's main module, and a splice finds its own file" 0 "^test/PlaceCase.hs has 11 lines" "$fhc" test found --test-show-details=streaming
+check "a program writes a suite's main module, and a splice finds its own file" 0 "^(/.*/)?test/PlaceCase.hs has 11 lines" "$fhc" test found --test-show-details=streaming
 # GHC doesn't look for them either.
 if [ "$FHC_COMPILER" != ghc ]; then
     printf 'module NewCase (run) where\nrun :: IO ()\nrun = putStrLn "the new case runs"\n' >shapes/nested/test/NewCase.hs
@@ -189,7 +191,7 @@ check "the program is there" 0 "^hello$" $program/shapely hello
 mkdir -p $program/shapely-tmp $place/x/shapely/cache
 rm $program/shapely; touch $program/shapely $program/shapely-tmp/{Main,Other}.dyn_o $place/x/shapely/cache/build
 check "a program that cabal has built since gives way to it" 0 "^hello$" "$fhc" run shapely hello
-check "and cabal builds it again if asked" 0 "^Other.dyn_o$" echo $(ls $program/shapely-tmp $place/x/shapely/cache | grep -v :)
+check "and cabal builds it again if asked" 0 "^(Main.hi )?Other.dyn_o( config registration)?$" echo $(ls $program/shapely-tmp $place/x/shapely/cache | grep -v :)
 check "and the plan where cabal puts it" 0 "$PWD/$place/t/app-test/build/app-test/app-test\"" cat dist-newstyle/cache/plan.json
 "$fhc" test app-test --test-show-details=streaming >/dev/null
 check "a suite's log is where cabal puts it, with all that the suite printed" 0 "^Test suite app-test: RUNNING... shapes .* hello  Test suite app-test: PASS Test suite logged to: " tr '\n' ' ' <$place/t/app-test/test/app-1.0-app-test.log
@@ -251,7 +253,7 @@ if ported; then
     check "another compiler compiles everything again" 0 "Compiling Data.Shape " env FHC_COMPILER=$other "$fhc" build all
     check "and this one still has what it made" 0 "!Compiling" "$fhc" build all
 fi
-if [ "$FHC_COMPILER" = ghc ]; then
+if [ "$FHC_COMPILER" = ghc ] && served; then
     interfaces() { find dist-newstyle/fhc/o0 -name '*.hi' | sort; }
     before=$(interfaces)
     rm -r dist-newstyle/fhc/o0
@@ -291,19 +293,19 @@ check "then they load each package's own library" 0 "libHS(base|ghc-internal)-" 
 if mac; then
 # A devenv shell points DEVELOPER_DIR to a folder of Nix without a compiler, and the first clang on PATH doesn't find its own headers.
 in_devenv() { rm -rf "$FHC_CACHE/start"; cp "$tmp/gnu/cp" "$tmp/gnu/clang"; DEVELOPER_DIR=$tmp/gnu PATH=$tmp/gnu:$PATH relink; }
-check "in a devenv shell a program links that is the first with its runtime options" 0 "Linking" in_devenv
+served && check "in a devenv shell a program links that is the first with its runtime options" 0 "Linking" in_devenv
 fi
 unset FHC_BUNDLE
 
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
-check "a type error is reported" 1 "^$internal:[0-9:-]+: error: \[GHC-83865\]" "$fhc" build all
+check "a type error is reported" 1 "^$internal:[0-9:-]+: error:$(code GHC-83865)" "$fhc" build all
 check "the broken component is named" 1 "Failed to build shapes-0.2.1" "$fhc" build all
 embedded=shapes/src/Data/Shape/Embedded.hs
 cp $embedded "$tmp/embedded"; echo "wrong = not 'x'" >>$embedded
-errors() { "$fhc" build all 2>&1 | grep -c ": error: "; }
+errors() { "$fhc" build all 2>&1 | grep -Ec ": error:( |$)"; }
 check "one build shows the errors of modules that don't import each other" 0 "^2$" errors
 cp "$tmp/embedded" $embedded
-check "check finds a type error" 1 "error: \[GHC-83865\]" "$fhc" check all
+check "check finds a type error" 1 "error:$(code GHC-83865)" "$fhc" check all
 undo
 check "check passes once it is fixed" 0 "!rror" "$fhc" check all
 check "a fixed error leaves a good build" 0 "area: ok" "$fhc" test shapes-test
@@ -345,14 +347,14 @@ echo "module Gone where" >Gone.hs; printf 'module Here where\nimport Gone ()\nim
 lost() { (cd "$tmp/lost" && "$fhc" build all); }
 check "the module that cabal writes needs no place in the list" 0 "Compiling Here" lost
 rm "$tmp/lost/Gone.hs"; edit "$tmp/lost/p.cabal" "  other-modules: Gone" ""
-check "a module is compiled again when the file of one that it imports is gone" 1 "Here.hs:2:1: error: \[GHC-87110\]" lost
+check "a module is compiled again when the file of one that it imports is gone" 1 "Here.hs:2:1: error:$(code GHC-87110)" lost
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo
 # Somebody else could have made the folder in /tmp that is named after the user. This one is ours, but not closed to others.
 open=/tmp/fhc-${tmp##*/}
 in_open_folder() { mkdir -m 755 "$open"; USER=${tmp##*/} FHC_SHARE=off "$fhc" build all; rmdir "$open" && ls "$FHC_CACHE/servers"; }
-check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{20}" in_open_folder
+served && check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{20}" in_open_folder
 stop -TERM "$FHC_CACHE/servers/"
 # Everything is up to date before each of these edits, so that nothing else can have the splice's module compiled again.
 "$fhc" test shapes-test >/dev/null 2>&1
@@ -399,7 +401,7 @@ check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" b
 echo "-- one more comment" >>$internal
 check "GHC works without a server" 0 "Compiling .*Data.Shape.Internal" env FHC_SERVER=off "$fhc" build shapes
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
-check "GHC reports a type error without a server" 1 "error: \[GHC-83865\]" env FHC_SERVER=off "$fhc" build shapes
+check "GHC reports a type error without a server" 1 "error:$(code GHC-83865)" env FHC_SERVER=off "$fhc" build shapes
 undo
 echo "-- the last comment" >>$internal
 both() { "$fhc" build all & "$fhc" build all; local first=$?; wait $! && return $first; }
@@ -537,7 +539,7 @@ printf 'cabal-version: 2.4\nname: tie\nversion: 1\nexecutable tie\n  main-is: Ti
 printf 'import Knot\nmain :: IO ()\nmain = word >>= \\w -> print (knot, w, table)\n' >tie/Tie.hs
 "$fhc" build all -v2 >log 2>&1
 # Where fhc can't generate code it builds one package after another, as cabal does, except on a Mac.
-if mac || ported; then check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
+if served && mac || ported; then check "fhc builds packages that no store has" 0 "^\[3 of 3\] knot-1.0$" cat log
 else check "fhc builds packages that no store has, as cabal does" 0 "^ *Completed +knot-1.0 \(lib\)$" cat log; fi
 ported && check "GHC compiles only the module with a preprocessor of its own" 0 "^fhc compiled 7 of 8 modules" cat log
 check "a program runs with them" 0 '^\(82,"forty-two",\[1,4,9\]\)$' "$fhc" run tie
@@ -548,8 +550,8 @@ check "another build finds them in the store" 0 "!Building 3" "$fhc" build all
 optimized() { for _ in $(seq 1200); do grep -q '"end":"[a-z]' dist-newstyle/fhc/optimizing.json 2>/dev/null && break; sleep 0.1; done; cat dist-newstyle/fhc/optimizing.*; }
 later() { FHC_PACKAGES= "$fhc" "$@"; }
 later build all >/dev/null 2>&1
-check "another process optimizes them" 0 '"end":"done"' optimized
-check "then the project is compiled with those" 0 "^The packages that fhc has built are optimized now.*" later build all
+served && check "another process optimizes them" 0 '"end":"done"' optimized
+served && check "then the project is compiled with those" 0 "^The packages that fhc has built are optimized now.*" later build all
 check "for once" 0 "^Up to date$" later build all
 check "and the program does the same" 0 '^\(82,"forty-two",\[1,4,9\]\)$' later run tie
 rm -rf dist-newstyle/fhc
@@ -560,7 +562,7 @@ check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all
 printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot -> Int\nknots Loose = none\n' >rope-1.0/src/Rope/Knot.hs
 sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
 # GHC names its copy of the text that the module's own preprocessor made.
-check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error: \[GHC-39999\]" "$fhc" build all
+check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error:$(code GHC-39999)" "$fhc" build all
 
 # cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
 mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
@@ -571,7 +573,7 @@ for p in one two; do
     printf 'Executable %s\n  Build-Depends: base\n  Hs-Source-Dirs: app, src\n  Main-Is: %s.hs\n  Other-Modules: Old\n' $p $p >>old.cabal
     printf 'module Main (main) where\nimport Old\nmain :: IO ()\nmain = putStrLn (old (length "%s"))\n' $p >app/$p.hs
 done
-check "a package whose description is in an old format is built by fhc" 0 '!leaving this to cabal|rror' "$fhc" build all -v2
+check "a package whose description is in an old format is built by fhc" 0 "!leaving this to cabal$(served && echo '|rror')" "$fhc" build all -v2
 check "each of its programs can be run" 0 '^old 3$' "$fhc" run -v0 two
 plan >"$tmp/plan"
 FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1; rm dist-newstyle/fhc/plan.json; FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1
@@ -604,7 +606,7 @@ change app/Main.hs 's/^import Under/import Front/'; "$fhc" build all >/dev/null 
 printf 'more :: Int\nmore = 1\n' >>low/Low.hs; change app/Main.hs 's/toInteger low/toInteger more/'
 check "a module that passes one on by its new name has what is new in it" 0 '^sum 6$' "$fhc" run -v0 app
 change app/app.cabal '/other-modules/d'; change app/Main.hs 's/^import Front/import Low/; s/toInteger more/toInteger low/'
-check "the old names are gone" 1 "^(app/)?Main.hs:4:1: error: \\[GHC-87110\\]" "$fhc" build all
+check "the old names are gone" 1 "^(app/)?Main.hs:4:1: error:$(code GHC-87110)" "$fhc" build all
 change app/Main.hs 's/^import Low/import Under/'; "$fhc" build all >/dev/null 2>&1
 change low/Low/Prelude.hs 's/putStrLn/putStrLn . ("so " ++)/'
 check "a change in a Prelude of the project reaches modules that don't name it" 0 '^so sum 80000000000000000000005$' "$fhc" run -v0 app
@@ -682,8 +684,12 @@ unknown build all >log 2>&1; code=$?
 check "cabal builds missing packages if fhc's program for them doesn't compile" 0 "^Building 1 packages .* with cabal: lone-1.0$" cat log
 check "cabal compiles what reads files in several folders" 0 "^fhc: leaving this to cabal: splices of several packages read files" cat log
 check "and gets it right" 0 "exit 0 ..one.,.two.,3.$" echo "exit $code $(dist-newstyle/build/*/*/second-1/x/second/build/second/second)"
+# Somebody has deleted fhc's folder, and where cabal puts the program is only a link to one that is gone.
 rm dist-newstyle/fhc/plan.json
+place=$(echo dist-newstyle/build/*/*/second-1/x/second)
+rm -r "$place"/{cache/build,build/second}; mkdir "$place/build/second"; ln -s "$(pwd -P)/dist-newstyle/fhc/o0/gone" "$place/build/second/second"
 check "cabal builds everything if fhc can't read the package descriptions" 0 "leaving this to cabal: fhc's program that reads package descriptions" env FHC_PLANNER=cabal FHC_HOME="$tmp/unknown" "$fhc" build all
+check "also a program with a link to one that is gone in its place" 0 "^..one.,.two.,3.$" "$place/build/second/second"
 fi
 cd "$tmp/project" || exit 1
 
@@ -700,7 +706,7 @@ printf 'cabal-version: 2.4\nname: memory\nversion: 1\ncommon all\n  build-depend
 printf 'library\n  import: all\n  hs-source-dirs: src\n  exposed-modules: %s\n' "Big $(echo $names)" >>memory.cabal
 printf 'library endless\n  import: all\n  hs-source-dirs: src\n  exposed-modules: Endless\n' >>memory.cabal
 check "GHC compiles what is too much for fhc's own compiler" 0 "!rror" "$fhc" build lib:memory -j40
-check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs|^        heap overflow$" "$fhc" build endless
+check "a splice that never stops is an error" 1 "^Error: GHC used up the (1 GB|512 MB) of memory it may have while compiling src/Endless.hs|^[[:space:]]*heap overflow$" "$fhc" build endless
 endless 1
 check "the next build is fine" 0 "Compiling Endless" "$fhc" build all
 if ported; then
