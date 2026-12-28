@@ -139,6 +139,26 @@ check "a warning names a type that isn't in scope" 0 "maker :: Ropes.Made.Stuff$
 folder nine; change 's/(make)/(make, Stuff)/' ropes/src/Ropes/Made.hs
 check "and is worded anew in a new folder where the type is in scope" 0 "maker :: Stuff$" "$fhc" build all
 
+# With the same text an import can lead to another package's module, or to none.
+mkdir -p "$tmp/moves/one/low/src" "$tmp/moves/one/high/src"; cd "$tmp/moves/one" || exit 1
+echo 'packages: low high' >cabal.project
+describe() { printf 'cabal-version: 3.0\nname: %s\nversion: 1.0\nlibrary\n  default-language: Haskell2010\n  hs-source-dirs: src\n  build-depends: base%s\n  exposed-modules: %s\n' "$1" "$3" "$2" >"$1/$1.cabal"; }
+describe low "Low Mover" ""; describe high "High Higher" ", low"
+echo 'module Low where' >low/src/Low.hs; printf 'module Mover where\ndata Move = Move deriving Show\n' >low/src/Mover.hs
+printf 'module High where\nimport Low ()\nimport Mover (Move(..))\nhigh :: Move\nhigh = Move\n' >high/src/High.hs
+printf 'module Higher where\nimport High\nhigher :: String\nhigher = show high\n' >high/src/Higher.hs
+for d in two three; do cp -R . "$tmp/moves/$d"; done
+check "a project of two packages" 0 "^compiled: High Higher Low Mover $" compiled
+cd "$tmp/moves/two" || exit 1; describe low Low ""; describe high "High Higher Mover" ", low"; mv low/src/Mover.hs high/src/
+check "in another folder a module has moved to the other package: those that see it are compiled again" 0 "^compiled: High Higher Mover $" compiled
+cp -R dist-newstyle/fhc/exact "$tmp/moved"; rm -rf dist-newstyle
+export FHC_SHARE=off
+check "without sharing it compiles all of these" 0 "^compiled: High Higher Low Mover $" compiled
+unset FHC_SHARE
+check "to the same files" 0 "" same "$tmp/moved"
+cd "$tmp/moves/three" || exit 1; describe low Low ""; rm low/src/Mover.hs
+check "in a third folder the module is gone: what imports it can't be compiled" 1 "High.hs:3:1: error: .GHC-87110." "$fhc" build all
+
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret Ropes.Word $" compiled
 check "and get its content" 0 "^second second 41$" "$fhc" run climb
