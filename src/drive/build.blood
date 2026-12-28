@@ -78,6 +78,7 @@ fn Build.update(mut b: Build, wanted: Vec<u64>, link: bool) -> bool needs { Mach
         b.report.say("In order, the following will be ${if types_only { "checked" } else { "built" }}:")
         for line in reasons { b.report.say(line) }
         for i in anew { b.about_editors(b.plan.units[i]) }
+        b.configure(anew, how)?
     }
     let started = std.sys.Clock.wall().ns
     let sources: Vec<Source> = []
@@ -127,12 +128,103 @@ fn Build.update(mut b: Build, wanted: Vec<u64>, link: bool) -> bool needs { Mach
         }
         to_link.push(move p)
     }
+    for i in programs {
+        let u = b.plan.units[i]
+        for s in job.units { if s.id == u.id { if s.lacks_main(outcome) is .Some(said) { fail Broken { text: u.failed(said) } } } }
+    }
     let linking = std.sys.Clock.wall().ns
     b.setup.link(b.plan, to_link, b.report)?
     b.offer_programs(programs)
     b.report.lap("linked", linking)
     put("${b.setup.out}/built.json", std.json.encode(fresh))?
     true
+}
+
+/// What GHC says instead of linking a program whose modules are compiled, if none of them has the name with which programs begin (`DriverRedirectedNoMain`).
+fn Source.lacks_main(s: Source, made: Outcome) -> Option<str> {
+    if s.main == "" || s.options.contains("-no-hs-main") { return .None }
+    let f = fhc.exact.flags.Flags.anywhere()
+    f.add(exact_options(s.options))
+    if made.modules.any({ m => m.unit == s.id && m.name == f.main_module }) { return .None }
+    .Some("<no location info>: error: [GHC-95379]\n    Output was redirected with -o, but no output will be generated.\n    There is no module named ‘${f.main_module}’.")
+}
+
+/// What `cabal build` finds out when it configures these units, before it compiles anything: what is odd about the packages' descriptions, said once for each package, and C headers and
+/// libraries that the C compiler can't use.
+fn Build.configure(b: Build, units: Vec<u64>, how: str) needs { Machine } fails { Broken, std.sys.IoError } {
+    let told = Set.new<str>()
+    // cabal warns when it configures, so it doesn't repeat that while the package fails to compile.
+    let list = "${b.setup.out}/warned"
+    let warned: Vec<str> = []
+    let is_longer = false
+    let say = fhc.cabal.Say { level: b.report.verbosity.to_u8() }
+    for i in units {
+        let u = b.plan.units[i]
+        if !told.insert(u.package.dir.clone()) { continue }
+        // The plan may be older than a file that wasn't there then.
+        let left = [ r.clone() for r in u.package.remarks if r.lacks == "" || !exists(within(u.package.dir, r.lacks)) ]
+        let fatal = [ r.text.clone() for r in left if r.fatal ]
+        // What the check of the whole package says has its name in front, and cabal doesn't say it if that check fails.
+        let warnings = [ r.text.clone() for r in left if !r.fatal && (fatal.is_empty() || !r.text.starts_with("[")) ]
+        if !warnings.is_empty() {
+            if warned.is_empty() { for line in (std.sys.Fs.read_text(list) catch { _ => "" }).split("\n") { warned.push(line.clone()) } }
+            let me = "$how ${u.package.dir}"
+            let is_new = !warned.contains(me)
+            if is_new || !fatal.is_empty() { for w in warnings { say.warn(w) } }
+            if is_new && fatal.is_empty() {
+                warned.push(move me)
+                is_longer = true
+            }
+        }
+        if !fatal.is_empty() { fail Broken { text: u.failed_to_configure("Error: [Cabal-5559]\n${std.text.join(fatal, "\n\n")}") } }
+    }
+    for i in units {
+        let u = b.plan.units[i]
+        let trouble = b.setup.foreign_trouble(b.plan, u)?
+        if trouble != "" { fail Broken { text: u.failed_to_configure(trouble) } }
+    }
+    if is_longer {
+        let lines = [ line.clone() for line in warned if line.starts_with("$how ") ]
+        std.sys.Fs.make_dir_all(b.setup.out)?
+        put(list, std.text.join(lines, "\n"))?
+    }
+}
+
+/// What cabal says if the C compiler can't use the headers and libraries that a component names (`checkForeignDeps`), or nothing. cabal has the compiler try them each time. fhc looks for the
+/// files first, and has it try only what it doesn't find.
+fn Setup.foreign_trouble(s: Setup, plan: Plan, u: Unit) -> str needs { Machine } fails { Broken, std.sys.IoError } {
+    let c = u.about
+    if c.includes.is_empty() && c.extra_libs.is_empty() { return "" }
+    let dir = u.package.dir
+    let extra = s.extras_of(u.package.name)
+    let includes = s.include_dirs(u)
+    includes.push(dir.clone())
+    let libraries = [ within(dir, d) for d in c.extra_lib_dirs ]
+    libraries.append_cloned(extra.lib_dirs)
+    let compile: Vec<str> = []
+    let link: Vec<str> = []
+    if !c.pkgconfig.is_empty() {
+        compile.append_move(plan.tools.pkg_config(c.pkgconfig, "--cflags")?)
+        link.append_move(plan.tools.pkg_config(c.pkgconfig, "--libs")?)
+    }
+    let reached = plan.reach(u.id)
+    for i in reached.installed {
+        let conf = plan.installed[i].conf
+        if conf == "" { continue }
+        let known = Conf.read(conf)
+        includes.append_cloned(known.include_dirs)
+        libraries.append_cloned(known.dirs)
+    }
+    let kit = plan.tools.apple_kit()
+    let places = libraries.clone()
+    if kit.sdk != "" { places.push("${kit.sdk}/usr/lib") }
+    let known = c.extra_libs.all({ x => places.any({ p => ["tbd", "dylib", "so", "a"].any({ end => exists("$p/lib$x.$end") }) }) }) && c.includes.all({ h => includes.any({ d => exists("$d/$h") }) })
+    if known { return "" }
+    for d in includes { compile.push("-I$d") }
+    for list in [c.cpp_options.view_of(), c.cc_options.view_of()] { for o in list { compile.push(o.clone()) } }
+    for d in libraries { link.push("-L$d") }
+    link.append_cloned(c.ld_options)
+    fhc.cabal.foreign_trouble(plan.tools.c_compiler(), dir, plan.tools.environment([]), c.includes, c.extra_libs, compile, link)
 }
 
 /// Says what a unit's options want for editors if the compiler that was chosen doesn't write it. The exact compiler does.
@@ -375,6 +467,9 @@ fn Plan.required_by(p: Plan, unit: u64, needed: Vec<u64>) -> str {
 
 /// What cabal says when a unit fails for this reason.
 fn Unit.failed(u: Unit, why: str) -> str { "$why\nError: [Cabal-7125]\nFailed to build ${u.full_name()}." }
+
+/// The same if it already fails when cabal configures it.
+fn Unit.failed_to_configure(u: Unit, why: str) -> str { "$why\nError: [Cabal-7125]\nFailed to build ${u.full_name()}. The failure occurred during the configure step." }
 
 /// `shapes-0.2.1` for a main library, otherwise `test:shapes-test from shapes-0.2.1`.
 pub fn Unit.full_name(u: Unit) -> str {
