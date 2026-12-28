@@ -97,6 +97,8 @@ To compare the order with GHC's:
 
 - `tools/oracle/timeline` is GHC with its counter in front of each line that it traces.
 - `compile-tool --events` prints what we read, with our counter. `--stop N` crashes at the N-th of these events: a development build then shows what asked for it.
+- Our `ghc` writes the same events into the file that `FHC_EVENTS` names, also for modules with splices. With `FHC_EVENTS_PASS=N` the program after the Core pass N stands
+  among them; 0 is the desugared one. GHC's `-ddump-ds` and `-ddump-prep` show the numbers of its names in the same way.
 - `tc.s.trace_tc("newTcEvBinds")` in our type checker stands where GHC has `traceTc "newTcEvBinds"`, and adds a line to the events. The first of these at which
   the counters differ is close to the place where one side takes a number too many.
 
