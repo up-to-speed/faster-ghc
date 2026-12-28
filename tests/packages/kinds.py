@@ -61,6 +61,11 @@ CASES = {
     'targets of other commands': (SHAPES, ['build all --enable-tests --enable-benchmarks', *VERBS]),
 }
 PLANNED = ('targets of build', 'wrong targets')
+# What fhc does otherwise on purpose
+MEANT = {
+    'way --disable-library-vanilla': "fhc builds the programs. cabal doesn't: GHC looks for the static libraries that this option leaves out",
+    'way --ghc-options=-dynamic': "fhc builds the programs. cabal doesn't: it looks for object files under a name that GHC doesn't give them with this option",
+}
 
 
 def environment(home):
@@ -68,11 +73,15 @@ def environment(home):
     return {**keep, 'HOME': home, 'USER': 'kinds-' + str(os.getpid()), 'LANG': LOCALE, 'LC_ALL': LOCALE, 'TERM': 'dumb', 'FHC_CACHE': home + '/fhc', 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain'}
 
 
+FOLDERS = []  # those of all cases
+
+
 class Place:
     """A folder with a home, a project and what the commands of a case need."""
     def __init__(self, name, packages, keep):
         self.folder = os.path.realpath(os.path.join(keep, re.sub(r'\W+', '-', name))) if keep else os.path.realpath(tempfile.mkdtemp(prefix='fhc-kinds-'))
         shutil.rmtree(self.folder, ignore_errors=True)
+        if not keep: FOLDERS.append(self.folder)
         self.project, self.home = self.folder + '/project', self.folder + '/home'
         os.makedirs(self.home + '/.config/cabal'); os.makedirs(self.home + '/none'); os.makedirs(self.project)
         # All that the packages need comes with GHC. The real cabal finds a `configure` script for a Makefile only in the project's folder.
@@ -88,7 +97,7 @@ class Place:
 
     def plain(self, text):
         """Without what differs from run to run."""
-        text = text.replace(self.project, 'PROJECT').replace(self.home, 'HOME').replace(self.folder, 'FOLDER')
+        text = re.sub(r'/incoming/new-\d+', '/incoming/new-N', text.replace(self.project, 'PROJECT').replace(self.home, 'HOME').replace(self.folder, 'FOLDER'))
         return re.sub(r'\b\d+\.\d+ ?(s|ms|seconds)\b', 'TIME', text)
 
 
@@ -165,6 +174,11 @@ def program(place, path):
     return {'code': code, 'says': out.splitlines()[:12], 'way': way[1] if way else '', 'loads': sorted({re.sub(r'-ghc9\.8\.4|-[0-9a-f]{4,64}(?=\.|-)|-inplace', '', os.path.basename(l.split()[0])) for l in loads})}
 
 
+def loaded(program):
+    """The shared libraries that a program loads, but not those of the project: fhc puts their modules into the program."""
+    return [l for l in program['loads'] if not re.match('libHS(' + '|'.join(p for ps, _ in CASES.values() for p in map(os.path.basename, ps)) + r')-|libc\+\+', l)]
+
+
 def differences(ours, theirs):
     """What fhc does otherwise, in words."""
     out = []
@@ -182,6 +196,7 @@ def differences(ours, theirs):
         # fhc's programs load GHC's shared libraries. One without Haskell code can't say so itself.
         shared = a and (a['way'] == b['way'].removesuffix('_v') + '_dyn' or not a['way'] and not b['way'] and any(l.startswith('libHSrts') for l in a['loads']))
         if shared: a, b = ({k: v for k, v in x.items() if k not in ('way', 'loads')} for x in (a, b))
+        if a and 'loads' in a: a, b = ({**x, 'loads': loaded(x)} for x in (a, b))
         if a and a != b: out.append(f'{p}: ' + ', '.join(f'{k} {a[k]!r}, not {b[k]!r}' for k in b if a[k] != b[k])[:400])
     return out
 
@@ -213,7 +228,8 @@ def table(write):
         if r is None: continue
         title = f'`{name[4:]}`' if name.startswith('way ') else name
         differs, left = ('; '.join(r[what]).replace('|', ' ') for what in ('differs', 'left'))
-        lines.append(f'| {title} | {len(commands)} | {"no: " + differs[:400] if differs else "yes"} | {"by cabal: " + left if left else "fhc"} |')
+        same = 'yes' if not differs else 'no, on purpose: ' + MEANT[name] if name in MEANT else 'no: ' + differs[:400]
+        lines.append(f'| {title} | {len(commands)} | {same} | {"by cabal: " + left if left else "fhc"} |')
     text = '\n'.join(lines) + '\n'
     if not write: print(text, end=''); return
     with open(PAGE) as f: page = f.read()
@@ -241,10 +257,13 @@ def main():
             if not known: print(f'nobody has recorded {name}'); continue
             d = differences(got, known)
             write_json(file_of(RESULTS, name), {'case': name, 'differs': d, 'left': reasons})
-            wrong += bool(d); left += bool(reasons)
-            print(('DIFFERS ' if d else 'ok      ') + name + (f' (left to cabal: {"; ".join(reasons)})' if reasons else ''), *('        ' + x for x in d), sep='\n', flush=True)
+            meant = d and name in MEANT
+            wrong += bool(d) and not meant; left += bool(reasons)
+            print(('meant   ' if meant else 'DIFFERS ' if d else 'ok      ') + name + (f' (left to cabal: {"; ".join(reasons)})' if reasons else ''), *('        ' + x for x in ([MEANT[name]] if meant else d)), sep='\n', flush=True)
+    # A process that prepares something for the next build may have written after its case was over.
+    for f in FOLDERS: shutil.rmtree(f, ignore_errors=True)
     if record: return
-    print(f'{len(chosen) - wrong} of {len(chosen)} the same; fhc left {left} to cabal')
+    print(f'{len(chosen) - wrong} of {len(chosen)} as they should be; fhc left {left} to cabal')
     sys.exit(bool(wrong))
 
 
