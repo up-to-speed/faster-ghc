@@ -159,7 +159,7 @@ def without_git(text):
     """What a cabal prints without git's messages about its work, and these messages. fhc's own lines are left out."""
     ours, gits = "", ""
     for line in text.splitlines(True):
-        if line.startswith(("Fetching ", "fhc: leaving this to cabal: ")): continue
+        if line.startswith(("Fetching ", "fhc: leaving this to cabal: ", "fhc: leaving the rest to cabal: ")): continue
         if line.startswith(("Cloning into '", "HEAD is now at ", "Submodule ", "Skipping submodule ", "Entering '", "done.")): gits += line
         else: ours += line
     return ours, gits

@@ -534,7 +534,7 @@ def told(text):
     """What fhc's words say about who did what."""
     found = {}
     if whole := re.search(r'^GHC compiles (?:this project|everything): (.*?)\.?$', text, re.M): found['all by GHC'] = whole[1]
-    if cabal := re.search(r'^fhc: leaving this to cabal: (.*?)\.?$', text, re.M): found['by cabal'] = cabal[1]
+    if cabal := re.search(r'^fhc: leaving (?:this|the rest) to cabal: (.*?)\.?$', text, re.M): found['by cabal'] = cabal[1]
     if packages := re.search(r'^fhc compiled (\d+) of (\d+) modules, and GHC the others', text, re.M):
         found['dependencies'] = {'modules': int(packages[2]), 'by fhc': int(packages[1]), 'by_ghc': sorted(set(re.findall(r'^GHC compiles (\S+): (?!.*\.$)(.*)$', text, re.M)))[:40]}
     times = {name: int(ms) for name, ms in re.findall(r'^\[time\] (planned by fhc|prepared|compiled|linked) in (\d+) ms', text, re.M)}

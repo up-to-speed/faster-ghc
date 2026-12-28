@@ -63,6 +63,7 @@ CASES = {
 PLANNED = ('targets of build', 'wrong targets')
 # What fhc does otherwise on purpose
 MEANT = {
+    'way --enable-executable-dynamic': "the program without Haskell code runs. cabal's doesn't start: GHC links it without the runtime system, whose names the other libraries need",
     'way --disable-library-vanilla': "fhc builds the programs. cabal doesn't: GHC looks for the static libraries that this option leaves out",
     'way --ghc-options=-dynamic': "fhc builds the programs. cabal doesn't: it looks for object files under a name that GHC doesn't give them with this option",
 }
@@ -101,6 +102,9 @@ class Place:
         return re.sub(r'\b\d+\.\d+ ?(s|ms|seconds)\b', 'TIME', text)
 
 
+REST = 'the rest: '  # before the reason if fhc has built most of it
+
+
 def do_case(name, program, keep):
     """What happens in a case: about each command, about the files that it leaves, and who did it."""
     packages, commands = CASES[name]
@@ -113,9 +117,9 @@ def do_case(name, program, keep):
                 if program[0] != FHC: words.append('--dry-run')
                 else: shutil.rmtree(place.project + '/dist-newstyle', ignore_errors=True)
             code, out, err = place.run([*program, *words])
-            left += re.findall(r'^fhc: leaving this to cabal: (.*?)\.?$|^GHC compiles this project: (.*?)\.?$', err + out, re.M)
+            left += [(REST if rest else '') + (a or b) for rest, a, b in re.findall(r'^fhc: leaving (?:this|(the rest)) to cabal: (.*?)\.?$|^GHC compiles this project: (.*?)\.?$', err + out, re.M)]
             done.append({'command': c, 'code': code, 'builds': sorted(set(BUILT.findall(out))), 'says': said(out, err, code, words[0])})
-        return {'commands': done, **(files(place) if name not in PLANNED else {'files': [], 'programs': {}})}, sorted({a or b for a, b in left})
+        return {'commands': done, **(files(place) if name not in PLANNED else {'files': [], 'programs': {}})}, sorted(set(left))
     finally:
         if program[0] == FHC: place.run([FHC, 'clean'])
         if not keep: shutil.rmtree(place.folder, ignore_errors=True)
@@ -125,7 +129,7 @@ def do_case(name, program, keep):
 BUILT = re.compile(r'^ - (.*?)(?: \((?:first run|configuration changed|additional components to build|ephemeral targets|requires build[^()]*|requires download[^()]*|dependency rebuilt|[^()]* changed)\))?$', re.M)
 
 
-NOISE = re.compile(r'\s*$|\s+\||fhc: leaving this|GHC compiles|\[ *\d+ of|\[link\]|ld: |clang: warning|Warning: |Build profile|In order| - |- cabal\.project|Configuration is affected|HOME/none/|openBinaryFile: '
+NOISE = re.compile(r'\s*$|\s+\||fhc: leaving |GHC compiles|\[ *\d+ of|\[link\]|ld: |clang: warning|Warning: |Build profile|In order| - |- cabal\.project|Configuration is affected|HOME/none/|openBinaryFile: '
                    r'|Configuring|Preprocessing|Building|Up to date|Loaded|Linking|Wrote |Resolving|Test suite logged|HTML|Creating|Haddock|Documentation|Running \d|Package cov|Test cov|In file|Symlink'
                    r'|Copying|Installing|Starting|Completed|Downlo')
 
@@ -227,9 +231,11 @@ def table(write):
         r = read_json(file_of(RESULTS, name))
         if r is None: continue
         title = f'`{name[4:]}`' if name.startswith('way ') else name
-        differs, left = ('; '.join(r[what]).replace('|', ' ') for what in ('differs', 'left'))
+        differs = '; '.join(r['differs']).replace('|', ' ')
+        whole, rest = ('; '.join(x.removeprefix(REST) for x in r['left'] if x.startswith(REST) == part) for part in (False, True))
+        who = '; '.join(w + x for w, x in (('by cabal: ', whole), ('fhc, and cabal the rest: ', rest)) if x) or 'fhc'
         same = 'yes' if not differs else 'no, on purpose: ' + MEANT[name] if name in MEANT else 'no: ' + differs[:400]
-        lines.append(f'| {title} | {len(commands)} | {same} | {"by cabal: " + left if left else "fhc"} |')
+        lines.append(f'| {title} | {len(commands)} | {same} | {who} |')
     text = '\n'.join(lines) + '\n'
     if not write: print(text, end=''); return
     with open(PAGE) as f: page = f.read()

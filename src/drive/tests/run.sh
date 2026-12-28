@@ -240,7 +240,7 @@ cat >"$tmp/other/wasm32-wasi-ghc" <<END
 [ "\$1" = --info ] || exec "$(command -v ghc)" "\$@"
 "$(command -v ghc)" --info | sed 's/"cross compiling","NO"/"cross compiling","YES"/; s/"target platform string","[^"]*"/"target platform string","wasm32-unknown-wasi"/'
 END
-printf '#!/bin/sh\necho "the real cabal gets: $*"\n' >"$tmp/other/cabal"
+printf '#!/bin/sh\n[ "$*" = --numeric-version ] && echo 3.14.1.0 || echo "the real cabal gets: $*"\n' >"$tmp/other/cabal"
 chmod +x "$tmp/other/wasm32-wasi-ghc" "$tmp/other/cabal"
 wasm() { env "PATH=$tmp/other:$PATH" "$fhc" --builddir="$tmp/for-wasm" build all -w wasm32-wasi-ghc; }
 check "a project for another machine is left to cabal" 0 "^the real cabal gets: --builddir=.* build all -w wasm32-wasi-ghc$" wasm
@@ -606,7 +606,7 @@ printf '{-# LANGUAGE CPP #-}\nmodule Main (main) where\nimport Guest\nimport Mar
 printf '{-# OPTIONS_GHC -F -pgmF mark #-}\nmodule Marked (mark) where\nmark :: String\n' >app/Marked.hs
 # GHC doesn't notice that a program named by `-pgmF` has changed.
 fits=True; [ "$FHC_COMPILER" = ghc ] && fits='(True|False)'
-check "a package from elsewhere that uses the project's is built by fhc" 0 "!leaving this to cabal$(served && echo '|rror')" "$fhc" build all -v2
+check "a package from elsewhere that uses the project's is built by fhc" 0 "!leaving .* to cabal$(served && echo '|rror')" "$fhc" build all -v2
 check "with the options for all packages" 0 '^\("guest of core, every",True,"own"\)$' "$fhc" run -v0 app
 printf 'module Core (core) where\ncore :: String\ncore = "a new core"\n' >core/Core.hs
 check "a change in the project's package reaches it" 0 "^\(\"guest of a new core, every\",$fits,\"own\"\)$" "$fhc" run -v0 app
@@ -635,26 +635,37 @@ python3 -I "$tmp/serve.py" "$tmp/web" >"$tmp/port" 2>"$tmp/web.log" & web=$!
 for _ in {1..100}; do [ -s "$tmp/port" ] && break; sleep 0.1; done
 printf 'packages: core app\nrepository web\n  url: http://127.0.0.1:%s/\n  secure: False\nactive-repositories: web\n' "$(cat "$tmp/port")" >cabal.project
 fetched() { (unset http_proxy HTTP_PROXY all_proxy ALL_PROXY; "$fhc" update web >/dev/null 2>&1; "$fhc" build all -v2); }
-check "its archive is fetched if it isn't there" 0 "!leaving this to cabal$(served && echo '|rror')" fetched
+check "its archive is fetched if it isn't there" 0 "!leaving .* to cabal$(served && echo '|rror')" fetched
 check "once" 0 '^1$' grep -c "GET /package/guest-1.0.tar.gz" "$tmp/web.log"
 check "and has what it should have" 0 '^\("new guest of core",(True|False)\)$' "$fhc" run -v0 app
 [ "${web:-0}" -gt 1 ] && kill "$web"
 
 # A package with a `Setup.hs` of its own is cabal's. That doesn't make the others so.
-mkdir -p "$tmp/hooked/"{plain,fancy}; cd "$tmp/hooked" || exit 1
-printf 'packages: plain fancy\n' >cabal.project
+# Neither does one with nothing to build.
+mkdir -p "$tmp/hooked/"{plain,fancy,idle}; cd "$tmp/hooked" || exit 1
+printf 'packages: plain fancy idle\n' >cabal.project
+printf 'cabal-version: 2.4\nname: idle\nversion: 1\nexecutable idle\n  main-is: Main.hs\n  buildable: False\n  default-language: Haskell2010\n' >idle/idle.cabal
 printf 'cabal-version: 2.4\nname: plain\nversion: 1\nlibrary\n  exposed-modules: Plain\n  hs-source-dirs: src\n  build-depends: base\n  default-language: Haskell2010\n' >plain/plain.cabal
 printf 'executable plain\n  main-is: Main.hs\n  build-depends: base, plain\n  default-language: Haskell2010\n' >>plain/plain.cabal
 mkdir plain/src; printf 'module Plain where\nplain :: Int\nplain = 5\n' >plain/src/Plain.hs; printf 'import Plain\nmain :: IO ()\nmain = print plain\n' >plain/Main.hs
 printf 'cabal-version: 2.4\nname: fancy\nversion: 1\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal\nlibrary\n  exposed-modules: Fancy\n  build-depends: base\n  default-language: Haskell2010\n' >fancy/fancy.cabal
 printf 'import Distribution.Simple\nmain :: IO ()\nmain = writeFile "Fancy.hs" "module Fancy where\\nfancy :: Int\\nfancy = 6\\n" >> defaultMain\n' >fancy/Setup.hs
 printf 'module Fancy where\n' >fancy/Fancy.hs
-check "a package with a Setup.hs doesn't concern a program that doesn't need it" 0 "!leaving this to cabal" "$fhc" run -v2 plain
-check "nor the build of its package" 0 "!leaving this to cabal" "$fhc" build plain -v2
-check "a build of everything leaves it to cabal" 0 "^fhc: leaving this to cabal: fancy has build-type Custom.$" "$fhc" build all
+check "a package with a Setup.hs doesn't concern a program that doesn't need it" 0 "!leaving .* to cabal" "$fhc" run -v2 plain
+check "nor the build of its package" 0 "!leaving .* to cabal" "$fhc" build plain -v2
+check "a build of everything leaves it to cabal" 0 "^fhc: leaving the rest to cabal: fancy has build-type Custom.$" "$fhc" build all
 check "which builds only that" 0 "^fancy$" sh -c 'ls dist-newstyle/build/*/ghc-*/*/build/*.hi dist-newstyle/build/*/ghc-*/*/noopt/build/*.hi 2>/dev/null | sed "s,.*/,,; s/.hi$//" | tr A-Z a-z'
 printf 'module Plain where\nplain :: Bool\nplain = 5\n' >plain/src/Plain.hs
-check "it gets nothing to do if the rest doesn't compile" 1 "!leaving this to cabal" "$fhc" build all
+check "it gets nothing to do if the rest doesn't compile" 1 "!leaving .* to cabal" "$fhc" build all
+printf 'module Plain where\nplain :: Int\nplain = 5\n' >plain/src/Plain.hs
+for n in plain fancy; do
+    printf 'test-suite %s-test\n  type: exitcode-stdio-1.0\n  main-is: Test.hs\n  hs-source-dirs: test\n  build-depends: base, %s\n  default-language: Haskell2010\n' $n $n >>$n/$n.cabal
+    mkdir $n/test; printf 'main :: IO ()\nmain = putStrLn "tested"\n' >$n/test/Test.hs
+done
+printf 'test-suite other-test\n  type: exitcode-stdio-1.0\n  main-is: Test.hs\n  hs-source-dirs: test\n  build-depends: base\n  default-language: Haskell2010\n' >>fancy/fancy.cabal
+passed() { "$fhc" test "$@" >log 2>&1; local code=$?; sed -n 's/^Test suite \(.*\): PASS$/\1/p' log | tr '\n' ' '; grep "to cabal" log; return $code; }
+check "its tests are cabal's, and those of the others fhc's" 0 '^plain-test fancy-test other-test fhc: leaving the rest to cabal: fancy has build-type Custom\.$' passed all
+check "cabal runs only the suites that were asked for" 0 '^plain-test other-test fhc: leaving the rest to cabal: fancy has build-type Custom\.$' passed plain-test fancy:test:other-test
 
 # cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
 mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
@@ -665,7 +676,7 @@ for p in one two; do
     printf 'Executable %s\n  Build-Depends: base\n  Hs-Source-Dirs: app, src\n  Main-Is: %s.hs\n  Other-Modules: Old\n' $p $p >>old.cabal
     printf 'module Main (main) where\nimport Old\nmain :: IO ()\nmain = putStrLn (old (length "%s"))\n' $p >app/$p.hs
 done
-check "a package whose description is in an old format is built by fhc" 0 "!leaving this to cabal$(served && echo '|rror')" "$fhc" build all -v2
+check "a package whose description is in an old format is built by fhc" 0 "!leaving .* to cabal$(served && echo '|rror')" "$fhc" build all -v2
 check "each of its programs can be run" 0 '^old 3$' "$fhc" run -v0 two
 plan >"$tmp/plan"
 FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1; rm dist-newstyle/fhc/plan.json; FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1
@@ -690,7 +701,7 @@ check "and is compiled again if they change" 0 '^sum 70000000000000000000005$' "
 { described app 'executable app'; printf 'high, low\n  main-is: Main.hs\n  mixins: base hiding (Prelude), low (Low as Under, Low.Prelude as Prelude), high hiding (Low)\n'; } >app/app.cabal
 printf 'module Main where\nimport High\nimport High.Other\nimport Under\nmain :: IO ()\nmain = say ("sum " ++ show (toInteger low + toInteger other + toInteger high))\n' >app/Main.hs
 check "mixins give modules other names" 0 '^sum 70000000000000000000005$' "$fhc" run -v0 app
-[ "$FHC_COMPILER" = ghc ] || check "without cabal" 0 '!leaving this to cabal|rror' "$fhc" build all -v2
+[ "$FHC_COMPILER" = ghc ] || check "without cabal" 0 '!leaving .* to cabal|rror' "$fhc" build all -v2
 change low/Low.hs 's/^low = 7/low = 8/'
 check "and changes behind them count" 0 '^sum 80000000000000000000005$' "$fhc" run -v0 app
 printf 'module Front (module Under) where\nimport Under\n' >app/Front.hs; change app/app.cabal 's/^  main-is: .*/&\n  other-modules: Front/'

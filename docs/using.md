@@ -16,8 +16,8 @@ Cubix, with the commands its agents use (138 modules, without optimization, on a
 **A project that asks for optimization gains more.** Another one of ours, 74 modules with `-O2`, takes 511 s with cabal, 59 s with cabal and `-O0`, and 1.2 s with fhc, which ignores
 `-O2`. The times of all commands are in [speed.md](speed.md).
 
-The very first build takes about 5 s more, once: fhc compiles its helper programs. It also takes 2 s to read the interfaces of
-all packages. When packages change later, fhc reads only the new ones, which takes 0.1 to 0.5 s.
+The very first build takes about 5 s more, once: fhc compiles its helper programs and reads the interfaces of all packages. When packages change later, it reads only the new ones,
+which takes 0.1 to 0.5 s.
 
 ## Build fhc
 
@@ -185,7 +185,7 @@ fhc says so on standard error, then cabal gets the same words:
 - **Targets** that name nothing in the project: cabal has the words for that.
 
 **One package or component of that kind doesn't slow down the others.** cabal only gets commands that need it. For `cabal build all`, fhc builds everything else first and hands cabal
-the rest, as in `build fancy`. If that is more than half of the work, cabal gets the whole command.
+the rest, as in `build fancy`. `cabal test all` works in the same way. If that is more than half of the work, cabal gets the whole command.
 
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). If the project's GHC is 9.8.4, the port has fhc compile and link in GHC's
 place, which gives the same files in much less time; [ghc.md](ghc.md#what-goes-to-the-real-ghc) says what still goes to GHC. With `FHC_COMPILER=ghc` GHC does all of it. The real cabal is
