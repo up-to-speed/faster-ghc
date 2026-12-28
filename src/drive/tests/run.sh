@@ -428,6 +428,8 @@ check "a suite's log has the name that they give it" 0 "/p-1.0/t/t/test/told-t-p
 check "a program that starts suites, and where their package has its data" 0 "^wrapped: t with \./p/\.$" "$fhc" test all --test-show-details=direct --test-wrapper="$tmp/told/tools/wrapper"
 check "benchmarks have options of their own" 0 "^told --more=osx --for=b$|^told --more=linux --for=b$" "$fhc" bench all --benchmark-options='--more=$os'
 cd "$tmp/project" || exit 1
+needed() { echo "-- needed" >>$internal; "$fhc" build --only-dependencies "$@" | grep -o "^ - [a-z]*-" | sort -u | tr '\n' ' '; }
+check "only what a target needs can be built" 0 "^ - app-  - shapes- $" needed shapely
 check "what cabal doesn't take is refused in its words" 1 "invalid argument to option .--jobs.: The jobs value should be a" "$fhc" build --jobs=many
 check "so is a folder that isn't there" 1 "^The given project directory .nowhere. does not exist" "$fhc" build --project-dir=nowhere
 edit shapes/data/names.txt circle triangle
@@ -654,6 +656,8 @@ pack turner-1.0; cd "$tmp/turned" || exit 1
 printf 'packages: ., ../packages/turner-1.0.tar.gz\n' >cabal.project
 printf 'cabal-version: 2.4\nname: turned\nversion: 1\nexecutable turned\n  main-is: Main.hs\n  build-depends: base\n  build-tool-depends: turner:turner\n  default-language: Haskell2010\n' >turned.cabal
 printf '{-# OPTIONS_GHC -F -pgmF turner #-}\nmodule Main where\nmain :: IO ()\nmain = print turned\nturned :: Int\n' >Main.hs
+only() { { "$fhc" build --only-dependencies all 2>&1 | grep -o turner-1.0 | sort -u; "$fhc" build --only-dependencies all 2>&1; find dist-newstyle -name turned -type f; } | tr '\n' ' '; }
+check "packages from elsewhere can be built without the project" 0 "^turner-1.0 Up to date $" only
 check "a package with nothing but a program for the build is built, too" 0 "^7$" "$fhc" run -v0 turned
 # A module can ask for the versions of the tools that cabal knows and its component names. And a package can have a `Setup.hs` of its own that needs more than GHC's packages:
 # here one from cabal's store and one from fhc's. What the package's tests need is of no interest.
