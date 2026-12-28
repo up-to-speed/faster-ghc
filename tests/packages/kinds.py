@@ -8,9 +8,10 @@ kinds.py [WORD..]             runs the cases whose names contain one of these wo
     --keep DIR                leaves the projects in DIR
     -j N                      cases at once (default: 2)
 
-A case is some packages of kinds/project and a few commands of cabal. For each command, the exit code, the components that it builds and its errors have to be the same; and
+A case is some packages of kinds/project and a few commands of cabal. For each command, the exit code and its errors have to be the same, for the first one also the components that it builds; and
 afterwards the files that people use have to be at the same places: programs, foreign libraries, logs, reports, archives. Each program runs, and has to say the same and to be
-linked in the same way. Libraries for other Haskell packages don't count: fhc makes them only if it needs them.
+linked in the same way, but that fhc links with GHC's shared libraries where cabal links with the others (docs/using.md). Libraries for other Haskell packages don't count: fhc makes
+them only if it needs them.
 
 Needs GHC 9.8.4 and cabal 3.14.1.0 on PATH, and a C compiler. $FHC_PROGRAM names the fhc to test (default: out/fhc), $FHC_KINDS_RESULTS the folder for results (default: out/kinds)."""
 import json, os, re, shutil, subprocess, sys, tempfile
@@ -44,6 +45,8 @@ CASES = {
     'bundled libraries': (['bundled'], ['build all', 'run show-bundled']),
     'pkg-config': (['tiny'], ['build all', 'run show-tiny', 'build all -f large', 'build all --constraint="tiny +large"']),
     'Backpack': (['backpack/pattern', 'backpack/plain', 'backpack/user'], ['build all', 'run pattern-user']),
+    'modules under other names': (['passed/low', 'passed/high', 'passed/renamed'], ['build all', 'run renamed', 'run exe:renamed', 'run passed']),
+    'tools of the project': (['tools/digits', 'tools/counted'], ['build all --enable-tests', 'run show-counted', 'test all']),
     'several packages': (['shapes', 'mixed', 'configured'], ['build all', 'build mixed', 'build all:exes', 'run mixer', 'test all']),
     'coverage': (SHAPES, ['test spec --enable-coverage', 'test all --enable-coverage']),
     'source archives': (SHAPES, ['sdist shapes', 'sdist all', 'sdist --list-only shapes']),
@@ -169,12 +172,16 @@ def differences(ours, theirs):
         c = a['command']
         if a['code'] != b['code']: out.append(f'`{c}` ends with {a["code"]}, not with {b["code"]}: ' + ' | '.join((a if a['code'] else b)['says'][:4])[:300])
         elif a['says'] != b['says']: out.append(f'`{c}` says {" | ".join(x for x in a["says"] if x not in b["says"])[:300]!r}, not {" | ".join(x for x in b["says"] if x not in a["says"])[:300]!r}')
-        if a['builds'] != b['builds']: out.append(f'`{c}` builds {", ".join(x for x in a["builds"] if x not in b["builds"]) or "less"}, not {", ".join(x for x in b["builds"] if x not in a["builds"]) or "less"}')
+        # Later commands meet what the first one has left. cabal then lists components whose options have changed back and forth, though GHC has nothing to do.
+        if a['builds'] != b['builds'] and a is ours['commands'][0]: out.append(f'`{c}` builds {", ".join(x for x in a["builds"] if x not in b["builds"]) or "less"}, not {", ".join(x for x in b["builds"] if x not in a["builds"]) or "less"}')
     missing, more = [f for f in theirs['files'] if f not in ours['files']], [f for f in ours['files'] if f not in theirs['files']]
     if missing: out.append(f'{len(missing)} files are missing: ' + ', '.join(missing[:4]))
     if more: out.append(f'{len(more)} files are only there with fhc: ' + ', '.join(more[:4]))
     for p, b in theirs['programs'].items():
         a = ours['programs'].get(p)
+        # fhc's programs load GHC's shared libraries. One without Haskell code can't say so itself.
+        shared = a and (a['way'] == b['way'].removesuffix('_v') + '_dyn' or not a['way'] and not b['way'] and any(l.startswith('libHSrts') for l in a['loads']))
+        if shared: a, b = ({k: v for k, v in x.items() if k not in ('way', 'loads')} for x in (a, b))
         if a and a != b: out.append(f'{p}: ' + ', '.join(f'{k} {a[k]!r}, not {b[k]!r}' for k in b if a[k] != b[k])[:400])
     return out
 

@@ -29,8 +29,24 @@ The table with the results for each machine isn't here yet. These are its rows:
 | Splices when code below them has changed | run again only if they can run that code | run again | run again |
 | alex, happy, hsc2hs, ghc-pkg, shake | yes | yes | yes |
 
+## Versions of GHC and cabal
+
+| | What fhc does |
+|---|---|
+| GHC 9.8.4, from ghcup or Nix | everything in the table above |
+| GHC 9.6.6, 9.10.3, 9.12.4, 9.14.2 | cabal's work. GHC compiles, in one process that stays alive |
+| GHC 9.4.8 | plans, and decides what to build. fhc's helper programs don't compile with it: GHC starts anew for each build, and cabal builds missing packages |
+| cabal 3.10.3, 3.12.1, 3.14.1, 3.14.2, 3.16.1, 3.18.2 | the same plan as each of them, all other commands with 3.14.1 itself |
+
+These are the versions that the tests run with. Others from GHC 9.6 on should work like their neighbours.
+
+## Limits
+
 **An Intel Mac can't run fhc**, because Blood makes no programs for it. But GHC for Intel runs on a Mac with Apple silicon, and with that one fhc compiles as for Linux on x86-64: `-O0` by itself, and
 the C compiler links.
+
+Messages follow the locale, as GHC's do: where it isn't UTF-8, as in most containers, quotes and bullets are ASCII. fhc keeps all other letters; GHC prints `?` for them. `LANG=C.UTF-8` gives both back
+their quotes.
 
 In a container that forbids `unshare`, as Docker's do by default, splices of different packages wait for each other instead of running at the same time.
 

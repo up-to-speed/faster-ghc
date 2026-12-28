@@ -98,12 +98,13 @@ at once, that order can be another one than with `ghc --make`, as it can with `g
 
 | What | How |
 |---|---|
-| 316 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 332 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | Splices in modules of GHC's test suite, each module with a command of its own | `python3 -I tests/splices/run.py --command out/ghc` |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |
 | All modules of packages, each in a process of its own | `python3 -I tests/ghc/packages.py PLACE ORDER.json.. [-- OPTION..]` |
 | Whole packages with `--make`: anew, once more, and with a remark added to one module | `python3 -I tests/ghc/make.py PLACE ORDER.json.. [-- OPTION..]` |
+| 19 modules with one very large declaration each, such as a record with 300 fields and a lens for each, or a list with 3,000 entries: all are GHC's in every byte | `python3 -I tests/ghc/large.py [-n FACTOR] [NAME..]` |
 
 `packages.py` compared 2,164 modules, those of 145 Hackage packages and GHC's own `ghc` package, with `-haddock`: 2,149 are GHC's in every byte, none differs,
 and the others went to GHC, nearly all because they ask for `-O`, which our compiler couldn't do yet then ([haddock.md](haddock.md)). With `--twice` it compiles each module again beside its old interface.

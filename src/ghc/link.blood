@@ -1,6 +1,6 @@
 // Linking: what GHC tells the C compiler that calls the linker, and what it changes in the program afterwards.
 //
-// Ported from GHC.Linker.{Static, Dynamic, ExtraObj, MacOS, Unit} and GHC.Unit.Info of GHC 9.8.4, for macOS.
+// Ported from GHC.Linker.{Static, Dynamic, ExtraObj, MacOS, Unit}, GHC.SysTools.{Elf, Info} and GHC.Unit.Info of GHC 9.8.4, for macOS and Linux.
 namespace fhc.ghc
 
 /// `waysTag` of the ways that only the runtime system knows
@@ -69,6 +69,19 @@ priv fn own_frameworks(f: Flags) -> Vec<str> {
     out
 }
 
+/// The directories of libraries, as words for the C compiler: `get_pkg_lib_path_opts`. On Linux a program or library that is linked with shared libraries names
+/// their directories itself; on macOS `add_rpaths` adds them afterwards.
+priv fn directory_words(dirs: Vec<str>, f: Flags, s: Settings, is_program: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in dirs {
+        out.push("-L$d")
+        if !f.dynamic || s.target.format() != .Elf { continue }
+        if is_program { out.append_move(["-Xlinker", "-rpath-link", "-Xlinker", d.clone()]) }
+        if f.set_rpaths { out.append_move(["-Xlinker", "-rpath", "-Xlinker", d.clone()]) }
+    }
+    out
+}
+
 /// The words at the end of all commands for the linker of macOS
 priv const LAST_WORDS: [str; 2] = ["-Wl,-dead_strip_dylibs", "-Wl,-headerpad,8000"]
 
@@ -84,8 +97,8 @@ struct Linked { to: str, said: str, failed: str }
 /// Links objects that were compiled just now, and what the command line names. `direct` are the units from which modules are imported; in one-shot mode GHC
 /// doesn't know them.
 fn link(objects: Vec<str>, direct: Vec<str>, f: Flags, s: Settings, units: UnitState) -> Linked
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { NotOurs } {
-    if s.target.os != .MacOs { fail NotOurs { why: "linking for ${s.target.shown()}" } }
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, fhc.limit.Kernel } fails { NotOurs } {
+    if !(s.target.os is .MacOs | .Linux) { fail NotOurs { why: "linking for ${s.target.shown()}" } }
     match f.link {
         .Program => link_program(objects, units.linked(direct)?, f, s, units)?
         .Dynamic => link_library(objects, units.linked(direct)?, f, s)?
@@ -94,8 +107,8 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock }
 }
 
 /// `linkingNeeded`: nothing if the program is newer than all its parts, else what GHC says about it, which is empty if there is no program yet. `linked` are the units
-/// whose libraries it has.
-fn Flags.why_link(f: Flags, objects: Vec<str>, linked: Vec<GhcUnit>) -> Option<str> needs { std.sys.Fs } fails { NotOurs } {
+/// whose libraries it has, and `all` those that `link` gets.
+fn Flags.why_link(f: Flags, objects: Vec<str>, linked: Vec<GhcUnit>, all: Vec<GhcUnit>, s: Settings) -> Option<str> needs { std.sys.Fs } fails { NotOurs } {
     let .Some(program) = fhc.cabal.stat_of(f.program()) else { return .Some("") }
     let since = program.modified.ns
     let parts = objects.clone()
@@ -105,12 +118,14 @@ fn Flags.why_link(f: Flags, objects: Vec<str>, linked: Vec<GhcUnit>) -> Option<s
         let dirs = library_dirs([u.clone()], f)
         for l in u.libraries(f)? {
             // `findHSLib`
-            let file = if f.dynamic { "lib$l.dylib" } else { "lib$l.a" }
+            let file = if f.dynamic { s.target.library(l) } else { "lib$l.a" }
             let found = ""
             for d in dirs { if found == "" && fhc.cabal.is_file(fhc.cabal.in_dir(d, file)) { found = fhc.cabal.in_dir(d, file) } }
             if changed_since(found, since) { return .Some("Library changed") }
         }
     }
+    // `checkLinkInfo`
+    if s.target.format() == .Elf && note_of(f.program()) != .Some(link_info(UnitWords.of(all, f)?, f)) { return .Some("Flags changed") }
     .None
 }
 
@@ -118,44 +133,86 @@ fn Flags.why_link(f: Flags, objects: Vec<str>, linked: Vec<GhcUnit>) -> Option<s
 priv fn changed_since(path: str, since: i64) -> bool needs { std.sys.Fs } { if fhc.cabal.stat_of(path) is .Some(x) { x.modified.ns > since } else { true } }
 
 /// `runLink`: the C compiler that calls the linker, with its first words and the user's last ones. It writes `to`.
-priv fn run_linker(to: str, args: Vec<str>, f: Flags, s: Settings) -> Linked needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { NotOurs } {
+priv fn run_linker(to: str, args: Vec<str>, f: Flags, s: Settings) -> Linked needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, fhc.limit.Kernel } fails { NotOurs } {
     let all: Vec<str> = []
     if f.linker is .None {
         all.append_move(s.words("C compiler flags")?)
         all.append_move(s.words("C compiler link flags")?)
     }
+    let program = f.linker ?? s.text("C compiler command")?
+    if s.target.format() == .Elf { all.push(needed_word(program, all, f)?) }
     all.append_cloned(args)
     all.append_cloned(f.link_options)
-    let program = f.linker ?? s.text("C compiler command")?
     let (code, said) = run_and_listen(program, all)?
     Linked { to: to.clone(), said: f.words_of(said)?, failed: if code == 0 { "" } else { failed_in(program, "Linker", code) } }
 }
 
+/// `getLinkerInfo` and `neededLinkArgs`: all of Linux's linkers have to be told that a library is needed even if nothing in it is used.
+priv fn needed_word(program: str, first: Vec<str>, f: Flags) -> str needs { std.sys.Process } fails { NotOurs } {
+    let c = std.sys.command(program)
+    c.args = ["-Wl,--version"]
+    c.args.append_cloned(first)
+    c.args.append_cloned(f.link_options)
+    let out = std.sys.Process.run_status(c) catch { _ => fail NotOurs { why: "$program can't be started" } }
+    let known = std.text.lines(out.stdout).any({ l => l.starts_with("GNU ld") || l.starts_with("GNU gold") || l.starts_with("LLD") || l.contains(" LLD ") })
+    if !known { fail NotOurs { why: "an unknown linker" } }
+    "-Wl,--no-as-needed"
+}
+
+/// Where GHC would put the files that it makes for the linker, and the number that the first one gets (`newTempName`). In ELF their names are visible: the C compiler writes that of
+/// `ghc_1.c` into the object, the linker takes it over into the program, and both files are in messages about a missing `main`.
+priv struct LinkFolder { path: str, number: u64 }
+
+fn LinkFolder.of(f: Flags) -> LinkFolder needs { std.sys.Process, std.sys.Env } { LinkFolder { path: "${f.temp_dir ?? std.sys.Env.var("TMPDIR") ?? "/tmp"}/ghc${std.sys.Process.pid()}_0", number: f.files_before + 1 } }
+
+fn LinkFolder.file(l: LinkFolder, after: u64, end: str) -> str { "${l.path}/ghc_${l.number + after}.$end" }
+
 /// `linkBinary`
 priv fn link_program(objects: Vec<str>, linked: Vec<GhcUnit>, f: Flags, s: Settings, units: UnitState) -> Linked
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { NotOurs } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, fhc.limit.Kernel } fails { NotOurs } {
     let to = f.program()
     let w = UnitWords.of(linked, f)?
     let args: Vec<str> = ["-o", to.clone()]
     if s.is_on("target has libm")? { args.push("-lm") }
     if f.pic_program { args.push("-pie") } else if s.is_on("C compiler supports -no-pie")? && f.cc is .None && f.linker is .None { args.push("-no-pie") }
     if !f.compact_unwind && s.is_on("ld supports compact unwind")? { args.push("-Wl,-no_compact_unwind") }
-    if s.is_on("ld is GNU ld")? { fail NotOurs { why: "another linker" } }
+    if s.is_on("ld is GNU ld")? && !f.whole_archives { args.push("-Wl,--gc-sections") }
     args.append_cloned(objects)
     for d in f.library_dirs { args.push("-L$d") }
     args.append_cloned(f.link_inputs)
     args.append_move(own_frameworks(f))
-    for d in w.dirs { args.push("-L$d") }
-    if !f.no_main { args.push(start_object(f, s, units)?) }
+    args.append_move(directory_words(w.dirs, f, s, true))
+    let folder = LinkFolder.of(f)
+    let note = ""
+    defer { if note != "" { std.sys.Fs.remove_tree(folder.path) catch { _ => () } } }
+    let start = if f.no_main { "" } else { start_object(f, s, units, folder.number)? }
+    if s.target.format() == .Elf {
+        std.sys.Fs.make_dir_all(folder.path) catch { _ => fail NotOurs { why: "${folder.path} can't be made" } }
+        note = folder.file(3, "o")
+        if start != "" {
+            std.sys.Fs.copy_file(start, folder.file(1, "o")) catch { _ => fail NotOurs { why: "${folder.path} can't be written" } }
+            start = folder.file(1, "o")
+        }
+        note_object(link_info(w, f), folder.file(2, "s"), note, f, s)?
+    }
+    if start != "" { args.push(start.clone()) }
+    if note != "" { args.push(note.clone()) }
     args.append_cloned(w.options)
-    if f.whole_archives { args.push("-Wl,-all_load") } else { args.push("-Wl,-dead_strip") }
-    args.append_cloned(w.haskell)
-    args.append_cloned(w.extra)
-    args.append_cloned(w.frameworks)
-    args.append_move(LAST_WORDS.to_vec())
+    if note != "" {
+        if f.whole_archives { args.push("-Wl,--whole-archive") }
+        args.append_cloned(w.haskell)
+        if f.whole_archives { args.push("-Wl,--no-whole-archive") }
+        args.append_cloned(w.extra)
+    } else {
+        args.push(if f.whole_archives { "-Wl,-all_load" } else { "-Wl,-dead_strip" })
+        args.append_cloned(w.haskell)
+        args.append_cloned(w.extra)
+        args.append_cloned(w.frameworks)
+        args.append_move(LAST_WORDS.to_vec())
+    }
     let r = run_linker(to, args, f, s)?
     if f.no_main && f.sets_runtime() { r.said = "${vain_options("-no-hs-main")}${r.said}" }
-    if f.set_rpaths && r.failed == "" { add_rpaths(to, w.dirs, s)? }
+    if note == "" && f.set_rpaths && r.failed == "" { add_rpaths(to, w.dirs, s)? }
     r
 }
 
@@ -166,10 +223,26 @@ priv fn vain_options(why: str) -> str {
 
 /// `linkDynLib`
 priv fn link_library(objects: Vec<str>, all: Vec<GhcUnit>, f: Flags, s: Settings) -> Linked
-needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { NotOurs } {
+needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, fhc.limit.Kernel } fails { NotOurs } {
     let to = f.program()
     let linked = [u.clone() for u in all if f.link_runtime || u.id != "rts"]
     let w = UnitWords.of(linked, f)?
+    let dirs = library_dirs(all, f)
+    if s.target.format() == .Elf {
+        let args: Vec<str> = if s.is_on("target has libm")? { ["-lm"] } else { [] }
+        args.append_move(["-o", to.clone()])
+        args.append_cloned(objects)
+        args.append_move(["-shared", "-Wl,-Bsymbolic", "-Wl,-h,${fhc.cabal.file_name(to)}"])
+        args.append_cloned(f.link_inputs)
+        for d in f.library_dirs { args.push("-L$d") }
+        args.append_move(directory_words(dirs, f, s, false))
+        args.append_cloned(w.haskell)
+        args.append_cloned(w.extra)
+        args.append_cloned(w.options)
+        let r = run_linker(to, args, f, s)?
+        if f.sets_runtime() { r.said = "${vain_options("-shared")}${r.said}" }
+        return r
+    }
     let args: Vec<str> = ["-dynamiclib", "-o", to.clone()]
     args.append_cloned(objects)
     args.append_move(["-undefined", "dynamic_lookup"])
@@ -179,7 +252,6 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { NotOur
     for d in f.library_dirs { args.push("-L$d") }
     args.append_cloned(f.link_inputs)
     args.append_move(own_frameworks(f))
-    let dirs = library_dirs(all, f)
     for d in dirs { args.push("-L$d") }
     args.append_cloned(w.haskell)
     args.append_cloned(w.extra)
@@ -192,6 +264,62 @@ needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { NotOur
     r
 }
 
+/// `getLinkInfo`: the words with which a program is linked. On Linux they are in the program, so that GHC links it again if they change.
+priv fn link_info(w: UnitWords, f: Flags) -> str {
+    let runtime = if f.rts_options is .Some(o) { "Just ${fhc.cabal.haskell_string(o)}" } else { "Nothing" }
+    let units = "(${shown_list(w.haskell)},${shown_list(w.extra)},${shown_list(w.options)})"
+    "($units,[],$runtime,${f.rts_allowed},${if f.no_main { "True" } else { "False" }},${shown_list(f.link_inputs)},${shown_list(f.link_options)})"
+}
+
+/// A list of strings as Haskell shows it
+priv fn shown_list(words: Vec<str>) -> str { "[${std.text.join([fhc.cabal.haskell_string(w) for w in words], ",")}]" }
+
+/// The section of a program that has `link_info`, and the name of the note in it
+priv const LINK_INFO: str = ".debug-ghc-link-info"
+priv const LINK_NOTE: str = "GHC link info"
+
+/// The assembler's text for that section: `makeElfNote`
+fn note_text(info: str, t: fhc.target.Target) -> str {
+    let sort = if t.arch == .Arm64 { "%" } else { "@" }
+    let escaped = info.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'")
+    "\t.section $LINK_INFO,\"\",${sort}note\n\t.balign 4\n\t.4byte ${LINK_NOTE.len() + 1}\n\t.4byte ${info.len()}\n\t.4byte 0\n\t.asciz \"$LINK_NOTE\"\n\t.balign 4\n\t.ascii \"$escaped\"\n\t.balign 4\n.section .note.GNU-stack,\"\",${sort}progbits\n"
+}
+
+/// Makes the object file `to` with that section. `text` is where the assembler's text for it goes.
+priv fn note_object(info: str, text: str, to: str, f: Flags, s: Settings) needs { std.sys.Fs, std.sys.Process } fails { NotOurs } {
+    std.sys.Fs.write_atomic(text, note_text(info, s.target)) catch { _ => fail NotOurs { why: "$text can't be written" } }
+    let args: Vec<str> = ["-c", text.clone(), "-o", to.clone()]
+    args.append_move(user_options(s.words("C compiler flags")?, f.cc_options))
+    run_quietly(f.cc ?? s.text("C compiler command")?, args)?
+}
+
+/// `readElfNoteAsString`: what `note_text` left in a program. Nothing if it isn't there.
+fn note_of(program: str) -> Option<str> needs { std.sys.Fs } {
+    let section = section_of(program, LINK_INFO) catch { _ => return .None }
+    let from = 12 + LINK_NOTE.len() + 3
+    if section.len() < from || word_at(section, 4) > section.len() - from { return .None }
+    .Some(std.text.from_utf8_lossy(section[from..from + word_at(section, 4)]))
+}
+
+/// The contents of a section of an ELF file for 64 bits: nothing if there is no such section
+priv fn section_of(path: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, 64)?
+    if word_at(head, 0) != 0x464c_457f || head[4] != 2 { return Vec.new<u8>() }
+    // Each section has 64 bytes in this table: its name's place among the names, then at 24 its place in the file and its length.
+    let count = std.bytes.load_u16_le(head, 0x3c).to_u64()
+    let table = std.sys.Fs.read_exact_at(fd, std.bytes.load_u64_le(head, 0x28), count * 64)?
+    let names_at = std.bytes.load_u16_le(head, 0x3e).to_u64() * 64
+    let names = std.sys.Fs.read_exact_at(fd, std.bytes.load_u64_le(table, names_at + 24), std.bytes.load_u64_le(table, names_at + 32))?
+    for i in 0..count {
+        let from = word_at(table, i * 64)
+        if std.text.from_utf8_lossy(names[from..std.bytes.find_byte(names, from, names.len(), 0)]) != name { continue }
+        return std.sys.Fs.read_exact_at(fd, std.bytes.load_u64_le(table, i * 64 + 24), std.bytes.load_u64_le(table, i * 64 + 32))?
+    }
+    Vec.new<u8>()
+}
+
 /// The C text of `mkExtraObjToLinkIntoBinary`: C's `main`, which starts the runtime system
 fn start_text(f: Flags) -> str {
     let hints = if f.rts_hints { "true" } else { "false" }
@@ -200,8 +328,8 @@ fn start_text(f: Flags) -> str {
     "#include <Rts.h>\nextern StgClosure ZCMain_main_closure;\nint main(int argc, char *argv[])\n{\n RtsConfig __conf = defaultRtsConfig;\n __conf.rts_opts_enabled = ${f.rts_allowed};\n __conf.rts_opts_suggestions = $hints;\n__conf.keep_cafs = $keep_cafs;\n$options __conf.rts_hs_main = true;\n return hs_main(argc,argv,&ZCMain_main_closure,__conf);\n}\n\n\n"
 }
 
-/// The object file of `start_text`. Programs with the same options share it, as long as no header changes that it was made from.
-priv fn start_object(f: Flags, s: Settings, units: UnitState) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { NotOurs } {
+/// The object file of `start_text`. Programs with the same options share it, as long as no header changes that it was made from. In ELF it has the name of the C file, and with it `number`.
+priv fn start_object(f: Flags, s: Settings, units: UnitState, number: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { NotOurs } {
     let text = start_text(f)
     let program = f.cc ?? s.text("C compiler command")?
     let options = f.pic_options()
@@ -209,22 +337,22 @@ priv fn start_object(f: Flags, s: Settings, units: UnitState) -> str needs { std
     for d in units.unit(rts)?.raw.words(fhc.ghc_pkg.INCLUDE_DIRS) { options.push("-I$d") }
     options.append_move(user_options(s.words("C compiler flags")?, f.cc_options))
     let dir = "${shared_dir()}/start"
-    let file = "$dir/${fhc.drive.digest(std.bytes.of_str("$text$program\n${std.text.join(options, "\n")}"))}"
+    let name = if s.target.format() == .Elf { "ghc_$number.c" } else { "ghc.c" }
+    let file = "$dir/${fhc.drive.digest(std.bytes.of_str("$text$program\n$name\n${std.text.join(options, "\n")}"))}"
     if kept("$file.marks") is .Some(marks) && marks_hold(marks) { return "$file.o" }
-    std.sys.Fs.make_dir_all(dir) catch { _ => fail NotOurs { why: "$dir can't be made" } }
     // Each process and thread writes files of its own.
     let mine = "$file.${std.sys.Process.pid()}.${std.sys.Clock.now()}"
-    defer {
-        for end in ["c", "o", "d"] { std.sys.Fs.remove("$mine.$end") catch { _ => () } }
-    }
-    std.sys.Fs.write_atomic("$mine.c", text) catch { _ => fail NotOurs { why: "$dir can't be written" } }
-    let args: Vec<str> = ["-c", "$mine.c", "-o", "$mine.o"]
+    std.sys.Fs.make_dir_all(mine) catch { _ => fail NotOurs { why: "$dir can't be made" } }
+    defer { std.sys.Fs.remove_tree(mine) catch { _ => () } }
+    let source = "$mine/$name"
+    std.sys.Fs.write_atomic(source, text) catch { _ => fail NotOurs { why: "$dir can't be written" } }
+    let args: Vec<str> = ["-c", source.clone(), "-o", "$mine/o"]
     args.append_move(options)
-    args.append_move(["-MD", "-MF", "$mine.d"])
+    args.append_move(["-MD", "-MF", "$mine/d"])
     run_quietly(program, args)?
     let marks = file_mark(program)
-    for path in read_dependencies(kept("$mine.d") ?? "") { if path != "$mine.c" { marks.push("\n${file_mark(path)}") } }
-    std.sys.Fs.rename("$mine.o", "$file.o") catch { _ => fail NotOurs { why: "$dir can't be written" } }
+    for path in read_dependencies(kept("$mine/d") ?? "") { if path != source { marks.push("\n${file_mark(path)}") } }
+    std.sys.Fs.rename("$mine/o", "$file.o") catch { _ => fail NotOurs { why: "$dir can't be written" } }
     std.sys.Fs.write_atomic("$file.marks", marks) catch { _ => () }
     "$file.o"
 }
@@ -320,5 +448,15 @@ test "the start of a program" {
     provide { std.sys.Host } {
         let f = Flags.read(CommandWords.read(["-rtsopts", "-with-rtsopts=-N \"x\"", "a.o"])?)?
         assert start_text(f).contains(" __conf.rts_opts_enabled = RtsOptsAll;\n __conf.rts_opts_suggestions = true;\n__conf.keep_cafs = false;\n    __conf.rts_opts= \"-N \\\"x\\\"\";\n __conf.rts_hs_main = true;")
+    }
+}
+
+test "how a program for Linux was linked" {
+    provide { std.sys.Host } {
+        let f = Flags.read(CommandWords.read(["-with-rtsopts=-N", "-optl-s", "a.o", "-lz"])?)?
+        let info = link_info(UnitWords { dirs: ["/x"], haskell: ["-lHSbase-1"], extra: ["-lm"], options: ["-Wl,-u,x\"y"], frameworks: [] }, f)
+        assert info == "(([\"-lHSbase-1\"],[\"-lm\"],[\"-Wl,-u,x\\\"y\"]),[],Just \"-N\",RtsOptsSafeOnly,False,[\"-lz\"],[\"-s\"])"
+        let text = note_text(info, fhc.target.Target.of_names("ArchX86_64", "OSLinux"))
+        assert text.starts_with("\t.section .debug-ghc-link-info,\"\",@note\n\t.balign 4\n\t.4byte 14\n\t.4byte ${info.len()}\n") && text.contains("Just \\\"-N\\\"")
     }
 }

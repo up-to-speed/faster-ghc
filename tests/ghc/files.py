@@ -3,6 +3,7 @@
 import bisect
 import importlib.util
 import os
+import struct
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 
@@ -16,6 +17,9 @@ def script(name, path):
 
 each = script("each", os.path.dirname(HERE) + "/packages/each.py")
 hie = script("hie", HERE + "/hie.py")
+
+
+MACH_O, ELF = b"\xcf\xfa\xed\xfe", b"\x7fELF"
 
 
 class Machine:
@@ -84,7 +88,7 @@ def interface(data, checksums):
     loaded = []
     for checksum, content in checksums.items():
         written = number(int.from_bytes(checksum[:8], "big")) + number(int.from_bytes(checksum[8:], "big"))
-        if content[:4] == b"\xcf\xfa\xed\xfe" and data.find(written) >= 0:
+        if content[:4] in (MACH_O, ELF) and data.find(written) >= 0:
             loaded.append((data.find(written), loose("", content, {})))
     if not loaded:
         return data
@@ -100,7 +104,9 @@ def loose(name, data, checksums):
         return data
     if data[:3] == b"HIE":
         return "\n".join(hie.Hie(data, loose=True).text_lines()).encode()
-    if data[:4] != b"\xcf\xfa\xed\xfe":
+    if data[:4] == ELF:
+        return loose_elf(data)
+    if data[:4] != MACH_O:
         return b"code: " + data
     sections, symbols = each.shape(data)
     if data[12:16] != b"\1\0\0\0":
@@ -115,4 +121,24 @@ def loose(name, data, checksums):
             inside = at >= 0 and about[0].startswith(b"__data") and is_table(starts[at][1], first.get(starts[at][0], b""))
             found.append((starts[at][0] if inside else about[1] + place, kind, target))
         out.append((about, sorted(found, key=repr)))
+    return repr((out, symbols)).encode()
+
+
+def loose_elf(data):
+    sections, symbols = each.shape(data)
+    if struct.unpack_from("<H", data, 16)[0] != 1:
+        return repr(sorted(s[0] for s in symbols if s[1] >> 4 and s[3])).encode()
+    out = []
+    for name, sort, *about, inside in sections:
+        if sort == 4:  # The references of another section, whose number is the second of the last ones
+            of = about[-1][1]
+            starts = sorted((s[4], s[0]) for s in symbols if s[3] == of and s[1] & 15 != 3)
+            first = {place: target[0] for place, _, target, _ in inside}
+            found = []
+            for place, kind, target, more in inside:
+                at = bisect.bisect_right(starts, (place, b"\xff")) - 1
+                table = at >= 0 and b"data" in name and is_table(starts[at][1], first.get(starts[at][0], b""))
+                found.append((starts[at][0] if table else place, kind, target, more))
+            inside = sorted(found, key=repr)
+        out.append((name, sort, about, inside))
     return repr((out, symbols)).encode()

@@ -193,6 +193,7 @@ check "and cabal builds it again if asked" 0 "^Other.dyn_o$" echo $(ls $program/
 check "and the plan where cabal puts it" 0 "$PWD/$place/t/app-test/build/app-test/app-test\"" cat dist-newstyle/cache/plan.json
 "$fhc" test app-test --test-show-details=streaming >/dev/null
 check "a suite's log is where cabal puts it, with all that the suite printed" 0 "^Test suite app-test: RUNNING... shapes .* hello  Test suite app-test: PASS Test suite logged to: " tr '\n' ' ' <$place/t/app-test/test/app-1.0-app-test.log
+check "and its result for programs, as cabal writes it" 0 '^PackageLog .package = PackageIdentifier .pkgName = PackageName "app", pkgVersion = mkVersion .1,0.., .* testResult = Pass., logFile = "/.*/app-1.0-app-test.log"' cat $place/t/app-test/test/app-1.0.log
 # GHCi loads GHC's own kind of files, and only the exact compiler makes those.
 ask() { local words=$1; shift; printf '%s\n' "$words" | "$fhc" repl "$@"; }
 if [ -z "$FHC_COMPILER" ]; then
@@ -560,6 +561,102 @@ printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot 
 sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
 # GHC names its copy of the text that the module's own preprocessor made.
 check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error: \[GHC-39999\]" "$fhc" build all
+
+# cabal builds a package at once if its description is in an old format. fhc builds each of its components, as for other packages, under the names that cabal gives them.
+mkdir -p "$tmp/old/"{src,app}; cd "$tmp/old" || exit 1
+printf 'packages: .\n' >cabal.project
+printf 'Name: old\nVersion: 1.0\nCabal-Version: >= 1.6\nBuild-Type: Simple\nLibrary\n  Build-Depends: base\n  Hs-Source-Dirs: src\n  Exposed-Modules: Old\n' >old.cabal
+printf 'module Old (old) where\nold :: Int -> String\nold n = "old " ++ show n\n' >src/Old.hs
+for p in one two; do
+    printf 'Executable %s\n  Build-Depends: base\n  Hs-Source-Dirs: app, src\n  Main-Is: %s.hs\n  Other-Modules: Old\n' $p $p >>old.cabal
+    printf 'module Main (main) where\nimport Old\nmain :: IO ()\nmain = putStrLn (old (length "%s"))\n' $p >app/$p.hs
+done
+check "a package whose description is in an old format is built by fhc" 0 '!leaving this to cabal|rror' "$fhc" build all -v2
+check "each of its programs can be run" 0 '^old 3$' "$fhc" run -v0 two
+plan >"$tmp/plan"
+FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1; rm dist-newstyle/fhc/plan.json; FHC_PLANNER=cabal "$fhc" build all >/dev/null 2>&1
+check "cabal's own plan has the same units" 0 "^same$" sh -c 'cmp "$1" "$2" && echo same' sh "$tmp/plan" <(plan)
+"$fhc" clean
+
+# A module can come through another package that passes it on (`reexported-modules`), and under another name (`mixins`).
+mkdir -p "$tmp/passed/"{low/Low,high,app}; cd "$tmp/passed" || exit 1
+printf 'packages: low high app\n' >cabal.project
+described() { printf 'cabal-version: 3.0\nname: %s\nversion: 1.0\n%s\n  default-language: Haskell2010\n  build-depends: base, ' $1 "$2"; } # NAME KIND; the last field goes on
+{ described low library; printf 'base\n  exposed-modules: Low, Low.Other, Low.Prelude\n'; } >low/low.cabal
+printf 'module Low where\nlow :: Int\nlow = 1\n' >low/Low.hs
+printf 'module Low.Other where\nother :: Int\nother = 2\n' >low/Low/Other.hs
+printf 'module Low.Prelude (module Prelude, say) where\nsay :: String -> IO ()\nsay = putStrLn\n' >low/Low/Prelude.hs
+{ described high library; printf 'low\n  exposed-modules: High\n  reexported-modules: Low, low:Low.Other as High.Other\n'; } >high/high.cabal
+printf 'module High where\nhigh :: Int\nhigh = 3\n' >high/High.hs
+{ described app 'executable app'; printf 'high\n  main-is: Main.hs\n'; } >app/app.cabal
+printf 'module Main where\nimport High\nimport High.Other\nimport Low\nmain :: IO ()\nmain = putStrLn ("sum " ++ show (toInteger low + toInteger other + toInteger high))\n' >app/Main.hs
+check "a program uses modules that a library passes on" 0 '^sum 6$' "$fhc" run -v0 app
+change low/Low.hs 's/Int/Integer/; s/= 1/= 70000000000000000000000/'
+check "and is compiled again if they change" 0 '^sum 70000000000000000000005$' "$fhc" run -v0 app
+{ described app 'executable app'; printf 'high, low\n  main-is: Main.hs\n  mixins: base hiding (Prelude), low (Low as Under, Low.Prelude as Prelude), high hiding (Low)\n'; } >app/app.cabal
+printf 'module Main where\nimport High\nimport High.Other\nimport Under\nmain :: IO ()\nmain = say ("sum " ++ show (toInteger low + toInteger other + toInteger high))\n' >app/Main.hs
+check "mixins give modules other names" 0 '^sum 70000000000000000000005$' "$fhc" run -v0 app
+[ "$FHC_COMPILER" = ghc ] || check "without cabal" 0 '!leaving this to cabal|rror' "$fhc" build all -v2
+change low/Low.hs 's/^low = 7/low = 8/'
+check "and changes behind them count" 0 '^sum 80000000000000000000005$' "$fhc" run -v0 app
+printf 'module Front (module Under) where\nimport Under\n' >app/Front.hs; change app/app.cabal 's/^  main-is: .*/&\n  other-modules: Front/'
+change app/Main.hs 's/^import Under/import Front/'; "$fhc" build all >/dev/null 2>&1
+printf 'more :: Int\nmore = 1\n' >>low/Low.hs; change app/Main.hs 's/toInteger low/toInteger more/'
+check "a module that passes one on by its new name has what is new in it" 0 '^sum 6$' "$fhc" run -v0 app
+change app/app.cabal '/other-modules/d'; change app/Main.hs 's/^import Front/import Low/; s/toInteger more/toInteger low/'
+check "the old names are gone" 1 "^(app/)?Main.hs:4:1: error: \\[GHC-87110\\]" "$fhc" build all
+change app/Main.hs 's/^import Low/import Under/'; "$fhc" build all >/dev/null 2>&1
+change low/Low/Prelude.hs 's/putStrLn/putStrLn . ("so " ++)/'
+check "a change in a Prelude of the project reaches modules that don't name it" 0 '^so sum 80000000000000000000005$' "$fhc" run -v0 app
+change high/high.cabal 's/High.Other$/High.Other, base:Data.List as High.List/'
+change app/Main.hs 's/^import High$/&\nimport High.List (sort)/; s/"sum "/(sort "sum ")/'
+check "a library passes on a module of a package that isn't the project's" 0 '^so  msu8' "$fhc" run -v0 app
+change high/high.cabal 's/base:Data.List as High.List/base:Data.Char as High.List/'
+# GHC keeps what it has compiled if both modules are in the same package.
+[ "$FHC_COMPILER" = ghc ] || check "if that is another one, those that import it notice" 1 "^app/Main.hs:3:19: error: \\[GHC-61689\\]" "$fhc" build all
+change high/high.cabal 's/base:Data.Char as High.List/base:Data.List as High.List/'
+change low/low.cabal 's/Low, Low.Other,/Low,/; $s/$/\n  other-modules: Low.Other/'; change high/high.cabal 's/, low:Low.Other as High.Other//'
+printf 'module Main where\nimport Low\nimport Low.Other\nmain :: IO ()\nmain = print (toInteger low + toInteger other)\n' >app/Main.hs; change app/app.cabal '/mixins/d'
+check "a module that its package hides can't be imported" 1 "hidden module in the package .low-1.0" "$fhc" build all
+change low/low.cabal 's/Low, /Low, Low.Other, /; /other-modules/d'
+check "once it is offered it can" 0 '^80000000000000000000002$' "$fhc" run -v0 app
+change low/low.cabal 's/Low, Low.Other,/Low,/; $s/$/\n  other-modules: Low.Other/'
+check "and not when it is hidden again, though the file that imports it hasn't changed" 1 "hidden module in the package .low-1.0" "$fhc" build all
+"$fhc" clean; cd "$tmp/project" || exit 1
+
+# A program of the project is there before the component whose build runs it, here to make a module.
+mkdir -p "$tmp/tools/"{twice/app,made}; cd "$tmp/tools" || exit 1
+printf 'packages: twice made\n' >cabal.project
+{ described twice library; printf 'base\n  exposed-modules: Twice\nexecutable twice\n  default-language: Haskell2010\n  hs-source-dirs: app\n  main-is: Main.hs\n  build-depends: base, twice\n'; } >twice/twice.cabal
+printf 'module Twice where\nby :: String\nby = "2 *"\n' >twice/Twice.hs
+printf 'import System.Environment\nimport Twice\nmain :: IO ()\nmain = do\n  [_, from, to] <- getArgs\n  readFile from >>= writeFile to . concatMap (\\c -> if c == toEnum 64 then by else [c])\n' >twice/app/Main.hs
+{ described made 'executable made'; printf 'base\n  main-is: Main.hs\n  other-modules: Made\n  build-tool-depends: twice:twice\n'; } >made/made.cabal
+printf '{-# OPTIONS_GHC -F -pgmF twice #-}\nmodule Made where\nmade :: Int\nmade = @ 21\n' >made/Made.hs
+printf 'import Made\nmain :: IO ()\nmain = print made\n' >made/Main.hs
+check "fhc check has a program of the project ready when another package needs it" 0 'Compiling Made' "$fhc" check made
+check "a build has it, too" 0 '^42$' "$fhc" run -v0 made
+if ported && [ "$FHC_COMPILER" != ghc ]; then
+change twice/Twice.hs 's/2/3/'
+check "a change to it reaches what it makes" 0 '^63$' "$fhc" run -v0 made
+fi
+check "then there is nothing to do" 0 '^Up to date$' "$fhc" build all
+change twice/Twice.hs 's/^by = /by = 1 : /'
+check "nothing is built that needs it while it doesn't compile" 1 '^Failed to build twice-1.0 \(which is required by exe:made from made-1.0\)' "$fhc" build all
+"$fhc" clean; cd "$tmp/project" || exit 1
+
+# The imports of a module can stand in a C header.
+mkdir -p "$tmp/included/src"; cd "$tmp/included" || exit 1
+printf 'packages: .\n' >cabal.project
+{ described included 'executable included'; printf 'containers\n  hs-source-dirs: src\n  include-dirs: src\n  main-is: Main.hs\n  other-modules: Below, Words\n'; } >included.cabal
+printf '#ifndef WITHOUT_WORDS\nimport Words\n#endif\nimport Below\n' >src/imports.h
+printf '{-# LANGUAGE CPP #-}\nmodule Main where\n#include "imports.h"\nmain :: IO ()\nmain = putStrLn (word ++ show (toInteger below))\n' >src/Main.hs
+printf 'module Below where\nbelow :: Int\nbelow = 1\n' >src/Below.hs
+printf 'module Words where\nword :: String\nword = "number "\n' >src/Words.hs
+check "a module gets the imports that stand in a header" 0 '^number 1$' "$fhc" run -v0 included
+change src/Below.hs 's/Int/Integer/; s/= 1/= 20000000000000000000000/'
+[ -n "$FHC_COMPILER" ] || check "fhc compiles it itself" 0 '!GHC compiles|rror' "$fhc" build all -v2
+check "what changes in those modules reaches it" 0 '^number 20000000000000000000000$' "$fhc" run -v0 included
+"$fhc" clean; cd "$tmp/project" || exit 1
 
 if [ "$FHC_COMPILER" = ghc ]; then
 # fhc's helpers don't compile with every GHC there will be. Then cabal and GHC do what fhc can't do without them: build missing packages, read

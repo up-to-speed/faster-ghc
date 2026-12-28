@@ -106,7 +106,8 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
   and nothing has changed that it uses. You see the module's warnings again, but no line that says `Compiling`. A splice that reads a file and doesn't tell GHC so
   (`addDependentFile`) runs in every worktree. `FHC_SHARE=off` does without all this.
 - **fhc compiles modules again that GHC wrongly leaves alone**: those that see a changed COMPLETE pragma, annotation of a module, `OVERLAPPABLE` or the like on an instance,
-  fixity of a pattern synonym or associated type, or associated type in an instance next to its class. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
+  fixity of a pattern synonym or associated type, or associated type in an instance next to its class. The same goes for a name in `reexported-modules` that now stands for another module of
+  the same package. After such a change, `ghc --make` and cabal can build what wouldn't compile from nothing.
   After a new DEPRECATED pragma or a change of `-W` options they don't bring the warnings about compiled modules up to date; fhc does.
 
 ### Other tools get their answers sooner
@@ -176,8 +177,8 @@ fhc says so on standard error, then cabal gets the same words:
 - **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
 - **Packages** with a custom `Setup.hs`, or a `cabal-version` newer than the Cabal library that
   comes with the project's GHC.
-- **Components** that are foreign libraries or `detailed` test suites, or that use Backpack, `c2hs`
-  or `-prof`. fhc still builds the others when you name them.
+- **Components** that are foreign libraries or `detailed` test suites, or that have signatures
+  (Backpack), `.chs` files (`c2hs`) or `-prof`. fhc still builds the others when you name them.
 - **Targets** that name nothing in the project: cabal has the words for that.
 
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). If the project's GHC is 9.8.4, the port has fhc compile and link in GHC's

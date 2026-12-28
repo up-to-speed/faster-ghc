@@ -61,7 +61,7 @@ GHC prints five groups, one after the other. Within a group it sorts by place.
 
 Two options have a warning of their own, but always leave the module to GHC: `-fpackage-trust` without a Safe Haskell flag, and the old names of extensions (`-fffi`, `-farrows`).
 
-Errors that wait until the program runs (`-fdefer-type-errors`, `-fdefer-typed-holes`) go to GHC as a whole, not only for their texts: the program would have to contain the messages.
+A module with an error that waits until the program runs (`-fdefer-type-errors`, `-fdefer-typed-holes`) goes to GHC as a whole, not only for the text: the program has to contain the message.
 
 The driver itself warns about modules that are missing from the `.cabal` file (`-Wmissing-home-modules`). It also warns about packages that no module needs
 (`-Wunused-packages`), but counts a package as used if only a branch of an `#if` needs it.

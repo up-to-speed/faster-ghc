@@ -29,8 +29,12 @@ pub struct Node {
     /// The nodes it imports, as indexes into `Graph.nodes`. Its own `hs-boot` file is one of them, if some module imports that. So are modules of which it only reaches the
     /// `hs-boot` file, if GHC would have compiled them by then (`Builder.follow_make`).
     pub imports: Vec<u64>
+    /// Those of them whose names it passes on: `module N` in its export list stands for all that it may call `N.x`.
+    pub passes: Vec<u64> = []
     /// The node of that file.
     pub twin: Option<u64>
+    /// Modules of packages outside the project that it gets through one of the project's, as `UNIT:MODULE`.
+    pub borrowed: Vec<str> = []
 }
 
 /// Modules that import each other in a circle, and no `hs-boot` file breaks it. `text` is what GHC says; `file` is one of theirs.
@@ -41,7 +45,8 @@ pub struct ImportCycle { pub text: str, pub file: str }
 pub fn Graph.of(sources: [Source], installed: [Installed], target: fhc.target.Target, env: [str], root: str) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
     let cpp = Preprocessors { target, ready: [ .None for _ in sources ], headers: [], complete: Vec.filled(sources.len(), false) }
     let read = read_ahead(sources, installed, mut cpp)
-    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: move read, cpp: move cpp, env: env.to_vec() }
+    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: move read, cpp: move cpp, env: env.to_vec(), open: [ s.open_modules() for s in sources ], passed: passed_on(sources, installed), renamed: [ s.renamed() for s in sources ] }
+    b.own_prelude = b.passed.any({ all => all.any({ o => o.name == "Prelude" }) }) || b.renamed.any({ all => all.any({ r => r.modules.any({ m => m.name == "Prelude" }) }) }) || sources.any({ s => s.has_prelude() })
     for u in 0..sources.len() {
         let s = sources[u]
         if s.main != "" { let _ = b.add_file(sources, installed, u, MAIN_FILE, s.main, false)? }
@@ -56,6 +61,7 @@ pub fn Graph.of(sources: [Source], installed: [Installed], target: fhc.target.Ta
     for old in b.order {
         let n = b.nodes[old].clone()
         n.imports = [place[i] for i in n.imports]
+        n.passes = [place[i] for i in n.passes]
         if n.twin is .Some(t) { n.twin = .Some(place[t]) }
         nodes.push(move n)
     }
@@ -65,7 +71,7 @@ pub fn Graph.of(sources: [Source], installed: [Installed], target: fhc.target.Ta
 /// What `ghc --make` says about a unit before it compiles any of its modules, or nothing. If one of these warnings is an error, GHC compiles none of them.
 struct AboutUnit { text: str, fatal: bool }
 
-fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fhc.limit.Kernel } {
     let unlisted = g.unlisted(job.units)
     let unused = g.unused_packages(job)
     let out: Vec<AboutUnit> = []
@@ -83,7 +89,7 @@ fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs, s
 }
 
 /// What GHC says about files of a unit with other modules than their names say (`DriverFileModuleNameMismatch`), or nothing.
-fn Graph.about_names(g: Graph, job: Job, unit: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn Graph.about_names(g: Graph, job: Job, unit: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fhc.limit.Kernel } {
     let files = [ (m.file.clone(), m.wanted.clone()) for m in g.misnamed if m.unit == unit ]
     if files.is_empty() { return "" }
     let said = fhc.ghc.about_other_names(job.units[unit].options, files, job.root, job.tools.target)
@@ -295,9 +301,15 @@ struct Builder {
     cpp: Preprocessors
     env: Vec<str>
     misnamed: Vec<Misnamed> = []
+    /// For each unit its own modules that others can import, what else it offers, and what it sees of the units that it uses.
+    open: Vec<Set<str>>
+    passed: Vec<Vec<Offered>>
+    renamed: Vec<Vec<fhc.exact.core.Renamed>>
+    /// Whether some unit's `Prelude` may be a module of the project.
+    own_prelude: bool = false
 }
 
-/// What the graph needs of a source file. `doubtful` is `depends_on_cpp`, if the C preprocessor runs over the module.
+/// What the graph needs of a source file. `doubtful`: whether only the C preprocessor can tell what the module imports, if it runs over the module.
 struct Text { hash: str, size: u64, runs: bool, header: Header, doubtful: bool }
 
 fn Text.of(u: Source, file: str) -> Text needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -305,8 +317,24 @@ fn Text.of(u: Source, file: str) -> Text needs { std.sys.Fs } fails { std.sys.Io
     let (hash, size, runs) = (digest(text), text.len(), may_run_code(text))
     if file.contains(".lhs") { text = unlit(text) }
     let h = header(text)
-    let doubtful = fhc.cabal.is_on("CPP", false, u.options, h) && depends_on_cpp(text)
+    let doubtful = fhc.cabal.is_on("CPP", false, u.options, h) && (depends_on_cpp(text) || u.has_imports_in_headers(text, file))
     Text { hash, size, runs, header: move h, doubtful }
+}
+
+/// Whether a C header that a module includes has a part of the module in it: its name, or some of its imports. In `vault` that is the whole module.
+fn Source.has_imports_in_headers(u: Source, text: [u8], file: str) -> bool needs { std.sys.Fs } {
+    let dirs: Vec<str> = [std.path.parent(file) catch { NotFound => "." }]
+    for o in u.options { if o.starts_with("-I") && o.len() > 2 { dirs.push(within(u.dir, o[2..].clone())) } }
+    for line in included(text) {
+        let parts = line.split("\"")
+        if parts.len() < 3 || !parts[1].ends_with(".h") { continue }
+        for d in dirs {
+            let found = std.sys.Fs.read("$d/${parts[1]}") catch { _ => continue }
+            if starts_line(found, "import") || starts_line(found, "module") { return true }
+            break
+        }
+    }
+    false
 }
 
 /// Reads the modules that the units list side by side, in the place where most are.
@@ -368,7 +396,7 @@ fn Preprocessors.header_of(p: Preprocessors, u: Source, unit: u64, file: str) ->
     let first = header(text)
     if !p.complete[unit] && !included(text).is_empty() || first.options.any({ o: str => is_for_cpp(o) }) { return .None }
     // What comes after the last import only matters if it brings some.
-    let made = ready.run(if includes_code(text) { text[..] } else { text[..end_of_imports(text)] }, file)
+    let made = ready.run(if includes_code(text) || u.has_imports_in_headers(text, file) { text[..] } else { text[..end_of_imports(text)] }, file)
     .Some(if made.unsure { first } else { header(made.text) })
 }
 
@@ -409,6 +437,26 @@ fn Builder.add(mut b: Builder, sources: [Source], installed: [Installed], unit: 
     .None
 }
 
+/// Which module `unit` gets from the unit `other` under a name.
+fn Builder.offered(b: Builder, sources: [Source], unit: u64, other: u64, name: str) -> Option<Offered> {
+    let .Some(original) = original_name(b.renamed[unit], sources[other].id, name) else { return .None }
+    if b.open[other].contains(original) { return .Some(Offered { name: original.clone(), unit: sources[other].id.clone(), at: .Some(other), module_: original }) }
+    for o in b.passed[other] { if o.name == original { return .Some(o.clone()) } }
+    .None
+}
+
+/// The unit's own modules that others can import. GHC refuses the import of another one, though it is there.
+fn Source.open_modules(s: Source) -> Set<str> {
+    let hidden = Set.new<str>()
+    for m in s.values_of("-hidden-module") { hidden.insert(m.clone()) }
+    let out = Set.new<str>()
+    for m in s.modules { if !hidden.contains(m) { out.insert(m.clone()) } }
+    out
+}
+
+/// Whether the unit has a module called `Prelude`, listed or not.
+fn Source.has_prelude(s: Source) -> bool needs { std.sys.Fs } { s.modules.contains("Prelude") || s.source_dirs.any({ d => exists("$d/Prelude.hs") || exists("$d/Prelude.lhs") }) }
+
 fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], unit: u64, name: str, file: str, boot: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Broken } {
     let known = b.read.remove(file)
     let found_text = if known is .Some(t) { t.clone() } else { Text.of(sources[unit], file) catch { _ => fail Broken { text: "$file: error: can't be read" } } }
@@ -426,22 +474,33 @@ fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], u
     b.at.insert("$unit $name $boot", me)
     b.state.push(1)
     b.nodes.push(Node { unit, file: file.clone(), text, hash, size, runs, header: h.clone(), boot, imports: [], twin: .None })
-    let found: Vec<u64> = []
-    for i in h.imports {
+    let (found, passes) = (Vec.new<u64>(), Vec.new<u64>())
+    let imports = h.imports.clone()
+    if b.own_prelude && imports_prelude(sources[unit].options, h) { imports.push(Import { module_name: "Prelude", boot: false, package: "", prefix: "Prelude" }) }
+    for i in imports {
         // An import that names another package means that one's module, even if the unit has one of the same name.
         let here = i.package == "" || i.package == "this" || i.package == sources[unit].package
         let own: Option<u64> = if here { b.add(sources, installed, unit, i.module_name, i.boot)? } else { .None }
         if own is .Some(n) {
             found.push(n)
+            if h.passes_on(i) { passes.push(n) }
             continue
         }
         for other in 0..sources.len() {
-            if other == unit || !sources[unit].depends.contains(sources[other].id) || !sources[other].modules.contains(i.module_name) { continue }
-            if !here && i.package != sources[other].package { continue }
-            if b.add(sources, installed, other, i.module_name, false)? is .Some(n) { found.push(n) }
+            if other == unit || !sources[unit].depends.contains(sources[other].id) || !here && i.package != sources[other].package { continue }
+            let .Some(o) = b.offered(sources, unit, other, i.module_name) else { continue }
+            let .Some(owner) = o.at else {
+                b.nodes[me].borrowed.push("${o.unit}:${o.module_}")
+                continue
+            }
+            let .Some(n) = b.add(sources, installed, owner, o.module_, false)? else { continue }
+            // Several packages can offer the same module.
+            if !found.contains(n) { found.push(n) }
+            if h.passes_on(i) { passes.push(n) }
         }
     }
     b.nodes[me].imports = move found
+    b.nodes[me].passes = move passes
     b.state[me] = 2
     b.order.push(me)
     me
@@ -563,6 +622,26 @@ test "modules come after what they import" {
         assert s.next() == .Some(1)
         s.see(1)
         assert s.next() == .Some(2)
+    }
+}
+
+test "imports reach modules that a library passes on, and those that a mixin gives another name" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.tasks.PoolTasks } {
+        for (file, text) in [("/a/A.hs", "module A where\n"), ("/a/B.hs", "module B where\n"), ("/b/C.hs", "module C where\n"), ("/m/One.hs", "import A\nimport Again\nimport Own\nmain = x\n"), ("/m/Two.hs", "module Main (main, module New) where\nimport New\nimport B\nimport Again\nmain = x\n"), ("/m/Three.hs", "import A\nmain = x\n"), ("/a/Hidden.hs", "module Hidden where\n"), ("/m/Four.hs", "import Hidden\nimport C\nmain = x\n"), ("/b/Prelude.hs", "{-# LANGUAGE NoImplicitPrelude #-}\nmodule Prelude where\n")] {
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            std.sys.Fs.write_atomic(file, text)?
+        }
+        let a = Source { id: "a-1", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: ["-hidden-module", "Hidden"], source_dirs: ["/a"], modules: ["A", "B", "Hidden"], main: "", objects: [], inputs: [], depends: [] }
+        let b = Source { id: "b-1", package: "b", component: "lib", dir: "/b", out: "/o/b", options: ["-reexported-module", "A", "-reexported-module", "a:B as Again", "-reexported-module", "C as Own"], source_dirs: ["/b"], modules: ["C"], depends: ["a-1"], ..a.clone() }
+        let four = Source { id: "four", package: "m", component: "exe:four", dir: "/m", out: "/o/four", options: [], source_dirs: ["/m"], modules: [], main: "/m/Four.hs", depends: ["a-1", "b-1"], ..a.clone() }
+        let one = Source { id: "one", package: "m", component: "exe:one", dir: "/m", out: "/o/one", source_dirs: ["/m"], modules: [], main: "/m/One.hs", depends: ["b-1"], ..a.clone() }
+        let two = Source { id: "two", component: "exe:two", out: "/o/two", options: ["-package-id", "a-1 (A as New)", "-package-id", "b-1 (Again)"], main: "/m/Two.hs", depends: ["a-1", "b-1"], ..one.clone() }
+        let three = Source { id: "three", component: "exe:three", out: "/o/three", options: [], main: "/m/Three.hs", ..two.clone() }
+        let g = Graph.of([a, b, one, two, three, four], [], fhc.target.Target {}, [], "/")?
+        let seen = [ "${n.file}: ${std.text.join([ g.nodes[i].header.name.clone() for i in n.imports ], " ")}" for n in g.nodes if n.unit > 1 ]
+        assert seen == ["/m/One.hs: A B C", "/m/Two.hs: A B", "/m/Three.hs: A", "/m/Four.hs: C"]
+        assert [ g.nodes[n.imports[0]].file.clone() for n in g.nodes if n.header.name == "C" ] == ["/b/Prelude.hs"]
+        assert [ "${n.file}: ${g.nodes[n.passes[0]].file}" for n in g.nodes if !n.passes.is_empty() ] == ["/m/Two.hs: /a/A.hs"]
     }
 }
 

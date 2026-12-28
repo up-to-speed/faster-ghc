@@ -371,7 +371,7 @@ check "splices of two packages" 0 "!^GHC compiles .*Here.hs" "$fhc" build all
 apart && check "run at the same time, each in its own directory" 0 "^together in name: +climb;together in name: +ropes;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao '[a-z]* in name: *[a-z]*' | sort -u | tr '\n' ';'"
 check "and so do threads that they start" 0 "^read by a thread: version: +0.3;read by a thread: version: +1;$" bash -c "cat $out/*/Here.dyn_o $out/*/Ropes/Here.dyn_o | grep -ao 'read by a thread: version: *[0-9.]*' | sort -u | tr '\n' ';'"
 
-# A splice that ends the server that runs it, the first time or the first two times.
+# A splice that ends the server that runs it, the first time or the first three times.
 cat >ropes/src/Ropes/Stop.hs <<'END'
 module Ropes.Stop (stop) where
 import Foreign.C (CInt (..))
@@ -390,8 +390,8 @@ change 's/^import Ropes.Here/import Ropes.Shaky (); &/' ropes/src/Ropes.hs
 shaky 1; "$fhc" build all >"$tmp/out" 2>&1; code=$?
 check "a module is compiled again if the server for its splices stops" $code "Compiling Ropes.Shaky" cat "$tmp/out"
 check "by fhc" 0 "!^GHC compiles" cat "$tmp/out"
-shaky 2
-check "GHC gets it if the second one stops, too" 0 "^GHC compiles ropes/src/Ropes/Shaky.hs: .*the splice server stopped" "$fhc" build all
+shaky 3
+check "GHC gets it if the next two stop, too" 0 "^GHC compiles ropes/src/Ropes/Shaky.hs: .*the splice server stopped" "$fhc" build all
 change 's/IO Int$/IO Integer/; s/pure n/pure (toInteger n)/' ropes/src/Ropes/Stop.hs
 "$fhc" build all >"$tmp/out" 2>&1; code=$?
 check "but not in the next build" $code "Compiling Ropes.Shaky" cat "$tmp/out"

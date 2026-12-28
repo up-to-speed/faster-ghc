@@ -34,6 +34,8 @@ pub struct Unit {
     pub tool_dirs: Vec<str>
     /// The directory where cabal would build it.
     pub place: str
+    /// Whether cabal builds all of its package at once (`CabalPlan.split`) and so names only that.
+    pub whole: bool = false
     pub about: Component
 }
 
@@ -51,7 +53,7 @@ pub struct Installed {
 }
 
 /// Increase this when the meaning of anything stored changes.
-const FORMAT: str = "fhc plan 7"
+const FORMAT: str = "fhc plan 8"
 
 /// How cabal's words begin when no versions of the packages fit together.
 const NO_PLAN: str = "Error: [Cabal-7107]"
@@ -79,6 +81,8 @@ struct Item {
     @std.Json(rename: "dist-dir") place: str = ""
     @std.Json(rename: "bin-file") program: str = ""
     components: Map<str, Parts> = Map.new()
+    /// Whether this is one of the parts that `CabalPlan.split` made.
+    whole: bool = false
 }
 
 @derive(std.Json)
@@ -88,7 +92,11 @@ struct Origin {
 }
 
 @derive(std.Json)
-struct Parts { depends: Vec<str> = [] }
+struct Parts {
+    depends: Vec<str> = []
+    @std.Json(rename: "exe-depends") tools: Vec<str> = []
+    @std.Json(rename: "bin-file") program: str = ""
+}
 
 // ---- Loading ----
 
@@ -178,6 +186,7 @@ fn Plan.make(p: Project, r: Request, move tools: Tools, key: str) -> Plan needs 
     let text = std.sys.Fs.read_text("${p.state}/cabal/cache/plan.json") catch { _ => fail Broken { text: "Error: cabal wrote no plan for this project." } }
     let found: CabalPlan = std.json.decode(p.offer_plan(text)) catch { e => fail Broken { text: "Error: cabal's plan can't be read: ${e.format()}" } }
     if found.compiler != "ghc-${tools.version}" { fail Unsupported { why: "cabal chose ${found.compiler}, not ghc-${tools.version}" } }
+    found.split()
     let own = OwnPackages { store: "", renamed: Map.new() }
     if described is .Ok(_) && r.packages_dir(tools) != "" { own = OwnPackages.read(p) }
     let packages = if described is .Ok(d) { d.clone() } else { describe(p, tools, found, say)? }
@@ -267,9 +276,63 @@ fn CabalPlan.rename(mut c: CabalPlan, own: OwnPackages) {
         item.depends = own.names_of(item.depends)
         item.tools = own.names_of(item.tools)
         let parts: Map<str, Parts> = Map.new()
-        for (name, part) in item.components.entries() { parts.insert(name.clone(), Parts { depends: own.names_of(part.depends) }) }
+        for (name, part) in item.components.entries() {
+            parts.insert(name.clone(), Parts { depends: own.names_of(part.depends), tools: own.names_of(part.tools), program: part.program.clone() })
+        }
         item.components = move parts
     }
+}
+
+/// Cabal builds a package at once if its description says `cabal-version: >= 1.6` or less, and the plan has one item for it. This makes an item of each of its
+/// components, as other packages have. They get the names and places that cabal gives them too. In such a package none can depend on another.
+fn CabalPlan.split(mut c: CabalPlan) needs { std.sys.Fs } {
+    let items: Vec<Item> = []
+    for item in c.items {
+        if item.style != "local" || item.component != "" || !item.is_old() {
+            items.push(item.clone())
+            continue
+        }
+        for (name, part) in item.components.entries() {
+            let at = std.text.find(name, ":") catch { _ => name.len() }
+            let short = if at < name.len() { "-${name[at + 1..]}" } else { "" }
+            items.push(Item {
+                id: "${item.id}$short", component: name.clone(), depends: part.depends.clone(), tools: part.tools.clone(), program: part.program.clone(),
+                components: Map.new(), whole: true, ..item.clone()
+            })
+        }
+    }
+    c.items = move items
+}
+
+/// Whether the package's description is of a version of the format in which components can't depend on each other.
+fn Item.is_old(item: Item) -> bool needs { std.sys.Fs } {
+    let .Some(source) = item.source else { return false }
+    for e in std.sys.Fs.list(source.path) catch { _ => [] } {
+        if !e.name.ends_with(".cabal") { continue }
+        let text = std.sys.Fs.read_text(within(source.path, e.name)) catch { _ => { continue } }
+        return is_old_format(text)
+    }
+    false
+}
+
+/// Whether the text of a `.cabal` file says that it is older than version 1.8 of the format. Without a version it is.
+fn is_old_format(text: str) -> bool {
+    for s in settings(text) {
+        if s.section != "" || s.name != "cabal-version" { continue }
+        let number = (std.text.strip_prefix(s.value, ">=") ?? s.value).trim()
+        let parts = [std.text.parse_u64(p) catch { _ => 0 } for p in number.split(".")]
+        return parts[0] < 1 || parts[0] == 1 && (parts.len() < 2 || parts[1] < 8)
+    }
+    true
+}
+
+test "old formats of package descriptions are recognized" {
+    assert is_old_format("Name: a\nCabal-Version:  >= 1.6\n\nLibrary\n  Exposed-Modules: A\n")
+    assert is_old_format("name: a\ncabal-version: >=1.2.3\n")
+    assert is_old_format("name: a\nlibrary\n  exposed-modules: A\n")
+    assert !is_old_format("name: a\ncabal-version: >=1.8\n")
+    assert !is_old_format("name: a\ncabal-version: >=1.10\n")
+    assert !is_old_format("cabal-version: 2.4\nname: a\n")
 }
 
 /// Has the original cabal write its plan.
@@ -375,8 +438,14 @@ fn CabalPlan.visit(c: CabalPlan, item: Item, at: Map<str, u64>, described: Vec<P
     for id in item.tools {
         let .Some(i) = at.lookup(id) else { continue }
         let other = c.items[i]
-        if other.style == "local" { local_tools.push(id.clone()) } else if other.program != "" {
-            tool_dirs.push(std.path.parent(other.program) catch { NotFound => "/" })
+        let programs: Vec<str> = [other.program.clone()]
+        for (_, part) in other.components.entries() { programs.push(part.program.clone()) }
+        if other.style == "local" { local_tools.push(id.clone()) } else {
+            for p in programs {
+                if p == "" { continue }
+                let dir = std.path.parent(p) catch { NotFound => "/" }
+                if !tool_dirs.contains(dir) { tool_dirs.push(dir) }
+            }
         }
     }
     let dir = std.path.normalize(source.path)
@@ -386,7 +455,7 @@ fn CabalPlan.visit(c: CabalPlan, item: Item, at: Map<str, u64>, described: Vec<P
             if part.name != item.component { continue }
             units.push(Unit {
                 id: item.id.clone(), package: package.info.clone(), depends: item.depends.clone(),
-                local_tools: move local_tools, tool_dirs: move tool_dirs, place: item.place.clone(), about: part.clone(),
+                local_tools: move local_tools, tool_dirs: move tool_dirs, place: item.place.clone(), whole: item.whole, about: part.clone(),
             })
             return
         }
