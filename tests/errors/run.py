@@ -115,7 +115,9 @@ def case(tool, path, name, place, env):
         elif line.startswith("$ "):
             if not line[2:].strip(): continue
             answer = said(["/bin/sh", "-c", line[2:].strip()], top, env)
-            if line.startswith("$ cabal "): answer = re.sub(r"/[^\s:]*/ghc\d+_\d+/", "@TMP@/", "".join(x for x in answer.splitlines(True) if not PROGRESS.match(x)))
+            if line.startswith("$ cabal "): answer = "".join(x for x in answer.splitlines(True) if not PROGRESS.match(x))
+            # GHC's folder for temporary files, which GNU's linkers name in their messages
+            answer = re.sub(r"/[^\s:]*/ghc\d+_\d+/", "@TMP@/", answer)
             out += line + answer
         elif file: file.write(line)
     return out

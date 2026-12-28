@@ -42,6 +42,8 @@ def one(folder, name, setup, kind, args):
     flags += shlex.split(args[-1] if isinstance(args[-1], str) else '')
     # `-package "p (M as N)"` renames modules, which the suite tool doesn't know.
     if any('$' in f or '(' in f or f.startswith('-fplugin') for f in flags): left['flags'] += 1; return
+    # GHC numbers names on from file to file, so each module is compiled alone, without the other files that the test compiles with it.
+    flags = [f for f in flags if f != '--make' and (f.startswith('-') or not re.search(r'\.(cmm|c|l?hs)$', f))]
     # What only later stages or the output depend on would change nothing here.
     flags = [f for f in flags if not re.match(r'-(ddump|dsuppress|d(no-)?debug-output|O|g\d?$|fno-code|prof|v\d?$|dcore-lint|dunique|dinitial)', f)]
     if kind in MULTI: several(folder, name, args[0], flags); return

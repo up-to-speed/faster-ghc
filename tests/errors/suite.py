@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""suite.py: compiles the programs of GHC's own test suite with fhc's `ghc` and with GHC 9.8.4, and compares all that they say, byte for byte: errors, warnings, the exit code.
+"""suite.py: compiles the programs of GHC's own test suite with fhc's `ghc` and with GHC 9.8.4, and compares all that they say and make, byte for byte: errors, warnings, the exit code,
+the interface and object files.
 
 suite.py run [OPTION..] [PART..]    a PART is a piece of a test's name (`rename/should_fail`, `/T12`). Without one it takes the programs that GHC has to refuse (`should_fail`).
     --part N/M      only every Mth test, beginning with the Nth
@@ -22,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = ROOT + '/out/errors/suite'
 RESULTS = OUT + '/results.json'
 LIMIT = 120  # seconds for one program
-STATES = {'same': "GHC's words", 'left': 'left to GHC', 'different': 'other words', 'accepted': 'fhc accepts it', 'refused': 'only fhc refuses it'}
+STATES = {'same': "the same", 'left': 'left to GHC', 'different': 'other words', 'files': 'other files', 'accepted': 'fhc accepts it', 'refused': 'only fhc refuses it'}
 
 
 def digest(*parts):
@@ -33,6 +34,12 @@ def digest(*parts):
 
 def content(path):
     with open(path, 'rb') as f: return f.read()
+
+
+def made(place):
+    """The files that a compiler has made in PLACE/out, with their digests"""
+    out = place + '/out'
+    return {os.path.relpath(os.path.join(d, f), out): digest(content(os.path.join(d, f))) for d, _, names in os.walk(out) for f in names}
 
 
 class Test:
@@ -81,18 +88,19 @@ class Compiler:
         except subprocess.TimeoutExpired: return f'no answer after {LIMIT} seconds\n'
 
     def originals(self, test, place):
-        """GHC's answers for the modules, up to the first that it refuses, and the folder with the files that were there before each: `before/I`."""
-        at = f'{OUT}/ghc/{test.key(self.real)}'
-        if os.path.exists(at + '/answers.json'): return json.load(open(at + '/answers.json')), at
-        # Another test with the same modules may be at it, too.
+        """GHC's answers for the modules, up to the first that it refuses, with the files that were there after each, and the folder that has those that were there before: `before/I`.
+        They belong to one test: the interfaces depend on the name of the folder that they go to."""
+        at = f'{OUT}/ghc/{test.key(self.real, test.name)}'
+        if os.path.exists(at + '/made.json'): return json.load(open(at + '/made.json')), at
+        shutil.rmtree(at, ignore_errors=True)
         new, answers = f'{at}.{os.path.basename(place)}', []
         shutil.rmtree(new, ignore_errors=True)
         os.makedirs(new)
         for i in range(len(test.modules)):
             if i: shutil.copytree(place + '/out', f'{new}/before/{i}')
-            answers.append(self.ask(self.real, test, i, place))
-            if not answers[-1].endswith('exit 0\n'): break
-        with open(new + '/answers.json', 'w') as f: json.dump(answers, f)
+            answers.append((self.ask(self.real, test, i, place), made(place)))
+            if not answers[-1][0].endswith('exit 0\n'): break
+        with open(new + '/made.json', 'w') as f: json.dump(answers, f)
         try: os.rename(new, at)
         except OSError: shutil.rmtree(new)
         return answers, at
@@ -116,13 +124,18 @@ def one(compiler, test, key):
     try:
         answers, at = compiler.originals(test, place)
         out = []
-        for i, answer in enumerate(answers):
+        for i, (answer, files) in enumerate(answers):
             shutil.rmtree(place + '/out', ignore_errors=True)
             if i: shutil.copytree(f'{at}/before/{i}', place + '/out')
             else: os.makedirs(place + '/out')
             ours = compiler.ask(compiler.ours, test, i, place, FHC_GHC_ONLY='1', FHC_GHC_WHY='1')
-            out.append([test.modules[i][0], answer.endswith('exit 0\n'), answer != 'exit 0\n', *compare(answer, ours)])
-        return test.name, {'key': key, 'modules': out}
+            state, why = compare(answer, ours)
+            if state == 'same':
+                mine = made(place)
+                other = sorted(f for f in files.keys() | mine.keys() if files.get(f) != mine.get(f))
+                if other: state, why = 'files', ', '.join(other)
+            out.append([test.modules[i][0], answer.endswith('exit 0\n'), answer != 'exit 0\n', state, why])
+        return test.name, {'key': key, 'files': True, 'modules': out}
     finally: shutil.rmtree(place, ignore_errors=True)
 
 
@@ -164,8 +177,8 @@ def run(words):
             name, new[r[0]] = r
             for module, _, _, state, why in new[name]['modules']:
                 if state == 'same' and '--quiet' in flags: continue
-                print(f'{STATES[state]:20}{name}{"/" + module if module else ""}{": " + why if state == "left" else ""}')
-                if state not in ('same', 'left'): print(''.join('    ' + x for x in why.splitlines(True)[:int(o['--diff'])]), end='')
+                print(f'{STATES[state]:20}{name}{"/" + module if module else ""}{": " + why if state in ("left", "files") else ""}')
+                if state not in ('same', 'left', 'files'): print(''.join('    ' + x for x in why.splitlines(True)[:int(o['--diff'])]), end='')
             sys.stdout.flush()
             if time.time() - saved > 20:
                 save(new)
@@ -184,17 +197,19 @@ def summary(modules):
 def show(words):
     for name, r in sorted(results().items()):
         for module, _, _, state, why in r['modules']:
-            line = f'{STATES[state]:20}{name}{"/" + module if module else ""}: {why.splitlines()[0] if state == "left" and why else ""}'
+            line = f'{STATES[state]:20}{name}{"/" + module if module else ""}: {why.splitlines()[0] if state in ("left", "files") and why else ""}'
             if state != 'same' and not words or any(w in line for w in words):
                 print(line.rstrip(': '))
-                if state not in ('same', 'left'): print(''.join('    ' + x for x in why.splitlines(True)[:12]), end='')
+                if state not in ('same', 'left', 'files'): print(''.join('    ' + x for x in why.splitlines(True)[:12]), end='')
 
 
 def report(words):
-    """A line for each folder of the suite: what GHC refuses, and what it accepts with a warning."""
-    rows = {}
+    """A line for each folder of the suite: what GHC refuses, and what it accepts with a warning. Above them stands how many files are the same."""
+    rows, compiled = {}, collections.Counter()
     for name, r in results().items():
         for _, accepts, speaks, state, _ in r['modules']:
+            if accepts and 'files' in r: compiled[state] += 1
+            if state == 'files': state = 'same'
             if not accepts or speaks: rows.setdefault(name.split('/')[0], []).append((accepts, state))
 
     def cells(some):
@@ -210,7 +225,11 @@ def report(words):
         lines.append('| ' + ' | '.join([name, *cells([x for x in some if not x[0]]), *cells([x for x in some if x[0]])]) + ' |')
     refused, warned = [x for x in every if not x[0]], [x for x in every if x[0]]
     same = lambda some: sum(state == 'same' for _, state in some)
-    text = f'**fhc says the same as GHC about {same(refused):,} of the {len(refused):,} modules that GHC refuses, and about {same(warned):,} of the {len(warned):,} that it only warns of.**\n\n' + '\n'.join(lines) + '\n'
+    whole = sum(compiled.values())
+    differ = whole - compiled['same'] - compiled['left']
+    files = f'**Of the {whole:,} modules that GHC accepts, fhc compiles {compiled["same"]:,} to the same interface and object files, byte for byte.** It leaves {compiled["left"]:,} to GHC' if whole else ''
+    if files: files += (f'; for {differ:,} something differs' if differ else '') + '.\n\n'
+    text = f'{files}**fhc says the same as GHC about {same(refused):,} of the {len(refused):,} modules that GHC refuses, and about {same(warned):,} of the {len(warned):,} that it only warns of.**\n\n' + '\n'.join(lines) + '\n'
     if '--write' not in words: return print(text, end='')
     page = ROOT + '/docs/errors.md'
     old = open(page, encoding='utf-8').read()
