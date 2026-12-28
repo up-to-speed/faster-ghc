@@ -43,7 +43,7 @@ import qualified Data.ByteString.Char8 as Chars
 import Data.ByteString.Internal (fromForeignPtr)
 import qualified Data.ByteString.Lazy as Text
 import Data.IORef
-import Data.List (delete, intercalate, isInfixOf, isPrefixOf, isSuffixOf, partition)
+import Data.List (delete, intercalate, isInfixOf, isPrefixOf, isSuffixOf, partition, sortOn)
 import Data.Maybe (catMaybes, isJust, isNothing, mapMaybe, maybeToList)
 import qualified Data.Map.Lazy as Lazy (insert)
 import qualified Data.Map.Strict as Map
@@ -52,7 +52,7 @@ import Data.Time.Clock (UTCTime, getCurrentTime)
 import Foreign
 import Foreign.C
 import System.Directory
-import System.FilePath (takeDirectory, (</>))
+import System.FilePath (makeRelative, takeDirectory, (</>))
 import System.Environment (getArgs, lookupEnv)
 import System.Exit (ExitCode (..))
 import System.IO
@@ -78,7 +78,7 @@ import GHC.Driver.Config.CmmToAsm (initNCGConfig)
 import GHC.Driver.Config.Diagnostic
 import GHC.Driver.Config.Logger (initLogFlags)
 import GHC.Driver.Backend (DefunctionalizedPostHscPipeline (..), backendPostHscPipeline)
-import GHC.Driver.Monad (modifySession, reflectGhc, reifyGhc)
+import GHC.Driver.Monad (modifyLogger, modifySession, reflectGhc, reifyGhc)
 import GHC.Data.FastString (mkFastString, mkFastStringByteString, unpackFS)
 import qualified GHC.Data.StringBuffer as Buffer
 import qualified GHC.Data.Stream as Stream
@@ -202,6 +202,7 @@ main = do
     runGhc (Just libdir) $ do
       names <- liftIO (newIORef Map.empty)
       pushLogHookM (const (logTo root names out))
+      modifyLogger (pushDumpHook (dumpInPlace (map fst (pairs rest))))
       ready <- tryGhc $ do
         (targets, dirs) <- openUnits (takeDirectory socket) (read jobs) (pairs rest)
         work <- newWork dirs
@@ -320,6 +321,13 @@ outputTo conn act = reifyGhc $ \s -> bracket redirect restore (\_ -> reflectGhc 
 
 type Targets = Map.Map UnitId [Target]
 
+-- | Puts files with dumps where the options of a unit say, whose folder is one of @folders@. GHC names these files after the module's path from there, but here
+-- modules have absolute paths, and then the files would lie beside the sources.
+dumpInPlace :: [FilePath] -> DumpAction -> DumpAction
+dumpInPlace folders dump flags = dump $ case [d | d <- sortOn (negate . length) folders, (d ++ "/") `isPrefixOf` log_dump_prefix flags] of
+  d : _ | Just to <- log_dump_dir flags -> flags {log_dump_dir = Just (d </> to), log_dump_prefix = makeRelative d (log_dump_prefix flags)}
+  _ -> flags
+
 -- | Set up every component as a home unit. This follows @initMulti@ in GHC's own driver. Also says
 -- which directory each belongs to.
 --
@@ -329,8 +337,9 @@ openUnits :: FilePath -> Int -> [(FilePath, FilePath)] -> Ghc (Targets, Map.Map 
 openUnits temporary jobs units = do
   start <- getSessionDynFlags
   startLogger <- getLogger
-  -- Shared libraries only: the same objects serve linking and Template Haskell.
-  (dynamic, _, _) <- parseDynamicFlags startLogger start (map (mkGeneralLocated "fhc") ["-dynamic", "-tmpdir", temporary])
+  -- Shared libraries only: the same objects serve linking and Template Haskell. Files with dumps keep the names that they have for static code,
+  -- which is what cabal has GHC make first.
+  (dynamic, _, _) <- parseDynamicFlags startLogger start (map (mkGeneralLocated "fhc") ["-dynamic", "-fno-dump-with-ways", "-tmpdir", temporary])
   fhc <- liftIO (mfilter (not . null) <$> lookupEnv "FHC_PROGRAM")
   let initial = maybe id callFhc fhc dynamic
         { ghcMode = CompManager

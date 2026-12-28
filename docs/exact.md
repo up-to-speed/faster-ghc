@@ -115,6 +115,8 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **The code of a splice is compiled as GHC does it for byte code** (`ToStg.for_splice`): a variable of a `let` counts as untagged, so the last pass on STG evaluates it before it
   goes into a strict field, which takes two numbers. The code generator reads no interface file to find out whether a value is a function, because the byte code generator
   never asks. If it did, GHC would read the same file later and take the numbers then.
+- **`-ddump-splices` shows what splices have become.** `Tc.note_ran` notes each splice, and `src/exact/msg/dumps.blood` makes the texts at the end, among what the splices themselves have
+  printed. They are GHC's, with the numbers of local names.
 - **Every expression, pattern and type splice leaves a round for finalizers** at the end of the module, also when it has none (`Tc.add_finalizers`). The round takes two numbers.
 - **The code that a splice needs decides about recompilation.** GHC writes into the interface which object files and libraries it loaded for a splice, with
   their hashes. `src/exact/th/needed.blood` finds the same ones, from the external names in the splice's code.
@@ -133,6 +135,7 @@ What can differ from GHC's files: the order in which interface files are opened 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`: files and errors
     tests/splices/run.py --command G  # the same with fhc's `ghc` command G, which starts anew for each module
     tests/splices/run.py own/         # our own ones: comments around splices, names that only splices have, all that can go wrong in a splice
+    tests/splices/run.py --flags "-ddump-splices -dth-dec-file"    # with options; what they show is compared, too
     tests/splices/near.sh             # an object file loads though the low addresses are taken (`helper/Near.c`)
 
 ## Testing whole modules

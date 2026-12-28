@@ -50,7 +50,7 @@ there. The same goes for the options in a module's `OPTIONS_GHC`.
 **Not there yet:**
 
 - The few warnings whose text isn't ported ([messages.md](messages.md)). `--make` has the real GHC compile only the modules with these and does the others itself.
-- Splices that print something, that ask for something rare ([exact.md](exact.md#how-splices-run)), or that run with libraries or object files from the command line, with byte code
+- Splices that ask for something rare ([exact.md](exact.md#how-splices-run)), or that run with libraries or object files from the command line, with byte code
   (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
 

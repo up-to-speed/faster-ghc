@@ -66,7 +66,7 @@ keep ours
 echo "-- a comment" >>ropes/src/Ropes/Table.hs
 check "what splices ran and what depends on it by its interface only: a comment changes neither" 0 "!Compiling Ropes.Spliced" "$fhc" build all
 change 's/(table)/(table, other)/; s/^-- a comment$/other = ()/' ropes/src/Ropes/Table.hs
-at_once() { "$fhc" build all >"$tmp/out" && grep "Compiling Ropes.Fast" "$tmp/out" && ! grep "^GHC compiles" "$tmp/out"; }
+at_once() { "$fhc" build all >"$tmp/out" && grep "Compiling Ropes.Fast .*\[by GHC\]$" "$tmp/out" && ! grep "^GHC compiles" "$tmp/out"; }
 check "GHC gets its modules at once when only their imports have changed" 0 "" at_once
 change 's/i \* i/i * i * i/' ropes/src/Ropes/Table.hs
 check "changed code reaches the splices that run it" 0 "Compiling Ropes.Spliced" "$fhc" build all
@@ -451,4 +451,34 @@ check "a splice calls C code of the project" $code "^42$" cat "$tmp/out"
 check "and fhc compiles that module itself" 0 "!^GHC compiles" cat "$tmp/out"
 change 's/2 \*/3 */' scaled.c; change 's/21/21 + 0/' app/Uses.hs
 check "the next splice calls the C code of then" 0 "^63$" "$fhc" run uses
+# What options want to see of splices: on standard output, or in files where cabal has GHC put them.
+"$fhc" clean; mkdir -p "$tmp/dumps/src"; cd "$tmp/dumps" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: dumps\nversion: 1\nlibrary\n  default-language: Haskell2010\n  hs-source-dirs: src\n  build-depends: base, template-haskell\n  exposed-modules: Shown Filed\n' >dumps.cabal
+cat >src/Shown.hs <<'END'
+{-# LANGUAGE TemplateHaskell #-}
+{-# OPTIONS_GHC -ddump-splices #-}
+module Shown where
+import Language.Haskell.TH
+$(do x <- newName "x"
+     runIO (putStrLn "the splice says this")
+     pure [FunD (mkName "same") [Clause [VarP x] (NormalB (VarE x)) []]])
+three :: $(conT ''Int)
+three = same $([| 1 + 2 |])
+END
+sed 's/-ddump-splices/-ddump-splices -ddump-to-file -dth-dec-file/; s/Shown/Filed/; s/three/four/' src/Shown.hs >src/Filed.hs
+dumps() { cat "$tmp/dumps"/dist-newstyle/build/*/ghc-*/dumps-1/build/src/Filed."$1" | sed 's/x_[0-9A-Za-z]*/x_N/g'; }
+"$fhc" build all >"$tmp/out" 2>&1; code=$?
+shown() { sed -n '/^src\/Shown/,$p' "$tmp/out" | grep -v '^the splice' | sed 's/x_[0-9A-Za-z]*/x_N/g'; }
+check "a dump shows what splices have become" $code '^    \[\| 1 \+ 2 \|\] ======> \(1 \+ 2\)$' shown
+check "after what the splice itself prints" 0 "^the splice says this$" bash -c "grep -B1 '^src/Shown.hs:(5,2)' '$tmp/out' | head -1"
+check "fhc makes it" 0 "!GHC compiles|by GHC" cat "$tmp/out"
+check "a dump that goes to a file is where cabal has GHC put it" 0 "^src/Filed.hs:8:10-21: Splicing type conT ''Int ======> Int$" dumps dump-splices
+check "a file with the declarations that splices have made" 0 "^same x_N = x_N$" dumps th.hs
+all_dumps() { shown; dumps dump-splices; dumps th.hs; }
+all_dumps >"$tmp/own"; rm -r dist-newstyle; FHC_COMPILER=ghc "$fhc" build all >"$tmp/out" 2>&1; all_dumps >"$tmp/ghcs"
+check "GHC dumps the same" 0 "" diff "$tmp/ghcs" "$tmp/own"
+check "and leaves nothing beside the sources" 0 "^Filed.hs Shown.hs $" bash -c "ls src | tr '\n' ' '"
+change 's/^three = .*/three = $(stringE "3")/' src/Shown.hs
+check "the dump is also there if the module is wrong" 1 '======> "3"$' "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

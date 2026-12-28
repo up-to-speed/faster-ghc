@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """run.py [OPTIONS] [TEST..]: compiles the modules of GHC's test suite that have splices with fhc's exact compiler and compares the files with those of `ghc -c`. If both refuse a
-module, it compares what they say about it.
+module, it compares what they say about it. What a module prints while it is compiled is compared, too, and so are the files with dumps that a flag of --flags asks for.
 
 A TEST is a piece of a test's name (`th/T59`); without one all are run that name TemplateHaskell or QuasiQuotes. Those in the folder `own` aren't GHC's: each is one
 module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and a summary. GHC's answers stay in out/splices/ghc; the first run needs some minutes for them, the next ones half a minute.
@@ -10,7 +10,7 @@ module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and 
   --command FILE
               calls fhc's `ghc`, FILE, for each module instead of the compiler, as make and Shake do
   --lacks     also names what fhc leaves to GHC, errors that it can't word included, and the objects with other numbers in local labels
-  --flags F   more options for GHC and fhc, such as "-haddock"
+  --flags F   more options for GHC and fhc, such as "-haddock" or "-ddump-splices -dth-dec-file"
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
   --tests DIR `testsuite/tests` of GHC's source (default: GHC_TESTS). Without it only the tests in `own` run"""
@@ -153,26 +153,39 @@ def digest(path):
     return hashlib.sha256(open(path, 'rb').read()).hexdigest() if os.path.exists(path) else '-'
 
 
+def dumped(folder, file):
+    """The files with dumps that a module has left in a folder, and their texts."""
+    start = os.path.join(folder, os.path.splitext(file)[0]) + '.'
+    return {p[len(start):]: open(p, encoding='utf-8', errors='replace').read() for p in sorted(glob.glob(glob.escape(start) + '*')) if p.endswith(('.dump-splices', '.th.hs'))}
+
+
+def printed(at, bad=''):
+    """What GHC printed and dumped, if it is known."""
+    return json.load(open(at + bad + '.said')) if os.path.exists(at + bad + '.said') else None
+
+
 def ghc_answer(test, m, words):
-    """GHC's files for a module: the start of their names, or its message."""
+    """GHC's files for a module: the start of their names, or its message. Then what it printed and dumped (`printed`)."""
     inputs = [digest(p) for n in m.imports for p in (n.iface, n.object)]
     own_boot = test.boot_of(m)
     if own_boot: inputs.append(digest(own_boot.iface))
     key = hashlib.sha256(repr((GHC, words, test.dir, m.file, digest(m.file), inputs)).encode()).hexdigest()[:32]
     at = '%s/ghc/%s' % (OUT, key)
-    if os.path.exists(at + '.bad'): return None, open(at + '.bad').read()
+    if os.path.exists(at + '.bad'): return None, open(at + '.bad').read(), printed(at, '.bad')
     if not os.path.exists(at + '.dyn_hi'):
         tmp = m.iface.replace('.dyn_hi', '.ghc')
         os.makedirs(os.path.dirname(tmp), exist_ok=True)
         # GHC looks for the interface of the module's hs-boot file beside the one that it writes, and goes on without if there is none.
         if own_boot: shutil.copy(own_boot.iface, tmp + '.dyn_hi-boot')
         r = quiet([GHC, '-c', '-v0', '-w', '@%s/words' % test.out, test.file(m), '-o', tmp + '.dyn_o', '-ohi', tmp + '.dyn_hi'], cwd=test.dir, env=dict(os.environ, HOME=OUT, TMPDIR=OUT + '/tmp'))
+        said = {'printed': r.stdout, 'dumps': dumped(test.dumps, test.file(m))}
+        json.dump(said, open(at + ('.bad' if r.returncode else '') + '.said', 'w'))
         if r.returncode:
             open(at + '.bad', 'w').write(r.stderr or r.stdout or 'no message')
-            return None, r.stderr or r.stdout
+            return None, r.stderr or r.stdout, said
         if os.path.exists(tmp + '.dyn_o'): os.replace(tmp + '.dyn_o', at + '.dyn_o')
         os.replace(tmp + '.dyn_hi', at + '.dyn_hi')
-    return at, ''
+    return at, '', printed(at)
 
 
 class Worker:
@@ -205,9 +218,9 @@ class Command:
     def ask(self, test, m):
         os.makedirs(os.path.dirname(m.object), exist_ok=True)
         r = quiet([COMMAND, '-c', '-v0', '-w', '@%s/own' % test.out, test.file(m), '-o', m.object, '-ohi', m.iface], cwd=test.dir, env=dict(os.environ, **HERE_ONLY, FHC_GHC=GHC, FHC_GHC_ONLY='1', FHC_GHC_WHY='1'))
-        if not r.returncode: return {'ok': True}
+        if not r.returncode: return {'ok': True, 'printed': r.stdout}
         left = re.search(r'^ghc: the real GHC does this: (.*)', r.stderr, re.M)
-        return {'ok': False, 'lacks': left[1] if left else '', 'messages': [r.stderr], 'final': True}
+        return {'ok': False, 'lacks': left[1] if left else '', 'messages': [r.stderr], 'final': True, 'printed': r.stdout}
 
 
 def run(test, worker):
@@ -216,9 +229,18 @@ def run(test, worker):
     words = [w for w in open(test.out + '/words').read().split('\n') if w]
     for m in test.modules:
         a = worker.ask(test, m)
-        at, why = ghc_answer(test, m, words)
+        at, why, said = ghc_answer(test, m, words)
         name = test.name + ('/' + m.name + ('-boot' if m.boot else '') if len(test.modules) > 1 else '')
         first = lambda text: [l for l in text.split('\n') if l.strip()][:LINES]
+        if said and (a['ok'] or a.get('final') and at is None and not a['lacks']):
+            ours = dumped(test.out, test.file(m))
+            # The driver's compiler names them as if the code weren't dynamic, because that is what cabal has GHC make first.
+            theirs = said['dumps'] if COMMAND else {k.removeprefix('dyn.'): v for k, v in said['dumps'].items()}
+            for what, x, y in [('prints', said['printed'], a.get('printed', ''))] + [(k, theirs.get(k, ''), ours.get(k, '')) for k in sorted({*theirs, *ours})]:
+                if x == y: continue
+                count['with something else printed'] += 1
+                lines.append("%s: %s (-: GHC's)" % (name, 'prints something else' if what == 'prints' else 'another .' + what))
+                lines += ['      ' + l for l in list(difflib.unified_diff(x.split('\n'), y.split('\n'), lineterm='', n=0))[2:] if not l.startswith('@@')][:LINES]
         if a['ok']:
             if at is None:
                 count['fhc accepts what GHC refuses'] += 1
@@ -291,7 +313,10 @@ def main():
         options = ['-dynamic', '-this-unit-id', t.unit, '-hide-all-packages', '-package-env', '-', '-no-user-package-db', '-i', '-odir', t.out, '-hidir', t.out, '-stubdir', t.out, '-dumpdir', t.out, '-hisuf', 'dyn_hi', '-osuf', 'dyn_o']
         for p in ids: options += ['-package-id', p]
         options += flags + ['-O0']
-        for name, more in [('own', []), ('words', ['-pgma', FHC, '-opta--assemble'])]: open(t.out + '/' + name, 'w').write('\n'.join(options + ['-fforce-recomp'] + more) + '\n')
+        # GHC's files with dumps need a folder of their own.
+        t.dumps = t.out + '/ghc-dumps' if '-dth-dec-file' in flags or '-ddump-to-file' in flags else t.out
+        for name, more in [('own', []), ('words', ['-pgma', FHC, '-opta--assemble'] + (['-dumpdir', t.dumps] if t.dumps != t.out else []))]:
+            open(t.out + '/' + name, 'w').write('\n'.join(options + ['-fforce-recomp'] + more) + '\n')
         for m in t.modules:
             m.number = len(order['modules']) + 1
             end = '-boot' if m.boot else ''
@@ -311,9 +336,9 @@ def main():
             if lines: print('\n'.join(l[:400] for l in lines), flush=True)
             total.update(count)
     if COMMAND: beside('ghc/servers.py').stop(OUT + '/cache')
-    print('%d modules of %d tests: %s' % (sum(total.values()), len(all_), ', '.join('%d %s' % (n, k) for k, n in total.most_common())))
+    print('%d modules of %d tests: %s' % (sum(n for k, n in total.items() if k != 'with something else printed'), len(all_), ', '.join('%d %s' % (n, k) for k, n in total.most_common())))
     if not keep: shutil.rmtree(OUT + '/files', ignore_errors=True)
-    sys.exit(0 if not any(total[k] for k in ('different', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)
+    sys.exit(0 if not any(total[k] for k in ('different', 'with something else printed', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)
 
 
 if __name__ == '__main__': main()

@@ -42,9 +42,8 @@ take half of the machine's memory, at most 16 GB (`FHC_MEMORY`). If they take mo
 remember that for the next build. fhc remembers the sources that a compiler couldn't compile by their hashes and tries again once they have changed.
 
 **GHC compiles single modules with `ghc -c`** (`src/drive/exact.blood`), which starts in 0.1 s. A package database in
-`dist-newstyle/fhc/exact` tells it where the interface files of the project's other libraries are. A splice that runs code of
-another library of the project needs that library itself in GHC, which isn't there: then GHC compiles the whole project. The exact
-compiler needs only the object files.
+`dist-newstyle/fhc/exact` tells it where the interface files of the project's other libraries are. A splice or plugin can run code of these libraries, whose files for that aren't
+made yet, so GHC gets the object files on its command line.
 
 **What the exact compiler makes of a module serves in every folder** (`src/drive/shared.blood`). A module's entry in `~/.cache/fhc/modules` is found by all
 that is known before compiling: this fhc, the packages, options, text, and the hashes of the interfaces that it reaches. It lists what only compiling
