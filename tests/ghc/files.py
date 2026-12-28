@@ -3,6 +3,7 @@
 import bisect
 import importlib.util
 import os
+import re
 import struct
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -127,18 +128,26 @@ def loose(name, data, checksums):
 def loose_elf(data):
     sections, symbols = each.shape(data)
     if struct.unpack_from("<H", data, 16)[0] != 1:
-        return repr(sorted(s[0] for s in symbols if s[1] >> 4 and s[3])).encode()
+        # A program also says how many temporary files GHC has named before it linked: its first code comes from `ghc_N.c`, which is `g#_N.c` here.
+        return repr((sorted(s[0] for s in symbols if s[1] >> 4 and s[3]), [s[0] for s in symbols if s[1] & 15 == 4 and re.fullmatch(rb"g#_\d+\.c", s[0])])).encode()
     out = []
     for name, sort, *about, inside in sections:
         if sort == 4:  # The references of another section, whose number is the second of the last ones
             of = about[-1][1]
             starts = sorted((s[4], s[0]) for s in symbols if s[3] == of and s[1] & 15 != 3)
             first = {place: target[0] for place, _, target, _ in inside}
+            # The label of a table with several references isn't among the symbols here, but what it begins with is.
+            tables = sorted((place, int(n[1])) for place, about in first.items() if (n := re.fullmatch(rb"stg_SRT_(\d+)_info", about)))
             found = []
             for place, kind, target, more in inside:
+                at = bisect.bisect_right(tables, (place, 0)) - 1
+                if at >= 0 and place <= tables[at][0] + 8 * tables[at][1]:
+                    found.append((tables[at][0], kind, target, more))
+                    continue
                 at = bisect.bisect_right(starts, (place, b"\xff")) - 1
                 table = at >= 0 and b"data" in name and is_table(starts[at][1], first.get(starts[at][0], b""))
                 found.append((starts[at][0] if table else place, kind, target, more))
             inside = sorted(found, key=repr)
         out.append((name, sort, about, inside))
-    return repr((out, symbols)).encode()
+    # What a file only refers to is listed in the order in which it is first mentioned, and that can be in such a table.
+    return repr((out, [s for s in symbols if s[3]], sorted(s for s in symbols if not s[3]))).encode()

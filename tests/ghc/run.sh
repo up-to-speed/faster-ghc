@@ -19,7 +19,11 @@ if [ -z "$OURS" ]; then
 fi
 mkdir -p out/.steps/cache
 status=0
-STEPS_READER=tests/ghc/files.py STEPS_PLACES="GHC_ROOT=$(dirname "$(dirname "$real")")" \
+# What the sessions call the packages that come with GHC, and the machine: every build of GHC has names of its own.
+unit() { "$(dirname "$real")/ghc-pkg" field "$1" id --simple-output | head -1; }
+platform=$("$real" --print-target-platform)
+places="BASE=$(unit base) CONTAINERS=$(unit containers) DIRECTORY=$(unit directory) PLACE=${platform%%-*}-${platform##*-}"
+STEPS_READER=tests/ghc/files.py STEPS_PLACES="GHC_ROOT=$(dirname "$(dirname "$real")") $places" \
     STEPS_ENV="FHC_GHC=$real FHC_GHC_ONLY=1 FHC_CACHE=$PWD/out/.steps/cache" \
     python3 -I tests/steps.py tests/ghc/cases ghc="$OURS" ghc="$real" "$@" || status=1
 FHC_CACHE=$PWD/out/.steps/cache python3 -I tests/ghc/servers.py "$OURS" "$real" || status=1
