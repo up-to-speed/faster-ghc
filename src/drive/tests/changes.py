@@ -90,6 +90,8 @@ class Project:
     def __init__(self, rnd, count):
         self.rnd, self.mods, self.ents, self.next = rnd, [], {}, 1
         self.headers, self.files, self.options = {1: 3, 2: 5}, {1: "one", 2: "two words"}, {p: [] for p in PACKAGES}
+        # The module whose file has been deleted while others still import it, and whether the package still lists it
+        self.lost, self.listed_still = None, False
         for _ in range(count): self.new_module()
 
     # -- What there is
@@ -401,7 +403,7 @@ class Project:
     def all_files(self):
         out = {"cabal.project": "packages: low mid top\n", "low/src/Low/Base.hs": BASE}
         for q, p in enumerate(PACKAGES):
-            own = [m.name for m in self.mods if m.pkg == q and not m.gone]
+            own = [m.name for i, m in enumerate(self.mods) if m.pkg == q and not m.gone and (i != self.lost or self.listed_still)]
             out[f"{p}/{p}.cabal"] = "\n".join([
                 "cabal-version: 3.0", f"name: {p}", "version: 1.0", "build-type: Simple", "extra-source-files: data/*.txt include/*.h", "library", "  default-language: GHC2021", "  hs-source-dirs: src",
                 "  default-extensions: TypeFamilies PatternSynonyms ViewPatterns UndecidableInstances", "  include-dirs: include", "  ghc-options: " + " ".join(["-Wall"] + self.options[p]),
@@ -410,7 +412,7 @@ class Project:
             for h, v in self.headers.items(): out[f"{p}/include/h{h}.h"] = f"#define H{h} {v}\n"
             for d, v in self.files.items(): out[f"{p}/data/d{d}.txt"] = v
         for i, m in enumerate(self.mods):
-            if not m.gone: out[f"{PACKAGES[m.pkg]}/src/{m.name.replace('.', '/')}.hs"] = self.text(i)
+            if not m.gone and i != self.lost: out[f"{PACKAGES[m.pkg]}/src/{m.name.replace('.', '/')}.hs"] = self.text(i)
         funs = [e for e in self.alive("fun") if self.exported(e) and e.name[0] == "f" and e.a["sig"]]
         mods = sorted({e.mod for e in funs})
         out["top/Main.hs"] = "module Main (main) where\n" + "".join(f"import qualified {self.mods[j].name} as Q{j}\n" for j in mods) + "main :: IO ()\nmain = do\n" + "".join(
@@ -427,7 +429,7 @@ class Project:
         r = self.rnd
         kind = r.choice(["body"] * 3 + ["type", "pragma", "sig", "term", "term", "unterm", "new", "new", "new", "drop", "drop", "cons", "cons", "field", "strict", "record", "derive", "abstract", "newt", "syn", "default", "extra", "minimal", "super",
                          "clsbody", "inst", "over", "fam", "faminst", "fix", "fix", "op", "th", "th", "header", "file", "hide", "listed", "style", "style", "import", "unimport", "pass", "module", "unmodule", "comment", "touch", "option", "clash",
-                         "shadow", "complete", "pat", "gen", "warned", "bad", "move", "move", "datafam", "assoc", "derived", "derived"])
+                         "shadow", "complete", "pat", "gen", "warned", "bad", "lost", "move", "move", "datafam", "assoc", "derived", "derived"])
         if kind in self.left_out: return None
         if kind == "body" and (e := self.some("fun")): e.a["c"] += r.randint(1, 5); return f"body of {self.called(e)}"
         if kind == "type" and (e := self.some("fun")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of {self.called(e)}"
@@ -498,12 +500,14 @@ class Project:
         if kind == "pat" and (e := self.some("pat")): e.a["c"] += 1; return f"body of the pattern {self.called(e)}"
         if kind == "gen" and (e := self.some("gen")): e.a["show"] = not e.a["show"]; return f"context of {self.called(e)}: {e.a['show']}"
         if kind == "warned" and r.random() < 0.4: m = self.mods[self.spot()]; m.warned = None if m.warned else "use another"; return f"{m.name} is deprecated: {bool(m.warned)}"
+        if kind == "lost" and self.lost is None: self.lost, self.listed_still = self.spot(), r.random() < 0.3; return f"the file of {self.mods[self.lost].name} is gone, and the package {'still' if self.listed_still else 'no longer'} lists it"
         if kind == "bad" and r.random() < 0.7: m = self.mods[self.spot()]; m.bad = r.choice(["type", "scope", "parse"]); return f"an error in {m.name}: {m.bad}"
         return None
 
     def mend(self):
         """Takes back what makes builds fail."""
         for m in self.mods: m.bad = None
+        self.lost = None
         for e in self.alive("fun"):
             if e.name.startswith("helper"): self.mods[e.mod].hidden.add(e.id)
         self.repair()
@@ -701,7 +705,7 @@ def main():
                     left, fresh = os.path.join(tree.dir, "dist-newstyle", tree.made), os.path.join(tree.tmp, "fresh", tree.made)
                     ours, theirs = outputs(left), outputs(fresh)
                     files += len(theirs)
-                    now = {m.name for m in project.mods if not m.gone}
+                    now = {m.name for i, m in enumerate(project.mods) if not m.gone and i != project.lost}
                     if not theirs: wrong.append("no files to compare")
                     for f in sorted(ours.keys() | theirs.keys()):
                         if f not in theirs: wrong += [f"{f} is still there"] if os.path.splitext(f)[0].split("/", 1)[1].replace("/", ".") in now else []

@@ -333,6 +333,13 @@ tr '|' '\n' <app/app.cabal >"$tmp/app.cabal"; cp "$tmp/app.cabal" app/app.cabal;
 check "a component with packages that it must not have is named, and the others are compiled" 1 "Compiling Data.Shape.Extras .*<no location info>: error: \[GHC-42258\] \[-Wunused-packages, Werror=unused-packages\] .* - directory-1[0-9.]+ .exposed by flag -package-id directory-.* - unix-2.* Failed to build exe:shapely from app-1.0\\. $|<no location info>: error: \[GHC-42258\].*Compiling Data.Shape.Extras .* Failed to build exe:shapely from app-1.0\\. $" on_one_line
 undo
 fi
+# A module that nobody lists may import the one that cabal writes. Then the file of another one goes, and what imports it is as it was.
+mkdir "$tmp/lost"; (cd "$tmp/lost" && printf 'cabal-version: 3.0\nname: p\nversion: 0.1\nlibrary\n  exposed-modules: Here\n  other-modules: Gone\n  build-depends: base\n  default-language: Haskell2010\n' >p.cabal
+echo "module Gone where" >Gone.hs; printf 'module Here where\nimport Gone ()\nimport Paths_p ()\n' >Here.hs)
+lost() { (cd "$tmp/lost" && "$fhc" build all); }
+check "the module that cabal writes needs no place in the list" 0 "Compiling Here" lost
+rm "$tmp/lost/Gone.hs"; edit "$tmp/lost/p.cabal" "  other-modules: Gone" ""
+check "a module is compiled again when the file of one that it imports is gone" 1 "Here.hs:2:1: error: \[GHC-87110\]" lost
 edit shapes/data/names.txt circle triangle
 check "a changed data file reaches splices" 1 "embedded: ok" "$fhc" test shapes-test
 undo
