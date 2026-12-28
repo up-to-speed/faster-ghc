@@ -5,7 +5,8 @@ module, it compares what they say about it. What a module prints while it is com
 A TEST is a piece of a test's name (`th/T59`); without one all are run that name TemplateHaskell or QuasiQuotes. Those in the folder `own` aren't GHC's: each is one
 module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and a summary. GHC's answers stay in out/splices/ghc; the first run needs some minutes for them, the next ones half a minute.
 
-  -j N        processes at once (default 4); run this through dev/slot.py -n N
+  -j N        processes at once (default 4). They share one process that runs splices, so what splices of two tests print at the same time can be told of the wrong one: a test that
+              differs gets another try alone
   --fhc FILE  the compiler (default out/fhc)
   --command FILE
               calls fhc's `ghc`, FILE, for each module instead of the compiler, as make and Shake do
@@ -14,12 +15,13 @@ module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and 
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
   --tests DIR `testsuite/tests` of GHC's source (default: GHC_TESTS). Without it only the tests in `own` run"""
-import collections, difflib, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading
+import collections, difflib, fcntl, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 OUT = ROOT + '/out/splices'
+WRONG = ('different', 'with something else printed', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')
 GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 
 
@@ -169,7 +171,7 @@ def ghc_answer(test, m, words):
     inputs = [digest(p) for n in m.imports for p in (n.iface, n.object)]
     own_boot = test.boot_of(m)
     if own_boot: inputs.append(digest(own_boot.iface))
-    key = hashlib.sha256(repr((GHC, words, test.dir, m.file, digest(m.file), inputs)).encode()).hexdigest()[:32]
+    key = hashlib.sha256(repr((GHC, words, test.dir, m.file, digest(m.file), inputs, 'splices')).encode()).hexdigest()[:32]
     at = '%s/ghc/%s' % (OUT, key)
     if os.path.exists(at + '.bad'): return None, open(at + '.bad').read(), printed(at, '.bad')
     if not os.path.exists(at + '.dyn_hi'):
@@ -178,7 +180,7 @@ def ghc_answer(test, m, words):
         # GHC looks for the interface of the module's hs-boot file beside the one that it writes, and goes on without if there is none.
         if own_boot: shutil.copy(own_boot.iface, tmp + '.dyn_hi-boot')
         r = quiet([GHC, '-c', '-v0', '-w', '@%s/words' % test.out, test.file(m), '-o', tmp + '.dyn_o', '-ohi', tmp + '.dyn_hi'], cwd=test.dir, env=dict(os.environ, HOME=OUT, TMPDIR=OUT + '/tmp'))
-        said = {'printed': r.stdout, 'dumps': dumped(test.dumps, test.file(m))}
+        said = {'printed': r.stdout, 'splices': r.stderr, 'dumps': dumped(test.dumps, test.file(m))}
         json.dump(said, open(at + ('.bad' if r.returncode else '') + '.said', 'w'))
         if r.returncode:
             open(at + '.bad', 'w').write(r.stderr or r.stdout or 'no message')
@@ -236,6 +238,8 @@ def run(test, worker):
             ours = dumped(test.out, test.file(m))
             # The driver's compiler names them as if the code weren't dynamic, because that is what cabal has GHC make first.
             theirs = said['dumps'] if COMMAND else {k.removeprefix('dyn.'): v for k, v in said['dumps'].items()}
+            # The driver's compiler gives in one text what GHC and the splices print. What splices write to the error stream comes at another place there.
+            if at and not COMMAND and said['splices'] and sorted((said['printed'] + said['splices']).split('\n')) == sorted(a.get('printed', '').split('\n')): said['printed'] = a['printed']
             for what, x, y in [('prints', said['printed'], a.get('printed', ''))] + [(k, theirs.get(k, ''), ours.get(k, '')) for k in sorted({*theirs, *ours})]:
                 if x == y: continue
                 count['with something else printed'] += 1
@@ -288,7 +292,13 @@ def run(test, worker):
 
 
 def main():
+    # Until this process ends. A second run would delete the files of the first.
+    alone = open(OUT + '/lock', 'w')
+    try: fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: sys.exit('another run is at work in ' + OUT)
     order = base_order()
+    # The C headers of GHC's packages: the C code of a static pointer includes `Rts.h`.
+    headers = order['units'][0]['how']['headers']
     all_, of = tests(), exposed()
     order['units'], order['modules'] = [], []
     shutil.rmtree(OUT + '/files', ignore_errors=True)
@@ -322,7 +332,7 @@ def main():
             end = '-boot' if m.boot else ''
             m.iface, m.object = ('%s/%s.dyn_%s%s' % (t.out, m.name.replace('.', '/'), x, end) for x in ('hi', 'o'))
             order['modules'].append({'number': m.number, 'unit': u, 'name': m.name, 'file': m.file, 'text': m.file, 'boot': m.boot, 'iface': m.iface, 'object': m.object})
-        order['units'].append({'id': t.unit, 'package': t.unit, 'dir': t.dir, 'how': {'options': options + ['-w'], 'headers': [], 'warn': False, 'macros': ''.join(macros(p, of['version ' + p]) for p in used)}, 'how_file': '', 'modules': [m.name for m in t.modules if not m.boot],
+        order['units'].append({'id': t.unit, 'package': t.unit, 'dir': t.dir, 'how': {'options': options + ['-w'], 'headers': headers, 'warn': False, 'macros': ''.join(macros(p, of['version ' + p]) for p in used)}, 'how_file': '', 'modules': [m.name for m in t.modules if not m.boot],
                                'offers': [{'name': m.name, 'unit': '', 'module_': m.name} for m in t.modules if not m.boot], 'depends': ids})
     json.dump(order, open(OUT + '/order.json', 'w'))
     open(OUT + '/log', 'w').close()
@@ -331,14 +341,24 @@ def main():
     def one(test):
         if not hasattr(local, 'worker'): local.worker = Command() if COMMAND else Worker(OUT + '/order.json')
         return run(test, local.worker)
+
+    def show(lines, count):
+        if lines: print('\n'.join(l[:400] for l in lines), flush=True)
+        total.update(count)
+    again = []
     with ThreadPoolExecutor(int(o['j'])) as pool:
-        for lines, count in pool.map(one, all_):
-            if lines: print('\n'.join(l[:400] for l in lines), flush=True)
-            total.update(count)
+        for test, (lines, count) in zip(all_, pool.map(one, all_)):
+            if int(o['j']) > 1 and any(count[k] for k in WRONG): again.append(test)
+            else: show(lines, count)
+    for test in again:
+        for m in test.modules:
+            for made in (m.iface, m.object):
+                if os.path.exists(made): os.unlink(made)
+        show(*one(test))
     if COMMAND: beside('ghc/servers.py').stop(OUT + '/cache')
     print('%d modules of %d tests: %s' % (sum(n for k, n in total.items() if k != 'with something else printed'), len(all_), ', '.join('%d %s' % (n, k) for k, n in total.most_common())))
     if not keep: shutil.rmtree(OUT + '/files', ignore_errors=True)
-    sys.exit(0 if not any(total[k] for k in ('different', 'with something else printed', 'refused in other words', 'fhc refuses what GHC accepts', 'fhc accepts what GHC refuses')) else 1)
+    sys.exit(1 if any(total[k] for k in WRONG) else 0)
 
 
 if __name__ == '__main__': main()

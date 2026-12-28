@@ -156,7 +156,8 @@ interface files, the same warnings, and the same words for nearly all errors. Wh
   fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
 - **Components with an option that only GHC knows**, such as a plugin: `GHC compiles app-1-inplace-app: it is compiled with -fplugin Plugin.` Programs that make the text of
   modules are no reason: fhc runs `hspec-discover` (`-F -pgmF`), `markdown-unlit` (`-pgmL`) and their like itself. Of the dumps, fhc makes those of splices itself
-  (`-ddump-splices`, `-dth-dec-file`), with `-ddump-to-file` in the files where cabal has GHC put them.
+  (`-ddump-splices`, `-dth-dec-file`), with `-ddump-to-file` in the files where cabal has GHC put them. With another GHC than 9.8.4 a program's files with dumps lie at the
+  same places too, but without `thr` in their names, and with absolute paths in them.
 - **Everything**, if the project uses another GHC than 9.8.4, or if more than half of its modules are in such components, because one GHC for all of them is faster then:
   `GHC compiles this project: …`
 
