@@ -4,7 +4,8 @@
 
 The project has three packages. The highest one sees the modules of the lowest one directly, through the one between them, or under other names. A fourth has a program that makes the
 text of some modules. The modules use each other's functions, types, classes, instances, type families, operators, patterns and splices, so a change in one of
-them reaches others in many ways, often without a change in their text. Compared are the exit status, every interface and object file, and the warnings.
+them reaches others in many ways, often without a change in their text. Files also appear where others were found before: a module in a folder that is searched earlier, or without marks
+beside a literate one, and a header in front of another. Compared are the exit status, every interface and object file, and the warnings.
 Needs what run.sh needs. --share lets the builds that continue use shared modules. --new makes a new folder for each of them, as a new worktree is one: they only have the shared modules to continue from.
 --ghc has GHC compile, as in projects with another GHC than 9.8.4, and makes no edits after which GHC itself leaves modules alone that it shouldn't (docs/using.md).
 --every N compares with a build from nothing only after each Nth edit. What differs is kept in DIR (default: out/changes) with the project before
@@ -86,6 +87,8 @@ class Module:
         self.ents, self.listed, self.comments, self.th, self.bad, self.gone, self.warned = [], False, 0, False, None, False, None
         # Whether only its own package may import it, and whether it uses a package that isn't the project's
         self.inner, self.maps = False, False
+        # Whether its file is literate, and where another file of it is that takes the place of this one
+        self.literate, self.front = False, None
 
 
 class Project:
@@ -95,7 +98,9 @@ class Project:
         # The kinds of edits that it doesn't make
         self.left_out = left_out
         self.rnd, self.mods, self.ents, self.next = rnd, [], {}, 1
-        self.headers, self.files, self.options = {1: 3, 2: 5}, {1: "one", 2: "two words"}, {p: [] for p in PACKAGES}
+        # Those named h are for CPP, the others for C code. Any of them can be found in front of the usual place.
+        self.headers, self.files, self.options = {"h1": 3, "h2": 5, "c1": 4, "c2": 9}, {1: "one", 2: "two words"}, {p: [] for p in PACKAGES}
+        self.fronts = {}
         # The module whose file has been deleted while others still import it, and whether the package still lists it
         self.lost, self.listed_still = None, False
         # How the package `top` gets the modules of `low`: it depends on it, `mid` passes them on (under their names, or others), or a mixin gives them other names
@@ -162,7 +167,8 @@ class Project:
         under = [j for j in range(i) if self.mods[j].pkg <= pkg and not self.mods[j].gone]
         for j in r.sample(under, min(len(under), r.choice([1, 2, 2, 3, 4]))): m.imports[j] = r.choice(["open", "open", "open", "qual", "list", "hide"])
         m.passes = {j for j, s in m.imports.items() if s == "open" and r.random() < 0.2}
-        m.listed, m.th = r.random() < 0.6, r.random() < 0.3
+        m.listed, m.th, m.literate = r.random() < 0.6, r.random() < 0.3, r.random() < 0.15
+        if r.random() < 0.4: self.new_ent(i, "place")
         for _ in range(r.randint(2, 5)): self.new_ent(i, r.choice(["data", "newt", "syn", "cls", "inst", "over", "fam", "faminst", "op", "th", "pat", "gen", "hasty", "derived", "twin", "datafam", "assoc"]))
         for _ in range(r.randint(2, 4)): self.new_ent(i, "fun")
         return i
@@ -180,6 +186,7 @@ class Project:
             other = self.pick(i, "data")
             fields = lambda: [(r.choice([*TYPES, other.id if other else "Int"]), r.random() < 0.3) for _ in range(r.randint(0, 2))]
             return self.add(i, "data", f"T{n}", cons=[("ABCDEFGH"[k], fields()) for k in range(r.randint(1, 3))], record=r.random() < 0.4, derives=["Show", "Eq"][: r.choice([1, 2])], abstract=False)
+        if kind == "place": return self.add(i, "place", f"s{n}")
         if kind == "newt": return self.add(i, "newt", f"N{n}", type=r.choice(["Int", "Integer"]))
         if kind == "syn": return self.add(i, "syn", f"S{n}", type=r.choice([*TYPES]))
         if kind == "cls": return self.add(i, "cls", f"C{n}", default=r.choice([None, 4]), extra=r.random() < 0.3, extra_default=r.random() < 0.5, show=r.random() < 0.3, c=r.randint(1, 9), minimal=False)
@@ -224,7 +231,7 @@ class Project:
         r = self.rnd
         for _ in range(8):
             kind = r.choice(["call", "call", "call", "show", "match", "field", "dot", "method", "method", "mlist", "op", "op", "splice", "splice", "reify", "ask", "fam", "faminst", "syn", "synsig", "newt", "coerce", "pat", "gen",
-                             "macro", "file", "local", "boom", "helper", "derived", "derived", "twin", "datafam", "assoc", "wild", "version", "size", "paths", "tool"])
+                             "macro", "capi", "has", "place", "file", "local", "boom", "helper", "derived", "derived", "twin", "datafam", "assoc", "wild", "version", "size", "paths", "tool"])
             t = None
             if kind == "call" and (f := self.pick(i, "fun", lambda e: not e.name.startswith(("helper", "y")) and e.mod != i)): t = (kind, f.id)
             elif kind == "show" and (d := self.pick(i, "data")): t = (kind, d.id)
@@ -244,22 +251,24 @@ class Project:
             elif kind == "coerce" and (d := self.pick(i, "newt", lambda e: e.a["type"] == "Int")): t = (kind, d.id)
             elif kind == "pat" and (p := self.pick(i, "pat", lambda e: self.sees(i, self.ents[e.a["typ"]]))): t = (kind, p.id)
             elif kind == "gen" and (g := self.pick(i, "gen")) and (d := self.pick(i, "data", lambda e: self.instance(i, g.a["cls"], e.id))): t = (kind, g.id, d.id)
-            elif kind == "macro": t = (kind, r.choice([*self.headers]))
+            elif kind == "macro" or kind == "capi" and "early" not in self.left_out: t = (kind, r.choice([h for h in self.headers if (h[0] == "h") == (kind == "macro")]))
+            elif kind == "has" and "has" not in self.left_out: t = (kind,)
+            elif kind == "place" and (s := self.pick(i, "place")): t = (kind, s.id)
             elif kind == "file": t = (kind, r.choice([*self.files]))
             elif kind == "local": t = (kind, "y%d" % r.randint(1, 3))
             elif kind in ("boom", "size", "paths"): t = (kind,)
             elif kind == "version" and (q := self.direct(self.mods[i].pkg)): t = (kind, r.choice(q))
             # GHC doesn't look again at the text that another program makes of a module that it leaves alone.
-            elif kind == "tool" and self.mods[i].pkg > 0 and not self.left_out: t = (kind,)
+            elif kind == "tool" and self.mods[i].pkg > 0 and not self.mods[i].literate and "tool" not in self.left_out: t = (kind,)
             elif kind == "helper" and (own := [e for e in self.alive("fun", i) if e.name.startswith("helper")]): t = (kind, own[0].id)
             if t: return t
         return None
 
     def valid(self, i, t):
         """Whether a term still means something in module i."""
-        es = [self.ents[x] for x in t[1:] if isinstance(x, int)] if t[0] not in ("macro", "file") else []
+        es = [self.ents[x] for x in t[1:] if isinstance(x, int)] if t[0] != "file" else []
         if t[0] == "version": return t[1] in self.direct(self.mods[i].pkg)
-        if t[0] == "tool": return self.mods[i].pkg > 0
+        if t[0] == "tool": return self.mods[i].pkg > 0 and not self.mods[i].literate
         if t[0] == "derived": return not es[0].dead and es[0].mod != i and es[0].mod in self.below(i) and self.sees(i, self.ents[es[0].a["typ"]])
         if not all(self.sees(i, e) for e in es): return False
         if t[0] == "match": return not (es[0].a["abstract"] and es[0].mod != i) and set(t[2]) <= {c for c, _ in es[0].a["cons"]}
@@ -298,7 +307,18 @@ class Project:
 
     # -- The text
 
-    def text(self, i):
+    def places(self, i):
+        """The file of a module, and the one that takes its place."""
+        m = self.mods[i]; top, name = PACKAGES[m.pkg], m.name.replace(".", "/")
+        folder, _, ending = (m.front or "").partition(" ")
+        return f"{top}/src/{name}.{'lhs' if m.literate else 'hs'}", f"{top}/{folder}/{name}.{ending}" if m.front else None
+
+    def behind(self):
+        """The files whose place others have taken."""
+        return {self.places(i)[0] for i, m in enumerate(self.mods) if m.front}
+
+    def text(self, i, front=False):
+        """The text of a module, or that of the file that takes its place."""
         m, used, lang, r = self.mods[i], {}, set(), []
 
         def ref(e, name=None, item=None, op=False):
@@ -342,7 +362,10 @@ class Project:
             if kind == "coerce": e = E(t[1]); ref(e, None, whole(e)); return f"sum (coerce [{make(e)}] :: [Int])"
             if kind == "pat": e = E(t[1]); return f"(case {make(E(e.a['typ']))} of {{ {name(e)} v -> v + 1 }})"
             if kind == "gen": return f"{ref(E(t[1]))} ({make(E(t[2]))})"
-            if kind == "macro": lang.add("CPP"); return f"H{t[1]}"
+            if kind == "macro": lang.add("CPP"); return t[1].upper()
+            if kind == "has": lang.add("CPP"); return "HAS"
+            if kind == "capi": lang.add("CApiFFI"); return f"fromIntegral {t[1]}in{i}"
+            if kind == "place": return f"conv {ref(E(t[1]))}"
             if kind == "version": lang.add("CPP"); return f"sum (map fromEnum VERSION_{t[1]})"
             if kind == "size": lang.add("CPP"); return "SIZE"
             if kind == "paths": return "sum (versionBranch Paths.version)"
@@ -371,6 +394,7 @@ class Project:
                 r.append(f"mk{n} :: Int -> {n}")
                 arms = [f"{q if q + 1 < len(cons) else '_'} -> {' '.join([n + c] + [value(t) for t, _ in fields])}" for q, (c, fields) in enumerate(a["cons"])]
                 r.append(f"mk{n} x = case x `mod` {len(cons) + 1} of {{ {'; '.join(arms)} }}")
+            elif k == "place": r += [f"{n} :: {'Integer' if front else 'Int'}", f"{n} = {2 if front else 1}"]
             elif k == "newt": r += [f"newtype {n} = {n} {{ un{n} :: {a['type']} }} deriving (Show)", f"mk{n} :: Int -> {n}", f"mk{n} x = {n} (fromIntegral x)"]
             elif k == "syn": r += [f"type {n} = {a['type']}", f"v{n} :: Int -> {n}", f"v{n} x = {TYPES[a['type']]}"]
             elif k == "cls":
@@ -423,8 +447,13 @@ class Project:
         lang |= {"TemplateHaskell"} if m.th else set()
         head += [f"{{-# LANGUAGE {x} #-}}" for x in sorted(lang)]
         head.append(f"module {m.name}{f' {{-# DEPRECATED {chr(34)}{m.warned}{chr(34)} #-}}' if m.warned else ''}{where} where")
-        head += [f'#include "h{h}.h"' for h in macros]
-        said = {t[0] for x in m.ents if not E(x).dead and E(x).kind == "fun" for t in E(x).a["terms"]}
+        head += [f'#include "{h}.h"' for h in macros]
+        terms = [t for x in m.ents if not E(x).dead and E(x).kind == "fun" for t in E(x).a["terms"]]
+        said = {t[0] for t in terms}
+        if "has" in said: head += ['#if __has_include("extra.h")', "#define HAS 1", "#else", "#define HAS 0", "#endif"]
+        if "capi" in said: head.append("import Foreign.C.Types (CInt (..))")
+        # They stand in front of the splices at the end, which cut a module into groups.
+        r[:0] = [f'foreign import capi "{c}.h value {c.upper()}" {c}in{i} :: CInt' for c in sorted({t[1] for t in terms if t[0] == "capi"})]
         if m.maps: head.append("import qualified Data.Map.Strict as Map"); r += [f"size{i} :: Int", f"size{i} = Map.size (Map.fromList [(1 :: Int, 'x')])"]
         if "paths" in said: head += [f"import qualified Paths_{PACKAGES[m.pkg]} as Paths", "import Data.Version (versionBranch)"]
         if "tool" in said:
@@ -437,7 +466,10 @@ class Project:
             elif style == "qual": head.append(f"import qualified {n} as Q{j}")
             elif style == "list": head.append(f"import {n} ({', '.join(sorted(used.get(j, ())))})")
             else: head.append(f"import {n} hiding ({', '.join(E(x).name if E(x).name[0].isalpha() else f'({E(x).name})' for x in sorted(m.hides.get(j, ())))})")
-        return "\n".join(head + [""] + r) + "\n"
+        lines = head + [""] + r
+        # The C preprocessor's lines have no mark.
+        if (self.places(i)[1] if front else self.places(i)[0]).endswith(".lhs"): lines = ["Words about this module.", ""] + [x if x.startswith("#") else "> " + x for x in lines]
+        return "\n".join(lines) + "\n"
 
     def all_files(self):
         about = {p: ["  flags: +big"] * self.big[p] + [f"  ghc-options: {' '.join(self.above[p])}"] * bool(self.above[p]) for p in PACKAGES}
@@ -451,15 +483,18 @@ class Project:
             mixins = [f"  mixins: low ({others})"] if q == 2 and self.way == "mixin" else []
             passed = {"passed": ", ".join(low), "others passed": ", ".join(f"low:{n} as Under.{n}" for n in low)}.get(self.way) if q == 1 else None
             out[f"{p}/{p}.cabal"] = "\n".join([
-                "cabal-version: 3.0", f"name: {p}", f"version: {self.versions[p]}.0", "build-type: Simple", "extra-source-files: data/*.txt include/*.h", "flag big", "  default: False", "  manual: True", "library", "  default-language: GHC2021", "  hs-source-dirs: src",
-                "  default-extensions: TypeFamilies PatternSynonyms ViewPatterns UndecidableInstances" + (f" {self.extension[p]}" if self.extension[p] else ""), "  include-dirs: include",
+                "cabal-version: 3.0", f"name: {p}", f"version: {self.versions[p]}.0", "build-type: Simple", "extra-source-files: data/*.txt include/*.h", "flag big", "  default: False", "  manual: True", "library", "  default-language: GHC2021", "  hs-source-dirs: first src",
+                "  default-extensions: TypeFamilies PatternSynonyms ViewPatterns UndecidableInstances" + (f" {self.extension[p]}" if self.extension[p] else ""), "  include-dirs: early include",
                 "  if flag(big)", f"    cpp-options: -DSIZE={sizes[1]}", "  else", f"    cpp-options: -DSIZE={sizes[0]}", f"  autogen-modules: Paths_{p}", *(["  build-tool-depends: tool:counter"] if q else []), "  ghc-options: " + " ".join(["-Wall"] + self.options[p]),
                 "  build-depends: " + ", ".join(["base", "template-haskell"] + more + below), "  exposed-modules: " + " ".join((["Low.Base"] if q == 0 else []) + own)] + [f"  other-modules: Paths_{p} " + " ".join(inner)] + mixins + ([f"  reexported-modules: {passed}"] if passed else []) + ([
                     "executable show-all", "  default-language: GHC2021", "  main-is: Main.hs", "  build-depends: base, " + ", ".join(below + ["top"])] + mixins if q == 2 else [])) + "\n"
-            for h, v in self.headers.items(): out[f"{p}/include/h{h}.h"] = f"#define H{h} {v}\n"
+            for h, v in self.headers.items(): out[f"{p}/include/{h}.h"] = f"#define {h.upper()} {v}\n"
             for d, v in self.files.items(): out[f"{p}/data/d{d}.txt"] = v
         for i, m in enumerate(self.mods):
-            if not m.gone and i != self.lost: out[f"{PACKAGES[m.pkg]}/src/{m.name.replace('.', '/')}.hs"] = self.text(i)
+            if not m.gone and i != self.lost:
+                for file, front in zip(self.places(i), (False, True)):
+                    if file: out[file] = self.text(i, front)
+        for file, (h, v) in self.fronts.items(): out[file] = f"#define {h.upper()} {v}\n"
         funs = [e for e in self.alive("fun") if self.exported(e) and e.name[0] == "f" and e.a["sig"]]
         first = next((e for e in funs if self.mods[e.mod].pkg == 0 and not self.mods[e.mod].inner), None)
         out["tool/tool.cabal"] = "cabal-version: 3.0\nname: tool\nversion: 1.0\nexecutable counter\n  default-language: GHC2021\n  main-is: Main.hs\n  build-depends: base, low\n"
@@ -488,7 +523,7 @@ main = do {{ _ : from : to : _ <- getArgs; text <- readFile from; writeFile to (
         r = self.rnd
         kind = r.choice(["body"] * 3 + ["type", "pragma", "sig", "term", "term", "unterm", "new", "new", "new", "drop", "drop", "cons", "cons", "field", "strict", "record", "derive", "abstract", "newt", "syn", "default", "extra", "minimal", "super",
                          "clsbody", "inst", "over", "fam", "faminst", "fix", "fix", "op", "th", "th", "header", "file", "hide", "listed", "style", "style", "import", "unimport", "pass", "module", "unmodule", "comment", "touch", "option", "clash",
-                         "shadow", "complete", "pat", "gen", "warned", "bad", "lost", "move", "move", "datafam", "assoc", "derived", "derived", "way", "inner", "version", "size", "size", "big", "extension", "package", "tool", "rename", "library", "above"])
+                         "shadow", "complete", "pat", "gen", "warned", "bad", "lost", "move", "move", "datafam", "assoc", "derived", "derived", "way", "inner", "version", "size", "size", "big", "extension", "package", "tool", "rename", "library", "above", "front", "front", "front", "literate", "early", "early", "early", "has"])
         if kind in self.left_out: return None
         if kind == "body" and (e := self.some("fun")): e.a["c"] += r.randint(1, 5); return f"body of {self.called(e)}"
         if kind == "type" and (e := self.some("fun")): e.a["type"] = "Int" if e.a["type"] == "Integer" else "Integer"; return f"type of {self.called(e)}"
@@ -526,7 +561,23 @@ main = do {{ _ : from : to : _ <- getArgs; text <- readFile from; writeFile to (
         if kind == "th" and (e := self.some("th")):
             if r.random() < 0.6: e.a["c"] += 1; return f"body of the splice {self.called(e)}"
             f = self.pick(e.mod, "fun"); e.a["how"], e.a["fun"] = (r.choice(["run", "refer"]), f.id) if f else ("lit", None); return f"the splice {self.called(e)} is made by {e.a['how']} {f.name if f else ''}"
-        if kind == "header": h = r.choice([*self.headers]); self.headers[h] += 1; return f"header h{h}.h"
+        if kind == "header": h = r.choice([*self.headers]); self.headers[h] += 1; return f"header {h}.h"
+        if kind == "front":
+            i = self.spot(); m = self.mods[i]
+            if m.front: old, m.front = self.places(i)[1], None; return f"{old} no longer takes the place of {self.places(i)[0]}"
+            m.front = r.choice(["first hs", "first lhs"] + ["src hs"] * m.literate); return "{1} takes the place of {0}".format(*self.places(i))
+        if kind == "literate" and r.random() < 0.5:
+            i = self.spot(); m = self.mods[i]; m.literate = not m.literate
+            if m.front == "src hs": m.front = None
+            return f"the file of {m.name} is {self.places(i)[0]}"
+        if kind == "early":
+            if self.fronts and r.random() < 0.4: file = r.choice([*self.fronts]); del self.fronts[file]; return f"{file} is gone"
+            h, near = r.choice([*self.headers]), os.path.dirname([f for f in self.places(self.spot()) if f][-1])
+            file = f"{r.choice([f'{r.choice(PACKAGES)}/early', near])}/{h}.h"; self.fronts[file] = (h, r.randint(20, 90)); return f"{file} is there"
+        if kind == "has":
+            file = f"{r.choice(PACKAGES)}/include/extra.h"
+            if self.fronts.pop(file, None): return f"{file} is gone"
+            self.fronts[file] = ("extra", 1); return f"{file} is there"
         if kind == "file": d = r.choice([*self.files]); self.files[d] += "x"; return f"file d{d}.txt"
         if kind == "hide" and (e := self.some(None, lambda e: self.mods[e.mod].listed)): self.mods[e.mod].hidden ^= {e.id}; return f"{self.called(e)} is exported: {e.id not in self.mods[e.mod].hidden}"
         if kind == "listed": m = self.mods[self.spot()]; m.listed = not m.listed; return f"export list of {m.name}: {m.listed}"
@@ -555,7 +606,7 @@ main = do {{ _ : from : to : _ <- getArgs; text <- readFile from; writeFile to (
             if kind == "size": k = r.randrange(2); self.sizes[p][k] += 1; return f"SIZE in {p}{' with the flag big' if k else ''}: {self.sizes[p][k]}"
             if kind == "big": self.big[p] = not self.big[p]; return f"flag big of {p}: {self.big[p]}"
             self.extension[p] = r.choice([x for x in (None, "StrictData", "OverloadedStrings", "NoMonomorphismRestriction") if x != self.extension[p]]); return f"extension of {p}: {self.extension[p]}"
-        if kind == "tool" and not self.left_out: self.tool += 1; return f"the program that makes modules: {self.tool}"
+        if kind == "tool": self.tool += 1; return f"the program that makes modules: {self.tool}"
         if kind == "package":
             i = self.spot(); m = self.mods[i]
             above = [n.pkg for k, n in enumerate(self.mods) if i in n.imports and not n.gone]
@@ -602,9 +653,10 @@ class Tree:
         self.dir, self.said, self.versions, self.others = os.path.join(self.tmp, "project"), {}, {}, {}
         os.makedirs(self.dir); os.makedirs(os.path.join(self.tmp, "home"))
         self.env = {**os.environ, "PWD": self.dir, "FHC_HOME": os.path.dirname(fhc), "FHC_COMPILER": "ghc" if ghc else "exact", "FHC_CACHE": os.environ.get("FHC_CACHE", os.path.join(self.tmp, "cache")), **({} if share else {"FHC_SHARE": "off"})}
-        self.text = {}
+        self.text, self.behind = {}, set()
 
-    def write(self, files, touch=()):
+    def write(self, files, touch=(), behind=()):
+        self.behind = set(behind)
         for p in self.text.keys() - files.keys(): os.remove(os.path.join(self.dir, p))
         for p, t in files.items():
             if self.text.get(p) == t and p not in touch: continue
@@ -639,10 +691,10 @@ class Tree:
         done = set(re.findall(r"\] Compiling (\S+)", out))
         if new: self.said = {}
         # If the text comes back that a module with errors had before, nothing is compiled and nothing is said, with GHC neither. So what was said then still holds.
-        broken = set(re.findall(r"^(\S+?\.hs):\S+ error:", out, re.M))
+        broken = set(re.findall(r"^(\S+?\.l?hs):\S+ error:", out, re.M))
         new = {f: w for f, w in warnings(out).items() if f not in broken}
-        # So does what was said about a file that is away while the build fails: it can come back as it was.
-        gone = {f for f in self.said if f not in self.text} if code == 0 else set()
+        # So does what was said about a file that is away, or whose place another one has, while the build fails: it can come back as it was.
+        gone = {f for f in self.said if f not in self.text or f in self.behind} if code == 0 else set()
         # Two packages have a module `Main`, so this goes by file.
         again = set(re.findall(r"\] Compiling \S+ +\( ([^\s,]+)", out))
         self.said = {f: w for f, w in self.said.items() if f not in gone and (f not in again or f in broken) and f not in new} | new
@@ -670,14 +722,11 @@ class Tree:
         for d in (self.tmp, f"/tmp/fhc-{self.other}"): shutil.rmtree(d, ignore_errors=True)
 
 
-def module_of(file): return re.sub(r"^\w+/(src/)?", "", file)[:-3].replace("/", ".")
-
-
 def warnings(text):
     """The warnings by file, in a fixed order."""
     out, at, block = {}, None, []
     for line in text.split("\n") + [""]:
-        head = re.match(r"(\S+?\.hs):\S+ (warning|error):", line)
+        head = re.match(r"(\S+?\.l?hs):\S+ (warning|error):", line)
         if head or not line.startswith(" "):
             if at: out.setdefault(at, []).append("\n".join(block).rstrip())
             at, block = (head[1], [line]) if head and head[2] == "warning" else (None, [])
@@ -763,7 +812,9 @@ def main():
     # GHC has no other names for modules if it compiles several packages in one session.
     if a.ghc: WAYS[:] = ["direct", "passed"]
     # After these GHC leaves modules alone that it would compile in another way, or with other warnings, from nothing.
-    project = Project(rnd, a.modules, {"complete", "assoc", "warned", "option", "above"} if a.ghc else set())
+    left_out = {"complete", "assoc", "warned", "option", "above", "tool", "early"} if a.ghc else set()
+    # Only another folder brings what the C preprocessor says about files that aren't there up to date.
+    project = Project(rnd, a.modules, left_out if a.new else left_out | {"has"})
     project.repair()
     if a.write:
         for f, t in project.all_files().items(): q = os.path.join(a.write, f); os.makedirs(os.path.dirname(q), exist_ok=True); open(q, "w").write(t)
@@ -785,9 +836,9 @@ def main():
                 while len(did) < want:
                     if e := project.edit(): did.append(e)
                 if rnd.random() < 0.9: project.repair()
-                if "touch" in did: touch = [rnd.choice([f for f in tree.text if f.endswith(".hs")])]
+                if "touch" in did: touch = [rnd.choice([f for f in tree.text if f.endswith("hs")])]
             if a.new and step: tree.move(step)
-            tree.write(project.all_files(), touch)
+            tree.write(project.all_files(), touch, project.behind())
             code, out, done = tree.build(a.new)
             if a.plant and step == a.steps:
                 stale = sorted(f for f in outputs(os.path.join(tree.dir, "dist-newstyle", tree.made)) if f.endswith("M0.dyn_hi"))[0]
