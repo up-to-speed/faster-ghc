@@ -217,7 +217,8 @@ def services():
 
 
 def profile(folder):
-    """The rules of macOS's sandbox for all that happens with a package. The last one that fits counts, but one for `file-read-data` or `network-outbound` before one with a star."""
+    """The rules of macOS's sandbox for all that happens with a package. The last one that fits counts, but one for `file-read-data` or `network-outbound` before one with a star.
+    Apple's `git` and `cc` keep a small file `xcrun_db`. Without it `git` says so, with a random name in it, and some packages have what it says in their programs."""
     home = os.path.realpath(os.path.expanduser('~'))
     ours = [p for p in (ROOT, os.path.dirname(os.path.dirname(FHC)), PLACE, os.path.realpath(sys.base_prefix)) if p.startswith(home + '/')]
     places = lambda paths: ' '.join(f'(subpath "{p}")' for p in paths)
@@ -230,7 +231,7 @@ def profile(folder):
 (allow network-bind network-inbound network-outbound {own})
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (deny file-write*)
-(allow file-write* {own} (regex #"^/dev/"))
+(allow file-write* {own} (regex #"^/dev/") (regex #"^/private/var/folders/.*/xcrun_db[^/]*$"))
 (deny file-read-data {places([home])})
 {f"(allow file-read-data {places(ours)})" if ours else ''}
 (deny signal)

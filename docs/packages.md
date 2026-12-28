@@ -4,6 +4,19 @@
 GHC 9.8.4. The program writes the tables below: what it has found so far.
 
 <!-- the platforms, written by tests/packages/snapshot.py report --write -->
+| | macOS on arm64 |
+|---|---|
+| packages tried | 1,276 |
+| built with fhc | 1,198 |
+| that only cabal with GHC builds | 0 |
+| modules compared with `ghc -c` | 1,771 |
+| both files the same, byte for byte | 1,771 |
+| the same but for numbers in names that nobody sees | 0 |
+| different | 0 |
+| test suites run | 71 |
+| that did something else than when GHC builds them | 0 |
+| plans compared with cabal's | 620 |
+| other plans than cabal's | 0 |
 <!-- end of the platforms -->
 
 "Linux on x86-64" ran on a Mac with Apple silicon, whose Rosetta translates the programs.
@@ -22,61 +35,78 @@ The packages that the most others need come first. A package that cabal and GHC 
 ## The Mac in detail
 
 <!-- written by tests/packages/snapshot.py report --write -->
-fhc has tried 77 of the 3,184 packages in lts-23.28, those first that the most others need.
+fhc has tried 1,276 of the 3,184 packages in lts-23.28, those first that the most others need.
 
 | Packages | |
 |---|---|
-| built with fhc | 77 |
-| .. where GHC compiled nothing | 70 |
-| .. which fhc left to cabal | 2 |
-| .. with these components | 77 libraries, 2 sublibraries, 58 test suites, 11 benchmarks |
+| built with fhc | 1,198 |
+| .. where GHC compiled nothing | 1,165 |
+| .. which fhc left to cabal | 16 |
+| .. with these components | 1,194 libraries, 14 sublibraries, 71 programs, 797 test suites, 167 benchmarks |
 | built by cabal with GHC, but not by fhc | 0 |
-| that nobody can build here | 0 |
-| time for all components of one: half of them take less than | 0.2 s |
+| that nobody can build here | 78 |
+| time for all components of one: half of them take less than | 0.4 s |
 | 19 of 20 take less than | 5.3 s |
 
 | Modules of these packages | |
 |---|---|
-| all, with tests and benchmarks | 799 |
-| compiled by GHC | 9 |
-| compared with `ghc -c` | 790 |
-| both files the same, byte for byte | 788 |
-| the same but for numbers in names that nobody sees | 2 |
+| all, with tests and benchmarks | 17,993 |
+| compiled by GHC | 61 |
+| compared with `ghc -c` | 1,771 |
+| both files the same, byte for byte | 1,771 |
+| the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
 
 | Test suites of these packages | |
 |---|---|
-| run | 55 |
-| passed | 43 |
-| failed or took too long, as they do when GHC builds them | 12 |
+| run | 71 |
+| passed | 62 |
+| failed or took too long, as they do when GHC builds them | 9 |
 | did something else than when GHC builds them | 0 |
 
 | Plans | |
 |---|---|
-| compared with cabal's | 75 |
-| the same | 75 |
+| compared with cabal's | 620 |
+| the same | 620 |
 
 ### Modules that GHC compiled
 
 | Reason | Modules | Packages | For example |
 |---|---|---|---|
-| it is compiled with -fproc-alignment=64 | 4 | 1 | os-string-2.0.8 |
-| it asks for -fplugin Test.Tasty.Inspection.Plugin | 3 | 2 | random-1.2.1.3 |
-| it asks for -ddump-simpl | 1 | 1 | integer-conversion-0.1.1 |
-| it asks for -ddump-splices | 1 | 1 | aeson-2.2.3.0 |
+| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 16 | 1 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.Normalise | 15 | 4 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.Extra.Solver | 9 | 1 | clash-prelude-1.8.2 |
+| it asks for -ddump-simpl | 6 | 2 | clash-prelude-1.8.2 |
+| it asks for -fplugin Test.Tasty.Inspection.Plugin | 6 | 4 | infinite-list-0.1.2 |
+| it asks for -fplugin Test.Inspection.Plugin | 2 | 2 | generic-lens-2.2.2.0 |
+| type checker: a splice that uses reifyAnnotations | 2 | 1 | clash-prelude-1.8.2 |
+| dependent-sum-0.7.2.0-inplace is compiled with -trust base | 1 | 1 | dependent-sum-0.7.2.0 |
+| it asks for -F | 1 | 1 | generic-arbitrary-1.0.1.2 |
+| it asks for -ddump-rule-rewrites | 1 | 1 | concise-0.1.0.1 |
+| it asks for -fplugin GHC.TypeLits.Presburger | 1 | 1 | ghc-typelits-presburger-0.7.4.2 |
+| it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
+| type checker: a splice that uses addTopDecls | 1 | 1 | inline-c-0.9.1.10 |
 
 ### What fhc left to cabal
 
 | Reason | Packages |  | For example |
 |---|---|---|---|
-| has build-type Configure | 2 | 2 | network-3.2.8.0 |
+| has build-type Custom | 9 | 9 | entropy-0.4.1.11 |
+| has build-type Configure | 5 | 5 | curl-1.3.8 |
+| src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | 1 | bz2-1.0.1.2 |
+| the project asks for -fhpc | 1 | 1 | xml-picklers-0.3.6 |
 
-### Modules that differ
+### What nobody can build here
 
-| Package | Module | Interface | Object file |
+| Reason | Packages |  | For example |
 |---|---|---|---|
-| random-1.2.1.3 | Main | same | numbers |
-| unordered-containers-0.2.20 | Util.Key | same | numbers |
+| a library for `pkg-config` is missing | 47 | 47 | alsa-seq-0.6.0.9 |
+| no plan fits this Mac | 17 | 17 | authenticate-1.3.5.2 |
+| a C library is missing | 6 | 6 | X11-1.10.3 |
+| a C header is missing | 4 | 4 | bzlib-conduit-0.3.0.4 |
+| a program is missing, such as `mysql_config` | 2 | 2 | mysql-0.2.1 |
+| a package that it needs can't be built here | 1 | 1 | zip-2.1.0 |
+| it isn't for macOS | 1 | 1 | lzma-clib-5.2.2 |
 <!-- end -->
 
 ## Projects from GitHub
@@ -87,13 +117,13 @@ and everything from Hackage below them, and builds it again. Then the module tha
 <!-- written by tests/packages/projects.py report --write -->
 | Project | Packages | Units in the plan | The plan is cabal's | Modules | .. by GHC | First build | Next build | A function more in | .. compiles | .. takes |
 |---|---|---|---|---|---|---|---|---|---|---|
-| [aeson](https://github.com/haskell/aeson/tree/f8e9b7a11a00) | 6 | 110 | yes | 130 | 1 | 91.8 s | 0.1 s | `Data.Aeson` | 2 modules | 9.6 s |
+| [aeson](https://github.com/haskell/aeson/tree/f8e9b7a11a00) | 6 | 110 | yes | 130 | 0 | 69.5 s | 0.1 s | `Data.Aeson` | 1 module | 1.0 s |
 | [dhall-haskell](https://github.com/dhall-lang/dhall-haskell/tree/b56f28c0517c) | 10 | 338 | yes | 201 | 0 | 235.2 s | 0.1 s | `Dhall.Core` | 1 module | 2.0 s |
 | [hledger](https://github.com/simonmichael/hledger/tree/2d86ae6e4462) | 4 | 319 | yes | 178 | 0 | 340.6 s | 1.6 s | `Hledger` | 1 module | 1.1 s |
-| [persistent](https://github.com/yesodweb/persistent/tree/25c180968b07) | 8 | 250 | yes | 180 | 2 | 209.1 s | 0.1 s | `Init` | 2 modules | 15.6 s |
+| [persistent](https://github.com/yesodweb/persistent/tree/25c180968b07) | 8 | 250 | yes | 180 | 0 | 376.4 s | 0.2 s | `Init` | 1 module | 3.0 s |
 | [servant](https://github.com/haskell-servant/servant/tree/a91a19d7028e) | 41 | 347 | yes | 291 | 0 | 980.7 s | 0.2 s | `Servant.API` | 2 modules | 40.6 s |
 | [shellcheck](https://github.com/koalaman/shellcheck/tree/d41442190ed3) | 1 | 80 | yes | 30 | 0 | 125.6 s | 0.2 s | `ShellCheck.Interface` | 1 module | 1.9 s |
-| [wai](https://github.com/yesodweb/wai/tree/f454905d22bb) | 12 | 205 | yes | 470 | 0 | 280.5 s | 7.5 s | `Network.Wai` | 1 module | 9.7 s |
+| [wai](https://github.com/yesodweb/wai/tree/f454905d22bb) | 12 | 205 | yes | 470 | 0 | 251.7 s | 0.1 s | `Network.Wai` | 1 module | 2.8 s |
 | [yesod](https://github.com/yesodweb/yesod/tree/3842c9cc6eb9) | 14 | 290 | yes | 277 | 0 | 212.5 s | 0.1 s | `Yesod.Core` | 2 modules | 0.8 s |
 <!-- end of the projects -->
 
