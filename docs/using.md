@@ -180,6 +180,7 @@ fhc says so on standard error, then cabal gets the same words:
   comes with the project's GHC.
 - **Components** that are foreign libraries or `detailed` test suites, or that have signatures
   (Backpack), `.chs` files (`c2hs`) or `-prof`. fhc still builds the others when you name them.
+- **Projects with a compiler plugin of their own**, or a mixin for one of their own packages, if the GHC isn't 9.8.4: then one GHC process compiles all packages, and it can do neither.
 - **Targets** that name nothing in the project: cabal has the words for that.
 
 If your cabal is version 3.14.1.0, fhc's own port of it does that work, with the same results ([cabal.md](cabal.md)). If the project's GHC is 9.8.4, the port has fhc compile and link in GHC's

@@ -436,4 +436,5 @@ change 's/yes/no/' parts/src/Parts/Words.hs
 check "a plugin whose code has changed runs again" 0 "^the plugin says no$" "$fhc" build all
 change 's/41/42/' parts/src/Parts/High.hs
 check "and so do those splices" 0 "^\(43,43\)$" "$fhc" run user
+check "one GHC for the whole project can't load it, so cabal builds that" 0 "leaving this to cabal: user-1-inplace-user asks for the plugin Parts.Plugin of parts-1-inplace" env FHC_COMPILER=ghc "$fhc" build all
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
