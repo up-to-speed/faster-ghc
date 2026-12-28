@@ -39,8 +39,9 @@ def loads(known, asked):
         d = known[i]; library = ''
         for name in d.get('hs-libraries', '').split():
             for folder in d.get('dynamic-library-dirs', '').split():
-                file = '%s/lib%s-ghc%s.dylib' % (folder.strip('"'), name, known[by_name['ghc']]['version'])
-                if not library and d['name'] != 'rts' and os.path.exists(file): library = file
+                for ending in ('dylib', 'so'):
+                    file = '%s/lib%s-ghc%s.%s' % (folder.strip('"'), name, known[by_name['ghc']]['version'], ending)
+                    if not library and d['name'] != 'rts' and os.path.exists(file): library = file
         lines.append({'id': called(i), 'library': library, 'depends': [called(x) for x in d.get('depends', '').split()]})
     return lines
 

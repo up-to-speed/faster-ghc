@@ -1,6 +1,7 @@
-"""forms.py SEED COUNT: assembly in GHC's syntax with every instruction and operand form its arm64
-printer can write, chosen at random, whether or not GHC's code generator uses it today."""
-import random, sys
+"""forms.py SEED COUNT [linux]: assembly in GHC's syntax with every instruction and operand form its arm64
+printer can write, chosen at random, whether or not GHC's code generator uses it today; for macOS, or as GHC
+writes it on Linux."""
+import random, re, sys
 
 random.seed(int(sys.argv[1]))
 count = int(sys.argv[2])
@@ -133,7 +134,29 @@ for n in range(count):
         out.append(l + ':')
         out += ['\t' + one(labels) for _ in range(r(1, 8))]
     if r(4) == 0: out += ['\tstp x29, x30, [sp, #-16]!', '\tmov x29, sp', '\tldp x29, x30, [sp], #16']
+    if sys.argv[3:] == ['linux'] and r(4): out.append('\t.size _f%d_info, .-_f%d_info' % (n, n))
 out += ['.data', '\t.balign 8', '\t.globl _alias_closure', '.equiv _alias_closure,_here_closure', '\t.balign 8'][:4]
 out += ['.data', '\t.balign 8', '_here_closure:', '\t.quad\t_alias_closure']
+
+
+SECTIONS = {'.text': '.section .text', '.data': '.section .data', '.const': '.section .rodata', '.const_data': '.section .data.rel.ro',
+            '.section\t__TEXT,__cstring,cstring_literals': '.section .rodata.str,"aMS",@progbits,1',
+            '.section\t__DATA,__mod_init_func,mod_init_funcs': '.section .init_array'}
+
+
+def linux(line):
+    """The same line for GNU as: other names for sections, addresses and labels, and symbols have a type."""
+    if line in SECTIONS: return SECTIONS[line]
+    if '"' not in line:
+        line = re.sub(r'(\w+)@(page|gotpage)\b', lambda m: (':got:' if m[2] == 'gotpage' else '') + m[1], line)
+        line = re.sub(r'(\w+)@(pageoff|gotpageoff)\b', lambda m: (':lo12:' if m[2] == 'pageoff' else ':got_lo12:') + m[1], line)
+        line = re.sub(r'\b_(?=[a-z])', '', re.sub(r'\b_d(?=\d)', 'data', re.sub(r'\bLc(?=\d)', '.Lc', line))).replace('.space', '.skip')
+    m = re.fullmatch(r'\t\.globl (\w+)', line)
+    return line + '\n.type %s, %s' % (m[1], choice(['@function', '@object'])) if m else line
+
+
+if sys.argv[3:] == ['linux']:
+    out = [linux(l) for l in out]
+    out.append('.section .note.GNU-stack,"",@progbits')
 print('\n'.join(out))
 print('\t.ident "GHC 9.8.4"\n')

@@ -1,0 +1,337 @@
+/// Writes the object file for macOS, byte for byte as clang does.
+namespace fhc.exact.asm
+
+/// The symbol a relocation can name for this one, or 0: itself, or the last one before it that has
+/// an entry in the symbol table.
+fn Asm.atom(a: Asm, symbol: u32) -> u32 {
+    if a.symbols[symbol.to_u64()].private_ { a.symbols[symbol.to_u64()].atom } else { symbol }
+}
+
+priv const RELOC_POINTER: u32 = 0
+priv const RELOC_SUBTRACT: u32 = 1
+priv const RELOC_BRANCH: u32 = 2
+priv const RELOC_PAGE: u32 = 3
+priv const RELOC_PAGE_OFFSET: u32 = 4
+priv const RELOC_GOT_PAGE: u32 = 5
+priv const RELOC_GOT_PAGE_OFFSET: u32 = 6
+priv const RELOC_ADDEND: u32 = 10
+
+/// A relocation entry: `scale` is the power of two of its size.
+fn Asm.reloc(a: Asm, at: u32, kind: u32, symbol: u32, relative: bool, scale: u32) -> u64 {
+    let index = a.symbols[symbol.to_u64()].index
+    let word = index | (if relative { 1 << 24 } else { 0 }) | scale << 25 | 1 << 27 | kind << 28
+    at.to_u64() | word.to_u64() << 32
+}
+
+priv fn addend(at: u32, by: i64) -> u64 {
+    at.to_u64() | ((by & 0xFF_FFFF).to_u32() | 2 << 25 | RELOC_ADDEND << 28).to_u64() << 32
+}
+
+/// Fills one hole and adds its relocations, the ones that come first in the file first.
+fn Asm.fill_macho(mut a: Asm, part: u64, f: Fixup) {
+    let at = f.at.to_u64()
+    match f.hole {
+        .BlockBranch | .BlockNear => {}
+        .Branch | .Near => {
+            let s = a.meant(f.target)
+            let place = a.place(s)
+            if place.part.to_u64() == part + 1 {
+                a.jump(part, at, f.hole == .Near, place.at.to_i64() - f.at.to_i64())
+                return
+            }
+            let base = a.atom(s)
+            if f.hole == .Near || base == 0 {
+                let why = "conditional branch requires assembler-local label. '${a.shown(s)}' is external."
+                a.refuse(why)
+                return
+            }
+            let by = a.beyond(s, base)
+            let entry = a.reloc(f.at, RELOC_BRANCH, base, true, 2)
+            if by != 0 { a.parts[part].relocs.push(addend(f.at, by)) }
+            a.parts[part].relocs.push(entry)
+        }
+        .Page | .PageOff | .GotPage | .GotPageOff => {
+            let s = a.meant(f.target)
+            let base = a.atom(s)
+            if base == 0 {
+                a.lonely(s)
+                return
+            }
+            let by = f.by + a.beyond(s, base)
+            let kind = match f.hole {
+                .Page => RELOC_PAGE
+                .PageOff => RELOC_PAGE_OFFSET
+                .GotPage => RELOC_GOT_PAGE
+                _ => RELOC_GOT_PAGE_OFFSET
+            }
+            let entry = a.reloc(f.at, kind, base, f.hole is .Page | .GotPage, 2)
+            if by != 0 { a.parts[part].relocs.push(addend(f.at, by)) }
+            a.parts[part].relocs.push(entry)
+        }
+        .Pointer | .Word => {
+            let s = a.meant(f.target)
+            let base = a.atom(s)
+            if base == 0 {
+                a.lonely(s)
+                return
+            }
+            let by = f.by + a.beyond(s, base)
+            let entry = a.reloc(f.at, RELOC_POINTER, base, false, if f.hole == .Pointer { 3 } else { 2 })
+            a.parts[part].relocs.push(entry)
+            a.put(part, at, f.hole == .Pointer, by)
+        }
+        .PointerDiff | .WordDiff => {
+            let wide = f.hole == .PointerDiff
+            let s = a.meant(f.target)
+            let t = a.meant(f.base)
+            let to = a.place(s)
+            let from = a.place(t)
+            let base_s = a.atom(s)
+            let base_t = a.atom(t)
+            if s == t || to.part != 0 && to.part == from.part && a.symbols[s.to_u64()].atom == a.symbols[t.to_u64()].atom {
+                a.put(part, at, wide, to.at.to_i64() - from.at.to_i64() + f.by)
+                return
+            }
+            if base_s == 0 || base_t == 0 {
+                a.lonely(if base_s == 0 { s } else { t })
+                return
+            }
+            if base_s == base_t { a.refuse("unsupported relocation with identical base") }
+            let scale: u32 = if wide { 3 } else { 2 }
+            let minus = a.reloc(f.at, RELOC_SUBTRACT, base_t, false, scale)
+            let plus = a.reloc(f.at, RELOC_POINTER, base_s, false, scale)
+            a.parts[part].relocs.push(minus)
+            a.parts[part].relocs.push(plus)
+            a.put(part, at, wide, a.beyond(s, base_s) - a.beyond(t, base_t) + f.by)
+        }
+    }
+}
+
+/// How far a symbol is beyond the one a relocation names for it.
+fn Asm.beyond(a: Asm, symbol: u32, base: u32) -> i64 {
+    if symbol == base { 0 } else { a.symbols[symbol.to_u64()].at.to_i64() - a.symbols[base.to_u64()].at.to_i64() }
+}
+
+fn Asm.lonely(mut a: Asm, symbol: u32) {
+    let why = "unsupported relocation of local symbol '${a.shown(symbol)}'. Must have non-local symbol earlier in section."
+    a.refuse(why)
+}
+
+/// The names of a section and its segment, its flags, and whether it is the kind with `nop`s.
+priv fn section_names(s: Section) -> (str, str, u32) {
+    match s {
+        .Text => ("__text", "__TEXT", 0x8000_0000)
+        .Data => ("__data", "__DATA", 0)
+        .ReadOnlyData => ("__const", "__TEXT", 0)
+        .RelocatableReadOnlyData => ("__const", "__DATA", 0)
+        .InitArray => ("__mod_init_func", "__DATA", 9)
+        .CString => ("__cstring", "__TEXT", 2)
+        .UninitialisedData | .FiniArray | .StackNote | .Comment => ("", "", 0)
+    }
+}
+
+priv fn put_padded(mut out: Vec<u8>, name: str) {
+    out.push_str(name)
+    for _i in name.len()..16 { out.push(0) }
+}
+
+fn up_to_8(n: u64) -> u64 { (n + 7) & ~7u64 }
+
+/// The object file of an assembler that gets no more calls
+fn Asm.macho_file(mut a: Asm) -> Vec<u8> fails { Refused } {
+    // Addresses. A section is followed by what the alignment of the next one needs.
+    let end = 0u64
+    let section_count = a.parts.len()
+    for p in 0..section_count {
+        if a.parts[p].aligned { end = up_to_8(end) }
+        a.parts[p].address = end
+        end += a.parts[p].bytes.len()
+    }
+    let data_size = end
+
+    // The symbol table: local symbols in the order of their first mentions, then the others by name.
+    let locals: Vec<u32> = []
+    let globals: Vec<u32> = []
+    let missing: Vec<u32> = []
+    for s in a.mentioned {
+        if a.place(s).part == 0 { missing.push(s) }
+        else if a.symbols[s.to_u64()].external { globals.push(s) }
+        else { locals.push(s) }
+    }
+    a.sort_by_name(mut globals)
+    a.sort_by_name(mut missing)
+    let count = 0u32
+    for s in locals {
+        a.symbols[s.to_u64()].index = count
+        count += 1
+    }
+    for s in globals {
+        a.symbols[s.to_u64()].index = count
+        count += 1
+    }
+    for s in missing {
+        a.symbols[s.to_u64()].index = count
+        count += 1
+    }
+
+    // Relocations are in the file from the end of a section to its start.
+    for p in 0..section_count {
+        let fixups = std.mem.take(mut a.parts[p].fixups)
+        let i = fixups.len()
+        while i > 0 {
+            i -= 1
+            a.fill(p, fixups[i])
+        }
+    }
+    if a.refused != "" { fail Refused { why: a.refused.clone() } }
+
+    let strings: Vec<u32> = Vec.filled(a.symbols.len(), 0)
+    let string_bytes = a.string_table(mut strings)
+
+    let has_symbols = count > 0
+    let commands_size = 72 + 80 * section_count + 24 + (if has_symbols { 24 + 80 } else { 0 })
+    let start = 32 + commands_size
+    let relocs_start = start + up_to_8(data_size)
+    let reloc_count = 0u64
+    for p in a.parts { reloc_count += p.relocs.len() }
+    let symbols_start = relocs_start + reloc_count * 8
+    let strings_start = symbols_start + count.to_u64() * 16
+
+    let out: Vec<u8> = Vec.with_capacity_u8(strings_start + string_bytes.len())
+    // mach_header_64: arm64, MH_OBJECT
+    out.push_u32_le(0xFEED_FACF)
+    out.push_u32_le(0x0100_000C)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(if has_symbols { 4 } else { 2 })
+    out.push_u32_le(commands_size.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    // LC_SEGMENT_64
+    out.push_u32_le(0x19)
+    out.push_u32_le((72 + 80 * section_count).to_u32())
+    put_padded(mut out, "")
+    out.push_u64_le(0)
+    out.push_u64_le(data_size)
+    out.push_u64_le(start)
+    out.push_u64_le(data_size)
+    out.push_u32_le(7)
+    out.push_u32_le(7)
+    out.push_u32_le(section_count.to_u32())
+    out.push_u32_le(0)
+    let relocs_at = relocs_start
+    for p in a.parts {
+        let (name, segment, flags) = section_names(p.section)
+        put_padded(mut out, name)
+        put_padded(mut out, segment)
+        out.push_u64_le(p.address)
+        out.push_u64_le(p.bytes.len())
+        out.push_u32_le((start + p.address).to_u32())
+        out.push_u32_le(if p.aligned { 3 } else { 0 })
+        out.push_u32_le(if p.relocs.len() > 0 { relocs_at.to_u32() } else { 0 })
+        out.push_u32_le(p.relocs.len().to_u32())
+        out.push_u32_le(flags | (if p.has_code { 0x400 } else { 0 }))
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        relocs_at += p.relocs.len() * 8
+    }
+    // LC_BUILD_VERSION: macOS, no SDK, no tools
+    out.push_u32_le(0x32)
+    out.push_u32_le(24)
+    out.push_u32_le(1)
+    out.push_u32_le(a.target.oldest_macos)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    if has_symbols {
+        // LC_SYMTAB
+        out.push_u32_le(2)
+        out.push_u32_le(24)
+        out.push_u32_le(symbols_start.to_u32())
+        out.push_u32_le(count)
+        out.push_u32_le(strings_start.to_u32())
+        out.push_u32_le(string_bytes.len().to_u32())
+        // LC_DYSYMTAB
+        out.push_u32_le(0xB)
+        out.push_u32_le(80)
+        out.push_u32_le(0)
+        out.push_u32_le(locals.len().to_u32())
+        out.push_u32_le(locals.len().to_u32())
+        out.push_u32_le(globals.len().to_u32())
+        out.push_u32_le((locals.len() + globals.len()).to_u32())
+        out.push_u32_le(missing.len().to_u32())
+        for _i in 0..12u64 { out.push_u32_le(0) }
+    }
+    for p in a.parts {
+        out.resize_u8(start + p.address, 0)
+        out.push_bytes(p.bytes)
+    }
+    out.resize_u8(relocs_start, 0)
+    for p in a.parts { for r in p.relocs { out.push_u64_le(r) } }
+    for s in locals { a.entry(mut out, strings, s) }
+    for s in globals { a.entry(mut out, strings, s) }
+    for s in missing { a.entry(mut out, strings, s) }
+    out.push_bytes(string_bytes)
+    out
+}
+
+/// One entry of the symbol table.
+priv fn Asm.entry(a: Asm, mut out: Vec<u8>, strings: [u32], symbol: u32) {
+    let s = a.symbols[symbol.to_u64()]
+    let place = a.place(symbol)
+    let kind: u8 = 0
+    let value: u64 = 0
+    if place.part != 0 {
+        kind = if s.external { 0xF } else { 0xE }
+        value = a.parts[place.part.to_u64() - 1].address + place.at.to_u64()
+    } else if s.alias != 0 {
+        // N_INDR: the value is the other name's place in the string table.
+        kind = if s.external { 0xB } else { 0xA }
+        value = strings[a.meant(symbol).to_u64()].to_u64()
+    } else { kind = 1 }
+    out.push_u32_le(strings[symbol.to_u64()])
+    out.push(kind)
+    out.push(place.part.to_u8())
+    out.push_u16_le(0)
+    out.push_u64_le(value)
+}
+
+priv fn Asm.sort_by_name(a: Asm, mut list: Vec<u32>) {
+    let names: Vec<Piece> = Vec.with_capacity(list.len())
+    for s in list {
+        let n = a.symbols[s.to_u64()].name
+        names.push(Piece { key: 0, from: n.from, len: n.len, symbol: s })
+    }
+    sort_names(a.text, mut names, 0, list.len(), 0, false)
+    for i in 0..names.len() { list[i] = names[i].symbol }
+}
+
+/// The string table, with the place of each symbol's name in `strings`. A name that is the end of
+/// another shares its bytes.
+priv fn Asm.string_table(a: Asm, mut strings: Vec<u32>) -> Vec<u8> {
+    let names: Vec<Piece> = Vec.with_capacity(a.mentioned.len())
+    let total = 0u64
+    for s in a.mentioned {
+        let n = a.symbols[s.to_u64()].name
+        names.push(Piece { key: 0, from: n.from, len: n.len, symbol: s })
+        total += n.len.to_u64() + 1
+    }
+    let every = names.len()
+    sort_names(a.text, mut names, 0, every, 0, true)
+    let out: Vec<u8> = Vec.with_capacity_u8(total + 8)
+    out.push(0)
+    let previous: [u8] = a.text[0..0]
+    for t in names {
+        let name = a.text[t.from.to_u64()..(t.from + t.len).to_u64()]
+        if previous.len() >= name.len() && previous[previous.len() - name.len()..] == name {
+            strings[t.symbol.to_u64()] = (out.len() - 1).to_u32() - t.len
+            continue
+        }
+        strings[t.symbol.to_u64()] = out.len().to_u32()
+        out.push_bytes(name)
+        out.push(0)
+        previous = name
+    }
+    while out.len() % 8 != 0 { out.push(0) }
+    out
+}
