@@ -79,6 +79,24 @@ fhc has tried 77 of the 3,184 packages in lts-23.28, those first that the most o
 | unordered-containers-0.2.20 | Util.Key | same | numbers |
 <!-- end -->
 
+## Projects from GitHub
+
+`tests/packages/projects.py` works on well-known projects as their authors do. In a clone of each, fhc plans the project (and so does the real cabal), builds all its packages with their test suites
+and everything from Hackage below them, and builds it again. Then the module that most others import gets one more function, and fhc builds a third time. The times are from the four slow cores of an M4 Max, on which other tests ran, too.
+
+<!-- written by tests/packages/projects.py report --write -->
+| Project | Packages | Units in the plan | The plan is cabal's | Modules | .. by GHC | First build | Next build | A function more in | .. compiles | .. takes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| [aeson](https://github.com/haskell/aeson/tree/f8e9b7a11a00) | 6 | 110 | yes | 130 | 1 | 91.8 s | 0.1 s | `Data.Aeson` | 2 modules | 9.6 s |
+| [dhall-haskell](https://github.com/dhall-lang/dhall-haskell/tree/b56f28c0517c) | 10 | 338 | yes | 201 | 0 | 235.2 s | 0.1 s | `Dhall.Core` | 1 module | 2.0 s |
+| [hledger](https://github.com/simonmichael/hledger/tree/2d86ae6e4462) | 4 | 319 | yes | 178 | 0 | 340.6 s | 1.6 s | `Hledger` | 1 module | 1.1 s |
+| [persistent](https://github.com/yesodweb/persistent/tree/25c180968b07) | 8 | 250 | yes | 180 | 2 | 209.1 s | 0.1 s | `Init` | 2 modules | 15.6 s |
+| [servant](https://github.com/haskell-servant/servant/tree/a91a19d7028e) | 41 | 347 | yes | 291 | 0 | 980.7 s | 0.2 s | `Servant.API` | 2 modules | 40.6 s |
+| [shellcheck](https://github.com/koalaman/shellcheck/tree/d41442190ed3) | 1 | 80 | yes | 30 | 0 | 125.6 s | 0.2 s | `ShellCheck.Interface` | 1 module | 1.9 s |
+| [wai](https://github.com/yesodweb/wai/tree/f454905d22bb) | 12 | 205 | yes | 470 | 0 | 280.5 s | 7.5 s | `Network.Wai` | 1 module | 9.7 s |
+| [yesod](https://github.com/yesodweb/yesod/tree/3842c9cc6eb9) | 14 | 290 | yes | 277 | 0 | 212.5 s | 0.1 s | `Yesod.Core` | 2 modules | 0.8 s |
+<!-- end of the projects -->
+
 ## Kinds of packages, and ways to build them
 
 `tests/packages/kinds.py` has a project with each kind of component that cabal knows, and builds it in each way that cabal has an option for. The exit codes, the errors, the list of
@@ -141,9 +159,12 @@ components and all files that people use have to be those of the real cabal and 
     tests/packages/plans.py run --minutes 60                        # has fhc and cabal plan packages
     tests/packages/snapshot.py report
 
+    tests/packages/projects.py fetch shellcheck                     # one of the projects from GitHub, and the packages it needs
+    tests/packages/projects.py run shellcheck
+
 **Each package has a sandbox**, because it is other people's programs: they reach no other computer, write only to their own folder, don't see your home folder, and can end only processes in the same
 sandbox. They have 8 GB of memory, and one minute for a test suite. They can reach servers on this Mac, so `run --tests` refuses to start while a database listens at its usual port: tests of
 its clients delete what they find. The sandbox is macOS's; elsewhere there is none.
 
-Several `run` can work side by side. The results are a file for each package, so a run that was stopped goes on where it was. `run --again failed` tries those that failed once more, and `run --keep NAME`
+Several `run` can work side by side. The results are a file for each package, so a run that was stopped goes on where it was. `run --again failed` tries those once more that failed with another fhc, and `run --keep NAME`
 leaves a package's folder with all logs.
