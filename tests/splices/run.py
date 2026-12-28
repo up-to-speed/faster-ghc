@@ -13,7 +13,7 @@ module, `own/NAME`. Prints a line for each module that isn't as GHC has it, and 
   --flags F   more options for GHC and fhc, such as "-haddock"
   --keep      leaves the files of both in out/splices/files/TEST (MODULE.dyn_hi and MODULE.dyn_o: fhc's, MODULE.ghc.dyn_hi and MODULE.ghc.dyn_o: GHC's)
   --lines N   lines of messages and differences for each module (default 4)
-  --tests DIR `testsuite/tests` of GHC's source"""
+  --tests DIR `testsuite/tests` of GHC's source (default: GHC_TESTS). Without it only the tests in `own` run"""
 import collections, difflib, glob, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -36,7 +36,7 @@ each = beside('packages/each.py')
 # fhc's and cabal's caches and logs belong there and not in the user's folders.
 HERE_ONLY = {'HOME': OUT + '/home', 'FHC_CACHE': OUT + '/cache', 'FHC_HOME': ROOT}
 
-o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'command': '', 'lines': '4', 'flags': '', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
+o = {'j': '4', 'fhc': ROOT + '/out/fhc', 'command': '', 'lines': '4', 'flags': '', 'tests': os.environ.get('GHC_TESTS', '')}
 lacks, keep, wanted, args = False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
@@ -100,9 +100,9 @@ class Test:
 
 
 def tests():
-    r = quiet([sys.executable, '-I', ROOT + '/tests/rn/suite/list.py', o['tests'], '/-'])
+    listed = quiet([sys.executable, '-I', ROOT + '/tests/rn/suite/list.py', o['tests'], '/-']).stdout if o['tests'] else ''
     out = {}
-    for line in r.stdout.split('\n'):
+    for line in listed.split('\n'):
         words = line.split('\t')
         if len(words) < 2: continue
         name, file, flags = words[0], words[1], words[2:]
@@ -203,6 +203,7 @@ class Worker:
 class Command:
     """fhc's `ghc`, which starts anew for each module."""
     def ask(self, test, m):
+        os.makedirs(os.path.dirname(m.object), exist_ok=True)
         r = quiet([COMMAND, '-c', '-v0', '-w', '@%s/own' % test.out, test.file(m), '-o', m.object, '-ohi', m.iface], cwd=test.dir, env=dict(os.environ, **HERE_ONLY, FHC_GHC=GHC, FHC_GHC_ONLY='1', FHC_GHC_WHY='1'))
         if not r.returncode: return {'ok': True}
         left = re.search(r'^ghc: the real GHC does this: (.*)', r.stderr, re.M)

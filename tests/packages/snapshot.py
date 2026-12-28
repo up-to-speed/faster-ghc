@@ -433,7 +433,8 @@ class Package:
     def judge(self, built):
         """What GHC says if fhc finds a mistake in a module, provided that it says the same. That takes seconds, because the other packages are there; cabal takes minutes from nothing."""
         mistakes = set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', built.text, re.M))
-        if not mistakes: return None
+        # fhc has built the other packages, so what goes wrong with them says nothing about cabal.
+        if not mistakes or not all(m.startswith(self.id + '/') for m in mistakes): return None
         got = self.command('build-ghc', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
         if not got.code or mistakes != set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', got.text, re.M)): return None
         return {'code': got.code, 'seconds': round(got.seconds, 2), 'why': message(got.text), 'by': 'GHC'}

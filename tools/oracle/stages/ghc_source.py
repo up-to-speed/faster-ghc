@@ -6,7 +6,6 @@ Copies their sources to OUT/src, writes there what Hadrian would generate, and t
 Takes a minute."""
 import glob, os, re, shutil, subprocess, sys
 
-W = open('/tmp/fghc-research-path').read().strip()
 G = os.path.dirname(os.path.dirname(os.path.realpath(os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4 on PATH'))))
 LIB = G + '/lib/ghc-9.8.4/lib'
 INCLUDE = LIB + '/aarch64-osx-ghc-9.8.4/%s/include'

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """export.py [OPTIONS] PACKAGE.. [-- COMMAND ARG..]: writes the stage dumps of whole packages.
 
-PACKAGE is a package of the corpus, such as `async-2.2.6`. Its dumps go to OUT/PACKAGE/dump/<Module>.<stage>,
+PACKAGE is a package such as `async-2.2.6`, unpacked in `hackage/PACKAGE` of the folder $FHC_WORK (default: out/work of this tree). Its dumps go to OUT/PACKAGE/dump/<Module>.<stage>,
 its objects to OUT/PACKAGE/o. With a COMMAND, runs `COMMAND ARG.. FILE..` on the dumps of each module once its object is there too,
 then deletes them, because a big package's take gigabytes. Lines of its output that differ only in numbers are added up.
 
@@ -18,11 +18,12 @@ import concurrent.futures, filecmp, glob, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
-W = open('/tmp/fghc-research-path').read().strip()
+W = os.environ.get('FHC_WORK') or TREE + '/out/work'
 GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 LIBRARIES = os.path.dirname(os.path.dirname(GHC)) + '/lib/ghc-9.8.4/lib/aarch64-osx-ghc-9.8.4'
 STORE = os.path.expanduser('~/.local/state/cabal/store/ghc-9.8.4-inplace/package.db')
-SLOT = [sys.executable, '-I', W + '/share/slot.py']
+# Something that says when a job may run, if there is such a thing
+SLOT = [sys.executable, '-I', W + '/share/slot.py'] if os.path.exists(W + '/share/slot.py') else []
 
 
 def usage():

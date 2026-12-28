@@ -5,7 +5,7 @@ A function counts as ported if some method or function has its name in snake_cas
 $GHC_SOURCE is the folder of GHC's source."""
 import os, re, sys
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.environ.get('GHC_SOURCE') or open('/tmp/fghc-research-path').read().strip() + '/src/ghc/ghc-9.8.4'
+SRC = os.environ.get('GHC_SOURCE') or sys.exit(__doc__)
 SRC += '/compiler/GHC/'
 
 def snake(x):

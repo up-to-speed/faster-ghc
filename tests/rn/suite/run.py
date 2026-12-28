@@ -21,7 +21,7 @@ GHC's answers go to `out/suite/ghc`; the trees that ours are equal to are delete
                and `--texts` and `--refused` need no run before.
   --ask        only asks GHC about the modules of `--list`
   --tool FILE  another build of the suite tool
-  --tests DIR  `testsuite/tests` of GHC's source (default: the one that dev/setup.py unpacks)"""
+  --tests DIR  `testsuite/tests` of GHC's source (default: GHC_TESTS)"""
 import collections, concurrent.futures, glob, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -29,7 +29,7 @@ GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9
 OUT = TREE + '/out/suite'
 WIRED = {'base', 'ghc-prim', 'ghc-bignum', 'rts', 'template-haskell'}  # their units have no version
 
-o = {'j': '4', 'show': '2', 'only': '', 'flags': '', 'list': '', 'tool': TREE + '/out/suite-tool', 'tests': '/tmp/fghc-research.sw3Ezt/src/ghc-testsuite/ghc-9.8.4/testsuite/tests'}
+o = {'j': '4', 'show': '2', 'only': '', 'flags': '', 'list': '', 'tool': TREE + '/out/suite-tool', 'tests': os.environ.get('GHC_TESTS', '')}
 again, bad, printing, texts, refused, only_ask, parts, args = False, False, False, False, False, False, [], sys.argv[1:]
 while args:
     a = args.pop(0)
