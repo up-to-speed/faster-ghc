@@ -345,7 +345,7 @@ type Turn a = TVar (a, Int)
 
 newShared :: FilePath -> Captured -> IO Shared
 newShared libdir heard = do
-  linked <- newMVar (Linked Map.empty 0)
+  linked <- newMVar (Linked Map.empty 0 Nothing)
   symbols <- newIORef Set.empty
   opened <- newIORef Map.empty
   free' <- newMVar ()
@@ -431,6 +431,7 @@ data Code = Code
   , stamp :: Word64
     -- ^ Differs when an object file does. Libraries never change.
   , isLibrary :: Bool
+    -- ^ Not one of the project's modules. A library without a prefix has the project's C code.
   }
 
 -- | Code by its prefix.
@@ -440,6 +441,8 @@ data Linked = Linked
   { objects :: Map.Map FilePath Object
   , loads :: !Int
     -- ^ How many times an object was loaded.
+  , foreignCode :: Maybe FilePath
+    -- ^ The library with the project's C code that objects were bound to.
   }
 
 -- | An object file in memory.
@@ -481,7 +484,8 @@ loadCode c table batch symbols next = do
   (libs, objs) <- Map.partition (\(code, _, _) -> isLibrary code) <$> reach Map.empty (owner (roots ++ symbols))
   modifyIORef' (ran c) (Set.union (Set.fromList [prefix code | (code, _, _) <- Map.elems objs]))
   -- This can take long, so others may use the linker meanwhile.
-  mapM_ (openLibrary s) (Map.keys libs)
+  let inC = path <$> Map.lookup B.empty table
+  mapM_ (openLibrary s) (Map.keys libs ++ toList inC)
   -- Stopped halfway, this would leave objects in memory that nobody knows of.
   modifyMVar (linker s) $ \l -> mask_ $ do
     let loaded = Map.intersection (objects l) objs
@@ -495,7 +499,9 @@ loadCode c table batch symbols next = do
         -- The modules of a package are objects while it is being built. Afterwards its library has them. And a module's object file can lie elsewhere the next time.
         others = Map.elems libs ++ Map.elems (Map.difference objs (objects l))
         replaced = Map.keysSet (Map.filterWithKey (\p o -> Map.notMember p objs && any (`B.isPrefixOf` defines o) [prefix code | (code, _, _) <- others]) (objects l))
-        gone = spread (Set.union changed replaced)
+        -- Other C code is in another library, and what was bound to the last one stays so.
+        gone | Just new' <- inC, Just old <- foreignCode l, new' /= old = Map.keysSet (objects l)
+             | otherwise = spread (Set.union changed replaced)
         kept = Map.withoutKeys (objects l) gone
         new = [(code, us) | (code, us, _) <- Map.elems objs, Map.notMember (path code) kept]
         numbered = zip [loads l ..] new
@@ -510,7 +516,7 @@ loadCode c table batch symbols next = do
     let files = [path code | (code, _) <- new] ++ [batch | not (null batch)]
         -- Objects that can't be linked must go: every later link would fail because of them.
         undo = forM_ files (\p -> try (purgeObj p) :: IO (Either ErrorCall ()))
-        now = l {loads = loads l + length new}
+        now = l {loads = loads l + length new, foreignCode = maybe (foreignCode l) Just inC}
     r <- try $ do
       sizes <- forM files (\p -> (,) p <$> loadSized p)
       ok <- if null files then pure True else resolveObjs
@@ -773,7 +779,7 @@ openingWith whole getExtensions s fd = do
   on <- getExtensions
   base <- word
   which <- word64
-  objs <- listOf ((\p f n -> (p, Code p f n False)) <$> chunk <*> str <*> word64)
+  objs <- listOf ((\p f n -> (p, Code p f n (B.null p))) <$> chunk <*> str <*> word64)
   liftIO $ do
     made <- newIORef False
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)

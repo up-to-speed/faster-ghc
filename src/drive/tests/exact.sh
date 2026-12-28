@@ -437,4 +437,18 @@ check "a plugin whose code has changed runs again" 0 "^the plugin says no$" "$fh
 change 's/41/42/' parts/src/Parts/High.hs
 check "and so do those splices" 0 "^\(43,43\)$" "$fhc" run user
 check "one GHC for the whole project can't load it, so cabal builds that" 0 "leaving this to cabal: user-1-inplace-user asks for the plugin Parts.Plugin of parts-1-inplace" env FHC_COMPILER=ghc "$fhc" build all
+
+# Splices that call C code of the project. The modules don't wait for that, so the first try only shows that a splice needs it.
+"$fhc" clean; mkdir -p "$tmp/native/app"; cd "$tmp/native" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: native\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base\n  exposed-modules: Native\n  c-sources: scaled.c\n' >native.cabal
+printf 'executable uses\n  default-language: Haskell2010\n  build-depends: base, native, template-haskell\n  hs-source-dirs: app\n  main-is: Uses.hs\n' >>native.cabal
+echo 'long scaled(long n) { return 2 * n; }' >scaled.c
+printf 'module Native (scaled) where\nforeign import ccall "scaled" scaled :: Int -> Int\n' >Native.hs
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Main (main) where\nimport Language.Haskell.TH\nimport Native\nmain :: IO ()\nmain = print $(litE (integerL (toInteger (scaled 21))))\n' >app/Uses.hs
+"$fhc" run uses >"$tmp/out" 2>&1; code=$?
+check "a splice calls C code of the project" $code "^42$" cat "$tmp/out"
+check "and fhc compiles that module itself" 0 "!^GHC compiles" cat "$tmp/out"
+change 's/2 \*/3 */' scaled.c; change 's/21/21 + 0/' app/Uses.hs
+check "the next splice calls the C code of then" 0 "^63$" "$fhc" run uses
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

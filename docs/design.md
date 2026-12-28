@@ -125,6 +125,9 @@ perhaps because of another module's splice, the module is compiled once more wit
 The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back. On macOS that linker also scatters an object's
 sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses of its own.
 
+**Splices rarely call C code of the project, so modules don't wait for it.** If a splice's code lacks a symbol, fhc waits until the C sources of the units involved are compiled, links
+them into a shared library, and runs the splice again (`Shop.c_library`). Later builds of that project name the library at once: the process may still have the one of an earlier build.
+
 ## How the driver builds missing packages
 
 **Packages go into a store of fhc's own**, on top of cabal's. Their names contain a hash of everything they are made from, as in cabal's store,
