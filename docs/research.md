@@ -5,11 +5,11 @@ chain, fhc, which is written in Blood and stands in for cabal and GHC. Its objec
 
 | Cubix, 138 modules, without optimization | cabal and GHC 9.8.4 | fhc |
 |---|---|---|
-| First build in a new checkout | 168 s | 5.7 s |
-| The same in a new worktree, once another one is built | 168 s | 1 s |
-| Function changed in `Cubix.Language.Info`, which most modules need | 111 s | 1.4 s |
-| Function added to a module that no other one imports | 7.2 s | 0.2 s |
-| Both test suites, built and run; the tests alone take 18 s | 54 s | 20 s |
+| First build in a new checkout | 166 s | 1.1 s |
+| The same in a new worktree, once another one is built | 166 s | 0.15 s |
+| Function changed in `Cubix.Language.Info`, which most modules need | 87 s | 0.1 s |
+| Function added to a module that no other one imports | 7.6 s | 0.1 s |
+| Both test suites, built and run; the tests alone take 17 s | 54 s | 17 s |
 
 ([speed.md](speed.md) has all commands that Cubix's instructions name, and how this was measured.)
 

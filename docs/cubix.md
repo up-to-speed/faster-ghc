@@ -4,17 +4,17 @@
 
 ## What agents wait for
 
-The newest commit, c3bb5b14, with its generated languages, on a MacBook Pro with M4 Max and a charger of 140 W. On battery, macOS lowers the clock, and builds take about twice as long.
+The newest commit, c3bb5b14, with its generated languages, on a MacBook Pro with M4 Max that did nothing else. While the battery is low or empty, macOS lowers the clock, and builds take two to three times as long.
 
 | fhc, in seconds | From nothing (modules) | Function changed in `Cubix.Language.Info` | Function added there | Type changed there | Function added to a module that no other one imports |
 |---|---|---|---|---|---|
-| `cabal build` | 1.4 (138) | 0.3 | 1.0 | 0.4 | 0.2 |
-| `cabal build cubix-sui-move` | 2.9 (162) | 0.5 | 1.4 | 1.3 | 0.1 |
-| `cabal build cubix-examples` | 2.1 (149) | 0.4 | 1.5 | 1.6 | 0.1 |
-| `cabal build cubix-benchmarks:mainbench` | 1.8 (139) | 0.3 | 1.2 | 1.1 | 0.9 |
-| both test suites, built only | 1.4 (154) | 0.3 | 0.9 | 0.8 | 0.1 |
+| `cabal build` | 1.1 (138) | 0.10 | 0.10 | 0.10 | 0.13 |
+| `cabal build cubix-sui-move` | 2.2 (162) | 0.22 | 0.16 | 0.17 | 0.12 |
+| `cabal build cubix-examples` | 2.0 (149) | 0.23 | 0.20 | 0.18 | 0.07 |
+| `cabal build cubix-benchmarks:mainbench` | 1.6 (139) | 0.14 | 0.18 | 0.15 | 0.65 |
+| both test suites, built only | 1.3 (154) | 0.19 | 0.17 | 0.17 | 0.12 |
 
-Everything at once, tests and benchmarks included, takes 3.4 s (227 modules, 25 programs). If nothing changed, fhc answers after 0.01 s. `cabal repl cubix` answers after 3.4 s,
+Everything at once, tests and benchmarks included, takes 3.3 s (227 modules, 25 programs), and less than 0.4 s after such an edit. If nothing changed, fhc answers after 0.01 s. `cabal repl cubix` answers after 3.4 s,
 `cabal repl cubix:unit-tests` after 1.9 s.
 
 **One generated module takes GHC five minutes and 10 GB of memory: `Cubix.Language.Haskell.RawParse`.** fhc makes the same bytes in 1.9 s and 0.8 GB. The module puts each of 450
@@ -51,7 +51,7 @@ line there that they take 1 to 3 seconds keeps agents from waiting out of habit.
 
 ## In a new worktree, take the environment of another one
 
-fhc has a new worktree ready in a second, but its first `devenv shell` takes 9 to 14 s, because Nix evaluates the environment again for each folder. Without a network it took 5 minutes:
+fhc has a new worktree ready in 0.2 s, but its first `devenv shell` takes 9 to 14 s, because Nix evaluates the environment again for each folder. Without a network it took 5 minutes:
 devenv asks three servers for files that only this folder has. Later starts take 0.2 s. If the tool that makes your worktrees can run a command in each new one, let it be
 `devenv shell -- cabal build`: then both are ready when the agent begins.
 

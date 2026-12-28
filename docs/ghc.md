@@ -127,8 +127,7 @@ It needs GHC 9.8.4 on PATH, as Hadrian does, 5 GB of disk, and once `cabal updat
 isn't there yet, runs GHC's `configure`, compiles Hadrian with `fhc` and then starts it. What stands behind the directory goes to Hadrian: `-j8`, a target such as
 `_build/stage0/bin/ghc`, or settings.
 
-**Both stages take 3 min 5 s** with six jobs at a time on an M4 Max with a strong charger, without `-haddock`. The original's time isn't measured yet under the same
-conditions.
+**Both stages take 2 min 32 s** with ten jobs at a time on an M4 Max, with `-haddock`. The original tools take 11 min 21 s under the same conditions.
 
 **`configure` scripts ask the compiler everything at once.** Hadrian runs 13 of them, and while the one of `base` runs, nothing else can. Such a script starts the compiler for
 each single question: whether a function is there, whether a structure has a member, what the value of a constant is. Scripts that autoconf has written first read the file that

@@ -14,27 +14,32 @@ Building our second project (74 modules, 155 packages, six programs) on a 16-cor
 | First start of a program after a build | 1.0 s | 0.2 s; 0.02 s after a pause | 0.2 s; 0.02 s after a pause |
 | Later starts | 0.03 s | 0.02 s | 0.02 s |
 
-Cubix (commit aaa3090), with the commands that its own instructions name. Both build without optimization, and the packages from Hackage are there already:
+Cubix (commit c3bb5b14), with the commands that its own instructions name, one after the other in a new checkout. Both build without optimization, and the packages from Hackage are there already:
 
 | | cabal | fhc |
 |---|---|---|
-| `cabal build` in a new checkout, 138 modules | 168 s | 5.7 s; the very first time 8.2 s |
-| then `cabal build cubix-sui-move` | 93 s | 3.0 s |
-| then `cabal build cubix-examples` | 56 s | 3.3 s |
-| then `cabal run gen-mod`, which has to be built, too | 12 s | 0.8 s |
-| then both test suites; the tests alone take 18 to 24 s | 54 s | 20 s |
-| Function changed in `Cubix.Language.Info` | 111 s | 1.4 s |
-| Type changed there | 81 s | 2.3 s |
-| Function added to a module that no other one imports | 7.2 s | 0.2 s |
-| Nothing changed | 0.19 s | 0.009 s |
+| `cabal build`, 138 modules | 166 s | 1.1 s; the very first time 5.6 s |
+| then `cabal build cubix-sui-move`, 25 modules | 89 s | 1.4 s |
+| then `cabal build cubix-examples`, 20 modules | 58 s | 1.4 s |
+| then `cabal build gen-mod`, 17 modules | 10 s | 0.5 s |
+| then both test suites, built only, 19 modules | 34 s | 0.6 s |
+| then both test suites, run | 20 s | 17 s |
 
-cabal also compiles the 24 modules again whose splices may use `Cubix.Language.Info`. `gen-mod` and the tests give the same results as with cabal.
-All of this was measured on Dec 26 with a charger too weak for the processors' full speed; with a strong one both programs take less. `tests/speed/cubix.py`
-makes the same changes and measures again.
+One edit, then `cabal build`, and how many modules are compiled:
 
-GHC 9.8.4 itself, 3,416 modules in two stages, built by its own build system with our `ghc`, `ghc-pkg` and `hsc2hs`: 185 s with six jobs at a time, without optimization and
-without `-haddock`. The original's time isn't measured yet under the same conditions. [ghc.md](ghc.md#building-ghc-with-it) says how to repeat it, and how `configure` scripts
-became quicker, for which everything else has to wait.
+| | cabal | fhc |
+|---|---|---|
+| Function changed in `Cubix.Language.Info`, which most modules need | 87 s (25) | 0.10 s (1) |
+| Function added there | 129 s (52) | 0.10 s (1) |
+| Type changed there | 87 s (25) | 0.10 s (1) |
+| Function added to a module that no other one imports | 7.6 s (1) | 0.13 s (1) |
+| Nothing changed | 0.16 s | 0.01 s |
+
+cabal also compiles the 24 modules again whose splices may use `Cubix.Language.Info`; fhc looks whether their splices can run what has changed. `gen-mod` and the tests give the same results as with cabal.
+Each program had the whole Mac to itself, with its fast cores at more than 4 GHz. `tests/speed/cubix.py` makes the same changes and measures again.
+
+GHC 9.8.4 itself, 3,416 modules in two stages, takes 152 s if its own build system uses our `ghc`, `ghc-pkg` and `hsc2hs`, and 681 s with the originals: ten jobs at a time, without
+optimization, with `-haddock`. [ghc.md](ghc.md#building-ghc-with-it) says how to repeat it, and how `configure` scripts became quicker, for which everything else has to wait.
 
 ## Measure before and after
 

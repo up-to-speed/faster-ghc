@@ -5,11 +5,11 @@
 
 | Without optimization | cabal and GHC 9.8.4 | fhc |
 |---|---|---|
-| Cubix, 138 modules: first build in a new checkout | 168 s | 5.7 s |
-| The same in a new worktree, once another one is built | 168 s | 1 s |
-| Function changed in `Cubix.Language.Info`, which most modules need | 111 s | 1.4 s |
-| Function added to a module that no other one imports | 7.2 s | 0.2 s |
-| GHC 9.8.4 itself, 3,416 modules, with its own build system | not measured yet | 185 s |
+| Cubix, 138 modules: first build in a new checkout | 166 s | 1.1 s |
+| The same in a new worktree, once another one is built | 166 s | 0.15 s |
+| Function changed in `Cubix.Language.Info`, which most modules need | 87 s | 0.1 s |
+| Function added to a module that no other one imports | 7.6 s | 0.1 s |
+| GHC 9.8.4 itself, 3,416 modules, with its own build system | 681 s | 152 s |
 
 **Its compiler is a port of GHC 9.8.4**, `-O` and `-O2` included. It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's.
 GHC itself comes out of it [the same to the last byte](docs/ghc.md). GHC still
