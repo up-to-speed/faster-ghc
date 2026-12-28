@@ -103,8 +103,11 @@ module are of these kinds:
   pieces of the program in its messages are parsed exactly and printed as GHC prints them. An error in the module's header or imports comes alone, without the errors and
   warnings behind it, because GHC reads that part once by itself. Behind the imports, the warnings that the parser had noted before it stopped come first; if it only notes errors
   and reads on to the end, its warnings are lost.
+- **Wrong commands of arrow notation** (`src/parse/command.blood`). GHC reads `proc` with the grammar of expressions and looks for what can't be a command when it has read all of it.
+  So does this parser, in GHC's order, because GHC stops at the first of these errors.
 - **Pragmas at the top of the file that GHC can't use** (`src/parse/header.blood`): an extension that doesn't exist, a `LANGUAGE` pragma that isn't a list of names, an
-  `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. An unknown option still goes to GHC, because fhc has no list of all options.
+  `OPTIONS_GHC` pragma with an open quote. GHC tells the first one only, and nothing else of the module. For an option that doesn't exist it suggests
+  those that are spelled alike, as on the command line.
 - **Warnings that `-Werror` makes errors.**
 - **What the desugarer refuses** (`Tc.ds_err`): strict and unlifted bindings at the top level, syntax that a quotation can't contain. The desugarer goes on to the end of the module and
   then tells all its errors; warnings are lost.
@@ -113,8 +116,6 @@ module are of these kinds:
   don't have them, so fhc reads the `hs-boot` file once more (`compile/boot_places.blood`).
 - **What the C preprocessor and `unlit` say** (`msg/program.blood`): a missing `#endif`, `#error`, `#warning`, a header that isn't there. fhc's own preprocessor only notices that
   there is something to say. Then the program that GHC would use reads the file with GHC's options, and its words are passed on as GHC does it.
-
-Still with GHC: wrong syntax in the commands of `proc`.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.

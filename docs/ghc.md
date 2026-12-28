@@ -32,6 +32,9 @@ in `~/.cache/fhc/ghc`, or in `ghc` below `$FHC_CACHE`.
 Files with a package environment count as they do for GHC: those that `-package-env` or `GHC_ENVIRONMENT` names, `.ghc.environment.*` in the folder or above it, and
 the user's own.
 
+A wrong command gets GHC's words: options that don't exist, with those that are spelled alike, wrong values, modes that exclude each other, packages and files that aren't
+there. The same goes for the options in a module's `OPTIONS_GHC`.
+
 ## What goes to the real GHC
 
 **Left to it on purpose**, because hardly anybody would gain from it:
@@ -43,7 +46,6 @@ the user's own.
 | plugins | A plugin is Haskell code that works on GHC's own data in memory. One of the 157 packages that we test with has one. |
 | signatures (Backpack) | None of the 157 packages has them. |
 | `-fvalidate-ide-info` | It has GHC look for mistakes of its own in the `.hie` files that it writes. |
-| a mistake in the options of the command or in a module's `OPTIONS_GHC` | GHC says what is wrong and does nothing else, which is quick. |
 
 **Not there yet:**
 

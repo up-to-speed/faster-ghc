@@ -30,7 +30,7 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
-import Data.Char (chr, isUpper, ord)
+import Data.Char (chr, ord)
 import Data.Dynamic (Dynamic, fromDynamic, toDyn)
 import Data.Foldable (toList)
 import Data.Int (Int64)
@@ -38,7 +38,6 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.List (intercalate, sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Ratio (denominator, numerator)
 import qualified Data.Set as Set
@@ -1088,7 +1087,7 @@ instance Quasi S where
   qReify n = asking 2 (name n) info
   qReifyFixity n = asking 3 (name n) (maybeOf fixity)
   qReifyType n = asking 4 (name n) typeIn
-  qReifyInstances n ts = asking 5 (name n <> listOut type_ ts) (listOf dec)
+  qReifyInstances n ts = conn (pure . exact) >>= \e -> asking 5 (if e then instancesOf n ts else name n <> listOut type_ ts) (listOf dec)
   qReifyRoles n = asking 6 (name n) (listOf role)
   qReifyModule (Module (PkgName p) (ModName m)) = asking 7 (string p <> string m) $
     ModuleInfo <$> listOf ((\p' m' -> Module (PkgName p') (ModName m')) <$> str <*> str)
@@ -1118,28 +1117,44 @@ instance Quasi S where
   qPutQ x = conn $ \c -> modifyIORef' (saved c) (Map.insert (typeOf x) (toDyn x))
   qIsExtEnabled e = conn (pure . elem e . extensions)
   qExtsEnabled = conn (pure . extensions)
-  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters. GHC refuses it for names of other modules.
-  qPutDoc place _ = conn (pure . exact) >>= \e -> when e $ do
-    ours <- case place of
-      DeclDoc n -> isOwn n
-      ArgDoc n _ -> isOwn n
-      InstDoc _ -> pure False
-      ModuleDoc -> pure True
-    if ours then asking 10 mempty (pure ()) else lacks "putDoc"
+  -- The exact compiler writes documentation if it is asked to, but none that splices add. It says whether that matters. GHC refuses it for things of other modules.
+  qPutDoc place _ = conn (pure . exact) >>= \e -> when e $ flip (asking 10) (pure ()) $ case place of
+    ModuleDoc -> word8Out 0 <> string ""
+    DeclDoc n -> word8Out 1 <> string (pprint n) <> name n
+    ArgDoc n _ -> word8Out 1 <> string (pprint n) <> name n
+    InstDoc t -> case classOf t of
+      Nothing -> word8Out 2 <> string (pprint t)
+      Just n -> word8Out 3 <> string (pprint t) <> instancesOf n (argumentsOf t)
   -- Installed packages can have some.
   qGetDoc _ = lacks "getDoc"
 
--- | Whether a name is one of the module's own.
-isOwn :: Name -> S Bool
-isOwn n@(Name _ flavour) = case flavour of
-  NameG _ (PkgName p) (ModName m) -> conn $ \c -> pure (p == unit c && m == modul c)
-  NameU _ -> pure True
-  NameL _ -> pure True
-  _ -> do
-    -- As `lookupThName`: a type before a constructor
-    let text = showName n
-    found <- mapM (`qLookupName` text) ([True | isUpper (head (nameBase n)) || head (nameBase n) == ':'] ++ [False])
-    maybe (pure False) isOwn (listToMaybe (catMaybes found))
+-- | A class or family with types, for the exact compiler: also as the texts that its messages show.
+instancesOf :: Name -> [Type] -> Put
+instancesOf n ts = name n <> listOut type_ ts <> string (pprint n) <> listOut (string . pprint) ts
+
+-- | The class or family of an instance, as GHC takes the type apart (@lookupThInstName@).
+classOf :: Type -> Maybe Name
+classOf t = case t of
+  AppT f _ -> classOf f
+  SigT x _ -> classOf x
+  ParensT x -> classOf x
+  VarT n -> Just n
+  ConT n -> Just n
+  PromotedT n -> Just n
+  InfixT _ n _ -> Just n
+  UInfixT _ n _ -> Just n
+  PromotedInfixT _ n _ -> Just n
+  PromotedUInfixT _ n _ -> Just n
+  _ -> Nothing
+
+-- | Its arguments, as GHC finds them: it looks into the last one.
+argumentsOf :: Type -> [Type]
+argumentsOf t = case t of
+  AppT _ x -> go x
+  _ -> []
+  where
+    go (AppT f x) = f : go x
+    go x = [x]
 
 -- | Something only GHC can do. fhc then leaves the module to GHC.
 lacks :: String -> S a

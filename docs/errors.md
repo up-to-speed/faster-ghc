@@ -12,6 +12,19 @@ output beside it, and compares every byte and the exit code. [messages.md](messa
 If fhc has no words for an error, it lets GHC compile the module, so the user still sees GHC's message, only later. `tests/errors/known.txt` lists these tests, and those where fhc
 says something else than GHC. A test fails if it does anything but what that list says.
 
+## Mistakes in real packages
+
+`tests/errors/packages.py` makes ten mistakes in each package of a [Stackage](https://www.stackage.org) snapshot, one at a time, and compares all that fhc says about each with GHC's
+words. Four of the ten are of the kinds that people make most, such as a missing import or an argument too many; the others are drawn from all kinds of `tests/errors/edits.py`.
+
+    tests/errors/packages.py run --minutes 1    # goes on with the next packages
+    tests/errors/packages.py show               # each mistake where fhc doesn't have GHC's words
+
+<!-- written by tests/errors/packages.py report --write -->
+<!-- end of packages.py -->
+
+## Codes
+
 <!-- written by tests/errors/codes.py -->
 | Who reports it | Codes | 9.8.4 can print | GHC's words | GHC's words, but not in every test | Left to GHC | Other words |
 |---|---|---|---|---|---|---|

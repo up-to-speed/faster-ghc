@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compares what our `ghc` prints about code that GHC refuses or warns of, and its exit code, with GHC 9.8.4's own output, byte for byte.
+In the folder `builds` it is what `fhc build` prints about a project, compared with what cabal and GHC print.
 
     run.py [OPTIONS] [NAME..]      all tests, or those whose names contain one of the words
 
@@ -7,21 +8,23 @@
     --jobs J       how many tests run at the same time (4)
     --again        also those whose result is known (out/errors/results.json has the results of the last build)
     --quiet        only what differs; else one line for each test
+    --modules      only tests of one module; those of whole builds need all of fhc
     --diff N       show up to N lines of each difference (20)
     --accept       ask GHC anew and write what it says to NAME.txt
 
-Two kinds of tests, with GHC's answer in NAME.txt:
+Two kinds of tests, with the original's answer in NAME.txt:
 
   FOLDER/NAME.hs, FOLDER/NAME.hs-boot: compiled alone with `ghc -c`. The first lines may say
       -- flags: OPTIONS..
       -- needs: FILE..    files in FOLDER/with/ that are compiled before; A.hi=B.hi copies an interface, A.hi= deletes it
   FOLDER/NAME.case: files and commands. `=== PATH` begins a file (its text follows), `$ COMMAND` is run by the shell; files that
-      come after a command are written after it.
+      come after a command are written after it. `cabal` is fhc or the real one. Of its output the lines about progress are left out.
 
 known.txt names the tests where we don't have GHC's words, with the reason: `NAME ghc: WHY` if we leave the module to GHC, `NAME wrong: WHY` if
 we say something else. A test fails if it does anything but what that list says, also if it has GHC's words now.
 
-TOOL=PROGRAM names a built `ghc`; else tests/build-tool.sh makes it. The real GHC 9.8.4 is GHC=PROGRAM, or the `ghc` on PATH.
+TOOL=PROGRAM names a built `ghc`, FHC=PROGRAM a built `fhc`; else tests/build-tool.sh makes them. The real GHC 9.8.4 is GHC=PROGRAM, or the `ghc` on PATH.
+--accept in `builds` also needs cabal 3.14.1.0: CABAL=PROGRAM, or the `cabal` on PATH.
 """
 import concurrent.futures, difflib, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
@@ -76,16 +79,28 @@ def module(tool, path, name, place, env):
         else: out += re.sub(r"exit 0\n$", "", said([tool, "-c", "-v0", "-outputdir", place, "with/" + n], folder, env))
     return out + said([tool, "-c", "-v0", "-fforce-recomp", "-outputdir", place] + flags + [file], folder, env)
 
+# What a build says on its way, and about the tests' settings. fhc says less of it than cabal, and puts its empty lines elsewhere.
+PROGRESS = re.compile(r"Build profile: |In order, the following will be built| - \S+ \(|(Configuring|Preprocessing|Building) .*\.\.\.$|\[ *(\d+ of +\d+|link)\] |Resolving dependencies|"
+    r"Configuration is affected by the following files:|- cabal\.project$|Config file |Writing default configuration|Warning: The package list for |update' to download it\.$|"
+    r"Warning: No remote package servers have been specified\.|one specified in the config file\.$|\s*$")
+
 def case(tool, path, name, place, env):
     """Files and commands."""
     program = place + "/bin"
     top = place + "/p"
     os.makedirs(program), os.makedirs(top)
+    beside = os.path.dirname(env["FHC_GHC"])
+    programs = [("cabal", tool), ("ghc", env["FHC_GHC"])] if is_build(name) else [("ghc", tool)]
     # No links: `blood build` refuses a tree with links, also below out/.
-    for name, real in ("ghc", tool), ("ghc-pkg", os.path.dirname(env["FHC_GHC"]) + "/ghc-pkg"):
-        with open(program + "/" + name, "w") as f: f.write('#!/bin/sh\nexec "%s" "$@"\n' % real)
-        os.chmod(program + "/" + name, 0o755)
+    for called, real in programs + [("ghc-pkg", beside + "/ghc-pkg"), ("hsc2hs", beside + "/hsc2hs")]:
+        with open(program + "/" + called, "w") as f: f.write('#!/bin/sh\nexec "%s" "$@"\n' % real)
+        os.chmod(program + "/" + called, 0o755)
     env = dict(env, PATH=program + ":" + env["PATH"])
+    if is_build(name):
+        # A home directory with settings, because cabal writes its own ones and tells it. Without a server for splices nothing goes on after a build.
+        os.makedirs(place + "/home/.config/cabal")
+        open(place + "/home/.config/cabal/config", "w").close()
+        env.update(HOME=place + "/home", FHC_SERVER="off", FHC_SHARE="off", FHC_HOME=TREE)
     out, file = "", None
     for line in open(path, encoding="utf-8").read().splitlines(True) + ["$ "]:
         if line.startswith("=== ") or line.startswith("$ "):
@@ -96,11 +111,18 @@ def case(tool, path, name, place, env):
             os.makedirs(os.path.dirname(p), exist_ok=True)
             file = open(p, "w", encoding="utf-8")
         elif line.startswith("$ "):
-            if line[2:].strip(): out += line + said(["/bin/sh", "-c", line[2:].strip()], top, env)
+            if not line[2:].strip(): continue
+            answer = said(["/bin/sh", "-c", line[2:].strip()], top, env)
+            if line.startswith("$ cabal "): answer = re.sub(r"/[^\s:]*/ghc\d+_\d+/", "@TMP@/", "".join(x for x in answer.splitlines(True) if not PROGRESS.match(x)))
+            out += line + answer
         elif file: file.write(line)
     return out
 
-def ask(tool, path, name, env, who):
+def is_build(name): return name.startswith("builds/")
+
+def ask(tools, path, name, env, who):
+    """`tools`: a `ghc` and a `cabal`"""
+    tool = tools[is_build(name)]
     place = "%s/%s/%s" % (OUT, who, name)
     shutil.rmtree(place, ignore_errors=True)
     os.makedirs(place)
@@ -119,8 +141,8 @@ def helpers(path):
 
 def compare(answer, ours):
     if ours == answer: return "same", ""
-    m = re.search(r"the real GHC does this: (.*)", ours)
-    if m: return "left", m[1]
+    m = re.search(r"the real GHC does this: (.*)|^(GHC compiles .*)", ours, re.M)
+    if m: return "left", m[1] or m[2]
     return "differs", "".join(x if x.endswith("\n") else x + "\n" for x in list(difflib.unified_diff(answer.splitlines(True), ours.splitlines(True), "GHC", "ours", n=0))[2:])
 
 def main():
@@ -128,39 +150,44 @@ def main():
     while args:
         a = args.pop(0)
         if a in options: options[a] = args.pop(0)
-        elif a in ("--again", "--quiet", "--accept"): options[a] = True
+        elif a in ("--again", "--quiet", "--modules", "--accept"): options[a] = True
         elif a.startswith("-"): sys.exit(__doc__)
         else: words.append(a)
     real = os.path.realpath(os.environ.get("GHC") or shutil.which("ghc") or sys.exit("this needs GHC 9.8.4: put it on PATH, or its file name in GHC"))
     n, m = map(int, options["--part"].split("/"))
-    todo = [(name, path) for name, path in tests().items() if not words or any(w in name for w in words)][n - 1::m]
+    todo = [(name, path) for name, path in tests().items() if (not words or any(w in name for w in words)) and not ("--modules" in options and is_build(name))][n - 1::m]
     env = environment(real)
     os.makedirs(env["HOME"], exist_ok=True)
     pool = concurrent.futures.ThreadPoolExecutor(int(options["--jobs"]))
+    builds = [is_build(name) for name, _ in todo]
     if "--accept" in options:
+        cabal = os.environ.get("CABAL") or shutil.which("cabal") or any(builds) and sys.exit("this needs cabal 3.14.1.0: put it on PATH, or its file name in CABAL")
         def accept(t):
-            text = ask(real, t[1], t[0], env, "ghc")
+            text = ask((real, cabal), t[1], t[0], env, "ghc")
             with open(os.path.splitext(t[1])[0] + ".txt", "w", encoding="utf-8") as f: f.write(text)
             return t[0]
         for name in pool.map(accept, todo): print(name)
         return
-    tool = os.environ.get("TOOL")
-    if not tool:
-        tool = TREE + "/out/ghc-tool"
-        r = subprocess.run(["sh", TREE + "/tests/build-tool.sh", "fhc.ghc.main", tool], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if r.returncode: sys.exit(r.stdout.decode())
-    tool = os.path.realpath(tool)
+    def built(variable, entry, name):
+        """The program that `variable` names, or a new one"""
+        tool = os.environ.get(variable)
+        if not tool:
+            tool = TREE + "/out/" + name
+            r = subprocess.run(["sh", TREE + "/tests/build-tool.sh", entry, tool], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if r.returncode: sys.exit(r.stdout.decode())
+        return os.path.realpath(tool)
+    tools = (built("TOOL", "fhc.ghc.main", "ghc-tool") if not all(builds) else "", built("FHC", "fhc.main", "fhc-tool") if any(builds) else "")
     env.update(FHC_GHC_ONLY="1", FHC_GHC_WHY="1")
-    before, results, build = {}, OUT + "/results.json", digest(tool)
+    before, results, build = {}, OUT + "/results.json", [digest(x) if x else "" for x in tools]
     if os.path.exists(results): before = json.load(open(results))
     expected = known()
     def one(t):
         name, path = t
         answer = os.path.splitext(path)[0] + ".txt"
         if not os.path.exists(answer): return name, "", ["differs", "no answer of GHC (run.py --accept %s)\n" % name]
-        key = digest(path, answer, *helpers(path)) + build
+        key = digest(path, answer, *helpers(path)) + build[is_build(name)]
         if "--again" not in options and before.get(name, [""])[0] == key: return name, key, before[name][1:]
-        return name, key, list(compare(open(answer, encoding="utf-8").read(), ask(tool, path, name, env, "ours")))
+        return name, key, list(compare(open(answer, encoding="utf-8").read(), ask(tools, path, name, env, "ours")))
     count = {"same": 0, "left": 0, "differs": 0}
     bad = 0
     for name, key, (state, what) in pool.map(one, todo):
