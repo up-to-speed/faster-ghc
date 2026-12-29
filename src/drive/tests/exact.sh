@@ -440,6 +440,30 @@ change 's/41/42/' parts/src/Parts/High.hs
 check "and so do those splices" 0 "^\(43,43\)$" "$fhc" run user
 check "one GHC for the whole project can't load it, so cabal builds that" 0 "leaving this to cabal: user-1-inplace-user asks for the plugin Parts.Plugin of parts-1-inplace" env FHC_COMPILER=ghc "$fhc" build all
 
+# A module that imports its own names from another one, which has them from its hs-boot file. GHC 9.8 looks up what they are, and then `ghc -c` finds the instances of that file twice.
+"$fhc" clean; mkdir -p "$tmp/twice"; cd "$tmp/twice" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: twice\nversion: 1\nexecutable twice\n  default-language: Haskell2010\n  build-depends: base\n  main-is: Main.hs\n  other-modules: Size Names\n' >twice.cabal
+printf 'module Size where\ndata Size = Small | Large\ninstance Show Size\n' >Size.hs-boot
+printf 'module Names (Size (..), name) where\nimport {-# SOURCE #-} Size (Size (..))\nname :: Size -> String\nname Small = "small"\nname s = show s\n' >Names.hs
+printf '{-# OPTIONS_GHC -fregs-graph #-}\nmodule Size where\nimport Names\ndata Size = Small | Large\ninstance Show Size where\n  show Small = name Small\n  show Large = "large"\n' >Size.hs
+printf 'module Main (main) where\nimport Size\nmain :: IO ()\nmain = print [Small, Large]\n' >Main.hs
+check "GHC compiles the whole project if it can't compile a module by itself" 0 "^GHC compiles this project: Size.hs: .ghc -c. finds the instances of its hs-boot file twice\.$" "$fhc" build all
+check "and the program runs" 0 "^\[small,large\]$" "$fhc" run twice
+change 1d Size.hs
+check "fhc compiles that module" 0 "!GHC compiles|by GHC" "$fhc" build all
+
+# A name that only an option brings into a module: when another module exports it, too, there are two.
+"$fhc" clean; mkdir -p "$tmp/given"; cd "$tmp/given" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: given\nversion: 1\nexecutable given\n  default-language: Haskell2010\n  build-depends: base\n  main-is: Main.hs\n  other-modules: Here There\n  cpp-options: -DGIVEN=other\n' >given.cabal
+printf 'module Here (one) where\none, other :: Int\none = 1\nother = 2\n' >Here.hs
+printf 'module There (other) where\nother :: Int\nother = 3\n' >There.hs
+printf '{-# LANGUAGE CPP #-}\nmodule Main (main) where\nimport Here\nimport There\nmain :: IO ()\nmain = print (one + GIVEN)\n' >Main.hs
+check "an option for CPP brings a name into a module" 0 "^4$" "$fhc" run given
+change 's/(one)/(one, other)/' Here.hs
+check "and that module is compiled again when the name is exported a second time" 1 "Ambiguous occurrence .other." "$fhc" build all
+
 # Splices that call C code of the project. The modules don't wait for that, so the first try only shows that a splice needs it.
 "$fhc" clean; mkdir -p "$tmp/native/app"; cd "$tmp/native" || exit 1
 echo 'packages: .' >cabal.project
