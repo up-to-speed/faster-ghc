@@ -83,7 +83,7 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Desugarer | 26 | 26 | 24 |  | 2 |  |
 | Parser | 118 | 116 | 109 | 3 | 4 |  |
 | Driver | 29 | 27 | 20 |  | 5 | 2 |
-| Constraint solver | 21 | 17 | 12 | 2 |  | 3 |
+| Constraint solver | 21 | 17 | 13 | 2 |  | 2 |
 | Renamer and type checker | 340 | 306 | 300 |  | 4 | 2 |
 | Template Haskell | 44 | 42 | 41 |  | 1 |  |
 | Foreign functions | 14 | 14 | 14 |  |  |  |
@@ -92,9 +92,9 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Deriving | 27 | 24 | 24 |  |  |  |
 | hs-boot files | 6 | 4 | 4 |  |  |  |
 | Codes of earlier versions | 11 | 0 |  |  |  |  |
-| **All** | 659 | 596 | 558 | 5 | 22 | 11 |
+| **All** | 659 | 596 | 559 | 5 | 22 | 10 |
 
-1192 modules and builds show them: fhc has GHC's words in 1144, leaves 33 to GHC, and says something else in 15.
+1195 modules and builds show them: fhc has GHC's words in 1149, leaves 32 to GHC, and says something else in 14.
 
 ## Other words than GHC's
 
@@ -103,7 +103,6 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | fhc names files from the project's folder, cabal from the package's | 83865, 87110 | builds/ErrorInDependency, builds/ModuleMissingBelow, +2 |
 | names of files that fhc keeps in another place | – | builds/HscError, builds/HscTypo, +1 |
 | `ghc --make` still knows where names are in modules that it has just compiled | 43085, 76037, 87543 | builds/InstanceTwice, builds/NamesOfOtherModules |
-| GHC also counts the instances in packages that it has read for other modules that are up to date | 39999 | builds/InstancesBeside |
 | another internal number in a name | 88986 | types/PatSynEscapedCoercion |
 | fhc doesn't compare the hashes of the interface files for static and dynamic code | 47808, 54709 | commands/DynamicHashMismatch |
 | fhc links a module that isn't listed, after GHC's warning about it | 32850 | builds/ModuleNotListedLinked |
@@ -128,7 +127,6 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | files that aren't there or can't be written | – | commands/OutputNotWritable |
 | modes of `ghc` that don't compile a module (`-S`, `-e`) | 77799, 88464 | commands/StaticPointersInExpression |
 | modules under other names (`-package "P (A as B)"`) | 45102 | interfaces/MultiplePackages |
-| programs named by `-F -pgmF` | – | commands/PreprocessorFails |
 | questions of a splice that GHC can't answer | 76037, 76329, 83865 | splices/ReifyInstancesWrong |
 
 ## Codes that GHC 9.8.4 doesn't print
@@ -373,7 +371,7 @@ The tests are in `tests/errors`.
 | 81325 | ExpectingMoreArguments |  | – |
 | 91416 | UnboundImplicitParams | Implicit | GHC's words |
 | 78125 | AmbiguityPreventsSolvingCt |  | – |
-| 39999 | CannotResolveInstance | Ambiguous, DerivingFields, +24 | other words in one test |
+| 39999 | CannotResolveInstance | Ambiguous, DerivingFields, +24 | GHC's words |
 | 43085 | OverlappingInstances | Overlap, builds/InstanceTwice, +3 | other words in one test |
 | 36705 | UnsafeOverlap | solver/UnsafeOverlap | GHC's words |
 | 18872 | BasicMismatch | Coerce, Fields, +12 | GHC's words |
