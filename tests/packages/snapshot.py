@@ -378,7 +378,7 @@ class Turn:
         write(f + '/sandbox', profile(f))
         os.mkdir(f + '/home')
         env = environment(f, f + '/home', FHC_SNAPSHOT=SNAPSHOT, FHC_SNAPSHOT_PLACE=PLACE, FHC_SNAPSHOT_PATH=MORE_PATH, FHC_PROGRAM=FHC,
-                          **{k: v for k, v in os.environ.items() if k == 'FHC_SLOW_CORES'})
+                          **{k: v for k, v in os.environ.items() if k in ('FHC_SLOW_CORES', 'FHC_CLOCK')})
         began, enter = time.strftime('%Y-%m-%d %H:%M:%S'), ['/usr/bin/sandbox-exec', '-f', f + '/sandbox'] if MAC else []
         done = subprocess.run([*enter, sys.executable, '-I', program, 'work', self.name, *words], cwd=f, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
         result = read_json(f + '/result.json', None) or {'package': self.id, 'fhc': program_hash(), 'began': began, 'state': 'lost', 'why': (done.stdout + done.stderr)[-2000:]}

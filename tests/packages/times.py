@@ -24,9 +24,11 @@ PROJECT = 'cabal-times.project'
 
 
 def measure(p):
-    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower."""
+    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower. If the processor runs at a lower clock than it
+    could, what starts this says so with `FHC_CLOCK`, as in `2.5 GHz`."""
     if on_battery(): return
     r = p.result['times'] = {'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
+    if clock := os.environ.get('FHC_CLOCK'): r['clock'] = clock
     edited = module_to_edit(p)
     if edited: r['edited'] = edited
     libraries = None if 'by cabal' in p.result else database(p)

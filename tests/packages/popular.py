@@ -13,7 +13,8 @@ For a package of the Stackage snapshot (`snapshot.py help`) the version is the s
 others it is the version that cabal's solver chooses for GHC 9.8.4 from what was on Hackage at the time of the snapshot, as `cabal build NAME` does. If it chooses the same one
 when all other packages have the snapshot's versions, those are used, because they are there already. If it finds none, it may choose from what is on Hackage now, or more precisely
 in the index that `fhc update` got last. If that doesn't help either, it may ignore all upper bounds (`allow-newer: all`). So it may in the next call of `fetch`, if the version that it chose
-turned out not to compile: often that is an old one without bounds.
+turned out not to compile: often that is an old one without bounds. If the new one doesn't compile either, later calls have it take other versions of what it needs, or mtl 2.2.2, the last one
+whose modules also export `Control.Monad`, if that is what it misses.
 
 Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE."""
 import csv, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
@@ -29,8 +30,15 @@ PAGE, LINES = snapshot.ROOT + '/docs/popular.md', snapshot.ROOT + '/docs/popular
 BEGIN, END = '<!-- written by tests/packages/popular.py report --write -->', '<!-- end -->'
 # How a package got its version
 STACKAGE, WITH_GHC, PINNED, FREE, NEW, NONE = 'as in the snapshot', 'as with GHC', 'chosen beside the snapshot', 'chosen alone', 'chosen from the newest', 'none for GHC 9.8.4'
-LOOSE = ('chosen beside the snapshot without upper bounds', 'chosen alone without upper bounds')
+LOOSE = ('chosen beside the snapshot without upper bounds', 'chosen alone without upper bounds', 'chosen from the newest without upper bounds')
+WITH_BOUNDS = (PINNED, FREE, NEW)
+OLD_MTL = 'chosen alone without upper bounds, with mtl 2.2.2'
 WITHOUT_BOUNDS = 'allow-newer: all\n'
+# `filepath` 1.5 left out `System.OsString`. Packages have a flag for that, which says nothing any more without upper bounds.
+WITH_OLD_MTL = 'constraints: mtl < 2.3, transformers < 0.6, filepath < 1.5\n'
+# What GHC says about a module that takes one of these names from an mtl which doesn't export them any more
+MISSED = re.compile(r'not in scope: (type constructor or class )?‘?(ap|filterM|fix|foldM_?|forever|forM_?|guard|join|lift|liftA2|liftIO|liftM\d?|mapAndUnzipM|mapM_?|mfix|mplus|msum|mzero|replicateM_?|'
+                    r'unless|void|when|zipWithM_?|MonadFix|MonadIO|MonadPlus|MonadTrans)\b|Module ‘Control\.Monad\.[^’]*’ does not export', re.I)
 
 
 class Popular(snapshot.Snapshot):
@@ -45,9 +53,9 @@ class Popular(snapshot.Snapshot):
 
     def pins(self, name):
         how = self.packages[name].get('how')
-        return ('' if how in (FREE, NEW, LOOSE[1]) else super().pins(name)) + (WITHOUT_BOUNDS if how in LOOSE else '')
+        return ('' if how in (FREE, NEW, *LOOSE[1:], OLD_MTL) else super().pins(name)) + (WITHOUT_BOUNDS if how in (*LOOSE, OLD_MTL) else '') + (WITH_OLD_MTL if how == OLD_MTL else '')
 
-    def seen(self, name): return self.now if self.packages[name].get('how') == NEW else self.time
+    def seen(self, name): return self.now if self.packages[name].get('how') in (NEW, LOOSE[2]) else self.time
     def widest_first(self, order): return order
 
 
@@ -75,17 +83,17 @@ def fetch(count):
     unknown = [p for p in known.values() if p['how'] in ('', NONE)]
     # A version that doesn't compile with either is of no use.
     made = results()
-    broken = [p for p in known.values() if p['how'] in (PINNED, FREE, NEW) and Line(p, r := made.get(p['name'], {})).became == NOBODY and snapshot.obstacle(r['why']) == snapshot.NOT_HASKELL]
-    for p in broken: p['before'] = f'{p["version"]}, {p["how"]}'
+    broken = [p for p in known.values() if p['how'] in (*WITH_BOUNDS, *LOOSE) and (r := made.get(p['name'], {})) and Line(p, r).became in (NOBODY, NO_VERSION) and snapshot.obstacle(r['why']) == snapshot.NOT_HASKELL]
+    for p in broken: p.setdefault('before', f'{p["version"]}, {p["how"]}')
     print(f'{len(top)} packages, {len(new)} of them new; versions are to be found for {len(unknown)}, on Hackage as it was at {s.time} or {now}, and others for {len(broken)}', flush=True)
     def choose(p):
-        found = chosen(s, p['name'], now, p in broken)
+        found = chosen(s, p['name'], now, *((p['how'], made[p['name']]['why']) if p in broken else ()))
         # Better one that doesn't compile than none
         if found['version'] or p not in broken: p.update(found)
     with ThreadPoolExecutor(4) as pool: list(pool.map(choose, unknown + broken))
-    new += [p for p in unknown + [p for p in broken if p['how'] in LOOSE] if p not in new and p['version']]
+    new += [p for p in unknown + [p for p in broken if p['how'] in (*LOOSE, OLD_MTL)] if p not in new and p['version']]
     wanted, texts = {}, {}
-    for until, some in ((s.time, [p for p in new if p['how'] not in (STACKAGE, NEW)]), (now, [p for p in new if p['how'] == NEW])):
+    for until, some in ((s.time, [p for p in new if p['how'] not in (STACKAGE, NEW, LOOSE[2])]), (now, [p for p in new if p['how'] in (NEW, LOOSE[2])])):
         found = snapshot.Descriptions({p['name']: p['version'] for p in some if p['version']}, until)
         for p in some:
             # Some that come with GHC aren't on Hackage.
@@ -121,26 +129,38 @@ class Folder:
         return snapshot.read_json(self.path + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan'], ''
 
 
-def chosen(s, name, now, loose=False):
-    """The version that the solver chooses, and how. With `loose` it ignores upper bounds from the start."""
+def chosen(s, name, now, failed='', reason=''):
+    """The version that the solver chooses, and how. `failed` is how it was chosen the last time, if that version doesn't compile, for this reason."""
     folder, found, why = Folder(name), {}, ''
-    def ask(how, time_, pins):
+    def ask(way):
+        """Asks the solver in this way. All versions of its plan."""
         nonlocal why
+        how, time_, pins = way
         plan, why = folder.plan(name, f'extra-packages: {name}\nindex-state: {time_}\noptimization: False\npackage *\n    optimization: False\n{pins}')
         found.update({how: u['pkg-version'] for u in plan if u['pkg-name'] == name})
+        return {(u['pkg-name'], u['pkg-version']) for u in plan}
 
-    if not loose:
-        ask(PINNED, s.time, s.pins(name))
-        ask(FREE, s.time, '')
-        if not found: ask(NEW, now, '')
-    if not found:
-        ask(LOOSE[0], s.time, s.pins(name) + WITHOUT_BOUNDS)
-        ask(LOOSE[1], s.time, WITHOUT_BOUNDS)
+    beside, alone, newest = ways = list(zip(LOOSE, (s.time, s.time, now), (s.pins(name) + WITHOUT_BOUNDS, WITHOUT_BOUNDS, WITHOUT_BOUNDS)))
+    if not failed:
+        ask((PINNED, s.time, s.pins(name)))
+        ask((FREE, s.time, ''))
+        if not found: ask((NEW, now, ''))
+    if failed in LOOSE:
+        # The next way that leads to other versions
+        at = LOOSE.index(failed)
+        tried = ask(ways[at])
+        for way in [(OLD_MTL, s.time, WITHOUT_BOUNDS + WITH_OLD_MTL)] * bool(MISSED.search(reason)) + ways[at + 1:]:
+            found.clear()
+            if ask(way) != tried and found: break
+        else: found.clear()
+    elif not found:
+        ask(beside)
+        ask(alone)
+        if not found: ask(newest)
     shutil.rmtree(folder.path, ignore_errors=True)
     if not found: return {'how': NONE, 'version': '', 'why': snapshot.message(why)}
     # What stands beside the snapshot is used if that doesn't make a difference: the snapshot's packages are there already.
-    ways = list(found)
-    how = ways[0] if len(set(found.values())) == 1 else ways[-1]
+    how = list(found)[0 if len(set(found.values())) == 1 else -1]
     return {'how': how, 'version': found[how]}
 
 
@@ -178,6 +198,7 @@ def results(): return {os.path.basename(f)[:-5].removesuffix(snapshot.CAPITAL): 
 
 BUILT, OWN, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN = 'built with fhc', 'built with fhc by its cabal, because of a `configure` script or a `Setup.hs`', 'part of GHC, compared with GHC itself', 'no version for GHC 9.8.4', \
     'neither fhc nor cabal with GHC can build it on this Mac', 'only cabal with GHC builds it', 'not tried yet'
+LEFT = 'built by the real cabal with GHC, because fhc leaves packages with signatures (Backpack) to them'
 
 
 class Line:
@@ -185,9 +206,10 @@ class Line:
     def __init__(self, p, r):
         if r.get('package') != f'{p["name"]}-{p["version"]}': r = {}
         self.name, self.rank, self.downloads, self.version, self.result, self.how = p['name'], p['rank'], p['downloads'], p['version'], r, p['how']
-        built = r.get('state') == 'built'
-        self.became = OWN if built and 'by cabal' in r else BUILT if built else PART if p['how'] == WITH_GHC else NO_VERSION if p['how'] == NONE else OPEN if not r else ONLY_CABAL if 'ours' in snapshot.states(r) else \
-            NO_VERSION if p['how'] in LOOSE and 'before' not in p else NOBODY
+        left = 'Backpack' in r.get('by cabal', '')
+        built = r.get('state') == 'built' and not left
+        self.became = LEFT if left and r['state'] == 'built' else OWN if built and 'by cabal' in r else BUILT if built else PART if p['how'] == WITH_GHC else NO_VERSION if p['how'] == NONE else OPEN if not r or r['state'] in ('lost', 'stopped') else ONLY_CABAL if 'ours' in snapshot.states(r) else \
+            NO_VERSION if p['how'] in (*LOOSE, OLD_MTL) and not p.get('before', '').endswith(WITH_BOUNDS) else NOBODY
         self.is_built = built
         self.compared = r.get('compared', {'modules': 0, 'same': 0, 'others': {}}) if built else {'modules': 0, 'same': 0, 'others': {}}
         self.differ = [(m, v) for m, v in self.compared['others'].items() if not snapshot.is_refused(v)]
@@ -235,7 +257,7 @@ def opening(lines):
             f'than {ratio("edit"):.0f} times as fast.' if timed else '.**') + f' **{same:,} of the {compared:,} modules that were compared have the same files as from GHC, byte for byte**: {optimized:,} of them '
             f'with `-O` or `-O2`, all others with `-O0`.']
     others = [(count(PART), 'are parts of GHC'), (count(NO_VERSION), 'have no version for GHC 9.8.4'), (count(NOBODY), 'can\'t be built with cabal and GHC on this Mac either'),
-              (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(OPEN), 'have not been tried yet')]
+              (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(LEFT), 'are left to the real cabal and GHC because of their signatures (Backpack)'), (count(OPEN), 'have not been tried yet')]
     said = [f'{n:,} {what}' for n, what in others if n]
     if said: text.append(f'Of the other {len(lines) - len(built):,}, {", ".join(said[:-1]) + " and " if len(said) > 1 else ""}{said[-1]}.')
     return ' '.join(text)
@@ -247,8 +269,8 @@ def tables(lines):
     head = lambda title: ['| ' + title + ' | ' + ' | '.join(f'the first {n:,}' for n in parts) + ' |', '|---|' + '---|' * len(parts)]
     row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
     total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
-    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
-           *([row('of the first two, built without their upper bounds', total(lambda l: l.is_built and l.how in LOOSE))] if any(l.is_built and l.how in LOOSE for l in lines) else []), '',
+    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
+           *(row(f'of the first two, built {title}', total(lambda l, ways=ways: l.is_built and l.how in ways)) for ways, title in ((LOOSE, 'without upper bounds'), ([OLD_MTL], 'without upper bounds and with mtl 2.2.2')) if any(l.is_built and l.how in ways for l in lines)), '',
            *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
            row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),
            row('compared with `ghc -c`', total(lambda l: snapshot.comparable(l.compared))), row('both files the same, byte for byte', total(lambda l: l.compared['same'])),
@@ -263,6 +285,8 @@ def tables(lines):
         of = [(l.seconds('fhc', what), l.seconds('cabal', what)) for l in timed if l.seconds('fhc', what) is not None and l.seconds('cabal', what) is not None]
         ours, theirs = [a for a, _ in of], [b for _, b in of]
         out.append(f'| {title} | {said(at(0.5, ours))} | {said(at(0.5, theirs))} | {said(at(0.95, ours))} | {said(at(0.95, theirs))} | {said(sum(ours))} | {said(sum(theirs))} | {at(0.5, [b / a for a, b in of]):.0f} |')
+    slow = [l for l in timed if 'clock' in l.result['times']]
+    if slow: out += ['', f'The processor ran at {slow[0].result["times"]["clock"]} for {"all" if len(slow) == len(timed) else f"{len(slow):,}"} of these packages, because the Mac had a weak charger. Its full clock is 4.5 GHz.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]
     for low, high in ((1, 1), (2, 3), (4, 10), (11, 30), (31, 100), (101, 10**6)):
         of = [(l.seconds('fhc', 'first'), l.seconds('cabal', 'first')) for l in timed if low <= l.times['fhc']['first']['modules'] <= high]
