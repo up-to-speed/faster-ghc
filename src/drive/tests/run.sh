@@ -514,6 +514,10 @@ echo "-- another comment" >>$internal
 check "a killed server is replaced" 0 "Compiling .*Data.Shape.Internal" "$fhc" build all
 echo "-- one more comment" >>$internal
 check "GHC works without a server" 0 "Compiling .*Data.Shape.Internal" env FHC_SERVER=off "$fhc" build shapes
+# Words that no build before has had: what fhc's own compiler has made of others is still in its cache.
+edit shapes/data/names.txt circle hexagon
+check "and compiles again what read a changed data file" 0 "Compiling .*Data.Shape.Embedded" env FHC_SERVER=off "$fhc" build shapes
+undo
 edit $internal "Circle r -> circle r" "Circle r -> 'x'"
 check "GHC reports a type error without a server" 1 "error:$(code GHC-83865)" env FHC_SERVER=off "$fhc" build shapes
 undo
