@@ -6,7 +6,9 @@ With another GHC it does cabal's work, and your GHC compiles: in one process tha
 <!-- tests/platforms/run.sh writes this table -->
 | Platform | The example project | Kinds of builds | Plans | Errors | Files | Generators and tools | Tested, with commit |
 |---|---|---|---|---|---|---|---|
-| macOS on arm64 (macOS 27) | all 840 | all 43 | all 4,883 | 1,181 of 1,195 | all 431 | all 12,653 | 2026-12-29, `fae0da5`, `e2375e5` |
+| macOS on arm64 (macOS 27) | all 847 | all 43 | all 4,883 | 1,181 of 1,195 | all 432 | all 12,654 | 2026-12-29, `fae0da5`, `0c5d93f`, `fd20c26`, `0d0eeab` |
+| Linux on arm64 (Debian GNU/Linux 12) | all 609 | 30 of 43 | 4,802 of 4,883 | 1,180 of 1,195 | all 431 | all 12,429 | 2026-12-29, `0d0eeab`, `0c5d93f` |
+| Linux on x86-64 (Debian GNU/Linux 12) | all 610 | 14 of 43 | 4,621 of 4,883 | 1,178 of 1,195 | 429 of 432 | all 12,429 | 2026-12-29, `0c5d93f`, `cc6bd8d` |
 <!-- end of the table -->
 
 - **The example project** (`src/drive/tests/run.sh`) is built, changed, broken, repaired, tested and run in all the ways that fhc has. A check fails if the result, the messages or what is compiled again
@@ -16,6 +18,15 @@ With another GHC it does cabal's work, and your GHC compiles: in one process tha
 - **Errors** (`tests/errors`): what modules and projects with a mistake print, word for word against GHC and cabal. `tests/errors/known.txt` says what is different about the others.
 - **Files** (`tests/ghc`): what `fhc --as-ghc` writes and says, byte for byte against GHC.
 - **Generators and tools**: alex, happy, hsc2hs, ghc-pkg, shake and the C preprocessor against the originals.
+
+**On Linux, the numbers for kinds of builds and for plans are too low, because the tests counted differences that fhc doesn't make.** They have been repaired since, but not run again:
+
+- The example asked for a linker option that only macOS has, so 13 kinds of builds failed with fhc and with cabal.
+- The tests for x86-64 ran in a container on a Mac with Apple silicon. Rosetta translates programs there, and now and then has GHC's print a line (`Ticker: poll failed`) in the middle of others.
+- The official cabal for Linux is another build than the Mac's, whose words fhc has. In call stacks it names its units otherwise (`Cabal-3.14.1.0-inplace`), it describes a program or an archive that it
+  can't open in other words, and with `-v2` it also shows how it asks `pkg-config`. These differences stay.
+
+On x86-64, GHC compiles modules with `-O`, so the files of three steps are its own.
 
 [packages.md](packages.md) says for each platform how many modules of other people's packages come out as GHC's, byte for byte.
 
@@ -38,12 +49,14 @@ With another GHC it does cabal's work, and your GHC compiles: in one process tha
 <!-- and this one, for other versions -->
 | GHC | cabal | Where | Checks of the example project that pass | Tested, with commit |
 |---|---|---|---|---|
-| 9.8.4 | 3.14.1.0 | macOS on arm64 | all 234 | 2026-12-29, `fae0da5` |
-| 9.14.2 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
-| 9.12.4 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
-| 9.10.3 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
-| 9.6.6 | 3.14.1.0 | macOS on arm64 | 171 of 173 | 2026-12-28, `7ec068c` |
-| 9.4.8 | 3.14.1.0 | macOS on arm64 | all 197 | 2026-12-28, `db82444` |
+| 9.8.4 | 3.14.1.0 | macOS on arm64 | all 234 | 2026-12-29, `fd20c26` |
+| 9.14.2 | 3.14.1.0 | macOS on arm64 | all 204 | 2026-12-29, `fd20c26` |
+| 9.12.4 | 3.14.1.0 | macOS on arm64 | all 204 | 2026-12-29, `fd20c26` |
+| 9.10.3 | 3.14.1.0 | macOS on arm64 | all 204 | 2026-12-29, `fd20c26` |
+| 9.6.6 | 3.14.1.0 | macOS on arm64 | all 204 | 2026-12-29, `fd20c26` |
+| 9.4.8 | 3.14.1.0 | macOS on arm64 | 198 of 199 | 2026-12-29, `fd20c26` |
+| 9.8.4 | 3.14.1.0 | Linux on arm64 | all 224 | 2026-12-29, `0d0eeab` |
+| 9.8.4 | 3.14.1.0 | Linux on x86-64 | all 224 | 2026-12-29, `0c5d93f` |
 <!-- end of the versions -->
 
 | | What fhc does |
