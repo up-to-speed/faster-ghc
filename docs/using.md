@@ -11,7 +11,7 @@ Cubix, with the commands its agents use (138 modules, without optimization, on a
 | The same in a new worktree, once another one is built | 166 s | 0.15 s |
 | Function changed in its core module, which most others need | 87 s | 0.1 s |
 | Function added to a module that no other one imports | 7.6 s | 0.1 s |
-| Nothing changed | 0.19 s | 0.01 s |
+| Nothing changed | 0.16 s | 0.01 s |
 
 **A project that asks for optimization gains more.** Another one of ours, 74 modules with `-O2`, takes 511 s with cabal, 59 s with cabal and `-O0`, and 1.2 s with fhc, which ignores
 `-O2`. The times of all commands are in [speed.md](speed.md).
@@ -236,7 +236,7 @@ Editors and other tools that look for `ghc` on PATH do find this one.
 
 ## If something looks wrong
 
-- `fhc clean` deletes `dist-newstyle/fhc` and stops the project's GHC process.
+- `fhc clean` deletes `dist-newstyle/fhc` and ends the project's processes that stay behind a build.
 - `FHC_COMPILER=ghc cabal build` compiles with GHC. If that behaves differently, fhc's compiler is at fault.
 - `FHC_SERVER=off FHC_COMPILER=ghc cabal build` compiles with a fresh `ghc --make`. If only that behaves
   differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`, or in `~/.cache/fhc/servers` where fhc can't use that folder.
