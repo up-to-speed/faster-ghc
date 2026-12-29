@@ -1,0 +1,131 @@
+/// Nothing here waits until a file is on the disk, because that can take longer than compiling it. So when a machine goes down without warning, its newest files may have their names and
+/// sizes, but zeros in place of their content. From the cache such a file would reach every new folder of a project, and `cabal clean` wouldn't help. So after each start of the machine
+/// the first build looks into the files that had been written in the last minute before.
+namespace fhc.drive
+
+/// In nanoseconds, after how long a file is on the disk without anybody's help: macOS writes it after 5 seconds, Linux after 35.
+const SETTLED: i64 = 60_000_000_000
+
+/// What the file `started` in a folder says.
+@derive(std.Json)
+struct Started {
+    /// When the machine started, in nanoseconds.
+    start: i64
+    /// When the last file in the folder was written before that.
+    last: i64
+}
+
+/// A file that was written before the machine started.
+struct OldFile { dir: str, name: str, time: i64, len: u64 }
+
+/// Looks through the cache and the project's own folder if nobody has done that since the machine started. The caller has the project's lock.
+pub fn Project.look_after_start(p: Project) needs { Machine } {
+    let start = fhc.limit.started()
+    if start == 0 { return }
+    let (last, _) = look_after(cache_dir(), { name => is_checked_in_cache(name) }, start, 0)
+    let _ = look_after("${p.state}/cache", { name => is_checked_in_cache(name) }, start, last)
+    // The last three are what `Setup.out` can be.
+    let (_, lost) = look_after(p.state, { name => is_one_of(name, ["bundles", "exact", "libraries", "own", "splices", "o0", "o1", "o2"]) }, start, last)
+    if !lost { return }
+    // These notes say that everything is made.
+    for note in ["libraries/package.db/key", "o0/built.json", "o0/checked.json", "o1/built.json", "o1/checked.json", "o2/built.json", "o2/checked.json"] {
+        std.sys.Fs.remove("${p.state}/$note") catch { _ => () }
+    }
+}
+
+/// The folder of a helper has a digest as its name. The packages that are built are left alone, as cabal leaves those in its store.
+fn is_checked_in_cache(name: str) -> bool { is_one_of(name, ["answers", "bundles", "files", "modules", "packs", "start"]) || name.len() == 32 }
+
+/// Finds the files in some folders of `dir` that have lost their content, unless the note there says that this was done. What is in the same folder goes with them: it may be a note
+/// about them, and a build makes all of it again. `last` is a time when the machine still ran. Gives the latest such time that is known now, and whether a file was lost.
+fn look_after(dir: str, is_checked: |str| -> bool, start: i64, last: i64) -> (i64, bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    if last_before(dir, start) is .Some(t) { return (t, false) }
+    if !exists(dir) { return (last, false) }
+    // Another build may be doing the same. Where nobody can write, nobody can.
+    std.sys.Fs.with_lock("$dir/started.lock", .Exclusive, { =>
+        if last_before(dir, start) is .Some(t) { (t, false) } else {
+            let old = files_before(start, [ "$dir/${e.name}" for e in std.sys.Fs.list(dir) catch { _ => [] } if e.kind == .Dir && is_checked(e.name) ])
+            let latest = last
+            for f in old { latest = std.num.max(latest, f.time) }
+            let doubtful = [ f.clone() for f in old if f.time > latest - SETTLED ]
+            let lost = std.tasks.par_map_dynamic(doubtful.view_of(), 16, { f => f.is_lost() })
+            let folders = Set.new<str>()
+            for i in 0..doubtful.len() { if lost[i] { folders.insert(doubtful[i].dir.clone()) } }
+            for f in old { if folders.contains(f.dir) { std.sys.Fs.remove("${f.dir}/${f.name}") catch { _ => () } } }
+            std.sys.Fs.write_atomic("$dir/started", std.json.encode(Started { start, last: latest })) catch { _ => () }
+            (latest, !folders.is_empty())
+        }
+    }) catch { _ => (last, false) }
+}
+
+/// What the note in a folder has as the time of its last file, if it is about this start of the machine. The clock may have been set since, but not by much.
+fn last_before(dir: str, start: i64) -> Option<i64> needs { std.sys.Fs } {
+    let s: Started = std.json.decode(std.sys.Fs.read_text("$dir/started") catch { _ => { return .None } }) catch { _ => { return .None } }
+    if s.start - start < SETTLED && start - s.start < SETTLED { .Some(s.last) } else { .None }
+}
+
+/// Whether the file has only zeros at its beginning or at its end. Nothing that fhc makes has. A file that is written in parts lacks the last ones.
+fn OldFile.is_lost(f: OldFile) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("${f.dir}/${f.name}", .Read) catch { _ => { return false } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let part = std.num.min(f.len, 4096)
+    for at in [0u64, f.len - part] {
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, at, part, mut bytes) catch { _ => { return false } }
+        if !bytes.view_of().any({ b: u8 => b != 0 }) { return true }
+    }
+    false
+}
+
+/// The files in these folders, and in those below them, that were written before `start`.
+fn files_before(start: i64, folders: Vec<str>) -> Vec<OldFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<OldFile> = []
+    let level = folders.clone()
+    while !level.is_empty() {
+        let found = std.tasks.par_map_dynamic(level.view_of(), 16, { dir => entries_before(start, dir) })
+        level = []
+        for (below, files) in found {
+            level.append_cloned(below)
+            out.append_cloned(files)
+        }
+    }
+    out
+}
+
+/// The folders in a folder, and its files from before `start`. Empty files have nothing to lose, and some of them are locks.
+fn entries_before(start: i64, dir: str) -> (Vec<str>, Vec<OldFile>) needs { std.sys.Fs } {
+    let below: Vec<str> = []
+    let files: Vec<OldFile> = []
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        if e.kind == .Dir { below.push("$dir/${e.name}") } else if e.kind == .File {
+            let s = std.sys.Fs.stat("$dir/${e.name}") catch { _ => { continue } }
+            if s.len > 0 && s.modified.ns < start { files.push(OldFile { dir: dir.clone(), name: e.name.clone(), time: s.modified.ns, len: s.len }) }
+        }
+    }
+    (below, files)
+}
+
+test "after a start of the machine, files without their content go, and what is beside them" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let start = 1000 * SETTLED
+        let files = [("modules/a/lost.o", start - 2 * SETTLED, "\u{0}"), ("modules/a/note.json", start - 9 * SETTLED, "x"), ("modules/a/lock", start - 2 * SETTLED, ""), ("modules/a/later.o", start + 1, "\u{0}"),
+            ("modules/b/good.o", start - 2 * SETTLED, "x"), ("modules/c/old.o", start - 9 * SETTLED, "\u{0}"), ("packages/p.o", start - 2 * SETTLED, "\u{0}")]
+        for (name, time, text) in files {
+            std.sys.Fs.make_dir_all(std.path.parent("/c/$name") catch { NotFound => "/" })?
+            std.sys.Fs.write_atomic("/c/$name", text)?
+            std.sys.Fs.set_times("/c/$name", .Omit, .At(std.time.Timestamp { ns: time }))?
+        }
+        assert look_after("/c", { n => n == "modules" }, start, 0) == (start - 2 * SETTLED, true)
+        assert [ exists("/c/$name") for (name, _, _) in files ] == [false, false, true, true, true, true, true]
+        // Nobody knows the time of the start to the millisecond. The next time, the machine is known to have lived longer than the last file here.
+        assert look_after("/c", { n => n == "modules" }, start + 1_000_000, 0) == (start - 2 * SETTLED, false)
+        assert look_after("/c", { n => n == "modules" }, start + 9 * SETTLED, start + 3 * SETTLED) == (start + 3 * SETTLED, false)
+        assert [ exists("/c/$name") for (name, _, _) in files ] == [false, false, true, true, true, true, true]
+        assert look_after("/c", { n => n == "modules" }, start + 20 * SETTLED, 0) == (start + 1, true)
+        assert [ exists("/c/$name") for (name, _, _) in files ] == [false, false, true, false, true, true, true]
+        assert look_after("/none", { _ => true }, start, 7) == (7, false)
+        let long = std.text.repeat("x", 5000)
+        std.sys.Fs.write_atomic("/c/cut", "$long${std.text.repeat("\u{0}", 5000)}")?
+        assert OldFile { dir: "/c", name: "cut", time: 0, len: 10000 }.is_lost() && !OldFile { dir: "/c", name: "cut", time: 0, len: 5000 }.is_lost()
+    }
+}

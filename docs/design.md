@@ -58,6 +58,11 @@ stays where it is if its splices do input or output and name no file, if its obj
 eight results were compiled, and it keeps these interfaces. So fhc can tell what has changed below a module since a result was made, and treats the result like the module's files from an earlier
 build in the same folder (see below). In a new worktree in which somebody has changed a type, only the modules that use the type are compiled.
 
+**After the machine has started again, fhc looks for files without their content** (`src/drive/restart.blood`). It never waits until a file is on the disk, because that can take longer
+than compiling it. So if the machine goes down without warning, the last files may have their names and sizes, but zeros inside, and the cache would give such a file to every new worktree.
+The first build after each start of the machine therefore looks into what was written in the last minute before, in the cache and in `dist-newstyle/fhc`. If a file has only zeros at its
+beginning or end, it goes, with all that is in the same folder, and is made again. Packages that are built are left alone, as cabal leaves those in its store.
+
 **Files for editors lie beside the interface files first** (`Shop.offer_hie` in `src/drive/own.blood`). If the options say `-fwrite-ide-info`, each module gets one, and at the end of
 a build fhc copies the new ones to where the options want them. Several programs of a project often want theirs at the same place, `.hie/Main.hie`, and are compiled at the same time.
 
@@ -135,6 +140,9 @@ file that `write-ghc-environment-files` asks for. fhc's own programs contain the
 **Splices run in one process for each project** (`helper/Splice.hs`). It stays between builds, with the
 packages' libraries loaded. A package that is being built has a process of its own, which ends with the build. If the process stops while a module needs it,
 perhaps because of another module's splice, the module is compiled once more with a new one. GHC gets it only if that stops too, and the next build asks fhc first again.
+
+**In a sandbox without sockets the process listens at a named pipe** in `dist-newstyle/fhc`, and makes two more for each connection (`src/th/line.blood`). Only builds in the
+sandbox use it. A build outside has a process of its own at a socket, because any program in the sandbox could answer in the other one's place.
 
 The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back. On macOS that linker also scatters an object's
 sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses of its own.

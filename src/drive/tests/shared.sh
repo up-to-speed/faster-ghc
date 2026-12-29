@@ -190,6 +190,20 @@ check "with others in front of them nothing does" 0 "^beside there 4 5$" "$fhc" 
 cd "$tmp/heads/four" || exit 1; echo '#define CODE 6' >far/code.h
 check "nor does a module's C code with another header" 0 "^far none 6 2$" "$fhc" run -v0 heads
 
+# When a machine goes down without warning, its newest files may have their names and sizes, but zeros inside. FHC_STARTED=SECONDS is when it started again.
+mkdir -p "$tmp/crash/one"; cd "$tmp/crash/one" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: crash\nversion: 1\nexecutable crash\n  default-language: Haskell2010\n  main-is: Main.hs\n  other-modules: Count\n  build-depends: base\n' >crash.cabal
+printf 'module Count where\ncount :: Int\ncount = 7\n' >Count.hs; printf 'module Main where\nimport Count\nmain = print count\n' >Main.hs
+cp -R . "$tmp/crash/two"; touch "$tmp/before"; "$fhc" build all -v0
+zeros() { for f in "$@"; do cp -p "$f" "$tmp/old"; head -c "$(wc -c <"$tmp/old")" /dev/zero >"$f"; touch -r "$tmp/old" "$f"; done; }
+zeros $(find "$FHC_CACHE/modules" dist-newstyle/fhc/exact dist-newstyle/fhc/o0 -type f -size +0 -newer "$tmp/before")
+later=$(($(date +%s) + 60))
+check "what a machine lost when it went down is made again" 0 "^7$" env FHC_STARTED=$later "$fhc" run -v0 crash
+check "after another start, when nothing was lost, all is there" 0 "^Up to date$" env FHC_STARTED=$((later + 100)) "$fhc" build all
+cd "$tmp/crash/two" || exit 1
+check "and no other folder gets a damaged file" 0 "^7$" env FHC_STARTED=$((later + 100)) "$fhc" run -v0 crash
+
 folder three; echo second >ropes/word.txt
 check "splices that read a file run again if it is another one" 0 "^compiled: Ropes.Calls Ropes.Fast ${quick}Ropes.Secret Ropes.Word $" compiled
 check "and get its content" 0 "^second second 41$" "$fhc" run climb
