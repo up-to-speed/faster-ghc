@@ -230,7 +230,7 @@ Editors and other tools that look for `ghc` on PATH do find this one.
 - `fhc clean` deletes `dist-newstyle/fhc` and stops the project's GHC process.
 - `FHC_COMPILER=ghc cabal build` compiles with GHC. If that behaves differently, fhc's compiler is at fault.
 - `FHC_SERVER=off FHC_COMPILER=ghc cabal build` compiles with a fresh `ghc --make`. If only that behaves
-  differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`.
+  differently, the GHC process is at fault; its log is in `/tmp/fhc-$USER`, or in `~/.cache/fhc/servers` where fhc can't use that folder.
 - `FHC_PLANNER=cabal cabal build` has cabal choose the packages.
 - `FHC_PACKAGES=ghc cabal build` has GHC compile the missing packages, which fhc's exact compiler otherwise does as far as it can. To
   build all of them again, delete `store` and `optimized` in `~/.cache/fhc`.

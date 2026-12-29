@@ -46,6 +46,8 @@ import Data.Unique (Unique, newUnique)
 import Data.Word
 import Foreign hiding (void)
 import Foreign.C
+import qualified GHC.Foreign as Encoded (withCStringLen)
+import GHC.IO.Encoding (getFileSystemEncoding)
 import GHC.Conc (getNumProcessors)
 import GHC.Exts (Any, addrToAny#, isTrue#, reallyUnsafePtrEquality#)
 import GHC.Ptr (Ptr (..))
@@ -103,19 +105,22 @@ foreign import ccall unsafe "listen" c_listen :: CInt -> CInt -> IO CInt
 foreign import ccall interruptible "accept" c_accept :: CInt -> Ptr () -> Ptr () -> IO CInt
 foreign import ccall unsafe "recv" c_recv :: CInt -> Ptr () -> CSize -> CInt -> IO CSsize
 
+-- The address that `bind` takes has room for the 103 bytes of a path that fhc allows and a zero.
 listenOn :: FilePath -> IO CInt
 listenOn path = do
-  fd <- throwErrnoIfMinus1 "socket" (c_socket 1 1 0)
-  allocaBytes 110 $ \p -> do
+  encoding <- getFileSystemEncoding
+  Encoded.withCStringLen encoding path $ \(name, size) -> allocaBytes 110 $ \p -> do
+    when (size > 103) $ ioError (userError ("too long for a socket: " ++ path))
+    fd <- throwErrnoIfMinus1 "socket" (c_socket 1 1 0)
     fillBytes p 0 110
 #if defined(darwin_HOST_OS)
-    pokeByteOff p 0 (fromIntegral (2 + length path + 1) :: Word8)
+    pokeByteOff p 0 (fromIntegral (2 + size + 1) :: Word8)
     pokeByteOff p 1 (1 :: Word8)
 #else
     pokeByteOff p 0 (1 :: Word16)
 #endif
-    zipWithM_ (\i c -> pokeByteOff p (2 + i) (fromIntegral (fromEnum c) :: Word8)) [0 ..] path
-    _ <- throwErrnoIfMinus1 "bind" (c_bind fd p (fromIntegral (2 + length path + 1)))
+    copyBytes (p `plusPtr` 2) name size
+    _ <- throwErrnoIfMinus1 "bind" (c_bind fd p (fromIntegral (2 + size + 1)))
     _ <- throwErrnoIfMinus1 "listen" (c_listen fd 128)
     pure fd
 
