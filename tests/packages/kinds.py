@@ -96,6 +96,7 @@ class Place:
         for f in HELPERS: subprocess.run(['cp', '-cR' if sys.platform == 'darwin' else '-R', f, self.home + '/fhc/'], check=True)
         self.environment = environment(self.home)
         self.environment['PKG_CONFIG_PATH'] = self.project + '/tiny/pc'
+        self.environment['FHC_GHC_LOG'] = self.folder + '/calls'
 
     def run(self, words, at=''):
         r = subprocess.run(words, cwd=at or self.project, env=self.environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=1200)
@@ -134,10 +135,19 @@ def do_case(name, program, keep):
             code, out, err = place.run([*program, *words])
             left += [(REST if rest else '') + (a or b) for rest, a, b in re.findall(r'^fhc: leaving (?:this|(the rest)) to cabal: (.*?)\.?$|^GHC compiles this project: (.*?)\.?$', err + out, re.M)]
             done.append({'command': c, 'code': code, 'builds': sorted(set(BUILT.findall(out))), 'says': said(out, err, code, words[0])})
-        return {'commands': done, **(files(place) if name not in PLANNED else {'files': [], 'programs': {}})}, sorted(set(left))
+        result = {'commands': done, **(files(place) if name not in PLANNED else {'files': [], 'programs': {}})}
+        if name in ('build type Configure', 'build type Custom') and program[0] == FHC: result['by_ghc'] = by_ghc(place)
+        return result, sorted(set(left))
     finally:
         if program[0] == FHC: place.run([FHC, 'clean'])
         if not keep: shutil.rmtree(place.folder, ignore_errors=True)
+
+
+def by_ghc(place):
+    """Why GHC has compiled modules of a package that brings its own `Setup.hs` or `configure` script. fhc should stand in the place of `ghc` for these. (A Makefile calls whatever it wants to.)"""
+    with open(place.folder + '/calls') as f: calls = [json.loads(l) for l in f]
+    if not any('--make' in c['words'] for c in calls): return ['fhc has got nothing to compile']
+    return sorted({c['why'] for c in calls if '--make' in c['words'] and not c['us']})
 
 
 # A line such as ` - shapes-0.1.2 (exe:draw) (file app/Main.hs changed)`, without the reason
@@ -216,6 +226,7 @@ def differences(ours, theirs):
         elif sorted(a['says']) != sorted(b['says']): out.append(f'`{c}` says {" | ".join(x for x in a["says"] if x not in b["says"])[:300]!r}, not {" | ".join(x for x in b["says"] if x not in a["says"])[:300]!r}')
         # Later commands meet what the first one has left. cabal then lists components whose options have changed back and forth, though GHC has nothing to do.
         if a['builds'] != b['builds'] and a is ours['commands'][0]: out.append(f'`{c}` builds {", ".join(x for x in a["builds"] if x not in b["builds"]) or "less"}, not {", ".join(x for x in b["builds"] if x not in a["builds"]) or "less"}')
+    out += [f'GHC compiled modules: {why}' for why in ours.get('by_ghc', [])]
     missing, more = [f for f in theirs['files'] if f not in ours['files']], [f for f in ours['files'] if f not in theirs['files']]
     if missing: out.append(f'{len(missing)} files are missing: ' + ', '.join(missing[:4]))
     if more: out.append(f'{len(more)} files are only there with fhc: ' + ', '.join(more[:4]))
