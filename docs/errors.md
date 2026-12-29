@@ -38,41 +38,41 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
     tests/errors/suite.py show                  # each program about which fhc says something else
 
 <!-- written by tests/errors/suite.py report --write -->
-**Of the 5,436 modules that GHC accepts, fhc compiles 5,260 to the same interface and object files, byte for byte.** It leaves 170 to GHC; for 6 something differs.
+**Of the 5,441 modules that GHC accepts, fhc compiles 5,331 to the same interface and object files, byte for byte.** It leaves 110 to GHC.
 
-**fhc says the same as GHC about 2,367 of the 2,455 modules that GHC refuses, and about 559 of the 660 that it only warns of.**
+**fhc says the same as GHC about 2,382 of the 2,452 modules that GHC refuses, and about 606 of the 657 that it only warns of.**
 
 | Folder | Refused by GHC | In GHC's words | Left to GHC | Other words | With warnings | In GHC's words | Left to GHC | Other words |
 |---|---|---|---|---|---|---|---|---|
-| typecheck | 696 | 687 | 8 | 1 | 111 | 106 | 4 | 1 |
+| typecheck | 696 | 690 | 6 |  | 111 | 107 | 4 |  |
 | rename | 186 | 185 | 1 |  | 74 | 74 |  |  |
 | parser | 212 | 204 | 8 |  | 24 | 22 | 2 |  |
-| th | 143 | 129 | 13 | 1 | 57 | 12 | 45 |  |
+| th | 143 | 130 | 13 |  | 57 | 56 | 1 |  |
 | indexed-types | 155 | 155 |  |  | 20 | 20 |  |  |
 | module | 110 | 110 |  |  | 9 | 9 |  |  |
 | partial-sigs | 65 | 65 |  |  | 40 | 39 | 1 |  |
 | polykinds | 93 | 92 | 1 |  | 1 |  | 1 |  |
 | deriving | 79 | 78 | 1 |  | 14 | 14 |  |  |
-| safeHaskell | 61 | 45 | 16 |  | 29 | 27 | 2 |  |
+| safeHaskell | 61 | 54 | 7 |  | 29 | 28 | 1 |  |
 | rep-poly | 75 | 68 | 7 |  |  |  |  |  |
 | dependent | 69 | 68 | 1 |  | 3 | 3 |  |  |
-| overloadedrecflds | 54 | 51 | 3 |  | 7 | 7 |  |  |
-| warnings | 23 | 22 | 1 |  | 38 | 38 |  |  |
+| overloadedrecflds | 54 | 52 | 2 |  | 7 | 7 |  |  |
+| warnings | 23 | 23 |  |  | 38 | 38 |  |  |
 | patsyn | 47 | 46 | 1 |  | 7 | 7 |  |  |
 | linear | 44 | 44 |  |  |  |  |  |  |
-| saks | 40 | 40 |  |  | 2 |  | 2 |  |
+| saks | 40 | 40 |  |  | 2 | 2 |  |  |
 | deSugar |  |  |  |  | 41 | 41 |  |  |
 | driver | 27 | 18 | 9 |  | 13 | 12 | 1 |  |
-| simplCore | 8 | 8 |  |  | 29 | 18 | 11 |  |
+| simplCore | 8 | 8 |  |  | 29 | 19 | 10 |  |
 | ffi | 18 | 18 |  |  | 13 | 12 | 1 |  |
 | gadt | 23 | 23 |  |  | 5 | 5 |  |  |
-| quotes | 27 | 27 |  |  | 1 |  | 1 |  |
+| quotes | 27 | 27 |  |  | 1 | 1 |  |  |
 | generics | 17 | 17 |  |  | 6 | 2 | 4 |  |
 | codeGen | 9 | 8 | 1 |  | 12 | 12 |  |  |
 | pmcheck |  |  |  |  | 21 | 21 |  |  |
 | hiefile | 6 | 6 |  |  | 14 |  | 14 |  |
-| 37 others | 168 | 153 | 14 | 1 | 69 | 58 | 11 |  |
-| **All** | 2455 | 2367 | 85 | 3 | 660 | 559 | 100 | 1 |
+| 37 others | 165 | 153 | 12 |  | 66 | 55 | 11 |  |
+| **All** | 2452 | 2382 | 70 |  | 657 | 606 | 51 |  |
 <!-- end of suite.py -->
 
 ## Codes
