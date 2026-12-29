@@ -110,7 +110,8 @@ within reach. The driver offers both files (`SessionModule.boots`, `s.offer_boot
 
 **The module's own `hs-boot` file is read twice** (`hi/own_boot.blood`). `s.add_self_boot` adds the copy that the module is compared with. The other copy is read when
 an interface mentions a type of the module that isn't checked yet: GHC takes the declaration from there. Our types mean the module's own type from the start, so
-that copy only takes the numbers that GHC takes. The names in both copies have names of their own in the store, without numbers of their own.
+that copy takes the numbers that GHC takes, and tells what the type is as long as the module's own isn't checked (`s.stand_in`): the check of another type or a splice
+may ask for that. The names in both copies have names of their own in the store, without numbers of their own.
 
 **The comparison reads the first copy.** Before it compares anything, GHC reads everything that the file declares, in the order of the unique numbers
 (`Tc.boot_dfuns`). It compares a class from its last part to its first: associated types, methods, superclasses. A closed family's axiom isn't in the
