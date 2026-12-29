@@ -101,7 +101,7 @@ at once, that order can be another one than with `ghc --make`, as it can with `g
 
 | What | How |
 |---|---|
-| 388 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
+| 402 commands in small projects: exit codes, messages and all files | `tests/ghc/run.sh [CASE..]` against recorded answers, `run.sh --again` records them anew |
 | Splices in modules of GHC's test suite, each module with a command of its own | `python3 -I tests/splices/run.py --command out/ghc` |
 | `configure` scripts with and without `tools/config.site`: what they say, find out and write | `python3 tests/configure/configure.py PACKAGE..` |
 | Files of random Cmm, half of them with `-O2`: 100 of 100 objects are GHC's | `tests/ghc/random-cmm.sh [N [SEED]]` |

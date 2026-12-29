@@ -94,6 +94,10 @@ module are of these kinds:
 - **What the solver can't solve** (`reportUnsolved`): types that don't match, too many or too few arguments, missing, ambiguous and overlapping instances, type families without
   an equation, `TypeError` and `Unsatisfiable`, implicit parameters, representations that aren't fixed. Variables and constructors that aren't in scope in an expression belong
   here, too, because GHC takes them for holes.
+- **How many instances could match** ("...plus 17 instances involving out-of-scope types"). `ghc --make` counts the instances of every interface that it has read, also for modules that this one
+  doesn't import, so the message about one module depends on others. If a message counts instances (`Session.counted`), the driver has the module compiled once more, with the interfaces of the
+  modules that GHC has read by then: those that it reaches and those that were up to date (`Works.looked_at_before`). The number can still be another one if GHC has just compiled further
+  modules, because fhc compiles in another order, or if the module has splices, which don't run twice for a number.
 - **Typed holes** (`_`, `_x`) with their type, the variables around them and the values that fit (`msg/hole_fits.blood`). fhc tries every value in scope as GHC does, by checking
   the hole's type against its type. With `-frefinement-level-hole-fits=N` it also finds functions that fit once they have up to N arguments.
 - **What the renamer refuses:** types, classes and qualified names that aren't in scope, names that mean several things, import and export lists, names declared twice, signatures
