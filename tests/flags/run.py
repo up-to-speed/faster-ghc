@@ -254,7 +254,7 @@ def answer(program, case, with_option=True):
     to_files = '-ddump-to-file' in case.before + words
     key = digest(*stamp, case.sample.files, case.before, words, case.mode, case.pragma and with_option, *(['several'] if several else []), *(['times'] if to_files else []))
     path = OUT + ('/ours/' if ours else '/ghc/') + key
-    if os.path.exists(path): return json.load(open(path))
+    if os.path.exists(path): return without_places(json.load(open(path)))
     ready = prepared(case.sample, case.before, case.from_nothing())
     folder = tempfile.mkdtemp(prefix='flags-')
     try:
@@ -280,6 +280,12 @@ def answer(program, case, with_option=True):
     temp = path + '.%d' % threading.get_ident()
     json.dump(found, open(temp, 'w'))
     os.replace(temp, path)
+    return without_places(found)
+
+
+def without_places(found):
+    """GHC's folder for temporary files has another name each time, and a program after `-pgmF` can show it."""
+    found['err'] = re.sub(r'/[^\s:]*/ghc\d+_\d+/', '@TMP@/', found['err'])
     return found
 
 
