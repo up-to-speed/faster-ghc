@@ -7,15 +7,15 @@ GHC 9.8.4. The program writes the tables below: what it has found so far.
 | | macOS on arm64 |
 |---|---|
 | packages tried | 3,184 |
-| built with fhc | 2,983 |
+| built with fhc | 2,984 |
 | that only cabal with GHC builds | 0 |
-| modules compared with `ghc -c` | 3,902 |
-| both files the same, byte for byte | 3,902 |
-| the same but for numbers in names that nobody sees | 0 |
+| modules compared with `ghc -c` | 4,268 |
+| both files the same, byte for byte | 4,267 |
+| the same but for numbers in names that nobody sees | 1 |
 | different | 0 |
-| test suites run | 284 |
+| test suites run | 296 |
 | that did something else than when GHC builds them | 0 |
-| plans compared with cabal's | 625 |
+| plans compared with cabal's | 665 |
 | other plans than cabal's | 0 |
 <!-- end of the platforms -->
 
@@ -40,36 +40,37 @@ fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the desc
 
 | Packages | |
 |---|---|
-| built with fhc | 2,983 |
-| .. where GHC compiled nothing | 2,897 |
-| .. which fhc left to cabal | 40 |
-| .. with these components | 2,929 libraries, 42 sublibraries, 381 programs, 1,802 test suites, 318 benchmarks |
+| built with fhc | 2,984 |
+| .. where GHC compiled nothing | 2,900 |
+| .. which fhc left to cabal | 41 |
+| .. with these components | 2,930 libraries, 42 sublibraries, 382 programs, 1,803 test suites, 318 benchmarks |
 | built by cabal with GHC, but not by fhc | 0 |
-| that nobody can build here | 201 |
+| that nobody can build here | 200 |
 | time for all components of one: half of them take less than | 0.4 s |
-| 19 of 20 take less than | 5.3 s |
+| 19 of 20 take less than | 5.2 s |
 
 | Modules of these packages | |
 |---|---|
 | all, with tests and benchmarks | 37,840 |
-| compiled by GHC | 155 |
-| compared with `ghc -c` | 3,902, from 449 packages |
-| both files the same, byte for byte | 3,902 |
-| the same but for numbers in names that nobody sees | 0 |
+| compiled by GHC | 150 |
+| compared with `ghc -c` | 4,268, from 458 packages |
+| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | 1 |
+| both files the same, byte for byte | 4,267 |
+| the same but for numbers in names that nobody sees | 1 |
 | different | 0 |
 
 | Test suites of these packages | |
 |---|---|
-| run | 284 |
-| passed | 233 |
-| failed or took too long, as they do when GHC builds them | 48 |
+| run | 296 |
+| passed | 241 |
+| failed or took too long, as they do when GHC builds them | 55 |
 | did something else than when GHC builds them | 0 |
-| failed, and we have no run with GHC to compare with | 3 |
+| failed, and we have no run with GHC to compare with | 0 |
 
 | Plans | |
 |---|---|
-| compared with cabal's | 625 |
-| the same | 625 |
+| compared with cabal's | 665 |
+| the same | 665 |
 
 ### Modules that GHC compiled
 
@@ -79,10 +80,9 @@ fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the desc
 | it asks for -fplugin GHC.TypeLits.Normalise | 18 | 6 | clash-prelude-1.8.2 |
 | type checker: a splice that uses addCorePlugin | 16 | 4 | generic-optics-2.2.1.0 |
 | it asks for -fplugin Test.Inspection.Plugin | 11 | 5 | generic-lens-2.2.2.0 |
-| it asks for -fplugin Test.Tasty.AutoCollect.ConvertTest | 10 | 2 | persistent-mtl-0.5.1 |
+| it asks for -fplugin Test.Tasty.AutoCollect.ConvertTest | 11 | 2 | persistent-mtl-0.5.1 |
 | type checker: a splice that uses addTopDecls | 10 | 3 | apecs-physics-0.4.6 |
 | it asks for -fplugin GHC.TypeLits.Extra.Solver | 9 | 1 | clash-prelude-1.8.2 |
-| it asks for -F | 7 | 5 | generic-arbitrary-1.0.1.2 |
 | it asks for -ddump-simpl | 7 | 3 | clash-prelude-1.8.2 |
 | it asks for -fplugin Test.Tasty.Inspection.Plugin | 6 | 4 | infinite-list-0.1.2 |
 | it asks for -fplugin GHC.TypeLits.Presburger | 4 | 2 | ghc-typelits-presburger-0.7.4.2 |
@@ -98,18 +98,25 @@ fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the desc
 | it asks for -fplugin Effectful.Plugin | 1 | 1 | effectful-plugin-1.1.0.4 |
 | it asks for -fplugin RecordDotPreprocessor | 1 | 1 | record-dot-preprocessor-0.2.17 |
 | it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
+| type checker: a splice that needs /private/tmp/fghc-research.sw3Ezt/stackage/work/witch-1.2.4.0/dist-newstyle/fhc/exact/witch-1.2.4.0-inplace/Witch/Instances.dyn_o, which can't be made | 1 | 1 | witch-1.2.4.0 |
 | type checker: a splice that uses the code of a splice can't be linked | 1 | 1 | pcre2-2.2.2 |
 
 ### What fhc left to cabal
 
 | Reason | Packages | For example |
 |---|---|---|
-| has build-type Custom | 30 | Agda-2.7.0.1 |
+| has build-type Custom | 31 | Agda-2.7.0.1 |
 | has build-type Configure | 6 | curl-1.3.8 |
 | src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | bz2-1.0.1.2 |
 | src/Codec/Compression/Heatshrink/Internal.chs needs a preprocessor fhc doesn't run | 1 | heatshrink-0.1.0.0 |
 | src/Exomizer/Extern/Args.chs needs a preprocessor fhc doesn't run | 1 | exomizer-1.0.0 |
 | the project asks for -fhpc | 1 | xml-picklers-0.3.6 |
+
+### Modules that differ
+
+| Package | Module | Interface | Object file |
+|---|---|---|---|
+| generic-arbitrary-1.0.1.2 | ParametersTest | same | numbers |
 
 ### What nobody can build here
 
@@ -123,7 +130,6 @@ fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the desc
 | a C header is missing | 3 | btrfs-0.2.1.0 |
 | its Haskell code doesn't compile | 3 | OrderedBits-0.0.2.0 |
 | it isn't for macOS | 2 | lzma-clib-5.2.2 |
-| took more than 900 s | 1 | stack-3.1.1 |
 <!-- end -->
 
 ## Projects from GitHub

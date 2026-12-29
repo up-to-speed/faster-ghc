@@ -46,7 +46,7 @@ The numbers are the hard part. GHC takes one whenever it makes a name, and becau
 object file, the port has to read each declaration of each interface file at the same moment as GHC.
 
 **Every module that doesn't ask for something rare has GHC's files**, with `-O` and `-O2`, too. At `-O0` that was checked on GHC's own compiler (all 812 modules), on the 34
-other packages that come with GHC (1,072 interfaces, 1,048 objects), on 3,902 modules from 449 packages of Stackage ([packages.md](packages.md)), and on Cubix, where all 254 modules, tests
+other packages that come with GHC (1,072 interfaces, 1,048 objects), on 4,268 modules from 458 packages of Stackage ([packages.md](packages.md)), and on Cubix, where all 254 modules, tests
 and benchmarks included, have GHC's object file. With `-O2` it was checked on 131 packages from Hackage: all 1,219 interfaces and all 1,217 objects are GHC's. [exact.md](exact.md) has the state of
 each stage.
 

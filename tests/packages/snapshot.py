@@ -654,7 +654,7 @@ def states(r):
     if 'by cabal' in r: found.append('cabal')
     if any(s['fhc']['code'] for s in r.get('suites', {}).values()): found.append('test')
     if any(is_worse(s) for s in r.get('suites', {}).values()): found.append('wrong')
-    if any(m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
+    if any(not is_refused(m) and (m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m) for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
     if r.get('plan', {}).get('same') is False: found.append('plan')
     if (r.get('original') or {'code': 1})['code'] == 0: found.append('ours')
     if lacks_modules(r, 0): found.insert(0, 'uncompared')
@@ -706,15 +706,23 @@ def report(words):
 def put(page, begin, end, text): return page[:page.index(begin) + len(begin)] + '\n' + text + page[page.index(end):]
 
 
+def is_refused(m):
+    """Whether only `ghc --make` compiles a module: `ghc -c` has a mistake with some that import each other in a circle (docs/ghc.md)."""
+    return m['interface'] == 'GHC fails'
+
+
+def comparable(c): return c['modules'] - sum(map(is_refused, c['others'].values()))
+
+
 def numbers(all_):
     """What the results of this platform come to."""
     built = [r for r in all_.values() if r['state'] == 'built']
     compared = [r['compared'] for r in built if r.get('compared')]
-    others = [(v['interface'], v['object']) for c in compared for v in c['others'].values()]
+    others = [(v['interface'], v['object']) for c in compared for v in c['others'].values() if not is_refused(v)]
     suites = [x for r in built for x in r.get('suites', {}).values()]
     planned = plans(all_).values()
     return {'platform': PLATFORM, 'packages tried': len(all_), 'built with fhc': len(built), 'that only cabal with GHC builds': sum('ours' in states(r) for r in all_.values()),
-            'modules compared with `ghc -c`': sum(c['modules'] for c in compared), 'both files the same, byte for byte': sum(c['same'] for c in compared),
+            'modules compared with `ghc -c`': sum(map(comparable, compared)), 'both files the same, byte for byte': sum(c['same'] for c in compared),
             'the same but for numbers in names that nobody sees': others.count(('same', 'numbers')), 'different': sum(o != ('same', 'numbers') for o in others),
             'test suites run': len(suites), 'that did something else than when GHC builds them': sum(map(is_worse, suites)),
             'plans compared with cabal\'s': len(planned), 'other plans than cabal\'s': sum(not p['same'] for p in planned)}
@@ -735,7 +743,8 @@ def tables(s, all_):
     compared = [r['compared'] for r in built if r.get('compared')]
     suites = [x for r in built for x in r.get('suites', {}).values()]
     by_ghc = [(r['package'], why) for r in built for why in r['by_ghc'].values()] + [(r['package'], r['all by GHC']) for r in built if 'all by GHC' in r]
-    differ = [(r['package'], m.split('/', 1)[1], v) for r in built for m, v in r.get('compared', {}).get('others', {}).items()]
+    differ = [(r['package'], m.split('/', 1)[1], v) for r in built for m, v in r.get('compared', {}).get('others', {}).items() if not is_refused(v)]
+    refused = sum(c['modules'] - comparable(c) for c in compared)
     seconds = sorted(r.get('best', r['seconds']) for r in built)
     at = lambda share: f'{seconds[int(share * (len(seconds) - 1))]:.1f} s' if seconds else '-'
     kinds = {}
@@ -755,7 +764,8 @@ def tables(s, all_):
            f'| time for all components of one: half of them take less than | {at(0.5)} |', f'| 19 of 20 take less than | {at(0.95)} |', '',
            '| Modules of these packages | |', '|---|---|',
            f'| all, with tests and benchmarks | {total(lambda r: r["modules"]):,} |', f'| compiled by GHC | {total(lambda r: len(r["by_ghc"])):,} |',
-           f'| compared with `ghc -c` | {sum(c["modules"] for c in compared):,}, from {sum(c["modules"] > 0 for c in compared):,} packages |', f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
+           f'| compared with `ghc -c` | {sum(map(comparable, compared)):,}, from {sum(comparable(c) > 0 for c in compared):,} packages |',
+           *([f'| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | {refused} |'] if refused else []), f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
            f'| the same but for numbers in names that nobody sees | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) == ("same", "numbers")):,} |',
            f'| different | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) != ("same", "numbers")):,} |', '',
            '| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
