@@ -140,6 +140,16 @@ What can differ from GHC's files: the order in which interface files are opened 
     tests/splices/run.py --flags "-ddump-splices -dth-dec-file"    # with options; what they show is compared, too
     tests/splices/near.sh             # an object file loads though the low addresses are taken (`helper/Near.c`)
 
+## How dumps are made
+
+`-ddump-simpl` and its like show a stage in GHC's words. `src/exact/flags/dumps.blood` lists the options that fhc follows; with any other one GHC compiles the module.
+
+- **Each is printed where GHC prints it**, between two passes: `Tc.show_program` for Core, `Tc.show_stg` for STG (`src/exact/msg/core_dumps.blood`), `Dumper` for Cmm
+  (`src/exact/cmm/dump.blood`). The place matters: GHC gives some names their number when it first looks at it, and printing is a look.
+- **`src/exact/ppr` has GHC's printers**: `core`, `coercion`, `id_info` and `stg` for programs, `ty` for types, `names` for names, all on the layout engine in `ppr`, a port of
+  GHC.Utils.Ppr.
+- **What a printer can't write goes to GHC.** It calls `Ppr.unported`, nothing of the dump appears, and GHC compiles the module.
+
 ## Testing whole modules
 
     tests/exact.sh                    # all tests that don't need a package: the suites of the stages, unit tests and the cases below. 20 seconds

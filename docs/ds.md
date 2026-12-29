@@ -21,7 +21,7 @@ in the middle of type checking ([typecheck.md](typecheck.md)).
 | `utils`, `monad` | `Utils`, `Monad` | selectors, calls of `patError` and its like, new variables |
 
 `src/exact/ppr` lays out text as GHC does: patterns, with the types and expressions in them, appear in the messages of programs that fail to match, so they are
-part of the object file.
+part of the object file. Error messages and dumps come from there too ([exact.md](exact.md)).
 
 **Where GHC passes functions around, we build small trees.** GHC's `MatchResult` and `CoreExpr -> CoreExpr` are closures that run at the end; new variables get their
 numbers at that point. `run_match_result` and `ds_wrap` walk our trees at the same moment, in the same order.

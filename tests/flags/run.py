@@ -251,7 +251,8 @@ def answer(program, case, with_option=True):
     stamp = [os.stat(program).st_mtime_ns, os.stat(program).st_size, os.stat(REAL_PROGRAM).st_mtime_ns] if ours else [program]
     words = case.words if with_option else []
     several = len(case.sample.files) > 1 and case.from_nothing()
-    key = digest(*stamp, case.sample.files, case.before, words, case.mode, case.pragma and with_option, *(['several'] if several else []))
+    to_files = '-ddump-to-file' in case.before + words
+    key = digest(*stamp, case.sample.files, case.before, words, case.mode, case.pragma and with_option, *(['several'] if several else []), *(['times'] if to_files else []))
     path = OUT + ('/ours/' if ours else '/ghc/') + key
     if os.path.exists(path): return json.load(open(path))
     ready = prepared(case.sample, case.before, case.from_nothing())
@@ -271,6 +272,7 @@ def answer(program, case, with_option=True):
         old = files_in(place)
         code, out, err = start(program, case.line(with_option), place)
         new = files_in(place)
+        if to_files: new = {n: TIME.sub(b'(a time)', b) if '.dump-' in n else b for n, b in new.items()}
         found = {'exit': code, 'out': out.replace(folder, '/W'), 'err': err.replace(folder, '/W'), 'files': {n: digest(b) + ' %d' % len(b) for n, b in sorted(new.items()) if old.get(n) != b}, 'gone': sorted(n for n in old if n not in new)}
         if several: found['loose'] = {n: digest(loose(n, new[n], {})) for n in found['files'] if n in CODE}
     finally: shutil.rmtree(folder, ignore_errors=True)
@@ -280,6 +282,9 @@ def answer(program, case, with_option=True):
     os.replace(temp, path)
     return found
 
+
+# When a dump was written
+TIME = re.compile(rb'(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)? UTC$')
 
 # How tests/ghc compares objects of several modules: `ghc --make` goes on counting its local labels from one module to the next, ours counts as `ghc -c` does.
 files = importlib.util.spec_from_file_location('files', ROOT + '/tests/ghc/files.py').loader.load_module()

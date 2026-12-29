@@ -87,7 +87,9 @@ priv fn Simplifier.try_rules_with(mut z: Simplifier, mut s: Store, env: SimplEnv
     }
     let rules: Vec<u32> = if env.mode.rules { z.rules_of(mut s, fun) } else { [] }
     let how = RuleChoice { scope: env.for_matching(), phase: env.mode.phase, num_folding: env.mode.num_folding, bignums: z.bignum_rules }
-    let .Some((e, used)) = s.find_rule(how, fun, args, rules) else { return .None }
+    let found = s.find_rule(how, fun, args, rules)
+    if !s.stages.wanted.is_empty() { s.note_rule(fun, rules, found) }
+    let .Some((e, used, _)) = found else { return .None }
     z.checked_tick(mut s)
     let zapped = env.zap()
     let rest = k
@@ -99,14 +101,59 @@ priv fn Simplifier.try_rules_with(mut z: Simplifier, mut s: Store, env: SimplEnv
     .Some((s.occur_analyse_expr(e), rest))
 }
 
+/// For `-ddump-rule-firings`: what came of a call to a function that has rules (`dump`, `nodump`)
+priv fn Store.note_rule(mut s: Store, fun: Var, rules: [u32], found: Option<(Expr, u64, Option<u32>)>) {
+    if !s.stages.wants(.RuleFirings) { return }
+    match found {
+        .None => {
+            let has_some = !rules.is_empty() || !(builtin_rule(s.unique(fun)) is .None) || (match s.id_details(fun) { .ClassOp { .. } => s.class_op_arity(fun) > 0, .PrimOp { op, .. } => has_rule(fhc.exact.builtin.PRIM_OPS[op.to_u64()].op), _ => false })
+            if has_some { s.stages.happened.push(.NoRuleFired) }
+        }
+        .Some((_, _, .Some(at))) => if s.rules[at.to_u64()] is .Rule { name, origin, .. } { s.stages.happened.push(.RuleFired { name, module_: origin }) }
+        .Some(_) => {
+            let name = s.built_in_rule_name(fun)
+            s.stages.happened.push(.RuleFired { name, module_: ModId {} })
+        }
+    }
+}
+
+/// What GHC calls its own rule for a function (`builtinRules`, `mkDictSelRule`)
+priv fn Store.built_in_rule_name(mut s: Store, fun: Var) -> Str {
+    let name = s.occ_of(s.var_name(fun))
+    if s.id_details(fun) is .ClassOp { .. } { return s.intern("Class op ${std.text.from_utf8_lossy(s.names.text_of(name.text.id))}") }
+    let .Some(rule) = builtin_rule(s.unique(fun)) else { return name.text }
+    let own = match rule {
+        .FoldrLit => if s.unique(fun) == fhc.exact.builtin.UNPACK_C_STRING_FOLDR_UTF8_ID_KEY { "CStringFoldrLitUtf8" } else { "CStringFoldrLit" }
+        .AppendLit { utf8 } => if utf8 { "CStringAppendLitUtf8" } else { "CStringAppendLit" }
+        .EqString => "EqString"
+        .CStringLength => "CStringLength"
+        .Inline => "Inline"
+        .ToInteger => match s.unique(fun) {
+            fhc.exact.builtin.INTEGER_FROM_WORD_ID_KEY => "Word# -> Integer"
+            fhc.exact.builtin.INTEGER_FROM_INT64_ID_KEY => "Int64# -> Integer"
+            fhc.exact.builtin.INTEGER_FROM_WORD64_ID_KEY => "Word64# -> Integer"
+            _ => "Natural -> Integer"
+        }
+        .IntegerToNum { kind } => match kind { .Word => "Integer -> Word# (wrap)", .Int => "Integer -> Int# (wrap)", .Word64 => "Integer -> Word64# (wrap)", _ => "Integer -> Int64# (wrap)" }
+        .IntegerToFloat { kind } => if kind is .Float { "Integer -> Float#" } else { "Integer -> Double#" }
+        .IntegerToNatural { throws, clamps } => if clamps { "Integer -> Natural (clamp)" } else if throws { "Integer -> Natural (throw)" } else { "Integer -> Natural (wrap)" }
+        .NaturalToWord => "Natural -> Word# (wrap)"
+        .BigNatEq => "bigNatEq#"
+        .BigNatCompare => if s.unique(fun) == fhc.exact.builtin.BIGNAT_COMPARE_ID_KEY { "bignatCompare" } else { "bignatCompareWord#" }
+        _ => return name.text
+    }
+    s.intern(own)
+}
+
 /// `RuleOpts`, and where and when the call is.
 @derive(Copy)
 struct RuleChoice { scope: InScopeEnv, phase: Phase, num_folding: bool, bignums: bool }
 
-/// `lookupRule`: what the best rule for a call makes of it, and how many arguments it takes. `rules` are the function's rules that aren't built in.
-fn Store.find_rule(mut s: Store, how: RuleChoice, fun: Var, args: [Expr], rules: [u32]) -> Option<(Expr, u64)> {
+/// `lookupRule`: what the best rule for a call makes of it, how many arguments it takes, and which rule it is if it isn't built in. `rules` are the function's rules that aren't.
+fn Store.find_rule(mut s: Store, how: RuleChoice, fun: Var, args: [Expr], rules: [u32]) -> Option<(Expr, u64, Option<u32>)> {
     let e = Expr {}
     let used = 0u64
+    let which: Option<u32> = .None
     let method: Option<Method> = .None
     match s.id_details(fun) {
         .ClassOp { .. } => {
@@ -125,6 +172,7 @@ fn Store.find_rule(mut s: Store, how: RuleChoice, fun: Var, args: [Expr], rules:
     if rules.len() > 0 { if s.lookup_rule(how.scope, how.phase, args, rules) is .Some((at, new)) {
         e = new
         used = s.rules[at.to_u64()].arity().to_u64()
+        which = .Some(at)
         written = true
     } }
     // These are the last that GHC looks at, and it does so even if another rule matches.
@@ -137,7 +185,7 @@ fn Store.find_rule(mut s: Store, how: RuleChoice, fun: Var, args: [Expr], rules:
     } }
     // Nobody looks at the instance's method if another rule is better.
     if !written { if move method is .Some(m) { e = s.wrap_floats(m.app.floats, s.con_arg(m.app, m.at)) } }
-    if e.id == 0 { .None } else { .Some((e, used)) }
+    if e.id == 0 { .None } else { .Some((e, used, which)) }
 }
 
 /// The arguments that the rule of a class's method takes, or 0 if it has none because the class is a newtype.
@@ -304,6 +352,36 @@ priv fn Compare.holds(c: Compare, order: i32) -> bool {
 /// `FMASign`
 @derive(Copy, Eq)
 priv enum FmaSign { Add, Sub, NegAdd, NegSub }
+
+/// Whether GHC has a rule for this operation (`primOpRules`), whatever its arguments. Only dumps ask.
+fn has_rule(op: fhc.exact.builtin.PrimOp) -> bool {
+    match op {
+        .TagToEnumOp | .DataToTagOp | .Int8AddOp | .Int8SubOp | .Int8MulOp | .Int8QuotOp | .Int8RemOp | .Int8NegOp | .Int8SllOp | .Int8SraOp | .Int8SrlOp | .Word8AddOp
+            | .Word8SubOp | .Word8MulOp | .Word8QuotOp | .Word8RemOp | .Word8AndOp | .Word8OrOp | .Word8XorOp | .Word8NotOp | .Word8SllOp | .Word8SrlOp | .Int16AddOp | .Int16SubOp
+            | .Int16MulOp | .Int16QuotOp | .Int16RemOp | .Int16NegOp | .Int16SllOp | .Int16SraOp | .Int16SrlOp | .Word16AddOp | .Word16SubOp | .Word16MulOp | .Word16QuotOp
+            | .Word16RemOp | .Word16AndOp | .Word16OrOp | .Word16XorOp | .Word16NotOp | .Word16SllOp | .Word16SrlOp | .Int32AddOp | .Int32SubOp | .Int32MulOp | .Int32QuotOp
+            | .Int32RemOp | .Int32NegOp | .Int32SllOp | .Int32SraOp | .Int32SrlOp | .Word32AddOp | .Word32SubOp | .Word32MulOp | .Word32QuotOp | .Word32RemOp | .Word32AndOp
+            | .Word32OrOp | .Word32XorOp | .Word32NotOp | .Word32SllOp | .Word32SrlOp | .Int64AddOp | .Int64SubOp | .Int64MulOp | .Int64QuotOp | .Int64RemOp | .Int64NegOp
+            | .Int64SllOp | .Int64SraOp | .Int64SrlOp | .Word64AddOp | .Word64SubOp | .Word64MulOp | .Word64QuotOp | .Word64RemOp | .Word64AndOp | .Word64OrOp | .Word64XorOp
+            | .Word64NotOp | .Word64SllOp | .Word64SrlOp | .IntAddOp | .IntSubOp | .IntAddCOp | .IntSubCOp | .IntMulOp | .IntMul2Op | .IntQuotOp | .IntRemOp | .IntAndOp | .IntOrOp
+            | .IntXorOp | .IntNotOp | .IntNegOp | .IntSllOp | .IntSraOp | .IntSrlOp | .WordAddOp | .WordSubOp | .WordAddCOp | .WordSubCOp | .WordMulOp | .WordQuotOp | .WordRemOp
+            | .WordAndOp | .WordOrOp | .WordXorOp | .WordNotOp | .WordSllOp | .WordSrlOp | .PopCnt8Op | .PopCnt16Op | .PopCnt32Op | .PopCnt64Op | .PopCntOp | .Ctz8Op | .Ctz16Op
+            | .Ctz32Op | .Ctz64Op | .CtzOp | .Clz8Op | .Clz16Op | .Clz32Op | .Clz64Op | .ClzOp | .Int8ToIntOp | .Int16ToIntOp | .Int32ToIntOp | .Int64ToIntOp | .IntToInt8Op
+            | .IntToInt16Op | .IntToInt32Op | .IntToInt64Op | .Word8ToWordOp | .Word16ToWordOp | .Word32ToWordOp | .Word64ToWordOp | .WordToWord8Op | .WordToWord16Op
+            | .WordToWord32Op | .WordToWord64Op | .Word8ToInt8Op | .Int8ToWord8Op | .Word16ToInt16Op | .Int16ToWord16Op | .Word32ToInt32Op | .Int32ToWord32Op | .Word64ToInt64Op
+            | .Int64ToWord64Op | .WordToIntOp | .IntToWordOp | .Narrow8IntOp | .Narrow16IntOp | .Narrow32IntOp | .Narrow8WordOp | .Narrow16WordOp | .Narrow32WordOp | .OrdOp | .ChrOp
+            | .FloatToIntOp | .IntToFloatOp | .DoubleToIntOp | .IntToDoubleOp | .FloatToDoubleOp | .DoubleToFloatOp | .FloatAddOp | .FloatSubOp | .FloatMulOp | .FloatFMAdd
+            | .FloatFMSub | .FloatFNMAdd | .FloatFNMSub | .FloatDivOp | .FloatNegOp | .FloatDecode_IntOp | .DoubleAddOp | .DoubleSubOp | .DoubleMulOp | .DoubleFMAdd | .DoubleFMSub
+            | .DoubleFNMAdd | .DoubleFNMSub | .DoubleDivOp | .DoubleNegOp | .DoubleDecode_Int64Op | .Int8EqOp | .Int8NeOp | .Int16EqOp | .Int16NeOp | .Int32EqOp | .Int32NeOp
+            | .Int64EqOp | .Int64NeOp | .IntEqOp | .IntNeOp | .Word8EqOp | .Word8NeOp | .Word16EqOp | .Word16NeOp | .Word32EqOp | .Word32NeOp | .Word64EqOp | .Word64NeOp | .WordEqOp
+            | .WordNeOp | .CharEqOp | .CharNeOp | .FloatEqOp | .FloatNeOp | .DoubleEqOp | .DoubleNeOp | .Int8GtOp | .Int8GeOp | .Int8LeOp | .Int8LtOp | .Int16GtOp | .Int16GeOp
+            | .Int16LeOp | .Int16LtOp | .Int32GtOp | .Int32GeOp | .Int32LeOp | .Int32LtOp | .Int64GtOp | .Int64GeOp | .Int64LeOp | .Int64LtOp | .IntGtOp | .IntGeOp | .IntLeOp
+            | .IntLtOp | .Word8GtOp | .Word8GeOp | .Word8LeOp | .Word8LtOp | .Word16GtOp | .Word16GeOp | .Word16LeOp | .Word16LtOp | .Word32GtOp | .Word32GeOp | .Word32LeOp
+            | .Word32LtOp | .Word64GtOp | .Word64GeOp | .Word64LeOp | .Word64LtOp | .WordGtOp | .WordGeOp | .WordLeOp | .WordLtOp | .CharGtOp | .CharGeOp | .CharLeOp | .CharLtOp
+            | .FloatGtOp | .FloatGeOp | .FloatLeOp | .FloatLtOp | .DoubleGtOp | .DoubleGeOp | .DoubleLeOp | .DoubleLtOp | .AddrAddOp | .SeqOp | .SparkOp => true
+        _ => false
+    }
+}
 
 /// `primOpRules`: what the operation with this tag gives, or 0 if no rule fits.
 priv fn Store.prim_op_rule(mut s: Store, scope: InScopeEnv, tag: u32, args: [Expr]) -> Expr {

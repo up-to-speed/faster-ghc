@@ -1,0 +1,379 @@
+/// The program after a Core pass, as `-ddump-simpl` and its like show it.
+///
+/// A program can have many thousand lines, so each binding is laid out by itself. The text is the same: all bindings begin at the left margin.
+///
+/// Ported from GHC.Core.Lint (`dumpPassResult`), GHC.Core.Ppr (`pprTopBinds`), GHC.Core.Stats, GHC.Utils.Logger (`mkDumpDoc`) and GHC.Driver.Main (`hscTidy`).
+namespace fhc.exact.core
+
+/// What the stages of a compilation have shown so far
+pub struct Dumped {
+    /// For standard output
+    pub printed: str = ""
+    pub files: Vec<DumpFile> = []
+    /// Why GHC has to do it after all: something is in there whose text isn't ported.
+    pub lacks: str = ""
+    /// While a program is shown: the variables of STG as they are bound, by their names. A place where one is used can know less.
+    pub bound: Map<u32, Var> = Map.new()
+    /// The coercion variables of `let`s in Core so far, by their names. Only before the first pass over the program anybody asks for them (`Tc.has_unzonked_co`).
+    pub let_cos: Set<u32> = Set.new()
+    pub notes_cos: bool = false
+    /// The uniques of type variables that GHC never made `TyVar`s of: it still shows them as skolems of the type checker.
+    pub skolems: Vec<u64> = []
+}
+
+/// What options want to see on the way through the compiler. Stages that know nothing of names in scope leave here what to show.
+pub struct Stages {
+    pub wanted: Vec<fhc.exact.flags.Dump> = []
+    pub happened: Vec<Happened> = []
+    pub stg: Vec<StgProgram> = []
+    /// `DmdEnv`: for a demand signature by its place in `Store.demands`, the numbers of free variables with the bytes of the demands on them. Only dumps show them.
+    pub free_demands: Map<u32, Vec<(u64, Str)>> = Map.new()
+    /// The numbers of coercion variables in patterns of unfoldings. GHC sometimes takes them a little earlier than we do.
+    pub file_cos: Set<u64> = Set.new()
+}
+
+/// What happened while the simplifier was running, in this order
+pub enum Happened {
+    /// It got this program from the occurrence analyser.
+    Analysed { binds: Vec<Bind> }
+    /// A rule changed a call. `module_` is 0 if the rule is built in.
+    RuleFired { name: Str, module_: ModId }
+    /// No rule of a function matched. Then there is a file for the rules that fire, even if none ever does.
+    NoRuleFired
+    /// A function's unfolding took the place of a call.
+    Inlined { v: Var }
+}
+
+pub fn Stages.wants(x: Stages, what: fhc.exact.flags.Dump) -> bool { x.wanted.contains(what) }
+
+/// Shows what happened in a pass. `package_of`: see `StartedModule.finish_early`.
+fn Tc.show_happened(mut tc: Tc, package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>) {
+    for x in std.mem.take(mut tc.s.stages.happened) { match x {
+        .Analysed { binds } => tc.show_program(.OccurAnal, "Occurrence analysis", binds, [], package_of)
+        .NoRuleFired => tc.add_dump(.RuleFirings, "", b"")
+        .RuleFired { name, module_ } => {
+            let p = tc.dump_printer(.Always)
+            let from = if module_.id == 0 { p.word("BUILTIN") } else { p.text(tc.s.names.text_of(tc.s.names.modules[module_.id.to_u64()].name)) }
+            let what = p.beside_space(tc.ppr_str(mut p, name), p.parens(from))
+            let d = p.sep([p.word("Rule fired:"), p.nest(4, what)])
+            tc.add_line(.RuleFirings, mut p, d)
+        }
+        // GHC says it only of functions that have a name outside.
+        .Inlined { v } => if tc.s.names.names[tc.s.var_name(v).id.to_u64()].is_external() {
+            let p = tc.dump_printer(.Always)
+            let name = tc.ppr_name(mut p, tc.s.var_name(v))
+            let d = p.sep([p.word("Inlining done:"), p.nest(4, name)])
+            tc.add_line(.Inlinings, mut p, d)
+        }
+    } }
+}
+
+/// `logDumpFile` without a title
+priv fn Tc.add_line(mut tc: Tc, what: fhc.exact.flags.Dump, mut p: fhc.exact.ppr.Ppr, d: fhc.exact.ppr.Doc) {
+    let out: Vec<u8> = []
+    tc.add_text(mut out, mut p, d)
+    tc.add_dump(what, "", out)
+}
+
+/// Gives a signature that was made of another one the same demands on free variables.
+fn Stages.pass_demands(mut x: Stages, from: u32, to: u32) -> u32 {
+    if to != 0 && to != from { if x.free_demands.get_cloned(from) is .Some(known) { x.free_demands.insert(to, known) } }
+    to
+}
+
+/// `dumpPassResult`: the program after a pass. `package_of`: see `StartedModule.finish_early`.
+fn Tc.show_program(mut tc: Tc, what: fhc.exact.flags.Dump, title: str, binds: [Bind], rules: [u32], package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>) {
+    let text = tc.with_packages(package_of, { mut c => c.program_text(what, title, binds, rules) })
+    tc.add_dump(what, title, text)
+}
+
+/// The same for STG (`putDumpFileMaybe`)
+fn Tc.show_stg(mut tc: Tc, g: StgProgram, package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>) {
+    let title = match g.what { .StgFromCore => "Initial STG:", .StgUnarised => "Unarised STG:", .StgTags => "CodeGenAnal STG:", .StgCg => "CodeGenInput STG:", _ => "Final STG:" }
+    let text = tc.with_packages(package_of, { mut c =>
+        let out: Vec<u8> = []
+        if !c.ppr_stg_program(mut out, g) { c.dumped.lacks = UNPORTED }
+        out
+    })
+    tc.add_dump(g.what, title, text)
+}
+
+/// What shows the module's Cmm, if an option asks for that
+fn Tc.cmm_dumper(tc: Tc) -> Option<fhc.exact.cmm.Dumper> {
+    let wanted = [d for d in tc.s.stages.wanted if d.is_cmm()]
+    if wanted.is_empty() { return .None }
+    let how = tc.tell.shown
+    .Some(fhc.exact.cmm.Dumper.new(fhc.exact.cmm.DumpStyle { no_uniques: how.no_uniques, no_ticks: how.no_ticks, bare_names: how.bare_names, columns: tc.tell.columns }, move wanted))
+}
+
+/// Adds the dumps that it has made.
+fn Tc.show_cmm(mut tc: Tc) {
+    if std.mem.replace(mut tc.s.code_facts.dumper, .None) is .Some(d) {
+        if d.is_partial { tc.dumped.lacks = UNPORTED }
+        for x in d.made { tc.add_dump(x.what, x.title, x.text) }
+    }
+}
+
+/// A text with the packages of modules where GHC names them. Only `package_of` knows them, so the text is made again if it has asked for new ones.
+priv fn Tc.with_packages(mut tc: Tc, package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>, make: |mut Tc| -> Vec<u8>) -> Vec<u8> {
+    // `logDumpFile` prints without `pprWithUnitState`.
+    tc.shows_unit_ids = true
+    let before = tc.dumped.lacks.clone()
+    let text = make(mut tc)
+    if tc.learn_packages(package_of) {
+        tc.dumped.lacks = before
+        text = make(mut tc)
+    }
+    text
+}
+
+const UNPORTED: str = "a part of a dump that isn't ported"
+
+priv fn Tc.program_text(mut tc: Tc, what: fhc.exact.flags.Dump, title: str, binds: [Bind], rules: [u32]) -> Vec<u8> {
+    // These names have their module in front, whatever is in scope (`putDumpFileMaybe`).
+    let names: fhc.exact.ppr.NameStyle = if what is .Prep | .OccurAnal { .Always } else { .InScope { gres: tc.rn.gres.len().to_u32() } }
+    let out: Vec<u8> = []
+    tc.dumped.notes_cos = what is .DsPreopt
+    tc.dumped.let_cos.clear()
+    let with_sizes = !tc.tell.shown.no_sizes && !(what is .OccurAnal)
+    if !(what is .OccurAnal) {
+        let p = tc.dump_printer(names)
+        let size = p.sep([p.word("Result size of $title"), p.nest(2, p.beside_space(p.word("="), tc.s.binds_stats(binds).doc(mut p)))])
+        let head = p.vcat([size, p.word("")])
+        tc.add_text(mut out, mut p, head)
+    }
+    for b in binds {
+        if b.rec { out.push_str(if b.pairs.len == 0 { "Rec { }\n" } else { "Rec {\n" }) }
+        for i in 0..b.pairs.len {
+            // `pprTopBind`
+            if i > 0 { out.push('\n') }
+            let pair = tc.s.pairs[(b.pairs.from + i).to_u64()]
+            let q = tc.dump_printer(names)
+            let note = if with_sizes { q.beside_space(q.word("-- RHS size:"), tc.s.expr_stats(tc.s.right_side(pair)).doc(mut q)) } else { fhc.exact.ppr.Doc {} }
+            let d = tc.ppr_core_binding(mut q, pair, note)
+            tc.add_text(mut out, mut q, d)
+        }
+        if b.rec && b.pairs.len > 0 { out.push_str("end Rec }\n") }
+        if b.pairs.len > 0 { out.push('\n') }
+    }
+    if rules.len() > 0 {
+        if !(what is .OccurAnal) { out.push_str("\n------ Local rules for imported ids --------\n") }
+        for r in rules {
+            let q = tc.dump_printer(names)
+            let d = tc.ppr_rule(mut q, tc.s.rule(r))
+            tc.add_text(mut out, mut q, d)
+        }
+    }
+    tc.shown = Details {}
+    out
+}
+
+/// Which option shows the program after a pass (`coreDumpFlag`), and the pass as the title of the dump names it (`ppr` of a `CoreToDo`). None shows it after the simplifier.
+fn CoreToDo.title(p: CoreToDo) -> Option<(fhc.exact.flags.Dump, str)> {
+    .Some(match p {
+        .Simplify { .. } => return .None
+        .FloatOutwards { how } => {
+            let lambdas = match how.lambdas { .Some(n) => "Just $n", .None => "Nothing" }
+            (.FloatOut, "Float out(FOS {Lam = $lambdas, Consts = ${bool_word(how.constants)}, OverSatApps = ${bool_word(how.over_sat)}})")
+        }
+        .FloatInwards => (.FloatIn, "Float inwards")
+        .CallArity => (.CallArity, "Called arity analysis")
+        .Demand { boxity } => (.Stranal, if boxity { "Demand analysis (including Boxity)" } else { "Demand analysis" })
+        .Cpr => (.Cpranal, "Constructed Product Result analysis")
+        .WorkerWrapper => (.WorkerWrapper, "Worker Wrapper binds")
+        .Exitify => (.Exitify, "Exitification transformation")
+        .Cse => (.Cse, "Common sub-expression")
+        .LiberateCase => (.LiberateCase, "Liberate case")
+        .Specialise => (.Spec, "Specialise")
+        .SpecConstr => (.SpecConstr, "SpecConstr")
+        .StaticArgs => (.StaticArgument, "Static argument")
+    })
+}
+
+/// `dumpIdInfoOfProgram`: what the analysis of demands or of results has found out about the functions that the module exports
+fn Tc.show_signatures(mut tc: Tc, what: fhc.exact.flags.Dump, title: str, binds: [Bind]) {
+    let ids: Vec<(Vec<u8>, Var)> = []
+    for b in binds {
+        for i in b.pairs.from..b.pairs.from + b.pairs.len {
+            let v = tc.s.pairs[i.to_u64()].v
+            if tc.s.is_exported_id(v) { ids.push((tc.s.names.text_of(tc.s.occ_fs(tc.s.var_name(v)).id).to_vec(), v)) }
+        }
+    }
+    // `stableNameCmp`
+    ids.sort_by({ a, b => a.0.cmp(b.0) })
+    let p = tc.dump_printer(.Always)
+    let lines: Vec<fhc.exact.ppr.Doc> = []
+    for (_, v) in ids {
+        let name = tc.ppr_name(mut p, tc.s.var_name(v))
+        let info = tc.s.id_info(v)
+        let sig = if what is .StrSignatures {
+            let shown = tc.s.zap_dmd_env_sig(info.dmd_sig)
+            if shown == 0 { fhc.exact.ppr.Doc {} } else { tc.ppr_dmd_sig(mut p, shown) }
+        } else if info.cpr == 0 { fhc.exact.ppr.Doc {} } else { tc.ppr_cpr_of(mut p, info.cpr) }
+        lines.push(p.beside_space(p.beside(name, p.word(":")), sig))
+    }
+    let all = p.vcat(lines)
+    let out: Vec<u8> = []
+    tc.add_text(mut out, mut p, all)
+    tc.add_dump(what, title, out)
+}
+
+/// A document as lines behind others. What isn't ported in it is noted.
+priv fn Tc.add_text(mut tc: Tc, mut out: Vec<u8>, mut p: fhc.exact.ppr.Ppr, d: fhc.exact.ppr.Doc) {
+    if p.is_partial { tc.dumped.lacks = UNPORTED }
+    let text = p.render(d, tc.tell.columns)
+    if text.is_empty() { return }
+    out.push_bytes(text)
+    out.push('\n')
+}
+
+/// `logDumpFile`: a text of whole lines under its title (`mkDumpDoc`), if it has one, for standard output or for the option's file
+fn Tc.add_dump(mut tc: Tc, what: fhc.exact.flags.Dump, title: str, text: [u8]) {
+    let body = std.text.from_utf8_lossy(text)
+    let head = if title == "" { "" } else { "\n==================== $title ====================\n" }
+    if !tc.th.wishes.to_file { return tc.dumped.printed.push(if title == "" { body } else { "$head$body\n\n" }) }
+    let path = "${tc.th.wishes.base}${what.suffix()}"
+    let all = if title == "" { body } else { "$head${tc.th.wishes.time}\n$body\n" }
+    for i in 0..tc.dumped.files.len() { if tc.dumped.files[i].path == path { return tc.dumped.files[i].text.push(all) } }
+    tc.dumped.files.push(DumpFile { path, text: all })
+}
+
+/// What `-ddump-rules` and `-ddump-core-stats` show after tidying
+fn Tc.show_facts_of_program(mut tc: Tc, binds: [Bind], rules: [u32], package_of: |ModId, fhc.exact.ModuleName| -> Option<Str>) {
+    if tc.s.stages.wants(.Rules) && !tc.s.stages.wants(.Simpl) {
+        let text = tc.with_packages(package_of, { mut c => c.rules_text(rules) })
+        tc.add_dump(.Rules, "Tidy Core rules", text)
+    }
+    if tc.s.stages.wants(.CoreStats) {
+        let x = tc.s.binds_stats(binds)
+        let name = std.text.from_utf8_lossy(tc.s.names.text_of(tc.s.names.modules[tc.gbl.module_.id.to_u64()].name))
+        tc.add_dump(.CoreStats, "Core Stats", std.bytes.of_str("Tidy size (terms,types,coercions) $name: ${x.terms} ${x.types} ${x.coercions}\n"))
+    }
+}
+
+/// `pprRulesForUser`. GHC tidies the rules once more, which changes nothing.
+priv fn Tc.rules_text(mut tc: Tc, rules: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let sorted: Vec<(Vec<u8>, u32)> = []
+    for r in rules { sorted.push((tc.s.names.text_of(tc.s.rule(r).name().id).to_vec(), r)) }
+    sorted.sort_by({ a, b => a.0.cmp(b.0) })
+    // `defaultUserStyle`
+    tc.shown = tc.tell.shown
+    let p = tc.tell.printer(0)
+    p.names = .Plain
+    p.depth = i32.MAX
+    let docs: Vec<fhc.exact.ppr.Doc> = []
+    for (_, r) in sorted { docs.push(tc.ppr_rule(mut p, tc.s.rule(r))) }
+    let d = p.vcat(docs)
+    tc.add_text(mut out, mut p, d)
+    tc.shown = Details {}
+    out
+}
+
+/// `ruleName`
+priv fn Rule.name(r: Rule) -> Str { match r { .Rule { name, .. } | .Builtin { name, .. } => name } }
+
+// ---- Sizes ----
+
+/// `CoreStats`: how many terms, types and coercions a part of a program has, and how many `let`s without and with a join point
+@derive(Copy)
+priv struct CoreStats { terms: u64 = 0, types: u64 = 0, coercions: u64 = 0, lets: u64 = 0, joins: u64 = 0 }
+
+/// `ppr` of `CoreStats`
+priv fn CoreStats.doc(x: CoreStats, mut p: fhc.exact.ppr.Ppr) -> fhc.exact.ppr.Doc {
+    p.braces(p.sep([
+        p.word("terms: ${with_commas(x.terms)},"), p.word("types: ${with_commas(x.types)},"), p.word("coercions: ${with_commas(x.coercions)},")
+        p.word("joins: ${with_commas(x.joins)}/${with_commas(x.lets + x.joins)}")
+    ]))
+}
+
+/// `intWithCommas`
+fn with_commas(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${n % 1000}"
+    "${with_commas(n / 1000)},${std.text.repeat("0", 3 - rest.len())}$rest"
+}
+
+/// `coreBindsStats`
+priv fn Store.binds_stats(mut s: Store, binds: [Bind]) -> CoreStats {
+    let x = CoreStats {}
+    for b in binds { for i in b.pairs.from..b.pairs.from + b.pairs.len {
+        let pair = s.pairs[i.to_u64()]
+        s.count_binder(mut x, pair.v)
+        s.count_expr(mut x, s.right_side(pair))
+    } }
+    x
+}
+
+/// `exprStats`
+priv fn Store.expr_stats(mut s: Store, e: Expr) -> CoreStats {
+    let x = CoreStats {}
+    s.count_expr(mut x, e)
+    x
+}
+
+/// `bndrStats`
+priv fn Store.count_binder(mut s: Store, mut x: CoreStats, v: Var) {
+    x.terms += 1
+    x.types += s.type_size(s.var_type(v))
+}
+
+/// The first line of a dump tells the size of the program, so counting comes before everything else. It looks at all in the order in which GHC does: what the desugarer has left for later
+/// (`late.blood`) happens here.
+priv fn Store.count_expr(mut s: Store, mut x: CoreStats, e: Expr) {
+    let at = e
+    while true { match s.expr(at) {
+        .Missing => return
+        .Var { .. } | .Lit { .. } => {
+            x.terms += 1
+            return
+        }
+        .Type { ty } => {
+            x.types += s.type_size(ty)
+            return
+        }
+        .Coercion { co } => {
+            x.coercions += s.coercion_size(co)
+            return
+        }
+        .App { fun, arg } => {
+            s.force_expr(at)
+            s.count_expr(mut x, fun)
+            at = arg
+        }
+        .Lam { v, body } => {
+            s.count_binder(mut x, v)
+            at = body
+        }
+        .Let { bind, body } => {
+            for i in bind.pairs.from..bind.pairs.from + bind.pairs.len {
+                let pair = s.pairs[i.to_u64()]
+                s.count_binder(mut x, pair.v)
+                if s.is_join_id(pair.v) { x.joins += 1 } else if s.is_id(pair.v) { x.lets += 1 }
+                s.count_expr(mut x, s.right_side(pair))
+            }
+            at = body
+        }
+        .Case { scrut, binder, alts, .. } => {
+            s.count_expr(mut x, scrut)
+            s.count_binder(mut x, binder)
+            for i in alts.from..alts.from + alts.len {
+                // `altBndrStats`
+                s.look_at_late_alt(i)
+                let a = s.alts[i.to_u64()]
+                x.terms += 1
+                for j in 0..a.vars.len { x.types += s.type_size(s.var_type(s.var_at(a.vars, j))) }
+                s.count_expr(mut x, a.rhs)
+            }
+            return
+        }
+        .Cast { e: inner, co } => {
+            s.count_expr(mut x, inner)
+            x.coercions += s.coercion_size(co)
+            return
+        }
+        .Tick { e: inner, .. } => at = inner
+    } }
+}
+
+test "large numbers" { assert with_commas(0) == "0" && with_commas(999) == "999" && with_commas(1000) == "1,000" && with_commas(12034567) == "12,034,567" }

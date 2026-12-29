@@ -168,8 +168,8 @@ interface files, the same warnings, and the same words for nearly all errors. Wh
   declarations that don't fit the `hs-boot` file, exceptions in splices, C code that the C compiler refuses. [errors.md](errors.md) says which errors are left to GHC.
 - **Components with an option that only GHC knows**, such as a plugin: `GHC compiles app-1-inplace-app: it is compiled with -fplugin Plugin.` Programs that make the text of
   modules are no reason: fhc runs `hspec-discover` (`-F -pgmF`), `markdown-unlit` (`-pgmL`) and their like itself. Of the dumps, fhc makes those of splices itself
-  (`-ddump-splices`, `-dth-dec-file`), with `-ddump-to-file` in the files where cabal has GHC put them. With another GHC than 9.8.4 a program's files with dumps lie at the
-  same places too, but without `thr` in their names, and with absolute paths in them.
+  (`-ddump-splices`, `-dth-dec-file`) and a few others ([flags.md](flags.md) lists them all). With `-ddump-to-file` they lie in the files where cabal has GHC put them. With
+  another GHC than 9.8.4 a program's files with dumps lie at the same places too, but without `thr` in their names, and with absolute paths in them.
 - **Everything**, if the project uses another GHC than 9.8.4, or if more than half of its modules are in such components, because one GHC for all of them is faster then:
   `GHC compiles this project: …`
 
