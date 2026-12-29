@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""popular.py: builds the packages that the most people download from Hackage, compares each module with what GHC makes of it, and measures how long fhc and cabal with GHC take.
+
+popular.py fetch N              takes Hackage's list of downloads, finds a version for each of the first N packages, and gets what they need
+popular.py run [OPTION..] [NAME..]      as `snapshot.py run`, but for these packages, those first that have the most downloads. --compare and --times are of use here
+popular.py show [STATE|NAME..]  the results, as `snapshot.py show`
+popular.py in NAME COMMAND..    as `snapshot.py in`
+popular.py report [--write]     the numbers and tables. --write puts them into docs/popular.md, and a line about each package into docs/popular.csv
+
+The list is that at https://hackage.haskell.org/packages/top, once and for all: `fetch` asks for it only if list/top.json isn't there.
+
+For a package of the Stackage snapshot (`snapshot.py help`) the version is the snapshot's, and so are those of all that it needs. For one that comes with GHC it is the version there. For all
+others it is the version that cabal's solver chooses for GHC 9.8.4 from what was on Hackage at the time of the snapshot, as `cabal build NAME` does. If it chooses the same one
+when all other packages have the snapshot's versions, those are used, because they are there already. If it finds none, it may choose from what is on Hackage now, or more precisely
+in the index that `fhc update` got last. If that doesn't help either, it may ignore all upper bounds (`allow-newer: all`). So it may in the next call of `fetch`, if the version that it chose
+turned out not to compile: often that is an old one without bounds.
+
+Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE."""
+import csv, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import snapshot, times
+
+LIST, RESULTS, CHOOSING = snapshot.LIST + '/popular.json', snapshot.PLACE + '/popular', snapshot.PLACE + '/choosing'
+TOP = snapshot.LIST + '/top.json'
+PAGE, LINES = snapshot.ROOT + '/docs/popular.md', snapshot.ROOT + '/docs/popular.csv'
+BEGIN, END = '<!-- written by tests/packages/popular.py report --write -->', '<!-- end -->'
+# How a package got its version
+STACKAGE, WITH_GHC, PINNED, FREE, NEW, NONE = 'as in the snapshot', 'as with GHC', 'chosen beside the snapshot', 'chosen alone', 'chosen from the newest', 'none for GHC 9.8.4'
+LOOSE = ('chosen beside the snapshot without upper bounds', 'chosen alone without upper bounds')
+WITHOUT_BOUNDS = 'allow-newer: all\n'
+
+
+class Popular(snapshot.Snapshot):
+    """These packages, as if they were a snapshot. `ranking` has a line about each that was asked for."""
+    def __init__(self, ranking=None, now=''):
+        super().__init__()
+        known = {'packages': ranking, 'now': now} if ranking else snapshot.read_json(LIST, {'packages': []})
+        self.ranking, self.now = known['packages'], known.get('now', '')
+        if not self.ranking: sys.exit('There is no list yet. `popular.py fetch N` makes it.')
+        there = {p['name']: p for p in self.ranking if p['version']}
+        self.packages, self.order = {**self.packages, **there}, list(there)
+
+    def pins(self, name):
+        how = self.packages[name].get('how')
+        return ('' if how in (FREE, NEW, LOOSE[1]) else super().pins(name)) + (WITHOUT_BOUNDS if how in LOOSE else '')
+
+    def seen(self, name): return self.now if self.packages[name].get('how') == NEW else self.time
+    def widest_first(self, order): return order
+
+
+# Which packages, and which versions
+
+def fetch(count):
+    """Chooses a version for each of the first `count` packages that hasn't one yet, and gets all archives that are missing."""
+    if not os.path.exists(TOP):
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '-H', 'Accept: application/json', '-o', TOP + '.part', 'https://hackage.haskell.org/packages/top'], check=True)
+        os.rename(TOP + '.part', TOP)
+    s, top = snapshot.Snapshot(), snapshot.read_json(TOP, [])[:count]
+    known = {p['name']: p for p in snapshot.read_json(LIST, {'packages': []})['packages']}
+    ghc = dict(p.rsplit('-', 1) for p in subprocess.run([snapshot.tool('ghc-pkg'), '--global', 'list', '--simple-output'], capture_output=True, text=True, check=True).stdout.split())
+    new = []
+    for rank, p in enumerate(top, 1):
+        name = p['packageName']
+        if name in known: known[name].update({'rank': rank, 'downloads': p['downloads']}); continue
+        known[name] = {'name': name, 'rank': rank, 'downloads': p['downloads'], 'how': '', 'version': ''}
+        if name in s.packages: known[name].update({'how': STACKAGE, **s.packages[name]})
+        elif name in ghc: known[name].update({'how': WITH_GHC, 'version': ghc[name]})
+        new.append(known[name])
+    shutil.rmtree(CHOOSING, ignore_errors=True)
+    now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(snapshot.Descriptions({}, s.time).newest))
+    # Those without a version get another chance: the index may be a newer one.
+    unknown = [p for p in known.values() if p['how'] in ('', NONE)]
+    # A version that doesn't compile with either is of no use.
+    made = results()
+    broken = [p for p in known.values() if p['how'] in (PINNED, FREE, NEW) and Line(p, r := made.get(p['name'], {})).became == NOBODY and snapshot.obstacle(r['why']) == snapshot.NOT_HASKELL]
+    for p in broken: p['before'] = f'{p["version"]}, {p["how"]}'
+    print(f'{len(top)} packages, {len(new)} of them new; versions are to be found for {len(unknown)}, on Hackage as it was at {s.time} or {now}, and others for {len(broken)}', flush=True)
+    def choose(p):
+        found = chosen(s, p['name'], now, p in broken)
+        # Better one that doesn't compile than none
+        if found['version'] or p not in broken: p.update(found)
+    with ThreadPoolExecutor(4) as pool: list(pool.map(choose, unknown + broken))
+    new += [p for p in unknown + [p for p in broken if p['how'] in LOOSE] if p not in new and p['version']]
+    wanted, texts = {}, {}
+    for until, some in ((s.time, [p for p in new if p['how'] not in (STACKAGE, NEW)]), (now, [p for p in new if p['how'] == NEW])):
+        found = snapshot.Descriptions({p['name']: p['version'] for p in some if p['version']}, until)
+        for p in some:
+            # Some that come with GHC aren't on Hackage.
+            if p['name'] not in found.text: p['version'] = ''; continue
+            texts[p['name']] = found.text[p['name']]
+            p.update({'needed_by': 0, **snapshot.description(found.text[p['name']])})
+            wanted[p['name'], p['version']] = found.archive_hash[p['name']]
+    ranking = sorted(known.values(), key=lambda p: p['rank'])
+    popular = Popular(ranking, now)
+    with ThreadPoolExecutor(4) as pool:
+        for found in pool.map(lambda name: needs(popular, name, texts[name]), texts): wanted.update(found)
+    get({k: v for k, v in wanted.items() if not os.path.exists(snapshot.archive(*k))})
+    shutil.rmtree(CHOOSING, ignore_errors=True)
+    snapshot.write(LIST, json.dumps({'now': now, 'packages': ranking}, indent=1))
+    count_of = {}
+    for p in ranking: count_of[p['how']] = count_of.get(p['how'], 0) + 1
+    print('\n'.join(f'{n:6} {how}' for how, n in count_of.items()))
+
+
+class Folder:
+    """A project in a folder of its own, for a question to the solver. Nothing is built there."""
+    def __init__(self, name):
+        self.path = f'{CHOOSING}/{name}'
+        for d in ('tmp', 'log', 'home/.cache/cabal', 'home/.config'): os.makedirs(f'{self.path}/{d}', exist_ok=True)
+        if not os.path.lexists(self.path + '/home/.cache/cabal/packages'): os.symlink(snapshot.HOME + '/.cache/cabal/packages', self.path + '/home/.cache/cabal/packages')
+
+    def plan(self, target, project):
+        """The plan for a project, or nothing with the solver's words."""
+        snapshot.write(self.path + '/cabal.project', project)
+        shutil.rmtree(self.path + '/dist-newstyle', ignore_errors=True)
+        got = snapshot.run([snapshot.FHC, 'build', target, '--dry-run'], self.path, snapshot.environment(self.path, self.path + '/home'), self.path + '/log/plan', 120)
+        if got.code or got.why: return [], got.why or got.text
+        return snapshot.read_json(self.path + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan'], ''
+
+
+def chosen(s, name, now, loose=False):
+    """The version that the solver chooses, and how. With `loose` it ignores upper bounds from the start."""
+    folder, found, why = Folder(name), {}, ''
+    def ask(how, time_, pins):
+        nonlocal why
+        plan, why = folder.plan(name, f'extra-packages: {name}\nindex-state: {time_}\noptimization: False\npackage *\n    optimization: False\n{pins}')
+        found.update({how: u['pkg-version'] for u in plan if u['pkg-name'] == name})
+
+    if not loose:
+        ask(PINNED, s.time, s.pins(name))
+        ask(FREE, s.time, '')
+        if not found: ask(NEW, now, '')
+    if not found:
+        ask(LOOSE[0], s.time, s.pins(name) + WITHOUT_BOUNDS)
+        ask(LOOSE[1], s.time, WITHOUT_BOUNDS)
+    shutil.rmtree(folder.path, ignore_errors=True)
+    if not found: return {'how': NONE, 'version': '', 'why': snapshot.message(why)}
+    # What stands beside the snapshot is used if that doesn't make a difference: the snapshot's packages are there already.
+    ways = list(found)
+    how = ways[0] if len(set(found.values())) == 1 else ways[-1]
+    return {'how': how, 'version': found[how]}
+
+
+def needs(s, name, text):
+    """The archives that a package needs with tests and benchmarks, with tests, or without: {(name, version): hash}."""
+    folder, found, p = Folder(name), {}, s.packages[name]
+    own = f'{name}-{p["version"]}'
+    os.makedirs(f'{folder.path}/{own}', exist_ok=True)
+    with open(f'{folder.path}/{own}/{name}.cabal', 'w') as f: f.write(text)
+    for tests, benchmarks in ((True, True), (True, False), (False, False)):
+        plan, _ = folder.plan('all', f'packages: {own}\nindex-state: {s.seen(name)}\noptimization: False\ntests: {tests}\nbenchmarks: {benchmarks}\npackage *\n    optimization: False\n{s.pins(name)}')
+        for u in plan:
+            if u['type'] == 'configured' and u['pkg-src'].get('type') == 'repo-tar': found[u['pkg-name'], u['pkg-version']] = u['pkg-src-sha256']
+    shutil.rmtree(folder.path, ignore_errors=True)
+    return found
+
+
+def get(wanted):
+    """Gets archives from Hackage: {(name, version): hash}."""
+    print(f'{len(wanted)} archives to fetch', flush=True)
+    if not wanted: return
+    for n, v in wanted: os.makedirs(os.path.dirname(snapshot.archive(n, v)), exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', suffix='.curl') as f:
+        for n, v in wanted: f.write(f'url = "https://hackage.haskell.org/package/{n}-{v}/{n}-{v}.tar.gz"\noutput = "{snapshot.archive(n, v)}"\n')
+        f.flush()
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '--parallel', '--parallel-max', '8', '--config', f.name], check=True)
+    wrong = [f'{n}-{v}' for (n, v), of in wanted.items() if hashlib.sha256(snapshot.read(snapshot.archive(n, v))).hexdigest() != of]
+    if wrong: sys.exit('These archives are not what the index of Hackage says; delete them and fetch again: ' + ' '.join(wrong))
+
+
+# What came of it
+
+def results(): return {os.path.basename(f)[:-5].removesuffix(snapshot.CAPITAL): snapshot.read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')}
+
+
+BUILT, OWN, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN = 'built with fhc', 'built with fhc by its cabal, because of a `configure` script or a `Setup.hs`', 'part of GHC, compared with GHC itself', 'no version for GHC 9.8.4', \
+    'neither fhc nor cabal with GHC can build it on this Mac', 'only cabal with GHC builds it', 'not tried yet'
+
+
+class Line:
+    """What is known about a package of the list."""
+    def __init__(self, p, r):
+        if r.get('package') != f'{p["name"]}-{p["version"]}': r = {}
+        self.name, self.rank, self.downloads, self.version, self.result, self.how = p['name'], p['rank'], p['downloads'], p['version'], r, p['how']
+        built = r.get('state') == 'built'
+        self.became = OWN if built and 'by cabal' in r else BUILT if built else PART if p['how'] == WITH_GHC else NO_VERSION if p['how'] == NONE else OPEN if not r else ONLY_CABAL if 'ours' in snapshot.states(r) else \
+            NO_VERSION if p['how'] in LOOSE and 'before' not in p else NOBODY
+        self.is_built = built
+        self.compared = r.get('compared', {'modules': 0, 'same': 0, 'others': {}}) if built else {'modules': 0, 'same': 0, 'others': {}}
+        self.differ = [(m, v) for m, v in self.compared['others'].items() if not snapshot.is_refused(v)]
+        self.times = r['times'] if built and times.is_complete(r) else None
+
+    def seconds(self, who, what): return self.times[who][what]['seconds'] if self.times and what in self.times[who] else None
+
+    def cells(self):
+        r, c = self.result, self.compared
+        shown = lambda x: '' if x is None else f'{x:.3f}'
+        return [self.rank, self.name, self.version, self.how, self.downloads, self.became, r.get('modules', '') if self.is_built else '', len(r.get('by_ghc', {})) if self.is_built else '', snapshot.comparable(c), c['same'], c.get('optimized', 0),
+                *(shown(self.seconds(who, what)) for what in ('first', 'edit', 'nothing') for who in ('fhc', 'cabal'))]
+
+
+COLUMNS = ['rank', 'package', 'version', 'how the version was found', 'downloads', 'result', 'modules', 'modules compiled by GHC', 'modules compared', 'modules with the same files', 'modules compared with -O or -O2', *(f'{who}: {what}, s' for what in (
+    'first build', 'after a change in one module', 'nothing to do') for who in ('fhc', 'cabal'))]
+
+
+def at(share, values):
+    values = sorted(values)
+    return values[int(share * (len(values) - 1))] if values else 0
+
+
+def said(seconds): return f'{seconds / 3600:.1f} h' if seconds >= 36000 else f'{seconds / 60:.0f} min' if seconds >= 600 else f'{seconds:.0f} s' if seconds >= 20 else f'{seconds:.1f} s' if seconds >= 1 else f'{seconds:.2f} s'
+
+
+def report(words):
+    known = results()
+    lines = [Line(p, known.get(p['name'], {})) for p in snapshot.read_json(LIST, {'packages': []})['packages']]
+    if words != ['--write']: print(tables(lines)); return
+    snapshot.write(PAGE, snapshot.put(snapshot.read(PAGE).decode(), BEGIN, END, tables(lines)))
+    out = io.StringIO()
+    csv.writer(out, lineterminator='\n').writerows([COLUMNS, *(l.cells() for l in lines)])
+    snapshot.write(LINES, out.getvalue())
+
+
+def opening(lines):
+    """What the tables say about these packages, in a few sentences."""
+    built, timed = [l for l in lines if l.is_built], [l for l in lines if l.times]
+    count = lambda *became: sum(l.became in became for l in lines)
+    same, compared = sum(l.compared['same'] for l in built), sum(snapshot.comparable(l.compared) for l in built)
+    optimized = sum(l.compared.get('optimized', 0) for l in built)
+    ratio = lambda what: at(0.5, [b / a for l in timed if (a := l.seconds('fhc', what)) and (b := l.seconds('cabal', what))])
+    text = [f'**fhc builds {len(built):,} of the {len(lines):,} most popular packages' + (f', half of them more than {ratio("first"):.0f} times as fast as cabal with GHC**, and after a change in one module more '
+            f'than {ratio("edit"):.0f} times as fast.' if timed else '.**') + f' **{same:,} of the {compared:,} modules that were compared have the same files as from GHC, byte for byte**: {optimized:,} of them '
+            f'with `-O` or `-O2`, all others with `-O0`.']
+    others = [(count(PART), 'are parts of GHC'), (count(NO_VERSION), 'have no version for GHC 9.8.4'), (count(NOBODY), 'can\'t be built with cabal and GHC on this Mac either'),
+              (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(OPEN), 'have not been tried yet')]
+    said = [f'{n:,} {what}' for n, what in others if n]
+    if said: text.append(f'Of the other {len(lines) - len(built):,}, {", ".join(said[:-1]) + " and " if len(said) > 1 else ""}{said[-1]}.')
+    return ' '.join(text)
+
+
+def tables(lines):
+    parts = [n for n in (100, 500, 1000, 2000) if n < len(lines)] + [len(lines)]
+    firsts = [[l for l in lines if l.rank <= n] for n in parts]
+    head = lambda title: ['| ' + title + ' | ' + ' | '.join(f'the first {n:,}' for n in parts) + ' |', '|---|' + '---|' * len(parts)]
+    row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
+    total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
+    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
+           *([row('of the first two, built without their upper bounds', total(lambda l: l.is_built and l.how in LOOSE))] if any(l.is_built and l.how in LOOSE for l in lines) else []), '',
+           *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
+           row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),
+           row('compared with `ghc -c`', total(lambda l: snapshot.comparable(l.compared))), row('both files the same, byte for byte', total(lambda l: l.compared['same'])),
+           row('compared with `-O` or `-O2`', total(lambda l: l.compared.get('optimized', 0))), row('of those both files the same', total(lambda l: l.compared.get('optimized_same', 0))),
+           row('the same but for numbers in names that nobody sees', total(lambda l: sum((v['interface'], v['object']) == ('same', 'numbers') for _, v in l.differ))),
+           row('different', total(lambda l: sum((v['interface'], v['object']) != ('same', 'numbers') for _, v in l.differ))), '']
+    timed = [l for l in lines if l.times]
+    kinds = (('first', 'from nothing'), ('edit', 'after a change in one module'), ('nothing', 'nothing to do'))
+    if timed: out += ['### Times', '', f'| {len(timed):,} packages | fhc: half take less than | cabal: half take less than | fhc: 19 of 20 | cabal: 19 of 20 | fhc: all together | cabal: all together | times as fast, half of them more than |',
+            '|---|' + '---|' * 7]
+    for what, title in kinds if timed else ():
+        of = [(l.seconds('fhc', what), l.seconds('cabal', what)) for l in timed if l.seconds('fhc', what) is not None and l.seconds('cabal', what) is not None]
+        ours, theirs = [a for a, _ in of], [b for _, b in of]
+        out.append(f'| {title} | {said(at(0.5, ours))} | {said(at(0.5, theirs))} | {said(at(0.95, ours))} | {said(at(0.95, theirs))} | {said(sum(ours))} | {said(sum(theirs))} | {at(0.5, [b / a for a, b in of]):.0f} |')
+    if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]
+    for low, high in ((1, 1), (2, 3), (4, 10), (11, 30), (31, 100), (101, 10**6)):
+        of = [(l.seconds('fhc', 'first'), l.seconds('cabal', 'first')) for l in timed if low <= l.times['fhc']['first']['modules'] <= high]
+        if not of: continue
+        ratios = [b / a for a, b in of]
+        out.append(f'| {low if low == high else f"{low} to {high}" if high < 10**6 else f"more than {low - 1}"} | {len(of):,} | {said(at(0.5, [a for a, _ in of]))} | {said(at(0.5, [b for _, b in of]))} | {at(0.1, ratios):.0f} | {at(0.5, ratios):.0f} | {at(0.9, ratios):.0f} |')
+    side = [(l.seconds('fhc', 'first'), l.seconds('cabal', 'first'), x['seconds']) for l in timed if (x := l.result['times'].get(times.WITH_SEMAPHORE, {}).get('first'))]
+    if side:
+        halves = [said(at(0.5, [s[i] for s in side])) for i in range(3)]
+        out += ['', f'With `--semaphore`, GHC compiles the modules of a component side by side, too. From nothing, half of {len(side):,} packages then take cabal less than {halves[2]}, instead of {halves[1]} '
+                    f'without it and {halves[0]} with fhc.']
+    out += ['', '### The first 50', '', '| | Package | Downloads | Modules | From nothing: fhc | cabal | After a change: fhc | cabal | Modules with the same files |', '|---|---|---|---|---|---|---|---|---|']
+    show = lambda x: '' if x is None else said(x)
+    for l in lines[:50]:
+        files = f'{l.compared["same"]:,} of {snapshot.comparable(l.compared):,}' if l.compared['modules'] else '' if l.is_built else l.became
+        out.append(f'| {l.rank} | {l.name}{"-" + l.version if l.version else ""} | {l.downloads:,} | {l.result.get("modules", "") if l.is_built else ""} | ' + ' | '.join(show(l.seconds(who, what)) for what in ('first', 'edit') for who in ('fhc', 'cabal')) + f' | {files} |')
+    out.append('')
+    differ = [(l, m, v) for l in lines for m, v in l.differ]
+    out += snapshot.table('Modules that differ', ('Package', 'Module', 'Interface', 'Object file'), [(f'{l.name}-{l.version}', m.split('/', 1)[1], v['interface'], v['object']) for l, m, v in differ])
+    reasons = [(f'{l.name}-{l.version}', snapshot.obstacle(l.result.get('why', '') + (l.result.get('original') or {}).get('why', ''))) for l in lines if l.became in (NOBODY, ONLY_CABAL)]
+    out += snapshot.table('What nobody can build here', ('Reason', 'Packages', 'For example'), [(why, n, example) for why, n, _, example in snapshot.grouped(reasons)])
+    return '\n'.join(out)
+
+
+def main():
+    words = sys.argv[1:]
+    if not words or words[0] in ('-h', '--help', 'help'): print(__doc__); return
+    what = words[0]
+    if what == 'fetch': fetch(int(words[1]))
+    elif what == 'report': report(words[1:])
+    elif what == 'run': snapshot.run_packages(words[1:], Popular(), RESULTS, os.path.abspath(__file__))
+    elif what in ('work', 'show', 'in'):
+        # These are the same for any list with its results.
+        snapshot.Snapshot, snapshot.RESULTS = Popular, RESULTS
+        snapshot.main()
+    else: sys.exit(f'popular.py has no command {what}. `popular.py help` lists them.')
+
+
+if __name__ == '__main__': main()

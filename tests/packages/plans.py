@@ -44,7 +44,7 @@ class Plans:
             with open(f'{self.folder}/{self.id(n)}/{n}.cabal', 'w') as f: f.write(self.texts[n])
         tests, benchmarks = KINDS[kind]
         snapshot.write(self.folder + '/cabal.project', f'packages: {" ".join(map(self.id, names))}\nindex-state: {self.snapshot.time}\noptimization: False\ntests: {tests}\nbenchmarks: {benchmarks}\n'
-                       f'package *\n    optimization: False\n{self.snapshot.pins()}')
+                       f'package *\n    optimization: False\n{self.snapshot.pins('')}')
 
     def command(self, name, words): return snapshot.run(words, self.folder, snapshot.environment(self.folder, self.folder + '/home'), f'{self.folder}/log/{name}')
     def ours(self): return self.command('fhc', [snapshot.FHC, 'build', 'all', '--dry-run'])

@@ -102,6 +102,8 @@ To compare the order with GHC's:
 
 - `tools/oracle/timeline` is GHC with its counter in front of each line that it traces. With `STACK=TEXT` it also notes what GHC is evaluating when it traces TEXT, and
   `stack.py` prints that with the names of GHC's functions: they tell who looks at a declaration that we don't read there.
+- Only `-ddump-if-trace` leaves GHC as it is. With `-ddump-tc-trace` it evaluates more, and takes other numbers. If the object file of the run with the trace isn't the one from plain `ghc -c`,
+  the trace shows another compilation. Delete the old object file first: GHC doesn't compile a module whose files are up to date.
 - `compile-tool --events` prints what we read, with our counter. `--stop N` crashes at the N-th of these events: a development build then shows what asked for it.
 - Our `ghc` writes the same events into the file that `FHC_EVENTS` names, also for modules with splices. With `FHC_EVENTS_PASS=N` the program after the Core pass N stands
   among them; 0 is the desugared one. With `FHC_EVENTS_STOP=N` it crashes at the N-th event, as `--stop` does. GHC's `-ddump-ds` and `-ddump-prep` show the numbers of its names in the same way.

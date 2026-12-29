@@ -98,7 +98,7 @@ fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the desc
 | it asks for -fplugin Effectful.Plugin | 1 | 1 | effectful-plugin-1.1.0.4 |
 | it asks for -fplugin RecordDotPreprocessor | 1 | 1 | record-dot-preprocessor-0.2.17 |
 | it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
-| type checker: a splice that needs /private/tmp/fghc-research.sw3Ezt/stackage/work/witch-1.2.4.0/dist-newstyle/fhc/exact/witch-1.2.4.0-inplace/Witch/Instances.dyn_o, which can't be made | 1 | 1 | witch-1.2.4.0 |
+| type checker: a splice that needs Witch/Instances.dyn_o, which can't be made | 1 | 1 | witch-1.2.4.0 |
 | type checker: a splice that uses the code of a splice can't be linked | 1 | 1 | pcre2-2.2.2 |
 
 ### What fhc left to cabal

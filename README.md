@@ -29,5 +29,5 @@ GHC compiles.
 | its warnings and errors, which are GHC's to the letter | [docs/messages.md](docs/messages.md) |
 | what makes it fast, and how to measure | [docs/speed.md](docs/speed.md) |
 | the tools: cabal, `alex`, `happy`, `hsc2hs`, `ghc-pkg`, `shake`, and GHC's own command line `ghc` | [docs/cabal.md](docs/cabal.md), [alex.md](docs/alex.md), [happy.md](docs/happy.md), [hsc2hs.md](docs/hsc2hs.md), [ghc-pkg.md](docs/ghc-pkg.md), [shake.md](docs/shake.md), [ghc.md](docs/ghc.md) |
-| what it has been tried with: packages, errors, options of GHC, machines | [docs/packages.md](docs/packages.md), [errors.md](docs/errors.md), [flags.md](docs/flags.md), [platforms.md](docs/platforms.md) |
+| what it has been tried with: the most popular packages, a Stackage snapshot, errors, options of GHC, machines | [docs/popular.md](docs/popular.md), [packages.md](docs/packages.md), [errors.md](docs/errors.md), [flags.md](docs/flags.md), [platforms.md](docs/platforms.md) |
 | how to check a change | [docs/testing.md](docs/testing.md) |

@@ -5,7 +5,7 @@ fhc's exact compiler left in dist-newstyle/fhc/exact.
 GHC gets the options that fhc gives it for a single module, and reads the interfaces and objects that fhc wrote for the other modules: so a difference in one module
 doesn't spread to those that import it. For a component with several modules GHC starts only once, and compiles each module in a copy of itself (`forks.hs`). If the project is built with options such as `-ddump-splices -ddump-to-file`, the files with dumps are compared, too. -k keeps
 GHC's files in DIR. Prints one line for each module that differs, and a summary."""
-import difflib, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading
+import difflib, functools, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
 GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
@@ -147,6 +147,10 @@ class Forks:
         self.process.wait()
 
 
+@functools.lru_cache(None)
+def options_in(file): return read(file).decode().split('\n')
+
+
 class Module:
     # What the names of its files end in: interfaces, and in the same order objects
     kinds = [('dyn_hi', 'dyn_o')]
@@ -164,6 +168,15 @@ class Module:
         self.dumps, self.in_dumps = 'same', []
         # The GHC for all modules of the component, if there is one
         self.forks = None
+
+    def given(self):
+        """A hash of what GHC gets for it, without the interfaces of other modules"""
+        what = [GHC.encode(), self.name.encode(), str(self.boot).encode(), self.named.encode(), read(self.words), read(os.path.join(self.dir, self.file))]
+        return hashlib.sha256(b'\0'.join(what)).hexdigest()[:32]
+
+    def hashes(self):
+        """Those of fhc's files"""
+        return [hashlib.sha256(read(f)).hexdigest()[:32] for (iface, _), (object_, _) in self.files('') for f in ((iface,) if self.boot else (iface, object_))]
 
     def files(self, out):
         """Pairs of its files, interface and object: fhc's, and GHC's that are named `out`"""
@@ -191,6 +204,14 @@ class Module:
         if r.returncode and self.below and 'find the following symbol' in r.stderr: r, self.helped = run(self.below), True
         return r
 
+    def is_optimized(self):
+        """Whether GHC optimizes it, because its package or the module itself asks for that"""
+        asked = [w for w in options_in(self.words) if re.fullmatch(r'-O\d?', w)]
+        try: head = read(os.path.join(self.dir, self.file))[:20000].decode(errors='replace')
+        except OSError: head = ''
+        for words in re.findall(r'\{-#\s*OPTIONS(?:_GHC)?\s(.*?)#-\}', head, re.S): asked += [w for w in words.split() if re.fullmatch(r'-O\d?', w)]
+        return bool(asked) and asked[-1] != '-O0'
+
     def compare(self, most=6):
         """How the files differ from GHC's: a pair of words, and lines to print, `most` of each compiler's."""
         os.makedirs(os.path.dirname(self.out), exist_ok=True)
@@ -203,10 +224,11 @@ class Module:
         notes, iface, object_ = [], 'same', 'same'
         for (mine, theirs), _ in self.files(self.out):
             if iface != 'same' or read(mine) == read(theirs): continue
-            iface, notes = 'different', lines_that_differ(theirs, mine, 1000 if self.helped else most)
-            # fhc's interface names the files with the code that a splice ran, GHC's doesn't if they came on its command line.
-            if self.helped and all(re.search(r'  interface hash: |  addDependentFile ".*/dist-newstyle/fhc/', l) for l in notes): iface, notes = 'same', []
-            notes = notes[:2 * most]
+            iface, notes = 'different', lines_that_differ(theirs, mine, 1000)
+            # fhc's interface names the files with the code that a splice ran. GHC's doesn't if they came on its command line, or if they belong to a package that GHC
+            # itself is linked with, such as filepath: then it runs its own copy.
+            if all(re.search(r'  interface hash: |^      fhc  addDependentFile ".*/dist-newstyle/fhc/', l) for l in notes): iface, notes = 'same', []
+            notes = [l for who in ('      GHC', '      fhc') for l in [l for l in notes if l.startswith(who)][:most]]
         if self.boot: return iface, 'same', notes
         if dumps:
             path = os.path.splitext(os.path.normpath(self.named))[0]
@@ -225,19 +247,23 @@ def how_alike(pairs):
     return 'same' if all(a == b for a, b in pairs) else 'numbers' if all(a == b or shape(a) == shape(b) for a, b in pairs) else 'different'
 
 
-def compare_all(modules, jobs, every=None):
-    """What `Module.compare` finds about each of these modules, `jobs` at a time, with a second look. `every` has all modules of the project, if these are only some of them."""
-    found = {}
+def compare_all(modules, jobs, every=None, known=None):
+    """What `Module.compare` finds about each of these modules, `jobs` at a time, with a second look. `every` has all modules of the project, if these are only some of them.
+    `known` has the hashes of files that turned out to be as GHC makes them, by `Module.given`. A module for which fhc has written the same ones again needs no GHC. Those of others are added."""
+    given = {i: m.given() for i, m in enumerate(modules)} if known is not None else {}
+    found = {i: ('same', 'same', []) for i, g in given.items() if g in known and known[g] == modules[i].hashes()}
     with ThreadPoolExecutor(jobs) as pool:
-        for words in dict.fromkeys(m.words for m in modules):
-            mine = [(i, m) for i, m in enumerate(modules) if m.words == words]
+        for words in dict.fromkeys(m.words for i, m in enumerate(modules) if i not in found):
+            mine = [(i, m) for i, m in enumerate(modules) if m.words == words and i not in found]
             forks = Forks(words, mine[0][1].dir) if Forks.program else None
             for _, m in mine: m.forks = forks
             try: found.update(zip((i for i, _ in mine), pool.map(Module.compare, (m for _, m in mine))))
             finally:
                 if forks: forks.end()
                 for _, m in mine: m.forks = None
-    return second_look(modules, [found[i] for i in range(len(modules))], every or modules)
+    result = second_look(modules, [found[i] for i in range(len(modules))], every or modules)
+    if known is not None: known.update({given[i]: m.hashes() for i, m in enumerate(modules) if (*result[i][:2], m.dumps) == ('same', 'same', 'same')})
+    return result
 
 
 def second_look(modules, found, every):
