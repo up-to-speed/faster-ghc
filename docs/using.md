@@ -150,8 +150,9 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 ### Builds work in the sandboxes of coding agents
 
 **Codex and Claude Code can have commands run in a sandbox that lets them write only in the project and in a temporary folder.** There fhc keeps in `dist-newstyle/fhc/cache` what
-`~/.cache/fhc` lacks, and reaches the program for splices through named pipes in `dist-newstyle/fhc`, because such a sandbox often allows no sockets. Two things need a build outside
-of it, as they do with cabal: packages that aren't built yet, and a first `~/.config/cabal/config`. With another GHC than 9.8.4, each build there starts GHC anew.
+`~/.cache/fhc` lacks, and reaches the program for splices through named pipes in `dist-newstyle/fhc`, because such a sandbox often allows no sockets. An edit is built as fast there as
+outside. Two things need a build outside of it, as they do with cabal: packages that aren't built yet, and a first `~/.config/cabal/config`. With another GHC than 9.8.4, each build
+there starts GHC anew.
 
 `-v2` shows the commands that fhc runs and how long each step takes.
 

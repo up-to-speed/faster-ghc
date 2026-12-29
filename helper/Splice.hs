@@ -208,12 +208,14 @@ main = do
   setNumCapabilities (max 1 (min 8 cores))
   diary <- dup stdError >>= fdToHandle
   hSetBuffering diary LineBuffering
-  heard <- capture
+  -- Temporary files are beside the socket. This process outlives the shell that started it, and a shell of nix takes its own folder for them with it.
+  let folder = takeDirectory socket
+  heard <- capture folder
 #if defined(darwin_HOST_OS)
   _ <- c_keepNear
 #endif
   initObjLinker RetainCAFs
-  shared <- newShared libdir heard
+  shared <- newShared libdir folder heard
   -- What the last server needed, before anything asks for it.
   let notes' = socket ++ ".libraries"
   before <- B.readFile notes' `catch` \e -> const (pure B.empty) (e :: IOException)
@@ -421,13 +423,15 @@ data Shared = Shared
     -- ^ Bytes that stay in memory for nothing: object code that was replaced, or what a splice used that never stopped.
   , written :: IORef Int
     -- ^ How many object files the exact compiler's splices have had.
+  , filesIn :: FilePath
+    -- ^ The folder where each of them lies until it is loaded.
   }
 
 -- | Something that there is only once in the process: what it is now, and how many splices rely on that; -1 while it changes.
 type Turn a = TVar (a, Int)
 
-newShared :: FilePath -> Captured -> IO Shared
-newShared libdir heard = do
+newShared :: FilePath -> FilePath -> Captured -> IO Shared
+newShared libdir folder heard = do
   linked <- newMVar (Linked Map.empty 0 Nothing)
   symbols <- newIORef Set.empty
   opened <- newIORef Map.empty
@@ -438,7 +442,7 @@ newShared libdir heard = do
   vars <- getEnvironment
   at <- newTVarIO (dir, 0)
   with <- newTVarIO (vars, 0)
-  Shared linked symbols opened free' blank env at with heard <$> newTVarIO Map.empty <*> newIORef Map.empty <*> newIORef 0 <*> newIORef 0
+  Shared linked symbols opened free' blank env at with heard <$> newTVarIO Map.empty <*> newIORef Map.empty <*> newIORef 0 <*> newIORef 0 <*> pure folder
 
 -- | Make something what a splice needs, and keep it so until `leave`. Splices that need the same rely on it at the same time; others wait.
 enter :: Eq a => Turn a -> (a -> IO ()) -> a -> IO ()
@@ -479,9 +483,8 @@ ownDirectory _ = pure False
 -- the bytes from the last `drain` on.
 type Captured = MVar (Fd, Fd)
 
-capture :: IO Captured
-capture = do
-  dir <- getTemporaryDirectory
+capture :: FilePath -> IO Captured
+capture dir = do
   let nameless = do
         (file, h) <- openBinaryTempFile dir "splice.out"
         hClose h
@@ -979,10 +982,9 @@ runOne c x o = do
   writeIORef (answers c) Map.empty
   writeIORef (lastMade c) (const "")
   table <- tableOf c
-  dir <- getTemporaryDirectory
   me <- getProcessID
   n <- atomicModifyIORef' (written (common c)) (\n -> (n + 1, n))
-  let file = dir ++ "/fhc-splice-" ++ show me ++ "-" ++ show n ++ ".o"
+  let file = filesIn (common c) ++ "/splice-" ++ show me ++ "-" ++ show n ++ ".o"
       -- Purged, its code stays, but its symbols make room for those of the next splice.
       value :: IO (Maybe a)
       value = (B.writeFile file (code x) >> loadCode c table file [] (symbolValue c table (symbol x) <* purgeObj file)) `finally` ignoringIO (removeFile file)

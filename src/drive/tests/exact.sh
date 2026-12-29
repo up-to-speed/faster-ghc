@@ -467,10 +467,11 @@ $(do x <- newName "x"
 three :: $(conT ''Int)
 three = same $([| 1 + 2 |])
 END
-sed 's/-ddump-splices/-ddump-splices -ddump-to-file -dth-dec-file/; s/Shown/Filed/; s/three/four/' src/Shown.hs >src/Filed.hs
+# The second imports the first: modules that are compiled at the same moment can get each other's lines.
+sed 's/-ddump-splices/-ddump-splices -ddump-to-file -dth-dec-file/; s/Shown/Filed/; s/three/four/; s/^import .*/&; import Shown ()/' src/Shown.hs >src/Filed.hs
 dumps() { cat "$tmp/dumps"/dist-newstyle/build/*/ghc-*/dumps-1/build/src/Filed."$1" | sed 's/x_[0-9A-Za-z]*/x_N/g'; }
 "$fhc" build all >"$tmp/out" 2>&1; code=$?
-shown() { sed -n '/^src\/Shown/,$p' "$tmp/out" | grep -v '^the splice' | sed 's/x_[0-9A-Za-z]*/x_N/g'; }
+shown() { sed -n '/^src\/Shown/,$p' "$tmp/out" | grep -v '^the splice\|\] Compiling ' | sed 's/x_[0-9A-Za-z]*/x_N/g'; }
 check "a dump shows what splices have become" $code '^    \[\| 1 \+ 2 \|\] ======> \(1 \+ 2\)$' shown
 check "after what the splice itself prints" 0 "^the splice says this$" bash -c "grep -B1 '^src/Shown.hs:(5,2)' '$tmp/out' | head -1"
 check "fhc makes it" 0 "!GHC compiles|by GHC" cat "$tmp/out"
@@ -564,5 +565,17 @@ check "a module is compiled again if the server at the pipe stops" 0 "!GHC compi
 check "by another server" 0 "^2$" in_box run -v0 boxed
 in_box clean >/dev/null
 chmod 700 cache
+# The server outlives the shell that started it. A shell of nix takes its folder for temporary files with it.
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Boxed where\nboxed :: Int\nboxed = $([| 1 + 1 |])\n' >Boxed.hs
+mkdir "$tmp/shell"; TMPDIR=$tmp/shell "$fhc" build all -v0; rm -r "$tmp/shell"; change 's/1 + 1/40 + 2/' Boxed.hs
+check "a server outlives the folder for temporary files that it began with" 0 "!GHC compiles|by GHC|rror" "$fhc" build all
+socket=$(cat dist-newstyle/fhc/splicer); "$fhc" clean; change 's/40 + 2/50 + 2/' Boxed.hs
+python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(9)
+for _ in range(99): s.accept()[0].close()' "$socket" & other=$!
+for _ in {1..50}; do [ -S "$socket" ] && break; sleep 0.1; done
+check "another server is started if one only hangs up" 0 "!GHC compiles|by GHC|rror" "$fhc" build all
+[ "${other:-0}" -gt 1 ] && kill "$other" 2>/dev/null
+"$fhc" clean
 
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
