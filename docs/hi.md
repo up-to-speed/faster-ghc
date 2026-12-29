@@ -70,7 +70,7 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 
 **The first look at any name that comes with a declaration** (a constructor, a method, a selector) makes `dcRep` for all constructors of the type.
 
-**Passes stop looking where GHC's do,** and look where GHC's look. Twelve places where that matters:
+**Passes stop looking where GHC's do,** and look where GHC's look. Thirteen places where that matters:
 
 - `lookupId` opens a function's file at once, but reads its declaration only when something uses it: `tc.lookup_id_later(name)` gives the name back, and
   `s.looked_up_id(x)` the variable.
@@ -94,6 +94,8 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
   and then set the flag `READ`.
 - The arity analysis asks for the arity of a variable from a recursive `let` only where that variable is used (`AritySig.OfId`). The answer needs to know whether the variable's type is
   empty, and for a dictionary that reads all superclasses of its class.
+- The pattern checker compares expressions (`pmc/core_map.blood`), and all dictionaries of one type count as the same there. To see that a variable is one, GHC looks at all superclasses
+  of its class. It asks only for variables that the comparison comes to, and never for those in what a `case` looks at.
 
 In the code, an unread type is the node `Later`, and `hi/later.blood` reads it. GHC's `Starting fork { .. }` in `-ddump-if-trace` corresponds to `begin_fork`.
 To compare the order with GHC's:
