@@ -653,4 +653,12 @@ check "another server is started if one only hangs up" 0 "!GHC compiles|by GHC|r
 [ "${other:-0}" -gt 1 ] && kill "$other" 2>/dev/null
 "$fhc" clean
 
+# Packages about things that once differed only in a build: there the driver compiles many modules in one process, and its messages have the words of `ghc --make`.
+for package in waiting splices documented; do
+    cp -R "$here/whole/$package" "$tmp/$package"; cd "$tmp/$package" || exit 1
+    "$fhc" build all >"$tmp/out" 2>&1
+    check "all files of the package '$package' are GHC's" 0 "^[0-9]+ modules: interface same [0-9]+, object same [0-9]+$" python3 -I "$root/tests/packages/each.py" .
+    "$fhc" clean
+done
+
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

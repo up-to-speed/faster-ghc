@@ -70,7 +70,7 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 
 **The first look at any name that comes with a declaration** (a constructor, a method, a selector) makes `dcRep` for all constructors of the type.
 
-**Passes stop looking where GHC's do,** and look where GHC's look. Eleven places where that matters:
+**Passes stop looking where GHC's do,** and look where GHC's look. Twelve places where that matters:
 
 - `lookupId` opens a function's file at once, but reads its declaration only when something uses it: `tc.lookup_id_later(name)` gives the name back, and
   `s.looked_up_id(x)` the variable.
@@ -90,15 +90,19 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 - `mkTyConAppCo` looks at a type constructor's details only: of a promoted constructor that doesn't read the argument types (`s.tycon_details`, not `s.tycon`).
 - A scope is lazy: `instantiateSigma`, `tcInstType` and `tcInstTypeBndrs` look at a body's free variables only when a substitution meets a binder, and then the new variables have
   their numbers already.
-- `tcEqType` goes through both types even if they are one node, and expands the synonyms in them. So `s.tc_eq_type` does that once per node, and then sets the flag `READ`.
+- `tcEqType` and Core's `eqType` go through both types even if they are one node, and expand the synonyms in them. So `s.tc_eq_type` and `s.eq_type` do that once per node,
+  and then set the flag `READ`.
+- The arity analysis asks for the arity of a variable from a recursive `let` only where that variable is used (`AritySig.OfId`). The answer needs to know whether the variable's type is
+  empty, and for a dictionary that reads all superclasses of its class.
 
 In the code, an unread type is the node `Later`, and `hi/later.blood` reads it. GHC's `Starting fork { .. }` in `-ddump-if-trace` corresponds to `begin_fork`.
 To compare the order with GHC's:
 
-- `tools/oracle/timeline` is GHC with its counter in front of each line that it traces.
+- `tools/oracle/timeline` is GHC with its counter in front of each line that it traces. With `STACK=TEXT` it also notes what GHC is evaluating when it traces TEXT, and
+  `stack.py` prints that with the names of GHC's functions: they tell who looks at a declaration that we don't read there.
 - `compile-tool --events` prints what we read, with our counter. `--stop N` crashes at the N-th of these events: a development build then shows what asked for it.
 - Our `ghc` writes the same events into the file that `FHC_EVENTS` names, also for modules with splices. With `FHC_EVENTS_PASS=N` the program after the Core pass N stands
-  among them; 0 is the desugared one. GHC's `-ddump-ds` and `-ddump-prep` show the numbers of its names in the same way.
+  among them; 0 is the desugared one. With `FHC_EVENTS_STOP=N` it crashes at the N-th event, as `--stop` does. GHC's `-ddump-ds` and `-ddump-prep` show the numbers of its names in the same way.
 - `tc.s.trace_tc("newTcEvBinds")` in our type checker stands where GHC has `traceTc "newTcEvBinds"`, and adds a line to the events. The first of these at which
   the counters differ is close to the place where one side takes a number too many.
 

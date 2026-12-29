@@ -1,4 +1,4 @@
-{-# LANGUAGE CPP #-}
+{-# LANGUAGE CPP, MagicHash, UnliftedFFITypes #-}
 -- | GHC with its counter of unique numbers in view: compiles one module as `ghc -c` does, and prints the counter before each message of
 -- GHC's traces.
 --
@@ -7,18 +7,26 @@
 -- Each line of OUT is one message: the counter, then the message's first line. Which messages there are the options say: `-ddump-if-trace`,
 -- `-ddump-rn-trace`, `-ddump-tc-trace`, `-ddump-cs-trace`. With `LINES=n` in the environment, n lines of each message.
 --
+-- With `STACK=TEXT` the first message that contains TEXT is followed by what GHC is evaluating then: that tells which function asks for something in an interface file.
+-- `stack.py OUT` prints it with the names of the functions.
+--
 -- `session` follows `main'` of GHC's own ghc/Main.hs step by step, as in ../stages.
 module Main (main) where
 
 import Control.Monad
 import Control.Monad.IO.Class
-import Data.List (intercalate)
+import Data.IORef
+import Data.List (intercalate, isInfixOf)
 import Data.Word
+import Foreign.C (CInt (..), CString, withCString)
 import Foreign.Ptr
 import Foreign.Storable
+import GHC.Conc (ThreadId (..), myThreadId)
+import GHC.Exts (ThreadId#)
 import System.Environment
 import System.Exit
 import System.IO
+import System.IO.Unsafe (unsafePerformIO)
 
 import GHC
 import GHC.Driver.Config.Diagnostic
@@ -38,18 +46,27 @@ import GHC.Utils.Logger
 import GHC.Utils.Outputable
 
 foreign import ccall "&ghc_unique_counter64" uniqueCounter :: Ptr Word64
+foreign import ccall safe "print_stack" printStack :: ThreadId# -> CString -> CInt -> IO ()
 
 main :: IO ()
 main = do
   configureHandleEncoding
   out : args <- getArgs
   n <- maybe 1 read <$> lookupEnv "LINES"
+  stackAt <- newIORef =<< lookupEnv "STACK"
   h <- openFile out WriteMode
   hSetEncoding h utf8
   let say what message = do
         c <- peek uniqueCounter
         let ls = [l' | l <- lines message, let l' = dropWhile (== ' ') l, not (null l')]
         hPutStrLn h (show (c `mod` 2 ^ (56 :: Int)) ++ "\t" ++ what ++ "\t" ++ intercalate " | " (map (take 300) (take n ls)))
+        wanted <- readIORef stackAt
+        when (maybe False (`isInfixOf` message) wanted) $ do
+          writeIORef stackAt Nothing
+          hFlush h
+          ThreadId me <- myThreadId
+          withCString out $ \file -> printStack me file 400
+          hSeek h SeekFromEnd 0
   defaultErrorHandler defaultFatalMessager defaultFlushOut (runGhc (Just LIBDIR) (session say args))
   say "end" ""
   hClose h
@@ -72,9 +89,12 @@ session say args = do
     liftIO $ initUniqSupply (initialUnique dflags6) (uniqueIncrement dflags6)
     initializeSessionPlugins
     let toText ctx d = renderWithContext ctx d
-        hook env = env { hsc_logger = pushLogHook logHook (pushDumpHook dumpHook (hsc_logger env)) }
+        hook env = env { hsc_logger = pushLogHook logHook (pushDumpHook dumpHook (pushTraceHook traceHook (hsc_logger env))) }
         logHook old flags cls loc doc = say "log" (toText (log_default_user_context flags) doc) >> when (isError cls) (old flags cls loc doc)
         dumpHook _ flags _ _ title _ doc = say "dump" (toText (log_default_user_context flags) (text title $$ doc))
+        -- What the simplifier tells with `-dverbose-core2core`: the names of the bindings that it comes to.
+        traceHook :: TraceAction a -> TraceAction a
+        traceHook _ flags title doc x = unsafePerformIO (x <$ say "trace" (toText (log_default_user_context flags) (text title <+> doc)))
     modifySession hook
     failing $ getSession >>= \e -> liftIO (oneShot e NoStop srcs)
   where

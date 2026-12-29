@@ -1,0 +1,221 @@
+/// Which names GHC's byte code for a program mentions, in the order in which GHC's loader goes through them.
+///
+/// GHC runs splices as byte code. The order decides in which order it loads the modules that a splice needs, and the interface file shows that. fhc makes machine code of splices, so this walks
+/// through the program as GHC's generator does, and notes nothing but names.
+///
+/// Ported from GHC.StgToByteCode, GHC.ByteCode.Asm (`bcoFreeNames`), GHC.Linker.Loader (`loadDecls`) and GHC.Types.Unique.DFM (`plusUDFM`).
+namespace fhc.exact.stg
+
+/// A place in `Names.names`. A constructor that `tagToEnum#` returns is the `nth` one, from 1, of the type with this name.
+@derive(Copy, Eq, Hash)
+priv struct Mention { name: u32, nth: u32 = 0 }
+
+/// `UniqDSet`: each name once, in the order in which they came
+priv struct Mentions {
+    all: Vec<Mention>
+    seen: Set<Mention>
+    /// How often one has been added, also those that were there
+    count: u64
+}
+
+priv fn Mentions.new() -> Mentions { Mentions { all: [], seen: Set.new(), count: 0 } }
+
+priv fn Mentions.add(mut s: Mentions, m: Mention) {
+    if s.seen.insert(m) { s.all.push(m) }
+    s.count += 1
+}
+
+/// `unionUniqDSets`: adds the names of the set that has had fewer to those of the other.
+priv fn joined(move a: Mentions, move b: Mentions) -> Mentions {
+    let (more, fewer) = if a.count > b.count { (move a, move b) } else { (move b, move a) }
+    for m in fewer.all { more.add(m) }
+    move more
+}
+
+/// The names in one piece of byte code (`UnlinkedBCO`)
+priv struct Piece {
+    /// The variables that it pushes (`PUSH_G`)
+    pushed: Mentions
+    /// The constructors that it builds values with (`PACK`)
+    built: Mentions
+    /// The pieces that it refers to: places in `Walk.pieces`, all of them behind its own
+    inner: Vec<u32>
+}
+
+/// An expression whose code belongs to a piece
+@derive(Copy)
+priv struct Part { e: u32, piece: u32 }
+
+priv struct Walk {
+    pieces: Vec<Piece>
+    /// What is still to do, the last one first. The parts of a piece come one after another, whatever else is between them.
+    todo: Vec<Part>
+}
+
+/// What `free_names` is in `loadDecls`, but for names of the program's own top-level bindings: places in `Names.names`
+pub fn Module.names_in_byte_code(m: Module, names: fhc.exact.Names) -> Vec<u32> {
+    let out = Mentions.new()
+    // `stgToByteCode` turns the bindings around, and `foldr` begins with the last one.
+    for top in m.tops {
+        match top {
+            .String { .. } => {}
+            .Bind { bind } => {
+                let items = m.binds[bind.to_u64()].items
+                for i in 0..items.len {
+                    let item = m.rhss[(items.from + items.len - 1 - i).to_u64()]
+                    let w = Walk { pieces: [], todo: [] }
+                    let _ = w.closure(m, names, item.rhs)
+                    while w.todo.try_pop() is .Some(part) { w.part(m, names, part) }
+                    out = joined(w.names(), move out)
+                }
+            }
+        }
+    }
+    [ x.name for x in out.all ]
+}
+
+/// `bco_refs`: the names that the first piece mentions, then those of its constructors, then those of its inner pieces, as far as they are new. But a set with more names goes first.
+priv fn Walk.names(mut w: Walk) -> Mentions {
+    let done: Vec<Mentions> = [ Mentions.new() for _ in w.pieces ]
+    let i = w.pieces.len()
+    while i > 0 {
+        i -= 1
+        let pushed = std.mem.replace(mut w.pieces[i].pushed, Mentions.new())
+        let built = std.mem.replace(mut w.pieces[i].built, Mentions.new())
+        let all = joined(move pushed, move built)
+        for k in w.pieces[i].inner { all = joined(move all, std.mem.replace(mut done[k.to_u64()], Mentions.new())) }
+        done[i] = move all
+    }
+    std.mem.replace(mut done[0], Mentions.new())
+}
+
+/// A new piece. The one that refers to it has to say so.
+priv fn Walk.piece(mut w: Walk) -> u32 {
+    w.pieces.push(Piece { pushed: Mentions.new(), built: Mentions.new(), inner: [] })
+    (w.pieces.len() - 1).to_u32()
+}
+
+/// `schemeR`: the piece for a right-hand side
+priv fn Walk.closure(mut w: Walk, m: Module, names: fhc.exact.Names, rhs: Rhs) -> u32 {
+    let piece = w.piece()
+    match rhs {
+        .Con { con, args } => w.construct(m, names, con, args, piece)
+        .Closure { body, .. } => w.todo.push(Part { e: body, piece })
+    }
+    piece
+}
+
+/// `schemeE`
+priv fn Walk.part(mut w: Walk, m: Module, names: fhc.exact.Names, part: Part) {
+    let piece = part.piece
+    let e = part.e
+    loop {
+        match m.exprs[e.to_u64()] {
+            .Missing | .Lit { .. } => return
+            .App { fun, args } => {
+                w.push_all(m, names, args, piece)
+                w.push_atom(m, names, .Var(fun), piece)
+                return
+            }
+            .ConApp { con, args, .. } => {
+                w.construct(m, names, con, args, piece)
+                return
+            }
+            .OpApp { op, args, tycon, .. } => {
+                w.push_all(m, names, args, piece)
+                match op {
+                    .Prim { op } => if fhc.exact.builtin.PRIM_OPS[op.to_u64()].op == .TagToEnumOp && args.len == 1 && m.args[args.from.to_u64()] is .Var { .. } {
+                        // `implement_tagToId`: a comparison with each tag
+                        let of = m.tycons[tycon.to_u64()]
+                        for i in 0..of.size { w.pieces[piece.to_u64()].pushed.add(Mention { name: of.name, nth: i + 1 }) }
+                    }
+                    _ => {}
+                }
+                return
+            }
+            .Let { bind, body } | .LetNoEscape { bind, body } => {
+                let b = m.binds[bind.to_u64()]
+                for i in b.items.from..b.items.from + b.items.len {
+                    let rhs = m.rhss[i.to_u64()].rhs
+                    match rhs {
+                        .Con { con, args } => if !b.rec {
+                            w.construct(m, names, con, args, piece)
+                            continue
+                        }
+                        _ => {}
+                    }
+                    let inner = w.closure(m, names, rhs)
+                    w.pieces[piece.to_u64()].inner.push(inner)
+                }
+                e = body
+            }
+            .Case { scrut, alts, .. } => {
+                if alts.len > 0 { w.alternatives(m, alts, piece) }
+                e = scrut
+            }
+        }
+    }
+}
+
+/// `doCase` without the scrutinee: the alternatives are a piece, in the order of their tags or values, and the default one is the last (`mkMultiBranch`).
+priv fn Walk.alternatives(mut w: Walk, m: Module, alts: fhc.exact.List, piece: u32) {
+    let inner = w.piece()
+    w.pieces[piece.to_u64()].inner.push(inner)
+    let first = m.alts[alts.from.to_u64()]
+    let rest = alts.from
+    if first.con is .Default {
+        w.todo.push(Part { e: first.body, piece: inner })
+        rest += 1
+    }
+    let i = alts.from + alts.len
+    while i > rest {
+        i -= 1
+        w.todo.push(Part { e: m.alts[i.to_u64()].body, piece: inner })
+    }
+}
+
+/// `mkConAppCode`, `returnUnboxedTuple`
+priv fn Walk.construct(mut w: Walk, m: Module, names: fhc.exact.Names, con: u32, args: fhc.exact.List, piece: u32) {
+    w.push_all(m, names, args, piece)
+    let c = m.cons[con.to_u64()]
+    if c.kind is .Ordinary { w.pieces[piece.to_u64()].built.add(Mention { name: c.name }) }
+}
+
+/// Arguments go onto the stack from the last to the first. Among those of a constructor, and those of a tuple that don't fit into registers, GHC puts some others first, but not among those with names.
+priv fn Walk.push_all(mut w: Walk, m: Module, names: fhc.exact.Names, args: fhc.exact.List, piece: u32) {
+    for i in 0..args.len { w.push_atom(m, names, m.args[(args.from + args.len - 1 - i).to_u64()], piece) }
+}
+
+/// `pushAtom`
+priv fn Walk.push_atom(mut w: Walk, m: Module, names: fhc.exact.Names, a: Arg, piece: u32) {
+    let v = match a { .Var { id } => m.vars[id.to_u64()], .Lit { .. } => return }
+    let name = names.names[v.name.to_u64()]
+    // What takes no place isn't pushed, and a string has an instruction of its own.
+    if !name.is_external() || !(v.rep is .Boxed | .Lifted | .Unlifted) { return }
+    match m.lf_infos[v.lf.to_u64()] {
+        .Con { con } => {
+            // The constructor itself, and not something else that is known to be made with it
+            let c = m.cons[con.to_u64()].name
+            let own = names.names[c.to_u64()]
+            if own.module_ == name.module_ && own.occ == name.occ {
+                w.pieces[piece.to_u64()].built.add(Mention { name: c })
+                return
+            }
+        }
+        _ => {}
+    }
+    w.pieces[piece.to_u64()].pushed.add(Mention { name: v.name })
+}
+
+test "the set to which more has been added goes first" {
+    let none: [u32; 0] = []
+    let all = Mentions.new()
+    let told: Vec<str> = []
+    for names in [[1u32, 2][..], [3u32, 2, 4][..], [5u32, 5, 6][..], none[..], [7u32, 8, 8, 9, 9, 9, 9, 9, 9][..]] {
+        let s = Mentions.new()
+        for name in names { s.add(Mention { name }) }
+        all = joined(move all, move s)
+        told.push("${all.count}:${[ x.name for x in all.all ]}")
+    }
+    assert told == ["2:[1, 2]", "5:[3, 2, 4, 1]", "7:[3, 2, 4, 1, 5, 6]", "7:[3, 2, 4, 1, 5, 6]", "15:[7, 8, 9, 3, 2, 4, 1, 5, 6]"]
+}

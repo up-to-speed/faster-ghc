@@ -122,6 +122,8 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **Every expression, pattern and type splice leaves a round for finalizers** at the end of the module, also when it has none (`Tc.add_finalizers`). The round takes two numbers.
 - **The code that a splice needs decides about recompilation.** GHC writes into the interface which object files and libraries it loaded for a splice, with
   their hashes. `src/exact/th/needed.blood` finds the same ones, from the external names in the splice's code.
+- **The modules that a splice needs are opened in GHC's order.** GHC opens their interface files when it links the byte code, in the order in which the byte code names them, and that
+  order decides the one of the names in a reference table. `Module.names_in_byte_code` (`src/exact/stg/byte_code.blood`) goes through the program as GHC's byte code generator does.
 - **Typed splices run after type checking**, when their types are known (`src/exact/th/typed.blood`), then the finalizers of all splices, then the module's
   exports are checked. Annotations are expressions that run in the same way (`src/exact/th/annotation.blood`), except for strings, which need no process.
 - **The process starts with the first splice that runs.** `SpliceServer` gives its address; the driver keeps one process for each project,
@@ -131,8 +133,6 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 - **A splice that fails ends the module with GHC's words** (docs/messages.md, "Errors"). The process sends what `show` makes of the exception; the place, the splice's code and
   what the compiler was doing are the compiler's. If the splice made something that isn't Haskell, the compiler notices when it reads the result (`src/exact/th/convert.blood`), and
   asks the process for the result in Haskell's syntax, which GHC shows in its message (`Tc.not_converted`).
-
-What can differ from GHC's files: the order in which interface files are opened while GHC links byte code, which decides the order of a reference table in rare cases.
 
     tests/splices/run.py [TEST..]     # the modules of GHC's test suite that have splices or annotations, against `ghc -c`: files and errors
     tests/splices/run.py --command G  # the same with fhc's `ghc` command G, which starts anew for each module
