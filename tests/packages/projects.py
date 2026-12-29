@@ -23,6 +23,7 @@ from snapshot import read, read_json, write
 PROJECTS = {
     'aeson': ('haskell/aeson', 'f8e9b7a11a00a80779d117f6c42621c49cf36da1'),
     'agda': ('agda/agda', '153f16c7496d2ea88f27288d1cb63a9c88b31ac3'),
+    'cubix': ('cubix-framework/cubix', 'c3bb5b1469de1f40cf3c6d3905a7f95e65c408a5'),
     'dhall-haskell': ('dhall-lang/dhall-haskell', 'b56f28c0517c43cd696417cb80b87fc8b3390187'),
     'ghcup-hs': ('haskell/ghcup-hs', 'e24077bc3640f55171735b11dffc0223dacfc7fe'),
     'hakyll': ('jaspervdj/hakyll', 'bb01a287bb394775ffc781f25951ee1c0c2f9fbd'),
@@ -38,6 +39,9 @@ PROJECTS = {
     'wai': ('yesodweb/wai', 'f454905d22bb1376da11233ffcabf41920e47074'),
     'yesod': ('yesodweb/yesod', '3842c9cc6eb9876f885cad0ec246afc86a86d039'),
 }
+LISTED = list(PROJECTS)
+# FHC_PROJECTS names a JSON file with more projects in the same form. Theirs can be the path of a repository on this machine, and the tables leave them out.
+PROJECTS |= {n: tuple(p) for n, p in read_json(os.environ.get('FHC_PROJECTS', ''), {}).items()}
 # For projects that don't say which state of Hackage they want
 INDEX_STATE = '2026-12-28T00:00:00Z'
 PLACE = os.path.join(snapshot.PLACE, 'projects')
@@ -47,6 +51,7 @@ class Project:
     def __init__(self, name, jobs=4):
         self.name, self.jobs = name, jobs
         self.source, self.commit, *self.without = PROJECTS[name]
+        if not self.source.startswith('/'): self.source = 'https://github.com/' + self.source
         self.targets = ['all']
         self.folder = os.path.join(PLACE, name)
         self.root, self.cache = self.folder + '/project', self.folder + '/cache'
@@ -55,20 +60,27 @@ class Project:
     def fetch(self):
         if not os.path.isdir(self.root + '/.git'):
             os.makedirs(self.root, exist_ok=True)
-            for words in (['init', '-q'], ['fetch', '-q', '--depth', '1', 'https://github.com/' + self.source, self.commit], ['checkout', '-q', 'FETCH_HEAD'], ['submodule', '-q', 'update', '--init', '--depth', '1']):
+            for words in (['init', '-q'], ['fetch', '-q', '--depth', '1', self.source, self.commit], ['checkout', '-q', 'FETCH_HEAD'], ['submodule', '-q', 'update', '--init', '--depth', '1']):
                 subprocess.run(['git', '-C', self.root, *words], check=True)
-        settings = [f'{self.root}/cabal.project{x}' for x in ('', '.freeze')]
-        if not os.path.exists(settings[0]): write(settings[0], 'packages: .\n')
-        state = '' if any(re.search(r'^index-state:', read(f).decode(), re.M) for f in settings if os.path.exists(f)) else f'index-state: {INDEX_STATE}\n'
-        write(settings[0] + '.local', f'{state}tests: True\noptimization: False\n')
+        self.settings()
         self.prepare()
         got = self.run('fetch', snapshot.FHC, 'build', 'all', '--only-download')
         if got.code: print(f'{self.name}: {got.text.strip()[-1500:]}')
         # What a project takes from other repositories each of the two gets for itself.
-        if any(re.search(r'^source-repository-package', read(f).decode(), re.M) for f in settings[:1]): self.plan_of_cabal('fetch-cabal')
+        if re.search(r'^source-repository-package', read(self.root + '/cabal.project').decode(), re.M): self.plan_of_cabal('fetch-cabal')
+
+    def settings(self):
+        """Writes what a build of everything needs beside the project's own settings."""
+        own = [f'{self.root}/cabal.project{x}' for x in ('', '.freeze')]
+        if not os.path.exists(own[0]): write(own[0], 'packages: .\n')
+        state = '' if any(re.search(r'^index-state:', read(f).decode(), re.M) for f in own if os.path.exists(f)) else f'index-state: {INDEX_STATE}\n'
+        more, file = f'{state}tests: True\noptimization: False\n', own[0] + '.local'
+        if not os.path.exists(file) or read(file).decode() != more: write(file, more)
 
     def prepare(self):
         for d in ('tmp', 'log', 'home/.cache/cabal', 'home/.config', 'cache', '/private/tmp/fhc-' + snapshot.user(self.folder) if snapshot.MAC else 'sockets'): os.makedirs(os.path.join(self.folder, d), exist_ok=True)
+        # GitHub gives a submodule that is named for SSH to everybody by HTTPS.
+        write(self.folder + '/home/.gitconfig', '[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n')
         if not os.path.islink(self.folder + '/home/.cache/cabal/packages'): os.symlink(snapshot.HOME + '/.cache/cabal/packages', self.folder + '/home/.cache/cabal/packages')
 
     def environment(self): return snapshot.environment(self.folder, self.folder + '/home', FHC_CACHE=self.cache)
@@ -84,7 +96,7 @@ class Project:
     def in_sandbox(self, words, **more):
         """Runs this program in the project's sandbox."""
         write(self.folder + '/sandbox', snapshot.profile(self.folder))
-        env = {**self.environment(), 'FHC_SNAPSHOT_PLACE': snapshot.PLACE, 'FHC_SNAPSHOT_PATH': snapshot.MORE_PATH, 'FHC_PROGRAM': snapshot.FHC}
+        env = {**self.environment(), 'FHC_SNAPSHOT_PLACE': snapshot.PLACE, 'FHC_SNAPSHOT_PATH': snapshot.MORE_PATH, 'FHC_PROGRAM': snapshot.FHC, 'FHC_PROJECTS': os.environ.get('FHC_PROJECTS', '')}
         return subprocess.run([*(['/usr/bin/sandbox-exec', '-f', self.folder + '/sandbox'] if snapshot.MAC else []), *words], cwd=self.root, env=env, **more)
 
     # What happens in the sandbox
@@ -109,12 +121,16 @@ class Project:
         theirs = self.plan_of_cabal('plan-cabal', '--offline')
         self.result['plan'] = {'fhc': round(ours.seconds, 2), 'cabal': round(theirs.seconds, 2), **snapshot.compared_plans(self.root)}
         if ours.code or theirs.code: self.result['no plan'] = {'fhc': snapshot.message(ours.text) if ours.code else '', 'cabal': snapshot.message(theirs.text) if theirs.code else ''}
+        self.result['packages'] = len(self.aim())
+
+    def aim(self):
+        """Chooses the packages to build, and returns the names of all that the project has. That takes a plan."""
         plan = read_json(self.root + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan']
         own = sorted({p['pkg-name'] for p in plan if p.get('style') == 'local'})
-        self.result['packages'] = len(own)
         # cabal refuses the name of a package that has nothing to build.
         full = {p['pkg-name'] for p in plan if p.get('component-name') or p.get('components')}
         if self.without: self.targets = [n for n in own if n in full and n not in self.without]
+        return own
 
     def build(self, log): return self.run(log, snapshot.FHC, 'build', *self.targets, f'-j{self.jobs}')
 
@@ -168,7 +184,7 @@ def table():
     rows = ['| Project | Packages | Units in the plan | The plan is cabal\'s | Modules | .. by GHC | First build | Next build | A function more in | .. compiles | .. takes |', '|' + '---|' * 11]
     seconds = lambda s: f'{s:.1f} s'
     for n, r in results().items():
-        if 'first' not in r or 'no plan' in r: continue
+        if n not in LISTED or 'first' not in r or 'no plan' in r: continue
         first, edit = r['first'], r.get('edit')
         cells = [f'[{n}](https://github.com/{PROJECTS[n][0]}/tree/{r["commit"][:12]})', r['packages'], r['plan']['packages'], 'yes' if r['plan']['same'] else 'no', first['modules'], len(first['by ghc'])]
         cells += [seconds(first['seconds']) if first['good'] else 'fails', seconds(r['again']['seconds']) if 'again' in r else '-']
