@@ -178,8 +178,12 @@ pipesFor path name = do
     createNamedPipe to' 0o600
     -- Open for both directions, a pipe doesn't wait for the other side. The client can open the second one as soon as this has both.
     bracket (open from' ReadWrite) closeFd $ \_ -> bracket (open to' ReadWrite) closeFd $ \first -> do
-      came <- polled first 20000
-      when (came .&. 1 == 0) $ ioError (userError "a client asked for a connection and didn't use it")
+      -- macOS doesn't wake a `poll` for a message that fills the pipe at once. One that begins afterwards sees it, so there are many short ones.
+      let awaitUse turns = do
+            came <- polled first 1
+            when (came .&. 1 == 0) $
+              if turns == 0 then ioError (userError "a client asked for a connection and didn't use it") else awaitUse (turns - 1)
+      awaitUse (20000 :: Int)
       -- The client has both open now. Open for one direction, they tell when it hangs up.
       back <- open from' WriteOnly
       there <- open to' ReadOnly `onException` closeFd back

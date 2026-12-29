@@ -541,10 +541,28 @@ check "what a cache lacks that can't be written is in the project" 0 "^packs sta
 server=$(cat dist-newstyle/fhc/splicer.pid); change 's/1 + 1/20 + 1/' Boxed.hs
 check "the next build finds all of that" 0 "^21$" in_box run -v0 boxed
 check "and the same server" 0 "^$server$" cat dist-newstyle/fhc/splicer.pid
-change 's/20 + 1/30 + 1/' Boxed.hs
+# The first message has the environment in it. macOS wakes nobody who waits for a message that fills a pipe at once.
+export FILL=$(printf 'x%.0s' {1..70000}); change 's/20 + 1/21 + 1/' Boxed.hs
+check "a message comes through that is larger than a pipe" 0 "!GHC compiles|by GHC|rror" in_box build all
+unset FILL; change 's/21 + 1/30 + 1/' Boxed.hs
 check "a build outside has a server at a socket" 0 "/t[0-9a-f]{12}$" bash -c "'$fhc' build all -v0 && cat dist-newstyle/fhc/splicer"
 ended() { for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$1" 2>/dev/null || { echo ended; return; }; sleep 0.1; done; }
 "$fhc" clean; check "fhc clean ends the server at the pipe, too" 0 "^ended$" ended "$server"
+cat >Stop.hs <<'END'
+module Stop (stop) where
+import Foreign.C (CInt (..))
+foreign import ccall "_exit" exit :: CInt -> IO ()
+stop :: FilePath -> IO Int
+stop file = do
+  appendFile file "x"
+  n <- length <$> readFile file
+  if n == 1 then 0 <$ exit 1 else pure n
+END
+change 's/exposed-modules: Boxed/exposed-modules: Boxed Stop/; s/depends: base$/depends: base, template-haskell/' boxed.cabal
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Boxed where\nimport Language.Haskell.TH.Syntax (lift, runIO)\nimport Stop (stop)\nboxed :: Int\nboxed = $(runIO (stop "%s") >>= lift)\n' "$tmp/stopped" >Boxed.hs
+check "a module is compiled again if the server at the pipe stops" 0 "!GHC compiles|by GHC|rror" in_box build all
+check "by another server" 0 "^2$" in_box run -v0 boxed
+in_box clean >/dev/null
 chmod 700 cache
 
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
