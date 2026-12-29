@@ -61,9 +61,9 @@ import System.Posix.DynamicLinker (RTLDFlags (..), dlopen, undl)
 import System.Posix.Env (getEnvironment, setEnvironment)
 import System.Posix.Internals (withFilePath)
 import System.Posix.Files (createNamedPipe, fileSize, getFdStatus, setFdSize)
-import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, fdReadBuf, fdSeek, fdWriteBuf, openFd, stdError, stdOutput)
+import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, fdReadBuf, fdWriteBuf, openFd, stdError, stdOutput)
 import System.Posix.Process (exitImmediately, getProcessID)
-import System.Posix.Types (CSsize (..), Fd (..))
+import System.Posix.Types (COff (..), CSsize (..), Fd (..))
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Timeout (timeout)
@@ -106,6 +106,7 @@ foreign import ccall unsafe "listen" c_listen :: CInt -> CInt -> IO CInt
 foreign import ccall interruptible "accept" c_accept :: CInt -> Ptr () -> Ptr () -> IO CInt
 foreign import ccall unsafe "recv" c_recv :: CInt -> Ptr () -> CSize -> CInt -> IO CSsize
 foreign import ccall interruptible "read" c_read :: CInt -> Ptr () -> CSize -> IO CSsize
+foreign import ccall unsafe "pread" c_pread :: CInt -> Ptr Word8 -> CSize -> COff -> IO CSsize
 foreign import ccall interruptible "poll" c_poll :: Ptr () -> CULong -> CInt -> IO CInt
 
 -- | A connection: what comes from the client, and what goes to it. A socket is both.
@@ -347,16 +348,16 @@ client shared line = go Nothing
       o <- output (exact c)
       number 1 o
       when (exact c) (fixed 0 o)
-      listen (apart c) (stdouts (common c))
-      watched shared line (act o)
+      -- What splices printed. Several modules may run splices at once; then any of them may
+      -- pass on the text.
+      (t, e) <- hearing (apart c) (stdouts (common c)) $ do
+        watched shared line (act o)
+        drain (stdouts (common c))
       when (exact c) $ do
         p <- peek (start o)
         readIORef (uniques c) >>= pokeByteOff p 5
-      -- What splices printed. Several modules may run splices at once; then any of them may
-      -- pass on the text.
-      (t, errors) <- drain (stdouts (common c))
-      if apart c then bytesOf t o >> bytesOf errors o else do
-        bytesOf (t <> errors) o
+      if apart c then bytesOf t o >> bytesOf e o else do
+        bytesOf (t <> e) o
         when (exact c) (bytesOf B.empty o)
       send (to line) o
       release o
@@ -479,9 +480,16 @@ ownDirectory _ = pure False
 #endif
 
 -- | Standard output of the process goes to a file without a name, for what splices print, and so
--- does standard error, unless a client wants it apart: then it goes to the second file. Each holds
--- the bytes from the last `drain` on.
-type Captured = MVar (Fd, Fd)
+-- does standard error, unless a client wants it apart: then it goes to the second file.
+data Captured = Captured
+  { both :: Fd
+  , errors :: Fd
+  , heard :: MVar (COff, COff)
+    -- ^ How much of each file `drain` has read.
+  , parted :: Turn Bool
+    -- ^ Whether standard error goes to the second file. macOS closes a descriptor before it stands
+    -- for another file, and a splice that printed at that moment would fail.
+  }
 
 capture :: FilePath -> IO Captured
 capture dir = do
@@ -489,32 +497,42 @@ capture dir = do
         (file, h) <- openBinaryTempFile dir "splice.out"
         hClose h
         openFd file ReadWrite defaultFileFlags {append = True} <* removeFile file
-  both <- nameless
-  errors <- nameless
-  _ <- dupTo both stdOutput
+  one <- nameless
+  other <- nameless
+  _ <- dupTo one stdOutput
   -- Messages of the runtime linker go there too.
-  _ <- dupTo both stdError
+  _ <- dupTo one stdError
   hSetBuffering stdout LineBuffering
-  newMVar (both, errors)
+  Captured one other <$> newMVar (0, 0) <*> newTVarIO (False, 0)
 
--- | Say where standard error goes from now on. Of clients that want different things at the same
--- time, the last one gets its way.
-listen :: Bool -> Captured -> IO ()
-listen wanted c = withMVar c $ \(both, errors) -> void (dupTo (if wanted then errors else both) stdError)
+-- | Run splices while standard error goes where their client wants it. Clients that want it elsewhere wait. The last one empties the files.
+hearing :: Bool -> Captured -> IO a -> IO a
+hearing wanted c = bracket_ (enter (parted c) (\b -> void (dupTo (if b then errors c else both c) stdError)) wanted) $ do
+  alone <- atomically $ do
+    (now, n) <- readTVar (parted c)
+    writeTVar (parted c) (now, if n == 1 then -1 else n - 1)
+    pure (n == 1)
+  when alone $ modifyMVar_ (heard c) (\(n, m) -> (,) <$> emptied n (both c) <*> emptied m (errors c)) `finally` atomically (modifyTVar' (parted c) (fmap (const 0)))
+  where
+    emptied n fd = do
+      size <- fileSize <$> getFdStatus fd
+      if n == 0 || size > n then pure n else 0 <$ setFdSize fd 0
 
 -- | Everything printed since the last time, and what went to the second file.
 drain :: Captured -> IO (B.ByteString, B.ByteString)
-drain c = withMVar c $ \(both, errors) -> do
+drain c = modifyMVar (heard c) $ \(n, m) -> do
   hFlush stdout
   hFlush stderr
-  (,) <$> taken both <*> taken errors
+  (t, n') <- since n (both c)
+  (e, m') <- since m (errors c)
+  pure ((n', m'), (t, e))
   where
-    taken fd = do
-      size <- fromIntegral . fileSize <$> getFdStatus fd
-      if size == 0 then pure B.empty else do
-        _ <- fdSeek fd AbsoluteSeek 0
-        text <- BI.createAndTrim size (\p -> fromIntegral <$> fdReadBuf fd p (fromIntegral size))
-        text <$ setFdSize fd 0
+    since n fd = do
+      size <- fileSize <$> getFdStatus fd
+      if size <= n then pure (B.empty, n) else do
+        text <- BI.createAndTrim (fromIntegral (size - n)) $ \p ->
+          fromIntegral <$> throwErrnoIfMinus1Retry "pread" (c_pread (fromIntegral fd) p (fromIntegral (size - n)) n)
+        pure (text, n + fromIntegral (B.length text))
 
 -- ---------------------------------------------------------------------------------------------
 -- Loading code

@@ -509,6 +509,16 @@ check "GHC dumps the same" 0 "" diff "$tmp/ghcs" "$tmp/own"
 check "and leaves nothing beside the sources" 0 "^Filed.hs Shown.hs $" bash -c "ls src | tr '\n' ' '"
 change 's/^three = .*/three = $(stringE "3")/' src/Shown.hs
 check "the dump is also there if the module is wrong" 1 '======> "3"$' "$fhc" build all
+# Modules that print at the same moment. On macOS a descriptor is closed for a moment when another file takes its place.
+"$fhc" clean; mkdir "$tmp/loud"; cd "$tmp/loud" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: loud\nversion: 1\nlibrary\n  default-language: GHC2021\n  build-depends: base, template-haskell\n  exposed-modules: Loud1 Loud2 Loud3 Loud4 Loud5 Loud6 Loud7 Loud8\n' >loud.cabal
+for i in 1 2 3 4 5 6 7 8; do
+    printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Loud%s where\nimport Language.Haskell.TH\nimport System.IO\n' $i >Loud$i.hs
+    for j in 1 2 3 4 5 6 7 8 9; do printf 'x%s :: Int\nx%s = $(runIO (hPutStrLn stderr "####################") >> [| %s |])\n' $j $j $j >>Loud$i.hs; done
+done
+loud() { "$fhc" build all >"$tmp/out" 2>&1 || tail -n 5 "$tmp/out"; tr -cd '#' <"$tmp/out" | wc -c; }
+check "splices that print at the same moment don't harm each other" 0 "^ *1440$" loud
 # One process compiles several modules, each as if it were the only one. When the type of `t` is known, GHC goes on with `Has "_2"` and `Has "_1"` in the order in which this module has said
 # `_2` and `_1`. The module before it says them the other way round.
 "$fhc" clean; mkdir "$tmp/texts"; cd "$tmp/texts" || exit 1

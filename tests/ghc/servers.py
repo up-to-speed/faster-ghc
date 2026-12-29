@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """The servers that run splices for fhc's `ghc` command.
 
-servers.py GHC FHC_GHC      compiles modules with splices one after the other, as make and Shake do, and looks at the server: all of them share one, another one takes its
-                            place when it is gone, and without a server the real GHC does the work. FHC_GHC is the real GHC. With FHC_CACHE=DIR the server's program,
-                            which takes some seconds to compile, is kept there.
+servers.py GHC FHC_GHC      compiles modules with splices one after the other, as make and Shake do, and looks at the server: all of them share one, those that print at the
+                            same moment don't harm each other, another server takes the place of one that is gone, and without a server the real GHC does the work.
+                            FHC_GHC is the real GHC. With FHC_CACHE=DIR the server's program, which takes some seconds to compile, is kept there.
 servers.py --stop CACHE     ends all servers that commands with FHC_CACHE=CACHE have started"""
-import glob, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import concurrent.futures, glob, os, shutil, signal, socket, subprocess, sys, tempfile, time
 
 
 def notes(cache, name):
@@ -39,6 +39,11 @@ def main():
     for i, name in enumerate(names):
         with open('%s/p/%s.hs' % (place, name), 'w') as f:
             f.write('{-# LANGUAGE TemplateHaskell #-}\nmodule %s where\nimport Language.Haskell.TH\nnumber :: Int\nnumber = $(litE (integerL %d))\n' % (name, i))
+    loud = ['Loud%d' % i for i in range(12)]
+    for name in loud:
+        with open('%s/p/%s.hs' % (place, name), 'w') as f:
+            f.write('{-# LANGUAGE TemplateHaskell #-}\nmodule %s where\nimport Language.Haskell.TH\nimport System.IO\n' % name)
+            for i in range(10): f.write('x%d :: Int\nx%d = $(runIO (hPutStrLn stderr "%s") >> [| %d |])\n' % (i, i, '#' * 20, i))
     failed = []
 
     def check(what, good, said=''):
@@ -55,6 +60,10 @@ def main():
         said, first = answers[0]
         check('a module with splices is compiled without the real GHC', not said and first and running(first), said or 'there is no server')
         check('the next ones use the same server', all(not s and pid == first for s, pid in answers), repr(answers))
+        # On macOS a descriptor is closed for a moment when another file takes its place.
+        with concurrent.futures.ThreadPoolExecutor(len(loud)) as pool: heard = [s for s, _ in pool.map(lambda name: compiled(name, FHC_GHC_ONLY='1'), loud)]
+        check('modules that print at the same moment do not harm each other', all('exit code' not in s for s in heard) and ''.join(heard).count('#') == 2400,
+              '%d of 12 compiled, %d of 2400 characters' % (sum('exit code' not in s for s in heard), ''.join(heard).count('#')))
         # 0 would be all processes of this group.
         if first: os.kill(first, signal.SIGKILL)
         said, second = compiled('A', FHC_GHC_ONLY='1')
