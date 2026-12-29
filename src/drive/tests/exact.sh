@@ -605,10 +605,13 @@ chmod 700 cache
 printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Boxed where\nboxed :: Int\nboxed = $([| 1 + 1 |])\n' >Boxed.hs
 mkdir "$tmp/shell"; TMPDIR=$tmp/shell "$fhc" build all -v0; rm -r "$tmp/shell"; change 's/1 + 1/40 + 2/' Boxed.hs
 check "a server outlives the folder for temporary files that it began with" 0 "!GHC compiles|by GHC|rror" "$fhc" build all
+# Something listens at the server's socket, but hangs up on everybody. All these modules meet it at once, and one of them has to replace it for all.
 socket=$(cat dist-newstyle/fhc/splicer); "$fhc" clean; change 's/40 + 2/50 + 2/' Boxed.hs
+for n in {1..9}; do printf '{-# LANGUAGE TemplateHaskell #-}\nmodule M%s where\nm :: Int\nm = $([| %s + 1 |])\n' $n $n >M$n.hs; done
+change 's/exposed-modules: Boxed Stop/& M1 M2 M3 M4 M5 M6 M7 M8 M9/' boxed.cabal
 python3 -I -c 'import socket, sys
 s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(9)
-for _ in range(99): s.accept()[0].close()' "$socket" & other=$!
+while True: s.accept()[0].close()' "$socket" & other=$!
 for _ in {1..50}; do [ -S "$socket" ] && break; sleep 0.1; done
 check "another server is started if one only hangs up" 0 "!GHC compiles|by GHC|rror" "$fhc" build all
 [ "${other:-0}" -gt 1 ] && kill "$other" 2>/dev/null
