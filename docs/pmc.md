@@ -26,7 +26,8 @@ Warnings go to `tc.warnings` with what their texts need: the patterns, and the v
 
 - **A clause is desugared twice.** The checker desugars guards and view patterns itself, to know what they say, and that takes numbers as well.
 - **Long-distance information is worked out late.** `tc.ds.ldi` names what is known at a place; GHC does the work when a match further in needs it, which may be never.
-- **Copies of existential variables get their numbers late,** too: when GHC looks at them (`clone_late`, `look_at_type`).
+- **Copies of existential variables get their numbers late,** too: when GHC looks at them (`clone_late`, `look_at_type`). A `forall` in a field's type makes it look at all of them, because a
+  substitution that meets one asks which variables are in scope (`ScopedVar`).
 - **A new variable's type is looked at when somebody first asks about the variable** (`lookupVarInfo`): `isCoVarType` then expands a type synonym.
 - **Expressions that are equal share one variable** (`represent_core_expr`). GHC finds them in a map whose keys are lazy, and looking into a key can read superclasses, because
   dictionaries of one class at one type count as equal. A map with one key compares it with the expression, functions before arguments, and stops at the first difference. A map

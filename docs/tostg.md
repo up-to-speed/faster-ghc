@@ -48,9 +48,9 @@ Programs have long chains of `let`s, in bodies and in right-hand sides, so every
 - **Tags.** The rewriting pass takes two uniques for each variable it makes and uses the second. Of a recursive group, GHC puts only functions
   about which it knows *nothing* into the interface (`collectRec` tests the wrong way round).
 - `(# #)` counts as an enumeration type.
-- **`{-# SCC f #-}` leaves a tick in the program even without `-prof`** (three modules of `ghc` have one). For a function the code is the same, so our
-  STG has no ticks, nor have the dumps of it. A value under a tick would be neither a static constructor nor one of the shared thunks for calls and
-  selections: `core_to_stg` refuses those.
+- **`{-# SCC f #-}` leaves a tick in the program even without `-prof`,** and STG keeps it (`.Tick`). It has no code of its own, but GHC doesn't look through it when it asks what an
+  expression is. A constructor under a tick becomes a thunk, `f = g` isn't a static indirection, and a `case` of an evaluated variable under a tick makes its alternatives check the
+  heap themselves.
 
 ## Numbers
 

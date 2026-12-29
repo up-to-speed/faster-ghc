@@ -96,6 +96,12 @@ priv enum Frame {
     RecJoin { vars: fhc.exact.core.Vars }
 }
 
+/// A variable that this pass has made and nothing has looked at. GHC makes much of this pass only when something needs it, and the first look at these variables
+/// reads what a type synonym means, which takes numbers: a synonym that is the type of the variable; or, with `fun`, one that is an argument or the result in it,
+/// for a function type says of each argument whether it is evidence. When GHC looks at them is in `Prep.look`, `Prep.check`.
+@derive(Copy)
+priv struct Unseen { unique: u64, ty: fhc.exact.core.Ty, fun: bool }
+
 /// CorePrep of one module.
 priv struct Prep {
     us: fhc.exact.Supply
@@ -113,6 +119,7 @@ priv struct Prep {
     alts: Vec<fhc.exact.core.Alt>
     groups: Vec<Group>
     pairs: Vec<fhc.exact.core.Pair>
+    unseen: Vec<Unseen>
 }
 
 /// `corePrepPgm`. `tycons` are the types declared in the module.
@@ -133,6 +140,7 @@ pub fn core_prep(mut s: fhc.exact.core.Store, binds: [fhc.exact.core.Bind], tyco
             p.top_bind(mut s, b, mut all)
         }
     }
+    p.look_at_rest(mut s)
     // `deFloatTop`
     let out: Vec<fhc.exact.core.Bind> = []
     for f in all {
@@ -149,13 +157,14 @@ pub fn core_prep_expr(mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> fh
     p.frames.push(.BodyNF)
     p.go(Env {}, e)
     p.run(mut s)
+    p.look_at_rest(mut s)
     p.expr
 }
 
 priv fn Prep.new(mut s: fhc.exact.core.Store) -> Prep {
     Prep {
         us: s.uniques.supply('s'), going: false, env: Env {}, expr: fhc.exact.core.Expr {}, floats: NO_FLOATS, ropes: [.Two { a: 0, b: 0 }], frames: []
-        apps: [], args: [], demands: [], cases: [], alts: [], groups: [], pairs: []
+        apps: [], args: [], demands: [], cases: [], alts: [], groups: [], pairs: [], unseen: []
     }
 }
 
@@ -256,10 +265,107 @@ priv fn mk_float(mut s: fhc.exact.core.Store, env: Env, dmd: u32, unlifted: bool
 }
 
 /// `wantFloatNested`
-priv fn want_float_nested(mut s: fhc.exact.core.Store, rec: bool, dmd: u32, unlifted: bool, floats: Floats, rhs: fhc.exact.core.Expr) -> bool {
-    if floats.list == 0 || unlifted || s.is_str_used_dmd(dmd) { return true }
+priv fn Prep.want_float_nested(mut p: Prep, mut s: fhc.exact.core.Store, rec: bool, dmd: u32, unlifted: bool, floats: Floats, rhs: fhc.exact.core.Expr) -> bool {
+    if floats.list == 0 || s.is_str_used_dmd(dmd) || unlifted { return true }
     // `allLazyNested`
-    (floats.spec is .Ok || (floats.spec is .IfUnboxed && !rec)) && s.expr_is_hnf(rhs)
+    p.check_all(mut s, floats)
+    if floats.spec is .No || (floats.spec is .IfUnboxed && rec) { return false }
+    p.look_at_args(mut s, rhs, true)
+    s.expr_is_hnf(rhs)
+}
+
+// ---- What GHC does only when something needs it ----
+
+/// The first look at a variable
+priv fn Prep.look(mut p: Prep, mut s: fhc.exact.core.Store, v: fhc.exact.core.Var) {
+    if p.unseen.len() == 0 { return }
+    let unique = s.unique(v)
+    for i in 0..p.unseen.len() {
+        if p.unseen[i].unique != unique { continue }
+        let _ = s.core_full_view(p.unseen[i].ty)
+        for k in i + 1..p.unseen.len() { p.unseen[k - 1] = p.unseen[k] }
+        p.unseen.truncate(p.unseen.len() - 1)
+        return
+    }
+}
+
+/// Everything that is left, for the next pass
+priv fn Prep.look_at_rest(mut p: Prep, mut s: fhc.exact.core.Store) {
+    for u in p.unseen { let _ = s.core_full_view(u.ty) }
+    p.unseen.truncate(0)
+}
+
+/// Looks at the arguments of an application, to see which of them are types: at all, or only at those from the last one to the last that isn't a type
+/// (`exprIsTrivial`).
+priv fn Prep.look_at_args(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr, all: bool) {
+    if p.unseen.len() == 0 { return }
+    let at = e
+    loop { match s.expr(at) {
+        .App { fun, arg } => {
+            if s.expr(arg) is .Var { v } { p.look(mut s, v) }
+            if !all && !s.is_type_arg(arg) { return }
+            at = fun
+        }
+        .Cast { e: inner, .. } | .Tick { e: inner, .. } => at = inner
+        _ => return
+    } }
+}
+
+/// `mkFloat` for a variable, when something needs its result
+priv fn Prep.check(mut p: Prep, mut s: fhc.exact.core.Store, v: fhc.exact.core.Var, rhs: fhc.exact.core.Expr) {
+    // `exprArity`, `exprOkForSpecEval`
+    p.look_into(mut s, rhs)
+    let unique = s.unique(v)
+    for u in p.unseen { if u.fun && u.unique == unique { return p.look(mut s, v) } }
+}
+
+/// Looks at what is below the lambdas of a function (`exprArity`, `manifestArity`): of bindings from `wrapBinds` at the outermost.
+priv fn Prep.look_into(mut p: Prep, mut s: fhc.exact.core.Store, rhs: fhc.exact.core.Expr) {
+    if p.unseen.len() == 0 { return }
+    let at = rhs
+    while s.expr(at) is .Lam { body, .. } { at = body }
+    match s.expr(at) {
+        .Let { bind, .. } => p.check_bind(mut s, bind)
+        _ => p.look_at_args(mut s, at, true)
+    }
+}
+
+/// `exprType`: looks at every binding around the expression, and at all arguments of an application.
+priv fn Prep.look_for_type(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) {
+    if p.unseen.len() == 0 { return }
+    let at = e
+    loop { match s.expr(at) {
+        .Lam { body, .. } => at = body
+        .Let { bind, body } => {
+            p.check_bind(mut s, bind)
+            at = body
+        }
+        .Tick { e: inner, .. } => at = inner
+        .App { .. } => return p.look_at_args(mut s, at, true)
+        _ => return
+    } }
+}
+
+priv fn Prep.check_bind(mut p: Prep, mut s: fhc.exact.core.Store, b: fhc.exact.core.Bind) {
+    if b.rec { return }
+    let pair = s.pairs[b.pairs.from.to_u64()]
+    p.check(mut s, pair.v, pair.rhs)
+}
+
+/// Asks of all floats how far they may go, the outermost first. `combine` stops at one that may not go anywhere.
+priv fn Prep.check_all(mut p: Prep, mut s: fhc.exact.core.Store, floats: Floats) {
+    if p.unseen.len() == 0 { return }
+    let all: Vec<Floating> = []
+    p.flatten(floats.list, mut all)
+    for f in all {
+        match f {
+            .Let { bind } => p.check_bind(mut s, bind)
+            .Case { rhs, v, ok } => {
+                p.check(mut s, v, rhs)
+                if !ok { return }
+            }
+        }
+    }
 }
 
 // ---- Variables ----
@@ -267,11 +373,24 @@ priv fn want_float_nested(mut s: fhc.exact.core.Store, rec: bool, dmd: u32, unli
 /// `getUniqueM`
 priv fn Prep.next_unique(mut p: Prep, mut s: fhc.exact.core.Store) -> u64 { s.uniques.take(mut p.us) }
 
+/// `newVar` for an expression
+priv fn Prep.new_var(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> fhc.exact.core.Var {
+    p.look_for_type(mut s, e)
+    if s.reads_for_fun_type(e) {
+        let ty = s.later_type_of(e)
+        let unique = p.next_unique(mut s)
+        p.unseen.push(Unseen { unique, ty, fun: true })
+        return s.mk_sys_local("sat", unique, s.wired.many_ty, ty)
+    }
+    let ty = s.expr_type(e)
+    p.new_var_of(mut s, ty)
+}
+
 /// `newVar`
-priv fn Prep.new_var(mut p: Prep, mut s: fhc.exact.core.Store, ty: fhc.exact.core.Ty) -> fhc.exact.core.Var {
-    let v = s.mk_sys_local_or_co_var("sat", p.next_unique(mut s), s.wired.many_ty, ty)
-    s.look_through_synonym(ty)
-    v
+priv fn Prep.new_var_of(mut p: Prep, mut s: fhc.exact.core.Store, ty: fhc.exact.core.Ty) -> fhc.exact.core.Var {
+    let unique = p.next_unique(mut s)
+    if s.is_unread_synonym(ty) { p.unseen.push(Unseen { unique, ty, fun: false }) }
+    s.mk_sys_local_or_co_var("sat", unique, s.wired.many_ty, ty)
 }
 
 /// `cpCloneBndr`
@@ -466,6 +585,7 @@ priv fn Prep.back(mut p: Prep, mut s: fhc.exact.core.Store, frame: Frame) {
             let dmd = s.id_info(v).demand
             let unlifted = s.is_unlifted_type(s.var_type(v))
             let (more, rhs) = p.pair(mut s, top, false, dmd, unlifted, env, new, floats, e)
+            p.look_at_args(mut s, rhs, false)
             let trivial = s.expr_is_trivial(rhs)
             let outside = after
             if trivial { extend_expr(mut s, mut outside, v, rhs) }
@@ -546,8 +666,7 @@ priv fn Prep.rhs_to_body(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.
     if types { return (NO_FLOATS, e) }
     let arity = s.expr_arity(inner)
     let rhs = eta_expanded(mut s, arity, inner)
-    let fun_ty = s.expr_type(rhs)
-    let fun = p.new_var(mut s, fun_ty)
+    let fun = p.new_var(mut s, rhs)
     let floats = p.add_float(NO_FLOATS, .Let(s.non_rec(fun, rhs)))
     let body = s.mk_var(fun)
     for i in 0..around.len() {
@@ -678,17 +797,20 @@ priv fn Prep.pair(
     let (floats2, rhs2) = (floats, rhs)
     if floats.list != 0 {
         // `float_top`, `float_nested`
-        let keep = if top { floats.spec is .Ok } else { want_float_nested(mut s, rec, dmd, unlifted, floats, rhs) }
+        if top { p.check_all(mut s, floats) }
+        let keep = if top { floats.spec is .Ok } else { p.want_float_nested(mut s, rec, dmd, unlifted, floats, rhs) }
         if !keep {
             let (f, e) = p.dont_float(mut s, floats, rhs)
             floats2 = f
             rhs2 = e
         }
     }
+    // `manifestArity`
+    if s.expr(rhs) is .Lam { .. } { p.look_into(mut s, rhs) }
     if s.manifest_arity(rhs) <= arity { return (floats2, eta_expanded(mut s, arity, rhs2)) }
     // "CorePrep: silly extra arguments"
     let ty = s.var_type(v)
-    let new = p.new_var(mut s, ty)
+    let new = p.new_var_of(mut s, ty)
     let float = mk_float(mut s, env, 0, false, new, rhs2)
     let e = s.mk_var(new)
     (p.add_float(floats2, float), eta_expanded(mut s, arity, e))
@@ -840,16 +962,21 @@ priv fn is_lazy_expr(s: fhc.exact.core.Store, from: fhc.exact.core.Expr) -> bool
 priv fn Prep.arg(mut p: Prep, mut s: fhc.exact.core.Store, env: Env, dmd: u32, floats: Floats, arg: fhc.exact.core.Expr) -> (Floats, fhc.exact.core.Expr) {
     // `okCpeArg`
     if floats.list == 0 && (s.expr(arg) is .Lit { .. } || s.expr_is_trivial(arg)) { return (floats, arg) }
-    let ty = s.expr_type(arg)
-    let unlifted = s.is_unlifted_type(ty)
+    if floats.list != 0 && !s.is_str_used_dmd(dmd) { p.look_for_type(mut s, arg) }
+    // A function is lifted.
+    let unlifted = if s.expr(arg) is .Lam { .. } { false } else {
+        let ty = s.expr_type(arg)
+        s.is_unlifted_type(ty)
+    }
     let (floats2, arg2) = (floats, arg)
-    if !want_float_nested(mut s, false, dmd, unlifted, floats, arg) {
+    if !p.want_float_nested(mut s, false, dmd, unlifted, floats, arg) {
         let (f, e) = p.dont_float(mut s, floats, arg)
         floats2 = f
         arg2 = e
     }
+    p.look_at_args(mut s, arg2, false)
     if s.expr(arg2) is .Lit { .. } || s.expr_is_trivial(arg2) { return (floats2, arg2) }
-    let v = p.new_var(mut s, ty)
+    let v = p.new_var(mut s, arg)
     let arity = s.expr_arity(arg2)
     let arg3 = eta_expanded(mut s, arity, arg2)
     let float = mk_float(mut s, env, dmd, unlifted, v, arg3)
