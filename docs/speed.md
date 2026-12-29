@@ -128,7 +128,7 @@ GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garb
   for an object file only when a splice needs it.
 - **The modules that hold up the most go first** (`Schedule` in `src/drive/graph.blood`): those with the most source on the longest way behind them.
 - **Only modules that see what is new in an interface are compiled again** (`src/drive/stay.blood`), not all that import it, and nobody is after a change inside a
-  function. GHC compiles 83 of Cubix's 138 modules again after a new function in `Cubix.Language.Info`, or a new field in a type there. fhc compiles only that one. The project's
+  function. GHC compiles 52 of Cubix's 138 modules again after a new function in `Cubix.Language.Info`, and 25 after a changed type there. fhc compiles only that one. The project's
   other packages are no exception: when all of Cubix is built, 227 modules, it is still 1 after the new field, and 2 after the new function. The second one includes a C header,
   and CPP could put the function's name into it.
 - **Splices don't run again if they can't run what has changed** (`src/drive/runnable.blood`). In GHC's eyes any change in `Cubix.Language.Info` concerns the splices of 24 other
