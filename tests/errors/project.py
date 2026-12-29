@@ -107,6 +107,8 @@ def ask_ghc(case):
     r, took = run([GHC, '-c', '@' + options(m['unit']), '-fforce-recomp'] + more + ['-o', '%s/o/%s.dyn_o' % (OUT, here), '-ohi', '%s/o/%s.dyn_hi' % (OUT, here), file], cwd=units[m['unit']]['dir'], env=dict(os.environ, HOME=OUT + '/home', TERM='dumb'))
     text = r.stderr.decode(errors='replace')
     if text.startswith('Warning: the following files would be used as linker inputs'): text = text.split('\n', 1)[1]
+    # Warnings about options name the file that these come in here. cabal writes them into the command.
+    text = text.replace('%s/o/%s.words: ' % (OUT, units[m['unit']]['id']), 'on the commandline: ')
     # The linker's remarks can stand between each other's words.
     text = re.sub(r'(dylib \(.*was built for newer macOS version.*|ignoring duplicate libraries.*)\n+', '', text.replace('ld: warning: ', ''))
     with open(at, 'w') as f: f.write('exit %d, %.3f s\n%s' % (r.returncode, took, text))
