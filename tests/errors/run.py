@@ -195,7 +195,9 @@ def main():
         return os.path.realpath(tool)
     tools = (built("TOOL", "fhc.ghc.main", "ghc-tool") if not all(builds) else "", built("FHC", "fhc.main", "fhc-tool") if any(builds) else "")
     env.update(FHC_GHC_ONLY="1", FHC_GHC_WHY="1")
-    before, results, build = {}, OUT + "/results.json", [digest(x) if x else "" for x in tools]
+    # `bin/tools/ghc` is a script that starts the `out/fhc` beside it.
+    programs = [x.removesuffix("/bin/tools/ghc") + "/out/fhc" if x.endswith("/bin/tools/ghc") else x for x in tools]
+    before, results, build = {}, OUT + "/results.json", [digest(x) if x else "" for x in programs]
     if os.path.exists(results): before = json.load(open(results))
     expected = known()
     def one(t):
