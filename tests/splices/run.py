@@ -331,7 +331,7 @@ def main():
             m.number = len(order['modules']) + 1
             end = '-boot' if m.boot else ''
             m.iface, m.object = ('%s/%s.dyn_%s%s' % (t.out, m.name.replace('.', '/'), x, end) for x in ('hi', 'o'))
-            order['modules'].append({'number': m.number, 'unit': u, 'name': m.name, 'file': m.file, 'text': m.file, 'boot': m.boot, 'iface': m.iface, 'object': m.object})
+            order['modules'].append({'number': m.number, 'unit': u, 'name': m.name, 'file': m.file, 'named': t.file(m), 'text': m.file, 'boot': m.boot, 'iface': m.iface, 'object': m.object})
         order['units'].append({'id': t.unit, 'package': t.unit, 'dir': t.dir, 'how': {'options': options + ['-w'], 'headers': headers, 'warn': False, 'macros': ''.join(macros(p, of['version ' + p]) for p in used)}, 'how_file': '', 'modules': [m.name for m in t.modules if not m.boot],
                                'offers': [{'name': m.name, 'unit': '', 'module_': m.name} for m in t.modules if not m.boot], 'depends': ids})
     json.dump(order, open(OUT + '/order.json', 'w'))

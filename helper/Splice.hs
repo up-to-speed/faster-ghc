@@ -818,6 +818,8 @@ data Conn = Conn
   , listed :: Word64
     -- ^ Which list of libraries the module may use.
   , uniques :: IORef Word64
+  , moreFiles :: IORef Bool
+    -- ^ Whether fhc opened another interface file for its last answer.
   , tc :: Env TcGblEnv TcLclEnv
     -- ^ GHC's own environment, for code that sneaks into its type checker, as PyF does to report
     -- errors with a location. Only made if something looks at it.
@@ -853,11 +855,11 @@ data Conn = Conn
 -- | What is known about a question that was asked before.
 data Told
   = Same Any
-    -- ^ The answer.
-  | Once
-    -- ^ New names were made for the answer. Those of the first time can be more than later ones, because fhc then also reads declarations.
+    -- ^ The answer, for which no number was taken.
+  | Once Word64
+    -- ^ How many numbers the first answer took. Some of them can be for things that fhc read then, and it won't read them again.
   | Again Word64 Word64 B.ByteString
-    -- ^ The second answer, for which that many names were made from that number on: the next one is the same but for those numbers.
+    -- ^ The answer, for which that many names were made from that number on, as for the one before: the next one is the same but for those numbers.
 
 -- | Start line and column, end line and column.
 data Spot = Spot !Int !Int !Int !Int
@@ -905,7 +907,7 @@ openingWith whole getExtensions s line = do
     free' <- newIORef False
     Conn s whole streams line u m file dir vars mine free' on
       <$> newIORef (Map.fromList objs) <*> pure which
-      <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
+      <*> newIORef (fromIntegral base) <*> newIORef False <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
       <*> newIORef Map.empty <*> newIORef [] <*> newIORef False <*> newIORef (const "")
 
@@ -1346,7 +1348,7 @@ waitForAll c o answer none = do
     Nothing -> throwIO ThreadKilled
     Just b -> do
       i <- input (modules c) id b
-      when (exact c) (runGet eight i >>= writeIORef (uniques c))
+      when (exact c) (runGet eight i >>= writeIORef (uniques c) >> runGet eight i >>= writeIORef (moreFiles c) . (/= 0))
       status <- runGet word8 i
       -- An error after which GHC goes on with an answer, such as that a name is ambiguous
       when (status == 2) (runGet str i >>= noteHere c unanswered)
@@ -1376,12 +1378,15 @@ asking what question answer = conn $ \c -> do
       (x, b) <- answered c o answer
       after <- readIORef (uniques c)
       saidNow <- length <$> readIORef (notes c)
-      let told' = case known' of
-            _ | before == after -> Same (unsafeCoerce x)
-            Nothing -> Once
-            _ -> Again before (after - before) b
+      more <- readIORef (moreFiles c)
+      -- With another interface file there can be more instances than in the answers so far.
+      when more (writeIORef (answers c) Map.empty)
+      let count = after - before
+          now | count == 0 = Same (unsafeCoerce x)
+              | Just (Once n) <- known', n == count = Again before count b
+              | otherwise = Once count
       -- An answer that comes with an error brings it each time.
-      x <$ when (said == saidNow) (modifyIORef' (answers c) (Map.insert key told'))
+      x <$ when (said == saidNow && not more) (modifyIORef' (answers c) (Map.insert key now))
 
 -- | The same about something that splices change: the answer can be another one the next time.
 askingAnew :: Word8 -> Put -> Get a -> S a
