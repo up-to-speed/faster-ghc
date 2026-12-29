@@ -46,30 +46,22 @@ The numbers are the hard part. GHC takes one whenever it makes a name, and becau
 object file, the port has to read each declaration of each interface file at the same moment as GHC.
 
 **Every module that doesn't ask for something rare has GHC's files**, with `-O` and `-O2`, too. At `-O0` that was checked on GHC's own compiler (all 812 modules), on the 34
-other packages that come with GHC (1,072 interfaces, 1,048 objects), and on 145 packages from Hackage (1,345 of 1,352 modules, before our compiler could do `-O`, which most of the others
-ask for). With `-O2` it was checked on 131 packages from Hackage: all 1,219 interfaces and all 1,217 objects are GHC's. All 235
-modules of Cubix, tests and benchmarks included, have GHC's object file. [exact.md](exact.md) has the state of each stage.
+other packages that come with GHC (1,072 interfaces, 1,048 objects), on 3,902 modules from 449 packages of Stackage ([packages.md](packages.md)), and on Cubix, where all 254 modules, tests
+and benchmarks included, have GHC's object file. With `-O2` it was checked on 131 packages from Hackage: all 1,219 interfaces and all 1,217 objects are GHC's. [exact.md](exact.md) has the state of
+each stage.
 
 **A compiler that needn't write GHC's bytes is three times as fast again**: fhc has one, at 0.9 million lines a second on one core. We don't use it by default, because it prints no
 warnings and compiles a whole project or nothing of it, and because the exact one is fast enough: it needs 0.1 s for an edit where this one needs 0.05 s.
 
 ## Blood is ready for this, with some care
 
-Blood (github.com/anomalyco/blood, MIT licence) has been public since December 22. fhc is 285,000 lines of it, compiled with version 0.0.22.
+Blood (github.com/anomalyco/blood, MIT licence) has been public since December 22. fhc is 343,000 lines of it, compiled with version 0.0.22. [blood.md](blood.md) says how we laid out a
+compiler's data so that it is fast, what the checker refuses, and what is still missing.
 
-What helped:
-
-- **It builds fast.** Checking the 164,000 lines of the exact compiler takes 8 s, and an optimized build of all of fhc 15 s on 12 cores.
-- **The checker finds most mistakes** that would be crashes in C: use after free, two writers of the same data, a case that was forgotten.
 - **Programs are fast without tricks.** Arrays, small copied records and no garbage collector gave the speed above. Profile-guided builds would add 8 %.
-
-What needed care:
-
-- **Memory has no limit.** A loop that never ends filled the disk with swap and froze the Mac. All our programs now set macOS's own limit when they start.
-- **Freed memory comes back late.** A compiler process that has compiled one huge module stays large, so all processes share one limit.
-- **Its error messages can point to the wrong place.** A small change in one function was refused with an error in another file.
-- **There is no debugger.** A development build prints where it crashed, and that has to do.
-- **It will change.** The language is a pre-alpha, so the version is pinned in `tools/env.sh`.
+- **The checker finds most mistakes** that would be crashes in C: use after free, two writers of the same data, a case that was forgotten.
+- **It builds fast.** Checking all of fhc takes 49 s and an optimized build 64 s, both from nothing, on 12 cores at 2.5 GHz.
+- **It will change.** The language is a pre-alpha with a release a day, so the version is pinned in `tools/env.sh`.
 
 ## No other Haskell compiler can take GHC's place
 

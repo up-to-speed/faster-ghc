@@ -23,6 +23,7 @@ GHC compiles.
 | To read about | See |
 |---|---|
 | why builds were slow, and what else we looked at | [docs/research.md](docs/research.md) |
+| what a big program in Blood taught us about the language | [docs/blood.md](docs/blood.md) |
 | how fhc works, from the driver to the machine code | [docs/design.md](docs/design.md) |
 | the exact compiler: its stages, what "the same bytes" means, how far each stage is | [docs/exact.md](docs/exact.md) |
 | its warnings and errors, which are GHC's to the letter | [docs/messages.md](docs/messages.md) |
