@@ -3,10 +3,10 @@
 fhc's exact compiler left in dist-newstyle/fhc/exact.
 
 GHC gets the options that fhc gives it for a single module, and reads the interfaces and objects that fhc wrote for the other modules: so a difference in one module
-doesn't spread to those that import it. If the project is built with options such as `-ddump-splices -ddump-to-file`, the files with dumps are compared, too. -k keeps
+doesn't spread to those that import it. For a component with several modules GHC starts only once, and compiles each module in a copy of itself (`forks.hs`). If the project is built with options such as `-ddump-splices -ddump-to-file`, the files with dumps are compared, too. -k keeps
 GHC's files in DIR. Prints one line for each module that differs, and a summary."""
-import difflib, json, os, re, shutil, struct, subprocess, sys, tempfile
-from concurrent.futures import ThreadPoolExecutor
+import difflib, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading
+from concurrent.futures import Future, ThreadPoolExecutor
 
 GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9.8.4: put it on PATH, or its file name in GHC')
 # The environment that GHC gets, if not this program's own.
@@ -92,6 +92,60 @@ def dumps_of(folder, module):
     return found
 
 
+class Forks:
+    """A GHC that has read a component's options and package databases, and compiles each of its modules in a copy of itself (`forks.hs`)."""
+    # Where `forks.hs` is compiled, and GHC's folder with libraries
+    program = folder = ''
+
+    @classmethod
+    def prepare(cls, place):
+        """Compiles `forks.hs` to a program in the folder `place`, if it isn't there yet. Without the program, `ghc -c` compiles each module."""
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'forks.hs')
+        program = '%s/forks-%s' % (place, hashlib.sha256(read(source) + GHC.encode()).hexdigest()[:12])
+        if not os.path.exists(program):
+            with tempfile.TemporaryDirectory(dir=place) as d:
+                r = subprocess.run([GHC, '-v0', '-O0', '-dynamic', '-threaded', '-with-rtsopts=-A64m', '-package-env', '-', '-package', 'ghc', '-package', 'unix', '-outputdir', d, source, '-o', d + '/forks'],
+                                   env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
+                if r.returncode: print('GHC cannot compile forks.hs, so it starts for each module:', r.stderr.strip()[:300], file=sys.stderr); return
+                os.rename(d + '/forks', program)
+        cls.program, cls.folder = program, subprocess.run([GHC, '--print-libdir'], env=ENVIRONMENT, capture_output=True, text=True).stdout.strip()
+
+    def __init__(self, words, cwd):
+        self.lock, self.waiting, self.count, self.ended = threading.Lock(), {}, 0, False
+        # Without this, macOS ends a copy that loads one of Apple's libraries for a splice.
+        env = {**(ENVIRONMENT or os.environ), 'OBJC_DISABLE_INITIALIZE_FORK_SAFETY': 'YES'}
+        self.process = subprocess.Popen(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', self.program, self.folder, '@' + words], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        for line in self.process.stdout:
+            number, code = line.split('\t')
+            self.waiting.pop(int(number)).set_result(int(code))
+        with self.lock:
+            self.ended = True
+            for f in self.waiting.values(): f.set_result(None)
+
+    def compile(self, file, out, dumps, objects):
+        """How `ghc -c` went for a file, or None if this GHC has ended."""
+        said = Future()
+        with self.lock:
+            if self.ended: return None
+            self.count += 1
+            self.waiting[self.count] = said
+            try:
+                self.process.stdin.write('\t'.join([str(self.count), file, out + '.dyn_o', out + '.dyn_hi', dumps, out + '.says', ' '.join(objects)]) + '\n')
+                self.process.stdin.flush()
+            except OSError: return None
+        code = said.result()
+        return None if code is None else subprocess.CompletedProcess([], code, '', read(out + '.says').decode(errors='replace'))
+
+    def end(self):
+        try: self.process.stdin.close()
+        except OSError: pass
+        self.process.wait()
+
+
 class Module:
     def __init__(self, unit, m, words, out):
         self.name, self.file, self.boot = m['name'], m['file'], m['boot']
@@ -102,6 +156,8 @@ class Module:
         self.below, self.helped = [], False
         # How the files with dumps compare, and lines about those that differ
         self.dumps, self.in_dumps = 'same', []
+        # The GHC for all modules of the component, if there is one
+        self.forks = None
 
     def by_ghc(self, out, options=()):
         """What GHC says when it writes the module's files, named `out`."""
@@ -109,8 +165,12 @@ class Module:
         if not self.boot and os.path.exists(self.iface + '-boot'): shutil.copyfile(self.iface + '-boot', out + '.dyn_hi-boot')
         # As the driver names it: it is in strings of the program.
         file = os.path.relpath(self.file, self.dir) if self.file.startswith(self.dir + '/') else self.file
-        def run(objects): return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, *options, file, *objects, '-o', out + '.dyn_o', '-ohi', out + '.dyn_hi'],
-                                                cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
+        def run(objects):
+            if self.forks and options[:1] in ([], ['-dumpdir']) and len(options) < 3:
+                r = self.forks.compile(file, out, options[1] if options else self.dir, objects)
+                if r: return r
+            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, *options, file, *objects, '-o', out + '.dyn_o', '-ohi', out + '.dyn_hi'],
+                                  cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
         r = run([])
         # A splice that runs code of another component of the project
         if r.returncode and self.below and 'find the following symbol' in r.stderr: r, self.helped = run(self.below), True
@@ -149,46 +209,61 @@ class Module:
         return iface, object_, notes
 
 
-def second_look(modules, found):
+def compare_all(modules, jobs, every=None):
+    """What `Module.compare` finds about each of these modules, `jobs` at a time, with a second look. `every` has all modules of the project, if these are only some of them."""
+    found = {}
+    with ThreadPoolExecutor(jobs) as pool:
+        for words in dict.fromkeys(m.words for m in modules):
+            mine = [(i, m) for i, m in enumerate(modules) if m.words == words]
+            forks = Forks(words, mine[0][1].dir) if Forks.program and len(mine) > 1 else None
+            for _, m in mine: m.forks = forks
+            try: found.update(zip((i for i, _ in mine), pool.map(Module.compare, (m for _, m in mine))))
+            finally:
+                if forks: forks.end()
+                for _, m in mine: m.forks = None
+    return second_look(modules, [found[i] for i in range(len(modules))], every or modules)
+
+
+def second_look(modules, found, every):
     """What `Module.compare` has found about each of these modules, after a second look at components with modules that import each other in a circle.
 
     With cabal, one run of `ghc --make` compiles a component. If it has compiled a module before one that reaches only the module's `hs-boot` file, it gives the latter the module
     itself, and so does fhc. `ghc -c` reads the interface of the `hs-boot` file. So if something differs in such a component, `ghc --make` compiles it, too, in a folder of its own.
-    Then only the flag hash may differ, which depends on the folder, and what says where object files are. Object files of one run differ in the order of numbers: they are
-    compared with those that `ghc -c` writes when it finds the interfaces that `ghc --make` had."""
-    def lines(path): return [l for l in shown(path) if not re.match(r'  (flag|interface) hash: |addDependentFile |Loaded package environment ', l)]
-    found, circles = list(found), {m.words for m in modules if m.boot}
+    That shows the order, and with it which interfaces GHC had when it came to a module: with those, `ghc -c` compiles the module once more. What `ghc --make` itself has written can't be
+    compared: it numbers things on from module to module. And what it has read of another package it keeps as the first module needed it, so a module that asks for `-O2` itself doesn't
+    see the unfoldings there if one without `-O` came before."""
+    found, circles = list(found), {m.words for m in every if m.boot}
     for words in {m.words for m, f in zip(modules, found) if m.words in circles and f[:2] != ('same', 'same')}:
         mine = [(i, m) for i, m in enumerate(modules) if m.words == words]
-        folder = os.path.dirname(mine[0][1].out)
-        whole, targets = folder + '/whole', [m.file if m.name == 'Main' else m.name for _, m in mine if not m.boot]
+        # The order in which `ghc --make` compiles them depends on which there are.
+        others = [m for m in every if m.words == words]
+        whole, targets = os.path.dirname(mine[0][1].out) + '/whole', [m.file if m.name == 'Main' else m.name for m in others if not m.boot]
         shutil.rmtree(whole, ignore_errors=True)
         subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '--make', '-j1', '-v0', '-no-link', '@' + words, '-outputdir', whole, '-hisuf', 'dyn_hi', '-osuf', 'dyn_o', *targets,
                         *mine[0][1].below], cwd=mine[0][1].dir, env=ENVIRONMENT, capture_output=True)
-        def theirs(m): return '%s/%s.dyn_hi%s' % (whole, m.name.replace('.', '/'), '-boot' if m.boot else '')
-        def when(m): return os.stat(theirs(m)).st_mtime_ns if os.path.exists(theirs(m)) else None
+        def when(m):
+            path = '%s/%s.dyn_hi%s' % (whole, m.name.replace('.', '/'), '-boot' if m.boot else '')
+            return os.stat(path).st_mtime_ns if os.path.exists(path) else None
+        there = {o.name: o for o in others if not o.boot}
         for i, m in mine:
-            iface, object_, notes = found[i]
-            if (iface, object_) == ('same', 'same') or not when(m): continue
-            if lines(theirs(m)) == lines(m.iface): iface = 'same'
-            if object_ != 'same' and iface == 'same':
-                # The folder with the interfaces: the module itself where it was there before this one
-                had, there = m.out + '.had', {o.name: o for _, o in mine if not o.boot}
-                shutil.rmtree(had, ignore_errors=True)
-                for _, o in mine:
-                    if o.name == m.name: continue
-                    real = o.boot and o.name in there and (when(there[o.name]) or when(m)) < when(m)
-                    link = '%s/%s.dyn_hi%s' % (had, o.name.replace('.', '/'), '-boot' if o.boot else '')
-                    os.makedirs(os.path.dirname(link), exist_ok=True)
-                    os.symlink(there[o.name].iface if real else o.iface, link)
-                if m.by_ghc(m.out + '.again', ['-hidir', had]).returncode == 0:
-                    a, b = read(m.object), read(m.out + '.again.dyn_o')
-                    object_ = 'same' if a == b else 'numbers' if shape(a) == shape(b) else 'different'
-            found[i] = iface, object_, notes
+            if found[i][:2] == ('same', 'same') or not when(m): continue
+            # A folder with the interfaces: the module's own in place of its `hs-boot` file's where `ghc --make` had it
+            had = m.out + '.had'
+            shutil.rmtree(had, ignore_errors=True)
+            for o in others:
+                if o.name == m.name: continue
+                own = o.boot and o.name in there and (when(there[o.name]) or when(m)) < when(m)
+                link = '%s/%s.dyn_hi%s' % (had, o.name.replace('.', '/'), '-boot' if o.boot else '')
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                os.symlink(there[o.name].iface if own else o.iface, link)
+            if m.by_ghc(m.out + '.again', ['-hidir', had]).returncode: continue
+            iface = 'same' if read(m.iface) == read(m.out + '.again.dyn_hi') else 'different'
+            a, b = (read(m.object), read(m.out + '.again.dyn_o')) if not m.boot else ('', '')
+            found[i] = iface, 'same' if a == b else 'numbers' if shape(a) == shape(b) else 'different', [] if iface == 'same' else lines_that_differ(m.out + '.again.dyn_hi', m.iface, 20)
     return found
 
 
-def modules_of(project, out, names=()):
+def modules_of(project, out):
     """What fhc's exact compiler has compiled in the project; GHC's files are to go into the folder `out`."""
     exact = project + '/dist-newstyle/fhc/exact'
     order = json.load(open(exact + '/order.json'))
@@ -211,9 +286,11 @@ def modules_of(project, out, names=()):
             if os.path.islink(links[o]): os.remove(links[o])
             os.symlink(o, links[o])
         return links[o]
-    code = {i: [linked(o) for d in below(u, []) for o in objects.get(d, [])] for i, u in units.items()}
+    # A splice can run a component's C code, too.
+    def foreign(unit): return sorted(glob.glob('%s/dist-newstyle/fhc/o*/%s/gen/foreign/**/*.o' % (glob.escape(project), unit), recursive=True))
+    code = {i: [linked(o) for d in below(u, []) for o in objects.get(d, []) + foreign(d)] for i, u in units.items()}
     for m in modules: m.below = code[m.unit['id']]
-    return [m for m in modules if (not names or m.name in names) and os.path.exists(m.iface)]
+    return [m for m in modules if os.path.exists(m.iface)]
 
 
 def main():
@@ -226,16 +303,17 @@ def main():
         elif project is None: project = os.path.abspath(w)
         else: names.append(w)
     with tempfile.TemporaryDirectory() as temporary:
-        modules = modules_of(project, keep or temporary, names)
+        every = modules_of(project, keep or temporary)
+        modules = [m for m in every if not names or m.name in names]
         count = {}
-        with ThreadPoolExecutor(jobs) as pool:
-            for m, (iface, object_, notes) in zip(modules, second_look(modules, pool.map(Module.compare, modules))):
-                count['interface ' + iface] = count.get('interface ' + iface, 0) + 1
-                if object_: count['object ' + object_] = count.get('object ' + object_, 0) + 1
-                if m.dumps != 'same': count['dumps ' + m.dumps] = count.get('dumps ' + m.dumps, 0) + 1
-                if iface != 'same' or object_ == 'different' or m.dumps != 'same':
-                    print('%s%s: interface %s, object %s%s' % (m.name, ' (boot)' if m.boot else '', iface, object_, '' if m.dumps == 'same' else ', dumps ' + m.dumps))
-                    for l in notes + m.in_dumps: print(l[:300])
+        Forks.prepare(temporary)
+        for m, (iface, object_, notes) in zip(modules, compare_all(modules, jobs, every)):
+            count['interface ' + iface] = count.get('interface ' + iface, 0) + 1
+            if object_: count['object ' + object_] = count.get('object ' + object_, 0) + 1
+            if m.dumps != 'same': count['dumps ' + m.dumps] = count.get('dumps ' + m.dumps, 0) + 1
+            if iface != 'same' or object_ == 'different' or m.dumps != 'same':
+                print('%s%s: interface %s, object %s%s' % (m.name, ' (boot)' if m.boot else '', iface, object_, '' if m.dumps == 'same' else ', dumps ' + m.dumps))
+                for l in notes + m.in_dumps: print(l[:300])
         print('%d modules: %s' % (len(modules), ', '.join('%s %d' % x for x in sorted(count.items()))))
 
 

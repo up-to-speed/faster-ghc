@@ -6,29 +6,29 @@ GHC 9.8.4. The program writes the tables below: what it has found so far.
 <!-- the platforms, written by tests/packages/snapshot.py report --write -->
 | | macOS on arm64 |
 |---|---|
-| packages tried | 2,260 |
-| built with fhc | 2,126 |
+| packages tried | 3,184 |
+| built with fhc | 2,983 |
 | that only cabal with GHC builds | 0 |
-| modules compared with `ghc -c` | 1,771 |
-| both files the same, byte for byte | 1,771 |
+| modules compared with `ghc -c` | 3,902 |
+| both files the same, byte for byte | 3,902 |
 | the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
-| test suites run | 84 |
+| test suites run | 284 |
 | that did something else than when GHC builds them | 0 |
-| plans compared with cabal's | 620 |
+| plans compared with cabal's | 625 |
 | other plans than cabal's | 0 |
 <!-- end of the platforms -->
-
-"Linux on x86-64" ran on a Mac with Apple silicon, whose Rosetta translates the programs.
 
 ## The packages of a Stackage snapshot
 
 Each package is a project of its own. In this order:
 
 1. fhc builds all its components from nothing, with test suites, benchmarks and `optimization: False`. What the package needs from the snapshot, fhc builds, too.
-2. `ghc -O0 -c` compiles each module that fhc has compiled, and both files, `.hi` and `.o`, have to be the same in every byte. Where modules import each other in a circle,
-   `ghc -c` gets the interfaces that `ghc --make` would have used.
-3. The test suites run. One that fails, or that takes more than a minute, runs again as GHC builds it, and has to do the same there.
+2. GHC compiles modules that fhc has compiled, at most 40 of each package at first, chosen by chance. It does so as `ghc -O0 -c` does, and both files, `.hi` and `.o`, have to be the same
+   in every byte. To save time GHC starts only once for a component and compiles every module in a copy of itself (`tests/packages/forks.hs`). Where modules import each other in a circle,
+   it gets the interfaces that `ghc --make` would have used.
+3. The test suites run. One that fails, or that takes more than a minute, runs again as GHC builds it, and has to do the same there. If it only takes too long and all modules are the
+   same, it doesn't run again.
 4. The real cabal plans the project, and has to choose the same versions and flags. `tests/packages/plans.py` asks that about all packages of the snapshot, without building them.
 
 The packages that the most others need come first. A package that cabal and GHC can't build on this Mac either, say because a C library is missing, isn't held against fhc.
@@ -36,98 +36,94 @@ The packages that the most others need come first. A package that cabal and GHC 
 ## The Mac in detail
 
 <!-- written by tests/packages/snapshot.py report --write -->
-fhc has tried 2,260 of the 3,184 packages in lts-23.28, those first that the most others need. For 63 of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.
+fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.
 
 | Packages | |
 |---|---|
-| built with fhc | 2,126 |
-| .. where GHC compiled nothing | 2,057 |
-| .. which fhc left to cabal | 29 |
-| .. with these components | 2,096 libraries, 35 sublibraries, 238 programs, 1,319 test suites, 259 benchmarks |
+| built with fhc | 2,983 |
+| .. where GHC compiled nothing | 2,897 |
+| .. which fhc left to cabal | 40 |
+| .. with these components | 2,929 libraries, 42 sublibraries, 381 programs, 1,802 test suites, 318 benchmarks |
 | built by cabal with GHC, but not by fhc | 0 |
-| that nobody can build here | 134 |
-| time for all components of one: half of them take less than | 0.3 s |
-| 19 of 20 take less than | 4.8 s |
+| that nobody can build here | 201 |
+| time for all components of one: half of them take less than | 0.4 s |
+| 19 of 20 take less than | 5.3 s |
 
 | Modules of these packages | |
 |---|---|
-| all, with tests and benchmarks | 28,892 |
-| compiled by GHC | 144 |
-| compared with `ghc -c` | 1,771 |
-| both files the same, byte for byte | 1,771 |
+| all, with tests and benchmarks | 37,840 |
+| compiled by GHC | 155 |
+| compared with `ghc -c` | 3,902, from 449 packages |
+| both files the same, byte for byte | 3,902 |
 | the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
 
 | Test suites of these packages | |
 |---|---|
-| run | 84 |
-| passed | 71 |
-| failed or took too long, as they do when GHC builds them | 13 |
+| run | 284 |
+| passed | 233 |
+| failed or took too long, as they do when GHC builds them | 48 |
 | did something else than when GHC builds them | 0 |
+| failed, and we have no run with GHC to compare with | 3 |
 
 | Plans | |
 |---|---|
-| compared with cabal's | 620 |
-| the same | 620 |
+| compared with cabal's | 625 |
+| the same | 625 |
 
 ### Modules that GHC compiled
 
 | Reason | Modules | Packages | For example |
 |---|---|---|---|
-| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 34 | 4 | clash-prelude-1.8.2 |
-| it asks for -fplugin GHC.TypeLits.Normalise | 17 | 5 | clash-prelude-1.8.2 |
-| type checker: a splice that uses addCorePlugin | 15 | 3 | generic-optics-2.2.1.0 |
-| it asks for -fplugin Test.Inspection.Plugin | 10 | 4 | generic-lens-2.2.2.0 |
+| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 35 | 5 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.Normalise | 18 | 6 | clash-prelude-1.8.2 |
+| type checker: a splice that uses addCorePlugin | 16 | 4 | generic-optics-2.2.1.0 |
+| it asks for -fplugin Test.Inspection.Plugin | 11 | 5 | generic-lens-2.2.2.0 |
+| it asks for -fplugin Test.Tasty.AutoCollect.ConvertTest | 10 | 2 | persistent-mtl-0.5.1 |
+| type checker: a splice that uses addTopDecls | 10 | 3 | apecs-physics-0.4.6 |
 | it asks for -fplugin GHC.TypeLits.Extra.Solver | 9 | 1 | clash-prelude-1.8.2 |
+| it asks for -F | 7 | 5 | generic-arbitrary-1.0.1.2 |
 | it asks for -ddump-simpl | 7 | 3 | clash-prelude-1.8.2 |
-| type checker: a splice that uses a question that fhc can't answer | 7 | 1 | aeson-typescript-0.6.4.0 |
-| type checker: a splice that uses addTopDecls | 7 | 2 | apecs-physics-0.4.6 |
-| fhc sees an error: .. error: Could not find module | 6 | 1 | distributed-process-tests-0.5.2 |
 | it asks for -fplugin Test.Tasty.Inspection.Plugin | 6 | 4 | infinite-list-0.1.2 |
 | it asks for -fplugin GHC.TypeLits.Presburger | 4 | 2 | ghc-typelits-presburger-0.7.4.2 |
-| fhc sees an error: .. error: .. file not found | 3 | 2 | cryptonite-openssl-0.7 |
+| it asks for -fplugin Plugin.TypeCheck.Nat.Simple | 4 | 2 | ranged-list-0.1.2.1 |
+| it asks for -fplugin Data.Type.Natural.Presburger.MinMaxSolver | 3 | 2 | sized-1.1.0.2 |
+| it asks for -pgmP cpphs --layout --hashes --cpp | 3 | 1 | HTF-0.15.0.2 |
 | it is compiled with -fplugin Debug.Breakpoint | 3 | 1 | breakpoint-0.1.5.0 |
-| it asks for -F | 2 | 2 | generic-arbitrary-1.0.1.2 |
-| it asks for -fplugin Data.Type.Natural.Presburger.MinMaxSolver | 2 | 1 | type-natural-1.3.0.2 |
-| type checker: a splice that uses reifyAnnotations | 2 | 1 | clash-prelude-1.8.2 |
+| type checker: a splice that uses reifyAnnotations | 3 | 2 | clash-prelude-1.8.2 |
 | dependent-sum-0.7.2.0-inplace is compiled with -trust base | 1 | 1 | dependent-sum-0.7.2.0 |
 | fast-builder-0.1.5.0-inplace-aeson is compiled with -g | 1 | 1 | fast-builder-0.1.5.0 |
-| fhc sees an error: .. error: 'sysexits.h' file not found | 1 | 1 | exit-codes-1.0.0 |
-| fhc sees an error: .. error: TcRnUnsolved: (GHC.Prim.~# GHC.Types.Type - (f_aHL $ (GHC.Types.List a_aHQ)) -) (known_tycon: the interface isn't there) | 1 | 1 | generic-data-functions-0.6.0 |
 | it asks for -ddump-rule-rewrites | 1 | 1 | concise-0.1.0.1 |
 | it asks for -fhpc | 1 | 1 | inspection-testing-0.5.0.3 |
 | it asks for -fplugin Effectful.Plugin | 1 | 1 | effectful-plugin-1.1.0.4 |
-| it asks for -fplugin Plugin.TypeCheck.Nat.Simple | 1 | 1 | typecheck-plugin-nat-simple-0.1.0.9 |
+| it asks for -fplugin RecordDotPreprocessor | 1 | 1 | record-dot-preprocessor-0.2.17 |
 | it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
-| type checker: in a splice: no type Clash.Netlist.Types.HasIdentifierSet (no type Clash.Netlist.Types.HasIdentifierSet) | 1 | 1 | clash-lib-1.8.2 |
-| type checker: known_tycon: the interface isn't there | 1 | 1 | composition-1.0.2.2 |
-| type checker: no type Clash.Core.Term.Term | 1 | 1 | clash-lib-1.8.2 |
+| type checker: a splice that uses the code of a splice can't be linked | 1 | 1 | pcre2-2.2.2 |
 
 ### What fhc left to cabal
 
-| Reason | Packages |  | For example |
-|---|---|---|---|
-| has build-type Custom | 20 | 20 | Agda-2.7.0.1 |
-| has build-type Configure | 5 | 5 | curl-1.3.8 |
-| src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | 1 | bz2-1.0.1.2 |
-| src/Codec/Compression/Heatshrink/Internal.chs needs a preprocessor fhc doesn't run | 1 | 1 | heatshrink-0.1.0.0 |
-| src/Exomizer/Extern/Args.chs needs a preprocessor fhc doesn't run | 1 | 1 | exomizer-1.0.0 |
-| the project asks for -fhpc | 1 | 1 | xml-picklers-0.3.6 |
+| Reason | Packages | For example |
+|---|---|---|
+| has build-type Custom | 30 | Agda-2.7.0.1 |
+| has build-type Configure | 6 | curl-1.3.8 |
+| src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | bz2-1.0.1.2 |
+| src/Codec/Compression/Heatshrink/Internal.chs needs a preprocessor fhc doesn't run | 1 | heatshrink-0.1.0.0 |
+| src/Exomizer/Extern/Args.chs needs a preprocessor fhc doesn't run | 1 | exomizer-1.0.0 |
+| the project asks for -fhpc | 1 | xml-picklers-0.3.6 |
 
 ### What nobody can build here
 
-| Reason | Packages |  | For example |
-|---|---|---|---|
-| a library for `pkg-config` is missing | 83 | 83 | Chart-cairo-1.9.4.1 |
-| a C library is missing | 23 | 23 | ALUT-2.4.0.3 |
-| a C header is missing | 12 | 12 | bnb-staking-csvs-0.2.2.0 |
-| a package that it needs can't be built here | 7 | 7 | Clipboard-2.3.2.2 |
-| no plan fits this Mac | 3 | 3 | haskoin-store-data-1.4.0 |
-| a program is missing, such as `mysql_config` | 2 | 2 | mysql-0.2.1 |
-| Error: setup: ******************************************************************************** The configuration process failed to locate your CUDA installation | 1 | 1 | cuda-0.11.0.1 |
-| In file included from freetype2/src/gzip/ftgzip.c:73:0: error: In file included from freetype2/src/gzip/zlib.h:34:0: error: .. | 1 | 1 | freetype2-0.2.0 |
-| cbits/cycles.c:55:2: error: error: Unsupported OS/architecture/compiler! 55 \| #error Unsupported OS/architecture/compiler! \| ^ \| 55 \| #error Unsupported OS/arch | 1 | 1 | gauge-0.2.5 |
-| it isn't for macOS | 1 | 1 | lzma-clib-5.2.2 |
+| Reason | Packages | For example |
+|---|---|---|
+| a library for `pkg-config` is missing | 112 | Chart-cairo-1.9.4.1 |
+| a C library is missing | 59 | ALUT-2.4.0.3 |
+| its C code doesn't compile on a Mac | 8 | freetype2-0.2.0 |
+| a program is missing, such as `mysql_config` | 7 | cuda-0.11.0.1 |
+| no plan fits this Mac | 6 | Win32-notify-0.3.0.3 |
+| a C header is missing | 3 | btrfs-0.2.1.0 |
+| its Haskell code doesn't compile | 3 | OrderedBits-0.0.2.0 |
+| it isn't for macOS | 2 | lzma-clib-5.2.2 |
+| took more than 900 s | 1 | stack-3.1.1 |
 <!-- end -->
 
 ## Projects from GitHub
@@ -147,6 +143,18 @@ and everything from Hackage below them, and builds it again. Then the module tha
 | [wai](https://github.com/yesodweb/wai/tree/f454905d22bb) | 12 | 205 | yes | 470 | 0 | 251.7 s | 0.1 s | `Network.Wai` | 1 module | 2.8 s |
 | [yesod](https://github.com/yesodweb/yesod/tree/3842c9cc6eb9) | 14 | 290 | yes | 277 | 0 | 212.5 s | 0.1 s | `Yesod.Core` | 2 modules | 0.8 s |
 <!-- end of the projects -->
+
+### Commit after commit
+
+**Whoever pulls every change of Cubix gets the same files as from a build from nothing, in a third of the time.** `tests/packages/history.py` takes the last commits of a project that change
+something to build, and builds each on top of the last build. Right after each build another one must find nothing to do. Then it builds the same commit from nothing in the same place: exit code,
+messages, plan, interfaces and object files must be the same, and what fhc refuses GHC must refuse for the same mistakes. The times are from the slow cores, too.
+
+<!-- written by tests/packages/history.py report --write -->
+| Project | Commits | .. that nobody can build | Modules | .. compiled for a commit | Time for a commit | .. for 95 % of them at most | From nothing | Files compared | .. that differ |
+|---|---|---|---|---|---|---|---|---|---|
+| [cubix](https://github.com/cubix-framework/cubix) | 40 | 17 | 252 | 5 | 1.0 s | 6.2 s | 3.0 s | 8,178 | 0 |
+<!-- end of the histories -->
 
 ## Kinds of packages, and ways to build them
 
@@ -228,11 +236,14 @@ Different on purpose:
     tests/packages/snapshot.py fetch                                # the packages and the index of Hackage: 1.5 GB
     tests/packages/snapshot.py run --compare --tests --plan         # works for a minute, and goes on there the next time
     tests/packages/snapshot.py run --compare --tests aeson          # one package
+    tests/packages/snapshot.py run --compare --most 40              # at most 40 modules of each package
     tests/packages/plans.py run --minutes 60                        # has fhc and cabal plan packages
     tests/packages/snapshot.py report
 
     tests/packages/projects.py fetch shellcheck                     # one of the projects from GitHub, and the packages it needs
     tests/packages/projects.py run shellcheck
+    tests/packages/history.py fetch shellcheck                      # its last thirty commits
+    tests/packages/history.py run shellcheck
 
 **Each package has a sandbox**, because it is other people's programs: they reach no other computer, write only to their own folder, don't see your home folder, and can end only processes in the same
 sandbox. They have 8 GB of memory, and one minute for a test suite. They can reach servers on this Mac, so `run --tests` refuses to start while a database listens at its usual port: tests of

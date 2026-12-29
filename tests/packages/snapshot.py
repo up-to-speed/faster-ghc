@@ -5,6 +5,7 @@ snapshot.py fetch                       gets the snapshot's lists, its packages 
 snapshot.py order [N]                   the packages in the order of their turns, with how many others need each
 snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones that nobody has built, and prints a line about each
     --compare           compiles every module that fhc compiled with `ghc -c`, too, and compares the files
+    --most N            compares at most N modules of each package: always the same ones, chosen by chance
     --tests             runs the test suites; what fails runs again as GHC builds it
     --plan              has the real cabal plan each package, too, and compares the plans
     --with OPTION       gives GHC this option, too, for the modules of the package. The results go into a folder of their own beside results/ and don't count for the report.
@@ -12,7 +13,8 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --minutes M         begins nothing new after M minutes (default: 1)
     --first N           only the first N packages of the order
     --again [STATE..]   those that another fhc has left in one of these states, such as `failed`; without a state all that it has built. With --compare, `uncompared` are
-                        those whose modules haven't been compared, also if this fhc has built them
+                        those of which not so many modules have been compared yet, also if this fhc has built them: in turn the one that the most others need
+                        and the one with the most modules
     -j N                processes at once for each package (default: 2)
     --limit S           seconds that one command may take (default: 900)
     --suite S           seconds that a test suite may take (default: 60)
@@ -33,8 +35,7 @@ as those of pkg-config and other programs that packages look for. GHC 9.8.4 and 
 
 The packages are other people's programs. On a Mac, all that happens with one of them happens in one sandbox, which `run` starts for it: without network except for servers on this
 Mac, with write access only to the package's folder and the cache, without a look at your home folder, and with signals only for processes in the same sandbox."""
-import calendar, ctypes, errno, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, time
-from concurrent.futures import ThreadPoolExecutor
+import calendar, ctypes, errno, glob, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -453,14 +454,18 @@ class Package:
     def build_most(self):
         """Builds all components. Without the benchmarks if there is no plan with them, or if cabal and GHC can't build them either, and then without the tests. True if that went well."""
         r = self.result
+        # fhc leaves a package with another build type to cabal. In this store, GHC compiles what such packages need only once for all of them.
+        store = [] if self.about['build_type'] == 'Simple' else [f'--store-dir={CACHE}/original']
         for tests, benchmarks in ((True, True), (True, False), (False, False)):
             self.project(tests, benchmarks)
-            built = self.command('build', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'])
+            built = self.command('build', [FHC, *store, 'build', 'all', '-v2', f'-j{self.options.jobs}'])
             if not built.code and not built.why: break
             planless = built.code and re.search(r'Could not resolve dependencies|\[Cabal-7107\]', built.text)
             state, why = 'no plan' if planless else 'stopped' if built.why else 'failed', built.why or message(built.text)
-            original = None if planless else self.judge(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
-            if original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
+            # If cabal, to which fhc has left the package, takes too long, there is nothing to ask it.
+            slow = built.why and 'by cabal' in told(built.text)
+            original = None if planless or slow else self.judge(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
+            if slow or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
         notes = read_json(self.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules']
@@ -510,20 +515,32 @@ class Package:
         each.GHC = tool('ghc')
         each.ENVIRONMENT = environment(self.folder, self.folder + '/home')
         plan = read_json(self.folder + '/dist-newstyle/fhc/plan.json', {'units': []})
-        each.ENVIRONMENT['PATH'] = ':'.join([*dict.fromkeys(d for u in plan['units'] for d in u['tool_dirs']), each.ENVIRONMENT['PATH']])
-        modules = [m for m in each.modules_of(self.folder, out) if f'{m.unit["id"]} {m.name}{" (boot)" if m.boot else ""}' not in given]
+        # Modules can go through programs of other packages and of this one.
+        own = glob.glob(self.folder + '/dist-newstyle/build/*/*/*/x/*/noopt/build/*/')
+        each.ENVIRONMENT['PATH'] = ':'.join([*dict.fromkeys(d for u in plan['units'] for d in u['tool_dirs']), *own, each.ENVIRONMENT['PATH']])
+        every = each.modules_of(self.folder, out)
+        modules = [m for m in every if f'{m.unit["id"]} {m.name}{" (boot)" if m.boot else ""}' not in given]
+        all_ = len(modules)
+        if self.options.most:
+            by_chance = sorted(modules, key=lambda m: hashlib.sha256(f'{m.unit["id"]} {m.name} {m.boot}'.encode()).digest())
+            modules = [m for m in modules if m in by_chance[:self.options.most]]
+        each.Forks.prepare(CACHE)
         same, others = 0, {}
-        with ThreadPoolExecutor(self.options.jobs) as pool:
-            for m, (iface, object_, notes) in zip(modules, each.second_look(modules, pool.map(each.Module.compare, modules))):
-                if (iface, object_, m.dumps) == ('same', 'same', 'same'): same += 1
-                else: others[os.path.relpath(m.out, out)] = {'interface': iface, 'object': object_, **({} if m.dumps == 'same' else {'dumps': m.dumps}), 'lines': [l[:300] for l in notes + m.in_dumps[:40]]}
-        self.result['compared'] = {'modules': len(modules), 'same': same, 'others': others, 'seconds': round(time.time() - began, 2)}
+        for m, (iface, object_, notes) in zip(modules, each.compare_all(modules, self.options.jobs, every)):
+            if (iface, object_, m.dumps) == ('same', 'same', 'same'): same += 1
+            else: others[os.path.relpath(m.out, out)] = {'interface': iface, 'object': object_, **({} if m.dumps == 'same' else {'dumps': m.dumps}), 'lines': [l[:300] for l in notes + m.in_dumps[:40]]}
+        self.result['compared'] = {'modules': len(modules), 'of': all_, 'same': same, 'others': others, 'seconds': round(time.time() - began, 2)}
 
     def run_tests(self):
         """Runs each suite. One that fails or doesn't end in time runs again as GHC builds it: it is fhc's failure only if it passes then, or other tests fail."""
         suites = [c[5:] for c in self.result['components'] if c.startswith('test:')]
         found = self.result['suites'] = {s: {'fhc': self.run_suite(s, 'fhc')} for s in suites}
-        failed = [s for s in suites if found[s]['fhc']['code']]
+        # A suite that only takes too long needs no second look if GHC makes the same files of all modules: then it takes as long.
+        compared = self.result.get('compared', {'of': 0, 'same': -1})
+        if compared['same'] == compared.get('of') and not self.result['by_ghc']:
+            for s in suites:
+                if 'stopped' in found[s]['fhc']: found[s]['ghc'] = {**found[s]['fhc'], 'by': 'the same modules'}
+        failed = [s for s in suites if found[s]['fhc']['code'] and 'ghc' not in found[s]]
         if not failed: return
         self.clean()
         built = self.command('build-ghc', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
@@ -539,14 +556,22 @@ class Package:
 
 def failures(text):
     """What a test program says about tests that failed, without times."""
+    # A database that isn't there refuses connections in other words each time.
+    text = re.sub(r'connection to server at .*', 'no connection', text)
     lines = [re.sub(r'\(?\b\d+(\.\d+)?\s*(ms|s|sec|seconds)\b\)?', '', l).strip() for l in text.splitlines() if re.search(r'FAIL|✘|\b[Ff]ailed\b|\d+ failures?\b|Failures: |ERROR|uncaught exception', l)]
     return sorted({l[:300] for l in lines if not l.startswith(('Tests failed for', 'Test suite '))})[:60]
+
+
+def is_open(suite):
+    """Whether tests fail as fhc builds them, and nobody knows what they do as GHC builds them: that took too long, or GHC can't build them."""
+    ours, theirs = suite['fhc'], suite.get('ghc')
+    return bool(ours['code'] and 'stopped' not in ours and (not theirs or theirs['code'] == -1 or 'stopped' in theirs))
 
 
 def is_worse(suite):
     """Whether a test suite does something else as fhc builds it than as GHC does."""
     ours, theirs = suite['fhc'], suite.get('ghc')
-    return bool(ours['code'] and theirs and theirs['code'] != -1 and (not theirs['code'] or set(ours.get('failures', [])) - set(theirs.get('failures', [])) or 'stopped' in ours and 'stopped' not in theirs))
+    return bool(ours['code'] and theirs and not is_open(suite) and (not theirs['code'] or set(ours.get('failures', [])) - set(theirs.get('failures', [])) or 'stopped' in ours and 'stopped' not in theirs))
 
 
 def told(text):
@@ -610,8 +635,11 @@ def program_hash():
 
 # What came of it.
 
+# On a Mac `hset.json` and `HSet.json` are one file. So the package with the capital letters gets this in its file's name, if there is another one without them.
+CAPITAL = '.capital'
+
 def results():
-    return {f[:-5]: read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')} if os.path.isdir(RESULTS) else {}
+    return {f[:-5].removesuffix(CAPITAL): read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')} if os.path.isdir(RESULTS) else {}
 
 
 def plans(all_):
@@ -629,8 +657,15 @@ def states(r):
     if any(m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
     if r.get('plan', {}).get('same') is False: found.append('plan')
     if (r.get('original') or {'code': 1})['code'] == 0: found.append('ours')
-    if r.get('state') == 'built' and r.get('modules') and 'compared' not in r and 'by cabal' not in r: found.insert(0, 'uncompared')
+    if lacks_modules(r, 0): found.insert(0, 'uncompared')
     return found
+
+
+def lacks_modules(r, most):
+    """Whether modules of a package are still to be compared, if `most` of each are enough. 0 stands for all."""
+    if r.get('state') != 'built' or not r.get('modules') or 'by cabal' in r: return False
+    c = r.get('compared')
+    return not c or c['modules'] < min(most or c.get('of', 0), c.get('of', 0))
 
 
 def line(r):
@@ -641,7 +676,7 @@ def line(r):
     if 'by cabal' in r: parts.append('left to cabal: ' + r['by cabal'])
     if 'seconds' in r: parts.append(f'{r["seconds"]:.1f} s')
     if c := r.get('compared'): parts.append(f'{c["same"]} of {c["modules"]} the same' + ''.join(f', {k}: {v["interface"]}/{v["object"]}' + (', other dumps' if 'dumps' in v else '') for k, v in list(c['others'].items())[:3]))
-    if s := r.get('suites'): parts.append(f'{sum(not x["fhc"]["code"] for x in s.values())} of {len(s)} suites pass' + ''.join(f', {n}: ' + ("other than GHC's" if is_worse(x) else "as GHC's") for n, x in s.items() if 'ghc' in x))
+    if s := r.get('suites'): parts.append(f'{sum(not x["fhc"]["code"] for x in s.values())} of {len(s)} suites pass' + ''.join(f', {n}: ' + ("other than GHC's" if is_worse(x) else "not compared" if is_open(x) else "as GHC's") for n, x in s.items() if 'ghc' in x))
     if 'plan' in r: parts.append('the same plan' if r['plan'].get('same') else 'another plan')
     if r['state'] in ('failed', 'stopped', 'lost', 'no plan'):
         if r.get('original'): parts.append('cabal builds it' if not r['original']['code'] else f'{r["original"].get("by", "cabal")} cannot either')
@@ -701,14 +736,15 @@ def tables(s, all_):
     suites = [x for r in built for x in r.get('suites', {}).values()]
     by_ghc = [(r['package'], why) for r in built for why in r['by_ghc'].values()] + [(r['package'], r['all by GHC']) for r in built if 'all by GHC' in r]
     differ = [(r['package'], m.split('/', 1)[1], v) for r in built for m, v in r.get('compared', {}).get('others', {}).items()]
-    seconds = sorted(r['seconds'] for r in built)
+    seconds = sorted(r.get('best', r['seconds']) for r in built)
     at = lambda share: f'{seconds[int(share * (len(seconds) - 1))]:.1f} s' if seconds else '-'
     kinds = {}
     for r in built:
         for c in r['components']: kinds[c.split(':')[0] if c != 'lib' else 'library'] = kinds.get(c.split(':')[0] if c != 'lib' else 'library', 0) + 1
     first = sum(1 for r in rs if r.get('first'))
     words = {'library': 'libraries', 'lib': 'sublibraries', 'flib': 'foreign libraries', 'exe': 'programs', 'test': 'test suites', 'bench': 'benchmarks', 'setup': ''}
-    out = [f'fhc has tried {len(rs):,} of the {len(s.packages):,} packages in {s.name}, those first that the most others need.'
+    whole = len(rs) == len(s.packages)
+    out = [(f'fhc has tried all {len(rs):,} packages in {s.name}.' if whole else f'fhc has tried {len(rs):,} of the {len(s.packages):,} packages in {s.name}, those first that the most others need.')
            + (f' For {first:,} of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.' if first else ''), '', '| Packages | |', '|---|---|',
            f'| built with fhc | {len(built):,} |',
            f'| .. where GHC compiled nothing | {count(lambda r: not r["by_ghc"] and "all by GHC" not in r and "by cabal" not in r, built)} |',
@@ -719,18 +755,20 @@ def tables(s, all_):
            f'| time for all components of one: half of them take less than | {at(0.5)} |', f'| 19 of 20 take less than | {at(0.95)} |', '',
            '| Modules of these packages | |', '|---|---|',
            f'| all, with tests and benchmarks | {total(lambda r: r["modules"]):,} |', f'| compiled by GHC | {total(lambda r: len(r["by_ghc"])):,} |',
-           f'| compared with `ghc -c` | {sum(c["modules"] for c in compared):,} |', f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
+           f'| compared with `ghc -c` | {sum(c["modules"] for c in compared):,}, from {sum(c["modules"] > 0 for c in compared):,} packages |', f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
            f'| the same but for numbers in names that nobody sees | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) == ("same", "numbers")):,} |',
            f'| different | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) != ("same", "numbers")):,} |', '',
            '| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
-           f'| failed or took too long, as they do when GHC builds them | {count(lambda x: x["fhc"]["code"] and not is_worse(x), suites)} |', f'| did something else than when GHC builds them | {count(is_worse, suites)} |', '',
+           f'| failed or took too long, as they do when GHC builds them | {count(lambda x: x["fhc"]["code"] and not is_worse(x) and not is_open(x), suites)} |', f'| did something else than when GHC builds them | {count(is_worse, suites)} |',
+           *([f'| failed, and we have no run with GHC to compare with | {count(is_open, suites)} |'] if count(is_open, suites) else []), '',
            '| Plans | |', '|---|---|', f'| compared with cabal\'s | {len(plans(all_)):,} |', f'| the same | {sum(p["same"] for p in plans(all_).values()):,} |', '']
     out += table('Modules that GHC compiled', ('Reason', 'Modules', 'Packages', 'For example'), grouped(by_ghc))
-    out += table('What fhc left to cabal', ('Reason', 'Packages', '', 'For example'), grouped([(r['package'], in_package(r['by cabal']).replace(re.sub(r'-[0-9.]+$', '', r['package']) + ' ', '', 1)) for r in built if 'by cabal' in r]))
+    once = lambda pairs: [(why, n, example) for why, n, _, example in grouped(pairs)]
+    out += table('What fhc left to cabal', ('Reason', 'Packages', 'For example'), once([(r['package'], in_package(r['by cabal']).replace(re.sub(r'-[0-9.]+$', '', r['package']) + ' ', '', 1)) for r in built if 'by cabal' in r]))
     out += table('What only cabal with GHC builds', ('Package', 'Why'), [(r['package'], short(r['why'])) for r in rs if 'ours' in states(r)])
     out += table('Modules that differ', ('Package', 'Module', 'Interface', 'Object file'), [(p, m, v['interface'], v['object']) for p, m, v in differ])
     out += table('Test suites that did something else', ('Package', 'Suite', 'With fhc'), [(r['package'], n, short('; '.join(x['fhc'].get('failures', [])) or x['fhc'].get('stopped', ''))) for r in built for n, x in r.get('suites', {}).items() if is_worse(x)])
-    out += table('What nobody can build here', ('Reason', 'Packages', '', 'For example'), grouped([(r['package'], obstacle(r['why'])) for r in rs if r['state'] != 'built' and 'ours' not in states(r)]))
+    out += table('What nobody can build here', ('Reason', 'Packages', 'For example'), once([(r['package'], obstacle(r['why'] + (r.get('original') or {}).get('why', ''))) for r in rs if r['state'] != 'built' and 'ours' not in states(r)]))
     return '\n'.join(out)
 
 
@@ -759,17 +797,18 @@ def obstacle(why):
     """What keeps cabal from building a package, in a few words."""
     for pattern, words in ((r'pkg-config package|The pkg-config', 'a library for `pkg-config` is missing'), (r'Missing \(or bad\) (?:header file|C librar)|Missing dependency on a foreign library|library not found for', 'a C library is missing'),
                            (r'configure: error: .*(?:not found|cannot be built)', 'a C library is missing'), (r"file not found|\.h' file", 'a C header is missing'),
-                           (r"The program '\S+' is required but it could not be found", 'a program is missing, such as `mysql_config`'),
+                           (r"The program '\S+' is required but it could not be found|couldn't find the executable|locate your CUDA", 'a program is missing, such as `mysql_config`'),
                            (r'could not execute: \S+', "its description doesn't name a program that it runs, such as `hspec-discover`"),
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),
-                           (r"it can't be built", "a package that it needs can't be built here")):
+                           (r"it can't be built", "a package that it needs can't be built here"),
+                           (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', "its Haskell code doesn't compile")):
         if re.search(pattern, why): return words
     return short(why)[:160]
 
 
 class Options:
     compare = tests = plan = keep = False
-    minutes, first, jobs, again = 1.0, 0, 2, None
+    minutes, first, jobs, again, most = 1.0, 0, 2, None, 0
     more = ()
 
 
@@ -779,11 +818,12 @@ def options(words):
     while words:
         w = words.pop(0)
         if w in ('--compare', '--tests', '--plan', '--keep'): setattr(o, w[2:], True); how.append(w); continue
-        value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with') else ''
-        if w in ('-j', '--limit', '--suite', '--memory', '--with'): how += [w, value]
+        value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with', '--most') else ''
+        if w in ('-j', '--limit', '--suite', '--memory', '--with', '--most'): how += [w, value]
         if w == '--minutes': o.minutes = float(value)
         elif w == '--first': o.first = int(value)
         elif w == '-j': o.jobs = int(value)
+        elif w == '--most': o.most = int(value)
         elif w == '--limit': Limits.seconds = int(value)
         elif w == '--suite': Limits.suite = int(value)
         elif w == '--memory': Limits.memory = int(value) << 30
@@ -795,6 +835,13 @@ def options(words):
     return o, names, how
 
 
+def widest_first(order):
+    """Packages in turn from two lists, so that the numbers mean something if the comparison stops early: those that the most others need, and those with the most modules."""
+    known = results()
+    largest = sorted(order, key=lambda n: -known.get(n, {}).get('modules', 0))
+    return list(dict.fromkeys(n for pair in zip(order, largest) for n in pair))
+
+
 def run_packages(words):
     o, names, how = options(words)
     s, began = Snapshot(), time.time()
@@ -804,16 +851,21 @@ def run_packages(words):
     folder = RESULTS + re.sub(r'[^\w-]+', '_', ''.join(o.more))
     os.makedirs(folder, exist_ok=True)
     this = program_hash()
-    for name in names or s.order[:o.first or None]:
+    order = s.order[:o.first or None]
+    for name in names or (widest_first(order) if o.again and 'uncompared' in o.again else order):
         if time.time() - began > o.minutes * 60: break
-        before = read_json(os.path.join(folder, name + '.json'), None)
+        file = os.path.join(folder, name + (CAPITAL if name != name.lower() and name.lower() in s.packages else '') + '.json')
+        before = read_json(file, None)
         if before and not names:
-            in_these = o.again is not None and (not o.again or set(o.again) & set(states(before)))
-            if not in_these or before.get('fhc') == this and not (o.compare and 'uncompared' in o.again and 'uncompared' in states(before)): continue
+            lacks = o.compare and lacks_modules(before, o.most)
+            in_these = o.again is not None and (not o.again or set(o.again) - {'uncompared'} & set(states(before)) or 'uncompared' in o.again and lacks)
+            if not in_these or before.get('fhc') == this and not ('uncompared' in o.again and lacks): continue
         turn = Turn(s, name)
         if not turn.claim(): continue
         r = turn.take(how, o.keep)
-        write(os.path.join(folder, name + '.json'), json.dumps(r, indent=1))
+        # The best time so far: a Mac on battery gives such a long run only slow cores.
+        if r['state'] == 'built': r['best'] = min([r['seconds'], *(before[k] for k in ('seconds', 'best') if before and before.get('state') == 'built' and k in before)])
+        write(file, json.dumps(r, indent=1))
         print(line(r), flush=True)
 
 
