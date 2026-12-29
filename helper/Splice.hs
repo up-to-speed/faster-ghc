@@ -4,7 +4,7 @@
 --
 -- Usage: @splice SOCKET LIBDIR IDLE@
 --
--- * SOCKET: the Unix socket to listen on.
+-- * SOCKET: the Unix socket to listen on, or a named pipe if the file's name starts with @door-@.
 -- * LIBDIR: GHC's library directory.
 -- * IDLE: seconds without a client after which the server exits.
 --
@@ -36,7 +36,7 @@ import Data.Foldable (toList)
 import Data.Int (Int64)
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
-import Data.List (intercalate, sort)
+import Data.List (intercalate, isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Ratio (denominator, numerator)
@@ -60,11 +60,12 @@ import System.Mem (performMajorGC)
 import System.Posix.DynamicLinker (RTLDFlags (..), dlopen, undl)
 import System.Posix.Env (getEnvironment, setEnvironment)
 import System.Posix.Internals (withFilePath)
-import System.Posix.Files (fileSize, getFdStatus, setFdSize)
+import System.Posix.Files (createNamedPipe, fileSize, getFdStatus, setFdSize)
 import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileFlags, dup, dupTo, fdToHandle, fdReadBuf, fdSeek, fdWriteBuf, openFd, stdError, stdOutput)
 import System.Posix.Process (exitImmediately, getProcessID)
 import System.Posix.Types (CSsize (..), Fd (..))
 import System.Exit (ExitCode (..))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.Timeout (timeout)
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -104,6 +105,23 @@ foreign import ccall unsafe "bind" c_bind :: CInt -> Ptr () -> CUInt -> IO CInt
 foreign import ccall unsafe "listen" c_listen :: CInt -> CInt -> IO CInt
 foreign import ccall interruptible "accept" c_accept :: CInt -> Ptr () -> Ptr () -> IO CInt
 foreign import ccall unsafe "recv" c_recv :: CInt -> Ptr () -> CSize -> CInt -> IO CSsize
+foreign import ccall interruptible "read" c_read :: CInt -> Ptr () -> CSize -> IO CSsize
+foreign import ccall interruptible "poll" c_poll :: Ptr () -> CULong -> CInt -> IO CInt
+
+-- | A connection: what comes from the client, and what goes to it. A socket is both.
+data Line = Line { from, to :: !Fd }
+
+hangUp :: Line -> IO ()
+hangUp (Line a b) = ignoringIO (closeFd a) >> unless (a == b) (ignoringIO (closeFd b))
+
+-- | Listen at a path. The result waits for a client for so many microseconds, and gives what completes the connection. That can take a while, so it is for the client's own thread.
+listenAt :: FilePath -> IO (Int -> IO (Maybe (IO Line)))
+listenAt path
+  | "door-" `isPrefixOf` takeFileName path = listenAtDoor path
+  | otherwise = do
+      listener <- listenOn path
+      let accepted = throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr)
+      pure (\within -> fmap (\fd -> pure (Line (Fd fd) (Fd fd))) <$> timeout within accepted)
 
 -- The address that `bind` takes has room for the 103 bytes of a path that fhc allows and a zero.
 listenOn :: FilePath -> IO CInt
@@ -124,12 +142,64 @@ listenOn path = do
     _ <- throwErrnoIfMinus1 "listen" (c_listen fd 128)
     pure fd
 
+-- | Listen at a named pipe, where no program can listen at a socket. `src/th/line.blood` says what clients do.
+listenAtDoor :: FilePath -> IO (Int -> IO (Maybe (IO Line)))
+listenAtDoor path = do
+  -- Pipes of a server that had no time to tidy up
+  let (folder, name) = (takeDirectory path, takeFileName path)
+      isLeft f = (name ++ ".") `isPrefixOf` f && (".to" `isSuffixOf` f || ".from" `isSuffixOf` f)
+  listDirectory folder >>= mapM_ (\f -> when (isLeft f) (ignoringIO (removeFile (folder </> f))))
+  createNamedPipe path 0o600
+  -- It is open for writing here, too. So it doesn't end when no client has it open.
+  door <- openFd path ReadWrite defaultFileFlags {cloexec = True}
+  unread <- newIORef B.empty
+  let next = do
+        bytes <- readIORef unread
+        case B.elemIndex 10 bytes of
+          Just end -> BC.unpack (B.take end bytes) <$ writeIORef unread (B.drop (end + 1) bytes)
+          -- What has been read mustn't get lost when the time is up.
+          Nothing -> mask_ (some door >>= \more -> modifyIORef' unread (<> more)) >> next
+  pure (\within -> fmap (pipesFor path) <$> timeout within next)
+  where
+    some (Fd fd) = allocaBytes 512 $ \p -> do
+      n <- c_read fd p 512
+      e <- getErrno
+      if n >= 0 then BC.packCStringLen (castPtr p, fromIntegral n) else if e == eINTR then pure B.empty else throwErrno "read"
+
+-- | Make the two pipes with a client's name, and wait until it uses them.
+pipesFor :: FilePath -> String -> IO Line
+pipesFor path name = do
+  unless (not (null name) && length name < 100 && all (`elem` "-0123456789") name) $ ioError (userError "a client without a name")
+  let from' = path ++ "." ++ name ++ ".from"
+      to' = path ++ "." ++ name ++ ".to"
+      open file how = openFd file how defaultFileFlags {cloexec = True}
+  flip finally (mapM_ (ignoringIO . removeFile) [to', from']) $ do
+    createNamedPipe from' 0o600
+    createNamedPipe to' 0o600
+    -- Open for both directions, a pipe doesn't wait for the other side. The client can open the second one as soon as this has both.
+    bracket (open from' ReadWrite) closeFd $ \_ -> bracket (open to' ReadWrite) closeFd $ \first -> do
+      came <- polled first 20000
+      when (came .&. 1 == 0) $ ioError (userError "a client asked for a connection and didn't use it")
+      -- The client has both open now. Open for one direction, they tell when it hangs up.
+      back <- open from' WriteOnly
+      there <- open to' ReadOnly `onException` closeFd back
+      pure (Line there back)
+
+-- | What `poll` says about a file within some milliseconds: 1 for something to read, 16 if nobody can write to it any more.
+polled :: Fd -> CInt -> IO CShort
+polled (Fd fd) most = allocaBytes 8 $ \p -> do
+  pokeByteOff p 0 fd
+  pokeByteOff p 4 (1 :: CShort)
+  pokeByteOff p 6 (0 :: CShort)
+  n <- c_poll p 1 most
+  if n > 0 then peekByteOff p 6 else pure 0
+
 main :: IO ()
 main = do
   [socket, libdir, idle] <- getArgs
   -- Bind before anything slow, so that a client can connect at once and wait.
   _ <- try (removeFile socket) :: IO (Either IOException ())
-  listener <- listenOn socket
+  next <- listenAt socket
   cores <- getNumProcessors
   setNumCapabilities (max 1 (min 8 cores))
   diary <- dup stdError >>= fdToHandle
@@ -150,22 +220,20 @@ main = do
   busy <- newTVarIO (0 :: Int)
   clients <- newTVarIO (0 :: Int)
   _ <- forkIO (watch shared)
-  let next within = timeout within (throwErrnoIfMinus1Retry "accept" (c_accept listener nullPtr nullPtr))
-      serve = do
+  let serve = do
         came <- next (read idle * 1000000)
         case came of
-          Just fd -> do
-            begin fd
+          Just come -> do
+            begin come
             grown <- readIORef (leaked shared)
             unless (grown > enough) serve
           Nothing -> readTVarIO busy >>= \n -> when (n > 0) serve
       -- Who has connected before the socket was removed doesn't look for another server.
-      rest = next 20000 >>= mapM_ (\fd -> begin fd >> rest)
-      begin fd = do
+      rest = next 20000 >>= mapM_ (\come -> begin come >> rest)
+      begin come = do
         atomically (modifyTVar' busy (+ 1) >> modifyTVar' clients (+ 1))
-        forkOwn (client shared (Fd fd)) $ \end -> do
+        forkOwn (bracket come hangUp (client shared)) $ \end -> do
           either (ignoringIO . hPutStrLn diary . displayException) pure end
-          ignoringIO (closeFd (Fd fd))
           atomically (modifyTVar' busy (subtract 1))
           n <- readTVarIO busy
           -- Nobody is waiting: a good time to tidy up, unless somebody comes back at once.
@@ -238,23 +306,23 @@ send fd o = do
   go 0
 
 -- | Serve one connection, which belongs to one module.
-client :: Shared -> Fd -> IO ()
-client shared fd = go Nothing
+client :: Shared -> Line -> IO ()
+client shared line = go Nothing
   where
     go conn = do
-      message <- receive fd
+      message <- receive (from line)
       forM_ message $ \bytes -> do
         i <- newIORef Map.empty >>= \ms -> input ms id bytes
         verb <- runGet word8 i
         case (verb, conn) of
-          (1, _) -> runGet (opening shared fd) i >>= \c -> go (Just c)
+          (1, _) -> runGet (opening shared line) i >>= \c -> go (Just c)
           (2, Just c) -> do
             batch <- runGet getBatch i
             answering c (runBatch c batch)
             go conn
           (3, Just c) -> answering c (finishing c) >> go conn
           (4, _) -> exitImmediately ExitSuccess
-          (5, _) -> runGet (openingExactly shared fd) i >>= \c -> go (Just c)
+          (5, _) -> runGet (openingExactly shared line) i >>= \c -> go (Just c)
           (6, Just c) -> do
             one <- runGet getOne i
             answering c (runOne c one)
@@ -274,7 +342,7 @@ client shared fd = go Nothing
       number 1 o
       when (exact c) (fixed 0 o)
       listen (apart c) (stdouts (common c))
-      watched shared fd (act o)
+      watched shared line (act o)
       when (exact c) $ do
         p <- peek (start o)
         readIORef (uniques c) >>= pokeByteOff p 5
@@ -284,7 +352,7 @@ client shared fd = go Nothing
       if apart c then bytesOf t o >> bytesOf errors o else do
         bytesOf (t <> errors) o
         when (exact c) (bytesOf B.empty o)
-      send fd o
+      send (to line) o
       release o
 
 -- | Stop splices whose client has hung up. While they run it sends nothing but answers.
@@ -296,13 +364,15 @@ watch s = go Map.empty
       atomically (readTVar (serving s) >>= check . not . Map.null)
       threadDelay 1000000
       now <- readTVarIO (serving s)
-      left <- filterM (fmap (== 0) . peekEnd . fst . snd) (Map.toList now)
+      left <- filterM (hasHungUp . fst . snd) (Map.toList now)
       let still = [n | (_, (_, n)) <- left, Map.member n gone]
       -- Code that never allocates can't be interrupted.
       when (any (> 10) (Map.elems (Map.restrictKeys gone (Set.fromList still)))) (exitImmediately (ExitFailure 1))
       forM_ left $ \(thread, _) -> forkIO (throwTo thread ThreadKilled)
       go (Map.fromList [(n, 1 + Map.findWithDefault (0 :: Int) n gone) | (_, (_, n)) <- left])
-    peekEnd (Fd fd) = allocaBytes 1 $ \p -> c_recv fd p 1 (msgPeek .|. msgDontWait)
+    hasHungUp (Line a@(Fd fd) b)
+      | a == b = (== 0) <$> allocaBytes 1 (\p -> c_recv fd p 1 (msgPeek .|. msgDontWait))
+      | otherwise = (\r -> r .&. 16 /= 0) <$> polled a 0
     msgPeek = 2
 #if defined(darwin_HOST_OS)
     msgDontWait = 0x80
@@ -310,13 +380,13 @@ watch s = go Map.empty
     msgDontWait = 0x40
 #endif
 
--- | Let `watch` stop this if the client of `fd` hangs up.
-watched :: Shared -> Fd -> IO a -> IO a
-watched s fd act = do
+-- | Let `watch` stop this if the client hangs up.
+watched :: Shared -> Line -> IO a -> IO a
+watched s line act = do
   me <- myThreadId
   n <- newUnique
   bracket_
-    (atomically (modifyTVar' (serving s) (Map.insert me (fd, n))))
+    (atomically (modifyTVar' (serving s) (Map.insert me (line, n))))
     (atomically (modifyTVar' (serving s) (Map.delete me)))
     act
 
@@ -339,7 +409,7 @@ data Shared = Shared
     -- ^ The process's current directory.
   , environment :: Turn [(String, String)]
   , stdouts :: Captured
-  , serving :: TVar (Map.Map ThreadId (Fd, Unique))
+  , serving :: TVar (Map.Map ThreadId (Line, Unique))
     -- ^ Threads that run splices, and the batch each is at.
   , lists :: IORef (Map.Map Word64 Table)
     -- ^ Libraries by the hash fhc gives their list.
@@ -705,7 +775,7 @@ data Conn = Conn
     -- ^ Whether the exact compiler is at the other end.
   , apart :: Bool
     -- ^ Whether it wants to have what splices print to standard error as a text of its own.
-  , sock :: Fd
+  , sock :: Line
   , unit :: String
   , modul :: String
   , source :: String
@@ -783,16 +853,16 @@ checkerReported = 5
 isError :: Note -> Bool
 isError n = saying n `notElem` [warned, checkerWarned]
 
-opening :: Shared -> Fd -> Get Conn
+opening :: Shared -> Line -> Get Conn
 opening = openingWith False ((\exts -> [e | x <- exts, Just e <- [Map.lookup (if x == "CPP" then "Cpp" else x) byName]]) <$> listOf str)
   where byName = Map.fromList [(show e, e) | e <- [minBound .. maxBound :: Extension]]
 
 -- | The same for the exact compiler. It gives extensions by their place in GHC's list, in the order in which GHC has them.
-openingExactly :: Shared -> Fd -> Get Conn
+openingExactly :: Shared -> Line -> Get Conn
 openingExactly = openingWith True (listOf (toEnum <$> word))
 
-openingWith :: Bool -> Get [Extension] -> Shared -> Fd -> Get Conn
-openingWith whole getExtensions s fd = do
+openingWith :: Bool -> Get [Extension] -> Shared -> Line -> Get Conn
+openingWith whole getExtensions s line = do
   dir <- str
   vars <- listOf ((,) <$> str <*> str)
   u <- str
@@ -808,7 +878,7 @@ openingWith whole getExtensions s fd = do
     env <- unsafeInterleaveIO (writeIORef made True >> checkerEnv s u m file)
     mine <- ownDirectory dir
     free' <- newIORef False
-    Conn s whole streams fd u m file dir vars mine free' on
+    Conn s whole streams line u m file dir vars mine free' on
       <$> newIORef (Map.fromList objs) <*> pure which
       <*> newIORef (fromIntegral base) <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
@@ -1245,9 +1315,9 @@ waitForAll c o answer none = do
   when (exact c) $ do
     p <- peek (start o)
     readIORef (uniques c) >>= pokeByteOff p 6
-  send (sock c) o
+  send (to (sock c)) o
   release o
-  reply <- receive (sock c)
+  reply <- receive (from (sock c))
   case reply of
     Nothing -> throwIO ThreadKilled
     Just b -> do
