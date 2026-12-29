@@ -527,4 +527,24 @@ in_cache() ( mkdir -p "$1" && ln -s "$FHC_CACHE"/* "$1" && rm -f "$1/servers"; o
 check "splices run where the path of the cache is long" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/far/$(printf 'a-long-name-%.0s' 1 2 3 4 5)" "$tmp/fhc-????????"
 check "and where its name isn't ASCII" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/Zwölf" "$tmp/Zwölf/servers"
 
+# The sandboxes of coding agents often allow no sockets, and files only in the project. The program for splices is reached through pipes in the project then, and what the cache lacks is kept there, too.
+mkdir -p "$tmp/boxed/cache"; "$fhc" clean; cd "$tmp/boxed" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: boxed\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base\n  exposed-modules: Boxed\nexecutable boxed\n  default-language: Haskell2010\n  main-is: Main.hs\n  hs-source-dirs: app\n  build-depends: base, boxed\n' >boxed.cabal
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Boxed where\nboxed :: Int\nboxed = $([| 1 + 1 |])\n' >Boxed.hs
+mkdir app; printf 'module Main where\nimport Boxed\nmain = print boxed\n' >app/Main.hs
+ln -s "$FHC_CACHE"/* cache; rm -f cache/packs cache/start cache/servers; chmod 500 cache
+in_box() { FHC_SOCKETS=off FHC_CACHE=$tmp/boxed/cache "$fhc" "$@" 2>&1; }
+check "splices run where no program can listen at a socket" 0 "!GHC compiles|by GHC|rror" in_box build all
+check "their server listens at a pipe in the project" 0 "^door-[0-9a-f]{12}$" bash -c "ls dist-newstyle/fhc | grep -x 'door-[0-9a-f]*'"
+check "what a cache lacks that can't be written is in the project" 0 "^packs start $" bash -c "ls dist-newstyle/fhc/cache | tr '\n' ' '"
+server=$(cat dist-newstyle/fhc/splicer.pid); change 's/1 + 1/20 + 1/' Boxed.hs
+check "the next build finds all of that" 0 "^21$" in_box run -v0 boxed
+check "and the same server" 0 "^$server$" cat dist-newstyle/fhc/splicer.pid
+change 's/20 + 1/30 + 1/' Boxed.hs
+check "a build outside has a server at a socket" 0 "/t[0-9a-f]{12}$" bash -c "'$fhc' build all -v0 && cat dist-newstyle/fhc/splicer"
+ended() { for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$1" 2>/dev/null || { echo ended; return; }; sleep 0.1; done; }
+"$fhc" clean; check "fhc clean ends the server at the pipe, too" 0 "^ended$" ended "$server"
+chmod 700 cache
+
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }

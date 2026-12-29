@@ -147,6 +147,12 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
   at most four of the libraries described above, and at most 2 GB of compiled modules, but no more than an eighth of what the disk has free. What fhc has read from the packages you use
   takes 200 MB for a project with 240 of them, and goes 30 days after its last use.
 
+### Builds work in the sandboxes of coding agents
+
+**Codex and Claude Code can have commands run in a sandbox that lets them write only in the project and in a temporary folder.** There fhc keeps in `dist-newstyle/fhc/cache` what
+`~/.cache/fhc` lacks, and reaches the program for splices through named pipes in `dist-newstyle/fhc`, because such a sandbox often allows no sockets. Two things need a build outside
+of it, as they do with cabal: packages that aren't built yet, and a first `~/.config/cabal/config`. With another GHC than 9.8.4, each build there starts GHC anew.
+
 `-v2` shows the commands that fhc runs and how long each step takes.
 
 ## Which compiler compiles your project
