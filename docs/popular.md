@@ -4,30 +4,33 @@
 those that GHC makes of it. The program writes the tables below. [popular.csv](popular.csv) has a line about each package.
 
 <!-- written by tests/packages/popular.py report --write -->
-**fhc builds 300 of the 2,000 most popular packages.** **12,597 of the 12,600 modules that were compared have the same files as from GHC, byte for byte**: 779 of them with `-O` or `-O2`, all others with `-O0`. Of the other 1,700, 16 are parts of GHC, 39 have no version for GHC 9.8.4, 5 can't be built with cabal and GHC on this Mac either and 1,640 have not been tried yet.
+**fhc builds 607 of the 2,000 most popular packages.** **21,756 of the 21,756 modules that were compared have the same files as from GHC, byte for byte**: 818 of them with `-O` or `-O2`, all others with `-O0`. Of the other 1,393, 16 are parts of GHC, 40 have no version for GHC 9.8.4, 45 can't be built with cabal and GHC on this Mac either, 2 are compiled by GHC as a whole and 1,290 have not been tried yet.
 
 ### Files
 
 | Packages | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| built with fhc | 88 | 284 | 284 | 284 | 284 |
-| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 5 | 15 | 16 | 16 | 16 |
+| built with fhc | 88 | 368 | 368 | 588 | 588 |
+| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 5 | 16 | 17 | 19 | 19 |
+| compiled by GHC, because fhc leaves the whole package to it | 0 | 0 | 0 | 2 | 2 |
 | part of GHC, compared with GHC itself | 1 | 6 | 10 | 16 | 18 |
-| no version for GHC 9.8.4 | 1 | 5 | 12 | 39 | 74 |
-| neither fhc nor cabal with GHC can build it on this Mac | 3 | 5 | 5 | 5 | 5 |
-| not tried yet | 2 | 185 | 673 | 1,640 | 2,603 |
+| no version for GHC 9.8.4 | 2 | 6 | 13 | 40 | 75 |
+| neither fhc nor cabal with GHC can build it on this Mac | 3 | 11 | 11 | 45 | 45 |
+| not tried yet | 1 | 93 | 581 | 1,290 | 2,253 |
 | of the first two, built without upper bounds and with mtl 2.2.2 | 1 | 1 | 1 | 1 | 1 |
 
 | Modules of those built with fhc | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| all, with tests and benchmarks | 8,059 | 12,593 | 12,607 | 12,607 | 12,607 |
-| compiled by GHC, because fhc leaves them to it | 5 | 6 | 6 | 6 | 6 |
-| compared with `ghc -c` | 8,054 | 12,586 | 12,600 | 12,600 | 12,600 |
-| both files the same, byte for byte | 8,054 | 12,583 | 12,597 | 12,597 | 12,597 |
-| compared with `-O` or `-O2` | 774 | 779 | 779 | 779 | 779 |
-| of those both files the same | 774 | 779 | 779 | 779 | 779 |
-| the same but for numbers in names that nobody sees | 0 | 2 | 2 | 2 | 2 |
-| different | 0 | 1 | 1 | 1 | 1 |
+| all, with tests and benchmarks | 8,059 | 17,428 | 17,442 | 21,833 | 21,833 |
+| compiled by GHC, because fhc leaves them to it | 5 | 54 | 54 | 70 | 70 |
+| that `ghc -c` refuses by mistake, though `ghc --make` compiles them | 0 | 1 | 1 | 1 | 1 |
+| for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 2 | 2 | 5 | 5 |
+| compared with `ghc -c` | 8,054 | 17,370 | 17,384 | 21,756 | 21,756 |
+| both files the same, byte for byte | 8,054 | 17,370 | 17,384 | 21,756 | 21,756 |
+| compared with `-O` or `-O2` | 774 | 781 | 781 | 818 | 818 |
+| of those both files the same | 774 | 781 | 781 | 818 | 818 |
+| the same but for numbers in names that nobody sees | 0 | 0 | 0 | 0 | 0 |
+| different | 0 | 0 | 0 | 0 | 0 |
 
 
 ### The first 50
@@ -85,23 +88,18 @@ those that GHC makes of it. The program writes the tables below. [popular.csv](p
 | 49 | Agda-2.7.0.1 | 345 | 436 |  |  |  |  | 435 of 435 |
 | 50 | fast-logger-3.2.6 | 345 | 15 |  |  |  |  | 15 of 15 |
 
-### Modules that differ
-
-| Package | Module | Interface | Object file |
-|---|---|---|---|
-| dejafu-2.4.0.7 | Test.DejaFu.Conc.Internal.Common | same | numbers |
-| dejafu-2.4.0.7 | Test.DejaFu.Conc.Internal | same | numbers |
-| liquid-fixpoint-0.9.6.3.3 | Language.Fixpoint.SortCheck | same | different |
-
 ### What nobody can build here
 
 | Reason | Packages | For example |
 |---|---|---|
-| Error: [Cabal-7125] Failed to build madlang-4.0.2.16-inplace. The failure occurred during the configure step. Error: [Cabal-7125] Failed to build madlang-4.0.2. | 1 | madlang-4.0.2.16 |
+| its Haskell code doesn't compile | 36 | bert-1.2.2.5 |
+| cabal refuses its description, which names a module twice | 2 | hat-2.7.0.12 |
+| its C code doesn't compile on a Mac | 2 | free-game-1.2 |
+| a C library is missing | 1 | cedict-0.2.2 |
 | a package that it needs can't be built here | 1 | hOpenPGP-2.10.1 |
 | cabal can't unpack it | 1 | hackport-0.9.1.0 |
-| its C code doesn't compile on a Mac | 1 | free-game-1.2 |
-| its Haskell code doesn't compile | 1 | egison-4.1.3 |
+| it refuses this GHC with `#error` | 1 | vacuum-2.2.0.0 |
+| its `configure` step fails | 1 | madlang-4.0.2.16 |
 <!-- end -->
 
 ## How the packages are chosen

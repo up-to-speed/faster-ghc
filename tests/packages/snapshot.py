@@ -204,7 +204,7 @@ def count_dependents(about):
 def environment(folder, home, **more):
     """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
-    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'LIBRARY_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
+    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
     return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
@@ -727,7 +727,7 @@ def states(r):
     if 'by cabal' in r: found.append('cabal')
     if any(s['fhc']['code'] for s in r.get('suites', {}).values()): found.append('test')
     if any(is_worse(s) for s in r.get('suites', {}).values()): found.append('wrong')
-    if any(not is_refused(m) and (m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m) for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
+    if any(not is_left_out(m) and (m['interface'] != 'same' or m['object'] == 'different' or 'dumps' in m) for m in r.get('compared', {}).get('others', {}).values()): found.append('different')
     if r.get('plan', {}).get('same') is False: found.append('plan')
     if (r.get('original') or {'code': 1})['code'] == 0: found.append('ours')
     if lacks_modules(r, 0): found.insert(0, 'uncompared')
@@ -790,14 +790,22 @@ def is_refused(m):
     return m['interface'] == 'GHC fails'
 
 
-def comparable(c): return c['modules'] - sum(map(is_refused, c['others'].values()))
+def is_random(m):
+    """Whether GHC itself writes other files each time: a splice can ask for the time or for random numbers."""
+    return m['object'] == 'random'
+
+
+def is_left_out(m): return is_refused(m) or is_random(m)
+
+
+def comparable(c): return c['modules'] - sum(map(is_left_out, c['others'].values()))
 
 
 def numbers(all_):
     """What the results of this platform come to."""
     built = [r for r in all_.values() if r['state'] == 'built']
     compared = [r['compared'] for r in built if r.get('compared')]
-    others = [(v['interface'], v['object']) for c in compared for v in c['others'].values() if not is_refused(v)]
+    others = [(v['interface'], v['object']) for c in compared for v in c['others'].values() if not is_left_out(v)]
     suites = [x for r in built for x in r.get('suites', {}).values()]
     planned = plans(all_).values()
     return {'platform': PLATFORM, 'packages tried': len(all_), 'built with fhc': len(built), 'that only cabal with GHC builds': sum('ours' in states(r) for r in all_.values()),
@@ -822,8 +830,8 @@ def tables(s, all_):
     compared = [r['compared'] for r in built if r.get('compared')]
     suites = [x for r in built for x in r.get('suites', {}).values()]
     by_ghc = [(r['package'], in_package(why)) for r in built for why in r['by_ghc'].values()] + [(r['package'], r['all by GHC']) for r in built if 'all by GHC' in r]
-    differ = [(r['package'], m.split('/', 1)[1], v) for r in built for m, v in r.get('compared', {}).get('others', {}).items() if not is_refused(v)]
-    refused = sum(c['modules'] - comparable(c) for c in compared)
+    differ = [(r['package'], m.split('/', 1)[1], v) for r in built for m, v in r.get('compared', {}).get('others', {}).items() if not is_left_out(v)]
+    refused, by_chance = (sum(f(v) for c in compared for v in c['others'].values()) for f in (is_refused, is_random))
     seconds = sorted(r.get('best', r['seconds']) for r in built)
     at = lambda share: f'{seconds[int(share * (len(seconds) - 1))]:.1f} s' if seconds else '-'
     kinds = {}
@@ -844,7 +852,8 @@ def tables(s, all_):
            '| Modules of these packages | |', '|---|---|',
            f'| all, with tests and benchmarks | {total(lambda r: r["modules"]):,} |', f'| compiled by GHC | {total(lambda r: len(r["by_ghc"])):,} |',
            f'| compared with `ghc -c` | {sum(map(comparable, compared)):,}, from {sum(comparable(c) > 0 for c in compared):,} packages |',
-           *([f'| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | {refused} |'] if refused else []), f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
+           *([f'| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | {refused} |'] if refused else []),
+           *([f'| .. for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | {by_chance} |'] if by_chance else []), f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
            f'| the same but for numbers in names that nobody sees | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) == ("same", "numbers")):,} |',
            f'| different | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) != ("same", "numbers")):,} |', '',
            '| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
@@ -887,13 +896,15 @@ NOT_HASKELL = "its Haskell code doesn't compile"
 
 def obstacle(why):
     """What keeps cabal from building a package, in a few words."""
-    for pattern, words in ((r'cabal cannot unpack it', "cabal can't unpack it"), (r'pkg-config package|The pkg-config', 'a library for `pkg-config` is missing'), (r'Missing \(or bad\) (?:header file|C librar)|Missing dependency on a foreign library|library not found for', 'a C library is missing'),
-                           (r'configure: error: .*(?:not found|cannot be built)', 'a C library is missing'), (r"file not found|\.h' file", 'a C header is missing'),
+    for pattern, words in ((r'cabal cannot unpack it', "cabal can't unpack it"), (r'pkg-config package|The pkg-config|not found in the pkg-config', 'a library for `pkg-config` is missing'), (r'Missing \(or bad\) (?:header file|C librar)|Missing dependency on a foreign library|library not found for', 'a C library is missing'),
+                           (r'configure: error: .*(?:not found|cannot be built|is required)', 'a C library is missing'), (r"file not found|\.h' file", 'a C header is missing'),
                            (r"The program '\S+' is required but it could not be found|couldn't find the executable|locate your CUDA", 'a program is missing, such as `mysql_config`'),
                            (r'could not execute: \S+', "its description doesn't name a program that it runs, such as `hspec-discover`"),
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),
                            (r"it can't be built", "a package that it needs can't be built here"),
-                           (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', NOT_HASKELL)):
+                           (r'#error Unsupported GHC', 'it refuses this GHC with `#error`'), (r'Duplicate modules', 'cabal refuses its description, which names a module twice'),
+                           (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', NOT_HASKELL), (r'linker command failed', "a program of it can't be linked"),
+                           (r'during the configure step', 'its `configure` step fails')):
         if re.search(pattern, why): return words
     return short(in_package(why))[:160]
 

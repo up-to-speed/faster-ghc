@@ -261,7 +261,7 @@ def compare_all(modules, jobs, every=None, known=None):
             finally:
                 if forks: forks.end()
                 for _, m in mine: m.forks = None
-    result = second_look(modules, [found[i] for i in range(len(modules))], every or modules)
+    result = third_look(modules, second_look(modules, [found[i] for i in range(len(modules))], every or modules))
     if known is not None: known.update({given[i]: m.hashes() for i, m in enumerate(modules) if (*result[i][:2], m.dumps) == ('same', 'same', 'same')})
     return result
 
@@ -307,6 +307,17 @@ def second_look(modules, found, every):
             wrong = [(theirs, mine) for (mine, theirs), _ in pairs if read(mine) != read(theirs)]
             found[i] = 'different' if wrong else 'same', 'same' if m.boot else how_alike([pair for _, pair in pairs]), lines_that_differ(*wrong[0], 20) if wrong else []
         if forks: forks.end()
+    return found
+
+
+def third_look(modules, found):
+    """What is known about each of these modules, after GHC has compiled those that differ twice. If its own files differ, too, there is nothing to compare: a splice can ask for the time or
+    for random numbers. Then both words are 'random'."""
+    found = list(found)
+    for i, m in enumerate(modules):
+        if found[i][0] == 'GHC fails' or found[i][:2] == ('same', 'same') or m.by_ghc(m.out + '.twice').returncode: continue
+        twice = [(a, b) for first, second in zip(m.files(m.out), m.files(m.out + '.twice')) for (_, a), (_, b) in zip(first, second)]
+        if any(read(a) != read(b) for a, b in twice if os.path.exists(a) and os.path.exists(b)): found[i] = 'random', 'random', []
     return found
 
 

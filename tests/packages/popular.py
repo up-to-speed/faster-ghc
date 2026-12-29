@@ -163,8 +163,11 @@ def chosen(s, name, now, failed='', reason=''):
             if ask(way) != tried and found: break
         else: found.clear()
     elif not found:
-        ask(beside)
-        ask(alone)
+        # Without upper bounds it would get the same mtl again.
+        if MISSED.search(reason): ask((OLD_MTL, s.time, WITHOUT_BOUNDS + old_mtl()))
+        if not found:
+            ask(beside)
+            ask(alone)
         if not found: ask(newest)
     shutil.rmtree(folder.path, ignore_errors=True)
     if not found: return {'how': NONE, 'version': '', 'why': snapshot.message(why)}
@@ -208,6 +211,7 @@ def results(): return {os.path.basename(f)[:-5].removesuffix(snapshot.CAPITAL): 
 BUILT, OWN, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN = 'built with fhc', 'built with fhc by its cabal, because of a `configure` script or a `Setup.hs`', 'part of GHC, compared with GHC itself', 'no version for GHC 9.8.4', \
     'neither fhc nor cabal with GHC can build it on this Mac', 'only cabal with GHC builds it', 'not tried yet'
 LEFT = 'built by the real cabal with GHC, because fhc leaves packages with signatures (Backpack) to them'
+WHOLE = 'compiled by GHC, because fhc leaves the whole package to it'
 
 
 class Line:
@@ -216,12 +220,13 @@ class Line:
         if r.get('package') != f'{p["name"]}-{p["version"]}': r = {}
         self.name, self.rank, self.downloads, self.version, self.result, self.how = p['name'], p['rank'], p['downloads'], p['version'], r, p['how']
         left = 'Backpack' in r.get('by cabal', '')
-        built = r.get('state') == 'built' and not left
-        self.became = LEFT if left and r['state'] == 'built' else OWN if built and 'by cabal' in r else BUILT if built else PART if p['how'] == WITH_GHC else NO_VERSION if p['how'] == NONE else OPEN if not r or r['state'] in ('lost', 'stopped') else ONLY_CABAL if 'ours' in snapshot.states(r) else \
+        whole = 'all by GHC' in r
+        built = r.get('state') == 'built' and not left and not whole
+        self.became = LEFT if left and r['state'] == 'built' else WHOLE if whole and r['state'] == 'built' else OWN if built and 'by cabal' in r else BUILT if built else PART if p['how'] == WITH_GHC else NO_VERSION if p['how'] == NONE else OPEN if not r or r['state'] in ('lost', 'stopped') else ONLY_CABAL if 'ours' in snapshot.states(r) else \
             NO_VERSION if p['how'] in (*LOOSE, OLD_MTL) and not p.get('before', '').endswith(WITH_BOUNDS) else NOBODY
         self.is_built = built
         self.compared = r.get('compared', {'modules': 0, 'same': 0, 'others': {}}) if built else {'modules': 0, 'same': 0, 'others': {}}
-        self.differ = [(m, v) for m, v in self.compared['others'].items() if not snapshot.is_refused(v)]
+        self.differ = [(m, v) for m, v in self.compared['others'].items() if not snapshot.is_left_out(v)]
         self.times = r['times'] if built and times.is_complete(r) else None
 
     def seconds(self, who, what): return self.times[who][what]['seconds'] if self.times and what in self.times[who] else None
@@ -266,7 +271,7 @@ def opening(lines):
             f'than {ratio("edit"):.0f} times as fast.' if timed else '.**') + f' **{same:,} of the {compared:,} modules that were compared have the same files as from GHC, byte for byte**: {optimized:,} of them '
             f'with `-O` or `-O2`, all others with `-O0`.']
     others = [(count(PART), 'are parts of GHC'), (count(NO_VERSION), 'have no version for GHC 9.8.4'), (count(NOBODY), 'can\'t be built with cabal and GHC on this Mac either'),
-              (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(LEFT), 'are left to the real cabal and GHC because of their signatures (Backpack)'), (count(OPEN), 'have not been tried yet')]
+              (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(LEFT), 'are left to the real cabal and GHC because of their signatures (Backpack)'), (count(WHOLE), 'are compiled by GHC as a whole'), (count(OPEN), 'have not been tried yet')]
     said = [f'{n:,} {what}' for n, what in others if n]
     if said: text.append(f'Of the other {len(lines) - len(built):,}, {", ".join(said[:-1]) + " and " if len(said) > 1 else ""}{said[-1]}.')
     return ' '.join(text)
@@ -278,10 +283,12 @@ def tables(lines):
     head = lambda title: ['| ' + title + ' | ' + ' | '.join(f'the first {n:,}' for n in parts) + ' |', '|---|' + '---|' * len(parts)]
     row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
     total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
-    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
+    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
            *(row(f'of the first two, built {title}', total(lambda l, ways=ways: l.is_built and l.how in ways)) for ways, title in ((LOOSE, 'without upper bounds'), ([OLD_MTL], 'without upper bounds and with mtl 2.2.2')) if any(l.is_built and l.how in ways for l in lines)), '',
            *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
            row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),
+           *(row(title, total(lambda l, f=f: sum(map(f, l.compared['others'].values())))) for f, title in ((snapshot.is_refused, 'that `ghc -c` refuses by mistake, though `ghc --make` compiles them'),
+               (snapshot.is_random, 'for which GHC itself writes other files each time, because a splice asks for the time or for random numbers')) if any(f(v) for l in lines for v in l.compared['others'].values())),
            row('compared with `ghc -c`', total(lambda l: snapshot.comparable(l.compared))), row('both files the same, byte for byte', total(lambda l: l.compared['same'])),
            row('compared with `-O` or `-O2`', total(lambda l: l.compared.get('optimized', 0))), row('of those both files the same', total(lambda l: l.compared.get('optimized_same', 0))),
            row('the same but for numbers in names that nobody sees', total(lambda l: sum((v['interface'], v['object']) == ('same', 'numbers') for _, v in l.differ))),
