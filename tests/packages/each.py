@@ -126,19 +126,20 @@ class Forks:
             self.ended = True
             for f in self.waiting.values(): f.set_result(None)
 
-    def compile(self, file, out, dumps, objects):
-        """How `ghc -c` went for a file, or None if this GHC has ended."""
+    def compile(self, file, says, outputs, dumps='', ifaces='', objects=()):
+        """How `ghc -c` went for a file, or None if this GHC has ended, or if something ended the copy. `outputs` are one or two pairs: the interface and the object file to write."""
         said = Future()
         with self.lock:
             if self.ended: return None
             self.count += 1
             self.waiting[self.count] = said
             try:
-                self.process.stdin.write('\t'.join([str(self.count), file, out + '.dyn_o', out + '.dyn_hi', dumps, out + '.says', ' '.join(objects)]) + '\n')
+                names = [w for i, o in outputs for w in (o, i)]
+                self.process.stdin.write('\t'.join([str(self.count), file, dumps, ifaces, says, ' '.join(objects), *names, *[''] * (4 - len(names))]) + '\n')
                 self.process.stdin.flush()
             except OSError: return None
         code = said.result()
-        return None if code is None else subprocess.CompletedProcess([], code, '', read(out + '.says').decode(errors='replace'))
+        return None if code is None or code < 0 else subprocess.CompletedProcess([], code, '', read(says).decode(errors='replace'))
 
     def end(self):
         try: self.process.stdin.close()
@@ -147,8 +148,13 @@ class Forks:
 
 
 class Module:
+    # What the names of its files end in: interfaces, and in the same order objects
+    kinds = [('dyn_hi', 'dyn_o')]
+
     def __init__(self, unit, m, words, out):
         self.name, self.file, self.boot = m['name'], m['file'], m['boot']
+        # How GHC names the file when cabal calls it, for example `./Data/Shape.hs`: that is in strings of the program.
+        self.named = m['named']
         self.iface, self.object, self.words = m['iface'], m['object'], words
         self.dir, self.out = unit['dir'], '%s/%s/%s%s' % (out, unit['id'], m['name'], '-boot' if m['boot'] else '')
         self.unit = unit
@@ -159,17 +165,26 @@ class Module:
         # The GHC for all modules of the component, if there is one
         self.forks = None
 
-    def by_ghc(self, out, options=()):
-        """What GHC says when it writes the module's files, named `out`."""
-        # GHC looks for the interface of the module's own hs-boot file beside the interface that it writes.
-        if not self.boot and os.path.exists(self.iface + '-boot'): shutil.copyfile(self.iface + '-boot', out + '.dyn_hi-boot')
-        # As the driver names it: it is in strings of the program.
-        file = os.path.relpath(self.file, self.dir) if self.file.startswith(self.dir + '/') else self.file
+    def files(self, out):
+        """Pairs of its files, interface and object: fhc's, and GHC's that are named `out`"""
+        return [((self.iface, f'{out}.{i}'), (self.object, f'{out}.{o}')) for i, o in self.kinds]
+
+    def by_ghc(self, out, dumps='', ifaces=''):
+        """What GHC says when it writes the module's files, named `out`. `dumps` is a folder for files with dumps, and in `ifaces` it finds the interfaces of other modules."""
+        for (mine, theirs), (_, object_) in self.files(out):
+            # GHC would leave files from an earlier comparison as they are.
+            for f in (theirs, object_):
+                if os.path.exists(f): os.remove(f)
+            # GHC looks for the interface of the module's own hs-boot file beside the interface that it writes.
+            if not self.boot and os.path.exists(mine + '-boot'): shutil.copyfile(mine + '-boot', theirs + '-boot')
         def run(objects):
-            if self.forks and options[:1] in ([], ['-dumpdir']) and len(options) < 3:
-                r = self.forks.compile(file, out, options[1] if options else self.dir, objects)
+            outputs = [(f'{out}.{i}', f'{out}.{o}') for i, o in self.kinds]
+            if self.forks:
+                r = self.forks.compile(self.named, out + '.says', outputs, dumps, ifaces, objects)
                 if r: return r
-            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, *options, file, *objects, '-o', out + '.dyn_o', '-ohi', out + '.dyn_hi'],
+            options = [w for option, value in (('-dumpdir', dumps), ('-hidir', ifaces)) if value for w in (option, value)]
+            names = [w for n, (i, o) in enumerate(outputs) for w in ('-dyno' if n else '-o', o, '-dynohi' if n else '-ohi', i)]
+            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, *options, self.named, *objects, *names],
                                   cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
         r = run([])
         # A splice that runs code of another component of the project
@@ -179,34 +194,35 @@ class Module:
     def compare(self, most=6):
         """How the files differ from GHC's: a pair of words, and lines to print, `most` of each compiler's."""
         os.makedirs(os.path.dirname(self.out), exist_ok=True)
-        file = os.path.relpath(self.file, self.dir) if self.file.startswith(self.dir + '/') else self.file
         # Its files with dumps get a folder of their own, else they would replace those of fhc.
         given = read(self.words).decode().split('\n')
         dumps = given[given.index('-dumpdir') + 1] if '-dumpdir' in given else ''
-        apart = ['-dumpdir', self.out + '.dumps'] if dumps else []
-        r = self.by_ghc(self.out, apart)
+        r = self.by_ghc(self.out, self.out + '.dumps' if dumps else '')
         # The second is what GHC says all the time when Rosetta runs it.
         if r.returncode: return 'GHC fails', '', [l for l in r.stderr.split('\n') if l.strip() and 'setlocale: ' not in l and 'Ticker: poll failed' not in l][:8]
-        notes = []
-        mine, theirs = read(self.iface), read(self.out + '.dyn_hi')
-        iface = 'same' if mine == theirs else 'different'
-        if mine != theirs:
-            notes = lines_that_differ(self.out + '.dyn_hi', self.iface, 1000 if self.helped else most)
+        notes, iface, object_ = [], 'same', 'same'
+        for (mine, theirs), _ in self.files(self.out):
+            if iface != 'same' or read(mine) == read(theirs): continue
+            iface, notes = 'different', lines_that_differ(theirs, mine, 1000 if self.helped else most)
             # fhc's interface names the files with the code that a splice ran, GHC's doesn't if they came on its command line.
             if self.helped and all(re.search(r'  interface hash: |  addDependentFile ".*/dist-newstyle/fhc/', l) for l in notes): iface, notes = 'same', []
             notes = notes[:2 * most]
         if self.boot: return iface, 'same', notes
         if dumps:
-            path = os.path.splitext(file)[0]
+            path = os.path.splitext(os.path.normpath(self.named))[0]
             mine, theirs = dumps_of(dumps, path), dumps_of(self.out + '.dumps', path)
             self.dumps, self.in_dumps = 'same' if mine == theirs else 'different', []
             for kind in sorted(mine.keys() | theirs.keys()):
                 a, b = theirs.get(kind), mine.get(kind)
                 if a is None or b is None: self.in_dumps.append(f'      {kind}: only {"fhc" if a is None else "GHC"} writes it')
                 elif a != b: self.in_dumps += [f'      {kind}:', *('      ' + l for l in list(difflib.unified_diff(a.split('\n'), b.split('\n'), 'GHC', 'fhc', lineterm='', n=1))[:5 * most])]
-        mine, theirs = read(self.object), read(self.out + '.dyn_o')
-        object_ = 'same' if mine == theirs else 'numbers' if shape(mine) == shape(theirs) else 'different'
-        return iface, object_, notes
+        return iface, how_alike([pair for _, pair in self.files(self.out)]), notes
+
+
+def how_alike(pairs):
+    """How object files differ: 'same', 'numbers' for those in local names, or 'different'."""
+    pairs = [(read(a), read(b)) for a, b in pairs]
+    return 'same' if all(a == b for a, b in pairs) else 'numbers' if all(a == b or shape(a) == shape(b) for a, b in pairs) else 'different'
 
 
 def compare_all(modules, jobs, every=None):
@@ -215,7 +231,7 @@ def compare_all(modules, jobs, every=None):
     with ThreadPoolExecutor(jobs) as pool:
         for words in dict.fromkeys(m.words for m in modules):
             mine = [(i, m) for i, m in enumerate(modules) if m.words == words]
-            forks = Forks(words, mine[0][1].dir) if Forks.program and len(mine) > 1 else None
+            forks = Forks(words, mine[0][1].dir) if Forks.program else None
             for _, m in mine: m.forks = forks
             try: found.update(zip((i for i, _ in mine), pool.map(Module.compare, (m for _, m in mine))))
             finally:
@@ -239,12 +255,14 @@ def second_look(modules, found, every):
         others = [m for m in every if m.words == words]
         whole, targets = os.path.dirname(mine[0][1].out) + '/whole', [m.file if m.name == 'Main' else m.name for m in others if not m.boot]
         shutil.rmtree(whole, ignore_errors=True)
-        subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '--make', '-j1', '-v0', '-no-link', '@' + words, '-outputdir', whole, '-hisuf', 'dyn_hi', '-osuf', 'dyn_o', *targets,
+        interface, object_ = mine[0][1].kinds[0]
+        subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '--make', '-j1', '-v0', '-no-link', '@' + words, '-outputdir', whole, '-hisuf', interface, '-osuf', object_, *targets,
                         *mine[0][1].below], cwd=mine[0][1].dir, env=ENVIRONMENT, capture_output=True)
         def when(m):
-            path = '%s/%s.dyn_hi%s' % (whole, m.name.replace('.', '/'), '-boot' if m.boot else '')
+            path = '%s/%s.%s%s' % (whole, m.name.replace('.', '/'), interface, '-boot' if m.boot else '')
             return os.stat(path).st_mtime_ns if os.path.exists(path) else None
         there = {o.name: o for o in others if not o.boot}
+        forks = Forks(words, mine[0][1].dir) if Forks.program else None
         for i, m in mine:
             if found[i][:2] == ('same', 'same') or not when(m): continue
             # A folder with the interfaces: the module's own in place of its `hs-boot` file's where `ghc --make` had it
@@ -253,13 +271,16 @@ def second_look(modules, found, every):
             for o in others:
                 if o.name == m.name: continue
                 own = o.boot and o.name in there and (when(there[o.name]) or when(m)) < when(m)
-                link = '%s/%s.dyn_hi%s' % (had, o.name.replace('.', '/'), '-boot' if o.boot else '')
-                os.makedirs(os.path.dirname(link), exist_ok=True)
-                os.symlink(there[o.name].iface if own else o.iface, link)
-            if m.by_ghc(m.out + '.again', ['-hidir', had]).returncode: continue
-            iface = 'same' if read(m.iface) == read(m.out + '.again.dyn_hi') else 'different'
-            a, b = (read(m.object), read(m.out + '.again.dyn_o')) if not m.boot else ('', '')
-            found[i] = iface, 'same' if a == b else 'numbers' if shape(a) == shape(b) else 'different', [] if iface == 'same' else lines_that_differ(m.out + '.again.dyn_hi', m.iface, 20)
+                for (file, _), _ in (there[o.name] if own else o).files(''):
+                    link = '%s/%s%s%s' % (had, o.name.replace('.', '/'), re.search(r'\.(dyn_)?hi', os.path.basename(file))[0], '-boot' if o.boot else '')
+                    os.makedirs(os.path.dirname(link), exist_ok=True)
+                    os.symlink(file, link)
+            m.forks = forks
+            if m.by_ghc(m.out + '.again', ifaces=had).returncode: continue
+            pairs = m.files(m.out + '.again')
+            wrong = [(theirs, mine) for (mine, theirs), _ in pairs if read(mine) != read(theirs)]
+            found[i] = 'different' if wrong else 'same', 'same' if m.boot else how_alike([pair for _, pair in pairs]), lines_that_differ(*wrong[0], 20) if wrong else []
+        if forks: forks.end()
     return found
 
 

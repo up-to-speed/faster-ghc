@@ -116,7 +116,10 @@ loop inside a loop.
 - **macOS searches the libraries while modules are being compiled** (`src/packages/examine.blood`). It does that when a program first loads
   a library, for 50 to 300 ms, so the first splice would wait 2 s for lens and the 31 packages it needs. For programs this is too dangerous
   (see the end of this page), but nobody deletes a library that is in the store.
-- **fhc runs its own `happy` and `alex`** (`Plan.port`), in a hundredth of the time that theirs take without optimization.
+- **fhc runs its own `happy` and `alex`** if a package's version is one that it has (`Plan.port`, and `Unit.port` for the project's own grammars), in a
+  hundredth of the time that theirs take without optimization: `haskell-src-exts` has a grammar of 2,269 lines, for which happy takes 4.3 s and fhc 0.01 s.
+- **A component's `.hsc` files are converted at the same time** (`convert_all` in `src/hsc2hs/run.blood`), because each takes a run of the C compiler: `ghc-lib-parser` has ten, which take
+  0.4 s instead of 4.2 s with GHC's hsc2hs, one after another.
 - **Nothing is built that nobody asked for**: no static or profiling libraries, no documentation, no `Setup` program.
 
 GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garbage instead of 12%, but the whole build takes as long.

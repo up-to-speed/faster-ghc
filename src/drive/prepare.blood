@@ -10,6 +10,8 @@ pub struct Setup {
     pub optimize: u64
     pub ghc_options: Vec<str>
     pub extras: Vec<Extras>
+    /// How many programs may run at the same time, or 0 if the user hasn't said it.
+    pub jobs: u64
 }
 
 pub fn Setup.of(p: Project, r: Request) -> Setup {
@@ -19,8 +21,25 @@ pub fn Setup.of(p: Project, r: Request) -> Setup {
     }
     Setup {
         root: p.root.clone(), state: p.state.clone(), out: "${p.state}/o${r.optimize}", optimize: r.optimize,
-        ghc_options: r.ghc_options.clone(), extras: move extras,
+        ghc_options: r.ghc_options.clone(), extras: move extras, jobs: r.jobs,
     }
+}
+
+/// How GHC names a module's file when cabal calls it: with the directory as the description writes it, so `./Data/Shape.hs` if there is none. The name ends up in call stacks and `__FILE__`, and
+/// splices can ask for it. The main module's file is an argument, and GHC shortens the names of those. So is each module that the description lists, but not as a file, unless there is one with
+/// this name where GHC runs: `Shape` means `Shape.hs` then.
+pub fn Source.named(s: Source, module_: str, file: str) -> str {
+    if file != s.main {
+        let path = module_.replace(".", "/")
+        for i in 0..s.written_dirs.len() {
+            let dir = "${s.source_dirs[i]}/"
+            if !file.starts_with("$dir$path.") { continue }
+            let rest = file[dir.len()..]
+            if path == module_ && s.source_dirs[i] == s.dir && s.modules.contains(module_) { return rest.clone() }
+            return "${s.written_dirs[i]}${if s.written_dirs[i].ends_with("/") { "" } else { "/" }}$rest"
+        }
+    }
+    under(s.dir, file)
 }
 
 /// A unit whose generated sources exist, described for a back end.
@@ -39,12 +58,16 @@ pub struct Source {
     pub options: Vec<str>
     /// Directories to look for modules in.
     pub source_dirs: Vec<str>
+    /// The same ones as the package's description writes them.
+    pub written_dirs: Vec<str> = []
     /// The modules to build. Others they import from `source_dirs` are built too.
     pub modules: Vec<str>
     /// The main module's file, for a program.
     pub main: str
     /// Object files that belong to the unit but aren't Haskell.
     pub objects: Vec<str>
+    /// The C libraries that the unit names, in the words of `ld`
+    pub libraries: Vec<str> = []
     /// Files read to get here: C sources, headers, grammars.
     pub inputs: Vec<str>
     pub depends: Vec<str>
@@ -88,11 +111,12 @@ pub fn Setup.prepare(s: Setup, plan: Plan, u: Unit, r: Report, mut later: Vec<Re
     let tool = s.preprocess(plan, u)?
     // Where messages say that a file was looked for
     let searched: Vec<str> = if c.source_dirs.is_empty() { [".".clone()] } else { c.source_dirs.clone() }
-    for m in modules {
-        if m == paths || m == about { continue }
-        let stem = m.replace(".", "/")
+    let files: Vec<ModuleFile> = [ ModuleFile.of(source_dirs, m.replace(".", "/")) for m in modules if m != paths && m != about ]
+    let makings = tool.start(files)?
+    for i in 0..files.len() {
+        let stem = files[i].stem
         // The `Setup.hs` of a package can make modules that it lists.
-        if tool.find(source_dirs, stem, r)? == "" && !c.autogen_modules.contains(m) {
+        if tool.finish(files[i], makings[i], r)? == "" && !c.autogen_modules.contains(stem.replace("/", ".")) {
             let made = if c.name == "lib" { "${u.place}/build" } else { "${u.place}/build/${u.name()}" }
             for d in ["$made/autogen", "${u.place}/build/global-autogen"] { searched.push(if d.starts_with("$dir/") { d[dir.len() + 1..].clone() } else { d.clone() }) }
             fail u.failed("Error: [Cabal-7554]\ncan't find source for $stem in ${std.text.join(searched, ", ")}")
@@ -103,7 +127,10 @@ pub fn Setup.prepare(s: Setup, plan: Plan, u: Unit, r: Report, mut later: Vec<Re
         let stem = c.main_is[0..c.main_is.len() - (if c.main_is.ends_with(".lhs") { 4 } else { 3 })].clone()
         // The very file that the description names, even if `Main.hs` stands beside `Main.lhs`. A tool can make one that isn't there.
         for d in source_dirs { if main == "" && exists("$d/${c.main_is}") { main = "$d/${c.main_is}" } }
-        if main == "" { main = tool.find(source_dirs, stem, r)? }
+        if main == "" {
+            let file = ModuleFile.of(source_dirs, stem)
+            main = tool.finish(file, tool.start([file.clone()])?[0], r)?
+        }
         // cabal preprocesses that of a program like a module. That of a suite it only looks for.
         if main == "" { fail u.failed(if c.name.starts_with("exe:") { "Error: [Cabal-7554]\ncan't find source for $stem in ${std.text.join(searched, ", ")}" } else { "Error: [Cabal-2115]\n${c.main_is} doesn't exist" }) }
     }
@@ -151,7 +178,7 @@ pub fn Setup.prepare(s: Setup, plan: Plan, u: Unit, r: Report, mut later: Vec<Re
     later.append_move(std.mem.take(mut tool.later))
     let inputs = std.mem.take(mut tool.inputs)
     Source {
-        id: u.id.clone(), package: u.package.name.clone(), version: u.package.version.clone(), component: c.name.clone(), dir: dir.clone(), out: move out, options: move options, source_dirs: move source_dirs,
+        id: u.id.clone(), package: u.package.name.clone(), version: u.package.version.clone(), component: c.name.clone(), dir: dir.clone(), out: move out, options: move options, libraries: s.c_libraries(u), source_dirs: move source_dirs, written_dirs: if c.source_dirs.is_empty() { [".".clone()] } else { c.source_dirs.clone() },
         modules: move modules, main: move main, objects: move objects, inputs: move inputs, depends: u.depends.clone(), hie: if hie == "" { "" } else { within(dir, hie) },
         listed: u.package.other_files.clone(),
     }
@@ -197,7 +224,7 @@ fn Setup.preprocess(s: Setup, plan: Plan, u: Unit) -> Preprocess needs { std.sys
     for d in u.depends { if plan.unit(d).is_none() { packages.append_move(["-package-id", d.clone()]) } }
     Preprocess {
         own: own_folders(s.root, [ v.package.dir.clone() for v in plan.units ]), plan: plan.tools.clone(), unit: u.clone(), tool_dirs: s.tool_dirs(plan, u), data_dirs: plan.data_dirs(), gen: "${s.out}/${u.id}/gen", headers: headers_in(dirs), include_dirs: move dirs, packages: move packages,
-        confs: [ plan.installed[i].conf.clone() for i in used.installed if plan.installed[i].conf != "" ], inputs: [], later: [], options: for_ghc(s.options_of(u), s.optimize)?,
+        confs: [ plan.installed[i].conf.clone() for i in used.installed if plan.installed[i].conf != "" ], inputs: [], later: [], jobs: s.jobs, options: for_ghc(s.options_of(u), s.optimize)?,
     }
 }
 

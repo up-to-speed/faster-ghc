@@ -6,10 +6,12 @@
 -- The words are those of `ghc -c` without the file and without what names its output. Each line of the standard input asks for a module, with a tab between these:
 --
 --   * a number for the answer
---   * the source file
---   * the object file and the interface to write, and the folder for files with dumps
+--   * the source file. Its name can begin with `./`, as in `ghc --make` for a module that it has found with `-i.`; `ghc -c` takes that away.
+--   * the folder for files with dumps, and that for interfaces, or nothing if the words say which
 --   * a file for what GHC says
 --   * object files with code that the module's splices need, separated by spaces
+--   * the object file and the interface to write
+--   * the same for `-dynamic-too`, or nothing
 --
 -- When a module is done, its number and GHC's exit code are a line of the standard output.
 --
@@ -88,13 +90,17 @@ fields s = case break (== '\t') s of
   (a, []) -> [a]
 
 one :: MVar () -> HscEnv -> [String] -> IO ()
-one answers env [number, file, object, iface, dumps, says, objects] = do
-  copy <- forkProcess $ do
+one answers env [number, file, dumps, ifaces, says, objects, object, iface, dynObject, dynIface] = do
+  -- Not while another thread writes an answer: then the copy would wait forever for the standard output, which that thread had locked.
+  copy <- withMVar answers $ \_ -> forkProcess $ do
     out <- openFd says WriteOnly defaultFileFlags { creat = Just 0o644, trunc = True }
     nothing <- openFd "/dev/null" ReadOnly defaultFileFlags
     forM_ [(nothing, stdInput), (out, stdOutput), (out, stdError)] (uncurry dupTo)
     let d = hsc_dflags env
-        flags = d { outputFile_ = Just object, outputHi = Just iface, dumpDir = Just dumps, ldInputs = map (FileOption "") (words objects) ++ ldInputs d }
+        given new old = if null new then old else Just new
+        flags = d
+          { outputFile_ = Just object, outputHi = Just iface, dynOutputFile_ = given dynObject (dynOutputFile_ d), dynOutputHi = given dynIface (dynOutputHi d)
+          , dumpDir = given dumps (dumpDir d), hiDir = given ifaces (hiDir d), ldInputs = map (FileOption "") (words objects) ++ ldInputs d }
         env' = hscSetFlags flags env
     here <- Session <$> newIORef env'
     defaultErrorHandler defaultFatalMessager defaultFlushOut $

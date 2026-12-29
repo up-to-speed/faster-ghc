@@ -89,9 +89,11 @@ case "$FHC_COMPILER" in
 esac
 check "object files get the usual permissions" 0 "^-rw-r--r--" ls -l dist-newstyle/fhc/$object
 check "a second build has nothing to do" 0 "^Up to date$" "$fhc" build all
-perl -MFcntl=:flock -e 'open F, ">>", $ARGV[0]; flock F, LOCK_EX; open G, ">", $ARGV[1]; close G; sleep 1' dist-newstyle/fhc/lock "$tmp/held" &
+# Another program has the lock until fhc has said something, for 20 s at most.
+perl -MFcntl=:flock -e 'open F, ">>", $ARGV[0]; flock F, LOCK_EX; open G, ">", $ARGV[1]; close G; for (1 .. 400) { last if -s $ARGV[2]; select undef, undef, undef, 0.05 }' \
+    dist-newstyle/fhc/lock "$tmp/held" "$tmp/said" &
 while [ ! -e "$tmp/held" ]; do sleep 0.02; done
-check "a build says that it waits for another one" 0 "^fhc: waiting for another fhc" "$fhc" build all
+check "a build says that it waits for another one" 0 "^fhc: waiting for another fhc" bash -c 'set -o pipefail; "$1" build all 2>&1 | tee "$2"' - "$fhc" "$tmp/said"
 echo "-- a comment" >>$internal
 check "a package compiles while another one that hides modules isn't wanted" 0 "!rror" "$fhc" build shapes
 check "test suites pass" 0 "Test suite app-test: PASS" "$fhc" test all
@@ -710,6 +712,57 @@ printf 'packages: ., ../packages/turner-1.0.tar.gz, ../packages/cpphs-1.20.3.tar
 sed -i.bak 's/build-depends: base/&, made/; s/turner:turner/&, cpphs:cpphs/' turned.cabal
 { printf '{-# LANGUAGE CPP #-}\n'; sed 's/print turned/print (turned, eight, new)/' Main.hs | awk '{ print } /^module/ { print "import Made" } /^main =/ { print "new :: Bool\n#if MIN_TOOL_VERSION_cpphs(1,20,0) && !MIN_TOOL_VERSION_cpphs(1,21,0)\nnew = True\n#else\nnew = False\n#endif" }'; } >Main.new && mv Main.new Main.hs
 check "a package with a Setup.hs that needs libraries, and the version of a tool" 0 "^\(7,8,True\)$" "$fhc" run -v0 turned
+
+# fhc has alex and happy inside, and makes the project's grammars with them if a package of the same version would. The programs of these packages make a module that is wrong.
+mkdir -p "$tmp/summed" "$tmp/packages/happy-2.1.7" "$tmp/packages/happy-9.1"; cd "$tmp/packages" || exit 1
+for v in 2.1.7 9.1; do
+    printf 'cabal-version: 2.4\nname: happy\nversion: %s\nexecutable happy\n  main-is: Main.hs\n  build-depends: base\n  default-language: Haskell2010\n' $v >happy-$v/happy.cabal
+    printf 'import System.Environment\nmain :: IO ()\nmain = do\n  [_, _, _, to] <- getArgs\n  writeFile to "module Sum (total) where\\ntotal :: [Int] -> Int\\ntotal _ = 0\\n"\n' >happy-$v/Main.hs
+done
+pack happy-2.1.7 happy-9.1; cd "$tmp/summed" || exit 1
+printf 'packages: ., ../packages/happy-2.1.7.tar.gz\n' >cabal.project
+printf 'cabal-version: 2.4\nname: summed\nversion: 1\nexecutable summed\n  main-is: Main.hs\n  other-modules: Sum\n  build-depends: base, array\n  build-tool-depends: happy:happy\n  default-language: Haskell2010\n' >summed.cabal
+printf '{\nmodule Sum (total) where\n}\n%%name total\n%%tokentype { Int }\n%%error { error "no sum" }\n%%token n { $$ }\n%%%%\nTotal : { 0 } | Total n { $1 + $2 }\n' >Sum.y
+printf 'import Sum\nmain :: IO ()\nmain = print (total [1, 2, 3])\n' >Main.hs
+check "fhc has the happy that a component asks for" 0 '^6$' "$fhc" run -v0 summed
+change cabal.project 's/2.1.7/9.1/'
+check "and calls a package's program if that is of another version" 0 '^0$' "$fhc" run -v0 summed
+change cabal.project 's/9.1.tar.gz/2.1.7/'
+check "or belongs to the project" 0 '^0$' "$fhc" run -v0 summed
+"$fhc" clean
+# Several .hsc files are converted at the same time.
+mkdir -p "$tmp/sizes"; cd "$tmp/sizes" || exit 1
+printf 'packages: .\n' >cabal.project
+printf 'cabal-version: 2.4\nname: sizes\nversion: 1\nexecutable sizes\n  main-is: Main.hs\n  other-modules: A, B, C\n  build-depends: base\n  include-dirs: .\n  default-language: Haskell2010\n' >sizes.cabal
+for m in A B C; do printf '#include "size.h"\nmodule %s where\nsize%s :: Int\nsize%s = #{const SIZE_%s}\n' $m $m $m $m >$m.hsc; done
+printf '#define SIZE_A 1\n#define SIZE_B 2\n#define SIZE_C 3\n' >size.h
+printf 'import A\nimport B\nimport C\nmain :: IO ()\nmain = print [sizeA, sizeB, sizeC]\n' >Main.hs
+check "each of several .hsc files gets its own values" 0 '^\[1,2,3\]$' "$fhc" run -v0 sizes
+change size.h 's/2$/20/'
+check "a header that has changed reaches them" 0 '^\[1,20,3\]$' "$fhc" run -v0 sizes
+change B.hsc 's/SIZE_B/SIZE_D/'
+check "and a mistake in one is told as hsc2hs does" 1 'B.hsc:4' "$fhc" build sizes
+change B.hsc 's/SIZE_D/SIZE_C/'
+check "until it is repaired" 0 '^\[1,3,3\]$' "$fhc" run -v0 sizes
+"$fhc" clean
+
+# A program can see how the compiler names a module's file: in call stacks, with __FILE__, and in splices. cabal gives GHC the folders as the description writes them, and `.` if it names none.
+# It gives it the names of modules, too, and GHC takes `Top` for the file `Top.hs` if that is there.
+mkdir -p "$tmp/names/"{Data,more/Data,app/more}; cd "$tmp/names" || exit 1
+printf 'cabal-version: 2.4\nname: names\nversion: 1\n' >names.cabal
+printf '%s\n  build-depends: base, template-haskell%s\n  default-language: Haskell2010\n  %s\n  %s\n' library "" "exposed-modules: Data.Plain, Top" "" \
+    "library more" "" "exposed-modules: Data.More" "hs-source-dirs: ./more/" \
+    "executable names" ", names, more" "main-is: Main.hs" $'hs-source-dirs: app/more, app\n  other-modules: Near' >>names.cabal
+names() {
+    printf '{-# LANGUAGE CPP, TemplateHaskell #-}\nmodule %s where\nimport GHC.Stack\nimport Language.Haskell.TH\nimport Language.Haskell.TH.Syntax (lift)\n' "$1"
+    printf '%s :: [String]\n%s = [__FILE__, $(location >>= lift . loc_filename), called]\ncalled :: HasCallStack => String\ncalled = concat [srcLocFile l | (_, l) <- getCallStack callStack]\n' "$2" "$2"
+}
+names Data.Plain plain >Data/Plain.hs; names Top top >Top.hs; names Data.More more >more/Data/More.hs; names Near near >app/Near.hs
+{ names Main here; printf 'main :: IO ()\nmain = putStrLn (unwords (plain ++ top ++ more ++ near ++ here))\n'; } | sed 's/^import GHC.Stack/&\nimport Data.Plain (plain)\nimport Top (top)\nimport Data.More (more)\nimport Near (near)/' >app/Main.hs
+three() { echo "$1 $1 $1"; }
+# GHC itself, which gets whole paths from fhc, and the fast compiler name some differently.
+[ "$FHC_COMPILER" = ghc ] || [ "$FHC_COMPILER" = own ] || check "programs see the names of files that cabal gives GHC" 0 "^$(three ./Data/Plain.hs) $(three Top.hs) $(three ./more/Data/More.hs) $(three app/Near.hs) $(three app/Main.hs)\$" "$fhc" run -v0 names
+"$fhc" clean; cd "$tmp/turned" || exit 1
 
 # A package from elsewhere can use one of the project's packages. No store can have it, so cabal builds it with the project, and so does fhc. Options for the project's own packages don't
 # concern it.

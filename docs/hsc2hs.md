@@ -29,7 +29,7 @@ messages come from there. All 131 files of the corpus that can be converted on m
 `cross.blood` works as the original does, by trying one small program after the other.
 
 `convert_all` does the work of several runs of hsc2hs inside another program and lets their compilers run at the same time. It
-gives back the files instead of writing them, and nothing for a file that needs more than the quick way. Our cabal uses it.
+gives back the files instead of writing them, and nothing for a file that needs more than the quick way. Our cabal and fhc use it.
 
 ## Tests
 

@@ -24,64 +24,119 @@ struct Preprocess {
     inputs: Vec<str>
     /// The C sources that have to be compiled again. Haskell modules don't wait for them.
     later: Vec<Recipe>
+    /// How many programs may run at the same time, or 0 if the user hasn't said it.
+    jobs: u64
 }
 
-/// The endings of files that a tool turns into Haskell.
+/// The endings of Haskell files, and of those that a tool turns into Haskell.
+const WRITTEN: [str; 2] = ["hs", "lhs"]
 const FOR_TOOLS: [str; 7] = ["hsc", "x", "y", "ly", "chs", "cpphs", "gc"]
 
-/// The Haskell file for a module, given as `Data/Shape`, or nothing if there is none. Generates it
-/// if the module is written in another language.
-fn Preprocess.find(mut p: Preprocess, source_dirs: Vec<str>, stem: str, r: Report) -> str needs { Machine } fails { UnitBroken, Unsupported, std.sys.IoError } {
-    for dir in source_dirs {
-        for ending in ["hs", "lhs"] {
-            let file = "$dir/$stem.$ending"
-            if exists(file) { return file.clone() }
-        }
-    }
-    for dir in source_dirs {
-        for ending in FOR_TOOLS {
-            let file = "$dir/$stem.$ending"
-            if exists(file) { return p.generate(file, ending, "${p.gen}/$stem.hs", r)? }
-        }
-    }
-    ""
+/// Where a module comes from: the file, and its ending. Both are empty if there is none.
+struct ModuleFile {
+    /// `Data/Shape`
+    stem: str
+    file: str = ""
+    ending: str = ""
 }
 
-fn Preprocess.generate(mut p: Preprocess, from: str, ending: str, to: str, r: Report) -> str needs { Machine } fails { UnitBroken, Unsupported, std.sys.IoError } {
-    let c = p.unit.about
-    let tool = match ending {
+fn ModuleFile.of(source_dirs: Vec<str>, stem: str) -> ModuleFile needs { std.sys.Fs } {
+    for endings in [WRITTEN[..], FOR_TOOLS[..]] {
+        for dir in source_dirs {
+            for ending in endings {
+                let file = "$dir/$stem.$ending"
+                if exists(file) { return ModuleFile { stem: stem.clone(), file, ending: ending.clone() } }
+            }
+        }
+    }
+    ModuleFile { stem: stem.clone() }
+}
+
+/// How a module is made that isn't written in Haskell.
+struct Making {
+    recipe: Recipe
+    /// Whether the module is there already.
+    done: bool
+    /// What hsc2hs makes, if that has run already.
+    ahead: Option<Converted> = .None
+}
+
+/// How these modules are made, for those that aren't written in Haskell. Converts the `.hsc` files that need it at the same time, if there are several.
+fn Preprocess.start(p: Preprocess, modules: Vec<ModuleFile>) -> Vec<Option<Making>> needs { Machine } fails { Unsupported } {
+    let told = if modules.any({ m: ModuleFile => m.ending == "hsc" }) { p.for_hsc2hs() } else { [] }
+    let out: Vec<Option<Making>> = []
+    let several: Vec<u64> = []
+    for i in 0..modules.len() {
+        if is_one_of(modules[i].ending, ["", "hs", "lhs"]) {
+            out.push(.None)
+            continue
+        }
+        let recipe = p.recipe_for(modules[i], told)?
+        let done = recipe.is_done()
+        if !done && recipe.is_hsc2hs() { several.push(i) }
+        out.push(.Some(Making { recipe, done }))
+    }
+    if several.len() < 2 { return out }
+    let recipes = [ m.recipe.clone() for i in several if out[i] is .Some(m) ]
+    for r in recipes { std.sys.Fs.make_dir_all(std.path.parent(r.to) catch { NotFound => "/" }) catch { _ => return out } }
+    let made = [ r.made_from() for r in recipes ]
+    let results = fhc.cabal.hsc2hs_inside([ r.command.clone() for r in recipes ], p.jobs)
+    for k in 0..several.len() {
+        // This one takes hsc2hs itself or has more results than the module. The files after it may include what it makes.
+        let .Some(files) = results[k] else { return out }
+        if files.len() > 1 { return out }
+        out[several[k]] = .Some(Making { recipe: recipes[k].clone(), done: false, ahead: .Some(Converted { made: made[k].clone(), files: files.clone() }) })
+    }
+    out
+}
+
+/// The module's Haskell file, or nothing if there is none. Generates it if that isn't done.
+fn Preprocess.finish(mut p: Preprocess, module_: ModuleFile, making: Option<Making>, r: Report) -> str needs { Machine } fails { UnitBroken, Unsupported, std.sys.IoError } {
+    let .Some(m) = making else { return module_.file.clone() }
+    p.inputs.push(module_.file.clone())
+    if module_.ending == "hsc" { p.inputs.append_cloned(p.headers) }
+    if !m.done { let _ = m.recipe.run(m.ahead, r) catch { Broken { text } => fail p.unit.failed(text), _ => ?, } }
+    m.recipe.to.clone()
+}
+
+/// The call of the tool for a file. hsc2hs is `told` this besides (`for_hsc2hs`).
+fn Preprocess.recipe_for(p: Preprocess, o: ModuleFile, told: Vec<str>) -> Recipe needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Unsupported } {
+    let from = o.file
+    let to = "${p.gen}/${o.stem}.hs"
+    let tool = match o.ending {
         "hsc" => "hsc2hs",
         "x" => "alex",
         "y" | "ly" => "happy",
         _ => fail Unsupported { why: "$from needs a preprocessor fhc doesn't run" },
     }
-    let path = p.tool(tool)
+    let (path, args) = p.tool(tool)
     let named = p.from_package(from)
-    let args: Vec<str> = match tool {
+    args.append_move(match tool {
         "alex" => ["-g", "-o", to.clone(), named],
         "happy" => ["-agc", named, "-o", to.clone()],
         _ => ["-o", p.from_package(to), named],
-    }
-    p.inputs.push(from.clone())
-    let package = p.unit.package
-    if tool == "hsc2hs" {
-        let compiler = package.program_named("gcc")
-        if compiler != "" { args.append_move(["--cc=$compiler", "--ld=$compiler"]) }
-        for o in package.words_for("gcc") { args.append_move(["--cflag=$o", "--lflag=$o"]) }
-        for o in p.c_options() { args.push("--cflag=$o") }
-        for o in c.hsc2hs_options { args.push(o.clone()) }
-        for h in p.headers { p.inputs.push(h.clone()) }
-    }
-    args.append_move(package.words_for(tool))
-    let recipe = p.recipe(path, args, from, to, "Preprocessing $from")
-    if !recipe.is_done() { let _ = recipe.run(r) catch { Broken { text } => fail p.unit.failed(text), _ => ?, } }
-    to.clone()
+    })
+    if tool == "hsc2hs" { args.append_cloned(told) }
+    args.append_move(p.unit.package.words_for(tool))
+    p.recipe(path, args, from, to, "Preprocessing $from")
 }
 
 /// A path as cabal gives it to a tool, which runs in the package's directory. It gets into messages, and into the modules that the tools make.
 fn Preprocess.from_package(p: Preprocess, path: str) -> str {
     let dir = "${p.unit.package.dir}/"
     if path.starts_with(dir) { path[dir.len()..].clone() } else { path.clone() }
+}
+
+/// What hsc2hs has to know: its C compiler is the one that GHC calls, if the settings don't name another.
+fn Preprocess.for_hsc2hs(p: Preprocess) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let package = p.unit.package
+    let compiler = package.program_named("gcc")
+    if compiler == "" { compiler = p.plan.c_compiler() }
+    let out: Vec<str> = if compiler == "" { [] } else { ["--cc=$compiler", "--ld=$compiler"] }
+    for o in package.words_for("gcc") { out.append_move(["--cflag=$o", "--lflag=$o"]) }
+    for o in p.c_options() { out.push("--cflag=$o") }
+    out.append_cloned(p.unit.about.hsc2hs_options)
+    out
 }
 
 /// What hsc2hs has to tell the C compiler: the same as with cabal.
@@ -151,12 +206,29 @@ fn Preprocess.recipe(p: Preprocess, program: str, args: Vec<str>, from: str, to:
     Recipe { command: move c, to: to.clone(), from: move files, doing: doing.clone() }
 }
 
-/// A tool where the settings say, or from the packages the component names in `build-tool-depends`, or from GHC, or on PATH.
-fn Preprocess.tool(p: Preprocess, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+/// A tool where the settings say, or from the packages the component names in `build-tool-depends`, or from GHC, or on PATH: its program, and words that it is told first.
+fn Preprocess.tool(p: Preprocess, name: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let named = p.unit.package.program_named(name)
-    if named != "" { return named }
-    for dir in p.tool_dirs { if exists("$dir/$name") { return "$dir/$name" } }
-    p.plan.companion(name)
+    if named != "" { return (named, []) }
+    for dir in p.tool_dirs {
+        if !exists("$dir/$name") { continue }
+        let own = std.sys.Process.self_path() ?? ""
+        if own != "" && p.unit.tool_dirs.contains(dir) && p.unit.port(name) is .Some(version) { return (own, ["--as-$name", "--$name-version=$version"]) }
+        return ("$dir/$name", [])
+    }
+    (p.plan.companion(name), [])
+}
+
+/// The version of the alex or happy that a unit gets from a store, if fhc has the same inside. That writes the same files, in a hundredth of the time that the package's
+/// program takes when it is built without optimization.
+fn Unit.port(u: Unit, name: str) -> Option<str> {
+    for t in u.known_tools {
+        if !t.starts_with("$name-") { continue }
+        let version = t[name.len() + 1..]
+        let known = match name { "happy" => fhc.happy.Version.of_text(version).is_some(), "alex" => fhc.alex.Version.of_text(version).is_some(), _ => false }
+        if known { return .Some(version.clone()) }
+    }
+    .None
 }
 
 fn headers_in(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
