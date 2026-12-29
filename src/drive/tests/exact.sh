@@ -507,4 +507,24 @@ END
 printf 'module Before where\nimport Fields\nboth :: (Show a, Show b) => (a, b) -> (a, b)\nboth t = (_1 t, _2 t)\n' >Before.hs
 printf 'module After where\nimport Before ()\nimport Fields\nswapped :: (Show a, Show b) => a -> b -> (b, a)\nswapped a b = apply (\\t -> (_2 t, _1 t)) (pair a b)\n' >After.hs
 check "what a process has compiled before doesn't show in a module" 0 "object same 3$" bash -c "'$fhc' build -v0 -j1 && python3 -I '$root/tests/packages/each.py' '$tmp/texts'"
+
+# GHC knows its package `template-haskell` where nothing depends on it, and `ghc-prim` in a package that depends on nothing at all.
+mkdir -p "$tmp/bare"; "$fhc" clean; cd "$tmp/bare" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: bare\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base\n  exposed-modules: Bare\nlibrary alone\n  default-language: Haskell2010\n  default-extensions: NoImplicitPrelude\n  exposed-modules: Alone\n  hs-source-dirs: alone\n' >bare.cabal
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Bare where\none :: Int\none = 1\n$(pure [])\ntwo :: Int\ntwo = one + one\n' >Bare.hs
+mkdir alone; printf 'module Alone where\ndata Two a = Two a a\nfirst :: Two a -> a\nfirst (Two a _) = a\n' >alone/Alone.hs
+check "a splice needs no dependency on template-haskell, and a module none at all" 0 "!GHC compiles|rror" "$fhc" build all -v2
+check "their files are GHC's" 0 "object same 2$" python3 -I "$root/tests/packages/each.py" "$tmp/bare"
+
+# The folder in /tmp for servers isn't closed to others here, so they go into the cache. The path of the first one is too long for a socket; the second one's name isn't ASCII.
+mkdir -p "$tmp/far"; "$fhc" clean; cd "$tmp/far" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: far\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base\n  exposed-modules: Far\n' >far.cabal
+printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Far where\nfar :: Int\nfar = $([| 1 + 1 |])\n' >Far.hs
+# in_cache FOLDER WHERE: builds with a cache that has the same helpers, and shows what is then in the folder WHERE.
+in_cache() ( mkdir -p "$1" && ln -s "$FHC_CACHE"/* "$1" && rm -f "$1/servers"; open=/tmp/fhc-${tmp##*/}; mkdir -m 755 "$open"; export FHC_CACHE=$1 USER=${tmp##*/} TMPDIR=$tmp; "$fhc" build >"$tmp/out" 2>&1; grep "GHC compiles\|by GHC" "$tmp/out" || ls $2; "$fhc" clean; rmdir "$open" )
+check "splices run where the path of the cache is long" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/far/$(printf 'a-long-name-%.0s' 1 2 3 4 5)" "$tmp/fhc-????????"
+check "and where its name isn't ASCII" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/Zwölf" "$tmp/Zwölf/servers"
+
 [ $failures = 0 ] && echo "All checks passed." || { echo "$failures checks failed."; exit 1; }
