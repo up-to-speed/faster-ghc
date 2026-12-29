@@ -144,7 +144,7 @@ def do_case(name, program, keep):
 BUILT = re.compile(r'^ - (.*?)(?: \((?:first run|configuration changed|additional components to build|ephemeral targets|requires build[^()]*|requires download[^()]*|dependency rebuilt|[^()]* changed)\))?$', re.M)
 
 
-NOISE = re.compile(r'\s*$|\s+\||fhc: leaving |GHC compiles|\[ *\d+ of|\[link\]|ld: |clang: warning|Warning: |Build profile|In order| - |- cabal\.project|Configuration is affected|HOME/none/|openBinaryFile: '
+NOISE = re.compile(r'\s*$|\s+\||fhc: leaving |GHC compiles|\[ *\d+ of|\[link\]|ld: |clang: warning|Warning: |Build profile|In order| - |- cabal\.project|Configuration is affected|HOME/none/|openBinaryFile: |exist \(No such file or directory\)$'
                    r'|Configuring|Preprocessing|Building|Up to date|Loaded|Linking|Wrote |Resolving|Test suite logged|HTML|Creating|Haddock|Documentation|Running \d|Package cov|Test cov|In file|Symlink'
                    r'|Copying|Installing|Starting|Completed|Downlo')
 

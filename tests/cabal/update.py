@@ -120,7 +120,8 @@ class World:
         s = self.server
         s.files, s.requests = dict(self.repo.files), []
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin:" + os.path.dirname(GHC), "CABAL_CONFIG": self.home + "/config", **self.more}
-        if self.language: env["LANG"] = self.language
+        # Linux may lack this language. Without one, programs print a question mark there for a letter such as é.
+        if self.language or sys.platform != "darwin": env["LANG"] = self.language if sys.platform == "darwin" else "C.UTF-8"
         t = time.time()
         p = subprocess.run([self.program, *args], cwd=self.home + "/" + where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         step = {"args": " ".join(args), "out": p.stdout, "err": p.stderr, "code": p.returncode, "requests": s.requests, "files": {}, "ms": round((time.time() - t) * 1000)}

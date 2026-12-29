@@ -1,3 +1,4 @@
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 
 int length_of(const char *text)
@@ -7,3 +8,8 @@ int length_of(const char *text)
     CFRelease(s);
     return n;
 }
+#else
+#include <string.h>
+
+int length_of(const char *text) { return (int)strlen(text); }
+#endif

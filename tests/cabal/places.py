@@ -127,7 +127,7 @@ def home():
 
 def environment(home, tools=()):
     """What the programs may know: nothing of the user's."""
-    return {"HOME": home, "PATH": ":".join([*tools, "/usr/bin", "/bin"])}
+    return {"HOME": home, "PATH": ":".join([*tools, "/usr/bin", "/bin"]), **({} if sys.platform == "darwin" else {"LANG": "C.UTF-8"})}
 
 def digest(data): return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()[:16]
 
