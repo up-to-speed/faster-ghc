@@ -18,17 +18,76 @@ pub struct Build {
     pub plan: Plan
     pub setup: Setup
     pub report: Report
+    /// What couldn't be built
+    pub lost: Vec<Lost> = []
+    /// All units that were needed at first, and what cabal would build of them that nothing else needs, by its names (`cabal_unit`)
+    needed: Vec<u64> = []
+    roots: Vec<str> = []
 }
 
+/// The id of a unit that couldn't be built, and whether cabal would have noticed when it configured the unit
+pub struct Lost { pub unit: str, pub configuring: bool }
+
 /// Brings `wanted` up to date, given as indexes into the plan's units, with everything they need.
-/// False if something doesn't compile; that has been reported then.
+/// False if something doesn't compile. That has been reported then, but with `--keep-going` the closing words are left to `close`.
 pub fn Build.run(mut b: Build, wanted: Vec<u64>) -> bool needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
     let good = b.update(wanted, true)?
+    if !good && b.keeps_going() && b.request.verb != .Check {
+        // All modules that can be compiled are by now, so this mostly links programs. Each time another component can fail.
+        let known: u64 = 0
+        while known < b.lost.len() {
+            known = b.lost.len()
+            let left = b.whole(wanted)
+            if left.is_empty() || b.update(left, true)? { break }
+        }
+    }
     b.optimize_packages()
     if !good { return false }
     if b.plan.environment.name != "" && b.request.verb != .Check && !b.request.only_dependencies { b.offer_environment()? }
     b.offer_sources()
     true
+}
+
+pub fn Build.keeps_going(b: Build) -> bool { b.request.keep_going ?? b.project.keep_going }
+
+/// Those of these units that need none that couldn't be built
+pub fn Build.whole(b: Build, units: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in units {
+        let alone: Vec<u64> = [i]
+        let fine = true
+        for k in b.plan.closure(alone) { fine = fine && !b.has_lost(b.plan.units[k].id) }
+        if fine { out.push(i) }
+    }
+    out
+}
+
+fn Build.has_lost(b: Build, unit: str) -> bool { b.lost.any({ l => l.unit == unit }) }
+
+/// Says at the end of all what couldn't be built, and these other lines, each with the id of its unit.
+pub fn Build.close(b: Build, more: Vec<(str, str)>) needs { std.sys.Stdio } {
+    if !more.is_empty() || !b.lost.is_empty() && !b.is_clear() { complain(b.closing_words(more)) }
+}
+
+/// Cabal's closing words (`dieOnBuildFailures`), in the order of the units' ids. It doesn't name what needs something that couldn't be built, because it doesn't try that.
+fn Build.closing_words(b: Build, more: Vec<(str, str)>) -> str {
+    let all = more.clone()
+    for l in b.lost {
+        let .Some(i) = b.plan.unit(l.unit) else { continue }
+        let alone: Vec<u64> = [i]
+        if b.plan.closure(alone).any({ k: u64 => k != i && b.has_lost(b.plan.units[k].id) }) { continue }
+        let detail = if l.configuring { " The failure occurred during the configure step." } else { "" }
+        all.push((l.unit.clone(), "Failed to build ${b.plan.units[i].full_name()}${b.plan.required_by(i, b.needed)}.$detail"))
+    }
+    all.sort_by_key({ x => x.0.clone() })
+    let out = "Error: [Cabal-7125]"
+    let told: Vec<str> = []
+    for (_, line) in all {
+        if told.contains(line) { continue }
+        out.push("\n$line")
+        told.push(line.clone())
+    }
+    out
 }
 
 /// Why only cabal can build a unit, or nothing.
@@ -71,6 +130,17 @@ pub fn Build.leave_rest(b: Build, mut targets: Vec<u64>) -> Option<Rest> {
 
 /// The same. `link` says whether programs are linked, too.
 fn Build.update(mut b: Build, wanted: Vec<u64>, link: bool) -> bool needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+    b.update_units(wanted, link) catch {
+        UnitBroken { unit, text, configuring } => {
+            complain(text)
+            b.lose([unit.clone()], configuring)
+            false
+        }
+        _ => ?,
+    }
+}
+
+fn Build.update_units(mut b: Build, wanted: Vec<u64>, link: bool) -> bool needs { Machine } fails { Broken, UnitBroken, Unsupported, std.sys.IoError } {
     // Libraries of packages that are built for this. A program that starts afterwards needs all of them.
     let unseen = b.unseen_libraries()
     let starts = b.request.verb == .Run || b.request.verb == .Test || b.request.verb == .Bench || b.request.verb == .Repl
@@ -107,21 +177,28 @@ fn Build.update(mut b: Build, wanted: Vec<u64>, link: bool) -> bool needs { Mach
         if why == "first run" || why == "configuration changed" { anew.push(i) }
     }
     let programs: Vec<u64> = if types_only || !link { [] } else { b.plan.programs_of(needed) }
-    let unlinked = false
-    for i in programs { unlinked = unlinked || !b.setup.is_linked(b.plan.units[i]) }
-    if reasons.is_empty() && !unlinked {
+    let unlinked = [ i for i in programs if !b.setup.is_linked(b.plan.units[i]) ]
+    if reasons.is_empty() && unlinked.is_empty() {
         b.offer_programs(programs)
         if (b.request.verb == .Build || types_only) && !(fetched && needed.is_empty()) { b.report.say("Up to date") }
         return true
     }
 
-    if known.is_empty() { b.expect_splices(needed) }
-    b.report.say("Build profile: -w ghc-${b.plan.tools.version} -O${b.setup.optimize}")
-    if !reasons.is_empty() {
-        b.report.say("In order, the following will be ${if types_only { "checked" } else { "built" }}:")
-        for line in reasons { b.report.say(line) }
-        for i in anew { b.about_editors(b.plan.units[i]) }
-        b.configure(anew, how)?
+    // Going on after a failure, everything has been said.
+    if b.lost.is_empty() {
+        if b.needed.is_empty() { b.needed = needed.clone() }
+        // To cabal suites are never up to date, because it still has to run them.
+        let runs = b.request.verb == .Test || b.request.verb == .Bench
+        b.roots = b.plan.roots(needed, [ i for i in needed if stale.contains(b.plan.units[i].id) || unlinked.contains(i) || runs && wanted.contains(i) ])
+        if known.is_empty() { b.expect_splices(needed) }
+        b.report.say("Build profile: -w ghc-${b.plan.tools.version} -O${b.setup.optimize}")
+        if !reasons.is_empty() {
+            b.report.say("In order, the following will be ${if types_only { "checked" } else { "built" }}:")
+            for line in reasons { b.report.say(line) }
+            for i in anew { b.about_editors(b.plan.units[i]) }
+            b.configure(anew, how)?
+            if !b.lost.is_empty() { return false }
+        }
     }
     let started = std.sys.Clock.wall().ns
     let stages = b.plan.stages(needed)
@@ -177,7 +254,7 @@ fn Setup.tool_dirs(s: Setup, plan: Plan, u: Unit) -> Vec<str> {
 }
 
 /// Compiles and links a stage. `known` is what is known about earlier builds, and afterwards about this one, too. False if something doesn't compile; that has been reported then.
-fn Build.make(mut b: Build, stage: Stage, how: str, started: i64, mut known: Vec<Built>) -> bool needs { Machine } fails { Broken, Unsupported, std.sys.IoError } {
+fn Build.make(mut b: Build, stage: Stage, how: str, started: i64, mut known: Vec<Built>) -> bool needs { Machine } fails { Broken, UnitBroken, Unsupported, std.sys.IoError } {
     let needed = stage.units.clone()
     let preparing = std.sys.Clock.wall().ns
     let sources: Vec<Source> = []
@@ -207,7 +284,7 @@ fn Build.make(mut b: Build, stage: Stage, how: str, started: i64, mut known: Vec
     let outcome = job.compile()?
     b.report.lap("compiled", compiling)
     if !outcome.ok {
-        if !stage.for_ghci { b.blame(stage.all, job.units, outcome) }
+        if !stage.for_ghci { b.blame(job.units, outcome) }
         return false
     }
     let fresh = b.setup.record(job.units, outcome, how, started, known)
@@ -229,7 +306,7 @@ fn Build.make(mut b: Build, stage: Stage, how: str, started: i64, mut known: Vec
     }
     for i in stage.programs {
         let u = b.plan.units[i]
-        for s in job.units { if s.id == u.id { if s.lacks_main(outcome) is .Some(said) { fail Broken { text: u.failed(fhc.limit.as_printed(said)) } } } }
+        for s in job.units { if s.id == u.id { if s.lacks_main(outcome) is .Some(said) { fail u.failed(fhc.limit.as_printed(said)) } } }
     }
     let linking = std.sys.Clock.wall().ns
     b.setup.link(b.plan, to_link, b.report)?
@@ -249,8 +326,8 @@ fn Source.lacks_main(s: Source, made: Outcome) -> Option<str> {
 }
 
 /// What `cabal build` finds out when it configures these units, before it compiles anything: what is odd about the packages' descriptions, said once for each package, and C headers and
-/// libraries that the C compiler can't use.
-fn Build.configure(b: Build, units: Vec<u64>, how: str) needs { Machine } fails { Broken, std.sys.IoError } {
+/// libraries that the C compiler can't use. With `--keep-going` it notes the components for which that's so, and goes on.
+fn Build.configure(mut b: Build, units: Vec<u64>, how: str) needs { Machine } fails { Broken, UnitBroken, std.sys.IoError } {
     let told = Set.new<str>()
     // cabal warns when it configures, so it doesn't repeat that while the package fails to compile.
     let list = "${b.setup.out}/warned"
@@ -275,18 +352,29 @@ fn Build.configure(b: Build, units: Vec<u64>, how: str) needs { Machine } fails 
                 is_longer = true
             }
         }
-        if !fatal.is_empty() { fail Broken { text: u.failed_to_configure("Error: [Cabal-5559]\n${std.text.join(fatal, "\n\n")}") } }
+        if !fatal.is_empty() {
+            let dir = u.package.dir.clone()
+            b.cannot_configure("Error: [Cabal-5559]\n${std.text.join(fatal, "\n\n")}", [ b.plan.units[k].id.clone() for k in units if b.plan.units[k].package.dir == dir ])?
+        }
     }
     for i in units {
-        let u = b.plan.units[i]
-        let trouble = b.setup.foreign_trouble(b.plan, u)?
-        if trouble != "" { fail Broken { text: u.failed_to_configure(trouble) } }
+        let id = b.plan.units[i].id.clone()
+        if b.has_lost(id) { continue }
+        let trouble = b.setup.foreign_trouble(b.plan, b.plan.units[i])?
+        if trouble != "" { b.cannot_configure(trouble, [move id])? }
     }
     if is_longer {
         let lines = [ line.clone() for line in warned if line.starts_with("$how ") ]
         std.sys.Fs.make_dir_all(b.setup.out)?
         put(list, std.text.join(lines, "\n"))?
     }
+}
+
+/// Ends the build because of what is wrong with these components, or notes them.
+fn Build.cannot_configure(mut b: Build, text: str, units: Vec<str>) needs { std.sys.Stdio } fails { UnitBroken } {
+    if !b.keeps_going() { fail UnitBroken { unit: units[0].clone(), text: text.clone(), configuring: true } }
+    complain(text)
+    b.lose(units, true)
 }
 
 /// What cabal says if the C compiler can't use the headers and libraries that a component names (`checkForeignDeps`), or nothing. cabal has the compiler try them each time. fhc looks for the
@@ -348,7 +436,7 @@ fn Build.expect_splices(b: Build, needed: Vec<u64>) needs { Machine } {
     }
     if packages.is_empty() { return }
     let splicer = Splicer { tools: b.plan.tools.clone(), root: b.project.root.clone(), state: b.project.state.clone() }
-    SplicesAhead { splices: SpliceOrder { confs: [p.conf.clone() for p in b.plan.installed if p.conf != ""], splicer: move splicer }, packages: move packages }.start()
+    SplicesAhead { splices: SpliceOrder { confs: b.plan.tools.with_known([p.conf.clone() for p in b.plan.installed if p.conf != ""]), splicer: move splicer }, packages: move packages }.start()
 }
 
 /// Whether some module of a unit seems to have splices, before the unit is prepared.
@@ -529,8 +617,8 @@ fn Setup.record(s: Setup, units: Vec<Source>, o: Outcome, how: str, started: i64
     out
 }
 
-/// Cabal's closing words after a failure: which components it was (`dieOnBuildFailures`).
-fn Build.blame(b: Build, needed: Vec<u64>, units: Vec<Source>, outcome: Outcome) needs { std.sys.Stdio } {
+/// Finds out which components have the modules that don't compile.
+fn Build.blame(mut b: Build, units: Vec<Source>, outcome: Outcome) needs { std.sys.Stdio } {
     let failed = [u.id.clone() for u in b.plan.units if outcome.units.contains(u.id)]
     for e in outcome.errors {
         let file = within(b.project.root, e)
@@ -550,15 +638,44 @@ fn Build.blame(b: Build, needed: Vec<u64>, units: Vec<Source>, outcome: Outcome)
         if unit != "" && !failed.contains(unit) { failed.push(move unit) }
     }
     if failed.is_empty() { failed.push(b.plan.units[b.plan.units.len() - 1].id.clone()) }
-    failed.sort()
-    let lines: Vec<str> = []
-    for id in failed {
-        let .Some(i) = b.plan.unit(id) else { continue }
-        let line = "Failed to build ${b.plan.units[i].full_name()}${b.plan.required_by(i, needed)}."
-        if !lines.contains(line) { lines.push(line) }
-    }
-    complain("\nError: [Cabal-7125]\n${std.text.join(lines, "\n")}")
+    b.lose(failed, false)
 }
+
+/// Notes units that couldn't be built, and says so if nothing else is built now.
+fn Build.lose(mut b: Build, units: Vec<str>, configuring: bool) needs { std.sys.Stdio } {
+    for u in units { b.lost.push(Lost { unit: u.clone(), configuring }) }
+    if !b.keeps_going() && !b.is_clear() { complain(b.closing_words([])) }
+}
+
+/// `isSimpleCase`: only what somebody wants to run can't be built, so it's clear what failed, and cabal says no more.
+fn Build.is_clear(b: Build) -> bool {
+    if b.request.verb != .Run && b.request.verb != .Test && b.request.verb != .Bench || b.roots.len() != 1 { return false }
+    b.lost.all({ l => b.plan.unit(l.unit) is .Some(i) && b.plan.units[i].cabal_unit() == b.roots[0] })
+}
+
+/// Those of the units to build that no needed unit needs, by cabal's names for them.
+fn Plan.roots(p: Plan, needed: Vec<u64>, building: Vec<u64>) -> Vec<str> {
+    let used = Set.new<str>()
+    for i in needed {
+        let me = p.units[i].cabal_unit()
+        for list in [p.units[i].depends.view_of(), p.units[i].local_tools.view_of()] {
+            for d in list {
+                let .Some(k) = p.unit(d) else { continue }
+                let other = p.units[k].cabal_unit()
+                if other != me { let _ = used.insert(move other) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for i in building {
+        let name = p.units[i].cabal_unit()
+        if !used.contains(name) && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+/// What cabal builds at once: a component, or all of an old package.
+fn Unit.cabal_unit(u: Unit) -> str { if u.whole { u.place.clone() } else { u.id.clone() } }
 
 /// `renderDependencyOf`: those of the needed units that need this one and that none needs, in the order in which cabal comes across them.
 fn Plan.required_by(p: Plan, unit: u64, needed: Vec<u64>) -> str {
@@ -592,11 +709,10 @@ fn Plan.required_by(p: Plan, unit: u64, needed: Vec<u64>) -> str {
     }
 }
 
-/// What cabal says when a unit fails for this reason.
-fn Unit.failed(u: Unit, why: str) -> str { "$why\nError: [Cabal-7125]\nFailed to build ${u.full_name()}." }
+fn Unit.failed(u: Unit, why: str) -> UnitBroken { UnitBroken { unit: u.id.clone(), text: why.clone() } }
 
-/// The same if it already fails when cabal configures it.
-fn Unit.failed_to_configure(u: Unit, why: str) -> str { "$why\nError: [Cabal-7125]\nFailed to build ${u.full_name()}. The failure occurred during the configure step." }
+/// What cabal says when a unit fails for this reason and nothing else is built.
+fn Unit.closing_words(u: Unit, why: str) -> str { "$why\nError: [Cabal-7125]\nFailed to build ${u.full_name()}." }
 
 /// `shapes-0.2.1` for a main library and for all of a package that is built at once, otherwise `test:shapes-test from shapes-0.2.1`.
 pub fn Unit.full_name(u: Unit) -> str {
