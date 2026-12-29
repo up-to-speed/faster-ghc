@@ -69,7 +69,7 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Desugarer | 26 | 26 | 24 |  | 2 |  |
 | Parser | 118 | 116 | 108 | 4 | 4 |  |
 | Driver | 29 | 27 | 16 | 1 | 8 | 2 |
-| Constraint solver | 21 | 17 | 13 | 2 |  | 2 |
+| Constraint solver | 21 | 17 | 14 | 1 |  | 2 |
 | Renamer and type checker | 340 | 306 | 300 |  | 4 | 2 |
 | Template Haskell | 44 | 42 | 41 |  | 1 |  |
 | Foreign functions | 14 | 14 | 14 |  |  |  |
@@ -78,9 +78,9 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Deriving | 27 | 24 | 24 |  |  |  |
 | hs-boot files | 6 | 4 | 4 |  |  |  |
 | Codes of earlier versions | 11 | 0 |  |  |  |  |
-| **All** | 659 | 596 | 554 | 7 | 25 | 10 |
+| **All** | 659 | 596 | 555 | 6 | 25 | 10 |
 
-1042 modules and builds show them: fhc has GHC's words in 991, leaves 37 to GHC, and says something else in 14.
+1051 modules and builds show them: fhc has GHC's words in 1001, leaves 36 to GHC, and says something else in 14.
 
 ## Other words than GHC's
 
@@ -109,7 +109,6 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | wrong syntax in `.cmm` files | 09848, 58481, 75725 | commands/CmmErrors, commands/CmmLexer |
 | Backpack | 66004 | commands/Signature |
 | C code that the C compiler refuses | – | builds/CapiHeaderMissing |
-| `-fdefer-type-errors` | 18872, 83865 | solver/DeferredKindMismatch |
 | `-hidden-module` and `-reexported-module` | 38189, 68286 | commands/UnknownHiddenModules |
 | `-prof` | 88719 | interfaces/MissingPackageWayFiles |
 | `AlternativeLayoutRuleTransitional` | 58481, 93617 | parser/WarnTransitionalLayoutBar |
@@ -354,7 +353,7 @@ The tests are in `tests/errors`.
 | 97739 | BadTelescope | TelescopesInTypes, Telescopes | GHC's words |
 | 64725 | UserTypeError | Custom | GHC's words |
 | 22250 | UnsatisfiableError | Custom | GHC's words |
-| 88464 | ReportHoleError | ArrowSuggestion, BranchSuggestion, +44 | GHC's words, one test left to GHC |
+| 88464 | ReportHoleError | ArrowSuggestion, BranchSuggestion, +48 | GHC's words, one test left to GHC |
 | 55287 | FixedRuntimeRepError | RepPoly, RepresentationOrder | GHC's words |
 | 06200 | BlockedEquality |  | – |
 | 81325 | ExpectingMoreArguments |  | – |
@@ -363,14 +362,14 @@ The tests are in `tests/errors`.
 | 39999 | CannotResolveInstance | Ambiguous, DerivingFields, +14 | GHC's words |
 | 43085 | OverlappingInstances | Overlap, builds/InstanceTwice, +3 | other words in one test |
 | 36705 | UnsafeOverlap | solver/UnsafeOverlap | GHC's words |
-| 18872 | BasicMismatch | Coerce, Fields, +7 | GHC's words, one test left to GHC |
+| 18872 | BasicMismatch | Coerce, Fields, +8 | GHC's words |
 | 89223 | KindMismatch |  | – |
-| 83865 | TypeEqMismatch | Argument, Arity, +60 | other words in one test |
+| 83865 | TypeEqMismatch | Argument, Arity, +65 | other words in one test |
 | 05617 | CouldNotDeduce | types/IllegalWildcardNamedConstraint, KindSynonymsInValues, +1 | GHC's words |
 | 91028 | CannotUnifyWithPolytype | splices/TypedTHWithPolyType, PolytypeArguments | GHC's words |
 | 27958 | OccursCheck | solver/OccursCheck | GHC's words |
 | 46956 | SkolemEscape | solver/TwoSkolemsEscape, GadtPatterns | GHC's words |
-| 25897 | DifferentTyVars | LinearPragma2, Untouchable, +20 | GHC's words |
+| 25897 | DifferentTyVars | LinearPragma2, Untouchable, +22 | GHC's words |
 | 10283 | RepresentationalEq | solver/RepresentationalEq | GHC's words |
 
 ### Renamer and type checker
@@ -416,8 +415,8 @@ The tests are in `tests/errors`.
 | 72489 | TcRnRecursivePatternSynonym | PatternSynonymCycle | GHC's words |
 | 88793 | TcRnPartialTypeSigTyVarMismatch | types/PartialTypeSigTyVarMismatch, PartialVariables | GHC's words |
 | 94185 | TcRnPartialTypeSigBadQuantifier | types/PartialTypeSigBadQuantifier | GHC's words |
-| 38417 | TcRnMissingSignature | warnings/MissingKindSig, warnings/MissingKindSigCusk, +9 | GHC's words |
-| 64414 | TcRnPolymorphicBinderMissingSig | warnings/PolymorphicBinderMissingSig | GHC's words |
+| 38417 | TcRnMissingSignature | warnings/MissingKindSig, warnings/MissingKindSigCusk, +10 | GHC's words |
+| 64414 | TcRnPolymorphicBinderMissingSig | warnings/PolymorphicBinderMissingSig, warnings/UnknownTypesShown | GHC's words |
 | 16675 | TcRnOverloadedSig | OverloadedRestricted | GHC's words |
 | 69012 | TcRnTupleConstraintInst | types/TupleConstraintInst | GHC's words |
 | 47403 | TcRnUserTypeError | types/UserTypeError | GHC's words |
@@ -426,7 +425,7 @@ The tests are in `tests/errors`.
 | 13218 | TcRnLinearFuncInKind | types/LinearFuncInKind | GHC's words |
 | 31147 | TcRnForAllEscapeError | types/ForAllEscapeError | GHC's words |
 | 51580 | TcRnVDQInTermType | types/VDQInTermType | GHC's words |
-| 02550 | TcRnBadQuantPredHead | types/BadQuantPredHead | GHC's words |
+| 02550 | TcRnBadQuantPredHead | families/AssociatedInRefusedClass, types/BadQuantPredHead | GHC's words |
 | 77539 | TcRnIllegalTupleConstraint | types/IllegalTupleConstraint | GHC's words |
 | 80003 | TcRnNonTypeVarArgInConstraint | types/NonTypeVarArgInConstraint | GHC's words |
 | 75863 | TcRnIllegalImplicitParam | types/IllegalImplicitParam, types/IllegalImplicitParamInstance | GHC's words |
@@ -456,7 +455,7 @@ The tests are in `tests/errors`.
 | 97219 | TcRnDuplicateFieldExport | names/DuplicateFieldExport | GHC's words |
 | 56428 | TcRnAmbiguousFieldInUpdate | names/AmbiguousFieldInUpdate | GHC's words |
 | 02256 | TcRnAmbiguousRecordUpdate | names/AmbiguousRecordUpdate | GHC's words |
-| 20125 | TcRnMissingFields | warnings/MissingFields | GHC's words |
+| 20125 | TcRnMissingFields | warnings/MissingFields, warnings/UnknownTypesShown | GHC's words |
 | 63055 | TcRnFieldUpdateInvalidType |  | – |
 | 95909 | TcRnMissingStrictFields | MissingStrictFields | GHC's words |
 | 88431 | TcRnStaticFormNotClosed | StaticForms | GHC's words |
@@ -607,7 +606,7 @@ The tests are in `tests/errors`.
 | 71492 | TcRnNestedForallsContexts | InstanceContextInside, InstanceForallInside, +4 | GHC's words |
 | 15932 | TcRnRedundantRecordWildcard | warnings/RedundantRecordWildcard | GHC's words |
 | 83475 | TcRnUnusedRecordWildcard | warnings/UnusedRecordWildcard | GHC's words |
-| 40910 | TcRnUnusedName | warnings/UnusedTypePattern, warnings/ShadowedName, +6 | GHC's words |
+| 40910 | TcRnUnusedName | warnings/UnusedTypePattern, warnings/ShadowedName, +7 | GHC's words |
 | 28329 | TcRnQualifiedBinder | names/QualifiedBinder | GHC's words |
 | 53822 | TcRnInvalidRecordField | RecordFieldsWild | GHC's words |
 | 94803 | TcRnTupleTooLarge | types/TupleTooLarge | GHC's words |
@@ -670,7 +669,7 @@ The tests are in `tests/errors`.
 | 48795 | ImportLookupQualified | ImportQualified | GHC's words |
 | 14752 | ImportLookupIllegal | names/ImportLookupIllegal | GHC's words |
 | 92057 | ImportLookupAmbiguous |  | – |
-| 66111 | UnusedImportNone | builds/WarningsAreErrors, commands/UnnecessarySourceImports, +10 | GHC's words |
+| 66111 | UnusedImportNone | builds/WarningsAreErrors, commands/UnnecessarySourceImports, +11 | GHC's words |
 | 38856 | UnusedImportSome | warnings/UnusedImportFieldTwins, warnings/UnusedImportSome | GHC's words |
 | 73138 | IllegalFamilyApplicationInInstance | InstanceHeads2021 | GHC's words |
 | 97044 | IllegalSpecialClassInstance | InstanceHeads2021, DerivingStandalone | GHC's words |
@@ -746,7 +745,7 @@ The tests are in `tests/errors`.
 | 52078 | FunBindLacksEquations | splices/FunBindLacksEquations | GHC's words |
 | 94642 | TypedTHWithPolyType | splices/TypedTHWithPolyType | GHC's words |
 | 06568 | SplicePolymorphicLocalVar | QuotedPolymorphic | GHC's words |
-| 87897 | SpliceThrewException | splices/SpliceThrewException, splices/SpliceIncompletePatterns | GHC's words |
+| 87897 | SpliceThrewException | splices/SpliceThrewException, splices/ErrorWaitsInSplice, +1 | GHC's words |
 | 52886 | InvalidTopDecl | splices/InvalidTopDecl, splices/AddTopDeclsWrong | GHC's words |
 | 77923 | NonExactName | splices/NonExactName, splices/AddTopDeclsWrong | GHC's words |
 | 86463 | AddInvalidCorePlugin | splices/AddInvalidCorePlugin | left to GHC |
