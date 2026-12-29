@@ -42,7 +42,7 @@ pub struct UnitState {
     preload: Vec<str>,
     ranks: Map<str, u64>,
     /// The units that can't be used (`UnusableUnits`)
-    lost: Vec<GhcUnit>,
+    lost: Vec<LostUnit>,
     /// Where GHC's own files are
     library_dir: str,
     /// What GHC says if an option names a package or a database that isn't there. Then nothing else of this counts.
@@ -137,14 +137,33 @@ priv fn UnitState.in_order(s: UnitState) -> Vec<str> {
     [ id.clone() for (_, id) in all ]
 }
 
-/// Removes units and all that need them: `removeUnits`.
-priv fn UnitState.remove(mut s: UnitState, ids: Vec<str>) {
+/// A unit that can't be used
+struct LostUnit {
+    unit: GhcUnit
+    /// GHC's words for the reason (`pprReason`)
+    why: str
+    /// The units that it needs and that can't be used either
+    lacks: Vec<str>
+}
+
+/// Removes units and all that need them: `removeUnits`, `mk_unusable`. `why` is GHC's reason, `own` another one for the units themselves.
+priv fn UnitState.remove(mut s: UnitState, ids: Vec<str>, why: str, own: str = "") {
+    let gone: Vec<GhcUnit> = []
     let left = ids.clone()
     while left.try_pop() is .Some(id) {
         let .Some(u) = s.units.lookup(id) else { continue }
-        s.lost.push(u.clone())
+        gone.push(u.clone())
         s.units.remove(id)
         for (other, u) in s.units.entries() { if u.depends.contains(id) { left.push(other.clone()) } }
+    }
+    for u in gone {
+        if own != "" && ids.contains(u.real_id) {
+            s.lost.push(LostUnit { unit: u.clone(), why: own.clone(), lacks: [] })
+            continue
+        }
+        // `depsNotAvailable`
+        let lacks = [ d.clone() for d in u.depends if s.units.lookup(d) is .None ]
+        s.lost.push(LostUnit { unit: u.clone(), why: why.clone(), lacks: move lacks })
     }
 }
 
@@ -152,20 +171,22 @@ priv fn UnitState.remove(mut s: UnitState, ids: Vec<str>) {
 priv fn UnitState.validate(mut s: UnitState, f: Flags) fails { NotOurs } {
     let broken: Vec<str> = []
     for (id, u) in s.units.entries() { for d in u.depends { if s.units.lookup(d) is .None { broken.push(id.clone()) } } }
-    s.remove(broken)
+    s.remove(broken, "unusable due to missing dependencies:")
     s.no_cycles()?
     let ignored: Vec<str> = []
     for name in f.ignored { for (id, u) in s.units.entries() { if u.is_called(name) { ignored.push(id.clone()) } } }
-    s.remove(ignored)
+    s.remove(ignored, "unusable because the -ignore-package flag was used to ignore at least one of its dependencies:", "ignored due to an -ignore-package flag")
     let shadowed: Vec<str> = []
-    for (id, u) in s.units.entries() {
-        for (dep, abi) in u.raw.abi_depends() {
-            let same = if s.units.lookup(dep) is .Some(d) { d.raw.text(fhc.ghc_pkg.ABI) == abi } else { false }
-            if !same { shadowed.push(id.clone()) }
-        }
-    }
-    s.remove(shadowed)
+    for (id, u) in s.units.entries() { if !s.other_abi(u).is_empty() { shadowed.push(id.clone()) } }
+    let before = s.lost.len()
+    s.remove(shadowed, "unusable due to shadowed dependencies:")
+    for i in before..s.lost.len() { s.lost[i].lacks = s.other_abi(s.lost[i].unit) }
     return ()
+}
+
+/// `depsAbiMismatch`: the units that a unit needs and that aren't as they were when it was built
+priv fn UnitState.other_abi(s: UnitState, u: GhcUnit) -> Vec<str> {
+    [ dep.clone() for (dep, abi) in u.raw.abi_depends() if !(if s.units.lookup(dep) is .Some(d) { d.raw.text(fhc.ghc_pkg.ABI) == abi } else { false }) ]
 }
 
 /// GHC leaves out units that need each other. That has never been seen, so it isn't done here.
@@ -232,6 +253,8 @@ pub fn UnitState.read_in(f: Flags, library_dir: str, around: Surroundings) -> Un
         if s.wrong != "" { return s }
     }
     s.validate(f)?
+    s.trust(f)
+    if s.wrong != "" { return s }
     let order = s.in_order()
     // Which packages can be used without an option: of each name the most preferable one, if it is exposed.
     let best: Map<str, str> = Map.new()
@@ -281,13 +304,43 @@ priv fn UnitState.sorted(s: UnitState, move visible: Map<str, Visibility>) -> Ma
 /// Whether the option means this unit
 priv fn PackageFlag.fits(flag: PackageFlag, u: GhcUnit) -> bool { match flag.wanted { .Name { text } | .Hide { text } => u.is_called(text), .Id { text } => text == u.real_id } }
 
+/// The error for an option about a package that isn't there or can't be used (`PackageFlagErr`, `TrustFlagErr`). GHC says why it can't.
+priv fn UnitState.cannot_satisfy(mut s: UnitState, asked: str, fits: |GhcUnit| -> bool) {
+    let lost: Vec<(u64, u64)> = []
+    for i in 0..s.lost.len() { if fits(s.lost[i].unit) { lost.push((s.rank(s.lost[i].unit.real_id), i)) } }
+    lost.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    let said = "cannot satisfy $asked${if lost.is_empty() { "" } else { ": " }}\n"
+    for (_, i) in lost {
+        let x = s.lost[i]
+        said.push("    ${x.unit.real_id} is ${x.why}\n")
+        if !x.lacks.is_empty() { said.push("      ${std.text.join(x.lacks, " ")}\n") }
+    }
+    s.wrong = command_line_error("$said    (use -v for more information)")
+}
+
+/// Which packages count as trusted: `-distrust-all-packages`, then `-trust` and `-distrust` in their order (`applyTrustFlag`).
+priv fn UnitState.trust(mut s: UnitState, f: Flags) {
+    if f.distrust_all { for id in s.in_order() { s.set_trust(id, false) } }
+    for flag in f.trusted {
+        let found = [ id.clone() for (id, u) in s.units.entries() if u.is_called(flag.name) ]
+        if found.is_empty() { return s.cannot_satisfy("-${if flag.trust { "trust" } else { "distrust" }} ${flag.name}", { u => u.is_called(flag.name) }) }
+        for id in found { s.set_trust(id, flag.trust) }
+    }
+}
+
+priv fn UnitState.set_trust(mut s: UnitState, id: str, on: bool) {
+    let .Some(u) = s.units.lookup(id) else { return }
+    if u.raw.flag(fhc.ghc_pkg.TRUSTED) == on { return }
+    let new = u.clone()
+    new.raw = u.raw.with_flag(fhc.ghc_pkg.TRUSTED, on)
+    s.units.insert(id.clone(), move new)
+}
+
 /// `applyPackageFlag`
 priv fn UnitState.apply(mut s: UnitState, flag: PackageFlag, order: Vec<str>, hide_all: bool, mut visible: Map<str, Visibility>) fails { NotOurs } {
     let found = [ id.clone() for id in order if s.units.lookup(id) is .Some(u) && flag.fits(u) ]
     let .Some(id) = s.best(found) else {
-        // GHC also says why such units can't be used.
-        if s.lost.any({ u => flag.fits(u) }) { fail NotOurs { why: "a package that can't be used" } }
-        s.wrong = command_line_error("cannot satisfy ${flag.asked}\n    (use -v for more information)")
+        s.cannot_satisfy(flag.asked, { u => flag.fits(u) })
         return ()
     }
     if flag.wanted is .Hide { .. } {
