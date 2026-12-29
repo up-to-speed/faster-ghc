@@ -1,0 +1,379 @@
+/// GHC's maps whose keys are expressions (`CoreMap`), as exactly as anybody can see: which key a lookup finds, and what it looks at.
+///
+/// Common subexpressions (simpl/cse.blood) are found in such a map, and the pattern checker keeps in one which variable stands for an expression (`ts_reps`).
+/// The maps are lazy: a key that goes in is looked at by the first lookup that comes past it. A comparison may be the first to ask what a type synonym means or
+/// whether something is a dictionary. That reads interface files and takes unique numbers. So it matters which parts of which keys a lookup looks at:
+///
+/// - a map with one key compares that with the one it looks for, functions before arguments, up to the first difference,
+/// - a map with more keys branches on the outermost part of all of them, and has such maps for the parts below.
+///
+/// The two don't always agree. For a map with one key all coercions as arguments are the same, so `Eq# @a @a co1` and `Eq# @b @b co2` get into one place, below `co1`. Once it has other
+/// keys, it looks for coercions by their types, and the second one is lost. Something like it happens to a `let` (`open_expr`), and to types with casts (`is_same_type_key`).
+///
+/// Almost all lookups have nothing left to read. Those take a shortcut, a map by a hash.
+///
+/// Ported from GHC.Core.Map.Expr, GHC.Core.Map.Type and GHC.Data.TrieMap.
+namespace fhc.exact.core
+
+/// All maps with expressions as keys that somebody has: a map is an index into `nodes`, and 0 is the empty one.
+struct CoreMaps { cells: Vec<KeyCell>, binders: Vec<KeyBinder>, nodes: Vec<MapNode>, heads: Vec<MapHeads> }
+
+/// Something to look up, a part of an expression
+@derive(Copy)
+enum KeyPart {
+    /// With `coherent`, all dictionaries of one type count as the same.
+    Expr { e: Expr, coherent: bool }
+    Type { ty: Ty }
+    /// Compared by its type
+    Coercion { co: Co }
+    /// These have no parts.
+    Lit { lit: Literal }
+    TyLit { ty: Ty }
+    Tick { tick: Tick }
+    Con { con: AltCon }
+    /// Whether a list has one more item here, or a variable a multiplicity
+    Item { more: bool }
+}
+
+/// A part, the binders around it (index into `CoreMaps.binders`), and the part to look up next (index into `CoreMaps.cells`), or 0.
+@derive(Copy)
+struct KeyCell { part: KeyPart, env: u32, next: u32 }
+
+/// `CmEnv`, the innermost binder first. The outermost has level 1.
+@derive(Copy)
+struct KeyBinder { v: Var, outer: u32, level: u32 }
+
+/// `GenMap`: what a map has for the rest of all keys that got here
+@derive(Copy)
+enum MapNode {
+    Empty
+    /// Nothing is left of the key: what stands for it
+    Value { value: u32 }
+    /// The map `base` with `to` for the key that starts at `key`, which no lookup has come past yet
+    Later { base: u32, key: u32, to: u32 }
+    /// `SingletonMap`: all keys have the same part here. For a part that has no parts itself, `other` is the map for all different ones.
+    Single { key: u32, rest: u32, other: u32 }
+    /// `MultiMap`: an index into `CoreMaps.heads`
+    Many { heads: u32 }
+}
+
+/// `CoreMapX` and `TypeMapX`: the maps by the outermost part of the key
+@derive(Copy)
+enum MapHeads { Known { by: fhc.exact.Map64 }, Later { base: u32, key: u32, to: u32 } }
+
+fn CoreMaps.new() -> CoreMaps {
+    CoreMaps { cells: [KeyCell { part: .Item { more: false }, env: 0, next: 0 }], binders: [KeyBinder { v: Var {}, outer: 0, level: 0 }], nodes: [.Empty], heads: [.Known { by: fhc.exact.Map64 {} }] }
+}
+
+/// `extendCoreMap`: a map in which `value` stands for this expression, too.
+fn CoreMaps.with(mut m: CoreMaps, map: u32, e: Expr, coherent: bool, value: u32) -> u32 {
+    let to = m.node(.Value { value })
+    let key = m.add(.Expr { e, coherent }, 0, 0)
+    m.insert(map, key, to)
+}
+
+/// `lookupCoreMap`: what stands for an expression, or 0.
+fn Store.find_in_core_map(mut s: Store, mut m: CoreMaps, map: u32, e: Expr, coherent: bool) -> u32 {
+    let at = map
+    let key = m.add(.Expr { e, coherent }, 0, 0)
+    loop { match s.look_at_map(mut m, at) {
+        .Empty | .Later { .. } => return 0
+        .Value { value } => return value
+        .Single { key: own, rest, other } => if s.is_same_part(m, key, own) {
+            at = rest
+            key = m.cells[key.to_u64()].next
+        } else { at = other }
+        .Many { heads } => {
+            let (head, rest) = s.open_key(mut m, key, true)
+            let by = s.look_at_heads(mut m, heads)
+            at = s.maps.get(by, head)
+            key = rest
+        }
+    } }
+    0
+}
+
+// ---- Maps on demand ----
+
+priv fn CoreMaps.node(mut m: CoreMaps, n: MapNode) -> u32 {
+    m.nodes.push(n)
+    (m.nodes.len() - 1).to_u32()
+}
+
+/// `xtG`: leaves the insertion for the first lookup.
+priv fn CoreMaps.insert(mut m: CoreMaps, base: u32, key: u32, to: u32) -> u32 { if key == 0 { to } else { m.node(.Later { base, key, to }) } }
+
+/// A map after all insertions
+priv fn Store.look_at_map(mut s: Store, mut m: CoreMaps, map: u32) -> MapNode {
+    // The newest first
+    let waiting: Vec<u32> = []
+    let at = map
+    while m.nodes[at.to_u64()] is .Later { base, .. } {
+        waiting.push(at)
+        at = base
+    }
+    let now = m.nodes[at.to_u64()]
+    while waiting.try_pop() is .Some(i) {
+        if m.nodes[i.to_u64()] is .Later { key, to, .. } {
+            now = s.map_with(mut m, now, key, to)
+            m.nodes[i.to_u64()] = now
+        }
+    }
+    now
+}
+
+priv fn Store.map_with(mut s: Store, mut m: CoreMaps, map: MapNode, key: u32, to: u32) -> MapNode {
+    let cell = m.cells[key.to_u64()]
+    match map {
+        .Single { key: own, rest, other } => {
+            if s.is_same_part(m, own, key) { return .Single { key: own, rest: m.insert(rest, cell.next, to), other } }
+            if !(cell.part is .Expr { .. } | .Type { .. } | .Coercion { .. }) {
+                let more = s.map_with(mut m, m.nodes[other.to_u64()], key, to)
+                return .Single { key: own, rest, other: m.node(more) }
+            }
+            // From here on the map branches: it starts again with both keys.
+            let old = m.cells[own.to_u64()]
+            let first = m.add(old.part, old.env, 0)
+            m.heads.push(.Later { base: 0, key: first, to: rest })
+            m.heads.push(.Later { base: (m.heads.len() - 1).to_u32(), key, to })
+            .Many { heads: (m.heads.len() - 1).to_u32() }
+        }
+        .Many { heads } => {
+            m.heads.push(.Later { base: heads, key, to })
+            .Many { heads: (m.heads.len() - 1).to_u32() }
+        }
+        _ => .Single { key, rest: m.insert(0, cell.next, to), other: 0 }
+    }
+}
+
+/// The maps by the outermost part after all insertions
+priv fn Store.look_at_heads(mut s: Store, mut m: CoreMaps, heads: u32) -> fhc.exact.Map64 {
+    let waiting: Vec<(u32, u64, u32, u32)> = []
+    let at = heads
+    while m.heads[at.to_u64()] is .Later { base, key, to } {
+        // GHC looks at the newest key first.
+        let (head, rest) = s.open_key(mut m, key, false)
+        waiting.push((at, head, rest, to))
+        at = base
+    }
+    let by = match m.heads[at.to_u64()] { .Known { by } => by, _ => fhc.exact.Map64 {} }
+    while waiting.try_pop() is .Some((i, head, rest, to)) {
+        let map = m.insert(s.maps.get(by, head), rest, to)
+        by = s.maps.insert(by, head, map)
+        m.heads[i.to_u64()] = .Known { by }
+    }
+    by
+}
+
+// ---- Parts of keys ----
+
+priv fn CoreMaps.add(mut m: CoreMaps, part: KeyPart, env: u32, next: u32) -> u32 {
+    m.cells.push(KeyCell { part, env, next })
+    (m.cells.len() - 1).to_u32()
+}
+
+/// `extendCME`
+priv fn CoreMaps.bind(mut m: CoreMaps, env: u32, v: Var) -> u32 {
+    m.binders.push(KeyBinder { v, outer: env, level: m.binders[env.to_u64()].level + 1 })
+    (m.binders.len() - 1).to_u32()
+}
+
+/// `lkBndr`, `xtBndr`: the type of a binder, and its multiplicity
+priv fn Store.binder_part(mut s: Store, mut m: CoreMaps, v: Var, env: u32, next: u32) -> u32 {
+    let after = if s.is_id(v) { m.add(.Item { more: true }, env, m.add(.Type { ty: s.var(v).mult }, env, next)) } else { m.add(.Item { more: false }, env, next) }
+    m.add(.Type { ty: s.var_type(v) }, env, after)
+}
+
+/// The binders around two parts that are in the same place, side by side
+priv fn Store.binders_of_keys(mut s: Store, m: CoreMaps, left: u32, right: u32) -> RnEnv2 {
+    let pairs: Vec<(Var, Var)> = []
+    let (l, r) = (left, right)
+    while l != 0 && r != 0 {
+        let (a, b) = (m.binders[l.to_u64()], m.binders[r.to_u64()])
+        pairs.push((a.v, b.v))
+        l = a.outer
+        r = b.outer
+    }
+    let env = RnEnv2 {}
+    for i in 0..pairs.len() {
+        let (v, w) = pairs[pairs.len() - 1 - i]
+        env = s.rn_bndr2(env, v, w)
+    }
+    env
+}
+
+priv fn Store.is_same_part(mut s: Store, m: CoreMaps, a: u32, b: u32) -> bool {
+    let (x, y) = (m.cells[a.to_u64()], m.cells[b.to_u64()])
+    let one_sided = false
+    match (x.part, y.part) {
+        (.Expr { e, coherent }, .Expr { e: other, .. }) => s.is_same_key(mut one_sided, s.binders_of_keys(m, x.env, y.env), coherent, e, other)
+        (.Type { ty }, .Type { ty: other }) => s.is_same_type_key(mut one_sided, s.binders_of_keys(m, x.env, y.env), ty, other)
+        (.TyLit { ty }, .TyLit { ty: other }) => s.is_same_type_key(mut one_sided, RnEnv2 {}, ty, other)
+        (.Coercion { co }, .Coercion { co: other }) => s.is_same_type_key(mut one_sided, s.binders_of_keys(m, x.env, y.env), s.coercion_type(co), s.coercion_type(other))
+        (.Lit { lit }, .Lit { lit: other }) => s.same_literal(lit, other)
+        (.Tick { tick }, .Tick { tick: other }) => s.same_tick(tick, other)
+        (.Con { con }, .Con { con: other }) => s.same_alt_con(con, other)
+        (.Item { more }, .Item { more: other }) => more == other
+        _ => false
+    }
+}
+
+/// The fields of `CoreMapX`, and behind them those of `TypeMapX`
+priv enum KeyHead { Free, Bound, Lit, Type, Coercion, Cast, Tick, App, Lam, Let, LetRec, Case, EmptyCase, TyApp, TyCon, TyLit, ForAll, TyCoercion, Missing }
+
+/// One key for both: the field, and what it has a map by
+priv fn KeyHead.of(h: KeyHead, x: u64) -> u64 {
+    let field: u64 = match h {
+        .Free => 1
+        .Bound => 2
+        .Lit => 3
+        .Type => 4
+        .Coercion => 5
+        .Cast => 6
+        .Tick => 7
+        .App => 8
+        .Lam => 9
+        .Let => 10
+        .LetRec => 11
+        .Case => 12
+        .EmptyCase => 13
+        .TyApp => 14
+        .TyCon => 15
+        .TyLit => 16
+        .ForAll => 17
+        .TyCoercion => 18
+        .Missing => 19
+    }
+    let mixed = (x ^ x >> 32).wrapping_mul(11400714819323198485) ^ field.wrapping_mul(14029467366897019727)
+    // A map has no key 0.
+    if mixed == 0 { 1 } else { mixed }
+}
+
+/// `lkVar`: a variable that is bound inside of the key counts by its place.
+priv fn Store.head_of_var(s: Store, m: CoreMaps, env: u32, v: Var) -> u64 {
+    let at = env
+    while at != 0 {
+        let b = m.binders[at.to_u64()]
+        if s.same_var(b.v, v) { return KeyHead.Bound.of(b.level.to_u64()) }
+        at = b.outer
+    }
+    KeyHead.Free.of(s.unique(v))
+}
+
+/// `lkE` and `xtE`, `lkT` and `xtT`: looks at the outermost part of what a key has next. Returns the map that it belongs to, and the key for that map: the parts
+/// below in the order in which the maps branch on them, and what comes after them.
+priv fn Store.open_key(mut s: Store, mut m: CoreMaps, key: u32, looking: bool) -> (u64, u32) {
+    let KeyCell { part, env, next } = m.cells[key.to_u64()]
+    match part {
+        .Expr { e, coherent } => s.open_expr(mut m, if coherent { s.coherent(e) } else { e }, coherent, env, next, looking)
+        .Type { ty } => s.open_type(mut m, ty, env, next)
+        .Coercion { co } => s.open_type(mut m, s.coercion_type(co), env, next)
+        _ => (KeyHead.Missing.of(0), next)
+    }
+}
+
+priv fn Store.open_expr(mut s: Store, mut m: CoreMaps, from: Expr, coherent: bool, env: u32, next: u32, looking: bool) -> (u64, u32) {
+    match s.expr(from) {
+        .Var { v } => (s.head_of_var(m, env, v), next)
+        .Lit { lit } => {
+            let rough: u64 = match lit { .Char { c } => c.to_u64(), .Number { value, .. } => s.low_bits(value).lo, .String { s: text } => text.id.to_u64(), _ => 0 }
+            (KeyHead.Lit.of(rough), m.add(.Lit { lit }, env, next))
+        }
+        .Type { ty } => (KeyHead.Type.of(0), m.add(.Type { ty }, env, next))
+        .Coercion { co } => (KeyHead.Coercion.of(0), m.add(.Coercion { co }, env, next))
+        .Cast { e, co } => {
+            let after = m.add(.Coercion { co }, env, next)
+            (KeyHead.Cast.of(0), m.add(.Expr { e, coherent }, env, after))
+        }
+        .Tick { tick, e } => {
+            let after = m.add(.Tick { tick }, env, next)
+            (KeyHead.Tick.of(0), m.add(.Expr { e, coherent }, env, after))
+        }
+        .App { fun, arg } => {
+            let after = m.add(.Expr { e: fun, coherent }, env, next)
+            (KeyHead.App.of(0), m.add(.Expr { e: arg, coherent }, env, after))
+        }
+        .Lam { v, body } => {
+            let after = s.binder_part(mut m, v, env, next)
+            (KeyHead.Lam.of(0), m.add(.Expr { e: body, coherent }, m.bind(env, v), after))
+        }
+        .Let { bind, body } => {
+            let pairs = s.pairs_of(bind)
+            let inner = env
+            for p in pairs { inner = m.bind(inner, p.v) }
+            if !bind.rec {
+                let after = s.binder_part(mut m, pairs[0].v, env, next)
+                // GHC puts the body first when it adds a key, and looks for the right-hand side first. So it finds no `let` in a map with more keys.
+                if looking {
+                    after = m.add(.Expr { e: body, coherent }, inner, after)
+                    return (KeyHead.Let.of(0), m.add(.Expr { e: pairs[0].rhs, coherent }, env, after))
+                }
+                after = m.add(.Expr { e: pairs[0].rhs, coherent }, env, after)
+                return (KeyHead.Let.of(0), m.add(.Expr { e: body, coherent }, inner, after))
+            }
+            let after = m.add(.Item { more: false }, inner, next)
+            for i in 0..pairs.len() {
+                after = s.binder_part(mut m, pairs[pairs.len() - 1 - i].v, inner, after)
+                after = m.add(.Item { more: true }, inner, after)
+            }
+            after = m.add(.Expr { e: body, coherent }, inner, after)
+            after = m.add(.Item { more: false }, inner, after)
+            for i in 0..pairs.len() {
+                after = m.add(.Expr { e: pairs[pairs.len() - 1 - i].rhs, coherent }, inner, after)
+                after = m.add(.Item { more: true }, inner, after)
+            }
+            (KeyHead.LetRec.of(0), after)
+        }
+        .Case { scrut, binder, ty, alts } => {
+            if alts.len == 0 {
+                let after = m.add(.Type { ty }, env, next)
+                return (KeyHead.EmptyCase.of(0), m.add(.Expr { e: scrut, coherent: false }, env, after))
+            }
+            let inner = m.bind(env, binder)
+            let after = m.add(.Item { more: false }, inner, next)
+            for i in 0..alts.len {
+                let alt = s.alts[(alts.from + alts.len - 1 - i).to_u64()]
+                let under = inner
+                for j in 0..alt.vars.len { under = m.bind(under, s.var_at(alt.vars, j)) }
+                after = m.add(.Expr { e: alt.rhs, coherent }, under, after)
+                after = m.add(.Con { con: alt.con }, under, after)
+                after = m.add(.Item { more: true }, under, after)
+            }
+            (KeyHead.Case.of(0), m.add(.Expr { e: scrut, coherent: false }, env, after))
+        }
+        .Missing => (KeyHead.Missing.of(0), next)
+    }
+}
+
+/// `trieMapView` takes the arguments of a type constructor away one after the other, and a function type is an application, too.
+priv fn Store.open_type(mut s: Store, mut m: CoreMaps, from: Ty, env: u32, next: u32) -> (u64, u32) {
+    let at = s.core_full_view(from)
+    while s.ty(at) is .Cast { ty, .. } { at = s.core_full_view(ty) }
+    if s.split_ty_con_app_no_view(at) is .Some((tc, args)) {
+        if args.len == 0 { return (KeyHead.TyCon.of(s.tycon_unique(tc)), next) }
+        let after = m.add(.Type { ty: s.ty_at(args, args.len - 1) }, env, next)
+        let fun = s.add_ty(.ConApp { tc, args: Tys { from: args.from, len: args.len - 1 } })
+        return (KeyHead.TyApp.of(0), m.add(.Type { ty: fun }, env, after))
+    }
+    match s.ty(at) {
+        .Var { v } => (s.head_of_var(m, env, v), next)
+        .App { fun, arg } => {
+            let after = m.add(.Type { ty: arg }, env, next)
+            (KeyHead.TyApp.of(0), m.add(.Type { ty: fun }, env, after))
+        }
+        .ForAll { v, body, .. } => {
+            let after = s.binder_part(mut m, v, env, next)
+            (KeyHead.ForAll.of(0), m.add(.Type { ty: body }, m.bind(env, v), after))
+        }
+        .Coercion { .. } => (KeyHead.TyCoercion.of(0), next)
+        .Num { .. } | .Str { .. } | .Char { .. } => (KeyHead.TyLit.of(0), m.add(.TyLit { ty: at }, env, next))
+        _ => (KeyHead.Missing.of(0), next)
+    }
+}
+
+/// `makeDictsCoherent`, for the outermost part
+priv fn Store.coherent(mut s: Store, e: Expr) -> Expr {
+    let v = match s.expr(e) { .Var { v } => v, _ => return e }
+    let ty = s.var_type(v)
+    if s.type_determines_value(ty) { s.mk_impossible_expr(ty, "Solver.makeDictsCoherent") } else { e }
+}

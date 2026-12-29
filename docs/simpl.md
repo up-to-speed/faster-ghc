@@ -81,8 +81,13 @@ looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: eve
 
 ## What GHC does in an unexpected way
 
-- **CSE misses some expressions.** `CoreMap` finds an expression with a `let` in it only if somewhere above that `let` it holds a single key
-  (`Store.lookup_core_map` does the same).
+- **CSE misses some expressions.** GHC's `CoreMap` compares a key as a whole while it has only one, and branches on the parts of its keys once it has more. The two ways disagree about
+  a `let` that isn't recursive, about coercions as arguments, and about types that name a variable of their own below a cast. So the first proof of `Bool ~ Bool` in a module may be lost, and GHC
+  makes a second one. fhc has the same map (`core/core_map.blood`) and asks it wherever that matters. All other lookups go through a map by a hash (`Cse.find`).
+- **CSE and SpecConstr read declarations.** Comparing `Nothing @UserID` with `Nothing @GroupID` asks what the two synonyms mean, and that may be the first time anybody does. It takes unique
+  numbers, so fhc compares the same parts in the same order, and leaves the parts of a type that nobody looks at (`expand_synonyms_later`).
+- **A call knows the rewrite rules from before its arguments.** Simplifying an argument can open an interface file with rules for the function that is called. They count from the next look on
+  (`ArgInfo.rules_until`).
 - **Joining two ordered maps puts the shorter one into the longer one**, so the order of joined bags in Specialise depends on their sizes (`Maps.dplus`).
 - **A join point's `let` ends the continuation without `-fcase-of-case`**, as in the first run of the simplifier: what comes after it is done outside.
 - **Rules of the module count even if they are never used**: a function that has some gets its arguments simplified as if a rule might match.

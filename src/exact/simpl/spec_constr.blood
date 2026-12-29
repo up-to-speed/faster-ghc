@@ -104,7 +104,8 @@ priv struct ScFun {
 priv struct ScCopy { shape: ScShape, rule: u32, v: Var, rhs: Expr }
 
 /// `CallPat`: arguments, and the variables in them that stand for anything. `strict`: those that a strict field holds.
-priv struct ScShape { vars: Vec<Var>, args: Vec<Expr>, strict: Vec<Var> }
+/// `looked`: so many of the variables have been looked at. GHC expands the synonyms in a variable's type only then, and that can read a declaration.
+priv struct ScShape { vars: Vec<Var>, args: Vec<Expr>, strict: Vec<Var>, looked: u64 = 0 }
 
 /// What is left to do with a binding when all that follows it is done: its functions get copies for the calls there.
 priv enum ScWaiting {
@@ -672,36 +673,41 @@ priv fn SpecConstr.make_copies(mut c: SpecConstr, mut s: Store, env: ScEnv, call
     let shapes: Vec<ScShape> = []
     for x in c.calls_at(at) {
         let .One { args, values } = c.calls[x.to_u64()] else { continue }
-        match c.shape_of(mut s, env, f, args, values) {
-            .Some(p) => {
-                let known = false
-                for old in f.copies { known = known || s.is_same_shape(p, old.shape) }
-                for old in shapes { known = known || s.is_same_shape(old, p) }
-                if !known { shapes.push(move p) }
-            }
-            .None => needed = true
-        }
-    }
-    let small: Vec<ScShape> = []
-    for p in move shapes {
-        // `isWorkerSmallEnough`
-        let ids = 0u32
-        for v in p.vars { if s.is_id(v) { ids += 1 } }
-        if ids <= std.num.max(s.val_arg_count(p.args), c.opts.max_args) { small.push(move p) }
-    }
-    // `trim_pats`
-    let most = (env.count ?? 0).to_u64()
-    if !env.force && !(env.count is .None) && f.copies.len() + small.len() > most {
-        small = s.simplest_shapes(move small, if most > f.copies.len() { most - f.copies.len() } else { 0 })
-        needed = true
+        if c.shape_of(mut s, env, f, args, values) is .Some(p) { shapes.push(move p) } else { needed = true }
     }
     // `decreaseSpecCount`
     let inner = ScEnv { force: false, count: match env.count { .Some(n) => .Some(n / 2), .None => .None }, ..env }
     let usage = ScUsage {}
     let copies: Vec<ScCopy> = []
+    // Where nothing limits their number, GHC makes each copy before it looks at the next shape.
+    let limited = !env.force && !(env.count is .None)
+    let seen: Vec<ScShape> = []
+    let small: Vec<ScShape> = []
+    for p in move shapes {
+        let known = false
+        for old in f.copies { known = known || s.is_same_shape(mut p, old.shape) }
+        for i in 0..seen.len() { known = known || s.is_same_shape(mut p, seen[seen.len() - 1 - i]) }
+        if known { continue }
+        s.look_at_vars(mut p, p.vars.len())
+        seen.push(p.clone())
+        // `isWorkerSmallEnough`
+        let ids = 0u32
+        for v in p.vars { if s.is_id(v) { ids += 1 } }
+        if ids > std.num.max(s.val_arg_count(p.args), c.opts.max_args) { continue }
+        if limited { small.push(move p) } else {
+            let (more, copy) = c.make_copy(mut s, inner, f, move p, f.copies.len() + copies.len())
+            usage = c.plus(mut s, usage, more)
+            copies.push(move copy)
+        }
+    }
+    // `trim_pats`
+    let most = (env.count ?? 0).to_u64()
+    if limited && f.copies.len() + small.len() > most {
+        small = s.simplest_shapes(move small, if most > f.copies.len() { most - f.copies.len() } else { 0 })
+        needed = true
+    }
     for p in move small {
-        let number = f.copies.len() + copies.len()
-        let (more, copy) = c.make_copy(mut s, inner, f, move p, number)
+        let (more, copy) = c.make_copy(mut s, inner, f, move p, f.copies.len() + copies.len())
         usage = c.plus(mut s, usage, more)
         copies.push(move copy)
     }
@@ -743,25 +749,42 @@ priv fn Store.constants_in(s: Store, vars: [Var], e: Expr) -> u32 {
     }
 }
 
-/// `samePat`
-priv fn Store.is_same_shape(mut s: Store, a: ScShape, b: ScShape) -> bool {
-    if a.args.len() != b.args.len() { return false }
-    for i in 0..a.args.len() { if !s.are_same_args(a.vars, a.args[i], b.vars, b.args[i]) { return false } }
-    true
+/// `samePat`: whether a shape is one that the function has a copy for already
+priv fn Store.is_same_shape(mut s: Store, mut new: ScShape, old: ScShape) -> bool {
+    for i in 0..std.num.min(new.args.len(), old.args.len()) {
+        let e = new.args[i]
+        if !s.are_same_args(mut new, e, old, old.args[i]) { return false }
+    }
+    new.args.len() == old.args.len()
 }
 
-priv fn Store.are_same_args(mut s: Store, vars1: [Var], e1: Expr, vars2: [Var], e2: Expr) -> bool {
+priv fn Store.are_same_args(mut s: Store, mut new: ScShape, e1: Expr, old: ScShape, e2: Expr) -> bool {
     match (s.expr(e1), s.expr(e2)) {
         (.Var { v: x }, .Var { v: y }) => {
-            let (any1, any2) = (vars1.any(|v| s.same_var(v, x)), vars2.any(|v| s.same_var(v, y)))
+            let at = 0u64
+            while at < new.vars.len() && !s.same_var(new.vars[at], x) { at += 1 }
+            let (any1, any2) = (at < new.vars.len(), old.vars.any(|v| s.same_var(v, y)))
+            s.look_at_vars(mut new, if any1 { at + 1 } else { at })
             any1 == any2 && (any1 || s.same_var(x, y))
         }
         (.Lit { lit: x }, .Lit { lit: y }) => s.same_literal(x, y)
-        (.App { fun: f1, arg: a1 }, .App { fun: f2, arg: a2 }) => s.are_same_args(vars1, f1, vars2, f2) && s.are_same_args(vars1, a1, vars2, a2)
+        (.App { fun: f1, arg: a1 }, .App { fun: f2, arg: a2 }) => s.are_same_args(mut new, f1, old, f2) && s.are_same_args(mut new, a1, old, a2)
         (.Type { .. }, .Type { .. }) | (.Coercion { .. }, .Coercion { .. }) => true
-        (.Tick { e, .. }, _) | (.Cast { e, .. }, _) => s.are_same_args(vars1, e, vars2, e2)
-        (_, .Tick { e, .. }) | (_, .Cast { e, .. }) => s.are_same_args(vars1, e1, vars2, e)
+        (.Tick { e, .. }, _) | (.Cast { e, .. }, _) => s.are_same_args(mut new, e, old, e2)
+        (_, .Tick { e, .. }) | (_, .Cast { e, .. }) => s.are_same_args(mut new, e1, old, e)
         _ => false
+    }
+}
+
+/// `sanitise`, for the first `most` variables of a shape: their types without synonyms
+priv fn Store.look_at_vars(mut s: Store, mut p: ScShape, most: u64) {
+    while p.looked < most {
+        let v = p.vars[p.looked]
+        if !s.is_ty_var(v) {
+            let ty = s.expand_outer_synonyms(s.var_type(v))
+            p.vars[p.looked] = s.set_var_type(v, ty)
+        }
+        p.looked += 1
     }
 }
 
@@ -909,10 +932,7 @@ priv fn SpecConstr.shape_of(mut c: SpecConstr, mut s: Store, env: ScEnv, f: ScFu
     let ids: Vec<Var> = []
     for v in s.vars_of(s.exprs_free_vars_list(out)).to_vec() {
         if s.in_set(scope, v) { continue }
-        if s.is_ty_var(v) { tvs.push(v) } else {
-            let ty = s.expand_type_synonyms(s.var_type(v))
-            ids.push(s.set_var_type(v, ty))
-        }
+        if s.is_ty_var(v) { tvs.push(v) } else { ids.push(v) }
     }
     let vars = s.vars_of(s.scoped_sort(s.add_vars(tvs))).to_vec()
     vars.append_move(move ids)

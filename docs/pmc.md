@@ -30,7 +30,7 @@ Warnings go to `tc.warnings` with what their texts need: the patterns, and the v
 - **A new variable's type is looked at when somebody first asks about the variable** (`lookupVarInfo`): `isCoVarType` then expands a type synonym.
 - **Expressions that are equal share one variable** (`represent_core_expr`). GHC finds them in a map whose keys are lazy, and looking into a key can read superclasses, because
   dictionaries of one class at one type count as equal. A map with one key compares it with the expression, functions before arguments, and stops at the first difference. A map
-  with more keys looks at the outermost part of all of them, the newest first. `core_map` does the same looks, and skips the work when hashes show the answer.
+  with more keys looks at the outermost part of all of them, the newest first. `core/core_map.blood` does the same looks, and `pmc/core_map.blood` skips them when hashes show the answer.
 - **Lists of constructors are sorted as `Data.List.sortBy` does it,** step by step, because GHC's comparison isn't an order.
 - **A `COMPLETE` pragma of another module is read when somebody looks at it.** That may open interface files, and their order counts, too.
 

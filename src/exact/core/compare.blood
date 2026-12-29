@@ -307,6 +307,125 @@ priv fn Store.rank(mut s: Store, t: Ty) -> u64 {
     }
 }
 
+// ---- The equality of keys ----
+
+/// `TypeEquality`. `SameButCast`: the same so far, but a cast was dropped, so the kinds must be compared as well.
+@derive(Copy, Eq)
+priv enum KeyEquality { Different, Same, SameButCast }
+
+/// `liftEquality`
+priv fn KeyEquality.of(same: bool) -> KeyEquality { if same { .Same } else { .Different } }
+
+/// `hasCast`
+priv fn KeyEquality.with_cast(k: KeyEquality) -> KeyEquality { if k is .Same { .SameButCast } else { k } }
+
+/// `andEq`, once `first` is known not to be `Different`
+priv fn KeyEquality.then(first: KeyEquality, rest: KeyEquality) -> KeyEquality { if first is .SameButCast { rest.with_cast() } else { rest } }
+
+/// `eqDeBruijnType`: whether two types are the same as keys of a `CoreMap`.
+///
+/// Below a cast and in the multiplicity of a function, GHC 9.8 looks for the variables of both types among the binders of the left one (`D env t1'` where `D env' t1'` is meant).
+/// So types that are the same but for the names of their binders count as different if such a variable stands there. `one_sided` becomes true when that came up:
+/// then a `CoreMap` finds the key or not, depending on how many others it has.
+fn Store.is_same_type_key(mut s: Store, mut one_sided: bool, env: RnEnv2, a: Ty, b: Ty) -> bool {
+    let k = s.compare_type_keys(mut one_sided, env, a, b)
+    if k is .SameButCast {
+        k = s.compare_type_keys(mut one_sided, env, s.type_kind(a), s.type_kind(b))
+        // A map with more keys doesn't look at kinds.
+        if k is .Different { one_sided = true }
+    }
+    !(k is .Different)
+}
+
+priv fn Store.compare_type_keys(mut s: Store, mut one_sided: bool, env: RnEnv2, a: Ty, b: Ty) -> KeyEquality {
+    if !s.same_node(env, a, b) { return s.compare_type_key_parts(mut one_sided, env, a, b) }
+    if s.type_maps.texts.is_some() { s.compare_same(a) }
+    if !s.is_read(a) {
+        let _ = s.compare_type_key_parts(mut one_sided, env, a, b)
+        s.ty_flags[a.id.to_u64()] |= READ
+    }
+    if s.has_outer_cast(a) { .SameButCast } else { .Same }
+}
+
+priv fn Store.compare_type_key_parts(mut s: Store, mut one_sided: bool, env: RnEnv2, a: Ty, b: Ty) -> KeyEquality {
+    match (s.ty(a), s.ty(b)) {
+        (.ConApp { tc: tc1, args: l1 }, .ConApp { tc: tc2, args: l2 }) => if l1.len == 0 && l2.len == 0 && s.same_tycon(tc1, tc2) { return .Same }
+        _ => {}
+    }
+    let v = s.core_view(a)
+    if v.id != 0 { return s.compare_type_keys(mut one_sided, env, v, b) }
+    let w = s.core_view(b)
+    if w.id != 0 { return s.compare_type_keys(mut one_sided, env, a, w) }
+    match (s.ty(a), s.ty(b)) {
+        (.Cast { ty, .. }, _) => {
+            let both = s.left_binders(mut one_sided, env, ty, b)
+            return s.compare_type_keys(mut one_sided, both, ty, b).with_cast()
+        }
+        (_, .Cast { ty, .. }) => {
+            let both = s.left_binders(mut one_sided, env, a, ty)
+            return s.compare_type_keys(mut one_sided, both, a, ty).with_cast()
+        }
+        (.Var { v: v1 }, .Var { v: v2 }) => return KeyEquality.of(s.in_rn_env_l(env, v1) == s.in_rn_env_r(env, v2) && s.same_occ(env, v1, v2))
+        _ => {}
+    }
+    match s.ty(a) {
+        .App { fun, arg } => match s.split_app_ty_no_view(b) {
+            .Some((f, x)) => return s.compare_applications(mut one_sided, env, fun, arg, f, x)
+            .None => {}
+        }
+        _ => {}
+    }
+    match s.ty(b) {
+        .App { fun, arg } => match s.split_app_ty_no_view(a) {
+            .Some((f, x)) => return s.compare_applications(mut one_sided, env, f, x, fun, arg)
+            .None => {}
+        }
+        _ => {}
+    }
+    match (s.ty(a), s.ty(b)) {
+        (.Fun { af: af1, mult: m1, arg: a1, res: r1 }, .Fun { af: af2, mult: m2, arg: a2, res: r2 }) => {
+            if af1 != af2 || !s.is_same_type_key(mut one_sided, env, a1, a2) || !s.is_same_type_key(mut one_sided, env, r1, r2) { return .Different }
+            let both = s.left_binders(mut one_sided, env, m1, m2)
+            return s.compare_type_keys(mut one_sided, both, m1, m2)
+        }
+        (.ConApp { tc: tc1, args: l1 }, .ConApp { tc: tc2, args: l2 }) => {
+            if !s.same_tycon(tc1, tc2) { return .Different }
+            let k: KeyEquality = .Same
+            for i in 0..std.num.min(l1.len, l2.len) {
+                k = k.then(s.compare_type_keys(mut one_sided, env, s.ty_at(l1, i), s.ty_at(l2, i)))
+                if k is .Different { return k }
+            }
+            return if l1.len == l2.len { k } else { .Different }
+        }
+        (.ForAll { v: v1, flag: f1, body: b1 }, .ForAll { v: v2, flag: f2, body: b2 }) => {
+            if f1.is_invisible() != f2.is_invisible() { return .Different }
+            let k = s.compare_type_keys(mut one_sided, env, s.var_type(v1), s.var_type(v2))
+            return if k is .Different { k } else { k.then(s.compare_type_keys(mut one_sided, s.rn_bndr2(env, v1, v2), b1, b2)) }
+        }
+        (.Num { value: x }, .Num { value: y }) => return KeyEquality.of(s.cmp_big(x, y) == 0)
+        (.Str { s: x }, .Str { s: y }) => {
+            s.compare_texts(x, y)
+            return KeyEquality.of(x == y)
+        }
+        (.Char { c: x }, .Char { c: y }) => return KeyEquality.of(x == y)
+        (.Coercion { .. }, .Coercion { .. }) => return .Same
+        _ => {}
+    }
+    .Different
+}
+
+priv fn Store.compare_applications(mut s: Store, mut one_sided: bool, env: RnEnv2, f: Ty, x: Ty, g: Ty, y: Ty) -> KeyEquality {
+    let k = s.compare_type_keys(mut one_sided, env, f, g)
+    if k is .Different { k } else { k.then(s.compare_type_keys(mut one_sided, env, x, y)) }
+}
+
+/// The binders with which GHC goes on below a cast: those of the left type for both.
+priv fn Store.left_binders(s: Store, mut one_sided: bool, env: RnEnv2, a: Ty, b: Ty) -> RnEnv2 {
+    if env.left.root == env.right.root || s.is_closed(a) && s.is_closed(b) { return env }
+    one_sided = true
+    RnEnv2 { right: env.left, ..env }
+}
+
 /// Compare two integers.
 pub fn Store.cmp_big(s: Store, a: Big, b: Big) -> i32 {
     if a.negative != b.negative { return if a.negative { -1 } else { 1 } }

@@ -1,11 +1,11 @@
 /// Common subexpressions: what is bound to a variable already becomes that variable.
 ///
-/// Ported from GHC.Core.Opt.CSE. GHC's maps with expressions as keys (`CoreMap`) are maps by a hash here.
+/// Ported from GHC.Core.Opt.CSE. GHC's maps with expressions as keys (`CoreMap`) are maps by a hash here, as long as looking into them reads nothing.
 namespace fhc.exact.core
 
 /// `cseProgram`
 pub fn Store.cse_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
-    let z = Cse { cells: [CseCell { key: Expr {}, to: Expr {}, rest: 0 }], depth: 0 }
+    let z = Cse { cells: [CseCell { key: Expr {}, to: Expr {}, rest: 0 }], maps: CoreMaps.new(), unread: s.unread_types_in(binds), depth: 0 }
     let env = CseEnv {}
     let out: Vec<Bind> = []
     for b in binds {
@@ -16,16 +16,21 @@ pub fn Store.cse_program(mut s: Store, binds: [Bind]) -> Vec<Bind> {
     move out
 }
 
-/// `CSEnv`: what variables became, and what stands for an expression (`known`, by its hash: an index into `Cse.cells`). `loops`: the same for right sides of
-/// functions that call themselves, as functions of their own binder.
+/// `CSEnv`: what variables became, and what stands for an expression (`known`). `loops`: the same for right sides of functions that call themselves, as
+/// functions of their own binder.
 @derive(Copy)
-priv struct CseEnv { subst: Subst = Subst {}, known: fhc.exact.Map64 = fhc.exact.Map64 {}, loops: fhc.exact.Map64 = fhc.exact.Map64 {} }
+priv struct CseEnv { subst: Subst = Subst {}, known: CseMap = CseMap {}, loops: CseMap = CseMap {} }
+
+/// A `CoreMap`, by the hash of an expression: an index into `Cse.cells`. `exact` is GHC's map, one of `Cse.maps`.
+@derive(Copy)
+priv struct CseMap { by: fhc.exact.Map64 = fhc.exact.Map64 {}, exact: u32 = 0 }
 
 /// An expression, what stands for it, and the one before with the same hash.
 @derive(Copy)
 priv struct CseCell { key: Expr, to: Expr, rest: u32 }
 
-priv struct Cse { cells: Vec<CseCell>, depth: u32 }
+/// `unread`: types in which something is left that a comparison may be the first to read. As long as there are any, all lookups go through GHC's maps.
+priv struct Cse { cells: Vec<CseCell>, maps: CoreMaps, unread: Vec<Ty>, depth: u32 }
 
 // ---- Expressions as keys ----
 
@@ -86,19 +91,27 @@ priv fn Store.cse_hash(mut s: Store, from: Expr) -> u64 {
 }
 
 /// `lookupCoreMap`: what stands for an expression, or 0.
-priv fn Cse.find(z: Cse, mut s: Store, map: fhc.exact.Map64, e: Expr) -> Expr {
-    if map.is_empty() { return Expr {} }
-    let at = s.maps.get(map, s.cse_hash(e))
+priv fn Cse.find(mut z: Cse, mut s: Store, map: CseMap, e: Expr) -> Expr {
+    if map.by.is_empty() { return Expr {} }
+    while z.unread.len() > 0 && !s.has_unread_synonym(z.unread[z.unread.len() - 1]) { z.unread.truncate(z.unread.len() - 1) }
+    if z.unread.len() > 0 { return z.find_as_ghc(mut s, map, e) }
+    let at = s.maps.get(map.by, s.cse_hash(e))
     while at != 0 {
         let c = z.cells[at.to_u64()]
-        if s.eq_core_expr_x(RnEnv2 {}, false, c.key, e) { return if s.has_simple_let(e) { z.find_as_ghc(mut s, map, e) } else { c.to } }
+        let one_sided = false
+        let same = s.is_same_key(mut one_sided, RnEnv2 {}, false, c.key, e)
+        if one_sided || same && s.is_found_by_chance(e) { return z.find_as_ghc(mut s, map, e) }
+        if same { return c.to }
         at = c.rest
     }
     Expr {}
 }
 
-/// Whether there is a `let` in it that isn't recursive. GHC finds such an expression only if its map happens to have few keys (pmc/core_map.blood).
-priv fn Store.has_simple_let(s: Store, e: Expr) -> bool {
+priv fn Cse.find_as_ghc(mut z: Cse, mut s: Store, map: CseMap, e: Expr) -> Expr { z.cells[s.find_in_core_map(mut z.maps, map.exact, e, false).to_u64()].to }
+
+/// Whether it depends on the number of keys in GHC's map if an expression like this one is found (core/core_map.blood): there is a `let` in it that isn't recursive, or a coercion as an
+/// argument.
+priv fn Store.is_found_by_chance(s: Store, e: Expr) -> bool {
     let todo: Vec<Expr> = [e]
     while todo.try_pop() is .Some(x) { match s.expr(x) {
         .Let { bind, body } => {
@@ -116,32 +129,18 @@ priv fn Store.has_simple_let(s: Store, e: Expr) -> bool {
             todo.push(scrut)
         }
         .Cast { e: inner, .. } | .Tick { e: inner, .. } => todo.push(inner)
+        .Coercion { .. } => return true
         _ => {}
     } }
     false
 }
 
-/// `lookupCoreMap` step by step, with all keys.
-priv fn Cse.find_as_ghc(z: Cse, mut s: Store, map: fhc.exact.Map64, e: Expr) -> Expr {
-    let cells: Vec<u32> = []
-    s.maps.values(map, mut cells)
-    let i = 0u64
-    while i < cells.len() {
-        let rest = z.cells[cells[i].to_u64()].rest
-        if rest != 0 { cells.push(rest) }
-        i += 1
-    }
-    cells.sort()
-    let keys: Vec<(Expr, u32)> = []
-    for at in cells { keys.push((z.cells[at.to_u64()].key, at)) }
-    z.cells[s.lookup_core_map(keys, e).to_u64()].to
-}
-
 /// `extendCoreMap`. What is newer is found first.
-priv fn Cse.add(mut z: Cse, mut s: Store, map: fhc.exact.Map64, key: Expr, to: Expr) -> fhc.exact.Map64 {
+priv fn Cse.add(mut z: Cse, mut s: Store, map: CseMap, key: Expr, to: Expr) -> CseMap {
     let hash = s.cse_hash(key)
-    z.cells.push(CseCell { key, to, rest: s.maps.get(map, hash) })
-    s.maps.insert(map, hash, (z.cells.len() - 1).to_u32())
+    z.cells.push(CseCell { key, to, rest: s.maps.get(map.by, hash) })
+    let at = (z.cells.len() - 1).to_u32()
+    CseMap { by: s.maps.insert(map.by, hash, at), exact: z.maps.with(map.exact, key, false, at) }
 }
 
 /// `extendCSEnv`
@@ -237,7 +236,7 @@ priv fn Store.is_no_cse(mut s: Store, v: Var) -> bool {
 /// `try_for_cse`: an expression, and whether something stands for it already.
 priv fn Cse.try_expr(mut z: Cse, mut s: Store, env: CseEnv, e: Expr) -> (bool, Expr) {
     let new = z.expr(mut s, env, e)
-    if s.expr(new) is .Type { .. } { return (false, new) }
+    if s.expr(new) is .Type { .. } && z.unread.len() == 0 { return (false, new) }
     let (ticks, plain) = s.strip_floatable_ticks(new)
     let before = z.find(mut s, env.known, plain)
     if before.id == 0 { (false, new) } else { (true, s.mk_ticks(ticks, before)) }
