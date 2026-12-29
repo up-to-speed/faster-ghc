@@ -9,6 +9,7 @@ The programs are those in places.py: out/cabal unless the environment names anot
 import difflib, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import places
 from places import ANSWERS, CABAL, GHC, OURS
 from repository import Key, Repository, Server, canonical, facts, packed_archive, packed_package
 
@@ -124,7 +125,7 @@ class World:
         if self.language or sys.platform != "darwin": env["LANG"] = self.language if sys.platform == "darwin" else "C.UTF-8"
         t = time.time()
         p = subprocess.run([self.program, *args], cwd=self.home + "/" + where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
-        step = {"args": " ".join(args), "out": p.stdout, "err": p.stderr, "code": p.returncode, "requests": s.requests, "files": {}, "ms": round((time.time() - t) * 1000)}
+        step = {"args": " ".join(args), "out": places.without_ticker(p.stdout), "err": places.without_ticker(p.stderr), "code": p.returncode, "requests": s.requests, "files": {}, "ms": round((time.time() - t) * 1000)}
         for d, _, files in os.walk(self.home + "/cache"):
             for n in files:
                 path = os.path.join(d, n)

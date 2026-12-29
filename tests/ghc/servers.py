@@ -5,7 +5,10 @@ servers.py GHC FHC_GHC      compiles modules with splices one after the other, a
                             same moment don't harm each other, another server takes the place of one that is gone, and without a server the real GHC does the work.
                             FHC_GHC is the real GHC. With FHC_CACHE=DIR the server's program, which takes some seconds to compile, is kept there.
 servers.py --stop CACHE     ends all servers that commands with FHC_CACHE=CACHE have started"""
-import concurrent.futures, glob, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import concurrent.futures, glob, os, re, shutil, signal, socket, subprocess, sys, tempfile, time
+
+# Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+TICKER = re.compile(r'\S{1,200}: Ticker: poll failed: Interrupted system call: Interrupted system call(\s|$)')
 
 
 def notes(cache, name):
@@ -54,7 +57,7 @@ def main():
         """What the command says, and which process the server is then."""
         r = subprocess.run([ours, '-c', '-fforce-recomp', name + '.hs'], cwd=place + '/p', env=dict(env, **more), capture_output=True, text=True)
         new = [n for n in notes(cache, 'splicer.pid') if n not in before]
-        return (r.stdout + r.stderr + ('' if r.returncode == 0 else 'exit code %d' % r.returncode)).strip(), int(open(new[0]).read()) if len(new) == 1 else 0
+        return (TICKER.sub('', r.stdout + r.stderr) + ('' if r.returncode == 0 else 'exit code %d' % r.returncode)).strip(), int(open(new[0]).read()) if len(new) == 1 else 0
     try:
         answers = [compiled(name, FHC_GHC_ONLY='1') for name in names]
         said, first = answers[0]

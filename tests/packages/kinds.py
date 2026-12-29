@@ -149,9 +149,13 @@ NOISE = re.compile(r'\s*$|\s+\||fhc: leaving |GHC compiles|\[ *\d+ of|\[link\]|l
                    r'|Copying|Installing|Starting|Completed|Downlo')
 
 
+# Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+TICKER = re.compile(r'\S{1,200}: Ticker: poll failed: Interrupted system call: Interrupted system call(\s|$)')
+
+
 def said(out, err, code, verb):
     """The words of a command that matter: its errors, and for `run` what the program says."""
-    lines = [l for l in (out + '\n' + err).splitlines() if not NOISE.match(l)]
+    lines = [l for l in TICKER.sub('', out + '\n' + err).splitlines() if not NOISE.match(l)]
     if code: return [re.sub(r'^(fhc|cabal)(-3[.\d]*)?: ', '', l) for l in lines][-12:]
     return lines if verb in ('run', 'list-bin', 'test') else []
 
@@ -189,7 +193,9 @@ def program(place, path):
     code, out, _ = place.run([path], at=place.folder)
     _, about, _ = place.run([path, '+RTS', '--info'], at=place.folder)
     way = re.search(r'"RTS way", "(\w+)"', about)
-    loads = subprocess.run(['otool', '-L', path] if sys.platform == 'darwin' else ['ldd', path], capture_output=True, text=True).stdout.splitlines()[1:]
+    loads = subprocess.run(['otool', '-L', path] if sys.platform == 'darwin' else ['ldd', path], capture_output=True, text=True).stdout.splitlines()
+    # The first line of `otool` is the program's name. What Linux puts into every process is no file.
+    loads = loads[1:] if sys.platform == 'darwin' else [l for l in loads if 'linux-vdso' not in l]
     return {'code': code, 'says': out.splitlines()[:12], 'way': way[1] if way else '', 'loads': sorted({re.sub(r'-ghc9\.8\.4|-[0-9a-f]{4,64}(?=\.|-)|-inplace', '', os.path.basename(l.split()[0])) for l in loads})}
 
 
@@ -201,6 +207,8 @@ def loaded(program):
 def differences(ours, theirs):
     """What fhc does otherwise, in words."""
     out = []
+    # Also in answers that are kept from before
+    for x in ours['commands'] + theirs['commands']: x['says'] = [TICKER.sub('', l) for l in x['says'] if not TICKER.fullmatch(l)]
     for a, b in zip(ours['commands'], theirs['commands']):
         c = a['command']
         if a['code'] != b['code']: out.append(f'`{c}` ends with {a["code"]}, not with {b["code"]}: ' + ' | '.join((a if a['code'] else b)['says'][:4])[:300])
@@ -217,6 +225,8 @@ def differences(ours, theirs):
         shared = a and (a['way'] == b['way'].removesuffix('_v') + '_dyn' or not a['way'] and not b['way'] and any(l.startswith('libHSrts') for l in a['loads']))
         if shared: a, b = ({k: v for k, v in x.items() if k not in ('way', 'loads')} for x in (a, b))
         if a and 'loads' in a: a, b = ({**x, 'loads': loaded(x)} for x in (a, b))
+        # On Linux GHC also has a program without Haskell code load what only its runtime system needs.
+        if a and 'loads' in a and not a['way']: b = {**b, 'loads': [l for l in b['loads'] if l in a['loads'] or not re.match(r'lib(gmp|m)\.so', l)]}
         if a and a != b: out.append(f'{p}: ' + ', '.join(f'{k} {a[k]!r}, not {b[k]!r}' for k in b if a[k] != b[k])[:400])
     return out
 

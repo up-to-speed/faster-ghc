@@ -877,7 +877,7 @@ printf 'packages: .\n' >cabal.project
 { described shop library; printf 'base\n  exposed-modules: Shop\n  hs-source-dirs: src\nexecutable shop\n  default-language: Haskell2010\n  hs-source-dirs: app\n  main-is: shop.hs\n  build-depends: base, shop\n'; } >shop.cabal
 printf 'module Shop where\nopen :: Bool\nopen = True\n' >src/Shop.hs
 printf 'module Main where\nimport Shop\nmain :: IO ()\nmain = print open\n' >app/shop.hs
-check "a program's own file isn't taken for a module that it imports" 1 'app/Shop.hs:1:[18]: error: .GHC-28623. +File name does not match module name: +Saw +: ‘Main’ +Expected: ‘Shop’' on_one_line
+check "a program's own file isn't taken for a module that it imports" 1 'app/Shop.hs:1:[18]: error:( .GHC-28623.)? +File name does not match module name: +Saw +: ‘Main’ +Expected: ‘Shop’' on_one_line
 cd "$tmp/project" || exit 1
 fi
 

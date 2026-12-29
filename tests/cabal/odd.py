@@ -108,7 +108,7 @@ class Place:
     def run(self, *args, folder="p", env=None):
         r = subprocess.run([self.program, *args], cwd="%s/%s" % (self.top, folder), env=env or self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
         # The original asks all programs for their versions, ours only those that are needed.
-        said = re.sub(r'Warning: cannot determine version of .* :\n".*"\n', "", r.stdout + r.stderr)
+        said = re.sub(r'Warning: cannot determine version of .* :\n".*"\n', "", places.without_ticker(r.stdout + r.stderr))
         return "%d\n%s" % (r.returncode, said)
 
     def read(self, name, folder="p"):

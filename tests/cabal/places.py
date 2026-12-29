@@ -6,7 +6,7 @@ its name, because cabal puts hashes of paths into names, sorts by paths and brea
 run these tests at a time, and the others wait. CABAL_TEST_WORK names another folder, for tests without recorded answers.
 As a program this removes WORK, unless another test needs it.
 """
-import fcntl, hashlib, os, shutil, subprocess, sys, time
+import fcntl, hashlib, os, re, shutil, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 # Without links in the path: the answers were recorded that way.
@@ -33,6 +33,10 @@ def mark():
 # The folder with the answers of the original. The recorded ones are those of a Mac with Apple silicon. For another machine, STEPS_ANSWERS names a folder that keeps those of the cabal there:
 # each test asks it when there is nothing yet for these tests.
 ANSWERS = os.path.join(os.environ["STEPS_ANSWERS"], "cabal-" + mark()) if os.environ.get("STEPS_ANSWERS") else HERE
+
+def without_ticker(text):
+    """The same without what GHC's programs say now and then, in the middle of a line, where Rosetta translates them."""
+    return re.sub(r"\S{1,200}: Ticker: poll failed: Interrupted system call: Interrupted system call\s", "", text) if "Ticker: poll failed" in text else text
 
 def alone(lock):
     """Whether no other test has the lock. If so, nobody else gets it from now on."""

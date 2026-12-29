@@ -18,13 +18,15 @@ Their file `archives` names the packages; an archive comes from the user's cache
 
 The programs are those in places.py: out/cabal and out/mock unless the environment names others.
 """
-import concurrent.futures, difflib, json, os, re, shutil, subprocess, sys, tarfile, time
+import concurrent.futures, difflib, json, os, platform, re, shutil, subprocess, sys, tarfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import places
 from places import CABAL, GHC, HERE, MOCK, OURS, digest
 import mock
 WORK = places.WORK + "/work"
+# GHC's folder for the user's packages has the machine in its name. In the sessions that is a Mac with Apple silicon.
+SYSTEM = "%s-%s" % ({"arm64": "aarch64"}.get(platform.machine(), platform.machine()), sys.platform)
 
 # Where files are compared, below the directory of the case.
 TREES = {"p": "p", "store": "store", "logs": "logs", "home-store": "home/.local/state/cabal/store", "home-logs": "home/.cache/cabal/logs", "scripts": "home/.cache/cabal/script-builds",
@@ -78,6 +80,10 @@ def without_numbers(text):
 def tree(top, places_):
     out = {}
     for d, dirs, files in os.walk(top):
+        # What is recorded has the order of a Mac's file system. Others list first what was made first.
+        if sys.platform != "darwin":
+            dirs.sort()
+            files.sort()
         dirs.sort()
         for f in files + [x for x in dirs if os.path.islink(os.path.join(d, x))]:
             p = os.path.join(d, f)
@@ -124,8 +130,8 @@ def play(case, program):
         if not line or line.startswith("#"): continue
         if log: open(log, "w").close()
         t = time.time()
-        r = subprocess.run(["/bin/sh", "-c", line], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
-        step = {"line": line, "out": r.stdout, "err": r.stderr, "code": r.returncode, "ms": round((time.time() - t) * 1000)}
+        r = subprocess.run(["/bin/sh", "-c", line.replace("aarch64-darwin", SYSTEM)], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        step = {"line": line, "out": places.without_ticker(r.stdout), "err": places.without_ticker(r.stderr), "code": r.returncode, "ms": round((time.time() - t) * 1000)}
         if log: step["calls"] = mock.calls(log, env, "-j1" in line, setups)
         made = [x for x in scripts(top) if x not in known]
         known += made

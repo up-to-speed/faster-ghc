@@ -29,7 +29,7 @@ def plan(program, name):
     shutil.rmtree(top)
     for k, text in out.items():
         for a, b in ((os.path.realpath(source), "@SOURCE@"), (source, "@SOURCE@"), (os.path.realpath(top), "@TOP@"), (top, "@TOP@"), (places.home(), "@HOME@")): text = text.replace(a, b)
-        out[k] = re.sub(r"is \d+ days old", "is N days old", text)
+        out[k] = re.sub(r"is \d+ days old", "is N days old", places.without_ticker(text))
     return out, ms
 
 def hashes(answer): return {k: v if k == "code" else places.digest(v) for k, v in answer.items()}
