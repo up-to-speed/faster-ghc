@@ -869,6 +869,17 @@ change twice/Twice.hs 's/^by = /by = 1 : /'
 check "nothing is built that needs it while it doesn't compile" 1 '^Failed to build twice-1.0 \(which is required by exe:made from made-1.0\)' "$fhc" build all
 "$fhc" clean; cd "$tmp/project" || exit 1
 
+# File names ignore case on a Mac: `import Shop` finds the program's own file `shop.hs`. GHC says that this has another module, and looks no further into it.
+if mac; then
+mkdir -p "$tmp/shop/"{src,app}; cd "$tmp/shop" || exit 1
+printf 'packages: .\n' >cabal.project
+{ described shop library; printf 'base\n  exposed-modules: Shop\n  hs-source-dirs: src\nexecutable shop\n  default-language: Haskell2010\n  hs-source-dirs: app\n  main-is: shop.hs\n  build-depends: base, shop\n'; } >shop.cabal
+printf 'module Shop where\nopen :: Bool\nopen = True\n' >src/Shop.hs
+printf 'module Main where\nimport Shop\nmain :: IO ()\nmain = print open\n' >app/shop.hs
+check "a program's own file isn't taken for a module that it imports" 1 'app/Shop.hs:1:[18]: error: .GHC-28623. +File name does not match module name: +Saw +: ‘Main’ +Expected: ‘Shop’' on_one_line
+cd "$tmp/project" || exit 1
+fi
+
 # A document with code in it: the package names the program that takes the code out, as markdown-unlit does. All modules of its library go through another program.
 mkdir -p "$tmp/document/bin"; cd "$tmp/document" || exit 1
 printf 'packages: .\n' >cabal.project

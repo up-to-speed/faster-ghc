@@ -520,6 +520,39 @@ mkdir alone; printf 'module Alone where\ndata Two a = Two a a\nfirst :: Two a ->
 check "a splice needs no dependency on template-haskell, and a module none at all" 0 "!GHC compiles|rror" "$fhc" build all -v2
 check "their files are GHC's" 0 "object same 2$" python3 -I "$root/tests/packages/each.py" "$tmp/bare"
 
+# GHC runs the C preprocessor before the program after `-pgmF`, and nothing over what that program makes. The interface has the hash of the file itself.
+mkdir -p "$tmp/both"; "$fhc" clean; cd "$tmp/both" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: both\nversion: 1\nexecutable both\n  default-language: Haskell2010\n  build-depends: base\n  main-is: Main.hs\n  other-modules: Both Gone Kept Note\n' >both.cabal
+printf '#!/bin/sh\nsed -e "s/@answer/42/" -e "s/^-- @cpp/{-# LANGUAGE CPP #-}/" -e "/^-- note/d" "$2" >"$3"\n' >turn; chmod +x turn
+printf 'import Both\nimport Gone\nimport Kept\nimport Note\nmain :: IO ()\nmain = print (both, place, which, gone, kept, note)\n' >Main.hs
+printf '#define MORE 7\n' >more.inc
+cat >Both.hs <<'END'
+{-# LANGUAGE CPP #-}
+{-# OPTIONS_GHC -F -pgmF ./turn #-}
+module Both where
+#include "more.inc"
+#if MIN_VERSION_base(4,10,0)
+import Data.List (sortOn)
+#else
+import Nowhere (sortOn)
+#endif
+both :: Int
+both = @answer
+place :: String
+place = __FILE__
+which :: [Int]
+which = sortOn negate [1, __LINE__, MORE]
+END
+printf '{-# LANGUAGE CPP #-}\n#ifdef NEVER\n{-# OPTIONS_GHC -F -pgmF ./turn #-}\n#endif\nmodule Gone where\ngone :: String\ngone = "@answer"\n' >Gone.hs
+printf -- '-- @cpp\n{-# OPTIONS_GHC -F -pgmF ./turn #-}\nmodule Kept where\nkept, __LINE__ :: Int\nkept = __LINE__ + @answer\n__LINE__ = 1\n' >Kept.hs
+printf '{-# OPTIONS_GHC -F -pgmF ./turn #-}\nmodule Note where\n-- note 1\nnote :: Int\nnote = @answer\n' >Note.hs
+check "a program gets what the C preprocessor made of a module" 0 '^\(42,"Both.hs",\[15,7,1\],"@answer",43,42\)$' "$fhc" run -v0 both
+check "their files are GHC's" 0 "object same 5$" python3 -I "$root/tests/packages/each.py" "$tmp/both"
+change 's/note 1/note 2/' Note.hs
+check "and so they are after a change that the program drops" 0 "interface same 5, object same 5$" bash -c "'$fhc' build -v0 && python3 -I '$root/tests/packages/each.py' '$tmp/both'"
+check "GHC compiles none of them" 0 "!GHC compiles|rror" bash -c "'$fhc' clean && '$fhc' build -v2"
+
 # The folder in /tmp for servers isn't closed to others here, so they go into the cache. The path of the first one is too long for a socket; the second one's name isn't ASCII.
 mkdir -p "$tmp/far"; "$fhc" clean; cd "$tmp/far" || exit 1
 echo 'packages: .' >cabal.project

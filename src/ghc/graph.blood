@@ -21,6 +21,8 @@ struct ModuleNode {
     wrong_head: bool = false,
     /// What stands in the file, if another program made `text` of it (`-F`, or `-pgmL` for a literate file)
     unconverted: Option<Vec<u8>> = .None,
+    /// Whether the C preprocessor has read it before that program did
+    had_cpp: bool = false,
 }
 
 /// `ModuleGraph`. The nodes are in the order of their names, a module before its `hs-boot` file.
@@ -70,7 +72,7 @@ fn ModuleNode.read(path: str, f: Flags, r: Reading, strict: bool = false) -> Mod
     let text = read_file(path)?
     if !f.finds_code_in(path) { return ModuleNode.of_text(path, move text, f, r, strict)? }
     // Only that program knows what is code: `converted` runs it.
-    let n = ModuleNode.of_text(path, [], f, r, false, true)?
+    let n = ModuleNode.of_text(path, [], f, r, false, .Code)?
     n.text = move text
     n
 }
@@ -78,27 +80,42 @@ fn ModuleNode.read(path: str, f: Flags, r: Reading, strict: bool = false) -> Mod
 /// Whether a program that the command line names has to find the code in this file
 fn Flags.finds_code_in(f: Flags, path: str) -> bool { fhc.parse.is_literate(path) && !(fhc.parse.code_finder_in(f.converters) is .None) }
 
+/// What other programs have done with a text: nothing, taken the code out of a literate file (`-pgmL`), or all that GHC wants done (`-pgmF`)
+priv enum MadeBy { Nobody, Code, All }
+
 /// The module, or what another program makes of it if the command line or its head names one: `runUnlitPhase`, `runHsPpPhase`. Then only that has the module's imports and options.
-fn ModuleNode.converted(move n: ModuleNode, f: Flags, r: Reading, strict: bool = false) -> ModuleNode needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { NotOurs } {
+/// If the module has CPP, too, that program gets what the C preprocessor made of the file.
+fn ModuleNode.converted(move n: ModuleNode, f: Flags, r: Reading, library_dir: str, strict: bool = false) -> ModuleNode needs { Machine } fails { NotOurs } {
     if f.finds_code_in(n.path) {
         let .Some(by) = fhc.parse.code_finder_in(f.converters) else { return n }
         let to = f.file_for_text("lpp")
         let words = by.words.clone()
         words.append_move(["-h", fhc.parse.in_line_marker(n.path), n.path.clone(), to.clone()])
         let raw = std.mem.take(mut n.text)
-        n = ModuleNode.of_text(n.path, text_made_by(by.program, move words, n.path, to)?, f, r, strict, true)?
+        n = ModuleNode.of_text(n.path, text_made_by(by.program, move words, n.path, to)?, f, r, strict, .Code)?
         n.unconverted = .Some(move raw)
     }
     let options = f.converters.clone()
     for x in n.source.header.flags { options.push(x.text.clone()) }
     if !options.contains("-F") || n.source.failed() { return n }
     let .Some(by) = fhc.parse.converter_in(options) else { fail NotOurs { why: "-F without a program in ${n.path}" } }
-    if n.source.exts.has(.CPP) || !(n.path.ends_with(".hs") || n.path.ends_with(".hs-boot")) { fail NotOurs { why: "-F for ${n.path}, which needs another preprocessor, too" } }
+    if fhc.parse.is_literate(n.path) { fail NotOurs { why: "-F for ${n.path}, which is literate" } }
+    let had_cpp = !n.source.before_cpp.is_empty()
+    let given = n.path.clone()
+    if had_cpp {
+        let run = n.source_for_words(f, r).run_before_converter(n.text)
+        let .Some(end) = f.run_preprocessor(library_dir, run) else { fail NotOurs { why: "the C preprocessor doesn't run" } }
+        if end.code != 0 || end.said != "" { fail NotOurs { why: "what the C preprocessor says about ${n.path}" } }
+        given = f.file_for_text("hscpp")
+        write_file(given, end.result)?
+    }
+    defer { if given != n.path { std.sys.Fs.remove(given) catch { _ => () } } }
     let to = f.file_for_text("hspp")
-    let words: Vec<str> = [n.path.clone(), n.path.clone(), to.clone()]
+    let words: Vec<str> = [n.path.clone(), given.clone(), to.clone()]
     words.append_move(by.words.clone())
-    let made = ModuleNode.of_text(n.path, text_made_by(by.program, move words, n.path, to)?, f, r, strict)?
+    let made = ModuleNode.of_text(n.path, text_made_by(by.program, move words, n.path, to)?, f, r, strict, .All)?
     made.unconverted = .Some(n.text.clone())
+    made.had_cpp = had_cpp
     made
 }
 
@@ -122,7 +139,7 @@ fn ModuleNode.read_again(path: str, made: Option<str>, f: Flags, r: Reading) -> 
     let .Some(known) = made else { return ModuleNode.read(path, f, r)? }
     let text: Vec<u8> = []
     text.push_str(known)
-    let n = ModuleNode.of_text(path, move text, f, r, false, true)?
+    let n = ModuleNode.of_text(path, move text, f, r, false, if fhc.parse.is_literate(path) { .Code } else { .All })?
     n.unconverted = .Some(read_file(path)?)
     n
 }
@@ -131,8 +148,8 @@ fn ModuleNode.read_again(path: str, made: Option<str>, f: Flags, r: Reading) -> 
 fn ModuleNode.own_text(n: ModuleNode) -> Vec<u8> { if n.unconverted is .Some(own) { own.clone() } else { n.text.clone() } }
 
 /// The same as `read` for a text
-priv fn ModuleNode.of_text(path: str, move text: Vec<u8>, f: Flags, r: Reading, strict: bool, has_code: bool = false) -> ModuleNode needs { std.sys.Fs } fails { NotOurs } {
-    let source = fhc.parse.prepare_with(path, text.clone(), r.options, r.macros, f.target, has_code)
+priv fn ModuleNode.of_text(path: str, move text: Vec<u8>, f: Flags, r: Reading, strict: bool, made: MadeBy = .Nobody) -> ModuleNode needs { std.sys.Fs } fails { NotOurs } {
+    let source = if made is .All { fhc.parse.after_converter(text.clone(), r.options) } else { fhc.parse.prepare_with(path, text.clone(), r.options, r.macros, f.target, made is .Code) }
     if source.unknown_option != "" { fail NotOurs { why: "the head of $path" } }
     let boot = source_kind(path) is .Boot
     let name = source.header.module_.clone()
@@ -200,7 +217,7 @@ fn ModuleGraph.read(roots: Vec<str>, f: Flags, r: Reading, excluded: Vec<str>, u
         let twice: Map<str, Vec<str>> = Map.new()
         for i in 0..read.len() {
             let .Some(raw) = std.mem.replace(mut read[i], .None) else { fail NotOurs { why: "the head of ${next[i].0}" } }
-            let n = (move raw).converted(f, r, true)?
+            let n = (move raw).converted(f, r, units.library_dir, true)?
             if !n.source.cpp_problems.is_empty() {
                 let .Some(words) = n.preprocessor_words(f, r, units.library_dir) else { fail NotOurs { why: "what the C preprocessor says about ${n.path}" } }
                 g.said.push(std.text.from_utf8_lossy(words.told.text))

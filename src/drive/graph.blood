@@ -19,6 +19,8 @@ pub struct Node {
     pub text: str
     /// Stands for the text.
     pub hash: str
+    /// If a program made the text: stands for what the file itself says, because the interface has the hash of that.
+    pub given: str = ""
     /// How many bytes it has.
     pub size: u64
     pub header: Header
@@ -43,11 +45,11 @@ pub struct Node {
 pub struct ImportCycle { pub text: str, pub file: str }
 
 /// Finds every module the units need, starting from the ones they list. `installed` are the packages that they use, and `target` is what GHC compiles for. Programs that make a module's text run in `env`. Messages
-/// name files from `root`.
-pub fn Graph.of(sources: [Source], installed: [Installed], target: fhc.target.Target, env: [str], root: str) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
+/// name files from `root`. `preprocessor` reads modules with CPP before such a program does.
+pub fn Graph.of(sources: [Source], installed: [Installed], target: fhc.target.Target, env: [str], root: str, preprocessor: Option<Preprocessor> = .None) -> Graph needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Broken } {
     let cpp = Preprocessors { target, ready: [ .None for _ in sources ], headers: [], complete: Vec.filled(sources.len(), false) }
     let read = read_ahead(sources, installed, mut cpp)
-    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: move read, cpp: move cpp, env: env.to_vec(), open: [ s.open_modules() for s in sources ], passed: passed_on(sources, installed), renamed: [ s.renamed() for s in sources ] }
+    let b = Builder { nodes: [], at: Map.new(), order: [], state: [], circular: false, read: move read, cpp: move cpp, preprocessor: preprocessor.clone(), env: env.to_vec(), open: [ s.open_modules() for s in sources ], passed: passed_on(sources, installed), renamed: [ s.renamed() for s in sources ] }
     b.own_prelude = b.passed.any({ all => all.any({ o => o.name == "Prelude" }) }) || b.renamed.any({ all => all.any({ r => r.modules.any({ m => m.name == "Prelude" }) }) }) || sources.any({ s => s.has_prelude() })
     for u in 0..sources.len() {
         let s = sources[u]
@@ -348,6 +350,7 @@ struct Builder {
     /// Files that have been read already.
     read: Map<str, Text>
     cpp: Preprocessors
+    preprocessor: Option<Preprocessor>
     env: Vec<str>
     misnamed: Vec<Misnamed> = []
     /// For each unit its own modules that others can import, what else it offers, and what it sees of the units that it uses.
@@ -506,26 +509,53 @@ fn Source.open_modules(s: Source) -> Set<str> {
 /// Whether the unit has a module called `Prelude`, listed or not.
 fn Source.has_prelude(s: Source) -> bool needs { std.sys.Fs } { s.modules.contains("Prelude") || s.source_dirs.any({ d => exists("$d/Prelude.hs") || exists("$d/Prelude.lhs") }) }
 
+/// How the C preprocessor is called for a file whose text another program gets after it
+fn Builder.call_before_converter(mut b: Builder, sources: [Source], installed: [Installed], unit: u64, file: str) -> Option<CppCall> needs { std.sys.Fs } {
+    let .Some(p) = b.preprocessor else { return .None }
+    let u = sources[unit]
+    if b.cpp.headers.is_empty() { b.cpp.headers = header_dirs_of(sources, installed) }
+    let text = std.sys.Fs.read(file) catch { _ => return .None }
+    let how = fhc.exact.core.ModuleSource { path: under(u.dir, file), options: exact_options(u.options), target: b.cpp.target, version_header: version_header_of(installed), package_dirs: b.cpp.headers[unit].clone() }
+    let c = p.call()
+    if c.program == "" { return .None }
+    c.words.append_cloned(how.run_before_converter(text).args)
+    .Some(c)
+}
+
 fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], unit: u64, name: str, file: str, boot: bool) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Broken } {
     let known = b.read.remove(file)
     let found_text = if known is .Some(t) { t.clone() } else { Text.of(sources[unit], file) catch { _ => fail Broken { text: "$file: error: can't be read" } } }
-    let text = sources[unit].converted(file, found_text.header, b.env)?
-    if text != file { found_text = Text.of(sources[unit], text) catch { _ => fail Broken { text: "$text: error: can't be read" } } }
+    let asks = sources[unit].options.contains("-F") || found_text.header.options.contains("-F")
+    let cpp: Option<CppCall> = if asks && sources[unit].has_cpp(found_text.header) { b.call_before_converter(sources, installed, unit, file) } else { .None }
+    let text = sources[unit].converted(file, found_text.header, b.env, cpp)?
+    let by_converter = text != file && !fhc.parse.is_literate(file)
+    let given = ""
+    if text != file {
+        given = found_text.hash.clone()
+        found_text = Text.of(sources[unit], text) catch { _ => fail Broken { text: "$text: error: can't be read" } }
+        // The C preprocessor comes before that program.
+        if by_converter { found_text.doubtful = false }
+    }
     if found_text.doubtful { found_text.header = b.cpp.settle(sources, installed, unit, text, found_text.header) }
     let Text { hash, size, runs, header: h } = found_text
+    let misnamed = false
     if name != MAIN_FILE && h.name != name {
         // `header` only takes a quick look. Before anybody hears of an error, the parser reads the file.
         let bytes = std.sys.Fs.read(text) catch { _ => fail Broken { text: "$text: error: can't be read" } }
-        h.name = fhc.parse.prepare_with(text, move bytes, exact_options(sources[unit].options), "", b.cpp.target).header.module_.clone()
-        if h.name != name { b.misnamed.push(Misnamed { unit, file: file.clone(), saw: h.name.clone(), wanted: name.clone() }) }
+        let options = exact_options(sources[unit].options)
+        let read = if by_converter { fhc.parse.after_converter(move bytes, options) } else { fhc.parse.prepare_with(text, move bytes, options, "", b.cpp.target) }
+        h.name = read.header.module_.clone()
+        misnamed = h.name != name
+        if misnamed { b.misnamed.push(Misnamed { unit, file: file.clone(), saw: h.name.clone(), wanted: name.clone() }) }
     }
     let me = b.nodes.len()
     b.at.insert("$unit $name $boot", me)
     b.state.push(1)
-    b.nodes.push(Node { unit, file: file.clone(), text, hash, size, runs, header: h.clone(), boot, imports: [], twin: .None })
+    b.nodes.push(Node { unit, file: file.clone(), text, hash, given, size, runs, header: h.clone(), boot, imports: [], twin: .None })
     let (found, passes) = (Vec.new<u64>(), Vec.new<u64>())
-    let imports = h.imports.clone()
-    if b.own_prelude && imports_prelude(sources[unit].options, h) { imports.push(Import { module_name: "Prelude", boot: false, package: "", prefix: "Prelude" }) }
+    // GHC looks no further then. The file may be the very one that imports it: on a Mac, `import Shop` finds a program's `shop.hs`.
+    let imports = if misnamed { [] } else { h.imports.clone() }
+    if !misnamed && b.own_prelude && imports_prelude(sources[unit].options, h) { imports.push(Import { module_name: "Prelude", boot: false, package: "", prefix: "Prelude" }) }
     for i in imports {
         // An import that names a package means that one's module, even if the unit has one of the same name. A test can name its own package's library that way.
         let here = i.package == "" || i.package == "this"
