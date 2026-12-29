@@ -609,6 +609,8 @@ check "a build outside has a server at a socket" 0 "/t[0-9a-f]{12}$" bash -c "'$
 # In a container whose first process waits for nobody, an ended process stays, as a zombie.
 ended() { for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$1" 2>/dev/null && [ "$(cut -d' ' -f3 "/proc/$1/stat" 2>/dev/null)" != Z ] || { echo ended; return; }; sleep 0.1; done; }
 "$fhc" clean; check "fhc clean ends the server at the pipe, too" 0 "^ended$" ended "$server"
+at_once() { in_box build all -v0; in_box clean; sleep 1; ls dist-newstyle/fhc | tr '\n' ' '; }
+check "and one that is just starting" 0 "^cabal lock $" at_once
 cat >Stop.hs <<'END'
 module Stop (stop) where
 import Foreign.C (CInt (..))

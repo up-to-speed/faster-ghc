@@ -144,6 +144,10 @@ perhaps because of another module's splice, the module is compiled once more wit
 **In a sandbox without sockets the process listens at a named pipe** in `dist-newstyle/fhc`, and makes two more for each connection (`src/th/line.blood`). Only builds in the
 sandbox use it. A build outside has a process of its own at a socket, because any program in the sandbox could answer in the other one's place.
 
+**`fhc clean` ends that process also if it is only just starting.** Behind a build, another fhc starts it for the next one. So `fhc clean` first deletes a note, `splicer.ahead`, and
+then looks for processes, and whoever has started one looks for the note once it is there. It also waits until a process at a pipe has ended, which needs the names of its client's
+pipes until then.
+
 The process makes way for a new one once object files that were replaced take 1 GB, because GHC's linker gives no memory back. On macOS that linker also scatters an object's
 sections once the lowest 2 GB are taken, and then stops the process; `helper/Near.c` gives it addresses of its own.
 
