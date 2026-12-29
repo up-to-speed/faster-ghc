@@ -163,8 +163,9 @@ interface files, the same warnings, and the same words for nearly all errors. Wh
 
 - **Single modules.** fhc names them: `GHC compiles src/Fast.hs: it asks for -fregs-graph.` In later builds the module's line ends with `[by GHC]`. Those are modules with such rare options, splices that do something rare,
   such as adding declarations at the top of the module (`addTopDecls`), or one of the few warnings that fhc can't word.
-- **Modules with errors that fhc has no words for**, such as a declaration that doesn't fit the `hs-boot` file. GHC then decides whether the error is real, and you read its message.
-  fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses, exceptions in splices.
+- **Modules with errors that fhc has no words for**, such as a wrong use of `OverloadedRecordUpdate`. GHC then decides whether the error is real, and you read its message.
+  That is rare, because fhc words nearly all errors itself, as GHC does: parse errors, missing modules, names that aren't in scope, type errors, wrong instances and `deriving` clauses,
+  declarations that don't fit the `hs-boot` file, exceptions in splices, C code that the C compiler refuses. [errors.md](errors.md) says which errors are left to GHC.
 - **Components with an option that only GHC knows**, such as a plugin: `GHC compiles app-1-inplace-app: it is compiled with -fplugin Plugin.` Programs that make the text of
   modules are no reason: fhc runs `hspec-discover` (`-F -pgmF`), `markdown-unlit` (`-pgmL`) and their like itself. Of the dumps, fhc makes those of splices itself
   (`-ddump-splices`, `-dth-dec-file`), with `-ddump-to-file` in the files where cabal has GHC put them. With another GHC than 9.8.4 a program's files with dumps lie at the
