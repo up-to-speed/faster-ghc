@@ -68,8 +68,9 @@ a build fhc copies the new ones to where the options want them. Several programs
 
 **Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
 module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,
-`src/exact/hi/pack.blood`). What it has once read of an interface file it keeps for the modules that follow; numbers and
-declarations start anew for each module, so that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
+`src/exact/hi/pack.blood`). All projects share them, and a pack goes when nobody has used it for 30 days. What the process has
+once read of an interface file it keeps for the modules that follow; numbers and declarations start anew for each module, so
+that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
 
 **GHC has the last word on errors that fhc can't word.** The exact compiler prints nearly all errors itself, in GHC's words ([messages.md](messages.md)). After any other error, and any
 error of the fast compiler, GHC checks the same modules, and its messages are the ones shown. If GHC finds nothing wrong, it takes over: the whole
@@ -166,12 +167,15 @@ without optimization it only does the first half: it hands over the program that
 `fhc.exact.backend` makes the object file, byte for byte what GHC would make. `Yard.hand` in `src/packages/yard.blood` is the only function that
 knows who compiles a module.
 
+**Only one fhc at a time builds packages this way**, so what another has just built needn't be built again. Packages that only cabal's way can build, most of them with a `Setup.hs` of
+their own, come after that under a second lock: they can take minutes, and whoever needs other packages goes on meanwhile.
+
 **One queue holds the steps of all packages**: unpack, configure, find the modules, compile each, link, register. A step waits only for the
 steps it needs, whatever package they belong to, and the one with the longest chain of work behind it comes first
 (`src/packages/board.blood`, `site.blood`).
 
-**A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. After that the packages that need it are
-built here again. If a package can't be built at all, that also gives the user cabal's message.
+**A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. fhc compiles its modules, too: what cabal
+or the `Setup` calls as `ghc` is fhc. After that the packages that need it are built here again. If a package can't be built at all, that also gives the user cabal's message.
 
 ## Where the code is
 

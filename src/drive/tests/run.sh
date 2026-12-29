@@ -682,8 +682,8 @@ check "a package that doesn't compile is an error" 1 "^src/Rope/Knot.hs:[0-9]+:1
 check "in cabal's words" 1 "^Failed to build rope-1.0" "$fhc" build all
 printf 'module Rope.Knot where\nimport Strand\ndata Knot = Loose\nknots :: Knot -> Int\nknots Loose = none\n' >rope-1.0/src/Rope/Knot.hs
 sed -i.bak 's/Rope.End, //' rope-1.0/rope.cabal; printf 'extra :: Int\nextra = knots 1\n' >>knot-1.0/Knot.hs; pack rope-1.0 knot-1.0
-# GHC names its copy of the text that the module's own preprocessor made.
-check "also if it needs packages from both stores" 1 "\.hspp:[0-9:]+ error:$(code GHC-39999)" "$fhc" build all
+# GHC names its copy of the text that the module's own preprocessor made, fhc the module.
+check "also if it needs packages from both stores" 1 "(\.hspp|Knot\.hs):[0-9:]+ error:$(code GHC-39999)" "$fhc" build all
 
 # All libraries that a component needs can be there while a program that its build runs isn't.
 mkdir -p "$tmp/turned" "$tmp/packages/turner-1.0"; cd "$tmp/packages" || exit 1
@@ -711,7 +711,32 @@ pack cpphs-1.20.3 bench-1.0 made-1.0; cd "$tmp/turned" || exit 1
 printf 'packages: ., ../packages/turner-1.0.tar.gz, ../packages/cpphs-1.20.3.tar.gz, ../packages/bench-1.0.tar.gz, ../packages/made-1.0.tar.gz, ../packages/strand-1.0.tar.gz\n' >cabal.project
 sed -i.bak 's/build-depends: base/&, made/; s/turner:turner/&, cpphs:cpphs/' turned.cabal
 { printf '{-# LANGUAGE CPP #-}\n'; sed 's/print turned/print (turned, eight, new)/' Main.hs | awk '{ print } /^module/ { print "import Made" } /^main =/ { print "new :: Bool\n#if MIN_TOOL_VERSION_cpphs(1,20,0) && !MIN_TOOL_VERSION_cpphs(1,21,0)\nnew = True\n#else\nnew = False\n#endif" }'; } >Main.new && mv Main.new Main.hs
-check "a package with a Setup.hs that needs libraries, and the version of a tool" 0 "^\(7,8,True\)$" "$fhc" run -v0 turned
+check "a package with a Setup.hs that needs libraries, and the version of a tool" 0 "^\(7,8,True\)$" env FHC_GHC_LOG="$tmp/calls" "$fhc" run -v0 turned
+# Its Setup calls fhc by the name `ghc`.
+if ported && [ "${FHC_COMPILER:-}" != ghc ]; then
+    check "whose modules fhc compiles as well" 0 '"why":"",.*"--make".*"Made"' cat "$tmp/calls"
+fi
+# Such a package can take minutes. Whoever needs other packages goes on meanwhile: this one's Setup waits until the other project is done, and complains if that takes too long.
+mkdir -p "$tmp/patient" "$tmp/hasty" "$tmp/packages/tardy-1.0" "$tmp/packages/brisk-1.0"; cd "$tmp/packages" || exit 1
+printf 'cabal-version: 2.4\nname: tardy\nversion: 1.0\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal, directory\nlibrary\n  exposed-modules: Tardy\n  build-depends: base\n  default-language: Haskell2010\n' >tardy-1.0/tardy.cabal
+printf 'module Tardy where\nnumber :: Int\nnumber = 1\n' >tardy-1.0/Tardy.hs
+printf 'import Control.Concurrent\nimport Control.Monad\nimport Distribution.Simple\nimport System.Directory\nmain :: IO ()\nmain = writeFile "%s/began" "" >> wait 200 >> defaultMain\nwait :: Int -> IO ()\nwait n = do\n  over <- doesFileExist "%s/over"\n  unless over $ if n == 0 then writeFile "%s/late" "" else threadDelay 100000 >> wait (n - 1)\n' "$tmp" "$tmp" "$tmp" >tardy-1.0/Setup.hs
+printf 'cabal-version: 2.4\nname: brisk\nversion: 1.0\nlibrary\n  exposed-modules: Brisk\n  build-depends: base\n  default-language: Haskell2010\n' >brisk-1.0/brisk.cabal
+printf 'module Brisk where\nnumber :: Int\nnumber = 2\n' >brisk-1.0/Brisk.hs
+pack tardy-1.0 brisk-1.0
+for name in patient:tardy hasty:brisk; do
+    cd "$tmp/${name%%:*}" || exit 1
+    printf 'packages: ., ../packages/%s-1.0.tar.gz\n' "${name#*:}" >cabal.project
+    printf 'cabal-version: 2.4\nname: %s\nversion: 1\nexecutable %s\n  main-is: Main.hs\n  build-depends: base, %s\n  default-language: Haskell2010\n' "${name%%:*}" "${name%%:*}" "${name#*:}" >"${name%%:*}.cabal"
+    printf 'import %s\nmain :: IO ()\nmain = print number\n' "$(sed 's/^t/T/;s/^b/B/' <<<"${name#*:}")" >Main.hs
+done
+beside() {
+    (cd "$tmp/patient" && exec "$fhc" run -v0 patient) >"$tmp/patient.log" 2>&1 &
+    for _ in $(seq 600); do [ -e "$tmp/began" ] && break; sleep 0.1; done
+    echo "$("$fhc" run -v0 hasty) $([ -e "$tmp/late" ] && echo late)"
+    touch "$tmp/over"; wait $!; cat "$tmp/patient.log"
+}
+check "a package whose Setup.hs takes long holds nobody up" 0 '^2 1 $' eval 'beside | tr "\n" " " | sed "s/  */ /g"'
 
 # fhc has alex and happy inside, and makes the project's grammars with them if a package of the same version would. The programs of these packages make a module that is wrong.
 mkdir -p "$tmp/summed" "$tmp/packages/happy-2.1.7" "$tmp/packages/happy-9.1"; cd "$tmp/packages" || exit 1
