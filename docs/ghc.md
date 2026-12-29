@@ -35,6 +35,9 @@ the user's own.
 A wrong command gets GHC's words: options that don't exist, with those that are spelled alike, wrong values, modes that exclude each other, packages and files that aren't
 there. The same goes for the options in a module's `OPTIONS_GHC`.
 
+One thing is different: a message about a module that another program writes (`-F`) names the module's own file, such as `Knot.hs:8:9`. GHC names its temporary copy,
+`/tmp/ghc63527_0/ghc_1.hspp:8:9`, which is gone by then.
+
 ## What goes to the real GHC
 
 **Left to it on purpose**, because hardly anybody would gain from it:
@@ -53,6 +56,7 @@ there. The same goes for the options in a module's `OPTIONS_GHC`.
 - Splices that ask for something rare ([exact.md](exact.md#how-splices-run)), or that run with libraries or object files from the command line, with byte code
   (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
+- `--make` with another C preprocessor (`-pgmP`) on the command line, because that program decides about the imports as well. In a module, or with `-c`, it's no reason.
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
 `FHC_GHC_LOG=FILE` adds a line of JSON for each command: how long it took, why the real GHC did it, directory and words.

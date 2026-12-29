@@ -297,7 +297,8 @@ files = importlib.util.spec_from_file_location('files', ROOT + '/tests/ghc/files
 CODE, loose = files.NAMES, files.loose
 
 
-REAL_PROGRAM = ROOT + '/out/fhc' if OURS == os.path.realpath(ROOT + '/bin/tools/ghc') else OURS
+# bin/tools/ghc is a script that starts the program in out.
+REAL_PROGRAM = OURS.removesuffix('/bin/tools/ghc') + '/out/fhc' if OURS.endswith('/bin/tools/ghc') else OURS
 
 
 def differences(a, b):

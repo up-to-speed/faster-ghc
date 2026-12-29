@@ -587,6 +587,34 @@ change 's/note 1/note 2/' Note.hs
 check "and so they are after a change that the program drops" 0 "interface same 5, object same 5$" bash -c "'$fhc' build -v0 && python3 -I '$root/tests/packages/each.py' '$tmp/both'"
 check "GHC compiles none of them" 0 "!GHC compiles|rror" bash -c "'$fhc' clean && '$fhc' build -v2"
 
+# `-pgmP` names another C preprocessor, with its first words: for a package or in a pragma. It replaces the one of GHC's settings and its flags.
+mkdir -p "$tmp/swap"; "$fhc" clean; cd "$tmp/swap" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 3.0\nname: swap\nversion: 1\nexecutable swap\n  default-language: Haskell2010\n  build-depends: base\n  main-is: Main.hs\n  other-modules: Given Named Plain\n  ghc-options: -pgmP "./swap first" -optP-DMORE=7\n' >swap.cabal
+printf '#!/bin/sh\nword=$1; shift; for out; do :; done\ncc -E -undef -traditional "$@" && sed "s/@word/$word/" "$out" >"$out.new" && mv "$out.new" "$out"\n' >swap; chmod +x swap
+printf 'import Given\nimport Named\nimport Plain\nmain :: IO ()\nmain = print (given, named, plain)\n' >Main.hs
+printf '{-# LANGUAGE CPP #-}\nmodule Given where\n#if MIN_VERSION_base(4,10,0) && defined(__GLASGOW_HASKELL__)\ngiven :: (String, Int, Int)\ngiven = ("@word", MORE, __LINE__)\n#endif\n' >Given.hs
+printf '{-# LANGUAGE CPP #-}\n{-# OPTIONS_GHC "-pgmP./swap second" -optP-DOTHER #-}\nmodule Named where\n#ifdef OTHER\nnamed :: String\nnamed = "@word"\n#endif\n' >Named.hs
+printf 'module Plain where\nplain :: String\nplain = "@word"\n' >Plain.hs
+check "another C preprocessor reads the modules" 0 '^\(\("first",7,5\),"second","@word"\)$' "$fhc" run -v0 swap
+check "their files are GHC's" 0 "object same 4$" python3 -I "$root/tests/packages/each.py" "$tmp/swap"
+check "GHC compiles none of them" 0 "!GHC compiles|rror" bash -c "'$fhc' clean && '$fhc' build -v2"
+
+# Another fhc that cleans up the cache may not know that somebody still needs a package's interface files there.
+lost() ( mkdir "$tmp/lost" && ln -s "$FHC_CACHE"/* "$tmp/lost" && rm -rf "$tmp/lost/packs" "$tmp/lost/servers"; export FHC_CACHE=$tmp/lost; "$fhc" clean && "$fhc" build -v0; rm "$tmp"/lost/packs/*.pack && "$fhc" clean && "$fhc" build -v2 )
+check "interface files that are gone from the cache are put there again" 0 "!GHC compiles|rror" lost
+# Several agents may start at the same moment, each in a project of its own. None may delete what another one is about to use.
+many() {
+    for d in array bytestring containers directory filepath mtl parsec process text unix; do
+        mkdir -p "$tmp/many/$d"; echo 'packages: .' >"$tmp/many/$d/cabal.project"; echo 'module One where' >"$tmp/many/$d/One.hs"
+        printf 'cabal-version: 3.0\nname: one\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base, %s\n  exposed-modules: One\n' $d >"$tmp/many/$d/one.cabal"
+        (cd "$tmp/many/$d" && FHC_CACHE=$tmp/many/cache "$fhc" build >log 2>&1) &
+    done
+    wait; cat "$tmp"/many/*/log | grep -i 'GHC compiles\|error'; echo "$(cat "$tmp"/many/*/log | grep -c 'Compiling One') compiled"
+}
+check "ten builds that start at once with an empty cache don't disturb each other" 0 "^10 compiled$" many
+check "GHC compiles none of them" 0 "!GHC compiles" cat "$tmp"/many/*/log
+
 # The folder in /tmp for servers isn't closed to others here, so they go into the cache. The path of the first one is too long for a socket; the second one's name isn't ASCII.
 mkdir -p "$tmp/far"; "$fhc" clean; cd "$tmp/far" || exit 1
 echo 'packages: .' >cabal.project

@@ -3,12 +3,12 @@
 GHC 9.8.4 has 1,662 options; `ghc --show-options` lists them. They come from the command line, from `ghc-options` in a `.cabal` file, and from `OPTIONS_GHC` pragmas. fhc does one of two
 things with each:
 
-- **It follows the option itself** (1,388 options). The object files, interface files, messages and exit codes are those of GHC, byte for byte. 105 of them change nothing in what
+- **It follows the option itself** (1,389 options). The object files, interface files, messages and exit codes are those of GHC, byte for byte. 105 of them change nothing in what
   `ghc` writes, and each has a reason below.
 - **It lets GHC compile the module** (167 options). The result is GHC's again, only later. 87 more need GHC only together with others, such as `-dsuppress-all`, which matters
   for dumps alone.
 
-20 options are an error on their own, and GHC says so itself. No option is ignored silently: for each one there is a small module on which it matters, and both compilers get it, on
+19 options are an error on their own, and GHC says so itself. No option is ignored silently: for each one there is a small module on which it matters, and both compilers get it, on
 the command line and in a pragma. `FHC_GHC_WHY=1` prints the reason whenever our `ghc` command ([ghc.md](ghc.md)) leaves something to GHC, and `fhc build -v2` does the same.
 
 <!-- written by tests/flags/page.py -->
@@ -19,7 +19,7 @@ the command line and in a pragma. `FHC_GHC_WHY=1` prints the reason whenever our
 | How messages look | 92 | 78 | 7 | 4 | 3 |  |
 | Files that come out | 49 | 31 | 2 | 3 | 11 | 2 |
 | Packages | 29 | 12 | 6 | 4 | 2 | 5 |
-| The preprocessor and other programs | 55 | 27 | 18 | 2 | 7 | 1 |
+| The preprocessor and other programs | 55 | 28 | 18 | 2 | 7 |  |
 | Linking | 52 | 35 | 15 |  | 1 | 1 |
 | Profiling, coverage and debugging | 43 | 9 |  | 14 | 20 |  |
 | What goes on inside GHC | 165 | 3 | 8 | 56 | 98 |  |
@@ -27,7 +27,7 @@ the command line and in a pragma. `FHC_GHC_WHY=1` prints the reason whenever our
 | GHCi, plugins and other code generators | 30 | 8 | 14 | 1 | 6 | 1 |
 | Modes | 45 | 32 |  |  | 9 | 4 |
 | Code and optimization | 201 | 181 | 14 | 1 | 3 | 2 |
-| **All** | 1,662 | 1,283 | 105 | 87 | 167 | 20 |
+| **All** | 1,662 | 1,284 | 105 | 87 | 167 | 19 |
 
 ## What packages use
 
@@ -234,10 +234,9 @@ Who follows an option on the command line, and who in a pragma. Many are errors 
 
 | Options | What they change | Who | In a module |
 |---|---|---|---|
-| `-cpp`, `-F`, `-pgmL`, `-pgmF`, `-pgmcxx`, `-optl` | whether it is an error, messages | fhc | fhc |
+| `-cpp`, `-F`, `-pgmL`, `-pgmP`, `-pgmF`, `-pgmcxx`, `-optl` | whether it is an error, messages | fhc | fhc |
 | `-#include` | messages | fhc | GHC |
 | `-pgmlo`, `-pgmlc`, `-pgmlm`, `-pgmi`, `-pgmdll`, `-pgmwindres`, `-optlm`, `-optlo`, `-optlc`, `-opti`, `-optwindres`, `-msse`, `-msse2`, `-msse3`, `-msse4`, `-mbmi`, `-mbmi2`, `-mfma` | nothing | fhc | fhc |
-| `-pgmP` | whether it is an error, messages | an error of GHC's | an error of GHC's |
 | `-pgmc` | messages | GHC | GHC |
 | `-pgmc-supports-no-pie` | messages | GHC | fhc |
 | `-pgms` | messages | fhc | fhc |
