@@ -4,13 +4,16 @@
 With another GHC it does cabal's work, and your GHC compiles: in one process that stays alive, with the modules of all packages side by side. "Nothing to do" takes a hundredth of a second everywhere.
 
 <!-- tests/platforms/run.sh writes this table -->
-The table with the results for each machine isn't here yet. These are its rows:
+| Platform | The example project | Kinds of builds | Plans | Errors | Files | Generators and tools | Tested, with commit |
+|---|---|---|---|---|---|---|---|
+| macOS on arm64 (macOS 27) | 829 of 830 | all 43 | all 4,883 | 1,037 of 1,051 | all 422 | all 12,654 | 2026-12-28, `c575f31`, `9dfd71a`, `025d582`, `e2375e5`, `8fa4272` |
 <!-- end of the table -->
 
 - **The example project** (`src/drive/tests/run.sh`) is built, changed, broken, repaired, tested and run in all the ways that fhc has. A check fails if the result, the messages or what is compiled again
   are wrong. With another GHC than 9.8.4, and off macOS on arm64, the checks about fhc's own compilers are left out.
+- **Kinds of builds** (`tests/packages/kinds.py`): programs, test suites, benchmarks, sublibraries, foreign libraries, profiles, coverage reports, archives and wrong targets, against what cabal and GHC do.
 - **Plans** (`tests/cabal`): fhc's answers against those recorded from cabal 3.14.1.0, for 157 packages from Hackage, whole sessions, updates, and damaged files.
-- **Errors** (`tests/errors`): what modules and projects with a mistake print, word for word against GHC and cabal.
+- **Errors** (`tests/errors`): what modules and projects with a mistake print, word for word against GHC and cabal. `tests/errors/known.txt` says what is different about the others.
 - **Files** (`tests/ghc`): what `fhc --as-ghc` writes and says, byte for byte against GHC.
 - **Generators and tools**: alex, happy, hsc2hs, ghc-pkg, shake and the C preprocessor against the originals.
 
@@ -31,6 +34,17 @@ The table with the results for each machine isn't here yet. These are its rows:
 | alex, happy, hsc2hs, ghc-pkg, shake | yes | yes | yes |
 
 ## Versions of GHC and cabal
+
+<!-- and this one, for other versions -->
+| GHC | cabal | Where | Checks of the example project that pass | Tested, with commit |
+|---|---|---|---|---|
+| 9.8.4 | 3.14.1.0 | macOS on arm64 | all 232 | 2026-12-28, `025d582` |
+| 9.14.2 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
+| 9.12.4 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
+| 9.10.3 | 3.14.1.0 | macOS on arm64 | all 173 | 2026-12-28, `7ec068c` |
+| 9.6.6 | 3.14.1.0 | macOS on arm64 | 171 of 173 | 2026-12-28, `7ec068c` |
+| 9.4.8 | 3.14.1.0 | macOS on arm64 | all 197 | 2026-12-28, `db82444` |
+<!-- end of the versions -->
 
 | | What fhc does |
 |---|---|
@@ -78,8 +92,15 @@ git config --global url."https://github.com/".insteadOf git@github.com:
 tests/platforms/run.sh
 ```
 
-It needs fhc built, and GHC and cabal on PATH. It runs the tests that make sense there, writes the result into `tests/platforms/results`, and the table above from all of these files. A test that has passed
-runs again only when fhc or the test changes. For another version of GHC, put that one on PATH first.
+It needs fhc built, and GHC and cabal on PATH. It runs the tests that make sense there, writes the result into `tests/platforms/results`, and both tables above from all of these files. A test that has
+passed runs again only when fhc or the test changes. For another version of GHC or cabal, put that one on PATH first.
+
+**On anything but a Mac with Apple silicon, GHC and cabal answer first**: the answers that come with the tests are those of such a Mac. The others stay in `out/all/answers`, so only the first run takes twice as
+long. Three things are worth setting up there:
+
+- **A user who isn't root**, because root can read the files that some tests make unreadable.
+- **`HACKAGE=FOLDER`**, with packages from Hackage as `NAME-VERSION/NAME-VERSION`, for the plans of whole packages. Without it they are left out.
+- **`SHAKE_ORIGINAL=FOLDER`**, where `tests/shake/original.sh` has built shake 0.19.8. Without it a few of shake's cases differ in the name of the machine.
 
 ## What Windows would take
 

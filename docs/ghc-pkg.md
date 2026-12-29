@@ -22,7 +22,8 @@ These are medians of 15 runs of an optimized build on an M4 Max. The original ge
 
 A database is a directory with a file for each unit and a cache. The cache has two parts: what GHC needs, and all fields of the
 units, for ghc-pkg. Commands that only read take the units from the cache if no file is newer. `register`, `recache` and the
-like lock the database, read it, change it and write files and cache under another name before they put them in place.
+like lock the database, read it, change it and write files and cache under another name before they put them in place. The lock is
+the one of programs compiled by GHC (`src/haskell/lock.blood`: `fcntl` on Linux, `flock` on macOS), so ours and the original wait for each other.
 
 The order of the units in the cache is the order in which the file system lists the files; a unit that is new or changed comes
 first. The port keeps both, so it reads directories with `std.os.list_dir`, which doesn't sort.
@@ -46,11 +47,14 @@ each new one. Our cabal uses this instead of starting ghc-pkg (`src/cabal/setup/
 ## Tests
 
 `tests/ghc_pkg/run.sh` compares 516 commands with recorded results: all commands and options, stacks of databases, old single-file
-databases, broken files and caches, files that can't be read or written. `--random` uses both programs on GHC's own database, on
+databases, broken files and caches, files that can't be read or written. Then 24 programs register a unit in one database at the same time, and
+one more waits for a program that has locked it. `--random` uses both programs on GHC's own database, on
 150 random units and on 300 files with mistakes in them.
 
 ## What is different
 
 - `register -` reads its input before it looks at the databases.
+- Ours looks for units again once it has the lock. The original goes on with those that it saw before, if one of them was newer than the
+  cache, and so forgets a unit that another program registered while it waited.
 - Without `HOME` there is no user database; the original asks the system for the home directory.
 - An unfinished string at the very end of a file makes the original stop with an error of its own; the port says what is wrong.
