@@ -626,9 +626,10 @@ word = getDataFileName "word.txt" >>= fmap (head . lines) . readFile
 table :: [Int]
 table = $(squares 3)
 END
-printf 'module Rope.Knot where\nimport {-# SOURCE #-} Rope.End\nimport Strand\ndata Knot = Knot End | Loose\nknots :: Knot -> Int\nknots Loose = none\nknots (Knot e) = 1 + ends e\n' >rope-1.0/src/Rope/Knot.hs
-printf 'module Rope.End where\nimport Rope.Knot\ndata End = End Knot\nends :: End -> Int\nends (End k) = knots k\n' >rope-1.0/src/Rope/End.hs
-printf 'module Rope.End where\ndata End\nends :: End -> Int\n' >rope-1.0/src/Rope/End.hs-boot
+# `End` has the constructors of `Side` from `Knot`, too. That is where `ghc -c` finds the instance of the hs-boot file twice.
+printf 'module Rope.Knot (module Rope.Knot, Side (..)) where\nimport {-# SOURCE #-} Rope.End\nimport Strand\ndata Knot = Knot End | Loose\nknots :: Knot -> Int\nknots Loose = none\nknots (Knot e) = 1 + ends e\n' >rope-1.0/src/Rope/Knot.hs
+printf 'module Rope.End where\nimport Rope.Knot\ndata End = End Knot\nends :: End -> Int\nends (End k) = knots k\ndata Side = Near | Far\ninstance Show Side where\n  show Near = "near"\n  show Far = "far"\nother :: Side -> Side\nother Near = Far\nother Far = Near\n' >rope-1.0/src/Rope/End.hs
+printf 'module Rope.End where\ndata End\nends :: End -> Int\ndata Side = Near | Far\ninstance Show Side\n' >rope-1.0/src/Rope/End.hs-boot
 printf '{-# OPTIONS_GHC -O2 -ddump-simpl #-}\nmodule Rope.Table where\nimport Language.Haskell.TH\nsquares :: Integer -> Q Exp\nsquares n = pure (ListE [LitE (IntegerL (i * i)) | i <- [1 .. n]])\n' >rope-1.0/src/Rope/Table.hs
 printf 'import System.Environment\nmain :: IO ()\nmain = do\n  [_, from, to] <- getArgs\n  text <- readFile from\n  writeFile to (concatMap (\\c -> if c == (toEnum 64) then "2 *" else [c]) text)\n' >rope-1.0/tool/Twice.hs
 cat >knot-1.0/knot.cabal <<'END'

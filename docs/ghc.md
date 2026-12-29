@@ -70,6 +70,9 @@ order. Up to three modules, or modules that all wait for each other, are compile
 in some tables, because `ghc --make` goes on counting from one module to the next. The interface files are the same. Code can differ, too, where some modules ask
 for `-O` in a pragma: `ghc --make` reads the interface of an installed module only once, with or without the bodies that can be inlined, as the first module needs it.
 
+**fhc compiles modules that `ghc -c` refuses by mistake.** A module can import its own names from another one, which has them from its hs-boot file. GHC 9.8 and later then
+find the instances of that file twice and say `Duplicate instance declarations`. `ghc --make` doesn't, and neither does fhc.
+
 On Linux every program names a temporary file of GHC's, `ghc_3.c` for instance, and so does every object with C code of its own. The number says how many such files GHC has made
 before, so it depends on all modules that come first. A module that may have C code therefore waits for them there, and the names come out as GHC's.
 

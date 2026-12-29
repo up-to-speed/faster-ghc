@@ -61,20 +61,27 @@ import GHC.Driver.Pipeline (compileFile, compileForeign)
 import GHC.Driver.Pipeline.Execute (compileStub, phaseOutputFilenameNew, runPhase)
 import GHC.Driver.Pipeline.Phases
 import GHC.Driver.Session
+#if __GLASGOW_HASKELL__ >= 908
+import GHC.Iface.Load (loadUserInterface)
+#endif
 import GHC.Iface.Make (mkFullIface)
 import GHC.Linker.Types (uninitializedLoader)
 import GHC.Runtime.Interpreter (Interp (..), InterpInstance (..))
 import GHC.Settings (ToolSettings (..))
+#if __GLASGOW_HASKELL__ >= 908
+import GHC.Tc.Utils.Monad (initIfaceLoad)
+#endif
 #if __GLASGOW_HASKELL__ >= 912
 import GHC.Types.ForeignStubs (ForeignStubs (NoStubs))
 #endif
 import GHC.Types.SourceError
 #if __GLASGOW_HASKELL__ >= 908
+import GHC.Types.SourceFile (HscSource (HsSrcFile))
 import GHC.Types.Unique.FM (emptyUFM)
 #endif
 import GHC.Unit
 import GHC.Unit.Env
-import GHC.Unit.External (ExternalUnitCache (..), initExternalUnitCache)
+import GHC.Unit.External (ExternalPackageState (..), ExternalUnitCache (..), initExternalUnitCache)
 import GHC.Unit.Finder (flushFinderCaches, initFinderCache)
 import GHC.Unit.Home.ModInfo (emptyHomeModInfoLinkable)
 #if __GLASGOW_HASKELL__ >= 914
@@ -381,6 +388,22 @@ compile base unit source = case unit of
       cleanCurrentModuleTempFiles (hsc_logger env) (hsc_tmpfs env)
   where known = map euc_eps [plain base, exposing base, optimizing base]
 
+-- | To know what an import is, GHC 9.8 and later read interfaces without the care that they take elsewhere (@lookupGREInfo@). If a module
+-- imports its own names from another one, which has them from its hs-boot file, they take the instances of that file for those of another
+-- module, and find them twice. So its interface is read before anything asks for it, and its instances are left out.
+withoutOwnInstances :: HscEnv -> ModSummary -> IO ()
+#if __GLASGOW_HASKELL__ >= 908
+withoutOwnInstances env summary = do
+  written <- doesFileExist (ml_hi_file (ms_location summary) ++ "-boot")
+  when (written && ms_hsc_src summary == HsSrcFile) $ do
+    let cache = euc_eps (ue_eps (hsc_unit_env env))
+    before <- readIORef cache
+    _ <- initIfaceLoad env (loadUserInterface IsBoot (text "the module itself has its instances") (ms_mod summary))
+    modifyIORef' cache (\eps -> eps {eps_inst_env = eps_inst_env before})
+#else
+withoutOwnInstances _ _ = pure ()
+#endif
+
 -- | What differs from what GHC does by itself: the interface is written before the code is generated, fhc generates the code if it
 -- can, the interpreter loads only the libraries that a splice needs, not all the unit can see, and a module may not ask for optimization.
 hooks :: (String -> IO ()) -> Base -> Hooks
@@ -389,7 +412,11 @@ hooks say base = emptyHooks {runPhaseHook = Just (PhaseHook phase)}
     phase :: TPhase a -> IO a
     phase = \case
       T_FileArgs env file | unoptimized base -> (\(flags, warnings, more) -> (keepPlain flags, warnings, more)) <$> runPhase (T_FileArgs env file)
-      T_Hsc env summary -> knowing env >>= \env' -> runPhase (T_Hsc (withoutPreload env') summary)
+      T_Hsc env summary -> do
+        env' <- knowing env
+        loop <- readIORef (loops base)
+        when loop (withoutOwnInstances env' summary)
+        runPhase (T_Hsc (withoutPreload env') summary)
       T_HscPostTc env summary checked warnings hash -> knowing env >>= \env' -> runPhase (T_HscPostTc env' summary checked warnings hash)
       T_HscBackend pipe env name source place made -> knowing env >>= \env' -> backend' (T_HscBackend pipe env' name source place made)
       T_As _ pipe env place file | file == noAssembly -> phaseOutputFilenameNew StopLn pipe env place
