@@ -22,6 +22,8 @@ check() {
     local name=$1 want=$2 pattern=$3 text code good=1
     shift 3
     text=$("$@" 2>&1); code=$?
+    # Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+    case "$text" in *"Ticker: poll failed"*) text=$(perl -0pe 's/\S+: Ticker: poll failed: Interrupted system call: Interrupted system call\s//g' <<<"$text") ;; esac
     [ "$code" = "$want" ] || good=0
     if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$text" && good=0
     else grep -Eq -- "$pattern" <<<"$text" || good=0; fi

@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import places
 HACKAGE = places.hackage()
 WORK = places.WORK + "/plans"
-KEPT = places.HERE + "/plans.json"
+KEPT = places.ANSWERS + "/plans.json"
 
 def plan(program, name):
     """What a program says, and its plan, without what differs between computers and days."""
@@ -42,6 +42,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             todo = names or sorted(n for n in os.listdir(HACKAGE) if os.path.isdir("%s/%s/%s" % (HACKAGE, n, n)))
             for n, (a, ms) in zip(todo, pool.map(lambda n: plan(places.CABAL, n), todo)): answers[n] = {**hashes(a), "ms": round(ms)}
+        os.makedirs(places.ANSWERS, exist_ok=True)
         json.dump(answers, open(KEPT, "w"), indent=0, sort_keys=True)
     good, theirs, ours = 0, [], []
     names = names or sorted(answers)

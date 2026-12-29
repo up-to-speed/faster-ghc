@@ -8,7 +8,9 @@ After every step the output, the exit status and the files are compared. What th
 --again records it anew. The environment has only HOME, CASE, the names in STEPS_PLACES and STEPS_ENV (NAME=VALUE ..) and PATH, where
 the directories in STEPS_PATH come before the system's. STEPS_READER=FILE.py names a module that turns files into a text to compare: `text(data)` for those
 called as in its set NAMES. After a remark that ends in `(loose)` it is `loose(name, data, checksums)`, for all files; `checksums` has the content of each file by
-its MD5. STEPS_JOBS says how many cases run at the same time (4).
+its MD5. STEPS_JOBS says how many cases run at the same time (4). The recorded answers are those of a Mac with Apple silicon. For another machine, STEPS_ANSWERS names a folder that keeps
+those of the original there: it is asked when a case has none yet or has changed. Elsewhere than on a Mac, whose texts are UTF-8 in every locale, the locale is C.UTF-8, also where
+a session asks for en_US.UTF-8, and the step after a remark that ends in `(Mac)` is left out.
 Both programs run in the same place, out/.steps/NAME/CASE; what the original left is in CASE.original after --again.
 """
 import concurrent.futures, difflib, hashlib, importlib.util, json, os, re, shutil, subprocess, sys
@@ -17,6 +19,7 @@ TREE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # Where the session of a case names other things that differ between computers: WORD=PATH.
 PLACES = [w.split("=", 1) for w in os.environ.get("STEPS_PLACES", "").split()]
 ENV = dict(w.split("=", 1) for w in os.environ.get("STEPS_ENV", "").split())
+MAC = sys.platform == "darwin"
 
 reader = None
 if os.environ.get("STEPS_READER"):
@@ -24,8 +27,15 @@ if os.environ.get("STEPS_READER"):
     reader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(reader)
 
+# Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+TICKER = b": Ticker: poll failed: Interrupted system call: Interrupted system call"
+ROSETTA = re.compile(rb"\S{1,200}" + TICKER + rb"\s")
+
 def tidy(data):
     """The same without the numbers of processes and without present times (a session that looks at times sets them to 2001)."""
+    if TICKER in data: data = ROSETTA.sub(b"", data)
+    # The units of GHC's own programs have names that depend on how GHC was built.
+    data = re.sub(rb"\b((?:hsc2hs|ghc-pkg)-[\d.]+-)[0-9a-f]{4}:", rb"\1inplace:", data)
     data = re.sub(rb"(hsc2hscall)\d+-", rb"\1PID-", data)
     return re.sub(rb"\b20[2-9]\d-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?", b"TIME", data)
 
@@ -53,8 +63,11 @@ def files(top, loose=False):
 def plain(data, top):
     for place, name in [(top, "@CASE@")] + [(p, "@%s@" % w) for w, p in PLACES]:
         place, name = place.encode(), name.encode()
-        # GHC's package.cache has the length of each text before it.
-        if data[:8] == b"\0ghcpkg\0": data = re.sub(b"(?s)(.{8})" + re.escape(place), lambda m: resized(m[1], len(name) - len(place)) + place, data)
+        # GHC's package.cache has the length of each text before it, and that of its first part at the beginning.
+        if data[:8] == b"\0ghcpkg\0" and len(data) > 24:
+            more, part = len(name) - len(place), int.from_bytes(data[16:24], "big")
+            data = data[:16] + (part + more * data[24:24 + part].count(place)).to_bytes(8, "big") + data[24:]
+            data = re.sub(b"(?s)(.{8})(file://)?" + re.escape(place), lambda m: resized(m[1], more) + (m[2] or b"") + place, data)
         data = data.replace(place, name)
     return tidy(data)
 
@@ -69,19 +82,33 @@ def play(source, top, name, program):
     else: os.makedirs(top + "/p")
     os.makedirs(top + "/bin")
     os.symlink(program, top + "/bin/" + name)
-    env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **dict(PLACES), **ENV}
-    steps, before, loose = [], {}, False
+    env = {"HOME": top, "PATH": ":".join([top + "/bin", *os.environ.get("STEPS_PATH", "").split(), "/usr/bin", "/bin"]), "CASE": top, **({} if MAC else {"LANG": "C.UTF-8"}), **dict(PLACES), **ENV}
+    steps, before, loose, left_out = [], {}, False, False
     lines = open(source + "/session").read().split("\n")
     for line in lines:
         line = line.strip()
         loose = loose or line.startswith("#") and line.endswith("(loose)")
+        if line.startswith("#"): left_out = not MAC and line.endswith("(Mac)")
         if not line or line.startswith("#"): continue
-        r = subprocess.run(["/bin/sh", "-c", line], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        if left_out:
+            left_out = False
+            continue
+        r = subprocess.run(["/bin/sh", "-c", line if MAC else line.replace("en_US.UTF-8", "C.UTF-8")], cwd=top + "/p", env=env, stdin=subprocess.DEVNULL, capture_output=True)
         now = files(top + "/p", loose)
         out, err = (plain(b, top).decode(errors="backslashreplace") for b in (r.stdout, r.stderr))
         steps.append({"line": line, "out": out, "err": err, "code": r.returncode, "files": {**{f: h for f, h in now.items() if before.get(f) != h}, **{f: None for f in before if f not in now}}})
         before = now
     return steps
+
+def mark(case, original):
+    """Stands for the files of a case and the program that answers."""
+    total = hashlib.sha256(os.path.realpath(original).encode())
+    for d, dirs, names in os.walk(case):
+        dirs.sort()
+        for f in sorted(names):
+            p = os.path.join(d, f)
+            if f != "answers.json": total.update(repr((os.path.relpath(p, case), os.readlink(p) if os.path.islink(p) else open(p, "rb").read())).encode())
+    return total.hexdigest()[:12]
 
 def differences(want, got):
     out = []
@@ -106,9 +133,11 @@ def main():
     where, ours = os.path.realpath(where), os.path.realpath(ours)
     work = os.path.join(TREE, "out/.steps", name)
     os.makedirs(work, exist_ok=True)
+    own = os.environ.get("STEPS_ANSWERS")
+    if own: os.makedirs(os.path.join(own, name), exist_ok=True)
     def compare(case):
         source, top = os.path.join(where, case), os.path.join(work, case)
-        answers = source + "/answers.json"
+        answers = os.path.join(own, name, "%s-%s.json" % (case, mark(source, original))) if own else source + "/answers.json"
         if again or not os.path.exists(answers):
             json.dump(play(source, top, name, original), open(answers, "w"), indent=0, sort_keys=True)
             shutil.rmtree(top + ".original", ignore_errors=True)

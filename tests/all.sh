@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."; command -v blood ghc > /dev/null || . tools/env.sh
 # On a Mac each test runs in a sandbox in which it can send signals only to its own processes. IN_JAIL says that there is one already: they can't be put into each other.
 rules='(version 1) (allow default) (deny signal) (allow signal (target same-sandbox)) (allow process-exec (literal "/bin/ps") (with no-sandbox))'
 safely() { if [ "$(uname)" = Darwin ] && [ -z "$IN_JAIL" ]; then IN_JAIL=1 sandbox-exec -p "$rules" "$@"; else "$@"; fi; }
+# The recorded answers are those of a Mac with Apple silicon. On another machine GHC and cabal are asked there first, and what they say stays in out/all/answers.
+if [ "$(ghc --print-target-platform)" != aarch64-apple-darwin ]; then export STEPS_ANSWERS=$PWD/out/all/answers ANSWERS=$PWD/out/all/answers/errors; fi
 names="unit exact driver driver-exact driver-own driver-ghc driver-shared cabal tools ghc ghc_pkg hsc2hs cpp link asm alex happy shake errors flags packages options"
 if [ "$1" = --one ]; then
     s=$SECONDS; log=out/all/$2.txt

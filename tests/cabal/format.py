@@ -10,7 +10,7 @@ import concurrent.futures, difflib, json, os, random, re, shutil, subprocess, sy
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import places
 WORK = places.WORK + "/format"
-KEPT = places.HERE + "/format.json"
+KEPT = places.ANSWERS + "/format.json"
 
 def run(program, *args, where):
     r = subprocess.run([program, *args], cwd=where, env=places.environment(places.home()), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
@@ -71,6 +71,7 @@ def main():
         top, said = descriptions(places.CABAL, todo, "cabal")
         answers.update({n: hashes(a) for n, a in formatted(places.CABAL, top, todo).items()})
         if not names: answers["get"] = {"said": places.digest("".join(said))}
+        os.makedirs(places.ANSWERS, exist_ok=True)
         json.dump(answers, open(KEPT, "w"), indent=0, sort_keys=True)
     some = names or sorted(n for n in answers if n != "get")
     top, said = descriptions(places.OURS, some, "ours")

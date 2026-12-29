@@ -19,7 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-PROJECT, RECORDED = HERE + '/kinds/project', HERE + '/kinds/recorded'
+# What cabal does is recorded for Macs with Apple silicon. For another machine STEPS_ANSWERS names a folder that keeps what it does there: it is asked about each case that isn't there yet.
+OWN = os.environ.get('STEPS_ANSWERS')
+PROJECT, RECORDED = HERE + '/kinds/project', OWN + '/kinds' if OWN else HERE + '/kinds/recorded'
 RESULTS = os.environ.get('FHC_KINDS_RESULTS') or ROOT + '/out/kinds'
 FHC = os.path.realpath(os.environ.get('FHC_PROGRAM') or ROOT + '/out/fhc')
 LOCALE = 'en_US.UTF-8' if sys.platform == 'darwin' else 'C.UTF-8'
@@ -202,7 +204,8 @@ def differences(ours, theirs):
     for a, b in zip(ours['commands'], theirs['commands']):
         c = a['command']
         if a['code'] != b['code']: out.append(f'`{c}` ends with {a["code"]}, not with {b["code"]}: ' + ' | '.join((a if a['code'] else b)['says'][:4])[:300])
-        elif a['says'] != b['says']: out.append(f'`{c}` says {" | ".join(x for x in a["says"] if x not in b["says"])[:300]!r}, not {" | ".join(x for x in b["says"] if x not in a["says"])[:300]!r}')
+        # What fhc leaves to cabal comes after what it does itself, so suites can come in another order.
+        elif sorted(a['says']) != sorted(b['says']): out.append(f'`{c}` says {" | ".join(x for x in a["says"] if x not in b["says"])[:300]!r}, not {" | ".join(x for x in b["says"] if x not in a["says"])[:300]!r}')
         # Later commands meet what the first one has left. cabal then lists components whose options have changed back and forth, though GHC has nothing to do.
         if a['builds'] != b['builds'] and a is ours['commands'][0]: out.append(f'`{c}` builds {", ".join(x for x in a["builds"] if x not in b["builds"]) or "less"}, not {", ".join(x for x in b["builds"] if x not in a["builds"]) or "less"}')
     missing, more = [f for f in theirs['files'] if f not in ours['files']], [f for f in ours['files'] if f not in theirs['files']]
@@ -274,6 +277,9 @@ def main():
             got, reasons = result
             if record: write_json(file_of(RECORDED, name), got); print(f'{name}: ' + ', '.join(str(c['code']) for c in got['commands']), flush=True); continue
             known = read_json(file_of(RECORDED, name))
+            if not known and OWN:
+                known = do_case(name, ['cabal'], keep)[0]
+                write_json(file_of(RECORDED, name), known)
             if not known: print(f'nobody has recorded {name}'); continue
             d = differences(got, known)
             write_json(file_of(RESULTS, name), {'case': name, 'differs': d, 'left': reasons})

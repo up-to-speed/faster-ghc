@@ -18,6 +18,22 @@ OURS = os.environ.get("OURS", TREE + "/out/cabal")
 MOCK = os.environ.get("MOCK", TREE + "/out/mock")
 WORK = os.path.realpath(os.environ.get("CABAL_TEST_WORK", "/tmp/fhc-cabal-suite"))
 
+# Copies that take no room, where the file system can do that
+COPY = ["/bin/cp", "-cp"] if sys.platform == "darwin" else ["/bin/cp", "-p", "--reflink=auto"]
+
+def mark():
+    """Stands for the files of these tests."""
+    total = hashlib.sha256()
+    for d, dirs, files in os.walk(HERE):
+        dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+        for f in sorted(files):
+            with open(os.path.join(d, f), "rb") as data: total.update(f.encode() + hashlib.sha256(data.read()).digest())
+    return total.hexdigest()[:12]
+
+# The folder with the answers of the original. The recorded ones are those of a Mac with Apple silicon. For another machine, STEPS_ANSWERS names a folder that keeps those of the cabal there:
+# each test asks it when there is nothing yet for these tests.
+ANSWERS = os.path.join(os.environ["STEPS_ANSWERS"], "cabal-" + mark()) if os.environ.get("STEPS_ANSWERS") else HERE
+
 def alone(lock):
     """Whether no other test has the lock. If so, nobody else gets it from now on."""
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -63,7 +79,7 @@ def hackage():
 
 def clone(a, b):
     os.makedirs(os.path.dirname(b), exist_ok=True)
-    subprocess.run(["/bin/cp", "-cp", a, b], check=True)
+    subprocess.run([*COPY, a, b], check=True)
 
 def make_home(home, url="http://hackage.haskell.org/", archives=()):
     """A home directory with cabal's own default configuration and a copy of the package index, which takes no room on the
@@ -76,7 +92,7 @@ def make_home(home, url="http://hackage.haskell.org/", archives=()):
     assert "  url: http://hackage.haskell.org/" in text
     open(config, "w").write(text.replace("  url: http://hackage.haskell.org/", "  url: " + url))
     for f in ("01-index.tar", "01-index.cache", "01-index.tar.gz", "01-index.tar.idx", "01-index.timestamp", "mirrors.json", "root.json", "snapshot.json", "timestamp.json"):
-        clone(os.path.join(USERS, f), os.path.join(home, INDEX, f))
+        if f != "01-index.tar.gz" or os.path.exists(os.path.join(USERS, f)): clone(os.path.join(USERS, f), os.path.join(home, INDEX, f))
     tar = os.path.join(home, INDEX, "01-index.tar")
     if os.path.getsize(tar) != INDEX_SIZE:
         with open(tar, "r+b") as f:

@@ -35,7 +35,7 @@ def make_home(top):
     old, home = places.home(), top + "/home"
     for d in (".cache/cabal/packages", ".config/cabal"):
         os.makedirs(os.path.dirname(home + "/" + d), exist_ok=True)
-        subprocess.run(["cp", "-cRp", old + "/" + d, home + "/" + d], check=True)
+        subprocess.run([*places.COPY, "-R", old + "/" + d, home + "/" + d], check=True)
     config = open(home + "/.config/cabal/config").read()
     open(home + "/.config/cabal/config", "w").write(config.replace(old, home))
     return home
@@ -115,7 +115,7 @@ def play(case, program):
     home = make_home(top)
     if os.path.exists(src + "/archives"):
         for a in open(src + "/archives").read().split(): places.archive(home, a)
-    if os.path.exists(src + "/packages"): subprocess.run(["cp", "-cR", src + "/packages/", os.path.join(home, places.INDEX)], check=True)
+    if os.path.exists(src + "/packages"): subprocess.run([*places.COPY, "-R", src + "/packages/.", os.path.join(home, places.INDEX)], check=True)
     env = {"HOME": home, "PATH": ":".join([top + "/bin"] + tools + ["/usr/bin", "/bin"]), "CASE": top}
     if log: env["MOCK_LOG"] = log
     steps, setups, known = [], set(), names(case)
@@ -207,8 +207,9 @@ def main():
     cases = [a for a in args if not a.startswith("--")] or sorted(os.listdir(os.path.join(HERE, "real" if real else "cases")))
     places.home()
     mock.prepare(os.path.join(WORK, "mock"), MOCK, GHC)
+    os.makedirs(places.ANSWERS, exist_ok=True)
     def compare(case):
-        answers = os.path.join(source(case), "answers.json")
+        answers = os.path.join(source(case), "answers.json") if places.ANSWERS == HERE else os.path.join(places.ANSWERS, os.path.basename(case) + ".json")
         if again or not os.path.exists(answers):
             json.dump(packed(plain(play(case, CABAL), case)), open(answers, "w"), indent=0, sort_keys=True)
             # What it left is kept, to look at.

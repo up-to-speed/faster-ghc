@@ -327,7 +327,9 @@ def stock(w, installed=True):
     w.steps.clear()
     if not installed: return
     os.makedirs(w.home + "/documents")
-    db = w.home + "/.ghc/aarch64-darwin-9.8.4/package.conf.d"
+    # GHC calls it after the machine: aarch64-apple-darwin, x86_64-unknown-linux.
+    machine = subprocess.run([GHC, "--print-target-platform"], check=True, capture_output=True, text=True).stdout.strip().split("-")
+    db = "%s/.ghc/%s-%s-9.8.4/package.conf.d" % (w.home, machine[0], machine[2])
     os.makedirs(db)
     for u in [unit("rich", "1.5", html=w.home + "/documents"), unit("rich", "0.9"), unit("lone", "0.1", license="GPL-2.0-only OR MIT", depends="base-4.19.2.0-inplace rich-1.5-inplace steps-1.1.2-inplace", html=w.home + "/documents"), unit("lone", "0.2"),
               unit("steps", "1.1.2", modules="Installed.Steps, Z, B from base-4.19.2.0-inplace:Data.Bool"), unit("many", "3.1"), unit("many", "2.1"), unit("many", "2.0"), unit("many", "1.0"), unit("many", "0.9"), unit("Upper", "7", maintainer="", license=""),

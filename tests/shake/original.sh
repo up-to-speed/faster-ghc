@@ -20,7 +20,7 @@ for p in $packages; do
 done
 # Hadrian takes shake from here, too. macOS would add files with its attributes.
 [ -f "$place/pkgs/shake-0.19.8.tar.gz" ] ||
-    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --format ustar -czf "$place/pkgs/shake-0.19.8.tar.gz" -C "$(dirname "$shake")" shake-0.19.8
+    COPYFILE_DISABLE=1 tar --no-xattrs $([ "$(uname)" = Darwin ] && echo --no-mac-metadata) --format ustar -czf "$place/pkgs/shake-0.19.8.tar.gz" -C "$(dirname "$shake")" shake-0.19.8
 
 cat > "$place/config" <<END
 repository local
@@ -36,7 +36,7 @@ shared: False
 executable-dynamic: False
 write-ghc-environment-files: never
 END
-[ -d "$place/shake" ] || cp -cR "$shake" "$place/shake"
+[ -d "$place/shake" ] || cp -R "$shake" "$place/shake"
 chmod -R u+w "$place/shake"
 cat > "$place/cabal.project" <<END
 packages: shake
@@ -45,12 +45,13 @@ allow-newer: all
 tests: True
 END
 
-export HOME="$place/home" CABAL_DIR="$place/home/.cabal" PATH="$(dirname "$GHC"):/usr/bin:/bin" LANG=en_US.UTF-8
+export HOME="$place/home" CABAL_DIR="$place/home/.cabal" PATH="$(dirname "$GHC"):/usr/bin:/bin"
+export LANG=$([ "$(uname)" = Darwin ] && echo en_US.UTF-8 || echo C.UTF-8)
 cd "$place"
 cabal() { "$CABAL" --config-file="$place/config" "$@"; }
 cabal update
 cabal build -j"${JOBS:-4}" all
-# Where the programs look for the page that --report fills in.
-data=$place/home/.cabal/share/aarch64-osx-ghc-9.8.4-inplace; mkdir -p "$data"; ln -sfn "$place/shake" "$data/shake-0.19.8"
+# Where the programs look for the page that --report fills in: a folder named after the machine and GHC
+data=$(grep -a -o "$place/home/.cabal/share/[^/]*/shake-0.19.8" "$(cabal list-bin shake)" | head -1); mkdir -p "$(dirname "$data")"; ln -sfn "$place/shake" "$data"
 for program in shake shake-test; do ln -sf "$(cabal list-bin $program)" "$place/bin/$program"; done
 "$place/bin/shake" --numeric-version

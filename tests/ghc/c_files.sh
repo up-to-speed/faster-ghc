@@ -2,6 +2,8 @@
 # c_files.sh OURS GHC: what GHC calls its temporary file with the C code of a module depends on the temporary files before it. The C compiler puts that name into its warnings
 # and, on Linux, into the object file. Compares both compilers' warnings and object files in 24 cases, and prints how many are the same.
 ours=$1; ghc=$2; here=$(mktemp -d) || exit 1; trap 'rm -rf "$here"' EXIT
+# GHC counts on where the folder that it wants is there already: left by another GHC that had its process number and was ended.
+mkdir "$here/tmp"; export TMPDIR="$here/tmp"
 one() {
     mkdir -p "$here/$1"; cd "$here/$1" || exit 1
     f=A.hs; cpp=

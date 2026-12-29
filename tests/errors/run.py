@@ -26,6 +26,7 @@ words now.
 
 TOOL=PROGRAM names a built `ghc`, FHC=PROGRAM a built `fhc`; else tests/build-tool.sh makes them. The real GHC 9.8.4 is GHC=PROGRAM, or the `ghc` on PATH.
 --accept in `builds` also needs cabal 3.14.1.0: CABAL=PROGRAM, or the `cabal` on PATH.
+The recorded answers are those of a Mac with Apple silicon. For another machine, ANSWERS=FOLDER keeps those of GHC and cabal there: they are asked when a test has none yet or has changed.
 """
 import concurrent.futures, difflib, hashlib, json, os, re, shlex, shutil, subprocess, sys
 
@@ -57,10 +58,13 @@ def environment(real):
     env = {k: os.environ[k] for k in ("PATH", "TMPDIR", "LANG", "LC_ALL") if k in os.environ}
     return dict(env, FHC_GHC=real, FHC_CACHE=os.environ.get("FHC_CACHE", TREE + "/out/fhc-cache"), HOME=OUT + "/home", TERM="dumb", LANG="en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8")
 
+# Where Rosetta translates them, GHC's programs say this now and then, in the middle of a line.
+ROSETTA = re.compile(r"\S{1,200}: Ticker: poll failed: Interrupted system call: Interrupted system call\s")
+
 def said(command, folder, env):
     try:
         r = subprocess.run(command, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=LIMIT)
-        return r.stdout.decode("utf-8", "replace") + "exit %d\n" % r.returncode
+        return ROSETTA.sub("", r.stdout.decode("utf-8", "replace")) + "exit %d\n" % r.returncode
     except subprocess.TimeoutExpired:
         return "no answer after %d seconds\n" % LIMIT
 
@@ -143,6 +147,12 @@ def helpers(path):
     d = os.path.dirname(path) + "/with"
     return [os.path.join(d, f) for f in sorted(os.listdir(d))] if os.path.isdir(d) else []
 
+OWN = os.environ.get("ANSWERS")
+
+def answer_file(name, path):
+    """Where the original's answer is."""
+    return "%s/%s.%s.txt" % (OWN, name, digest(path, *helpers(path))) if OWN else os.path.splitext(path)[0] + ".txt"
+
 def compare(answer, ours):
     if ours == answer: return "same", ""
     m = re.search(r"the real GHC does this: (.*)|^(GHC compiles .*)", ours, re.M)
@@ -164,14 +174,17 @@ def main():
     os.makedirs(env["HOME"], exist_ok=True)
     pool = concurrent.futures.ThreadPoolExecutor(int(options["--jobs"]))
     builds = [is_build(name) for name, _ in todo]
-    if "--accept" in options:
+    asked = [t for t in todo if "--accept" in options or OWN and not os.path.exists(answer_file(*t))]
+    if asked:
         cabal = os.environ.get("CABAL") or shutil.which("cabal") or any(builds) and sys.exit("this needs cabal 3.14.1.0: put it on PATH, or its file name in CABAL")
         def accept(t):
             text = ask((real, cabal), t[1], t[0], env, "ghc")
-            with open(os.path.splitext(t[1])[0] + ".txt", "w", encoding="utf-8") as f: f.write(text)
+            os.makedirs(os.path.dirname(answer_file(*t)), exist_ok=True)
+            with open(answer_file(*t), "w", encoding="utf-8") as f: f.write(text)
             return t[0]
-        for name in pool.map(accept, todo): print(name)
-        return
+        for name in pool.map(accept, asked):
+            if "--accept" in options: print(name)
+        if "--accept" in options: return
     def built(variable, entry, name):
         """The program that `variable` names, or a new one"""
         tool = os.environ.get(variable)
@@ -187,7 +200,7 @@ def main():
     expected = known()
     def one(t):
         name, path = t
-        answer = os.path.splitext(path)[0] + ".txt"
+        answer = answer_file(name, path)
         if not os.path.exists(answer): return name, "", ["differs", "no answer of GHC (run.py --accept %s)\n" % name]
         key = digest(path, answer, *helpers(path)) + build[is_build(name)]
         if "--again" not in options and before.get(name, [""])[0] == key: return name, key, before[name][1:]

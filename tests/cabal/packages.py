@@ -96,7 +96,7 @@ def main():
         os.makedirs(case + "/project/user")
         for f, text in user_project(chosen).items(): open(case + "/project/" + f, "w").write(text)
     else:
-        for n in chosen: subprocess.run(["cp", "-cR", "%s/%s/%s" % (HACKAGE, n, n), case + "/project/" + n], check=True)
+        for n in chosen: subprocess.run([*places.COPY, "-R", "%s/%s/%s" % (HACKAGE, n, n), case + "/project/" + n], check=True)
         open(case + "/project/cabal.project", "w").write(project(chosen, tested))
     open(case + "/mock", "w").write("more\n")
     open(case + "/session", "w").write(("cabal build all --keep-going%s\n" % options) * 2)

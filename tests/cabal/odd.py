@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mock, places, session
-from places import CABAL, GHC, HERE, MOCK, OURS
+from places import ANSWERS, CABAL, GHC, HERE, MOCK, OURS
 WORK = places.WORK + "/odd"
 STAND_INS = places.WORK + "/work/mock"
 # How many places there are for each program.
@@ -233,6 +233,13 @@ def main():
         else:
             tasks = json.load(open(recorded))
             want = [t["answer"] for t in tasks]
+            if ANSWERS != HERE:
+                kept = "%s/odd-%s.json" % (ANSWERS, kind)
+                if not os.path.exists(kept):
+                    os.makedirs(ANSWERS, exist_ok=True)
+                    want = [short(a) for a in answers([(kind, text_of(kind, t["changes"], t["format"]), t.get("options", ())) for t in tasks], CABAL)]
+                    with open(kept, "w") as f: json.dump(want, f)
+                with open(kept) as f: want = json.load(f)
         got = answers([(kind, text_of(kind, t["changes"], t["format"]), t.get("options", ())) for t in tasks], OURS)
         if not chance: got = [short(a) for a in got]
         fine = compare(tasks, want, got, shown) and fine

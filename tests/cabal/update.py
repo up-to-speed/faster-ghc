@@ -9,7 +9,7 @@ The programs are those in places.py: out/cabal unless the environment names anot
 import difflib, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from places import CABAL, GHC, HERE, OURS
+from places import ANSWERS, CABAL, GHC, OURS
 from repository import Key, Repository, Server, canonical, facts, packed_archive, packed_package
 
 DAY = 86400
@@ -551,7 +551,8 @@ def main(tried=TRIED, world=World, title="update"):
     args = sys.argv[1:]
     shown = int(args.pop(args.index("--shown") + 1)) if "--shown" in args else 10
     names = [a for a in args if not a.startswith("--")]
-    kept = "%s/%s.json" % (HERE, title)
+    os.makedirs(ANSWERS, exist_ok=True)
+    kept = "%s/%s.json" % (ANSWERS, title)
     answers = json.load(open(kept)) if os.path.exists(kept) else {}
     good = total = theirs = ours = 0
     for what in tried:

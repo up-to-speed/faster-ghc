@@ -9,14 +9,17 @@ repo=$(cd "$here/../.." && pwd -P)
 tmp=$(mktemp -d) && tmp=$(cd "$tmp" && pwd -P) || exit 1
 only=${1:-}
 others=$PATH
+mkdir -p "$tmp/home/.cache/cabal"
+if [ -d "$HOME/.cache/cabal/packages" ]; then cp $([ "$(uname)" = Darwin ] && echo -c) -R "$HOME/.cache/cabal/packages" "$tmp/home/.cache/cabal/packages"; fi
 export HOME=$tmp/home FHC_CACHE=$tmp/cache
 finish() { (cd "$tmp/project" && "$repo/out/fhc" clean); rm -rf "$tmp"; }
 trap finish EXIT
-mkdir "$HOME"
 cp -R "$here/project" "$here/plain" "$tmp"
 export PATH=$repo/bin/tools:$others
 failures=0
 
+# Where Rosetta translates them, GHC's programs say now and then, in the middle of a line, that their ticker's poll failed.
+without_ticker() { case "$1" in *"Ticker: poll failed"*) perl -0pe 's/\S+: Ticker: poll failed: Interrupted system call: Interrupted system call\s//g' <<<"$1" ;; *) echo "$1" ;; esac; }
 # judge NAME GOOD OUTPUT
 judge() {
     if [ "$2" = 1 ]; then echo "ok      $1"; else failures=$((failures + 1)); echo "FAILED  $1:"; sed 's/^/        /' <<<"$3" | tail -${LINES_SHOWN:-15}; fi
@@ -26,7 +29,7 @@ check() {
     local name=$1 want=$2 pattern=$3 out code good=1
     shift 3
     case "$name" in *"$only"*) ;; *) return ;; esac
-    out=$("$@" 2>&1); code=$?
+    out=$("$@" 2>&1); code=$?; out=$(without_ticker "$out")
     [ "$code" = "$want" ] || good=0
     if [ "${pattern#!}" != "$pattern" ]; then grep -Eq -- "${pattern#!}" <<<"$out" && good=0; else grep -Eq -- "$pattern" <<<"$out" || good=0; fi
     judge "$name" $good "exit status $code, wanted $want and /$pattern/ in:
@@ -38,7 +41,7 @@ same() {
     case "$*" in *"$only"*) ;; *) return ;; esac
     rm -rf "$tmp/one" "$tmp/two"
     cp -R "$tmp/plain" "$tmp/one"; cp -R "$tmp/plain" "$tmp/two"
-    original=$(cd "$tmp/one" && FHC=off "$@" 2>&1; echo "exit status $?")
+    original=$(cd "$tmp/one" && FHC=off "$@" 2>&1; echo "exit status $?"); original=$(without_ticker "$original")
     ours=$(cd "$tmp/two" && FHC_GHC_ONLY=1 "$@" 2>&1; echo "exit status $?")
     if [ "$ours" = "$original" ] && diff -r "$tmp/one" "$tmp/two" >"$tmp/differences"; then judge "$*" 1; else
         judge "$*" 0 "$(diff <(echo "$original") <(echo "$ours"); cat "$tmp/differences")"

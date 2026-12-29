@@ -5,6 +5,8 @@ ask the stand-ins. calls(LOG, ..) gives the notes in a form that can be compared
 """
 import fcntl, json, os, re, shutil, subprocess
 
+import places
+
 # What cabal asks. Programs that aren't part of GHC get made-up answers.
 QUESTIONS = {
     "ghc": ["--numeric-version", "--version", "--info", "--supported-languages", "--supported-extensions", "--print-global-package-db", "--print-libdir"],
@@ -47,7 +49,7 @@ def make(root, program, ghc):
     for folder, tools in (("bin", names), ("more", {t: [t] for t in MORE})):
         os.makedirs(os.path.join(root, folder))
         for all_names in tools.values():
-            for n in all_names: subprocess.run(["cp", "-c", program, os.path.join(root, folder, n)], check=True)
+            for n in all_names: places.clone(program, os.path.join(root, folder, n))
     for tool, questions in QUESTIONS.items():
         os.makedirs(os.path.join(root, "answers", tool))
         real = where.get(tool) or os.path.join(beside, tool)
