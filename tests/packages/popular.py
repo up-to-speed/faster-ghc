@@ -12,9 +12,9 @@ The list is that at https://hackage.haskell.org/packages/top, once and for all: 
 For a package of the Stackage snapshot (`snapshot.py help`) the version is the snapshot's, and so are those of all that it needs. For one that comes with GHC it is the version there. For all
 others it is the version that cabal's solver chooses for GHC 9.8.4 from what was on Hackage at the time of the snapshot, as `cabal build NAME` does. If it chooses the same one
 when all other packages have the snapshot's versions, those are used, because they are there already. If it finds none, it may choose from what is on Hackage now, or more precisely
-in the index that `fhc update` got last. If that doesn't help either, it may ignore all upper bounds (`allow-newer: all`). So it may in the next call of `fetch`, if the version that it chose
-turned out not to compile: often that is an old one without bounds. If the new one doesn't compile either, later calls have it take other versions of what it needs, or mtl 2.2.2, the last one
-whose modules also export `Control.Monad`, if that is what it misses.
+in the index that `fhc update` got last. If that doesn't help either, it may ignore all upper bounds (`allow-newer: all`). If the version that it chose turns out not to compile, which often
+is an old one without bounds, the next call of `fetch` takes the next of these ways that leads to other versions. One more is mtl 2.2.2, the last one whose modules also export `Control.Monad`,
+if that is what it misses.
 
 Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE."""
 import csv, functools, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
@@ -36,7 +36,7 @@ OLD_MTL = 'chosen alone without upper bounds, with mtl 2.2.2'
 WITHOUT_BOUNDS = 'allow-newer: all\n'
 # What GHC says about a module that takes one of these names from an mtl which doesn't export them any more
 MISSED = re.compile(r'not in scope: (type constructor or class )?‘?(ap|filterM|fix|foldM_?|forever|forM_?|guard|join|lift|liftA2|liftIO|liftM\d?|mapAndUnzipM|mapM_?|mfix|mplus|msum|mzero|replicateM_?|'
-                    r'unless|void|when|zipWithM_?|MonadFix|MonadIO|MonadPlus|MonadTrans)\b|Module ‘Control\.Monad\.[^’]*’ does not export', re.I)
+                    r'unless|void|when|zipWithM_?|MonadFix|MonadIO|MonadPlus|MonadTrans)\b|Module ‘Control\.Monad\.[^’]*’ does not export|Could not find module ‘Control\.Monad\.(Error|List)’', re.I)
 
 
 @functools.cache
@@ -92,15 +92,21 @@ def fetch(count):
     unknown = [p for p in known.values() if p['how'] in ('', NONE)]
     # A version that doesn't compile with either is of no use.
     made = results()
-    broken = [p for p in known.values() if p['how'] in (*WITH_BOUNDS, *LOOSE) and (r := made.get(p['name'], {})) and Line(p, r).became in (NOBODY, NO_VERSION) and snapshot.obstacle(r['why']) == snapshot.NOT_HASKELL]
-    for p in broken: p.setdefault('before', f'{p["version"]}, {p["how"]}')
+    broken = [p for p in known.values() if p['how'] in (*WITH_BOUNDS, *LOOSE, OLD_MTL) and (r := made.get(p['name'], {})) and Line(p, r).became in (NOBODY, NO_VERSION)]
+    for p in broken:
+        p.setdefault('before', f'{p["version"]}, {p["how"]}')
+        p['failed'] = [how for how in p.get('failed', []) if how != p['how']] + [p['how']]
+        p['missed'] = p.get('missed', False) or bool(MISSED.search(made[p['name']]['why']))
     print(f'{len(top)} packages, {len(new)} of them new; versions are to be found for {len(unknown)}, on Hackage as it was at {s.time} or {now}, and others for {len(broken)}', flush=True)
+    changed = []
     def choose(p):
-        found = chosen(s, p['name'], now, *((p['how'], made[p['name']]['why']) if p in broken else ()))
+        # Other versions of what it needs are of use only if it's their fault or that of its own Haskell code.
+        same = p not in broken or snapshot.obstacle(made[p['name']]['why']) in (snapshot.NOT_HASKELL, snapshot.NEEDS_OTHERS)
+        found = chosen(s, p['name'], now, p.get('failed', ()), p.get('missed', False), same)
         # Better one that doesn't compile than none
-        if found['version'] or p not in broken: p.update(found)
+        if found['version'] or p not in broken: p.update(found); changed.append(p)
     with ThreadPoolExecutor(4) as pool: list(pool.map(choose, unknown + broken))
-    new += [p for p in unknown + [p for p in broken if p['how'] in (*LOOSE, OLD_MTL)] if p not in new and p['version']]
+    new += [p for p in changed if p not in new and p['version']]
     wanted, texts = {}, {}
     for until, some in ((s.time, [p for p in new if p['how'] not in (STACKAGE, NEW, LOOSE[2])]), (now, [p for p in new if p['how'] in (NEW, LOOSE[2])])):
         found = snapshot.Descriptions({p['name']: p['version'] for p in some if p['version']}, until)
@@ -138,42 +144,33 @@ class Folder:
         return snapshot.read_json(self.path + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan'], ''
 
 
-def chosen(s, name, now, failed='', reason=''):
-    """The version that the solver chooses, and how. `failed` is how it was chosen the last time, if that version doesn't compile, for this reason."""
-    folder, found, why = Folder(name), {}, ''
-    def ask(way):
-        """Asks the solver in this way. All versions of its plan."""
+def chosen(s, name, now, failed=(), missed=False, same=True):
+    """The version that the solver chooses, and how. `failed` are the ways that led to versions which can't be built, `missed` says whether one of them lacked what mtl exported before 2.3, and
+    `same` whether the same version may do together with others of what it needs."""
+    folder, plans, why = Folder(name), {}, ''
+    ways = {PINNED: (s.time, s.pins(name)), FREE: (s.time, ''), NEW: (now, ''), OLD_MTL: (s.time, WITHOUT_BOUNDS + old_mtl()), LOOSE[0]: (s.time, s.pins(name) + WITHOUT_BOUNDS),
+            LOOSE[1]: (s.time, WITHOUT_BOUNDS), LOOSE[2]: (now, WITHOUT_BOUNDS)}
+    def ask(how):
+        """The plan that the solver makes in this way: the version of each package"""
         nonlocal why
-        how, time_, pins = way
-        plan, why = folder.plan(name, f'extra-packages: {name}\nindex-state: {time_}\noptimization: False\npackage *\n    optimization: False\n{pins}')
-        found.update({how: u['pkg-version'] for u in plan if u['pkg-name'] == name})
-        return {(u['pkg-name'], u['pkg-version']) for u in plan}
-
-    beside, alone, newest = ways = list(zip(LOOSE, (s.time, s.time, now), (s.pins(name) + WITHOUT_BOUNDS, WITHOUT_BOUNDS, WITHOUT_BOUNDS)))
-    if not failed:
-        ask((PINNED, s.time, s.pins(name)))
-        ask((FREE, s.time, ''))
-        if not found: ask((NEW, now, ''))
-    if failed in LOOSE:
-        # The next way that leads to other versions
-        at = LOOSE.index(failed)
-        tried = ask(ways[at])
-        for way in [(OLD_MTL, s.time, WITHOUT_BOUNDS + old_mtl())] * bool(MISSED.search(reason)) + ways[at + 1:]:
-            found.clear()
-            if ask(way) != tried and found: break
-        else: found.clear()
-    elif not found:
-        # Without upper bounds it would get the same mtl again.
-        if MISSED.search(reason): ask((OLD_MTL, s.time, WITHOUT_BOUNDS + old_mtl()))
-        if not found:
-            ask(beside)
-            ask(alone)
-        if not found: ask(newest)
+        if how not in plans:
+            time_, pins = ways[how]
+            plan, words = folder.plan(name, f'extra-packages: {name}\nindex-state: {time_}\noptimization: False\npackage *\n    optimization: False\n{pins}')
+            plans[how] = {u['pkg-name']: u['pkg-version'] for u in plan}
+            if name not in plans[how]: plans[how], why = {}, words
+        return plans[how]
+    tried = [ask(how) for how in failed if how in ways]
+    versions = {plan[name] for plan in tried if plan}
+    # Another version of the package itself comes first.
+    for fits in (lambda plan: plan[name] not in versions, lambda plan: same and plan not in tried):
+        for some in ((PINNED, FREE), (NEW,), (OLD_MTL,) * missed, LOOSE[:2], LOOSE[2:]):
+            found = [how for how in some if how not in failed and ask(how) and fits(ask(how))]
+            # What stands beside the snapshot is used if that doesn't make a difference: the snapshot's packages are there already.
+            if len({ask(how)[name] for how in found}) > 1: found.reverse()
+            if found: break
+        if found: break
     shutil.rmtree(folder.path, ignore_errors=True)
-    if not found: return {'how': NONE, 'version': '', 'why': snapshot.message(why)}
-    # What stands beside the snapshot is used if that doesn't make a difference: the snapshot's packages are there already.
-    how = list(found)[0 if len(set(found.values())) == 1 else -1]
-    return {'how': how, 'version': found[how]}
+    return {'how': found[0], 'version': plans[found[0]][name]} if found else {'how': NONE, 'version': '', 'why': snapshot.message(why)}
 
 
 def needs(s, name, text):

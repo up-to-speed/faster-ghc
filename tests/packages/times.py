@@ -32,11 +32,12 @@ def measure(p):
     edited = module_to_edit(p)
     if edited: r['edited'] = edited
     libraries = None if 'by cabal' in p.result else database(p)
+    needs = libraries is None or needs_programs(p)
     delete_all(p)
     r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *p.store, 'build', 'all', f'-j{JOBS}'], edited)
     delete_all(p)
-    r['cabal'] = by_cabal(p, edited, libraries)
-    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, ['--semaphore'])
+    r['cabal'] = by_cabal(p, edited, libraries, needs)
+    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'])
     if on_battery(): del p.result['times']
 
 
@@ -121,16 +122,27 @@ def field(description, name):
     return found[1].split() if found else []
 
 
-def by_cabal(p, edited, libraries, more=()):
-    """The times of cabal, with `more` options. What only it needs, such as programs that make source files, it builds before. `libraries` are those of the database, or None if it takes all
-    from its own store."""
+def needs_programs(p):
+    """Whether a program has to be built for the package before, such as happy, by the plan that fhc has made"""
+    plan = snapshot.read_json(p.folder + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan']
+    return any(c.get('exe-depends') for u in plan if u.get('style') == 'local' for c in (u, *u.get('components', {}).values()))
+
+
+def by_cabal(p, edited, libraries, needs, more=()):
+    """The times of cabal, with `more` options. If it `needs` something of its own, such as programs that make source files, it builds that before. `libraries` are those of the database, or None if
+    it takes all from its own store."""
     words = [snapshot.tool('cabal'), f'--store-dir={snapshot.CACHE}/original', 'build', 'all', f'-j{JOBS}', *more, f'--builddir={p.folder}/dist-cabal']
     if libraries is not None: words.append(f'--project-file={project(p, libraries)}')
-    got = p.command('cabal-needs', [*words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
-    if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
-    shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
+    if needs:
+        got = p.command('cabal-needs', [*words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
+        if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
+        shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
     done = rounds(p, 'cabal' + ''.join(more), words, edited)
     plan = snapshot.read_json(p.folder + '/dist-cabal/cache/plan.json', {'install-plan': []})['install-plan']
+    # It has just put something into its store that fhc's plan doesn't have. The next time that is there.
+    if not needs and any(u['type'] == 'configured' and u.get('style') == 'global' for u in plan):
+        shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
+        return by_cabal(p, edited, libraries, True, more)
     built = [u for u in plan if u['type'] == 'configured' and u.get('style') == 'local']
     done['components'] = sorted({c for u in built if u['pkg-name'] == p.name for c in ([u['component-name']] if 'component-name' in u else u.get('components', {}))})
     # These it has built itself in the time that was measured, so the comparison isn't fair.

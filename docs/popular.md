@@ -4,33 +4,33 @@
 those that GHC makes of it. The program writes the tables below. [popular.csv](popular.csv) has a line about each package.
 
 <!-- written by tests/packages/popular.py report --write -->
-**fhc builds 607 of the 2,000 most popular packages.** **21,756 of the 21,756 modules that were compared have the same files as from GHC, byte for byte**: 818 of them with `-O` or `-O2`, all others with `-O0`. Of the other 1,393, 16 are parts of GHC, 40 have no version for GHC 9.8.4, 45 can't be built with cabal and GHC on this Mac either, 2 are compiled by GHC as a whole and 1,290 have not been tried yet.
+**fhc builds 877 of the 2,000 most popular packages.** **24,453 of the 24,455 modules that were compared have the same files as from GHC, byte for byte**: 821 of them with `-O` or `-O2`, all others with `-O0`. Of the other 1,123, 16 are parts of GHC, 39 have no version for GHC 9.8.4, 9 can't be built with cabal and GHC on this Mac either and 1,059 have not been tried yet.
 
 ### Files
 
 | Packages | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| built with fhc | 88 | 368 | 368 | 588 | 588 |
-| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 5 | 16 | 17 | 19 | 19 |
-| compiled by GHC, because fhc leaves the whole package to it | 0 | 0 | 0 | 2 | 2 |
+| built with fhc | 88 | 415 | 517 | 857 | 857 |
+| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 5 | 16 | 17 | 20 | 20 |
 | part of GHC, compared with GHC itself | 1 | 6 | 10 | 16 | 18 |
-| no version for GHC 9.8.4 | 2 | 6 | 13 | 40 | 75 |
-| neither fhc nor cabal with GHC can build it on this Mac | 3 | 11 | 11 | 45 | 45 |
-| not tried yet | 1 | 93 | 581 | 1,290 | 2,253 |
+| no version for GHC 9.8.4 | 1 | 3 | 10 | 39 | 74 |
+| neither fhc nor cabal with GHC can build it on this Mac | 1 | 2 | 3 | 9 | 9 |
+| not tried yet | 4 | 58 | 443 | 1,059 | 2,022 |
+| of the first two, built without upper bounds | 0 | 0 | 0 | 5 | 5 |
 | of the first two, built without upper bounds and with mtl 2.2.2 | 1 | 1 | 1 | 1 | 1 |
 
 | Modules of those built with fhc | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| all, with tests and benchmarks | 8,059 | 17,428 | 17,442 | 21,833 | 21,833 |
-| compiled by GHC, because fhc leaves them to it | 5 | 54 | 54 | 70 | 70 |
+| all, with tests and benchmarks | 8,059 | 18,375 | 19,597 | 24,531 | 24,531 |
+| compiled by GHC, because fhc leaves them to it | 5 | 51 | 52 | 69 | 69 |
 | that `ghc -c` refuses by mistake, though `ghc --make` compiles them | 0 | 1 | 1 | 1 | 1 |
 | for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 2 | 2 | 5 | 5 |
-| compared with `ghc -c` | 8,054 | 17,370 | 17,384 | 21,756 | 21,756 |
-| both files the same, byte for byte | 8,054 | 17,370 | 17,384 | 21,756 | 21,756 |
-| compared with `-O` or `-O2` | 774 | 781 | 781 | 818 | 818 |
-| of those both files the same | 774 | 781 | 781 | 818 | 818 |
+| compared with `ghc -c` | 8,054 | 18,320 | 19,541 | 24,455 | 24,455 |
+| both files the same, byte for byte | 8,054 | 18,320 | 19,539 | 24,453 | 24,453 |
+| compared with `-O` or `-O2` | 774 | 783 | 784 | 821 | 821 |
+| of those both files the same | 774 | 783 | 784 | 821 | 821 |
 | the same but for numbers in names that nobody sees | 0 | 0 | 0 | 0 | 0 |
-| different | 0 | 0 | 0 | 0 | 0 |
+| different | 0 | 0 | 2 | 2 | 2 |
 
 
 ### The first 50
@@ -71,7 +71,7 @@ those that GHC makes of it. The program writes the tables below. [popular.csv](p
 | 32 | wai-extra-3.1.16 | 404 | 55 |  |  |  |  | 55 of 55 |
 | 33 | text-2.1.1 | 402 | 55 |  |  |  |  | 55 of 55 |
 | 34 | yesod-core-1.6.27.1 | 399 | 84 |  |  |  |  | 84 of 84 |
-| 35 | egison-4.1.3 | 398 |  |  |  |  |  | neither fhc nor cabal with GHC can build it on this Mac |
+| 35 | egison-5.1.0 | 398 |  |  |  |  |  | not tried yet |
 | 36 | dataframe-0.3.0.1 | 394 | 131 |  |  |  |  | 131 of 131 |
 | 37 | scientific-0.3.8.0 | 393 | 6 |  |  |  |  | 6 of 6 |
 | 38 | tagged-0.8.8 | 392 | 2 |  |  |  |  | 2 of 2 |
@@ -88,18 +88,22 @@ those that GHC makes of it. The program writes the tables below. [popular.csv](p
 | 49 | Agda-2.7.0.1 | 345 | 436 |  |  |  |  | 435 of 435 |
 | 50 | fast-logger-3.2.6 | 345 | 15 |  |  |  |  | 15 of 15 |
 
+### Modules that differ
+
+| Package | Module | Interface | Object file |
+|---|---|---|---|
+| atomic-primops-0.8.8 | Data.Atomics | same | different |
+| atomic-primops-0.8.8 | Data.Atomics.Counter | same | different |
+
 ### What nobody can build here
 
 | Reason | Packages | For example |
 |---|---|---|
-| its Haskell code doesn't compile | 36 | bert-1.2.2.5 |
-| cabal refuses its description, which names a module twice | 2 | hat-2.7.0.12 |
+| its Haskell code doesn't compile | 4 | clash-systemverilog-0.6.5 |
 | its C code doesn't compile on a Mac | 2 | free-game-1.2 |
-| a C library is missing | 1 | cedict-0.2.2 |
-| a package that it needs can't be built here | 1 | hOpenPGP-2.10.1 |
 | cabal can't unpack it | 1 | hackport-0.9.1.0 |
+| cabal refuses its description, which names a module twice | 1 | splot-0.3.14 |
 | it refuses this GHC with `#error` | 1 | vacuum-2.2.0.0 |
-| its `configure` step fails | 1 | madlang-4.0.2.16 |
 <!-- end -->
 
 ## How the packages are chosen
@@ -110,10 +114,11 @@ newest version of each package, so the version is
 - that of the Stackage snapshot lts-23.28, the last one for GHC 9.8.4, for a package that is in it, together with the snapshot's versions of all that it needs;
 - that which came with GHC for a package that is a part of GHC, such as `containers`;
 - that which cabal's solver chooses for all others, from what was on Hackage when the snapshot was made (August 17, 2025), as `cabal build NAME` does;
-- that which the solver chooses from what was on Hackage on December 29, 2026, if there is none from the day of the snapshot;
-- that which the solver chooses when it ignores all upper bounds (`allow-newer: all`), if there is none with them on either day, or if the one with them doesn't compile with cabal and GHC. The
-  latter is often a very old one, from before people wrote bounds. It gets the snapshot's versions of what it needs or, if it doesn't compile with these, those that the solver prefers;
-- that which the solver chooses when it also has to take mtl 2.2.2 and transformers 0.5.6, if that one doesn't compile because it takes `when`, `forM` or the like from a module such as
+- that which the solver chooses from what was on Hackage on December 29, 2026, if there is none from the day of the snapshot, or if that one doesn't compile with cabal and GHC. Then it is often a
+  very old one, from before people wrote bounds;
+- that which the solver chooses when it ignores all upper bounds (`allow-newer: all`), if neither of these compiles. It gets the snapshot's versions of what it needs or, if it doesn't compile with
+  these, those that the solver prefers;
+- that which the solver chooses when it also has to take mtl 2.2.2 and transformers 0.5.6, if one doesn't compile because it takes `when`, `forM` or the like from a module such as
   `Control.Monad.State`. mtl 2.3 doesn't export these any more. Of everything else that came with GHC, it has to take the same version.
 
 "No version for GHC 9.8.4" means that the solver finds none even then, or that the package doesn't compile without its bounds, with cabal and GHC either. Most of these packages are older than
@@ -121,7 +126,8 @@ GHC 9.8 and nobody has adapted them.
 
 ## How the times are measured
 
-- **Both build the same components** in a new folder, with tests and benchmarks where the package can be built with them.
+- **Both build the same components** in a new folder, with tests and benchmarks where the package can be built with them. `hspec-discover` and programs like it are on `PATH`, because
+  many packages call them without saying that they need them.
 - **Both build without optimization.** One package in six asks for `-O2` in its description all the same. fhc leaves that out ([using.md](using.md)), and cabal gets `-O0` as the last option, so
   that both do the same work. A module that asks for it in its source is optimized by both.
 - **All that a package needs is there before the clock starts.** cabal gets the packages that fhc has built, in a package database with nothing else, so both read the same files.

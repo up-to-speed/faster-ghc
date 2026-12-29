@@ -418,6 +418,8 @@ class Package:
         f = self.folder
         for d in ('tmp', 'log', 'home/.cache/cabal', 'home/.config', '/private/tmp/fhc-' + user(f) if MAC else 'sockets'): os.makedirs(os.path.join(f, d), exist_ok=True)
         os.symlink(HOME + '/.cache/cabal/packages', f + '/home/.cache/cabal/packages')
+        # The `Setup.hs` of madlang adds a line to it.
+        write(f + '/home/.bashrc', '')
         got = self.command('unpack', [FHC, 'get', self.id, '--index-state=' + self.snapshot.seen(self.name)])
         if got.code: self.result.update({'state': 'no plan', 'why': 'cabal cannot unpack it:\n' + message(got.text)})
         return not got.code
@@ -488,11 +490,13 @@ class Package:
             built = self.command('build', [FHC, *self.store, 'build', 'all', '-v2', f'-j{self.options.jobs}'], FHC_GHC_LOG=self.calls, FHC_GHC_WHY='1')
             if not built.code and not built.why: break
             planless = built.code and re.search(r'Could not resolve dependencies|\[Cabal-7107\]', built.text)
-            state, why = 'no plan' if planless else 'stopped' if built.why else 'failed', built.why or message(built.text)
-            # If cabal, to which fhc has left the package, takes too long, there is nothing to ask it.
-            slow = built.why and 'by cabal' in told(built.text)
-            original = None if planless or slow else self.lacking(built) or self.judge(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
-            if slow or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
+            # Without a network here, an archive that `fetch` hasn't got can't be had.
+            archive = re.search(r'https?://\S+/([^/\s]+)\.tar\.gz', built.text) if re.search(r'Failed to connect|Could not (?:connect|resolve host)', built.text) else None
+            stopped = built.why or archive and f'the archive of {archive[1]} is not there'
+            state, why = 'no plan' if planless else 'stopped' if stopped else 'failed', stopped or message(built.text)
+            # What stopped fhc says nothing about cabal, which would take longer still.
+            original = None if planless or stopped else self.lacking(built) or self.judge(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
+            if stopped or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
         notes = read_json(self.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules']
@@ -501,6 +505,9 @@ class Package:
         r['modules'] = len(notes) + len(self.called)
         r['by_ghc'] = {f'{n["unit"]} {n["name"]}{" (boot)" if n["boot"] else ""}': re.sub(r'^\S+: ', '', n['why']) or 'fhc sees an error where GHC sees none' for n in notes if n['refused']}
         if self.called: r['by_ghc'].update({f'{self.id} {name}': why for name, why in calls.BY_GHC.findall(built.text)})
+        # What fhc's own compiler said as it stopped
+        log = self.folder + '/dist-newstyle/fhc/exact/log'
+        if any('crashes' in why for why in r['by_ghc'].values()) and os.path.exists(log): r['crash'] = read(log).decode(errors='replace')[-1500:]
         if r['state']: return False
         r['state'] = 'built'
         r['components'] = self.components()
@@ -659,6 +666,8 @@ def message(text):
     # First what calls itself an error, then what only sounds like one.
     at = next((i for words in (r'\b[eE]rror:(?! \[Cabal-7125\])|\bfatal\b|^could not execute: ', r'\berror\b|\bError\b|Could not|cannot|can\'t|Missing|not found') for i, l in enumerate(starts) if re.search(words, l)),
         max(len(lines) - 8, 0))
+    # The linker says what is wrong before the C compiler says that it has failed.
+    if at < len(lines) and 'linker command failed' in lines[at]: at = next((i for i in range(max(at - 12, 0), at) if re.match(r'ld: |Undefined symbols|duplicate symbol', lines[i])), at)
     return '\n'.join(l[:300] for l in lines[at:at + 14])
 
 
@@ -891,7 +900,7 @@ def in_package(why):
     return re.sub(r'(?:/[^\s/]+)*/work/[^\s/]+/(?:dist-newstyle/fhc/exact/)?[^\s/]+/', '', why)
 
 
-NOT_HASKELL = "its Haskell code doesn't compile"
+NOT_HASKELL, NEEDS_OTHERS = "its Haskell code doesn't compile", "a package that it needs can't be built here"
 
 
 def obstacle(why):
@@ -901,7 +910,7 @@ def obstacle(why):
                            (r"The program '\S+' is required but it could not be found|couldn't find the executable|locate your CUDA", 'a program is missing, such as `mysql_config`'),
                            (r'could not execute: \S+', "its description doesn't name a program that it runs, such as `hspec-discover`"),
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),
-                           (r"it can't be built", "a package that it needs can't be built here"),
+                           (r"it can't be built", NEEDS_OTHERS),
                            (r'#error Unsupported GHC', 'it refuses this GHC with `#error`'), (r'Duplicate modules', 'cabal refuses its description, which names a module twice'),
                            (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', NOT_HASKELL), (r'linker command failed', "a program of it can't be linked"),
                            (r'during the configure step', 'its `configure` step fails')):
