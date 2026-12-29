@@ -33,7 +33,7 @@ as those of pkg-config and other programs that packages look for. GHC 9.8.4 and 
 
 The packages are other people's programs. On a Mac, all that happens with one of them happens in one sandbox, which `run` starts for it: without network except for servers on this
 Mac, with write access only to the package's folder and the cache, without a look at your home folder, and with signals only for processes in the same sandbox."""
-import calendar, ctypes, errno, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import calendar, ctypes, errno, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -377,7 +377,6 @@ class Package:
         self.about = snapshot.packages[name]
         self.id = f'{name}-{self.about["version"]}'
         self.folder = os.path.join(WORK, self.id)
-        self.linking = threading.Lock()
         self.first, self.loose = [], set()
         self.result = {'package': self.id, 'fhc': program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'state': ''}
 
@@ -505,42 +504,20 @@ class Package:
     def compare_modules(self):
         """Compiles every module that fhc compiled itself with `ghc -c`, with the interfaces that fhc wrote for the others: so one difference doesn't bring others."""
         exact = self.folder + '/dist-newstyle/fhc/exact'
-        order = read_json(exact + '/order.json', None)
-        if not order: self.result['compared'] = {'modules': 0, 'same': 0, 'others': {}, 'seconds': 0}; return
-        units, out, began = order['units'], self.folder + '/compared', time.time()
+        if not os.path.exists(exact + '/order.json'): self.result['compared'] = {'modules': 0, 'same': 0, 'others': {}, 'seconds': 0}; return
+        out, began = self.folder + '/compared', time.time()
         given = {k.split(' ', 1)[0] + ' ' + k.split(' ', 1)[1] for k in self.result['by_ghc']}
         each.GHC = tool('ghc')
         each.ENVIRONMENT = environment(self.folder, self.folder + '/home')
         plan = read_json(self.folder + '/dist-newstyle/fhc/plan.json', {'units': []})
         each.ENVIRONMENT['PATH'] = ':'.join([*dict.fromkeys(d for u in plan['units'] for d in u['tool_dirs']), each.ENVIRONMENT['PATH']])
-        modules = [each.Module(units[m['unit']], m, f'{exact}/{units[m["unit"]]["id"]}.words', out) for m in order['modules']
-                   if f'{units[m["unit"]]["id"]} {m["name"]}{" (boot)" if m["boot"] else ""}' not in given]
-        modules = [m for m in modules if os.path.exists(m.iface)]
+        modules = [m for m in each.modules_of(self.folder, out) if f'{m.unit["id"]} {m.name}{" (boot)" if m.boot else ""}' not in given]
         same, others = 0, {}
         with ThreadPoolExecutor(self.options.jobs) as pool:
-            for m, (iface, object_, notes) in zip(modules, pool.map(self.compare_module, modules)):
+            for m, (iface, object_, notes) in zip(modules, each.second_look(modules, pool.map(each.Module.compare, modules))):
                 if (iface, object_, m.dumps) == ('same', 'same', 'same'): same += 1
                 else: others[os.path.relpath(m.out, out)] = {'interface': iface, 'object': object_, **({} if m.dumps == 'same' else {'dumps': m.dumps}), 'lines': [l[:300] for l in notes + m.in_dumps[:40]]}
         self.result['compared'] = {'modules': len(modules), 'same': same, 'others': others, 'seconds': round(time.time() - began, 2)}
-
-    def compare_module(self, m):
-        found = m.compare()
-        if found[0] != 'GHC fails' or not any(re.search(r'dynLoadObjs|dlopen|dependency unresolved|find the following symbol', l) for l in found[2]): return found
-        # Its splices run code of a library of the project. fhc has the modules' code for that, GHC needs the library.
-        with self.linking: self.link_libraries()
-        m.words = f'{self.folder}/compared/{os.path.basename(m.words)}'
-        iface, object_, lines = m.compare(1000)
-        # The interface names the files with that code. GHC used other ones now, and nothing else may differ.
-        if iface == 'different' and all(re.search(r'  interface hash: |  addDependentFile ".*/dist-newstyle/fhc/', l) for l in lines): iface = 'same'
-        return iface, object_, lines[:12]
-
-    def link_libraries(self):
-        """Has fhc link the package's libraries and describe them to GHC, and writes GHC's options so that it finds them."""
-        exact, database = self.folder + '/dist-newstyle/fhc/exact', self.folder + '/dist-newstyle/fhc/libraries/package.db'
-        if os.path.exists(database + '/key'): return
-        self.command('link', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}', '--write-ghc-environment-files=always'])
-        for f in os.listdir(exact):
-            if f.endswith('.words'): write(f'{self.folder}/compared/{f}', read(f'{exact}/{f}').decode().replace(exact + '/local.db', database))
 
     def run_tests(self):
         """Runs each suite. One that fails or doesn't end in time runs again as GHC builds it: it is fhc's failure only if it passes then, or other tests fail."""

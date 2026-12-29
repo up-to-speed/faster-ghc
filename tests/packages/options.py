@@ -127,7 +127,8 @@ SAMPLES = {
 }
 # Samples where fhc does something else on purpose
 MEANT = {'--disable-library-vanilla': 'cabal then links programs with a static library that it has not made; fhc makes none in any case',
-         '--ghc-options=-nonsense': 'cabal notices while it configures that GHC has no such option, as its last line says; fhc notices when it compiles'}
+         '--ghc-options=-nonsense': 'cabal notices while it configures that GHC has no such option, as its last line says; fhc notices when it compiles',
+         '--gcc-options=-DSIZE=(': 'hsc2hs repeats the command that has failed, and fhc calls the C compiler with fewer options'}
 DIFFERS = {'code': 'another exit code', 'says': 'another message', 'files': 'other files'}
 ONLY_BUILT = ('--dry-run', '--only-download', '--only-configure', '--only-dependencies', '--dependencies-only', '--help', '-h', '--write-ghc-environment-files')
 
