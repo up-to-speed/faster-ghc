@@ -334,12 +334,12 @@ undo
 # GHC itself names whole paths, and the last component.
 if [ "$FHC_COMPILER" != ghc ]; then
 edit $internal "^foreign import" "import Data.Shape (); foreign import"
-check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1 .which is required by exe:shapely from app-1.0.\\. $" on_one_line
+check "modules that import each other in a circle are named" 1 " Module graph contains a cycle: +module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +imports module ‘Data.Shape.Internal’ .$internal. +which imports module ‘Data.Shape’ .shapes/src/Data/Shape.hs. +Error: .Cabal-7125. Failed to build shapes-0.2.1 .which is required by exe:shapely from app-1.0.\\. *$" on_one_line
 GHC_NO_UNICODE=1 check "and with ASCII quotes, if GHC would print those" 1 "module \`Data.Shape' .shapes/src/Data/Shape.hs. +imports module \`Data.Shape.Internal'" on_one_line
 undo
 edit app/app.cabal "base, app$" "base, app, directory, unix|  ghc-options: -Wunused-packages -Werror"
 tr '|' '\n' <app/app.cabal >"$tmp/app.cabal"; cp "$tmp/app.cabal" app/app.cabal; echo "-- a comment for this" >>shapes/extras/Data/Shape/Extras.hs
-check "a component with packages that it must not have is named, and the others are compiled" 1 "Compiling Data.Shape.Extras .*<no location info>: error: \[GHC-42258\] \[-Wunused-packages, Werror=unused-packages\] .* - directory-1[0-9.]+ .exposed by flag -package-id directory-.* - unix-2.* Failed to build exe:shapely from app-1.0\\. $|<no location info>: error: \[GHC-42258\].*Compiling Data.Shape.Extras .* Failed to build exe:shapely from app-1.0\\. $" on_one_line
+check "a component with packages that it must not have is named, and the others are compiled" 1 "Compiling Data.Shape.Extras .*<no location info>: error: \[GHC-42258\] \[-Wunused-packages, Werror=unused-packages\] .* - directory-1[0-9.]+ .exposed by flag -package-id directory-.* - unix-2.* Failed to build exe:shapely from app-1.0\\. *$|<no location info>: error: \[GHC-42258\].*Compiling Data.Shape.Extras .* Failed to build exe:shapely from app-1.0\\. *$" on_one_line
 undo
 fi
 # A module that nobody lists may import the one that cabal writes. Then the file of another one goes, and what imports it is as it was.
@@ -362,6 +362,36 @@ sed 's/in two/in one/' "$tmp/found/two/Words.hs" >"$tmp/found/one/Words.hs"
 check "and one in the first folder the place of both" 0 '^plain in one$' found
 rm "$tmp/found/one/Words.hs"
 check "until it is gone" 0 '^plain in two$' found
+printf '> module Main where\n> import Words\n> main :: IO ()\n> main = putStrLn ("literate, " ++ it)\n' >"$tmp/found/two/Main.lhs"; edit "$tmp/found/p.cabal" "Main.hs" "Main.lhs"
+check "a program's own file is the one that its description names, whatever comes first" 0 '^literate, plain in two$' found
+# With --keep-going fhc builds, and runs, what doesn't need what can't be built. All that failed stands together at the end.
+mkdir -p "$tmp/going/"{src,bad,app,late,good,sad}; cd "$tmp/going" || exit 1
+part() { printf '%s\n  hs-source-dirs: %s\n  build-depends: %s\n  default-language: Haskell2010\n' "$1" "$2" "$3"; }
+suite=$'\n  type: exitcode-stdio-1.0\n  main-is: Main.hs'
+{ printf 'cabal-version: 3.0\nname: p\nversion: 1.0\n'; part $'library\n  exposed-modules: Lib' src base; part $'library broken\n  exposed-modules: Bad' bad base; part $'executable app\n  main-is: Main.hs' app "base, p"
+    part "test-suite late$suite" late "base, p:broken"; part "test-suite good$suite" good "base, p"; part "test-suite sad$suite" sad "base, p"; } >p.cabal
+printf 'module Lib where\nlib :: Int\nlib = 1\n' >src/Lib.hs; printf 'module Bad where\nbad :: Int\nbad = "no"\n' >bad/Bad.hs; printf 'module Main where\nimport Bad\nmain :: IO ()\nmain = print bad\n' >late/Main.hs
+printf 'module Main where\nimport Lib\nmain :: IO ()\nmain = print lib\n' | tee app/Main.hs >good/Main.hs; printf 'module Main where\nimport Lib\nmain :: IO ()\nmain = print lib >> fail "sad"\n' >sad/Main.hs
+broken='Error: \[Cabal-7125\] Failed to build lib:broken from p-1\.0 \(which is required by test:late from p-1\.0\)\.'
+going() { "$fhc" "$@" >"$tmp/out" 2>&1; local code=$?; tr '\n' ' ' <"$tmp/out"; return $code; }
+check "what doesn't need the broken library is built" 1 "Bad.hs:3:7: error.*Linking .*$broken *\$" going build all --enable-tests --keep-going
+check "and can be run" 0 '^1$' sh -c 'dist-newstyle/build/*/*/p-1.0/x/app/build/app/app'
+check "its suites run, and what failed stands at the end" 1 "Test suite good: PASS.*$broken Tests failed for test:sad from p-1\.0\. *\$" going test all --keep-going
+check "without the option none runs" 1 "!Test suite" going test all
+printf 'packages: .\nkeep-going: True\n' >cabal.project
+check "unless the project file says so" 1 "Test suite good: PASS" going test all
+# A main file that isn't there, a C library that isn't there and a program that can't be linked. `ends` shows what comes after the last message about them.
+perl -0pi -e 's/(test-suite late.*?main-is: )Main(.*?), p:broken/$1Nope$2/s; s/hs-source-dirs: good/$&\n  extra-libraries: nothere/; s/hs-source-dirs: sad/$&\n  ld-options: -lnowhere/' p.cabal
+ends() { going "$@" | sed 's/.*Error: \[Cabal-7125\]//'; return "${PIPESTATUS[0]}"; }
+check "nor does one that can't even be configured, found or linked" 1 "^ Failed to build lib:broken from p-1\.0\. Failed to build test:good from p-1\.0\. The failure occurred during the configure step\. Failed to build test:late from p-1\.0\. Failed to build test:sad from p-1\.0\. *\$" ends build all --enable-tests
+check "and what is fine is built" 0 '^1$' sh -c 'rm -rf dist-newstyle; "$0" build all --enable-tests >/dev/null 2>&1; dist-newstyle/build/*/*/p-1.0/x/app/build/app/app' "$fhc"
+# If only what is to run can't be built, cabal says no more than what is wrong there.
+printf 'module Main where\nmain :: IO ()\nmain = 1\n' >app/Main.hs
+check "cabal says no more if only the program to run is broken" 1 "!Failed to build" going run app
+check "nor does it if it goes on elsewhere" 1 "!Failed to build" going run app --keep-going
+check "but it does if that is to be built" 1 "Error: \[Cabal-7125\] Failed to build exe:app from p-1\.0\. *\$" going build exe:app
+printf 'module Lib where\nlib :: Int\nlib = "no"\n' >src/Lib.hs
+check "or if a library is broken" 1 "Error: \[Cabal-7125\] Failed to build p-1\.0 \(which is required by exe:app from p-1\.0\)\. *\$" going run app
 # What the project's settings say about programs, tools and suites. alex is a script here that makes a module of the words it gets. A folder is meant from the package's folder on, and
 # what is said about a package by its name counts more than the command line.
 mkdir -p "$tmp/told/tools" "$tmp/told/p/"{app,inc}; cd "$tmp/told" || exit 1
@@ -438,7 +468,7 @@ undo
 # Somebody else could have made the folder in /tmp that is named after the user. This one is ours, but not closed to others.
 open=/tmp/fhc-${tmp##*/}
 in_open_folder() { mkdir -m 755 "$open"; USER=${tmp##*/} FHC_SHARE=off "$fhc" build all; rmdir "$open" && ls "$FHC_CACHE/servers"; }
-served && check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{20}" in_open_folder
+served && check "servers don't meet in a folder that is open to others" 0 "^t?[0-9a-f]{12}" in_open_folder
 stop -TERM "$FHC_CACHE/servers/"
 # Everything is up to date before each of these edits, so that nothing else can have the splice's module compiled again.
 "$fhc" test shapes-test >/dev/null 2>&1
@@ -864,6 +894,12 @@ check "a module gets the imports that stand in a header" 0 '^number 1$' "$fhc" r
 change src/Below.hs 's/Int/Integer/; s/= 1/= 20000000000000000000000/'
 [ -n "$FHC_COMPILER" ] || check "fhc compiles it itself" 0 '!GHC compiles|rror' "$fhc" build all -v2
 check "what changes in those modules reaches it" 0 '^number 20000000000000000000000$' "$fhc" run -v0 included
+# A macro can name a module.
+{ printf 'executable named\n  default-language: Haskell2010\n  default-extensions: CPP\n  cpp-options: -DSUITE=Deep.Below\n  build-depends: base\n  hs-source-dirs: named\n  main-is: Main.hs\n  other-modules: Deep.Below\n'; } >>included.cabal
+mkdir -p named/Deep; printf 'module Main where\nimport SUITE (below)\nmain :: IO ()\nmain = putStrLn below\n' >named/Main.hs
+printf 'module Deep.Below where\nbelow :: String\nbelow = "named by a macro"\n' >named/Deep/Below.hs
+[ -n "$FHC_COMPILER" ] || check "fhc finds a module that a macro names" 0 '!GHC compiles|rror' "$fhc" build named -v2
+check "a macro can name a module that is imported" 0 '^named by a macro$' "$fhc" run -v0 named
 "$fhc" clean; cd "$tmp/project" || exit 1
 
 if [ "$FHC_COMPILER" = ghc ]; then
