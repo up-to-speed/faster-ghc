@@ -491,7 +491,7 @@ class Package:
             state, why = 'no plan' if planless else 'stopped' if built.why else 'failed', built.why or message(built.text)
             # If cabal, to which fhc has left the package, takes too long, there is nothing to ask it.
             slow = built.why and 'by cabal' in told(built.text)
-            original = None if planless or slow else self.judge(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
+            original = None if planless or slow else self.lacking(built) or self.judge(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
             if slow or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
@@ -505,6 +505,15 @@ class Package:
         r['state'] = 'built'
         r['components'] = self.components()
         return True
+
+    def lacking(self, built):
+        """What stands in the way if a module needs a program that isn't there, such as `hspec-discover`, and the package's description doesn't say so. Then cabal needn't be asked: it would first
+        compile everything that comes before that module, which can be thousands of others."""
+        program = re.search(r'^could not execute: (\S+)', built.text, re.M)
+        if not program or shutil.which(program[1], path=environment(self.folder, '')['PATH']): return None
+        said = re.findall(r'(?mi)^([ \t]*)build-tool(?:s|-depends)[ \t]*:(.*\n(?:\1[ \t]+.*\n|[ \t]*\n)*)', read(f'{self.folder}/{self.id}/{self.name}.cabal').decode(errors='replace') + '\n')
+        if any(program[1] in names for _, names in said): return None
+        return {'code': 1, 'seconds': 0, 'why': message(built.text), 'by': f'without {program[1]}, cabal'}
 
     def judge(self, built):
         """What GHC says if fhc finds a mistake in a module, provided that it says the same. That takes seconds, because the other packages are there; cabal takes minutes from nothing."""
@@ -648,7 +657,7 @@ def message(text):
     lines = [l.rstrip() for l in text.splitlines() if not re.match(r'\[time\]|Running: |\[ *\d+ of \d+\]|Compiling |Linking |ld: warning|In order|Build profile| - |Configuring|Preprocessing|Building|Installing', l)]
     starts = [l[:200] for l in lines]
     # First what calls itself an error, then what only sounds like one.
-    at = next((i for words in (r'\b[eE]rror:(?! \[Cabal-7125\])|\bfatal\b', r'\berror\b|\bError\b|Could not|cannot|can\'t|Missing|not found') for i, l in enumerate(starts) if re.search(words, l)),
+    at = next((i for words in (r'\b[eE]rror:(?! \[Cabal-7125\])|\bfatal\b|^could not execute: ', r'\berror\b|\bError\b|Could not|cannot|can\'t|Missing|not found') for i, l in enumerate(starts) if re.search(words, l)),
         max(len(lines) - 8, 0))
     return '\n'.join(l[:300] for l in lines[at:at + 14])
 

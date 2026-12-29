@@ -17,7 +17,7 @@ turned out not to compile: often that is an old one without bounds. If the new o
 whose modules also export `Control.Monad`, if that is what it misses.
 
 Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE."""
-import csv, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
+import csv, functools, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,11 +34,21 @@ LOOSE = ('chosen beside the snapshot without upper bounds', 'chosen alone withou
 WITH_BOUNDS = (PINNED, FREE, NEW)
 OLD_MTL = 'chosen alone without upper bounds, with mtl 2.2.2'
 WITHOUT_BOUNDS = 'allow-newer: all\n'
-# `filepath` 1.5 left out `System.OsString`. Packages have a flag for that, which says nothing any more without upper bounds.
-WITH_OLD_MTL = 'constraints: mtl < 2.3, transformers < 0.6, filepath < 1.5\n'
 # What GHC says about a module that takes one of these names from an mtl which doesn't export them any more
 MISSED = re.compile(r'not in scope: (type constructor or class )?‘?(ap|filterM|fix|foldM_?|forever|forM_?|guard|join|lift|liftA2|liftIO|liftM\d?|mapAndUnzipM|mapM_?|mfix|mplus|msum|mzero|replicateM_?|'
                     r'unless|void|when|zipWithM_?|MonadFix|MonadIO|MonadPlus|MonadTrans)\b|Module ‘Control\.Monad\.[^’]*’ does not export', re.I)
+
+
+@functools.cache
+def with_ghc():
+    """The versions of the packages that came with GHC"""
+    return dict(p.rsplit('-', 1) for p in subprocess.run([snapshot.tool('ghc-pkg'), '--global', 'list', '--simple-output'], capture_output=True, text=True, check=True).stdout.split())
+
+
+def old_mtl():
+    """What a project file says for a package that needs an old mtl. Those that came with GHC need the new one, so the solver has some of them built again. Without upper bounds it would put together
+    versions that can't go together, such as Cabal 3.14 and Cabal-syntax 3.16. So it has to take those that came with GHC, also for a `Setup.hs` and for programs (`any.`)."""
+    return 'constraints: mtl < 2.3, transformers < 0.6, ' + ', '.join(f'any.{n} =={v}' for n, v in with_ghc().items() if n not in ('mtl', 'transformers')) + '\n'
 
 
 class Popular(snapshot.Snapshot):
@@ -53,7 +63,7 @@ class Popular(snapshot.Snapshot):
 
     def pins(self, name):
         how = self.packages[name].get('how')
-        return ('' if how in (FREE, NEW, *LOOSE[1:], OLD_MTL) else super().pins(name)) + (WITHOUT_BOUNDS if how in (*LOOSE, OLD_MTL) else '') + (WITH_OLD_MTL if how == OLD_MTL else '')
+        return ('' if how in (FREE, NEW, *LOOSE[1:], OLD_MTL) else super().pins(name)) + (WITHOUT_BOUNDS if how in (*LOOSE, OLD_MTL) else '') + (old_mtl() if how == OLD_MTL else '')
 
     def seen(self, name): return self.now if self.packages[name].get('how') in (NEW, LOOSE[2]) else self.time
     def widest_first(self, order): return order
@@ -68,14 +78,13 @@ def fetch(count):
         os.rename(TOP + '.part', TOP)
     s, top = snapshot.Snapshot(), snapshot.read_json(TOP, [])[:count]
     known = {p['name']: p for p in snapshot.read_json(LIST, {'packages': []})['packages']}
-    ghc = dict(p.rsplit('-', 1) for p in subprocess.run([snapshot.tool('ghc-pkg'), '--global', 'list', '--simple-output'], capture_output=True, text=True, check=True).stdout.split())
     new = []
     for rank, p in enumerate(top, 1):
         name = p['packageName']
         if name in known: known[name].update({'rank': rank, 'downloads': p['downloads']}); continue
         known[name] = {'name': name, 'rank': rank, 'downloads': p['downloads'], 'how': '', 'version': ''}
         if name in s.packages: known[name].update({'how': STACKAGE, **s.packages[name]})
-        elif name in ghc: known[name].update({'how': WITH_GHC, 'version': ghc[name]})
+        elif name in with_ghc(): known[name].update({'how': WITH_GHC, 'version': with_ghc()[name]})
         new.append(known[name])
     shutil.rmtree(CHOOSING, ignore_errors=True)
     now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(snapshot.Descriptions({}, s.time).newest))
@@ -149,7 +158,7 @@ def chosen(s, name, now, failed='', reason=''):
         # The next way that leads to other versions
         at = LOOSE.index(failed)
         tried = ask(ways[at])
-        for way in [(OLD_MTL, s.time, WITHOUT_BOUNDS + WITH_OLD_MTL)] * bool(MISSED.search(reason)) + ways[at + 1:]:
+        for way in [(OLD_MTL, s.time, WITHOUT_BOUNDS + old_mtl())] * bool(MISSED.search(reason)) + ways[at + 1:]:
             found.clear()
             if ask(way) != tried and found: break
         else: found.clear()

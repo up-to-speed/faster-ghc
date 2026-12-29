@@ -116,7 +116,7 @@ newest version of each package, so the version is
 - that which the solver chooses when it ignores all upper bounds (`allow-newer: all`), if there is none with them on either day, or if the one with them doesn't compile with cabal and GHC. The
   latter is often a very old one, from before people wrote bounds. It gets the snapshot's versions of what it needs or, if it doesn't compile with these, those that the solver prefers;
 - that which the solver chooses when it also has to take mtl 2.2.2 and transformers 0.5.6, if that one doesn't compile because it takes `when`, `forM` or the like from a module such as
-  `Control.Monad.State`. mtl 2.3 doesn't export these any more.
+  `Control.Monad.State`. mtl 2.3 doesn't export these any more. Of everything else that came with GHC, it has to take the same version.
 
 "No version for GHC 9.8.4" means that the solver finds none even then, or that the package doesn't compile without its bounds, with cabal and GHC either. Most of these packages are older than
 GHC 9.8 and nobody has adapted them.
