@@ -46,7 +46,8 @@ does after a recursive call returns is on `Simplifier.frames`. So deeply nested 
 
 ## What runs at `-O0`
 
-1. The simple optimiser, in the desugarer.
+1. The simple optimiser, in the desugarer. It breaks loops by the same scores as the simplifier, with one difference: in the evidence of the whole module (`ModGuts.evidence`) a use of the
+   module's own instance doesn't count as a constructor application. GHC zonks this evidence before the instances, so they have no `dfunInlinePragma` there yet.
 2. One pass of the simplifier in the phase `Final`. It ends with the first round that changes nothing, at the latest with the fourth. With `-fenable-rewrite-rules`
    in a module the phases 2, 1 and 0 come before it; the rules of programs are used then.
 3. Tidying.
