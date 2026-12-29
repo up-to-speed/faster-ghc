@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""packages.py: makes the mistakes of edits.py in packages of a Stackage snapshot, and compares all that fhc says about each with what `ghc -c` says.
+"""packages.py: makes the mistakes of edits.py in packages of a Stackage snapshot, and compares all that fhc says about each with what
+`ghc --make` says when all other modules are up to date.
 
 packages.py run [OPTION..] [NAME..]     takes those packages, or the next ones that haven't had their turn, and prints a line about each
     --count N           mistakes in each package (default: 10)
@@ -11,6 +12,8 @@ packages.py run [OPTION..] [NAME..]     takes those packages, or the next ones t
     --again [STATE..]   those that have a result, with one of these states if there are any. GHC isn't asked again about a mistake that it has seen
     -j N                processes at once (default: 2)
     --keep              leaves a package's folder in work/
+    --plain             no mistakes: the modules as they are, --count of them. The results are in plain/ beside those of the mistakes
+    --with WORDS        more options of GHC for every module, such as '-Weverything'
 packages.py show [WORD..]               each mistake where fhc doesn't have GHC's words, or those whose package, kind, module or state has one of these words
 packages.py report [--write]            the numbers; --write puts them into docs/errors.md
 
@@ -33,14 +36,16 @@ def program(name, path):
 snapshot = program('snapshot', os.environ.get('FHC_SNAPSHOT_PROGRAM') or ROOT + '/tests/packages/snapshot.py')
 edits = program('edits', HERE + '/edits.py')
 RESULTS = os.path.join(snapshot.PLACE, 'mistakes')
+# How project.py asks GHC. It asks again about mistakes that it asked about in another way.
+ASKED = 'ghc --make'
 STATES = ('same', 'left', 'different', 'accepted', 'refused', 'gave up')
 
 
 class Options(snapshot.Options):
-    count, seed, kinds, max, minutes, first, jobs, again, keep = 10, 1, '', 1000, 1.0, 0, 2, None, False
+    count, seed, kinds, max, minutes, first, jobs, again, keep, plain, extra = 10, 1, '', 1000, 1.0, 0, 2, None, False, False, ''
 
 
-def result_file(name, o): return os.path.join(RESULTS, f'{name}.{o.seed}.json')
+def result_file(name, o): return os.path.join(os.path.join(snapshot.PLACE, 'plain') if o.plain else RESULTS, f'{name}.{o.seed}.json')
 
 
 def chosen_kinds(name, o):
@@ -54,7 +59,8 @@ def work(words):
     """What `run` starts in the sandbox of a package: builds its library and programs, makes the mistakes and compares. The result has a list of cases, or says in `why` what went wrong."""
     o, (name,) = options(words)
     p, before = snapshot.Package(snapshot.Snapshot(), name, o), snapshot.read_json(result_file(name, o), {})
-    out, r = p.folder + '/mistakes', {'package': p.id, 'fhc': snapshot.program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'cases': [], 'why': ''}
+    if before.get('asked') != ASKED: before = {}
+    out, r = p.folder + '/mistakes', {'package': p.id, 'asked': ASKED, 'fhc': snapshot.program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'cases': [], 'why': ''}
     try:
         p.prepare()
         p.project(False, False)
@@ -69,7 +75,7 @@ def work(words):
                 snapshot.write(f'{out}/src/{c["case"]}/{c["file"]}', c['source'])
                 snapshot.write(f'{out}/{c["case"]}.ghc', c['ghc'])
             told = p.command('mistakes', [sys.executable, '-I', HERE + '/project.py', order, out, '-n', str(o.count), '--seed', str(o.seed), '--kinds', o.kinds or chosen_kinds(name, o),
-                                          '--max', str(o.max), '-j', str(o.jobs), '--fhc', snapshot.FHC, '--json', out + '/cases.json'], GHC=snapshot.tool('ghc'))
+                                          '--max', str(o.max), '-j', str(o.jobs), '--fhc', snapshot.FHC, '--json', out + '/cases.json', '--with', o.extra] + ['--plain', '--lines', '60'] * o.plain, GHC=snapshot.tool('ghc'))
             r['cases'] = snapshot.read_json(out + '/cases.json', [])
             if told.why or not r['cases']: r['why'] = 'no mistakes made: ' + (told.why or told.text.strip()[-300:])
     finally:
@@ -92,6 +98,8 @@ def options(words):
         elif w == '--minutes': o.minutes = float(words.pop(0))
         elif w == '-j': o.jobs = int(words.pop(0))
         elif w == '--keep': o.keep = True
+        elif w == '--plain': o.plain = True
+        elif w == '--with': o.extra = words.pop(0)
         elif w == '--again': o.again = []
         elif w.startswith('-'): sys.exit(f'packages.py has no option {w}.')
         elif o.again is not None and w in STATES: o.again.append(w)
@@ -101,7 +109,7 @@ def options(words):
 
 def run(words):
     o, names = options(words)
-    os.makedirs(RESULTS, exist_ok=True)
+    os.makedirs(os.path.dirname(result_file('', o)), exist_ok=True)
     s, start = snapshot.Snapshot(), time.time()
     unknown = [n for n in names if n not in s.packages]
     if unknown: sys.exit(f'{s.name} has no ' + ', '.join(unknown))
@@ -113,7 +121,7 @@ def run(words):
         if o.again is not None and (not before or before['began'] >= began or before['fhc'] == snapshot.program_hash() or o.again and not any(c['state'] in o.again for c in before['cases'])): continue
         turn = snapshot.Turn(s, name)
         if not turn.claim(): continue
-        r = {'cases': [], **turn.take(['--count', str(o.count), '--seed', str(o.seed), '--max', str(o.max), '-j', str(o.jobs), *(['--kinds', o.kinds] if o.kinds else [])], o.keep, os.path.abspath(__file__))}
+        r = {'cases': [], **turn.take(['--count', str(o.count), '--seed', str(o.seed), '--max', str(o.max), '-j', str(o.jobs), *(['--kinds', o.kinds] if o.kinds else []), *['--plain'] * o.plain, *(['--with', o.extra] if o.extra else [])], o.keep, os.path.abspath(__file__))}
         snapshot.write(result_file(name, o), json.dumps(r, indent=1))
         print(line(r), flush=True)
 

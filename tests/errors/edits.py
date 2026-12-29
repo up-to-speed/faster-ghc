@@ -8,7 +8,7 @@ its parser finds; for the others, take modules that GHC accepts alone (`--plain`
   -n N         how many modules (default 300)
   --seed N     for other mistakes (default 1)
   --kinds K,.. only these kinds of mistakes, see `KINDS` below; `text` are those that the parser sees, `names` those with names, `decls` those in declarations, types and patterns,
-               `common` the seven that are made most often
+               `actions` those in actions and expressions, `common` the seven that are made most often
   --max N      only modules of at most N lines (default 250)
   --plain      no mistakes: every module that imports only modules of GHC's own packages (needs `out/suite/packages.txt` of a run of run.py)"""
 import os, random, re, sys
@@ -251,6 +251,27 @@ def no_clause(m):
     j += 1
     while j < len(m.lines) and m.lines[j][:1] in (' ', '\t'): j += 1
     return m.with_lines(m.lines[:i] + m.lines[j:])
+def bound(m):
+    """`x = e` or `let x = e` where `x <- e` belongs, and the other way round"""
+    if m.rnd.random() < 0.5: return in_text(m, r"^([ \t]+)([a-z_][\w']*|\([^()\n]*\)) <- ", lambda x: x[1] + m.rnd.choice(['let ', '']) + x[2] + ' = ')
+    return in_text(m, r"^([ \t]+)let ([a-z_][\w']*) = ", lambda x: x[1] + m.rnd.choice(['let ', '']) + x[2] + ' <- ')
+def not_lifted(m):
+    """An action without `return`, `lift` or the like"""
+    return in_text(m, r"\b(return|pure|lift|liftIO|liftBase|void) *(\$ *)?(?=[\w(\[\"])", lambda x: '')
+def other_operator(m):
+    same = [['$', '.', '<$>'], ['<$>', '<*>', '$', '=<<'], ['>>=', '=<<', '>>'], ['++', '<>', ':', '+'], ['==', '=', '/='], ['&&', '||', '&'], ['->', '=', '=>'], ['<-', '=', '->'], ['+', '-', '*', '/', '++'], ['.', '$']]
+    t = m.pick(m.body, lambda t: t[0] == 'symbol' and any(t[1] == g[0] for g in same))
+    return t and m.put(t, m.rnd.choice([x for g in same if g[0] == t[1] for x in g[1:]]))
+def hole(m):
+    """Something that isn't written yet"""
+    t = m.pick(m.body, lambda t: t[0] in ('string', 'char', 'number') or t[0] == 'name' and t[1].split('.')[-1][0].islower())
+    return t and m.put(t, m.rnd.choice(['_', '_todo']))
+def no_signature(m): return in_text(m, r"^[ \t]*[a-z_][\w']* *::.*\n([ \t]+(->|=>|::).*\n)*", lambda x: '')
+def wrapped(m):
+    """A value with `Just`, `Right` or brackets too many or too few"""
+    if m.rnd.random() < 0.5: return in_text(m, r"\b(Just|Right|Left) (?=[a-z(])", lambda x: '')
+    t = m.pick(m.body, lambda t: t[0] == 'name' and t[1][0].islower() and t[1] not in KEYWORDS)
+    return t and m.put(t, m.rnd.choice(['(Just %s)', '[%s]', '(return %s)', '(show %s)']) % t[1])
 def one_of(*kinds):
     def make(m):
         for k in m.rnd.sample(kinds, len(kinds)):
@@ -268,8 +289,9 @@ DECLS = {'no-instance': no_instance, 'no-type': no_type, 'retyped': retyped, 'no
 COMMON = {'wrong-type': one_of(retyped, literal, swapped), 'missing-import': one_of(unimport, unlisted), 'missing-instance': one_of(no_instance, underived, no_context),
           'missing-case': one_of(no_alternative, no_clause), 'number-of-arguments': one_of(no_argument, more_arguments, pattern_arguments), 'wrong-name': one_of(misspell, other_name, method, field),
           'indentation': one_of(indent, outdent)}
-KINDS = {**TEXT, **NAMES, **DECLS, **COMMON, 'no-clause': no_clause, 'wrong-import': wrong_import}
-GROUPS = {'text': TEXT, 'names': NAMES, 'decls': DECLS, 'common': COMMON}
+ACTIONS = {'bound': bound, 'not-lifted': not_lifted, 'other-operator': other_operator, 'hole': hole, 'no-signature': no_signature, 'wrapped': wrapped}
+KINDS = {**TEXT, **NAMES, **DECLS, **ACTIONS, **COMMON, 'no-clause': no_clause, 'wrong-import': wrong_import}
+GROUPS = {'text': TEXT, 'names': NAMES, 'decls': DECLS, 'actions': ACTIONS, 'common': COMMON}
 def kinds_of(words): return [k for x in words.split(',') for k in GROUPS.get(x, [x])]
 
 def main():
