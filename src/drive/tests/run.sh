@@ -894,12 +894,14 @@ check "a module gets the imports that stand in a header" 0 '^number 1$' "$fhc" r
 change src/Below.hs 's/Int/Integer/; s/= 1/= 20000000000000000000000/'
 [ -n "$FHC_COMPILER" ] || check "fhc compiles it itself" 0 '!GHC compiles|rror' "$fhc" build all -v2
 check "what changes in those modules reaches it" 0 '^number 20000000000000000000000$' "$fhc" run -v0 included
-# A macro can name a module.
-{ printf 'executable named\n  default-language: Haskell2010\n  default-extensions: CPP\n  cpp-options: -DSUITE=Deep.Below\n  build-depends: base\n  hs-source-dirs: named\n  main-is: Main.hs\n  other-modules: Deep.Below\n'; } >>included.cabal
-mkdir -p named/Deep; printf 'module Main where\nimport SUITE (below)\nmain :: IO ()\nmain = putStrLn below\n' >named/Main.hs
+# A macro can name a module, or a part of its name. Options for the C compiler can be among those for GHC.
+{ printf 'executable named\n  default-language: Haskell2010\n  default-extensions: CPP\n  cpp-options: -DSUITE=Deep.Below -DPART=Inside\n  ghc-options: -optc=-DSIZE=8\n  c-sources: named/size.c\n  build-depends: base\n  hs-source-dirs: named\n  main-is: Main.hs\n  other-modules: Deep.Below, Deep.Inside\n'; } >>included.cabal
+mkdir -p named/Deep; printf 'module Main where\nimport SUITE (below)\nimport Deep.PART (inside)\nforeign import ccall "size" size :: Int -> Int\nmain :: IO ()\nmain = putStrLn (below ++ inside ++ show (size 1))\n' >named/Main.hs
+printf 'module Deep.Inside where\ninside :: String\ninside = ", in part, "\n' >named/Deep/Inside.hs
+printf '#ifndef SIZE\n#error nobody says what SIZE is\n#endif\nlong size(long n) { return n * SIZE; }\n' >named/size.c
 printf 'module Deep.Below where\nbelow :: String\nbelow = "named by a macro"\n' >named/Deep/Below.hs
 [ -n "$FHC_COMPILER" ] || check "fhc finds a module that a macro names" 0 '!GHC compiles|rror' "$fhc" build named -v2
-check "a macro can name a module that is imported" 0 '^named by a macro$' "$fhc" run -v0 named
+check "a macro can name a module that is imported, and GHC's options concern C files, too" 0 '^named by a macro, in part, 8$' "$fhc" run -v0 named
 "$fhc" clean; cd "$tmp/project" || exit 1
 
 if [ "$FHC_COMPILER" = ghc ]; then
