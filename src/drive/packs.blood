@@ -48,14 +48,14 @@ fn Tools.packs_of(t: Tools, confs: Vec<str>) -> str needs { Machine } fails { Br
     let list = t.cached("packs/${digest("${fhc.exact.core.PACK_VERSION}\n${std.text.join(confs, "\n")}")}.list")
     let dir = std.path.parent(list) catch { NotFound => "/" }
     let now = std.sys.Clock.wall().ns
-    if look(list) is .Some(seen) && (t.spare == "" || !list.starts_with("${t.spare}/") || has_packs(list)) {
+    if look(list) is .Some(seen) && has_packs(list) {
         // Its time tells when it was last used. Once a day is enough.
         if now - seen.modified.ns > 24 * 3600 * 1_000_000_000 { std.sys.Fs.write_atomic(list, std.sys.Fs.read(list)?) catch { _ => () } }
         return list
     }
     std.sys.Fs.make_dir_all(dir)?
     let files = [ t.cached("packs/${digest("${fhc.exact.core.PACK_VERSION}\n$conf")}.pack") for conf in confs ]
-    let made = std.tasks.par_map_dynamic([i for i in 0..confs.len()].view_of(), 1, { i => pack_of(files[i], confs[i]) })
+    let made = std.tasks.par_map_dynamic([i for i in 0..confs.len()].view_of(), 1, { i => pack_of(files[i], confs[i], now) })
     let lines = ""
     for i in 0..confs.len() {
         if made[i] == "" { fail Broken { text: "the interfaces of ${confs[i]} can't be read" } }
@@ -66,15 +66,19 @@ fn Tools.packs_of(t: Tools, confs: Vec<str>) -> str needs { Machine } fails { Br
     list
 }
 
-/// Whether all packs in a list are there. A build outside of a sandbox doesn't know of the lists in projects, and deletes packs that it takes for unused.
+/// Whether all packs in a list are there. Another fhc may not have known of the list when it cleaned up: one outside of a sandbox doesn't see the lists in projects.
 priv fn has_packs(list: str) -> bool needs { std.sys.Fs } {
     for line in (std.sys.Fs.read_text(list) ?? "").split("\n") { if line != "" && !exists(line[(std.text.find(line, " ") catch { NotFound => 0 }) + 1..]) { return false } }
     true
 }
 
 /// The line of a list for the package that a file of a package database describes, whose pack is at `to`. Empty if that fails.
-priv fn pack_of(to: str, conf: str) -> str needs { std.sys.Fs } {
-    if look(to) is .Some(seen) { return "${seen.len} $to" }
+priv fn pack_of(to: str, conf: str, now: i64) -> str needs { std.sys.Fs } {
+    if look(to) is .Some(seen) {
+        // So that no other fhc deletes it before the list is written.
+        if is_old(seen, now) { std.sys.Fs.set_times(to, .Omit, .At(std.time.Timestamp { ns: now })) catch { _ => () } }
+        return "${seen.len} $to"
+    }
     try {
         let bytes = read_package(conf)?.bytes()
         std.sys.Fs.write_atomic(to, bytes)?
@@ -133,7 +137,8 @@ priv fn offers_of(text: str) -> Vec<fhc.exact.core.PackOffer> {
     out
 }
 
-/// Deletes lists that nothing has used for a while, packs that are in none, and old hashes of libraries.
+/// Deletes lists that nothing has used for a while, old packs that are in none, and old hashes of libraries. A new pack in no list may be one for which another fhc is
+/// just about to write the list, or one of `fhc --as-ghc`, which has no lists.
 priv fn drop_packs(dir: str, now: i64) needs { std.sys.Fs } {
     let wanted: Set<str> = Set.new()
     let all = std.sys.Fs.list(dir) catch { _ => [] }
@@ -141,14 +146,19 @@ priv fn drop_packs(dir: str, now: i64) needs { std.sys.Fs } {
         if !e.name.ends_with(".list") && !e.name.ends_with(fhc.exact.core.KEPT_DIGEST) { continue }
         let file = "$dir/${e.name}"
         let .Some(seen) = look(file) else { continue }
-        if now - seen.modified.ns > PACK_DAYS * 24 * 3600 * 1_000_000_000 {
+        if is_old(seen, now) {
             std.sys.Fs.remove(file) catch { _ => () }
             continue
         }
         if e.name.ends_with(".list") { for line in std.text.lines(std.sys.Fs.read_text(file) catch { _ => "" }) { for w in line.split_whitespace() { wanted.insert(w.clone()) } } }
     }
-    for e in all { if e.name.ends_with(".pack") && !wanted.contains("$dir/${e.name}") { std.sys.Fs.remove("$dir/${e.name}") catch { _ => () } } }
+    for e in all {
+        let file = "$dir/${e.name}"
+        if e.name.ends_with(".pack") && !wanted.contains(file) && look(file) is .Some(seen) && is_old(seen, now) { std.sys.Fs.remove(file) catch { _ => () } }
+    }
 }
+
+priv fn is_old(s: std.sys.Stat, now: i64) -> bool { now - s.modified.ns > PACK_DAYS * 24 * 3600 * 1_000_000_000 }
 
 /// The memory page of a Mac. Each pack starts at one.
 const PAGE: u64 = 16384
@@ -200,6 +210,22 @@ test "a package's modules, with those of other units" {
     assert a.len() == 3 && a[2].name == "Data.C" && a[2].unit == "" && a[2].module_ == "Data.C"
     let b = offers_of("X, Y from b-1.2-abc:Z.Y,\nW")
     assert b.len() == 3 && b[1].name == "Y" && b[1].unit == "b-1.2-abc" && b[1].module_ == "Z.Y" && b[2].name == "W"
+}
+
+test "a pack that is in no list stays for a while" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fhc_packs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        for name in ["listed", "new"] { std.sys.Fs.write_atomic("$dir/$name.pack", "x")? }
+        std.sys.Fs.write_atomic("$dir/a.list", "1 $dir/listed.pack\n")?
+        let now = std.sys.Fs.stat("$dir/new.pack")?.modified.ns
+        drop_packs(dir, now + 1)
+        assert has_packs("$dir/a.list") && exists("$dir/new.pack")
+        drop_packs(dir, now + (PACK_DAYS + 1) * 24 * 3600 * 1_000_000_000)
+        assert std.sys.Fs.list(dir)?.is_empty()
+        std.sys.Fs.write_atomic("$dir/a.list", "1 $dir/listed.pack\n")?
+        assert !has_packs("$dir/a.list")
+    }
 }
 
 test "packs lie in memory one after the other" {
