@@ -53,8 +53,9 @@ known() { if mac && [ "$arch" = ArchAArch64 ]; then check "$@"; fi; }
 # Whether a thread can have a directory of its own: some containers forbid that.
 apart() { mac || perl -e 'exit(syscall($ARGV[0], 0x200) != 0)' $(if [ "$arch" = ArchX86_64 ]; then echo 272; else echo 97; fi); }
 
-"$fhc" build all >"$tmp/first" 2>&1; code=$?
+FHC_GHC_LOG=$tmp/calls "$fhc" build all >"$tmp/first" 2>&1; code=$?
 check "a first build works" 0 "Linking" bash -c "cat '$tmp/first'; exit $code"
+[ -e "$tmp/cache" ] && check "fhc compiles the program that runs splices itself, without GHC" 0 '"why":""' grep -h '"Splice\.hs"' "$tmp/calls"
 check "GHC compiles the module that asks for what only GHC has" 0 "^GHC compiles ropes/src/Ropes/Fast.hs: it asks for -fregs-graph\.$" cat "$tmp/first"
 check "and no others, although one has splices" 0 "^$asked$" grep -c "^GHC compiles" "$tmp/first"
 check "a module that asks for -O2 gets it" 0 "Quick_zdwmean" nm $out/ropes-0.3-inplace/Ropes/Quick.dyn_o
