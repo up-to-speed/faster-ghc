@@ -2,8 +2,8 @@
 """each.py PROJECT [-j N] [-k DIR] [MODULE..]: compiles every module of a project again with `ghc -c` and compares its interface file and its object with those that
 fhc's exact compiler left in dist-newstyle/fhc/exact.
 
-GHC gets the options that fhc gives it for a single module, and reads the interfaces and objects that fhc wrote for the other modules: so a difference in one module
-doesn't spread to those that import it. For a component with several modules GHC starts only once, and compiles each module in a copy of itself (`forks.hs`). If the project is built with options such as `-ddump-splices -ddump-to-file`, the files with dumps are compared, too. -k keeps
+GHC gets the options that fhc gives it for a single module, with its own C preprocessor and assembler, and reads the interfaces and objects that fhc wrote for the other modules: so a difference in
+one module doesn't spread to those that import it. For a component with several modules GHC starts only once, and compiles each module in a copy of itself (`forks.hs`). If the project is built with options such as `-ddump-splices -ddump-to-file`, the files with dumps are compared, too. -k keeps
 GHC's files in DIR. Prints one line for each module that differs, and a summary."""
 import difflib, functools, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -321,12 +321,28 @@ def third_look(modules, found):
     return found
 
 
+@functools.lru_cache(None)
+def with_its_own_tools(words, out):
+    """GHC's words for a component, in a file in the folder `out`. To save time, fhc has GHC call fhc itself for the C preprocessor and the assembler. Here GHC calls its own, so that a mistake in fhc's
+    shows, too."""
+    given, kept = read(words).decode().split('\n'), []
+    while given:
+        w = given.pop(0)
+        if w == '-pgma' or w == '-pgmP' and '\\ --cpp\\ ' in given[0]: given.pop(0)
+        elif not re.fullmatch(r'-opta(--assemble|-Qunused-arguments|--oldest-macos=\d+)', w): kept.append(w)
+    os.makedirs(out, exist_ok=True)
+    file = '%s/%s' % (out, os.path.basename(words))
+    with open(file, 'w') as f: f.write('\n'.join(kept))
+    return file
+
+
 def modules_of(project, out):
     """What fhc's exact compiler has compiled in the project; GHC's files are to go into the folder `out`."""
     exact = project + '/dist-newstyle/fhc/exact'
     order = json.load(open(exact + '/order.json'))
     units, objects = {u['id']: u for u in order['units']}, {}
-    modules = [Module(order['units'][m['unit']], m, '%s/%s.words' % (exact, order['units'][m['unit']]['id']), out) for m in order['modules']]
+    words = {i: with_its_own_tools('%s/%s.words' % (exact, order['units'][i]['id']), out) for i in {m['unit'] for m in order['modules']}}
+    modules = [Module(order['units'][m['unit']], m, words[m['unit']], out) for m in order['modules']]
     for m in modules:
         if not m.boot and m.object and os.path.exists(m.object): objects.setdefault(m.unit['id'], []).append(m.object)
     def below(unit, seen):

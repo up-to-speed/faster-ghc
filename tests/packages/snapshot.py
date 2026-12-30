@@ -10,6 +10,7 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --plan              has the real cabal plan each package, too, and compares the plans
     --times             has fhc and the real cabal build each package again and measures how long both take (times.py)
     --semaphore         with --times: also how long cabal takes with its option of this name, which lets GHC compile the modules of a component side by side
+    --keep-times        keeps the times of the result before, even if they were taken with another fhc, and notes with which. For comparing files again after a repair
     --with OPTION       gives GHC this option, too, for the modules of the package. The results go into a folder of their own beside results/ and don't count for the report.
                         With `--with -ddump-splices --with -ddump-to-file` and --compare the files with dumps are compared, too
     --minutes M         begins nothing new after M minutes (default: 1)
@@ -204,7 +205,7 @@ def count_dependents(about):
 def environment(folder, home, **more):
     """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
-    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
+    kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'HASKELL_GI_GIR_SEARCH_PATH', 'HASKELL_GI_TYPELIB_SEARCH_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
     return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
@@ -919,7 +920,7 @@ def obstacle(why):
 
 
 class Options:
-    compare = tests = plan = times = semaphore = keep = False
+    compare = tests = plan = times = semaphore = keep = keep_times = False
     minutes, first, jobs, again, most = 1.0, 0, 2, None, 0
     more = ()
 
@@ -929,7 +930,7 @@ def options(words):
     o, names, how, words = Options(), [], [], list(words)
     while words:
         w = words.pop(0)
-        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep'): setattr(o, w[2:], True); how.append(w); continue
+        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep', '--keep-times'): setattr(o, w[2:].replace('-', '_'), True); how.append(w); continue
         value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with', '--most') else ''
         if w in ('-j', '--limit', '--suite', '--memory', '--with', '--most'): how += [w, value]
         if w == '--minutes': o.minutes = float(value)
@@ -974,9 +975,11 @@ def run_packages(words, s, results_in, program=os.path.abspath(__file__)):
         # The best time so far: a Mac on battery gives such a long run only slow cores.
         if r['state'] == 'built': r['best'] = min([r['seconds'], *(before[k] for k in ('seconds', 'best') if before and before.get('state') == 'built' and k in before)])
         # What else is known about the package from a run with other options, as long as fhc is the same
-        if before and (before.get('fhc'), before.get('package')) == (r['fhc'], r['package']) and r['state'] == 'built':
-            for k in ('compared', 'suites', 'plan', 'times'):
+        if before and before.get('package') == r['package'] and before.get('state') == r['state'] == 'built':
+            same = before.get('fhc') == r['fhc']
+            for k in ('compared', 'suites', 'plan') if same else ():
                 if k in before and k not in r: r[k] = before[k]
+            if (same or o.keep_times) and lacks_times(r) and not lacks_times(before): r['times'] = {**({} if same else {'with': before.get('fhc')}), **before['times']}
         write(file, json.dumps(r, indent=1))
         print(line(r), flush=True)
 

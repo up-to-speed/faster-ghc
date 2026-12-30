@@ -26,7 +26,8 @@ Each package is a project of its own. In this order:
 1. fhc builds all its components from nothing, with test suites, benchmarks and `optimization: False`. What the package needs from the snapshot, fhc builds, too.
 2. GHC compiles modules that fhc has compiled, at most 40 of each package at first, chosen by chance. It does so as `ghc -O0 -c` does, and both files, `.hi` and `.o`, have to be the same
    in every byte. To save time GHC starts only once for a component and compiles every module in a copy of itself (`tests/packages/forks.hs`). Where modules import each other in a circle,
-   it gets the interfaces that `ghc --make` would have used.
+   it gets the interfaces that `ghc --make` would have used. For the numbers here, GHC called fhc's C preprocessor and assembler instead of clang, as it does in a build with fhc. Since then the
+   comparison has GHC call its own ([popular.md](popular.md)), so that mistakes in these two would show as well.
 3. The test suites run. One that fails, or that takes more than a minute, runs again as GHC builds it, and has to do the same there. If it only takes too long and all modules are the
    same, it doesn't run again.
 4. The real cabal plans the project, and has to choose the same versions and flags. `tests/packages/plans.py` asks that about all packages of the snapshot, without building them.
