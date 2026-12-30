@@ -108,7 +108,8 @@ file with its one symbol. The process loads it with the code it needs, runs it, 
 parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
 
 - **The process asks when a splice wants to know something.** `reify`, `lookupName` and the like become questions, and the compiler answers from its
-  `Store` (`src/exact/th/reify*.blood`).
+  `Store` (`src/exact/th/reify*.blood`). It goes through an answer in GHC's order, because the interface files that are read on the way take numbers. For a class GHC also reads the
+  instances of its type families, which it then leaves out.
 - **New names have GHC's numbers.** Each message has the next free number, because `newName` in the process and the compiler take numbers from one counter.
   Before GHC runs an expression, the simplifier, CorePrep and the passes on STG go over it and take numbers. We do the same (`Tc.compile_splice`); the code that we make from
   the result takes none, because GHC makes byte code from it.
