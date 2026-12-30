@@ -18,13 +18,15 @@ import System.Timeout (timeout)
 import GHC hiding (parseModule)
 import GHC.Data.FastString (mkFastString)
 import GHC.Data.StringBuffer (hGetStringBuffer)
+import GHC.Driver.Config.Diagnostic (initDiagOpts)
 import GHC.Driver.Config.Parser (initParserOpts)
 import GHC.Driver.Env (HscEnv (..), hscSetFlags)
+import GHC.Driver.Errors (printMessages)
 import GHC.Driver.Errors.Types (GhcMessage (..))
 import GHC.Driver.Monad (reflectGhc, reifyGhc)
 import GHC.Driver.Pipeline (preprocess)
 import GHC.Parser (parseModule)
-import GHC.Parser.Lexer (P (..), ParseResult (..), getPsErrorMessages, initParserState)
+import GHC.Parser.Lexer (P (..), ParseResult (..), getPsErrorMessages, getPsMessages, initParserState)
 import GHC.Types.Error
 import GHC.Types.SourceError (throwErrors)
 import GHC.Types.SrcLoc (mkRealSrcLoc)
@@ -74,7 +76,12 @@ one start out source flags = do
       (dflags, file) <- either (throwErrors . fmap GhcDriverMessage) pure ready
       text <- liftIO $ hGetStringBuffer file
       case unP parseModule (initParserState (initParserOpts dflags) text (mkRealSrcLoc (mkFastString file) 1 1)) of
-        PFailed s -> throwErrors (GhcPsMessage <$> getPsErrorMessages s)
+        PFailed s -> do
+          -- GHC prints the warnings so far when it can't go on, but not before other errors of the parser.
+          let (warnings, errors) = getPsMessages s
+              (harmless, fatal) = partitionMessages warnings
+          liftIO $ printMessages (hsc_logger env) NoDiagnosticOpts (initDiagOpts dflags) harmless
+          throwErrors (GhcPsMessage <$> errors `unionMessages` fatal)
         POk s tree
           | isEmptyMessages (getPsErrorMessages s) -> pure tree
           | otherwise -> throwErrors (GhcPsMessage <$> getPsErrorMessages s)

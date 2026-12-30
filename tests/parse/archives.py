@@ -4,7 +4,7 @@
 An ARCHIVE is what Hackage has of a package (`NAME-VERSION.tar.gz`); in a FOLDER all of them are taken. Neither the package nor anything it depends on is built, so
 this also tests with packages that no compiler can build any more. A file is read with the extensions that its .cabal file gives to any of the package's parts,
 and with macros for the versions of the packages it depends on. GHC runs its own C preprocessor. A file that both refuse counts as the same; `--words` compares
-what they say about it, too.
+what they say about it, too. Files that fhc has the C compiler preprocess (those with `__TIME__`, for example) and those with `-haddock` aren't compared.
 
 Needs `out/stages` (tools/oracle/stages/build.sh), `out/parse` (blood build fhc.exact.core.parsetool.main -o out/parse) and `out/hi/builtin.things` (tests/hi/setup.sh).
 
@@ -86,11 +86,12 @@ def flags_of(root):
     words = lambda *names: [w for n in names for w in re.split(r'[\s,]+', f.get(n, '')) if w]
     language = [w for w in words('default-language') if re.match(r'(Haskell|GHC)\d+$', w)]
     out = ['-X' + (language[0] if language else 'Haskell98')]
-    out += ['-X' + w for w in dict.fromkeys(words('default-extensions', 'extensions')) if re.match(r'[A-Z]\w+$', w)]
+    # Parts of a package may ask for different modes of Safe Haskell, and GHC takes only one.
+    out += ['-X' + w for w in dict.fromkeys(words('default-extensions', 'extensions')) if re.match(r'[A-Z]\w+$', w) and w not in ('Safe', 'Trustworthy', 'Unsafe')]
     out += [w for w in dict.fromkeys(words('ghc-options')) if re.match(r'-X[A-Z]\w+$|-cpp$|-fglasgow-exts$', w)]
     out += ['-optP' + w for w in dict.fromkeys(words('cpp-options')) if re.match(r'-[DU][A-Za-z_]\w*(=[\w.]*)?$', w)]
     out += ['-I' + os.path.normpath(root + '/' + d) for d in dict.fromkeys(words('include-dirs')) if not d.startswith(('/', '..', '$'))] + ['-I' + root] + ['-I' + d for d in HEADERS]
-    needs = {m[1] for m in re.finditer(r'(?:^|[,\s])([A-Za-z][\w-]*[A-Za-z][\w-]*|[A-Za-z])(?=[\s,<>=^&|:{]|$)', f.get('build-depends', ''))} | own
+    needs = {m[1] for m in re.finditer(r'(?:^|[,\s])([A-Za-z][\w-]*[A-Za-z][\w-]*|[A-Za-z])(?=[\s,<>=^&|:{]|$)', f.get('build-depends', '') + ' ' + f.get('setup-depends', ''))} | own
     with open(root + '/fhc-test-macros.h', 'w') as h:
         for n in sorted(needs):
             v, u = versions.get(n, '1.0.0'), n.replace('-', '_')
@@ -102,13 +103,17 @@ def flags_of(root):
 
 def words_of(fhc, name, path, flags, folder):
     """What is different in what the two say about a file that GHC's parser refuses."""
-    said = open(name + '.refused', encoding='utf-8', errors='replace').read()
     env = {**os.environ, 'FHC_GHC_ONLY': '1', 'FHC_CACHE': OUT + '/cache', 'HOME': OUT + '/home'}
-    try:
-        r = subprocess.run(BIG_STACK + [fhc, '--as-ghc', '-c', '-v0', '-outputdir', folder] + flags + [path], capture_output=True, text=True, errors='replace', env=env, timeout=60)
-        ours = r.stdout + r.stderr
-    except subprocess.TimeoutExpired: ours = 'more than a minute'
+
+    def ask(*program):
+        try: r = subprocess.run(BIG_STACK + list(program) + ['-c', '-v0', '-outputdir', folder] + flags + [path], capture_output=True, text=True, errors='replace', env=env, timeout=60)
+        except subprocess.TimeoutExpired: return 'more than a minute'
+        return r.stdout + r.stderr
+    said, ours = open(name + '.refused', encoding='utf-8', errors='replace').read(), ask(fhc, '--as-ghc')
+    if re.search("failed in phase `(C|Literate) pre-processor'", ours): return ''  # GHC lets these programs speak for themselves
     clean = lambda t: re.sub(r'\n{2,}', '\n', '\n' + t).strip()
+    # `stages` leaves out some of what the whole of GHC says.
+    if clean(ours) != clean(said): said = ask(GHC)
     return '' if clean(ours) == clean(said) else '  GHC says\n' + '\n'.join('    ' + x for x in clean(said).split('\n')[:8]) + '\n  fhc says\n' + '\n'.join('    ' + x for x in clean(ours).split('\n')[:8]) + '\n'
 
 
@@ -160,12 +165,14 @@ def batch(number, archives):
             if d: result[x[1]] = d
     with lock:
         total['files'] += len(lines); total['packages'] += len(archives); total['refused'] += len(refused); total['different'] += len(result); total['no answer'] += len(lost)
+        total['unsure'] += sum(int(n) for n in re.findall(r'(\d+) not compared$', said, re.M))
         with open(OUT + '/results.txt', 'a') as f:
             for x, n in zip(lines, names):
                 if x[1] in result: f.write('== %s %s\n%s' % (n, x[1][len(folder) + 1:], result[x[1]].replace(folder + '/', '')))
             for n, why in bad.items(): f.write('== %s\n%s' % (n, why))
         with open(OUT + '/done.txt', 'a') as f: f.write(''.join(a + '\n' for a in archives))
-        print('%d packages, %d files, %d refused by GHC, %d different, %d without an answer, %d s' % (total['packages'], total['files'], total['refused'], total['different'], total['no answer'], time.time() - start), flush=True)
+        print('%d packages, %d files, %d refused by GHC, %d different, %d not compared, %d without an answer, %d s'
+              % (total['packages'], total['files'], total['refused'], total['different'], total['unsure'], total['no answer'], time.time() - start), flush=True)
     shutil.rmtree(folder, ignore_errors=True)
 
 
