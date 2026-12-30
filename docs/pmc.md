@@ -27,8 +27,12 @@ Warnings go to `tc.warnings` with what their texts need: the patterns, and the v
 - **A clause is desugared twice.** The checker desugars guards and view patterns itself, to know what they say, and that takes numbers as well.
 - **Long-distance information is worked out late.** `tc.ds.ldi` names what is known at a place; GHC does the work when a match further in needs it, which may be never.
 - **Copies of existential variables get their numbers late,** too: when GHC looks at them (`clone_late`, `look_at_type`). A `forall` in a field's type makes it look at all of them, because a
-  substitution that meets one asks which variables are in scope (`ScopedVar`).
+  substitution that meets one asks which variables are in scope (`ScopedVar`). So does one in the meaning of a type synonym, such as `type Lens s a = forall f. ..`, when GHC
+  expands the synonym (`look_at_synonyms`).
 - **A new variable's type is looked at when somebody first asks about the variable** (`lookupVarInfo`): `isCoVarType` then expands a type synonym.
+- **Whether a strict field can have a value is worked out once for each type** (`pm_instantiate`); after that, the answer comes with the numbers that GHC takes for the test. A module with 250 lenses
+  for a record of 250 strict fields asks 62,500 times. Answers in which something known about types had a part aren't kept: for a constructor with a class constraint, GHC tests all other variables
+  again.
 - **Expressions that are equal share one variable** (`represent_core_expr`). GHC finds them in a map whose keys are lazy, and looking into a key can read superclasses, because
   dictionaries of one class at one type count as equal. A map with one key compares it with the expression, functions before arguments, and stops at the first difference. A map
   with more keys looks at the outermost part of all of them, the newest first. `core/core_map.blood` does the same looks, and `pmc/core_map.blood` skips them when hashes show the answer.
