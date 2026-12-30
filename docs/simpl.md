@@ -115,7 +115,8 @@ the simple optimiser and substitutions take none of their own. But they are ofte
 | Put off | Until |
 |---|---|
 | the variables of a pattern in an unfolding from an interface file | the occurrence analyser comes to the pattern, or something looks up a local variable in its arm ([hi.md](hi.md), `look_at_late_alt`) |
-| the variables for the parts of a result that a worker returns unboxed | the next pass goes through the program. If the function isn't divided in the end, they never get any (`number_results`) |
+| the variables for the parts of a result that a worker returns unboxed | the next pass goes through the program. If the function isn't divided in the end, they never get any (`size_late`) |
+| the variables for a constructor's fields where `case dataToTag# x of` becomes `case x of` | something looks at the pattern: a `case` around it that may be an identity, the arity of the function, another turn of the simplifier; at the latest the next pass or round, which goes through the program first. If the `case` merges into one that has the constructor already, they never get any (`waiting_pat_vars`) |
 | the variables that a pattern has for unpacked fields | the occurrence analyser comes to it (`look_at_late`) |
 | the variables of the arm that `refineDefaultAlt` makes of a default | the simplifier uses the arm. They come one by one, and each type is looked at before the next number is taken (`LatePat`) |
 | types and declarations in interface files ([hi.md](hi.md)) | something looks at them: `tryEtaReduce` at the type of a body only once an argument fits, `rebuildCall` at a function's result type only after the last argument it knows about |

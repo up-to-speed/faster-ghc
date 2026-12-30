@@ -4,7 +4,10 @@
 /// looks at before the occurrence analyser comes to the alternative (`initUs_` in `mkDataConCase`). Then all of them get their numbers, one after the
 /// other. Until then they have placeholders here (`fhc.exact.is_later`), and stay without a number if the alternative turns out to be dead code.
 ///
-/// Where the worker/wrapper pass divides a function that returns something it has just built, the variables for its parts wait for the next pass (`number_results`).
+/// Where the worker/wrapper pass divides a function that returns something it has just built, the variables for its parts wait for the next pass (`size_late`).
+///
+/// Where the simplifier replaces `dataToTag# x` in a `case` with `x`, it makes variables for the fields of the constructors (`mk_new_bndrs`). They get their numbers when
+/// something looks at the pattern, at the latest before the next round. If another `case` swallows the pattern first, they never do.
 ///
 /// Functions that the desugarer looks up by name (`dsLookupGlobalId`) wait, too: their interface files are opened at once, but their declarations are
 /// read when something looks at the variable, usually the occurrence analyser at the end of desugaring.
@@ -31,18 +34,18 @@ pub struct LateVars {
 @derive(Copy)
 enum LaterRhs { Todo { arity: u32 }, Unfold { v: Var }, Done { e: Expr } }
 
-/// The tag of the numbers of a group, its first placeholder, and how many it has. No tag: it has its numbers. The entries of `Store.vars` before
-/// `vars` have none of its placeholders.
+/// The tag of the numbers of a group, its first placeholder, how many it has, and how many of these have their numbers. The entries of `Store.vars` before
+/// `vars` have none of its placeholders. `pattern`: the simplifier has made them (`waiting_pat_vars`), and any look at the pattern counts.
 @derive(Copy)
-struct WaitingGroup { tag: u8, first: u64, len: u64, vars: u64 }
+struct WaitingGroup { tag: u8, first: u64, len: u64, given: u64, vars: u64, pattern: bool }
 
 pub fn LateVars.new() -> LateVars { LateVars { groups: [], group_of: [], copies: [], noted: 0, ids: Map.new(), strings: false, forced: Set.new(), expansions: Map.new() } }
 
 pub fn LateVars.is_waiting(l: LateVars) -> bool { l.groups.len() > 0 }
 
 /// What `late_unique` gives from now on gets its numbers together, with this tag.
-pub fn Store.begin_late_group(mut s: Store, tag: u8) {
-    s.late.groups.push(WaitingGroup { tag, first: s.late.group_of.len() + 1, len: 0, vars: s.vars.len() })
+pub fn Store.begin_late_group(mut s: Store, tag: u8, pattern: bool = false) {
+    s.late.groups.push(WaitingGroup { tag, first: s.late.group_of.len() + 1, len: 0, given: 0, vars: s.vars.len(), pattern })
 }
 
 /// A placeholder for the next number of the group.
@@ -87,23 +90,42 @@ pub fn Store.look_at_late_alt(mut s: Store, at: u32) {
     if !waits { s.hi_look_at_bare_alt(at) }
 }
 
-/// Gives numbers to a group, if it still waits for them.
-fn Store.look_at_group(mut s: Store, at: u32) {
+/// Somebody looks at these variables of a pattern, or only at the first of them: those that the simplifier has made get their numbers.
+pub fn Store.look_at_late_vars(mut s: Store, vars: Vars, only_first: bool) {
+    if s.late.groups.len() == 0 { return }
+    for i in 0..if only_first { std.num.min(vars.len, 1) } else { vars.len } {
+        let u = s.unique(s.var_at(vars, i))
+        if !fhc.exact.is_later(u) { continue }
+        let key = fhc.exact.unique_key(u)
+        if key >= IN_FILE { continue }
+        let at = s.late.group_of[key - 1]
+        let group = s.late.groups[at.to_u64()]
+        if !group.pattern { return }
+        s.give_numbers(at, if only_first { key - group.first + 1 } else { group.len })
+    }
+}
+
+/// Gives numbers to those of a group that still wait for them.
+priv fn Store.look_at_group(mut s: Store, at: u32) { s.give_numbers(at, s.late.groups[at.to_u64()].len) }
+
+/// Gives numbers to those among the first `n` of a group that still wait for them.
+priv fn Store.give_numbers(mut s: Store, at: u32, n: u64) {
     let g = at.to_u64()
     let group = s.late.groups[g]
-    if group.tag == 0 { return }
-    s.late.groups[g].tag = 0
-    let numbers = [s.uniques.next(group.tag) for _ in 0..group.len]
+    if n <= group.given { return }
+    s.late.groups[g].given = n
+    let numbers = [s.uniques.next(group.tag) for _ in group.given..n]
+    let first = group.first + group.given
     if s.late.copies.len() >= group.first - 1 + group.len {
         s.note_copies()
-        for k in 0..group.len { for v in s.late.copies[group.first + k - 1].clone() { s.give_number(v, numbers[k]) } }
+        for k in 0..numbers.len() { for v in s.late.copies[first + k - 1].clone() { s.give_number(v, numbers[k]) } }
         return
     }
     for i in group.vars..s.vars.len() {
         let u = s.vars[i].unique
         if !fhc.exact.is_later(u) { continue }
         let place = fhc.exact.unique_key(u)
-        if place >= group.first && place - group.first < group.len { s.give_number(Var { id: i.to_u32() }, numbers[place - group.first]) }
+        if place >= first && place - first < numbers.len() { s.give_number(Var { id: i.to_u32() }, numbers[place - first]) }
     }
 }
 
@@ -116,6 +138,72 @@ fn Store.give_number(mut s: Store, v: Var, unique: u64) {
 
 /// Forgets those that are left: nothing can get to them.
 pub fn Store.end_late(mut s: Store) { s.late = LateVars.new() }
+
+/// A step of going through a program: an expression, or an alternative by its place in `Store.alts` and the group that its variables wait in.
+@derive(Copy)
+priv enum SizeStep { Expr { e: Expr }, Alt { at: u32, group: Option<u32> } }
+
+/// The simplifier counts before each round how big the program is (`coreBindsSize`). This goes through it in the same order and gives numbers to the variables of the
+/// patterns it meets. `groups` has those that a `case` with a pattern may have without any variable, by the expression.
+pub fn Store.size_late(mut s: Store, binds: [Bind], groups: Map<u32, u32>) {
+    s.find_late()
+    for b in binds { for p in s.pairs_of(b) { s.size_late_expr(p.rhs, groups, false) } }
+}
+
+/// The same before a pass that doesn't count, and for the patterns in unfoldings, too. Then nothing waits any more.
+pub fn Store.size_all_late(mut s: Store, binds: [Bind]) {
+    s.size_late(binds, Map.new())
+    for b in binds { for p in s.pairs_of(b) {
+        s.size_late_unfolding(p.v)
+        s.size_late_expr(p.rhs, Map.new(), true)
+    } }
+    s.end_late()
+}
+
+/// The same for an expression alone.
+pub fn Store.size_all_late_in(mut s: Store, e: Expr) {
+    s.find_late()
+    s.size_late_expr(e, Map.new(), true)
+    s.end_late()
+}
+
+/// An unfolding that isn't just the right side.
+priv fn Store.size_late_unfolding(mut s: Store, v: Var) {
+    let at = s.id_unfolding_at(v)
+    if s.is_stable_at(at) { s.size_late_expr(s.unfolding_template(s.unfoldings[at.to_u64()]), Map.new(), true) }
+}
+
+priv fn Store.size_late_expr(mut s: Store, from: Expr, groups: Map<u32, u32>, unfoldings: bool) {
+    let todo: Vec<SizeStep> = [.Expr(from)]
+    while todo.try_pop() is .Some(step) { match step {
+        .Expr { e } => match s.expr(e) {
+            .App { fun, arg } => {
+                todo.push(.Expr(arg))
+                todo.push(.Expr(fun))
+            }
+            .Lam { body, .. } => todo.push(.Expr(body))
+            .Tick { e: inner, .. } | .Cast { e: inner, .. } => todo.push(.Expr(inner))
+            .Let { bind, body } => {
+                todo.push(.Expr(body))
+                let pairs = s.pairs_of(bind)
+                for i in 0..pairs.len() {
+                    todo.push(.Expr(pairs[pairs.len() - 1 - i].rhs))
+                    if unfoldings { s.size_late_unfolding(pairs[i].v) }
+                }
+            }
+            .Case { scrut, alts, .. } => {
+                let group = groups.get_cloned(e.id)
+                for i in 0..alts.len { todo.push(.Alt { at: alts.from + alts.len - 1 - i, group }) }
+                todo.push(.Expr(scrut))
+            }
+            _ => {}
+        }
+        .Alt { at, group } => {
+            if group is .Some(g) { s.look_at_group(g) } else { s.look_at_late_alt(at) }
+            todo.push(.Expr(s.alts[at.to_u64()].rhs))
+        }
+    } }
+}
 
 /// `etaExpand` of a right side, for whoever looks at it (`right_side`).
 pub fn Store.expand_later(mut s: Store, arity: u32, rhs: Expr) { if arity > 0 { let _ = s.late.expansions.insert(rhs.id, .Todo { arity }) } }
