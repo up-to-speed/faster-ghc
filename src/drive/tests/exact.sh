@@ -654,9 +654,11 @@ mkdir -p "$tmp/far"; "$fhc" clean; cd "$tmp/far" || exit 1
 echo 'packages: .' >cabal.project
 printf 'cabal-version: 3.0\nname: far\nversion: 1\nlibrary\n  default-language: Haskell2010\n  build-depends: base\n  exposed-modules: Far\n' >far.cabal
 printf '{-# LANGUAGE TemplateHaskell #-}\nmodule Far where\nfar :: Int\nfar = $([| 1 + 1 |])\n' >Far.hs
-# in_cache FOLDER WHERE: builds with a cache that has the same helpers, and shows what is then in the folder WHERE.
-in_cache() ( mkdir -p "$1" && ln -s "$FHC_CACHE"/* "$1" && rm -f "$1/servers"; open=/tmp/fhc-${tmp##*/}; mkdir -m 755 "$open"; export FHC_CACHE=$1 USER=${tmp##*/} TMPDIR=$tmp; "$fhc" build >"$tmp/out" 2>&1; grep "GHC compiles\|by GHC" "$tmp/out" || ls $2; "$fhc" clean; rmdir "$open" )
+# in_cache FOLDER WHERE [TEMPORARY]: builds with a cache that has the same helpers, and with that folder for temporary files, and shows what is then in the folder WHERE.
+in_cache() ( mkdir -p "$1" && ln -s "$FHC_CACHE"/* "$1" && rm -f "$1/servers"; open=/tmp/fhc-${tmp##*/}; mkdir -m 755 "$open"; export FHC_CACHE=$1 USER=${tmp##*/} TMPDIR=${3:-$tmp}; "$fhc" build >"$tmp/out" 2>&1; grep "GHC compiles\|by GHC" "$tmp/out" || ls $2; "$fhc" clean; rmdir "$open" )
 check "splices run where the path of the cache is long" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/far/$(printf 'a-long-name-%.0s' 1 2 3 4 5)" "$tmp/fhc-????????"
+deep=$tmp/farther/$(printf 'a-long-name-%.0s' 1 2 3 4 5)
+check "and where that for temporary files is long, too" 0 "^door-[0-9a-f]{12}$" in_cache "$deep" dist-newstyle/fhc "$deep"
 check "and where its name isn't ASCII" 0 "^t[0-9a-f]{12}$" in_cache "$tmp/Zwölf" "$tmp/Zwölf/servers"
 
 # The sandboxes of coding agents often allow no sockets, and files only in the project. The program for splices is reached through pipes in the project then, and what the cache lacks is kept there, too.
