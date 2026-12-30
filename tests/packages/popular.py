@@ -274,18 +274,35 @@ def opening(lines):
             f'with `-O` or `-O2`, all others with `-O0`.']
     others = [(count(PART), 'are parts of GHC'), (count(NO_VERSION), 'have no version for GHC 9.8.4'), (count(NOBODY), 'can\'t be built with cabal and GHC on this Mac either'),
               (count(ONLY_CABAL), 'are built by cabal with GHC only'), (count(LEFT), 'are left to the real cabal and GHC because of their signatures (Backpack)'), (count(WHOLE), 'are compiled by GHC as a whole'), (count(OPEN), 'have not been tried yet')]
-    said = [f'{n:,} {what}' for n, what in others if n]
-    if said: text.append(f'Of the other {len(lines) - len(built):,}, {", ".join(said[:-1]) + " and " if len(said) > 1 else ""}{said[-1]}.')
+    if said := listed(others): text.append(f'Of the other {len(lines) - len(built):,}, {said}.')
     return ' '.join(text)
 
 
+def listed(numbers):
+    """`12 are red, 3 are blue and 1 is green` from [(12, 'are red'), (3, 'are blue'), (1, 'are green')], without those that are 0"""
+    one = lambda what: re.sub(r'^are parts', 'is a part', re.sub(r'^have\b', 'has', re.sub(r'^are\b(?! parts)', 'is', what))).replace('of their', 'of its')
+    said = [f'{n:,} {what if n > 1 else one(what)}' for n, what in numbers if n]
+    return (', '.join(said[:-1]) + ' and ' if len(said) > 1 else '') + said[-1] if said else ''
+
+
+def farther(lines):
+    """The same about the packages behind those of `opening`, as far as they have been tried"""
+    tried = [l for l in lines if l.became != OPEN]
+    built, count = [l for l in tried if l.is_built], lambda became: sum(l.became == became for l in tried)
+    if not built: return []
+    said = listed([(count(NO_VERSION), 'have no version for GHC 9.8.4'), (count(NOBODY), 'can\'t be built with cabal and GHC on this Mac either'), (count(ONLY_CABAL), 'are built by cabal with GHC only'),
+                   (count(LEFT) + count(WHOLE), 'are left to GHC as a whole'), (count(PART), 'are parts of GHC')])
+    return ['', f'**Of the next {len(tried):,} packages that were tried, fhc builds {len(built):,}**, and {sum(l.compared["same"] for l in built):,} of their {sum(snapshot.comparable(l.compared) for l in built):,} modules have '
+                f'the same files as from GHC.' + (f' {said[0].upper()}{said[1:]}.' if said else '')]
+
+
 def tables(lines):
-    parts = [n for n in (100, 500, 1000, 2000) if n < len(lines)] + [len(lines)]
+    parts = [n for n in (100, 500, 1000, 2000, 5000, 10000) if n < len(lines)] + [len(lines)]
     firsts = [[l for l in lines if l.rank <= n] for n in parts]
     head = lambda title: ['| ' + title + ' | ' + ' | '.join(f'the first {n:,}' for n in parts) + ' |', '|---|' + '---|' * len(parts)]
     row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
     total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
-    out = [opening([l for l in lines if l.rank <= 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
+    out = [opening([l for l in lines if l.rank <= 2000]), *farther([l for l in lines if l.rank > 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
            *(row(f'of the first two, built {title}', total(lambda l, ways=ways: l.is_built and l.how in ways)) for ways, title in ((LOOSE, 'without upper bounds'), ([OLD_MTL], 'without upper bounds and with mtl 2.2.2')) if any(l.is_built and l.how in ways for l in lines)), '',
            *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
            row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),
