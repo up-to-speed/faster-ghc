@@ -49,6 +49,9 @@ done
 both distances distances1.o distances0.o -lSystem
 for f in threads threads_other; do /usr/bin/cc -target arm64-apple-macos14 -c -o $f.o "$here/$f.c"; done
 both threads threads.o threads_other.o -lSystem
+# Objective-C without classes has nothing that C hasn't.
+/usr/bin/cc -target arm64-apple-macos14 -x objective-c -O2 -fcommon -c -o objective.o "$here/main.c"
+both objective-c objective.o other2.o -lSystem
 for f in weak missing twice; do /usr/bin/cc -target arm64-apple-macos14 -fno-common -c -o $f.o "$here/$f.c"; done
 printf '#include <stdexcept>\nint main() { throw std::runtime_error("x"); }\n' > throws.cc
 /usr/bin/c++ -target arm64-apple-macos14 -c -o throws.o throws.cc
@@ -57,6 +60,9 @@ mkdir archive
 echo "not an object" > text.o
 head -c 2000 main0.o > short.o
 unfit "it has a weak symbol" weak.o -lSystem
+printf '#import <objc/NSObject.h>\n@interface A : NSObject\n@end\n@implementation A\n@end\n' > class.m
+/usr/bin/cc -target arm64-apple-macos14 -c -o class.o class.m
+unfit "it has a section __TEXT,__objc_classname" main0.o other0.o class.o -lobjc -lSystem
 unfit "it has information for debuggers" main0.o debug.o -lSystem
 unfit "no library has _nowhere" missing.o -lSystem
 # The C library has this one only for Intel's processors.

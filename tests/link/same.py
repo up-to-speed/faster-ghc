@@ -2,8 +2,9 @@
 
 Compared are the libraries and search paths, the symbols and exports, the contents of every section between one
 symbol and the next, and what each address in code and data stands for. Not compared are the tables for unwinding
-the stack of C code, which the linker in src/link leaves out, the list of functions to run first, which it writes in
-another form, and the first values of variables that each thread has for itself, which it keeps in one section. Names that GHC makes up from numbers may be missing in the second program."""
+the stack of C code and what says how Objective-C was compiled, which the linker in src/link leaves out, the list of
+functions to run first, which it writes in another form, and the first values of variables that each thread has for
+itself, which it keeps in one section. Names that GHC makes up from numbers may be missing in the second program."""
 import array, bisect, collections, re, struct, sys
 
 NUMBERED = re.compile(r'_L[a-z][0-9A-Za-z]*_(info|closure|srt|btm)( |$)')
@@ -293,7 +294,7 @@ def compare(a, b):
                 wrong.append(f'{n} is exported as something else')
     # Contents.
     known = {s[0]: s for s in b.sections}
-    skipped = ('__TEXT,__stub_helper', '__TEXT,__unwind_info', '__TEXT,__init_offsets', '__DATA_CONST,__mod_init_func', '__DATA,__thread_vars', '__DATA,__thread_data', '__DATA,__thread_bss')
+    skipped = ('__TEXT,__stub_helper', '__TEXT,__unwind_info', '__TEXT,__init_offsets', '__DATA_CONST,__mod_init_func', '__DATA_CONST,__objc_imageinfo', '__DATA,__thread_vars', '__DATA,__thread_data', '__DATA,__thread_bss')
     words = 0
     for name, address, size, at, flags, _, _, _ in a.sections:
         if flags & 0xff in (1, 2, 6, 7, 8) or name in skipped:
