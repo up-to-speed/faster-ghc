@@ -63,6 +63,9 @@ LOCALE = 'en_US.UTF-8' if MAC else 'C.UTF-8'
 # What the package's description says to switch on if the C library is as Homebrew has it: its GTK 2 knows no X11.
 FLAGS_ON_A_MAC = {'gtk': {'have-quartz-gtk': True}}
 
+# A test of theirs looks at what GHC's optimizer makes of the code, so they need optimized packages. For all others fhc is told to build plain ones only, which saves space.
+WITH_OPTIMIZED = {'fast-xml'}
+
 
 def flags_here():
     """The same for a project whose versions the solver chooses. A constraint for a package that it doesn't need does nothing."""
@@ -449,6 +452,7 @@ class Package:
               f'package *\n    optimization: False\n{more}{self.snapshot.pins(self.name)}')
 
     def command(self, name, words, seconds=None, **more):
+        if self.name in WITH_OPTIMIZED: more = {'FHC_PACKAGES': 'fast', **more}
         return run(words, self.folder, environment(self.folder, self.folder + '/home', **more), f'{self.folder}/log/{name}', seconds)
 
     def clean(self):

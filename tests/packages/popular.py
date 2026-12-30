@@ -302,12 +302,14 @@ def tables(lines):
     head = lambda title: ['| ' + title + ' | ' + ' | '.join(f'the first {n:,}' for n in parts) + ' |', '|---|' + '---|' * len(parts)]
     row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
     total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
+    waits = lambda l: l.result['modules'] - len(l.result['by_ghc']) if l.is_built and not l.compared['modules'] else 0
     out = [opening([l for l in lines if l.rank <= 2000]), *farther([l for l in lines if l.rank > 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
            *(row(f'of the first two, built {title}', total(lambda l, ways=ways: l.is_built and l.how in ways)) for ways, title in ((LOOSE, 'without upper bounds'), ([OLD_MTL], 'without upper bounds and with mtl 2.2.2')) if any(l.is_built and l.how in ways for l in lines)), '',
            *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
            row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),
            *(row(title, total(lambda l, f=f: sum(map(f, l.compared['others'].values())))) for f, title in ((snapshot.is_refused, 'that `ghc -c` refuses by mistake, though `ghc --make` compiles them'),
                (snapshot.is_random, 'for which GHC itself writes other files each time, because a splice asks for the time or for random numbers')) if any(f(v) for l in lines for v in l.compared['others'].values())),
+           *([row('to be compared again, because the comparison itself has changed since', total(waits))] if any(map(waits, lines)) else ()),
            row('compared with `ghc -c`', total(lambda l: snapshot.comparable(l.compared))), row('both files the same, byte for byte', total(lambda l: l.compared['same'])),
            *([row('of those, the interface also names files of fhc with code that a splice ran (see below)', total(lambda l: l.compared.get('names files', 0)))] if any(l.compared.get('names files') for l in lines) else ()),
            row('compared with `-O` or `-O2`', total(lambda l: l.compared.get('optimized', 0))), row('of those both files the same', total(lambda l: l.compared.get('optimized_same', 0))),
