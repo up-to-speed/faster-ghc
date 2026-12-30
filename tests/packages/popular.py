@@ -229,7 +229,11 @@ class Line:
         self.differ = [(m, v) for m, v in self.compared['others'].items() if not snapshot.is_left_out(v)]
         self.times = r['times'] if built and times.is_complete(r) else None
 
-    def seconds(self, who, what): return self.times[who][what]['seconds'] if self.times and what in self.times[who] else None
+    def seconds(self, who, what):
+        """Nothing about a change after which neither compiled a module: then the `Setup` of the package writes that one, and both look only at files that belong to the package."""
+        if not self.times or what not in self.times[who]: return None
+        if what == 'edit' and not any(self.times[x].get('edit', {}).get('modules') for x in ('fhc', 'cabal')): return None
+        return self.times[who][what]['seconds']
 
     def clock(self): return self.times['ghz'][1] if self.times and 'ghz' in self.times else None
 
