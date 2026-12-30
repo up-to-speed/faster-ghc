@@ -31,6 +31,9 @@ messages come from there. All 131 files of the corpus that can be converted on m
 `convert_all` does the work of several runs of hsc2hs inside another program and lets their compilers run at the same time. It
 gives back the files instead of writing them, and nothing for a file that needs more than the quick way. Our cabal and fhc use it.
 
+A package that names `hsc2hs` among its build tools gets the one from Hackage instead of GHC's. If that is version 0.68.10, too, fhc and
+our cabal use the port in its place, and fhc doesn't even build the original: socket's 14 files take 0.9 s instead of 8.0 s.
+
 ## Tests
 
 `tests/hsc2hs/run.sh` compares 143 commands with recorded results: directives, options, broken files, failing compilers,

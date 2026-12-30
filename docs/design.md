@@ -180,7 +180,7 @@ steps it needs, whatever package they belong to, and the one with the longest ch
 (`src/packages/board.blood`, `site.blood`).
 
 **A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. fhc compiles its modules, too: what cabal
-or the `Setup` calls as `ghc`, `ghc-pkg`, `hsc2hs`, `alex` or `happy` is fhc (the last two if fhc has the version that the package gets), and fhc's own linker makes the programs, the
+or the `Setup` calls as `ghc`, `ghc-pkg`, `hsc2hs`, `alex` or `happy` is fhc (the last three if fhc has the version that the package gets), and fhc's own linker makes the programs, the
 `Setup` itself too. After that the packages that need it are built here again. If a package can't be built at all, that also gives the user cabal's message.
 
 ## Where the code is
