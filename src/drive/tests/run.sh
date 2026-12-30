@@ -394,6 +394,15 @@ check "nor does it if it goes on elsewhere" 1 "!Failed to build" going run app -
 check "but it does if that is to be built" 1 "Error: \[Cabal-7125\] Failed to build exe:app from p-1\.0\. *\$" going build exe:app
 printf 'module Lib where\nlib :: Int\nlib = "no"\n' >src/Lib.hs
 check "or if a library is broken" 1 "Error: \[Cabal-7125\] Failed to build p-1\.0 \(which is required by exe:app from p-1\.0\)\. *\$" going run app
+# Compilers look for C libraries in the folders of LIBRARY_PATH after all others. A linker by itself doesn't, and fhc's own one shouldn't leave such a program to GHC.
+if mac; then
+mkdir -p "$tmp/far/lib"; cd "$tmp/far" || exit 1
+printf 'int far(void) { return 7; }\n' >far.c; cc -shared -o lib/libfar.dylib -install_name "$tmp/far/lib/libfar.dylib" far.c
+printf 'cabal-version: 2.4\nname: far\nversion: 1\nexecutable far\n  main-is: Far.hs\n  build-depends: base\n  extra-libraries: far\n  default-language: Haskell2010\n' >far.cabal
+printf 'foreign import ccall "far" far :: IO Int\nmain :: IO ()\nmain = far >>= print\n' >Far.hs; printf 'packages: .\n' >cabal.project
+check "fhc's own linker finds a C library through LIBRARY_PATH" 0 '!leaves' env "LIBRARY_PATH=$tmp/none:$tmp/far/lib" "$fhc" build -v
+check "and the program runs" 0 '^7$' sh -c 'dist-newstyle/build/*/*/far-1/x/far/build/far/far'
+fi
 # What the project's settings say about programs, tools and suites. alex is a script here that makes a module of the words it gets. A folder is meant from the package's folder on, and
 # what is said about a package by its name counts more than the command line.
 mkdir -p "$tmp/told/tools" "$tmp/told/p/"{app,inc}; cd "$tmp/told" || exit 1
