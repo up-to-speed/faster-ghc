@@ -11,7 +11,7 @@ A package with a `configure` script or a `Setup.hs` of its own is built by fhc's
 for static and shared code, with the options that the package asks for, and take what it needs from one store.
 
 Both may use `JOBS` processors. cabal compiles components side by side if they don't need each other, but the modules of a component one after another: by default it gives `ghc --make` no `-j`."""
-import fcntl, hashlib, itertools, json, os, re, shutil, subprocess, time
+import fcntl, hashlib, itertools, json, os, re, shutil, statistics, subprocess, threading, time
 
 import snapshot
 
@@ -24,46 +24,55 @@ PROJECT = 'cabal-times.project'
 
 
 def measure(p):
-    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower. If the processor runs at a lower clock than it
-    could, what starts this says so with `FHC_CLOCK`, as in `2.5 GHz`."""
+    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower."""
     if on_battery(): return
-    r = p.result['times'] = {'jobs': JOBS, 'load': round(os.getloadavg()[0], 1), 'from': round(time.time())}
-    if clock := os.environ.get('FHC_CLOCK'): r['clock'] = clock
+    r = p.result['times'] = {'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
     edited = module_to_edit(p)
     if edited: r['edited'] = edited
-    if not p.options.without_cabal:
-        libraries = None if 'by cabal' in p.result else database(p)
-        needs = libraries is None or needs_programs(p)
+    libraries = None if 'by cabal' in p.result else database(p)
+    needs = libraries is None or needs_programs(p)
+    clock = Clock(p)
     delete_all(p)
     r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *p.store, 'build', 'all', f'-j{JOBS}'], edited)
-    if not p.options.without_cabal:
-        delete_all(p)
-        r['cabal'] = by_cabal(p, edited, libraries, needs)
-        if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'])
-    r['to'] = round(time.time())
+    delete_all(p)
+    r['cabal'] = by_cabal(p, edited, libraries, needs)
+    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'])
+    if ghz := clock.end(): r['ghz'] = ghz
     if on_battery(): del p.result['times']
 
 
-def earlier(r):
-    """The times in a result, or those that it has kept from a run with another fhc (`timed`)."""
-    t = r.get('times', {})
-    return {**t, 'program': r['fhc']} if {'fhc', 'cabal'} <= t.keys() else r.get('timed', {})
+class Clock(threading.Thread):
+    """Notes the clock of the processor in GHz every two seconds (`clock.c`). A laptop slows down when many of its cores are busy, and more when it gets hot."""
+    def __init__(self, p):
+        super().__init__(daemon=True)
+        self.seen, self.over, self.program = [], threading.Event(), clock_program(p)
+        self.start()
+
+    def run(self):
+        while True:
+            said = subprocess.run([self.program], capture_output=True, text=True).stdout
+            if said: self.seen.append(float(said))
+            if self.over.wait(2): break
+
+    def end(self):
+        """The lowest and the median one"""
+        self.over.set()
+        self.join()
+        return [min(self.seen), round(statistics.median(self.seen), 2)] if self.seen else None
 
 
-def of_cabal(before):
-    """What cabal took in an earlier run with as many processors at the same clock. These times don't depend on fhc."""
-    t = earlier(before or {})
-    if t.get('jobs') != JOBS or t.get('clock') != os.environ.get('FHC_CLOCK') or 'failed' in t['cabal']: return {}
-    return {k: t[k] for k in ('cabal', WITH_SEMAPHORE) if k in t}
-
-
-def keep_earlier(r, before, known):
-    """Puts cabal's times, if they are `known`, beside fhc's new ones, or else keeps what was measured before for a run like that."""
-    t, old = r.get('times', {}), earlier(before)
-    if {'fhc', 'cabal'} <= t.keys() or not old: return
-    if not known: r['timed'] = old
-    # Another version of fhc may leave the edited module to GHC. Then another one is edited now, and all has to be measured again.
-    elif 'fhc' in t and t.get('edited') == old.get('edited'): t.update(known)
+def clock_program(p):
+    source = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'clock.c')
+    program = f'{snapshot.CACHE}/clock-{hashlib.sha256(snapshot.read(source)).hexdigest()[:12]}'
+    if not os.path.exists(program):
+        d = f'{program}.{os.getpid()}'
+        os.mkdir(d)
+        # GHC knows a C compiler. It leaves the object file beside the source.
+        shutil.copy(source, d)
+        subprocess.run([snapshot.tool('ghc'), '-v0', '-no-hs-main', 'clock.c', '-o', 'clock'], cwd=d, env=snapshot.environment(p.folder, p.folder + '/home'), check=True)
+        os.rename(d + '/clock', program)
+        shutil.rmtree(d)
+    return program
 
 
 def on_battery():
