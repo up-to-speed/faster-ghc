@@ -318,13 +318,21 @@ def second_look(modules, found, every):
 
 
 def third_look(modules, found):
-    """What is known about each of these modules, after GHC has compiled those that differ twice. If its own files differ, too, there is nothing to compare: a splice can ask for the time or
-    for random numbers. Then both words are 'random'."""
+    """What is known about each of these modules, after GHC has compiled those that differ twice, in the same way both times. If its own files differ, too, there is nothing to compare: a splice can ask
+    for the time or for random numbers. Then both words are 'random'."""
     found = list(found)
-    for i, m in enumerate(modules):
-        if found[i][0] == 'GHC fails' or found[i][:2] == ('same', 'same') or m.by_ghc(m.out + '.twice').returncode: continue
-        twice = [(a, b) for first, second in zip(m.files(m.out), m.files(m.out + '.twice')) for (_, a), (_, b) in zip(first, second)]
-        if any(read(a) != read(b) for a, b in twice if os.path.exists(a) and os.path.exists(b)): found[i] = 'random', 'random', []
+    left = [(i, m) for i, m in enumerate(modules) if found[i][0] != 'GHC fails' and found[i][:2] != ('same', 'same')]
+    for words in dict.fromkeys(m.words for _, m in left):
+        mine = [(i, m) for i, m in left if m.words == words]
+        forks = Forks(words, mine[0][1].dir) if Forks.program else None
+        for i, m in mine:
+            m.forks = forks
+            failed = m.by_ghc(m.out + '.twice').returncode
+            m.forks = None
+            if failed: continue
+            twice = [(a, b) for first, second in zip(m.files(m.out), m.files(m.out + '.twice')) for (_, a), (_, b) in zip(first, second)]
+            if any(read(a) != read(b) for a, b in twice if os.path.exists(a) and os.path.exists(b)): found[i] = 'random', 'random', []
+        if forks: forks.end()
     return found
 
 
