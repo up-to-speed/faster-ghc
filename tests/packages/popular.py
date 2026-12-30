@@ -64,7 +64,7 @@ class Popular(snapshot.Snapshot):
 
     def pins(self, name):
         how = self.packages[name].get('how')
-        return ('' if how in (FREE, NEW, *LOOSE[1:], OLD_MTL) else super().pins(name)) + (WITHOUT_BOUNDS if how in (*LOOSE, OLD_MTL) else '') + (old_mtl() if how == OLD_MTL else '')
+        return (snapshot.flags_here() if how in (FREE, NEW, *LOOSE[1:], OLD_MTL) else super().pins(name)) + (WITHOUT_BOUNDS if how in (*LOOSE, OLD_MTL) else '') + (old_mtl() if how == OLD_MTL else '')
 
     def seen(self, name): return self.now if self.packages[name].get('how') in (NEW, LOOSE[2]) else self.time
     def widest_first(self, order): return order
@@ -331,7 +331,9 @@ def tables(lines):
     if timed and len(timed) < all_built:
         out += ['', f'So far times have been taken of {len(timed):,} of the {all_built:,} packages that fhc builds: first of one in eight, chosen by chance, then of the rest of the 200 most popular ones, then of the others.']
     clocks = [g for l in timed if (g := l.clock())]
-    if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.']
+    unplugged = [g for l in timed if l.times.get('battery') and (g := l.clock())]
+    if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.'
+                       + (f' {len(unplugged):,} packages were measured on battery, half of them at {at(0.5, unplugged):.1f} GHz or less.' if unplugged else '')]
     earlier = sum('with' in l.result['times'] for l in timed)
     if earlier: out += ['', f'The times of {earlier:,} packages were taken before the last repairs of fhc; the files were compared with the last version.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]

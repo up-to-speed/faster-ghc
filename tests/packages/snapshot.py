@@ -64,6 +64,11 @@ LOCALE = 'en_US.UTF-8' if MAC else 'C.UTF-8'
 FLAGS_ON_A_MAC = {'gtk': {'have-quartz-gtk': True}}
 
 
+def flags_here():
+    """The same for a project whose versions the solver chooses. A constraint for a package that it doesn't need does nothing."""
+    return ''.join(f'constraints: any.{n} {"+" if on else "-"}{flag}\n' for n, flags in FLAGS_ON_A_MAC.items() for flag, on in flags.items()) if MAC else ''
+
+
 class Snapshot:
     """What Stackage says about its packages (`list/snapshot.json`)."""
     def __init__(self):
@@ -386,7 +391,7 @@ class Turn:
         write(f + '/sandbox', profile(f))
         os.mkdir(f + '/home')
         env = environment(f, f + '/home', FHC_SNAPSHOT=SNAPSHOT, FHC_SNAPSHOT_PLACE=PLACE, FHC_SNAPSHOT_PATH=MORE_PATH, FHC_PROGRAM=FHC,
-                          **{k: v for k, v in os.environ.items() if k == 'FHC_SLOW_CORES'})
+                          **{k: v for k, v in os.environ.items() if k in ('FHC_SLOW_CORES', 'TIMES_ON_BATTERY')})
         began, enter = time.strftime('%Y-%m-%d %H:%M:%S'), ['/usr/bin/sandbox-exec', '-f', f + '/sandbox'] if MAC else []
         done = subprocess.run([*enter, sys.executable, '-I', program, 'work', self.name, *words], cwd=f, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
         result = read_json(f + '/result.json', None) or {'package': self.id, 'fhc': program_hash(), 'began': began, 'state': 'lost', 'why': (done.stdout + done.stderr)[-2000:]}
