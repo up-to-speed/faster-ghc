@@ -53,7 +53,7 @@ on the folder and are copied as clones, which take no space. Interface files nam
 options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. No other text in them is touched, and a module whose types have such a path as a text
 isn't kept. The record of its splices comes along, so
 they can run again alone here, too, and a module whose splices gave the same with changed code is kept once more, with the hashes of that code. A module
-stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), if it asks CPP whether there is a file (`__has_include`), or if GHC compiled it.
+stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), if it asks CPP whether there is a file (`__has_include`) or what time it is (`__DATE__`), or if GHC compiled it.
 
 **If no entry fits, one with other imports may** (`src/drive/near.blood`). For each text of a module the cache also has the hashes of all interfaces with which its last
 eight results were compiled, and it keeps these interfaces. So fhc can tell what has changed below a module since a result was made, and treats the result like the module's files from an earlier

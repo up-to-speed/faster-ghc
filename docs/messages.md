@@ -134,6 +134,7 @@ module are of these kinds:
   don't have them, so fhc reads the `hs-boot` file once more (`compile/boot_places.blood`).
 - **What the C preprocessor and `unlit` say** (`msg/program.blood`): a missing `#endif`, `#error`, `#warning`, a header that isn't there. fhc's own preprocessor only notices that
   there is something to say. Then the program that GHC would use reads the file with GHC's options, and its words are passed on as GHC does it.
+  The same happens where only the C compiler knows what a file means (`Source.unsure`): then its text is compiled, too, and never ours.
 
 **Most errors don't stop the type checker,** neither GHC's nor ours. `tc.add_err(why, msg)` notes one as it notes a warning, and the check goes on. GHC gives up at a few places
 only (`failIfErrsM`, after the imports, after the declarations, at the end), and there `tc.fail_if_errs()?` ends the module with a `Stop` that is `told`: GHC has nothing to add.
