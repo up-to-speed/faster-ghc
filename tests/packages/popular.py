@@ -26,7 +26,7 @@ sys.path.insert(0, HERE)
 import picture, snapshot, times
 
 LIST, CHOOSING = snapshot.LIST + '/popular.json', snapshot.PLACE + '/choosing'
-RESULTS, OTHER = f'{snapshot.PLACE}/{os.environ.get("FHC_POPULAR_RESULTS") or "popular"}', snapshot.PLACE + '/other-ghc'
+RESULTS, OTHER, ALONE = f'{snapshot.PLACE}/{os.environ.get("FHC_POPULAR_RESULTS") or "popular"}', snapshot.PLACE + '/other-ghc', snapshot.PLACE + '/alone'
 TOP = snapshot.LIST + '/top.json'
 PAGE, LINES, PICTURE = (f'{snapshot.ROOT}/docs/popular.{end}' for end in ('md', 'csv', 'svg'))
 PICTURED = (('first', 'From nothing'), ('edit', 'After a change in one module'))
@@ -252,10 +252,25 @@ def at(share, values):
 def said(seconds): return f'{seconds / 3600:.1f} h' if seconds >= 36000 else f'{seconds / 60:.0f} min' if seconds >= 600 else f'{seconds:.0f} s' if seconds >= 20 else f'{seconds:.1f} s' if seconds >= 1 else f'{seconds:.2f} s'
 
 
+def timed_twice(lines, folder):
+    """The times of the packages that were also timed in another way, whose results are in `folder`: the usual ones and those"""
+    pairs = [(l.times, r['times']) for l in lines if l.times and times.is_complete(r := snapshot.read_json(f'{folder}/{l.name}.json', {}))]
+    return [(a, b) for a, b in pairs if all('edit' in t[who] for t in (a, b) for who in ('fhc', 'cabal'))]
+
+
+def with_nothing_beside(lines):
+    """What the packages say that were timed once more with the Mac to themselves: medians"""
+    pairs = timed_twice(lines, ALONE)
+    if len(pairs) < 10: return []
+    half = lambda which, who, what: said(at(0.5, [p[which][who][what]['seconds'] for p in pairs]))
+    both = lambda what: f'fhc less than {half(1, "fhc", what)}, instead of {half(0, "fhc", what)}, and cabal less than {half(1, "cabal", what)}, instead of {half(0, "cabal", what)}'
+    return ['', f'Seven packages at a time were built like this. {len(pairs)} of them, chosen by chance, were timed again one after another, with nothing else running: from nothing half of them then take {both("first")}; '
+            f'after a change they take {both("edit")}.']
+
+
 def with_other_ghc(lines):
     """What the packages say that were also timed with ghcup's GHC and cabal: medians, and how many times as fast fhc is"""
-    pairs = [(l.times, r['times']) for l in lines if l.times and times.is_complete(r := snapshot.read_json(f'{OTHER}/{l.name}.json', {}))]
-    pairs = [(a, b) for a, b in pairs if all('edit' in t[who] for t in (a, b) for who in ('fhc', 'cabal'))]
+    pairs = timed_twice(lines, OTHER)
     if len(pairs) < 10: return []
     half = lambda which, what: said(at(0.5, [p[which]['cabal'][what]['seconds'] for p in pairs]))
     faster = lambda which, what: at(0.5, [p[which]['cabal'][what]['seconds'] / p[which]['fhc'][what]['seconds'] for p in pairs])
@@ -350,7 +365,7 @@ def tables(lines):
     unplugged = [g for l in timed if l.times.get('battery') and (g := l.clock())]
     if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.'
                        + (f' {len(unplugged):,} packages were measured on battery, half of them at {at(0.5, unplugged):.1f} GHz or less.' if unplugged else '')]
-    out += with_other_ghc(lines)
+    out += with_nothing_beside(lines) + with_other_ghc(lines)
     earlier = sum('with' in l.result['times'] for l in timed)
     if earlier: out += ['', f'The times of {earlier:,} packages were taken before the last repairs of fhc; the files were compared with the last version.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]

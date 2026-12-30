@@ -18,6 +18,8 @@ import snapshot
 # Raised when builds are measured in another way, so that earlier times can't stand beside later ones. 2: what other packages need no longer makes the builds of this one longer. C libraries come from one
 # folder, as Homebrew's do, because the linker and `pkg-config` look into all there are, and the stores hold nothing but what the package needs (`own_store`, `own_cache`).
 WAY = 2
+# The same for fhc's own builds. 2: what fhc keeps about the packages that a build needs is there before the first one, as it is wherever these packages stay at their place.
+FHC_WAY = 2
 # The lines of components that cabal builds side by side can be mixed, as in `[[27 of 31 of 48] Compiling34]`. The word itself stays whole.
 COMPILED = re.compile(r'(?<![A-Za-z])Compiling(?![a-z])')
 JOBS = 4
@@ -28,7 +30,7 @@ PROJECT = 'cabal-times.project'
 
 def measure(p):
     """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower.
-    With `TIMES_ON_BATTERY=1` it takes them there, too, and says so in the result."""
+    With `TIMES_ON_BATTERY=1` it takes them there, too, and says so in the result. With `--fhc-times`, cabal builds nothing: its times are those of the result before (`with_cabals`)."""
     if on_battery(): return
     r = p.result['times'] = {'way': WAY, 'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
     if discharging(): r['battery'] = True
@@ -41,10 +43,19 @@ def measure(p):
     written = written_sources(p, '/dist-newstyle')
     clock = Clock(p)
     delete_all(p)
-    r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *store, 'build', 'all', f'-j{JOBS}'], edited, **cache)
+    build = [snapshot.FHC, *store, 'build', 'all', f'-j{JOBS}']
+    # fhc makes a file with the interfaces of each package when it first sees it at its place (`fhc.drive.Tools.packs_of`), and here the places are new.
+    if cache:
+        p.command('fhc-before', build, seconds=snapshot.Limits.seconds * 4, **cache)
+        delete_all(p)
+    r['fhc'] = {**rounds(p, 'fhc', build, edited, **cache), 'way': FHC_WAY}
     if made := made_in(cache['FHC_CACHE'] + '/store' if cache else p.folder + '/store'): r['fhc']['others'] = made
     if cache and not p.options.keep: shutil.rmtree(cache['FHC_CACHE'], ignore_errors=True)
     delete_all(p)
+    if p.options.fhc_times:
+        if ghz := clock.end(): r['ghz'] = ghz
+        if on_battery(): del p.result['times']
+        return
     r['cabal'] = by_cabal(p, edited, libraries, needs)
     if 'does not contain library' in r['cabal'].get('failed', ''):
         # cabal's solver can't take a library inside a package, such as io-classes:si-timers, from a database.
@@ -246,12 +257,14 @@ def own_store(p, dist):
 
 
 def own_cache(p):
-    """The same for fhc: a folder for what it keeps, with links to the shared one, but in its store is only what `database` has found out."""
+    """The same for fhc: a folder for what it keeps, with links to the shared one, but in its store is only what `database` has found out. Its files with interfaces (packs) are its own, because nobody
+    else could use them: they belong to packages at this place."""
     # The path is short, because that of a server's socket can have 103 bytes. Otherwise GHC would compile modules with splices.
     shared, own, needed = snapshot.CACHE, f'{snapshot.CACHE}/own/{hashlib.sha256(p.id.encode()).hexdigest()[:8]}', set(os.listdir(p.folder + '/packages.db'))
     shutil.rmtree(own, ignore_errors=True)
     os.makedirs(own + '/store')
-    for x in set(os.listdir(shared)) - {'store', 'original', 'own'}: os.symlink(f'{shared}/{x}', f'{own}/{x}')
+    os.mkdir(own + '/packs')
+    for x in set(os.listdir(shared)) - {'store', 'original', 'own', 'packs'}: os.symlink(f'{shared}/{x}', f'{own}/{x}')
     for compiler in os.listdir(shared + '/store'):
         there, here = f'{shared}/store/{compiler}', f'{own}/store/{compiler}'
         os.mkdir(here)
@@ -307,6 +320,12 @@ def project(p, libraries):
     text += f'package {p.name}\n    ghc-options: -O0\n'
     snapshot.write(f'{p.folder}/{PROJECT}', text)
     return PROJECT
+
+
+def with_cabals(times, before):
+    """The times of fhc that `--fhc-times` has just taken, with those of cabal from the result before. Nothing if they are of different builds."""
+    if before.get('way', 1) != WAY or before.get('edited') != times.get('edited') or 'cabal' not in before: return None
+    return {**{k: v for k, v in before.items() if k != 'with'}, 'fhc': times['fhc'], 'load': times['load'], 'ghz of fhc': times.get('ghz')}
 
 
 def is_complete(r):
