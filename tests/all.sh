@@ -7,7 +7,7 @@ rules='(version 1) (allow default) (deny signal) (allow signal (target same-sand
 safely() { if [ "$(uname)" = Darwin ] && [ -z "$IN_JAIL" ]; then IN_JAIL=1 sandbox-exec -p "$rules" "$@"; else "$@"; fi; }
 # The recorded answers are those of a Mac with Apple silicon. On another machine GHC and cabal are asked there first, and what they say stays in out/all/answers.
 if [ "$(ghc --print-target-platform)" != aarch64-apple-darwin ]; then export STEPS_ANSWERS=$PWD/out/all/answers ANSWERS=$PWD/out/all/answers/errors; fi
-names="unit exact driver driver-exact driver-own driver-ghc driver-shared driver-kept cabal tools ghc ghc_pkg hsc2hs cpp link asm alex happy shake errors flags packages options"
+names="unit exact driver driver-exact driver-own driver-ghc driver-shared driver-kept driver-cases cabal tools ghc ghc_pkg hsc2hs cpp link asm alex happy shake errors flags packages options"
 if [ "$1" = --one ]; then
     s=$SECONDS; log=out/all/$2.txt
     case $2 in
@@ -15,7 +15,7 @@ if [ "$1" = --one ]; then
         exact) safely bash tests/exact.sh ;;
         driver) safely bash src/drive/tests/run.sh ;;
         driver-own | driver-ghc) export FHC_COMPILER=${2#driver-}; safely bash src/drive/tests/run.sh ;;
-        driver-exact | driver-shared | driver-kept) safely bash "src/drive/tests/${2#driver-}.sh" ;;
+        driver-exact | driver-shared | driver-kept | driver-cases) safely bash "src/drive/tests/${2#driver-}.sh" ;;
         errors) TOOL=$PWD/bin/tools/ghc FHC=$PWD/out/fhc safely python3 tests/errors/run.py --quiet ;;
         flags) safely python3 tests/flags/run.py ;;
         packages) FHC_PROGRAM=$PWD/out/fhc safely python3 tests/packages/kinds.py ;;
