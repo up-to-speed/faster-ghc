@@ -464,6 +464,18 @@ check "an option for CPP brings a name into a module" 0 "^4$" "$fhc" run given
 change 's/(one)/(one, other)/' Here.hs
 check "and that module is compiled again when the name is exported a second time" 1 "Ambiguous occurrence .other." "$fhc" build all
 
+# Packages that a unit trusts. It can import from them even if it doesn't say that it depends on them.
+"$fhc" clean; mkdir -p "$tmp/trusting"; cd "$tmp/trusting" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: trusting\nversion: 1\nexecutable trusting\n  default-language: Haskell2010\n  build-depends: base, containers\n  main-is: Main.hs\n  ghc-options: -fpackage-trust -trust=base -trust=containers -trust array\n' >trusting.cabal
+printf '{-# LANGUAGE Safe #-}\nmodule Main (main) where\nimport Data.Array\nimport Data.Map (fromList, toList)\nmain :: IO ()\nmain = print (toList (fromList (assocs (listArray (1, 2 :: Int) "ab"))))\n' >Main.hs
+"$fhc" run trusting >"$tmp/out" 2>&1; code=$?
+check "a unit imports from packages that it trusts" $code "^\[\(1,'a'\),\(2,'b'\)\]$" cat "$tmp/out"
+check "and fhc compiles that module itself" 0 "!GHC compiles|by GHC" cat "$tmp/out"
+change 's/ -trust=containers//' trusting.cabal
+check "it doesn't import from others" 1 "The package \(containers-[0-9.]*\) the module resides in isn't trusted\.$" "$fhc" build all
+check "which GHC says, too" 1 "The package \(containers-[0-9.]*\) the module resides in isn't trusted\.$" env FHC_COMPILER=ghc-modules "$fhc" build all
+
 # Splices that call C code of the project. The modules don't wait for that, so the first try only shows that a splice needs it.
 "$fhc" clean; mkdir -p "$tmp/native/app"; cd "$tmp/native" || exit 1
 echo 'packages: .' >cabal.project
@@ -477,6 +489,26 @@ check "a splice calls C code of the project" $code "^42$" cat "$tmp/out"
 check "and fhc compiles that module itself" 0 "!^GHC compiles" cat "$tmp/out"
 change 's/2 \*/3 */' scaled.c; change 's/21/21 + 0/' app/Uses.hs
 check "the next splice calls the C code of then" 0 "^63$" "$fhc" run uses
+"$fhc" clean; cp app/Uses.hs app/More.hs
+for i in 1 2 3; do printf 'executable more%s\n  default-language: Haskell2010\n  build-depends: base, native, template-haskell\n  hs-source-dirs: app\n  main-is: More.hs\n' $i >>native.cabal; done
+check "splices of several modules call it at the same moment" 0 "!GHC compiles|by GHC|rror" "$fhc" build all
+
+# C code that includes a header which GHC makes from a module. It has to wait for the modules, also if only another header names that one.
+"$fhc" clean; mkdir -p "$tmp/exports/Gives" "$tmp/exports/c"; cd "$tmp/exports" || exit 1
+echo 'packages: .' >cabal.project
+printf 'cabal-version: 2.2\nname: exports\nversion: 1\nexecutable exports\n  default-language: Haskell2010\n  build-depends: base\n  main-is: Main.hs\n  other-modules: Gives.Twice\n  c-sources: c/size.c\n' >exports.cabal
+printf 'module Gives.Twice (size) where\nimport Data.Int\nforeign import ccall "size" size :: Int -> Int\nforeign export ccall twice :: Int -> Int\ntwice :: Int -> Int\ntwice = (* 2)\n' >Gives/Twice.hs
+echo '#include "Gives/Twice_stub.h"' >c/size.h
+printf '#include "size.h"\nlong size(long n) { return twice(n) + sizeof twice(n); }\n' >c/size.c
+printf 'module Main (main) where\nimport Gives.Twice\nmain :: IO ()\nmain = print (size 20)\n' >Main.hs
+"$fhc" run exports -v2 >"$tmp/out" 2>&1; code=$?
+check "C code waits for the header of a module that exports functions" $code "^48$" cat "$tmp/out"
+check "fhc builds it itself" 0 "!to cabal|by GHC" cat "$tmp/out"
+change 's/twice :: Int -> Int/twice :: Int32 -> Int32/' Gives/Twice.hs
+check "it is compiled again when the header has changed" 0 "^44$" "$fhc" run exports
+check "then there is nothing to do" 0 "^Up to date$" "$fhc" build all
+"$fhc" clean
+
 # What options want to see of splices: on standard output, or in files where cabal has GHC put them.
 "$fhc" clean
 mkdir -p "$tmp/dumps/src"; cd "$tmp/dumps" || exit 1

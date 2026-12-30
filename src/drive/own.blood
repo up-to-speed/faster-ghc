@@ -184,6 +184,8 @@ struct Shop {
     ghc: GhcAlone
     /// Open when the project's C code is compiled, as far as it can be.
     c_code: std.sync.Latch
+    /// Whoever makes a library of it has the permit.
+    c_link: std.sync.Semaphore
     /// Where object files of C code are kept for all folders.
     shared_code: SharedCode
     /// What makes a library of them for splices (`Shop.c_library`), if the project has C code.
@@ -267,6 +269,8 @@ struct Works {
     /// How many C sources (`Job.foreign`) were taken up, and those with errors.
     foreign: u64
     broken: Vec<str>
+    /// Those that wait for modules (`Followed.Waits`)
+    behind: Vec<u64>
     messages: Vec<str>
     /// What the user was told about a unit's options (`UNIT`, a new line, and the message): GHC says that only once.
     told: Set<str>
@@ -386,7 +390,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     let shared: Option<SharedModules> = if maker == .Exact { SharedModules.of(job, target, packs, headers, job.suspects.is_empty()) } else { .None }
     let shop = Shop {
         graph: g.clone(), note: [], names: [ module_seed(job.units[n.unit].id, n) for n in g.nodes ], starts: [], runs: [ job.units[n.unit].has_splices(n) || maker != .Own && n.runs for n in g.nodes ], wake: [ std.sync.Semaphore.new(0) for _ in 0..lanes ], free: free.handle(), headers: move headers, shared: move shared, refusals: move refusals, reach: [], suspect: [], unwanted: [], how: [], loads: [], given: if maker == .Exact { job.given_to_ghc() } else { [ "" for _ in job.units ] }, about: if job.suspects.is_empty() { g.about_units(job) } else { [ AboutUnit { text: "", fatal: false } for _ in job.units ] }, maker, dir: dir.clone(), program, environment: job.environment(), lanes, compiler: Compiler { command: c, log: "$dir/log", memory }
-        ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), shared_code: SharedCode.of(job), kit: job.kit_for_splices(), calls_c: exists("$dir/c-code"), job: job.clone()
+        ghc: GhcAlone.new(job, limit / 2), c_code: std.sync.Latch.new(c_lanes), c_link: std.sync.Semaphore.new(1), shared_code: SharedCode.of(job), kit: job.kit_for_splices(), calls_c: exists("$dir/c-code"), job: job.clone()
     }
     if maker == .Exact { shop.starts = shop.symbol_starts() }
     let all = shop.survey(move notes)
@@ -395,7 +399,7 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     shop.forget_gone(mut all)
     let left_out = shop.leave_out()
     let done = Vec.filled(all.len(), false)
-    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), changes: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, coding: Set.new(), c_lanes, begun: [], unlucky: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], messages: [], told: Set.new() }
+    let works = Works { schedule: shop.graph.schedule(shop.runs, maker != .Own), processes: Vec.filled(lanes, 0u32), ours: [], theirs: [], early: Map.new(), notes: move all, done: move done, undecided: [], late: [], again: Map.new(), changes: Map.new(), build: build + 1, waiting: [], stopped: [], left: count, busy: 0, coding: Set.new(), c_lanes, begun: [], unlucky: [], found: 0, added: 0, why: "", news: false, wrong: [], foreign: 0, broken: [], behind: [], messages: [], told: Set.new() }
     let dirs = Set.new<str>()
     for i in 0..count {
         let to = std.path.parent(shop.outputs(i).0) catch { NotFound => dir.clone() }
@@ -432,6 +436,10 @@ fn Job.compile_with(job: Job, g: Graph, maker: Maker, before: str) -> Made needs
     if works.why == "" && works.wrong.is_empty() && works.left > 0 {
         works.why = "fhc left out ${works.left} modules"
         works.news = true
+    }
+    if works.why == "" && works.wrong.is_empty() && left_out.is_empty() {
+        let went = std.tasks.for_n_bounded(works.behind.len(), C_LANES, { i => shop.follow_late(works.behind[i]) })
+        for i in 0..went.len() { if went[i] != .Done { works.broken.push(job.foreign[works.behind[i]].from[0].clone()) } }
     }
     let outcome = Outcome { ok: works.why == "" && works.wrong.is_empty() && works.broken.is_empty() && left_out.is_empty(), errors: works.broken.clone(), units: move left_out, modules: [], files: [] }
     if works.why != "" { return Made { why: works.why.clone(), news: works.news, outcome } }
@@ -1043,7 +1051,7 @@ fn Works.looked_at_before(w: Works, s: Shop, node: u64) -> Vec<u32> {
 /// Has the splices of a module run again. `Answer.same` says whether they gave the same. `code` is as in `Shop.wait_for`.
 fn Shop.splice_again(
     s: Shop, b: Begun, again: Again, lane: u64, mut code: Vec<str>, mut child: Option<std.sys.IoChild>, works: std.sync.Mutex<Works>
-) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let t = b.task.clone()
     t.again = .Some(again.clone())
     if s.calls_c { t.c_code = s.c_library(b.node) }
@@ -1101,13 +1109,22 @@ fn Shop.news_of_code(s: Shop, node: u64, wanted: Vec<u32>, had: Vec<str>, now: V
     new
 }
 
+/// Compiles a C source once the modules are compiled that it may need a header of.
+fn Shop.follow_late(s: Shop, i: u64) -> Followed needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let r = s.job.foreign[i].clone()
+    r.late = true
+    r.follow(s.shared_code, s.job.report)
+}
+
 /// Compiles C sources one after another.
 fn Shop.lane_of_c(s: Shop, works: std.sync.Mutex<Works>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     loop {
         let next: u64 = works.with({ w => w.next_foreign() })
         if next >= s.job.foreign.len() { break }
         let r = s.job.foreign[next]
-        if !r.follow(s.shared_code, s.job.report) { let _: () = works.with({ w => w.broken.push(r.from[0].clone()) }) }
+        let went = if r.late { Followed.Waits } else { r.follow(s.shared_code, s.job.report) }
+        if went == .Failed { let _: () = works.with({ w => w.broken.push(r.from[0].clone()) }) }
+        if went == .Waits { let _: () = works.with({ w => w.behind.push(next) }) }
     }
     s.c_code.count_down()
     let _: () = works.with({ w =>

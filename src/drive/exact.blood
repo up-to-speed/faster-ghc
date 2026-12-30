@@ -144,6 +144,53 @@ pub fn version_header_in(dirs: Vec<str>) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// What `-fpackage-trust` means for a unit: the packages that GHC trusts, by its ids for them, and those that the unit can import from only because an option names them.
+struct Trust { trusted: Vec<str>, exposed: Vec<str> }
+
+/// A package counts as trusted if its description says so, as `-distrust-all-packages`, `-trust` and `-distrust` change it. Nothing if GHC has to say what an
+/// option names, since the project has no such package.
+fn Job.trust(job: Job, u: Source) -> Option<Trust> needs { std.sys.Fs } {
+    let trusted: Set<str> = Set.new()
+    if !u.options.contains("-distrust-all-packages") {
+        for p in job.installed {
+            for f in package_fields(p.conf, std.sys.Fs.read_text(p.conf) ?? "") { if f.name == "trusted" && f.value == "True" { let _ = trusted.insert(p.id.clone()) } }
+        }
+    }
+    let exposed: Vec<str> = []
+    for (on, name) in trust_options(u.options) {
+        let ids = [ p.id.clone() for p in job.installed if name == p.name || name == "${p.name}-${p.version}" ]
+        for id in ids {
+            let _ = if on { trusted.insert(id.clone()) } else { trusted.remove(id) }
+            if u.depends.contains(id) || exposed.contains(id) { continue }
+            // GHC lets it import from one of them.
+            if ids.len() > 1 { return .None }
+            exposed.push(id.clone())
+        }
+        if ids.is_empty() { return .None }
+    }
+    .Some(Trust { trusted: [ if is_one_of(p.name, WIRED_IN) { p.name.clone() } else { p.id.clone() } for p in job.installed if trusted.contains(p.id) ], exposed })
+}
+
+/// What `-trust` and `-distrust` name, and whether it is to be trusted. The name follows in the same word, also after `=`, or in the next.
+fn trust_options(options: Vec<str>) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    let i = 0u64
+    while i < options.len() {
+        let o = options[i]
+        i += 1
+        if o == "-distrust-all-packages" || !(o.starts_with("-trust") || o.starts_with("-distrust")) { continue }
+        let on = o.starts_with("-trust")
+        let name = o[if on { 6 } else { 9 }..].clone()
+        if name.starts_with("=") { name = name[1..].clone() }
+        if name == "" && i < options.len() {
+            name = options[i].clone()
+            i += 1
+        }
+        out.push((on, name))
+    }
+    out
+}
+
 /// Writes what the exact compiler and GHC need to know about the project.
 fn Shop.write_exact_order(s: Shop, packs: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Broken, std.sys.IoError } {
     let offers = s.job.offers()
@@ -157,7 +204,13 @@ fn Shop.write_exact_order(s: Shop, packs: str) needs { std.sys.Fs, std.sys.Env, 
         if u.hie != "" { options.push(WRITE_HIE.clone()) }
         let databases = u.values_of("-package-db")
         databases.push(s.database())
-        units.push(ExactUnit { id: u.id.clone(), package: u.package.clone(), dir: u.dir.clone(), how: ExactHow { options: move options, headers: s.headers[i].clone(), warn: s.job.suspects.is_empty(), databases: move databases, libdir: s.job.tools.libdir.clone() }, modules: move modules, offers: offers[i].clone(), depends: u.depends.clone(), renamed: u.renamed(), hie: u.hie != "" })
+        let depends = u.depends.clone()
+        let trusted: Option<Vec<str>> = .None
+        if u.options.contains("-fpackage-trust") && s.job.trust(u) is .Some(t) {
+            depends.append_cloned(t.exposed)
+            trusted = .Some(t.trusted.clone())
+        }
+        units.push(ExactUnit { id: u.id.clone(), package: u.package.clone(), dir: u.dir.clone(), how: ExactHow { options: move options, headers: s.headers[i].clone(), warn: s.job.suspects.is_empty(), databases: move databases, libdir: s.job.tools.libdir.clone() }, modules: move modules, offers: offers[i].clone(), depends, renamed: u.renamed(), hie: u.hie != "", trusted })
         std.sys.Fs.make_dir_all("${s.dir}/${u.id}")?
         put(s.words(u), fhc.cabal.response_file(s.words_for_ghc(u)))?
     }
@@ -263,6 +316,11 @@ priv fn loadable(dir: str, objects: [str]) -> Vec<str> needs { std.sys.Fs } {
         out.push(link)
     }
     out
+}
+
+test "which packages options trust" {
+    let some = trust_options(["-trust=base", "-O", "-distrust", "mtl", "-distrust-all-packages", "-trustcontainers-0.6.8"])
+    assert some == [(true, "base"), (false, "mtl"), (true, "containers-0.6.8")]
 }
 
 test "links to object files replace those of a build that was killed" {
@@ -378,14 +436,26 @@ fn Job.kit_for_splices(job: Job) -> Kit needs { std.sys.Fs, std.sys.Process, std
 
 /// A shared library with the C code of the units that a module reaches. Its name stands for that code, because the server that has opened a library keeps it. Nothing if there is
 /// no C code, or if it can't be linked: then GHC gets the module (`Shop.compile_alone`).
-fn Shop.c_library(s: Shop, node: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+fn Shop.c_library(s: Shop, node: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if s.kit.path == "" { return "" }
     s.c_code.wait()
+    // Several modules can need it at the same moment.
+    s.c_link.with_permit(1, { => s.made_c_library(node) })
+}
+
+priv fn Shop.made_c_library(s: Shop, node: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let units: Vec<u64> = [s.graph.nodes[node].unit]
     for r in s.reach[node] { if !units.contains(s.graph.nodes[r].unit) { units.push(s.graph.nodes[r].unit) } }
     let objects: Vec<str> = []
     for u in units { objects.append_cloned(s.job.units[u].objects) }
     if objects.is_empty() { return "" }
+    // Sources that wait for modules: those of another unit are compiled by now. In the module's own unit they may still have to wait, and nobody has to hear of that.
+    for r in s.job.foreign {
+        if !r.late || !objects.contains(r.to) { continue }
+        let r = r.clone()
+        r.late = false
+        let _ = r.follow(s.shared_code, s.job.report)
+    }
     let parts: Vec<str> = []
     for o in objects { parts.push(if look(o) is .Some(x) { "$o ${x.modified.ns} ${x.len}" } else { return "" }) }
     let (dir, all) = ("${s.dir}/c-code", digest(std.text.join(objects, "\n")))

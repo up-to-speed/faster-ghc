@@ -128,8 +128,11 @@ parsed tree, as `GHC.ThToHs` does. The renamer goes on with that.
   exports are checked. Annotations are expressions that run in the same way (`src/exact/th/annotation.blood`), except for strings, which need no process.
 - **The process starts with the first splice that runs.** `SpliceServer` gives its address; the driver keeps one process for each project,
   and one for each package while it builds it. Our `ghc` command uses the same process ([ghc.md](ghc.md)).
-- **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So do
-  `addTopDecls`, `reifyAnnotations`, `addForeignSource` and `addCorePlugin`.
+- **Declarations that a splice adds come behind its group** (`addTopDecls`): `Tc.rn_added_decls` renames them as a group of their own, and both are type checked together. What a finalizer adds
+  comes at the end of the module.
+- **C code that a splice adds is compiled with the module** (`addForeignSource`, as in `inline-c`): `StubFiles.compile_all` (`src/exact/compile/stub.blood`) has the C compiler make an object of
+  each file, and merges them all into the module's object file.
+- **The compiler that has no host can't run a splice** (`SpliceHost.None`): the module then goes to GHC, as with everything that isn't ported. So does `addCorePlugin`.
 - **A splice that fails ends the module with GHC's words** (docs/messages.md, "Errors"). The process sends what `show` makes of the exception; the place, the splice's code and
   what the compiler was doing are the compiler's. If the splice made something that isn't Haskell, the compiler notices when it reads the result (`src/exact/th/convert.blood`), and
   asks the process for the result in Haskell's syntax, which GHC shows in its message (`Tc.not_converted`).

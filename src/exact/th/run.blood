@@ -116,11 +116,13 @@ fn Tc.run_meta(mut tc: Tc, runs: u8, e: HsExpr) -> ThCode needs { SpliceHost } f
     let span = tc.s.hs.expr_span(e)
     let code = tc.prepare_meta(e)?
     let (i, end) = tc.send_meta(runs, span, code, e)?
-    let origin: Origin = if tc.gbl.th_splice_warnings { .Source } else { .Generated { check: .SkipPmc } }
-    let c = ThCode.new(move i, span, origin)
+    let c = ThCode.new(move i, span, tc.splice_origin())
     c.end = end
     c
 }
+
+/// `getThSpliceOrigin`
+priv fn Tc.splice_origin(tc: Tc) -> Origin { if tc.gbl.th_splice_warnings { .Source } else { .Generated { check: .SkipPmc } } }
 
 /// Compiles a checked expression, and notes which code it needs.
 fn Tc.prepare_meta(mut tc: Tc, e: HsExpr) -> SpliceObject needs { SpliceHost } fails { Stop } {
@@ -378,11 +380,8 @@ fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice, span: Span) need
     if i.short { fail tc.broken_th() }
     let unknown = tc.tell_notes(mut i, span, HsExpr {})
     if unknown != "" { fail tc.lacks("a splice that $unknown") }
-    let at = i.place()
-    if i.count() > 0 {
-        i.back_to(at)
-        tc.check_top_decls(mut i, span)?
-    }
+    // Once for each call
+    for _ in 0..i.count() { tc.add_top_decls(mut i, if span.id == 0 { tc.lcl.span } else { span })? }
     let files = i.texts()
     let lacking = i.texts()
     if lacking.len() > 0 { fail tc.lacks("a splice that ${tc.what_lacks(lacking[0])}") }
@@ -393,6 +392,7 @@ fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice, span: Span) need
         if waits.id == 0 { tc.th.finalizers.push(ThFinalizers { env: tc.lcl, splice: .Some(tc.th.finalized) }) } else { tc.th.unchecked.insert(waits.id, tc.th.finalized) }
         tc.th.finalized += 1
     }
+    tc.take_files(mut i)
     let printed = i.text()
     let to_errors = i.text()
     if i.short { fail tc.broken_th() }
@@ -405,15 +405,28 @@ fn Tc.end_splice(mut tc: Tc, mut i: fhc.th.In, waits: HsSplice, span: Span) need
     if to_errors != "" { tc.th.to_errors = "${tc.th.to_errors}$to_errors" }
 }
 
-/// `qAddTopDecls`, as far as it finds something wrong with the declarations. Adding them isn't ported.
+/// `qAddTempFile` and `qAddForeignFilePath`: the files that a splice has made, and those in other languages that go into the module's object file.
+priv fn Tc.take_files(mut tc: Tc, mut i: fhc.th.In) {
+    let made = i.texts()
+    for f in move made {
+        let number = 2 * tc.th.needed.links + tc.th.made_files.len().to_u32() + 1
+        tc.th.made_files.push((f, number))
+    }
+    for _ in 0..i.count() {
+        let language = i.byte()
+        tc.th.foreign_files.push((language, i.text()))
+    }
+}
+
+/// `qAddTopDecls`: takes note of declarations. They get their turn with the group that the splice stands in (`Tc.tc_rn_groups`).
 @cold
-priv fn Tc.check_top_decls(mut tc: Tc, mut i: fhc.th.In, span: Span) fails { Stop } {
-    let c = ThCode.new(std.mem.replace(mut i, fhc.th.In.new(std.bytes.Bytes.new())), span, .Source)
-    let from = tc.warnings.len()
+priv fn Tc.add_top_decls(mut tc: Tc, mut i: fhc.th.In, span: Span) fails { Stop } {
+    let c = ThCode.new(std.mem.replace(mut i, fhc.th.In.new(std.bytes.Bytes.new())), span, tc.splice_origin())
     let outer = tc.enter(span)
-    for d in tc.cvt_top_decs(mut c)? {
+    let new = tc.cvt_top_decs(mut c)?
+    for d in new {
         let name = match tc.s.hs.decl(d) {
-            .Val { d } => match tc.s.hs.bind(d) { .Fun { fun, .. } => fun.id, _ => continue }
+            .Val { d } => match tc.s.hs.bind(d) { .Fun { fun, .. } => fun.id, _ => fail tc.lacks("a splice that gives a pattern binding to addTopDecls") }
             .Foreign { d } => match tc.s.hs.foreign_decl(d) { .Import { name, .. } => name.id, _ => IdP {} }
             .Sig { .. } | .Ann { .. } => continue
             _ => IdP {}
@@ -421,13 +434,14 @@ priv fn Tc.check_top_decls(mut tc: Tc, mut i: fhc.th.In, span: Span) fails { Sto
         if name.is_none() {
             let words = "Only function, value, annotation, and foreign import declarations\rmay be added with ‘addTopDecls’."
             tc.tc_err("TcRnTHError: InvalidTopDecl", 52886, words, [])
-        } else if !(tc.s.hs.rdr(name.rdr()) is .Exact { .. }) {
+        } else if tc.s.hs.rdr(name.rdr()) is .Exact { name } { tc.rn.th_topnames = tc.add_to_name_set(tc.rn.th_topnames, name) } else {
             let words = "The binder ‘%’ is not a NameU.\tProbable cause: you used mkName instead of newName to generate a binding."
             tc.tc_err("TcRnTHError: NonExactName", 77923, words, [.Rdr(name.rdr())])
         }
     }
     tc.leave(outer)
-    if !tc.has_errs_since(from) { fail tc.lacks("a splice that uses addTopDecls") }
+    new.append_cloned(tc.th.top_decls)
+    tc.th.top_decls = move new
     let ThCode { i: rest, .. } = move c
     i = move rest
 }
@@ -466,7 +480,7 @@ pub fn Tc.run_finalizers(mut tc: Tc, from: ZonkMark) needs { SpliceHost } fails 
         }
         tc.lcl = outer
         tc.th.after_all = .None
-        // GHC goes through all steps for declarations, although there are none.
+        // GHC goes through all steps for declarations, although there are often none.
         let lie = tc.tc_rn_groups(tc.s.hs.list([]))?
         let evs = tc.simplify_top(lie)?
         tc.add_top_ev_binds(tc.s.hs.bag_of(evs))

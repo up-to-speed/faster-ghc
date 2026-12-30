@@ -155,6 +155,9 @@ sections once the lowest 2 GB are taken, and then stops the process; `helper/Nea
 **Splices rarely call C code of the project, so modules don't wait for it.** If a splice's code lacks a symbol, fhc waits until the C sources of the units involved are compiled, links
 them into a shared library, and runs the splice again (`Shop.c_library`). Later builds of that project name the library at once: the process may still have the one of an earlier build.
 
+**C code rarely needs a header that GHC makes from a module, so it is compiled beside the modules, too.** `M_stub.h` has the functions that `M` exports to C. If the text of a C source, or of a header in
+its folders, mentions such a file, or the C compiler doesn't find one, the source is compiled after the modules (`Recipe.late`). Then it is up to date only if the header is still the same.
+
 ## How the driver builds missing packages
 
 **Packages go into a store of fhc's own**, on top of cabal's. Their names contain a hash of everything they are made from, as in cabal's store,

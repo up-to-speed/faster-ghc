@@ -61,7 +61,7 @@ GHC prints five groups, one after the other. Within a group it sorts by place.
 | Orphan rules and rules with a wrong left side, if a coercion stands in them (a newtype's constructor, for example) | the printer of coercions |
 | `-Wunsafe`, if an overlapping instance was used | the reasons that the solver gives |
 
-Two options have a warning of their own, but always leave the module to GHC: `-fpackage-trust` without a Safe Haskell flag, and the old names of extensions (`-fffi`, `-farrows`).
+The old names of extensions (`-fffi`, `-farrows`) have a warning of their own, but always leave the module to GHC.
 
 **Errors can wait until the program gets there** (`-fdefer-type-errors`, `-fdefer-typed-holes`, `-fdefer-out-of-scope-variables`). Then the compiler only warns, and the program has the text
 once more: in the place of the evidence that is missing stands a call of `typeError` with it (`Tc.error_term`). That text has no hints, and "(deferred type error)" below it. GHC makes it when its

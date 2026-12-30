@@ -38,6 +38,7 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.List (intercalate, isPrefixOf, isSuffixOf, sort)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (mapMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Ratio (denominator, numerator)
 import qualified Data.Set as Set
@@ -65,7 +66,7 @@ import System.Posix.IO (OpenFileFlags (..), OpenMode (..), closeFd, defaultFileF
 import System.Posix.Process (exitImmediately, getProcessID)
 import System.Posix.Types (COff (..), CSsize (..), Fd (..))
 import System.Exit (ExitCode (..))
-import System.FilePath (takeDirectory, takeFileName, (</>))
+import System.FilePath (takeDirectory, takeFileName, (<.>), (</>))
 import System.Timeout (timeout)
 import Unsafe.Coerce (unsafeCoerce)
 
@@ -85,13 +86,13 @@ import GHC.Tc.Types (Env (..), TcGblEnv, TcLclEnv (..))
 import GHC.Tc.Types.LclEnv (tcl_errs)
 #endif
 import GHC.Tc.Utils.Monad (initTc)
-import GHC.Serialized (serializeWithData, toSerialized)
+import GHC.Serialized (deserializeWithData, fromSerialized, serializeWithData, toSerialized)
 import GHC.Types.Error
 import GHC.Types.SourceFile (HscSource (..))
 import GHC.Types.SrcLoc
 import GHC.Unit.Types (mkModule, stringToUnit)
 import GHC.Unit.Module (mkModuleName)
-import GHC.Utils.Binary (openBinMem, withBinBuffer)
+import GHC.Utils.Binary (openBinMem, unsafeUnpackBinBuffer, withBinBuffer)
 import qualified GHC.Utils.Binary as Binary
 import GHC.Utils.Binary.Typeable ()
 import GHC.Utils.Outputable (defaultSDocContext, renderWithContext)
@@ -850,6 +851,10 @@ data Conn = Conn
     -- ^ Whether a splice did input or output, which fhc can't follow.
   , lastMade :: IORef (Int -> String)
     -- ^ The code that the exact compiler's last splice made, as Haskell: of a list of declarations the one with that number. An error message shows it if the code can't be used.
+  , temps :: IORef [FilePath]
+    -- ^ The files that `addTempFile` has made, the last one first. GHC counts them, and fhc deletes them when it has compiled the module.
+  , foreigns :: IORef [(Word8, FilePath)]
+    -- ^ Code in other languages for the exact compiler (`addForeignFilePath`), the last one first
   }
 
 -- | What is known about a question that was asked before.
@@ -909,7 +914,7 @@ openingWith whole getExtensions s line = do
       <$> newIORef (Map.fromList objs) <*> pure which
       <*> newIORef (fromIntegral base) <*> newIORef False <*> pure env <*> pure made <*> newIORef (Spot 1 1 1 1) <*> newIORef file <*> newIORef 0 <*> newIORef Map.empty <*> newIORef Map.empty
       <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty <*> newIORef Map.empty <*> newIORef []
-      <*> newIORef Map.empty <*> newIORef [] <*> newIORef False <*> newIORef (const "")
+      <*> newIORef Map.empty <*> newIORef [] <*> newIORef False <*> newIORef (const "") <*> newIORef [] <*> newIORef []
 
 -- | All code the module may use. The modules of a component name the same list of libraries, which
 -- is sent once.
@@ -975,7 +980,7 @@ runBatch c b o = do
       1 -> q >>= runIn c >>= \p -> pat p o
       2 -> q >>= runIn c >>= \t -> type_ t o
       _ -> q >>= runIn c >>= \ds -> decs ds o
-  trailer c o
+  trailer (decs . concat) c o
 
 -- | A splice of the exact compiler.
 data One = One
@@ -1026,13 +1031,17 @@ annotation (AnnotationWrapper a) o = do
   Binary.put_ bh (toSerialized serializeWithData a)
   withBinBuffer bh (\b -> bytesOf b o)
 
--- | What follows the result of an exact compiler's splice: as `trailer`, and how many finalizers it leaves. They stay here until the compiler asks for them.
+-- | What follows the result of an exact compiler's splice: as `trailer`, how many finalizers it leaves, and which files it has made or added. The finalizers stay here until the
+-- compiler asks for them.
 ending :: Conn -> Out -> IO ()
 ending c o = do
-  trailer c o
+  -- GHC looks at the declarations of each call when it is made.
+  trailer (listOut decs . reverse) c o
   fs <- atomicModifyIORef' (finals c) (\qs -> ([], qs))
   unless (null fs) (modifyIORef' (kept c) (\m -> Map.insert (Map.size m) (map snd fs) m))
   number (length fs) o
+  atomicModifyIORef' (temps c) (\made -> ([], reverse made)) >>= \made -> listOut string made o
+  atomicModifyIORef' (foreigns c) (\added -> ([], reverse added)) >>= \added -> listOut (\(language, f) -> word8Out language <> string f) added o
 
 -- | The finalizers of an earlier splice: the number for the first new name, the place that they see as theirs, and which splice it was.
 data Left' = Left' Word64 String Spot Int
@@ -1065,7 +1074,7 @@ finishing c o = do
         unless (null qs) loop
   running c loop
   release scratch
-  trailer c o
+  trailer (decs . concat) c o
 
 -- | The connection that each thread runs splices for.
 conns :: IORef (Map.Map ThreadId Conn)
@@ -1134,13 +1143,12 @@ safely s = (length s `seq` pure s) `catch` \e -> do
   inner <- safely (displayException (e :: SomeException))
   pure ("exception when showing an exception: " ++ inner)
 
--- | Everything that goes with a batch's results.
-trailer :: Conn -> Out -> IO ()
-trailer c o = do
+-- | Everything that goes with a batch's results. `added` writes the declarations of `addTopDecls`, those of the last call first, as GHC has them.
+trailer :: ([[Dec]] -> Put) -> Conn -> Out -> IO ()
+trailer added c o = do
   ns <- takeAll (notes c)
   listOut (\n -> word8Out (saying n) <> maybeOut (\(f, p) -> string f <> spotOut p) (at n) <> string (text n)) ns o
-  ds <- takeAll (tops c)
-  decs (concat ds) o
+  atomicModifyIORef' (tops c) (\xs -> ([], xs)) >>= \ds -> added ds o
   fs <- takeAll (files c)
   listOut string fs o
   ls <- takeAll (lacking c)
@@ -1245,7 +1253,13 @@ instance Quasi S where
     ModuleInfo <$> listOf ((\p' m' -> Module (PkgName p') (ModName m')) <$> str <*> str)
   qReifyConStrictness n = asking 8 (name n) (listOf decided)
     where decided = ([DecidedLazy, DecidedStrict, DecidedUnpack] !!) . fromIntegral <$> word8
-  qReifyAnnotations _ = lacks "reifyAnnotations"
+  -- fhc sends them all. Those of another type don't count.
+  qReifyAnnotations target = conn (pure . exact) >>= \e -> if not e then lacks "reifyAnnotations" else do
+    all' <- askingAnew 13 about (listOf chunk)
+    mapMaybe (fromSerialized deserializeWithData) <$> liftIO (mapM (\b -> unsafeUnpackBinBuffer b >>= Binary.get) all')
+    where about = case target of
+            AnnLookupName n -> boolOut True <> name n
+            AnnLookupModule (Module (PkgName p) (ModName m)) -> boolOut False <> string p <> string m
   qLocation = conn $ \c -> do
     Spot l1 c1 l2 c2 <- readIORef (here c)
     file <- readIORef (hereIn c)
@@ -1256,12 +1270,13 @@ instance Quasi S where
     readIORef conns >>= maybe (pure ()) (\c -> writeIORef (didIO c) True >> settle c) . Map.lookup me
     act
   qAddDependentFile f = conn $ \c -> modifyIORef' (files c) (f :)
-  qAddTempFile suffix = liftIO $ do
+  qAddTempFile suffix = conn $ \c -> do
     dir <- getTemporaryDirectory
-    (f, h) <- openTempFile dir ("splice" ++ suffix)
-    f <$ hClose h
+    (f, h) <- openTempFile dir ("splice" <.> suffix)
+    hClose h
+    f <$ modifyIORef' (temps c) (f :)
   qAddTopDecls ds = conn $ \c -> modifyIORef' (tops c) (ds :)
-  qAddForeignFilePath _ _ = lacks "addForeignSource"
+  qAddForeignFilePath language f = conn (pure . exact) >>= \e -> if e then conn (\c -> modifyIORef' (foreigns c) ((languageNumber language, f) :)) else lacks "addForeignSource"
   qAddModFinalizer q = conn $ \c -> readIORef (here c) >>= \p -> modifyIORef' (finals c) ((p, q) :)
   qAddCorePlugin _ = lacks "addCorePlugin"
   qGetQ :: forall a. Typeable a => S (Maybe a)
@@ -1272,6 +1287,16 @@ instance Quasi S where
   -- The other compiler writes no documentation. GHC refuses it for things of other modules.
   qPutDoc place text = conn (pure . exact) >>= \e -> when e $ askingAnew 10 (string text <> docPlace place) (pure ())
   qGetDoc place = conn (pure . exact) >>= \e -> if e then askingAnew 12 (docPlace place) (maybeOf str) else lacks "getDoc"
+
+-- | A language as @fhc.exact.core.ForeignFile@ has it
+languageNumber :: ForeignSrcLang -> Word8
+languageNumber l = case l of
+  LangC -> 0
+  LangCxx -> 1
+  LangObjc -> 2
+  LangObjcxx -> 3
+  RawObject -> 4
+  _ -> 5
 
 -- | What a comment is about, for the exact compiler: also as the text that its messages show.
 docPlace :: DocLoc -> Put
