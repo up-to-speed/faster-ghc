@@ -903,7 +903,8 @@ def in_package(why):
     return re.sub(r'(?:/[^\s/]+)*/work/[^\s/]+/(?:dist-newstyle/fhc/exact/)?[^\s/]+/', '', why)
 
 
-NOT_HASKELL, NEEDS_OTHERS = "its Haskell code doesn't compile", "a package that it needs can't be built here"
+# Other versions of what a package needs can help against these.
+OF_VERSIONS = NOT_HASKELL, NEEDS_OTHERS, NEEDS_HASKELL = "its Haskell code doesn't compile", "a package that it needs can't be built here", "the Haskell code of a package that it needs doesn't compile"
 
 
 def obstacle(why):
@@ -915,7 +916,7 @@ def obstacle(why):
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),
                            (r"it can't be built", NEEDS_OTHERS),
                            (r'#error Unsupported GHC', 'it refuses this GHC with `#error`'), (r'Duplicate modules', 'cabal refuses its description, which names a module twice'),
-                           (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', NOT_HASKELL), (r'linker command failed', "a program of it can't be linked"),
+                           (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'GHC compiles module \S+-[0-9a-f]{8} [\s\S]*error: ', NEEDS_HASKELL), (r'error: \[GHC-\d+\]', NOT_HASKELL), (r'linker command failed', "a program of it can't be linked"),
                            (r'permission denied \(Operation not permitted\)', "it writes outside of its folder, which the tests don't allow"),
                            (r'during the configure step', 'its `configure` step fails')):
         if re.search(pattern, why): return words

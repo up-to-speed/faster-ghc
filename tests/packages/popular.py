@@ -102,7 +102,7 @@ def fetch(count):
     changed = []
     def choose(p):
         # Other versions of what it needs are of use only if it's their fault or that of its own Haskell code.
-        same = p not in broken or snapshot.obstacle(made[p['name']]['why']) in (snapshot.NOT_HASKELL, snapshot.NEEDS_OTHERS)
+        same = p not in broken or snapshot.obstacle(made[p['name']]['why']) in snapshot.OF_VERSIONS
         found = chosen(s, p['name'], now, p.get('failed', ()), p.get('missed', False), same)
         # Better one that doesn't compile than none
         if found['version'] or p not in broken: p.update(found); changed.append(p)
