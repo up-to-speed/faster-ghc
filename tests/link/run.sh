@@ -59,6 +59,10 @@ head -c 2000 main0.o > short.o
 unfit "it has a weak symbol" weak.o -lSystem
 unfit "it has information for debuggers" main0.o debug.o -lSystem
 unfit "no library has _nowhere" missing.o -lSystem
+# The C library has this one only for Intel's processors.
+echo 'int only_intel(double) __asm("___isnan"); int main(void) { return only_intel(1.0); }' > intel.c
+/usr/bin/cc -target arm64-apple-macos14 -c intel.c
+unfit "no library has ___isnan" intel.o -lSystem
 unfit "_other_value is defined twice" twice.o other0.o -lSystem
 unfit "it has " throws.o -lc++ -lSystem
 unfit "it isn't an object file for this machine" text.o -lSystem
