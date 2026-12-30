@@ -24,9 +24,11 @@ PROJECT = 'cabal-times.project'
 
 
 def measure(p):
-    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower."""
+    """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower.
+    With `TIMES_ON_BATTERY=1` it takes them there, too, and says so in the result."""
     if on_battery(): return
     r = p.result['times'] = {'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
+    if discharging(): r['battery'] = True
     edited = module_to_edit(p)
     if edited: r['edited'] = edited
     libraries = None if 'by cabal' in p.result else database(p)
@@ -42,6 +44,7 @@ def measure(p):
     if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'], 60 + 5 * r['cabal'].get('first', {}).get('seconds', 240))
     if ghz := clock.end(): r['ghz'] = ghz
     if on_battery(): del p.result['times']
+    elif discharging(): r['battery'] = True
 
 
 # What the files are called from which `alex`, `happy`, `hsc2hs` and such programs write modules
@@ -49,7 +52,8 @@ WRITTEN_FROM = ('.x', '.y', '.ly', '.hsc', '.chs', '.gc', '.cpphs')
 
 
 def written_sources(p, folder):
-    """The modules that such programs have written in a build which has left its files in `folder`: their texts, by the names of the component and of the file."""
+    """The modules that such programs have written in a build which has left its files in `folder`: their texts, by the names of the component and of the file.
+    A text may name other files in that folder."""
     own, found = p.folder + '/' + p.id, {}
     sources = {os.path.join(root, f).rsplit('.', 1)[0] for root, _, files in os.walk(own) for f in files if f.endswith(WRITTEN_FROM)}
     if not sources: return found
@@ -64,7 +68,7 @@ def written_sources(p, folder):
                 if n := re.fullmatch(r'([^/]+)/\1-tmp/(.*)', file): component, file = n[1], n[2]
                 elif component and file.startswith(component + '/'): file = file[len(component) + 1:]
             else: continue
-            if any(s == own + '/' + file[:-3] or s.endswith('/' + file[:-3]) for s in sources): found[component, file] = snapshot.read(os.path.join(root, f))
+            if any(s == own + '/' + file[:-3] or s.endswith('/' + file[:-3]) for s in sources): found[component, file] = snapshot.read(os.path.join(root, f)).replace(folder.encode() + b'/', b'/dist-newstyle/')
     return found
 
 
@@ -115,7 +119,11 @@ def clock_program(p):
 
 def on_battery():
     """Whether this runs on a laptop's battery, or on slow cores for another reason. What starts it may say so with `FHC_SLOW_CORES`."""
-    return bool(os.environ.get('FHC_SLOW_CORES')) or snapshot.MAC and 'Battery Power' in subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
+    return bool(os.environ.get('FHC_SLOW_CORES')) or not os.environ.get('TIMES_ON_BATTERY') and discharging()
+
+
+def discharging():
+    return snapshot.MAC and 'Battery Power' in subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
 
 
 def delete_all(p):

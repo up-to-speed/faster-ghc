@@ -16,8 +16,8 @@ Cubix, with the commands its agents use (138 modules, without optimization, on a
 **A project that asks for optimization gains more.** Another one of ours, 74 modules with `-O2`, takes 511 s with cabal, 59 s with cabal and `-O0`, and 1.2 s with fhc, which ignores
 `-O2`. The times of all commands are in [speed.md](speed.md).
 
-The very first build takes about 5 s more, once: fhc compiles its helper programs and reads the interfaces of all packages. When packages change later, it reads only the new ones,
-which takes 0.1 to 0.5 s.
+The very first build takes up to 3 s more, once: fhc reads the interfaces of all packages, which takes 0.4 s if you only use those of GHC, and compiles a helper program if a module has
+splices. When packages change later, it reads only the new ones, which takes 0.1 to 0.5 s.
 
 ## Build fhc
 
