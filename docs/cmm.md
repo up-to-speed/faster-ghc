@@ -62,6 +62,8 @@ primitive operations, stack and exception code, and those of `base` and `ghc-hea
 - **Notes about the source change the code.** GHC puts one (`CmmTick`) before each statement, and it makes no code. But with `-O` GHC only joins blocks with the
   same hash, and a note changes the hash. So `common_blocks.blood` uses GHC's own hash.
 - Files with a mistake go to the real GHC, which knows how to word it, and so do `-g`, `-prof` and `LDV_RECORD_CREATE`.
+- Three rare things go there too, because the port's numbers have 128 bits and GHC's any size: constants of more than about 120 bits, also those that only arise in constant
+  folding, decimals that need more than 20,000 places, and strings with control characters or letters beyond ASCII.
 
 ## Unique numbers
 
