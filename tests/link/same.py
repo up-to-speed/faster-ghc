@@ -2,8 +2,8 @@
 
 Compared are the libraries and search paths, the symbols and exports, the contents of every section between one
 symbol and the next, and what each address in code and data stands for. Not compared are the tables for unwinding
-the stack of C code, which the linker in src/link leaves out, and the list of functions to run first, which it
-writes in another form. Names that GHC makes up from numbers may be missing in the second program."""
+the stack of C code, which the linker in src/link leaves out, the list of functions to run first, which it writes in
+another form, and the first values of variables that each thread has for itself, which it keeps in one section. Names that GHC makes up from numbers may be missing in the second program."""
 import array, bisect, collections, re, struct, sys
 
 NUMBERED = re.compile(r'_L[a-z][0-9A-Za-z]*_(info|closure|srt|btm)( |$)')
@@ -69,10 +69,10 @@ class Program:
             else:
                 assert kind == 1 and section == 0, (name, kind, section)
                 self.imports[name] = self.libraries[(more >> 8) - 1][0]
-        # `ld` puts a word of its own in front of the data, for functions that are looked up at their first call.
+        # `ld` puts a word of its own in front of the data or behind it, for functions that are looked up at their first call.
         if '__dyld_private' in self.symbols:
             own = self.symbols.pop('__dyld_private')[2]
-            self.sections = [(n, a + 8, s - 8, o + 8, *more) if a == own else (n, a, s, o, *more) for n, a, s, o, *more in self.sections]
+            self.sections = [(n, a + 8, s - 8, o + 8, *more) if a == own else (n, a, s - 8, o, *more) if a + s == own + 8 else (n, a, s, o, *more) for n, a, s, o, *more in self.sections]
             self.imports.pop('dyld_stub_binder', None)
         start, count = self.indirect
         self.slots, self.stubs = {}, {}
@@ -103,8 +103,8 @@ class Program:
             if length:
                 flags, x = self.number(at)
                 address, x = self.number(x)
-                assert flags == 0 and x == at + length, (name, flags)
-                self.exports[name.decode()] = address + self.base
+                assert flags in (0, 1) and x == at + length, (name, flags)
+                self.exports[name.decode()] = (address + self.base, flags)
             at += length
             count = b[at]
             at += 1
@@ -283,14 +283,17 @@ def compare(a, b):
         if n in b.symbols:
             check('kind of ' + n, kind, b.symbols[n][0])
             # C variables without a value have a section of their own in `ld`'s programs.
-            check('section of ' + n, a.sections[section - 1][0].replace('__common', '__bss'), b.sections[b.symbols[n][1] - 1][0])
+            check('section of ' + n, a.sections[section - 1][0].replace('__common', '__bss').replace('__thread_bss', '__thread_data'), b.sections[b.symbols[n][1] - 1][0])
     for p in (a, b):
-        for n, address in p.exports.items():
+        for n, (address, flags) in p.exports.items():
             if p.symbols[n][2] != address:
                 wrong.append(f'{n} is exported from the wrong place')
+            # The loader has to know which ones are variables that each thread has for itself.
+            if flags != (p.sections[p.symbols[n][1] - 1][0] == '__DATA,__thread_vars'):
+                wrong.append(f'{n} is exported as something else')
     # Contents.
     known = {s[0]: s for s in b.sections}
-    skipped = ('__TEXT,__stub_helper', '__TEXT,__unwind_info', '__TEXT,__init_offsets', '__DATA_CONST,__mod_init_func')
+    skipped = ('__TEXT,__stub_helper', '__TEXT,__unwind_info', '__TEXT,__init_offsets', '__DATA_CONST,__mod_init_func', '__DATA,__thread_vars', '__DATA,__thread_data', '__DATA,__thread_bss')
     words = 0
     for name, address, size, at, flags, _, _, _ in a.sections:
         if flags & 0xff in (1, 2, 6, 7, 8) or name in skipped:

@@ -1,0 +1,160 @@
+/// Static libraries: object files in one file, with a table at its start that says which of them gives which name. A
+/// program gets those that give a name which another one of its object files needs.
+namespace fhc.link
+
+/// The table of a static library.
+struct Archive {
+    /// The names that its object files give, as hashes, and where the one begins that gives it.
+    given: Vec<u64>
+    places: Vec<u32>
+    trouble: str
+}
+
+const ARCHIVE_START: str = "!<arch>\n"
+/// The size of what stands in front of each file in an archive.
+const MEMBER_HEAD: u64 = 60
+
+priv fn Archive.open(path: str) -> Archive needs { std.sys.Fs } {
+    let why = ""
+    try { return read_archive(path)? } catch {
+        Unfit { why: x } => why = move x,
+        _ => why = "it can't be read",
+    }
+    Archive { given: [], places: [], trouble: "$path: $why" }
+}
+
+priv fn read_archive(path: str) -> Archive needs { std.sys.Fs } fails { Unfit, std.sys.IoError } {
+    let out = Archive { given: [], places: [], trouble: "" }
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    let start = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, ARCHIVE_START.len() + MEMBER_HEAD))?
+    if start.len() < ARCHIVE_START.len() || !std.bytes.eq(start[0..ARCHIVE_START.len()], std.bytes.of_str(ARCHIVE_START)) { fail Unfit { why: "it isn't an archive" } }
+    // One without any files.
+    if size == ARCHIVE_START.len() { return out }
+    let m = Member.read(start[ARCHIVE_START.len()..start.len()])?
+    let at = ARCHIVE_START.len() + MEMBER_HEAD
+    if at + m.size > size { fail Unfit { why: "it is cut off" } }
+    let table = std.sys.Fs.read_exact_at(fd, at, m.size)?
+    // `__.SYMDEF` or `__.SYMDEF SORTED`. The one with 64 in its name is for larger archives.
+    let title = std.text.from_utf8_lossy(table[0..std.bytes.find_byte(table, 0, m.name, 0)])
+    if title != "__.SYMDEF" && title != "__.SYMDEF SORTED" { fail Unfit { why: "it has no table of names" } }
+    let t = table[m.name..table.len()]
+    if t.len < 8 || word(t, 0) % 8 != 0 || 8 + word(t, 0) > t.len { fail Unfit { why: "its table of names is damaged" } }
+    let count = word(t, 0) / 8
+    let names = 8 + 8 * count
+    if names + word(t, 4 + 8 * count) > t.len { fail Unfit { why: "its table of names is damaged" } }
+    let end = names + word(t, 4 + 8 * count)
+    for i in 0..count {
+        let from = names + word(t, 4 + 8 * i)
+        if from > end { fail Unfit { why: "its table of names is damaged" } }
+        out.given.push(std.hash.xxh64(t[from..std.bytes.find_byte(t, from, end, 0)], 0))
+        out.places.push(word(t, 8 + 8 * i).to_u32())
+    }
+    out
+}
+
+/// What stands in front of a file in an archive: how long the file is with its name, and how long the name.
+priv struct Member { size: u64, name: u64 }
+
+priv fn Member.read(head: [u8]) -> Member fails { Unfit } {
+    if head.len < MEMBER_HEAD || head[58] != '`' || head[59] != '\n' { fail Unfit { why: "it is damaged" } }
+    // A long name, or one with a space, stands behind this. The name of a table always has 8 bytes or more, and so cctools and LLVM write it there.
+    let long = head[0] == '#' && head[1] == '1' && head[2] == '/'
+    let m = Member { size: decimal(head[48..58]), name: if long { decimal(head[3..16]) } else { 0 } }
+    if m.name > m.size { fail Unfit { why: "it is damaged" } }
+    m
+}
+
+/// A number that is filled up with spaces.
+priv fn decimal(b: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in b { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+
+/// The object file that begins at a place in an archive.
+priv fn read_member(archive: str, at: u64) -> Object needs { std.sys.Fs } {
+    let path = "$archive($at)"
+    let bytes = member_bytes(archive, at) catch {
+        Unfit { why } => return Object.unfit(path, why),
+        _ => return Object.unfit(path, "it can't be read"),
+    }
+    Object.of(path, move bytes)
+}
+
+priv fn member_bytes(archive: str, at: u64) -> Vec<u8> needs { std.sys.Fs } fails { Unfit, std.sys.IoError } {
+    let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(archive), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Member.read(std.sys.Fs.read_exact_at(fd, at, MEMBER_HEAD)?)?
+    std.sys.Fs.read_exact_at(fd, at + MEMBER_HEAD + m.name, m.size - m.name)?
+}
+
+/// Gives a program the object files that it needs of its static libraries, and puts them on the shelf. The first library that has a name decides, as with `ld`.
+pub fn Shelf.take_members(mut shelf: Shelf, mut order: Order) needs { std.sys.Fs, std.tasks.Tasks } fails { Unfit } {
+    if order.archives.is_empty() { return () }
+    let archives = std.tasks.par_map_dynamic(order.archives.view_of(), 1, { p => Archive.open(p) })
+    let count: u64 = 0
+    for a in archives {
+        if a.trouble != "" { fail Unfit { why: a.trouble.clone() } }
+        count += a.given.len()
+    }
+    // For each name who gives it: the archive in the upper half, the place there in the lower.
+    let offered = Names.sized(count)
+    for i in 0..archives.len() {
+        let a = archives[i]
+        for k in 0..a.given.len() { let _ = offered.put(a.given[k], i << 32 | a.places[k].to_u64()) }
+    }
+    // The object files whose needs nobody has looked at yet, by their numbers on the shelf.
+    let next: Vec<u64> = []
+    for p in order.objects {
+        let .Some(i) = shelf.at.lookup(p) else { fail Unfit { why: "$p isn't on the shelf" } }
+        next.push(i)
+        count += shelf.objects[i].exports.len() + shelf.objects[i].hidden.len()
+    }
+    // The names that the program has.
+    let there = Names.sized(count)
+    let taken: Set<u64> = Set.new()
+    let found: Vec<(u64, u64)> = []
+    let wanted: Vec<u64> = [std.hash.xxh64(std.bytes.of_str("_main"), 0)]
+    for n in order.names { wanted.push(std.hash.xxh64(std.bytes.of_str(n), 0)) }
+    loop {
+        for i in next {
+            let o = shelf.objects[i]
+            if o.trouble != "" { fail Unfit { why: o.trouble.clone() } }
+            for list in [o.exports.view_of(), o.hidden.view_of()] { for k in list { let _ = there.put(o.symbols[k.to_u64()].hash, 0) } }
+        }
+        let asked = std.tasks.par_map_dynamic(next.view_of(), 8, { i =>
+            let o = shelf.objects[i]
+            let out: Vec<u64> = []
+            for k in o.needed {
+                let h = o.symbols[k.to_u64()].hash
+                if there.find(h) == NONE {
+                    let p = offered.find(h)
+                    if p != NONE { out.push(p) }
+                }
+            }
+            out
+        })
+        let fresh: Vec<u64> = []
+        for h in wanted {
+            let p = if there.find(h) == NONE { offered.find(h) } else { NONE }
+            if p != NONE && taken.insert(p) { fresh.push(p) }
+        }
+        wanted.clear()
+        for list in asked { for p in list { if taken.insert(p) { fresh.push(p) } } }
+        if fresh.is_empty() { break }
+        let more = std.tasks.par_map_dynamic(fresh.view_of(), 4, { p => read_member(order.archives[p >> 32], p & 0xffff_ffff) })
+        next.clear()
+        for x in move more {
+            found.push((fresh[next.len()], shelf.objects.len()))
+            next.push(shelf.objects.len())
+            shelf.at.insert(x.path.clone(), shelf.objects.len())
+            shelf.objects.push(x)
+        }
+    }
+    // In the order of the libraries, so that the same input gives the same program.
+    found.sort()
+    for (_, i) in found { order.objects.push(shelf.objects[i].path.clone()) }
+    return ()
+}

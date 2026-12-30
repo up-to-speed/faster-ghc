@@ -47,15 +47,16 @@ for o in 0 1 2; do
 done
 /usr/bin/cc -target arm64-apple-macos14 -c -o distances0.o "$here/distances.s"; /usr/bin/cc -target arm64-apple-macos14 -c -o distances1.o "$here/distances.c"
 both distances distances1.o distances0.o -lSystem
-for f in weak thread missing twice; do /usr/bin/cc -target arm64-apple-macos14 -fno-common -c -o $f.o "$here/$f.c"; done
+for f in threads threads_other; do /usr/bin/cc -target arm64-apple-macos14 -c -o $f.o "$here/$f.c"; done
+both threads threads.o threads_other.o -lSystem
+for f in weak missing twice; do /usr/bin/cc -target arm64-apple-macos14 -fno-common -c -o $f.o "$here/$f.c"; done
 printf '#include <stdexcept>\nint main() { throw std::runtime_error("x"); }\n' > throws.cc
 /usr/bin/c++ -target arm64-apple-macos14 -c -o throws.o throws.cc
 /usr/bin/cc -target arm64-apple-macos14 -g -c -o debug.o "$here/other.c"
-mkdir archive; ar -cr archive/libz.a other0.o
+mkdir archive
 echo "not an object" > text.o
 head -c 2000 main0.o > short.o
 unfit "it has a weak symbol" weak.o -lSystem
-unfit "it has a section __DATA,__thread" thread.o -lSystem
 unfit "it has information for debuggers" main0.o debug.o -lSystem
 unfit "no library has _nowhere" missing.o -lSystem
 unfit "_other_value is defined twice" twice.o other0.o -lSystem
@@ -64,16 +65,23 @@ unfit "it isn't an object file for this machine" text.o -lSystem
 unfit "it is cut off" short.o -lSystem
 unfit "it can't be read" nothing.o -lSystem
 unfit "there is no library nothing" main0.o other0.o -lnothing -lSystem
-unfit "z is an archive" -Larchive main0.o -lz -lSystem
 unfit "it doesn't know the option -dead_strip" -dead_strip main0.o other0.o -lSystem
 unfit "it has no main" other0.o -lSystem
 
-# Of a library's object files a program gets those that it needs, as from an archive.
+# Of a library's object files a program gets those that it needs, from an archive or by name.
 ar -cr archive/libother.a missing.o other0.o
+both archive main0.o -Larchive -lother -lSystem
 "${apple[@]}" -o spare.apple main0.o -Larchive -lother -lSystem && "$tmp/link" -spare missing.o -spare other0.o -o spare.own main0.o -lSystem && alike spare || failed=1
 unfit "it isn't an object file for this machine" -spare text.o main0.o other0.o -lSystem
+echo '__attribute__((weak)) int chosen(void) { return 0; }' > chosen.c; echo 'int chosen(void); int main(void) { return chosen(); }' > chooses.c
+for f in chosen chooses; do /usr/bin/cc -target arm64-apple-macos14 -c $f.c; done
+ar -cr archive/libweak.a chosen.o; ar -crS archive/libbare.a other0.o; cp text.o archive/libtext.a
+unfit "it has a weak symbol" -Larchive chooses.o -lweak -lSystem
+unfit "libbare.a: it has no table of names" -Larchive main0.o -lbare -lSystem
+unfit "libtext.a: it isn't an archive" -Larchive main0.o -ltext -lSystem
 
 python3 -I "$here/broken.py" "$tmp/link" 300 1 main0.o other0.o -lSystem || failed=1
+python3 -I "$here/broken.py" "$tmp/link" 300 1 archive/libother.a main0.o -lSystem || failed=1
 echo 'int early; __attribute__((constructor)) static void f(void) { early = 1; } int main(void) { return !early; }' > early.c
 /usr/bin/cc -target arm64-apple-macos14 -c early.c
 { "$tmp/link" -o early early.o -lSystem && ./early; } || { echo "a function doesn't run before main"; failed=1; }
@@ -85,18 +93,29 @@ if command -v ghc > /dev/null; then
         name=$1; shift
         mkdir "$name"
         ghc -v -keep-tmp-files -tmpdir "$name" -outputdir "$name" -O0 -dynamic -package containers "$@" "$here/$name.hs" -o "$name/whole" > "$name/log" 2>&1
-        echo $(python3 -I - "$name/log" <<'P'
+        echo $(linked "$name/log") -lSystem
+    }
+    # linked LOG: the linker's words in what `ghc -v` has printed.
+    linked() {
+        python3 -I - "$1" <<'P'
 import sys
 for w in open(sys.argv[1]).read().split('*** Linker:\n')[1].split('\n')[0].split():
     if w.startswith('-Wl,') and w.split(',')[1] in ('-u', '-U', '-undefined', '-search_paths_first'): print(*w.split(',')[1:])
     elif w.startswith('-L'): print(w, '-rpath', w[2:])
     elif w.startswith('-l') or w.endswith('.o'): print(w)
 P
-) -lSystem
     }
     both haskell $(haskell Main)
     words=$(haskell Runs -threaded)
     both runs $words
+    # With GHC's static libraries. `ld` puts their parts in another order, so only what the program says is compared.
+    mkdir static
+    ghc -v -keep-tmp-files -tmpdir static -outputdir static -O0 -package containers -threaded "$here/Runs.hs" -o static/whole > static/log 2>&1
+    "$tmp/link" -o static/own $(linked static/log | sed 's/-rpath [^ ]*//g') -lSystem && codesign -v static/own || { echo "static libraries can't be linked"; failed=1; }
+    code=0
+    static/own > static/out 2>&1 || code=$?
+    echo "exit $code" >> static/out
+    cmp apple.out static/out && echo "static: the same output" || { cat static/out; failed=1; }
     # The same with all packages in one library.
     libraries=$(python3 -I - $words <<'P'
 import glob, os, sys

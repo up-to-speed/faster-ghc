@@ -60,6 +60,8 @@ One thing is different: a message about a module that another program writes (`-
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
 `FHC_GHC_LOG=FILE` adds a line of JSON for each command: how long it took, why the real GHC did it, directory and words.
+With `FHC_LINKER=own` fhc's own linker makes the programs, on Macs with an ARM processor. A static Haskell program then takes 0.1 s instead of 0.45 s, but it isn't the file that the C
+compiler's linker makes. `fhc build` sets this for packages that have a `Setup.hs` of their own, and `FHC_GHC_WHY=1` also says why a program was left to the C compiler.
 
 ## How it works
 
