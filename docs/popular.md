@@ -4,54 +4,76 @@
 those that GHC makes of it. The program writes the tables below. [popular.csv](popular.csv) has a line about each package.
 
 <!-- written by tests/packages/popular.py report --write -->
-**fhc builds 877 of the 2,000 most popular packages.** **24,453 of the 24,455 modules that were compared have the same files as from GHC, byte for byte**: 821 of them with `-O` or `-O2`, all others with `-O0`. Of the other 1,123, 16 are parts of GHC, 39 have no version for GHC 9.8.4, 9 can't be built with cabal and GHC on this Mac either and 1,059 have not been tried yet.
+**fhc builds 1,005 of the 2,000 most popular packages, half of them more than 58 times as fast as cabal with GHC**, and after a change in one module more than 43 times as fast. **26,253 of the 26,253 modules that were compared have the same files as from GHC, byte for byte**: 824 of them with `-O` or `-O2`, all others with `-O0`. Of the other 995, 16 are parts of GHC, 43 have no version for GHC 9.8.4, 13 can't be built with cabal and GHC on this Mac either and 923 have not been tried yet.
 
 ### Files
 
 | Packages | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| built with fhc | 88 | 415 | 517 | 857 | 857 |
+| built with fhc | 88 | 416 | 588 | 985 | 985 |
 | built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 5 | 16 | 17 | 20 | 20 |
 | part of GHC, compared with GHC itself | 1 | 6 | 10 | 16 | 18 |
-| no version for GHC 9.8.4 | 1 | 3 | 10 | 39 | 74 |
-| neither fhc nor cabal with GHC can build it on this Mac | 1 | 2 | 3 | 9 | 9 |
-| not tried yet | 4 | 58 | 443 | 1,059 | 2,022 |
-| of the first two, built without upper bounds | 0 | 0 | 0 | 5 | 5 |
-| of the first two, built without upper bounds and with mtl 2.2.2 | 1 | 1 | 1 | 1 | 1 |
+| no version for GHC 9.8.4 | 1 | 3 | 10 | 43 | 78 |
+| neither fhc nor cabal with GHC can build it on this Mac | 1 | 4 | 8 | 13 | 13 |
+| not tried yet | 4 | 55 | 367 | 923 | 1,886 |
+| of the first two, built without upper bounds | 0 | 1 | 1 | 9 | 9 |
+| of the first two, built without upper bounds and with mtl 2.2.2 | 1 | 1 | 1 | 2 | 2 |
 
 | Modules of those built with fhc | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 3,000 |
 |---|---|---|---|---|---|
-| all, with tests and benchmarks | 8,059 | 18,375 | 19,597 | 24,531 | 24,531 |
-| compiled by GHC, because fhc leaves them to it | 5 | 51 | 52 | 69 | 69 |
+| all, with tests and benchmarks | 8,059 | 18,556 | 21,137 | 26,333 | 26,333 |
+| compiled by GHC, because fhc leaves them to it | 5 | 51 | 55 | 72 | 72 |
 | that `ghc -c` refuses by mistake, though `ghc --make` compiles them | 0 | 1 | 1 | 1 | 1 |
-| for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 2 | 2 | 5 | 5 |
-| compared with `ghc -c` | 8,054 | 18,320 | 19,541 | 24,455 | 24,455 |
-| both files the same, byte for byte | 8,054 | 18,320 | 19,539 | 24,453 | 24,453 |
-| compared with `-O` or `-O2` | 774 | 783 | 784 | 821 | 821 |
-| of those both files the same | 774 | 783 | 784 | 821 | 821 |
+| for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 3 | 3 | 6 | 6 |
+| compared with `ghc -c` | 8,054 | 18,500 | 21,077 | 26,253 | 26,253 |
+| both files the same, byte for byte | 8,054 | 18,500 | 21,077 | 26,253 | 26,253 |
+| compared with `-O` or `-O2` | 774 | 783 | 784 | 824 | 824 |
+| of those both files the same | 774 | 783 | 784 | 824 | 824 |
 | the same but for numbers in names that nobody sees | 0 | 0 | 0 | 0 | 0 |
-| different | 0 | 0 | 2 | 2 | 2 |
+| different | 0 | 0 | 0 | 0 | 0 |
 
+### Times
+
+| 78 packages | fhc: half take less than | cabal: half take less than | fhc: 19 of 20 | cabal: 19 of 20 | fhc: all together | cabal: all together | times as fast, half of them more than |
+|---|---|---|---|---|---|---|---|
+| from nothing | 0.20 s | 12.1 s | 2.6 s | 41 s | 50 s | 23 min | 58 |
+| after a change in one module | 0.05 s | 2.5 s | 0.19 s | 9.1 s | 7.7 s | 249 s | 43 |
+| nothing to do | 0.01 s | 0.07 s | 0.01 s | 0.14 s | 0.74 s | 7.3 s | 11 |
+
+So far times have been taken of 78 of the 1,005 packages that fhc builds: first of one in eight, chosen by chance, then of the rest of the 200 most popular ones, then of the others.
+
+The processor ran at 3.3 GHz or less for half of these packages and at 3.0 GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.
+
+From nothing, by size:
+
+| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |
+|---|---|---|---|---|---|---|
+| 1 | 5 | 0.09 s | 6.9 s | 18 | 76 | 80 |
+| 2 to 3 | 14 | 0.11 s | 7.9 s | 42 | 73 | 99 |
+| 4 to 10 | 23 | 0.19 s | 11.5 s | 22 | 60 | 116 |
+| 11 to 30 | 23 | 0.29 s | 14.5 s | 20 | 58 | 92 |
+| 31 to 100 | 7 | 0.65 s | 22 s | 6 | 28 | 68 |
+| more than 100 | 6 | 0.91 s | 53 s | 9 | 30 | 81 |
 
 ### The first 50
 
 | | Package | Downloads | Modules | From nothing: fhc | cabal | After a change: fhc | cabal | Modules with the same files |
 |---|---|---|---|---|---|---|---|---|
 | 1 | git-annex-10.20250721 | 2,076 | 778 |  |  |  |  | 778 of 778 |
-| 2 | pandoc-3.6 | 1,450 | 282 |  |  |  |  | 282 of 282 |
+| 2 | pandoc-3.6 | 1,450 | 282 | 2.1 s | 110 s | 0.08 s | 9.6 s | 282 of 282 |
 | 3 | ghc-lib-9.8.5.20250214 | 1,113 | 408 |  |  |  |  | 408 of 408 |
 | 4 | ghc-lib-parser-9.8.5.20250214 | 1,070 | 441 |  |  |  |  | 441 of 441 |
 | 5 | texmath-0.12.10.1 | 1,041 | 22 |  |  |  |  | 22 of 22 |
 | 6 | http2-5.3.10 | 938 | 66 |  |  |  |  | 66 of 66 |
 | 7 | warp-3.4.8 | 785 | 97 |  |  |  |  | 97 of 97 |
-| 8 | persistent-sqlite-2.13.3.0 | 759 | 6 |  |  |  |  | 6 of 6 |
+| 8 | persistent-sqlite-2.13.3.0 | 759 | 6 | 1.9 s | 17.0 s | 0.22 s | 5.7 s | 6 of 6 |
 | 9 | aeson-2.2.3.0 | 716 | 74 |  |  |  |  | 74 of 74 |
 | 10 | futhark-0.25.32 | 681 | 357 |  |  |  |  | 357 of 357 |
 | 11 | crypton-1.0.4 | 607 | 196 |  |  |  |  | 196 of 196 |
 | 12 | vulkan-3.26.4 | 602 | 974 |  |  |  |  | 973 of 973 |
 | 13 | tls-2.1.1 | 600 | 88 |  |  |  |  | 88 of 88 |
 | 14 | hspec-2.11.12 | 589 | 6 |  |  |  |  | 6 of 6 |
-| 15 | network-3.2.8.0 | 567 | 34 |  |  |  |  | 34 of 34 |
+| 15 | network-3.2.8.0 | 567 | 34 | 5.1 s | 30 s | 0.59 s | 3.8 s | 34 of 34 |
 | 16 | QuickCheck-2.14.3 | 525 | 24 |  |  |  |  | 24 of 24 |
 | 17 | persistent-2.14.6.3 | 518 | 79 |  |  |  |  | 79 of 79 |
 | 18 | lens-5.3.5 | 484 | 100 |  |  |  |  | 100 of 100 |
@@ -59,7 +81,7 @@ those that GHC makes of it. The program writes the tables below. [popular.csv](p
 | 20 | skylighting-0.14.5 | 482 | 165 |  |  |  |  | 165 of 165 |
 | 21 | haskoin-store-1.5.16 | 464 | 17 |  |  |  |  | 17 of 17 |
 | 22 | rattletrap-14.1.4 | 463 | 145 |  |  |  |  | 145 of 145 |
-| 23 | hspec-core-2.11.12 | 452 | 139 |  |  |  |  | 139 of 139 |
+| 23 | hspec-core-2.11.12 | 452 | 139 | 0.35 s | 28 s | 0.07 s | 8.0 s | 139 of 139 |
 | 24 | haskell-src-exts-1.23.1 | 430 | 20 |  |  |  |  | 20 of 20 |
 | 25 | unordered-containers-0.2.20 | 428 | 22 |  |  |  |  | 22 of 22 |
 | 26 | ghc-9.8.4 | 426 |  |  |  |  |  | part of GHC, compared with GHC itself |
@@ -81,28 +103,22 @@ those that GHC makes of it. The program writes the tables below. [popular.csv](p
 | 42 | megaparsec-9.6.1 | 371 | 20 |  |  |  |  | 20 of 20 |
 | 43 | hspec-discover-2.11.12 | 367 | 12 |  |  |  |  | 12 of 12 |
 | 44 | tidal-1.9.5 | 356 | 46 |  |  |  |  | 46 of 46 |
-| 45 | vector-0.13.2.0 | 351 | 67 |  |  |  |  | 65 of 65 |
-| 46 | shake-0.19.8 | 350 | 270 |  |  |  |  | 270 of 270 |
-| 47 | darcs-2.18.5 | 349 | 310 |  |  |  |  | 310 of 310 |
+| 45 | vector-0.13.2.0 | 351 | 67 | 2.9 s | 35 s | 0.05 s | 2.2 s | 65 of 65 |
+| 46 | shake-0.19.8 | 350 | 270 | 0.91 s | 27 s | 0.07 s | 2.8 s | 270 of 270 |
+| 47 | darcs-2.18.5 | 349 | 310 | 10.5 s | 96 s | 2.4 s | 9.1 s | 310 of 310 |
 | 48 | th-abstraction-0.7.1.0 | 346 | 6 |  |  |  |  | 6 of 6 |
 | 49 | Agda-2.7.0.1 | 345 | 436 |  |  |  |  | 435 of 435 |
 | 50 | fast-logger-3.2.6 | 345 | 15 |  |  |  |  | 15 of 15 |
-
-### Modules that differ
-
-| Package | Module | Interface | Object file |
-|---|---|---|---|
-| atomic-primops-0.8.8 | Data.Atomics | same | different |
-| atomic-primops-0.8.8 | Data.Atomics.Counter | same | different |
 
 ### What nobody can build here
 
 | Reason | Packages | For example |
 |---|---|---|
-| its Haskell code doesn't compile | 4 | clash-systemverilog-0.6.5 |
+| its Haskell code doesn't compile | 6 | pandora-0.5.6 |
+| cabal refuses its description, which names a module twice | 2 | hat-2.9.4 |
 | its C code doesn't compile on a Mac | 2 | free-game-1.2 |
+| a C library is missing | 1 | yamlscript-0.3.9.0 |
 | cabal can't unpack it | 1 | hackport-0.9.1.0 |
-| cabal refuses its description, which names a module twice | 1 | splot-0.3.14 |
 | it refuses this GHC with `#error` | 1 | vacuum-2.2.0.0 |
 <!-- end -->
 
@@ -137,8 +153,10 @@ GHC 9.8 and nobody has adapted them.
   default then: for shared and static libraries, and with `-O2` if its description asks for that. Both take what it needs from one store.
 - **"A change in one module"** is a comment that is added to a module of the library, always the same one, chosen by chance.
 - **Both may use four processors.** cabal compiles the modules of a component one after another unless its user asks for something else; fhc compiles those side by side that don't need
-  each other. Four packages are built at the same time, on an Apple M4 Max. Its clock is noted all the time: 4.5 GHz while one core is busy, 4 GHz while several are. Times that were taken
-  at a lower one don't count.
+  each other.
+- **Both share the machine with other builds.** Several packages are built at the same time on an Apple M4 Max laptop, which slows its processor down when it gets hot. The clock is noted every
+  two seconds, and [popular.csv](popular.csv) has its median for each package. That makes the seconds longer than those of a single build on a cool machine, but hardly changes how fhc and cabal
+  compare: they build a package one after the other.
 - **cabal's times are taken once.** They don't depend on fhc. After a change in fhc, only its own builds are measured again.
 
 ## How failures are checked

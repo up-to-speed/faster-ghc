@@ -228,15 +228,17 @@ class Line:
 
     def seconds(self, who, what): return self.times[who][what]['seconds'] if self.times and what in self.times[who] else None
 
+    def clock(self): return self.times['ghz'][1] if self.times and 'ghz' in self.times else None
+
     def cells(self):
         r, c = self.result, self.compared
         shown = lambda x: '' if x is None else f'{x:.3f}'
         return [self.rank, self.name, self.version, self.how, self.downloads, self.became, r.get('modules', '') if self.is_built else '', len(r.get('by_ghc', {})) if self.is_built else '', snapshot.comparable(c), c['same'], c.get('optimized', 0),
-                *(shown(self.seconds(who, what)) for what in ('first', 'edit', 'nothing') for who in ('fhc', 'cabal'))]
+                *(shown(self.seconds(who, what)) for what in ('first', 'edit', 'nothing') for who in ('fhc', 'cabal')), self.clock() or '']
 
 
 COLUMNS = ['rank', 'package', 'version', 'how the version was found', 'downloads', 'result', 'modules', 'modules compiled by GHC', 'modules compared', 'modules with the same files', 'modules compared with -O or -O2', *(f'{who}: {what}, s' for what in (
-    'first build', 'after a change in one module', 'nothing to do') for who in ('fhc', 'cabal'))]
+    'first build', 'after a change in one module', 'nothing to do') for who in ('fhc', 'cabal')), 'clock of the processor meanwhile, GHz']
 
 
 def at(share, values):
@@ -301,8 +303,8 @@ def tables(lines):
     all_built = sum(l.is_built for l in lines if l.rank <= 2000)
     if timed and len(timed) < all_built:
         out += ['', f'So far times have been taken of {len(timed):,} of the {all_built:,} packages that fhc builds: first of one in eight, chosen by chance, then of the rest of the 200 most popular ones, then of the others.']
-    slow = [l for l in timed if 'clock' in l.result['times']]
-    if slow: out += ['', f'The processor ran at {slow[0].result["times"]["clock"]} for {"all" if len(slow) == len(timed) else f"{len(slow):,}"} of these packages, because the Mac had a weak charger. Its full clock is 4.5 GHz.']
+    clocks = [g for l in timed if (g := l.clock())]
+    if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]
     for low, high in ((1, 1), (2, 3), (4, 10), (11, 30), (31, 100), (101, 10**6)):
         of = [(l.seconds('fhc', 'first'), l.seconds('cabal', 'first')) for l in timed if low <= l.times['fhc']['first']['modules'] <= high]
@@ -310,7 +312,7 @@ def tables(lines):
         ratios = [b / a for a, b in of]
         out.append(f'| {low if low == high else f"{low} to {high}" if high < 10**6 else f"more than {low - 1}"} | {len(of):,} | {said(at(0.5, [a for a, _ in of]))} | {said(at(0.5, [b for _, b in of]))} | {at(0.1, ratios):.0f} | {at(0.5, ratios):.0f} | {at(0.9, ratios):.0f} |')
     side = [(l.seconds('fhc', 'first'), l.seconds('cabal', 'first'), x['seconds']) for l in timed if (x := l.result['times'].get(times.WITH_SEMAPHORE, {}).get('first'))]
-    if side:
+    if len(side) > 9:
         halves = [said(at(0.5, [s[i] for s in side])) for i in range(3)]
         out += ['', f'With `--semaphore`, GHC compiles the modules of a component side by side, too. From nothing, half of {len(side):,} packages then take cabal less than {halves[2]}, instead of {halves[1]} '
                     f'without it and {halves[0]} with fhc.']

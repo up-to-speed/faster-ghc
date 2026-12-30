@@ -161,7 +161,8 @@ def by_cabal(p, edited, libraries, needs, more=()):
     if needs:
         got = p.command('cabal-needs', [*words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
         if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
-        shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
+    # What an earlier build with other options has left would spare this one its work.
+    shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
     done = rounds(p, 'cabal' + ''.join(more), words, edited)
     plan = snapshot.read_json(p.folder + '/dist-cabal/cache/plan.json', {'install-plan': []})['install-plan']
     # It has just put something into its store that fhc's plan doesn't have. The next time that is there.
