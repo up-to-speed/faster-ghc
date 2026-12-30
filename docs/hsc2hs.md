@@ -13,8 +13,8 @@ program; a `template-hsc.h` in `../lib` beside it, in `$hsc2hs_datadir` or after
 
 The original compiles a C program that prints the module, compiles and links a second file, and runs the result. The compiler knows
 everything that such a program prints, so one call is enough: the port asks for the intermediate code (`-S -emit-llvm`) and
-reads the arguments of the calls in `main`. If there is anything else in it, such as a call of `strlen` that isn't folded, a file
-that can't be compiled, or a template with other macros, the port does all that the original does, in the same order. The
+reads the arguments of the calls in `main`. If there is anything else in it, such as a call of `strlen` that isn't folded, a string in an
+array that the program could change, a file that can't be compiled, or a template with other macros, the port does all that the original does, in the same order. The
 messages come from there. All 131 files of the corpus that can be converted on macOS go the quick way.
 
 | File | What it does | hsc2hs's module |
@@ -33,8 +33,8 @@ gives back the files instead of writing them, and nothing for a file that needs 
 
 ## Tests
 
-`tests/hsc2hs/run.sh` compares 138 commands with recorded results: directives, options, broken files, failing compilers,
-cross compilation. With `--corpus` it also converts the 211 `.hsc` files of GHC's libraries and the packages from Hackage with both
+`tests/hsc2hs/run.sh` compares 143 commands with recorded results: directives, options, broken files, failing compilers,
+cross compilation, arrays that change. With `--corpus` it also converts the 211 `.hsc` files of GHC's libraries and the packages from Hackage with both
 programs (`corpus.py` says where they have to be), and 330 random ones. 80 files of the corpus are for Windows or lack a header; there the messages are compared,
 and with `--no-compile` the C programs.
 
