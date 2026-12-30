@@ -95,6 +95,11 @@ python3 -I "$here/broken.py" "$tmp/link" 300 1 archive/libother.a main0.o -lSyst
 echo 'int early; __attribute__((constructor)) static void f(void) { early = 1; } int main(void) { return !early; }' > early.c
 /usr/bin/cc -target arm64-apple-macos14 -c early.c
 { "$tmp/link" -o early early.o -lSystem && ./early; } || { echo "a function doesn't run before main"; failed=1; }
+# Cocoa passes on AppKit, that Foundation, and that CoreFoundation, which has this one. Apple's `ld` names CoreFoundation itself in the program, so the two aren't compared.
+echo 'const void *CFStringCreateWithCString(const void *, const char *, unsigned); long CFStringGetLength(const void *); int main(void) { return CFStringGetLength(CFStringCreateWithCString(0, "four", 0x600)) != 4; }' > passed.c
+/usr/bin/cc -target arm64-apple-macos14 -c passed.c
+{ "$tmp/link" -o passed passed.o -framework Cocoa -lSystem && ./passed; } || { echo "a name that a framework passes on isn't found"; failed=1; }
+unfit "no library has _nowhere" missing.o -framework Cocoa -lSystem
 
 if command -v ghc > /dev/null; then
     # haskell NAME WORDS..: compiles NAME.hs with GHC, and says what GHC tells the C compiler to tell the linker, and where
