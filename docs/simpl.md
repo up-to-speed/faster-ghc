@@ -72,7 +72,7 @@ for single passes, or for those that no level has (`-fstatic-argument-transforma
 4. LiberateCase\*, simplifier\*, SpecConstr\*, simplifier\*, CSE\*, simplifier\*, demand analysis
 
 **Interface and object come out as GHC's in every byte**: those of all 14 modules in GHC's own packages that ask for `-O` or one of its passes, and those of whole packages (see "Tests").
-A module with an option that isn't ported goes to GHC as a whole (`Flags.lacks`), and so does one that SpecConstr would treat by its annotations.
+A module with an option that isn't ported goes to GHC as a whole (`Flags.lacks`).
 
 **With `-O` the simplifier sees what interface files say about functions**: unfoldings, rules, arities, strictness (`s.hi.pragmas`). Each is read when something first
 looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: every pass that goes through a stable one must use it.
@@ -218,5 +218,4 @@ and before two sides are compared, a look at their type constructors tells most 
 
 ## Missing
 
-- `SpecConstr`'s annotations (`ForceSpecConstr`, `NoSpecConstr`). A module that has one, or imports one, goes to GHC.
 - Ticks of `-g`, `-prof` and `-fhpc`: only those of `SCC` are there.
