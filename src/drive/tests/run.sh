@@ -748,6 +748,10 @@ check "a package with a Setup.hs that needs libraries, and the version of a tool
 if ported && [ "${FHC_COMPILER:-}" != ghc ]; then
     check "whose modules fhc compiles as well" 0 '"why":"",.*"--make".*"Made"' cat "$tmp/calls"
 fi
+# Cabal asks the other programs of GHC for their versions whenever such a package is configured. They are started for that only once.
+printf '#!/bin/sh\necho started >>"%s/asked"\ncase $1 in --version) echo "asked 1.0";; *) echo "$*"; exit 3;; esac\n' "$tmp" >"$tmp/asked.sh"; chmod +x "$tmp/asked.sh"
+asks() { for i in 1 2; do "$fhc" --as-tool "$tmp/asked.sh" --version; done; "$fhc" --as-tool "$tmp/asked.sh" a "b c"; echo "$?"; wc -l <"$tmp/asked"; }
+check "which is told the versions of GHC's other programs" 0 '^asked 1.0 asked 1.0 a b c 3 2 $' eval 'asks | tr "\n" " " | sed "s/  */ /g"'
 # Such a package can take minutes. Whoever needs other packages goes on meanwhile: this one's Setup waits until the other project is done, and complains if that takes too long.
 mkdir -p "$tmp/patient" "$tmp/hasty" "$tmp/packages/tardy-1.0" "$tmp/packages/brisk-1.0"; cd "$tmp/packages" || exit 1
 printf 'cabal-version: 2.4\nname: tardy\nversion: 1.0\nbuild-type: Custom\ncustom-setup\n  setup-depends: base, Cabal, directory\nlibrary\n  exposed-modules: Tardy\n  build-depends: base\n  default-language: Haskell2010\n' >tardy-1.0/tardy.cabal

@@ -122,7 +122,8 @@ loop inside a loop.
   0.4 s instead of 4.2 s with GHC's hsc2hs, one after another.
 - **A package with a `Setup.hs` of its own gets all of fhc's tools** (`OwnSetup.stand_ins` in `src/cabal/setup/own_setup.blood`): its `Setup` finds fhc under the names `ghc`, `ghc-pkg`,
   `hsc2hs`, `alex` and `happy`, and fhc's linker makes the programs, the `Setup` itself too. `eo-phi-normalizer` has 73 modules and four such programs. It takes 9 s; with the C compiler's
-  linker and the real `alex` it took fhc 20 s, and it takes cabal 63 s.
+  linker and the real `alex` it took fhc 20 s, and it takes cabal 63 s. The `Setup` loads Cabal as a shared library, because macOS searches a new program for malware before its first
+  start: that takes 0.5 s for the 50 MB of one with Cabal inside. And what GHC's other programs say about their versions is remembered, which saves another 0.15 s.
 - **Nothing is built that nobody asked for**: no static or profiling libraries, no documentation, no `Setup` program for packages that don't bring one.
 
 GHC runs with `-A64m`. With `-A512m` it spends 8% of its time on collecting garbage instead of 12%, but the whole build takes as long.
