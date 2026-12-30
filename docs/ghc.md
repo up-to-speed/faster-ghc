@@ -67,7 +67,8 @@ compiler's linker makes. `fhc build` sets this for packages that have a `Setup.h
 ## How it works
 
 Each command is a process of its own, so what it has to read decides how long it takes. The interface files of installed packages lie in one file for each
-package, which is mapped into memory. A package whose files can still change, such as those in Hadrian's `inplace` databases, is read each time.
+package, which is mapped into memory. That holds for the packages that came with GHC and for those in a store of cabal's, wherever it lies. A package whose
+files can still change, such as those in Hadrian's `inplace` databases, is read each time.
 
 `--make` first reads the heads of all modules and puts them into GHC's order. Then up to eight processes of this program compile them. Each one stays for many
 modules and keeps the interface files that it has read. GHC only does that with `-j`; here it is always so, and what the modules have to say is printed in GHC's
