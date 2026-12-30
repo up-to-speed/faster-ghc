@@ -517,7 +517,8 @@ class Package:
             if stopped or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
-        notes = read_json(self.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules']
+        # A module that failed in an earlier try, with the benchmarks, has a note, too, but no object.
+        notes = [n for n in read_json(self.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules'] if n['object'] or n['boot'] or n['refused']]
         # Those of components that fhc has left to its own cabal
         called = calls.modules_of(self.calls, built.text, self.folder + '/compared') if 'by cabal' in r else []
         self.called = [m for m in called if not m.left]
