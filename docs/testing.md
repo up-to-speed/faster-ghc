@@ -6,7 +6,7 @@ Put GHC 9.8.4 and cabal 3.14.1.0 on PATH, or into `tools/local.sh`, which git ig
 
 | Changed | Run |
 |---|---|
-| The driver: `src/drive`, `helper` | `src/drive/tests/run.sh`, which builds an example project in every way that fhc has; again with `FHC_COMPILER=own` and `FHC_COMPILER=ghc`, the latter also with GHC 9.6 and 9.10 on PATH; then `exact.sh` and `shared.sh` beside it |
+| The driver: `src/drive`, `helper` | `src/drive/tests/run.sh`, which builds an example project in every way that fhc has; again with `FHC_COMPILER=own` and `FHC_COMPILER=ghc`, the latter also with GHC 9.6 and 9.10 on PATH; then `exact.sh`, `shared.sh` and `kept.sh` beside it |
 | Which modules are compiled again | also `src/drive/tests/changes.py`: random edits of modules, headers and package descriptions, after each of which the files must be those of a build from nothing. With `--ghc`, GHC compiles instead of fhc, as in projects with another GHC than 9.8.4. `tests/packages/history.py run` does so with the last commits of projects from GitHub ([packages.md](packages.md#commit-after-commit)) |
 | The exact compiler: `src/exact` | `tests/exact.sh`; [exact.md](exact.md#testing-whole-modules) says how to go on with whole packages, and [messages.md](messages.md) with warnings and errors |
 | The parser: `src/lex`, `src/exact/parse` | `tests/parse/archives.py FOLDER`: both parsers read every source file of the packages that a folder has, as cabal downloads them, and must make the same tree. No package is built, so old ones that nothing can compile any more count as well |

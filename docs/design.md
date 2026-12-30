@@ -50,7 +50,8 @@ that is known before compiling: this fhc, the packages, options, text, and the h
 showed, with their hashes: the files that CPP, splices and the C compiler read, and the modules whose code splices ran. It also lists where a header was looked for before it was found
 (`src/drive/passed_over.blood`), because one that another folder has there would be taken instead. If all is the same here, the module is taken. Object files don't depend
 on the folder and are copied as clones, which take no space. Interface files name headers and object files by their full paths and have a hash of the
-options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. The record of its splices comes along, so
+options, so `moved_iface` puts the new paths and hashes in: every byte is what GHC writes in that folder. No other text in them is touched, and a module whose types have such a path as a text
+isn't kept. The record of its splices comes along, so
 they can run again alone here, too, and a module whose splices gave the same with changed code is kept once more, with the hashes of that code. A module
 stays where it is if its splices do input or output and name no file, if its object file has the project's folder in it (`Paths_NAME`), if it asks CPP whether there is a file (`__has_include`), or if GHC compiled it.
 
@@ -68,7 +69,7 @@ a build fhc copies the new ones to where the options want them. Several programs
 
 **Each process of the exact compiler has the interface files of all packages at hand**, because it finds out in the middle of a
 module which ones it needs. They are in packs, one file for each package, which it maps into memory (`src/drive/packs.blood`,
-`src/exact/hi/pack.blood`). All projects share them, and a pack goes when nobody has used it for 30 days. What the process has
+`src/exact/hi/pack.blood`). All projects share them. A package that is built again, even under the same id, gets a new pack, and a pack goes when nobody has used it for 30 days. What the process has
 once read of an interface file it keeps for the modules that follow; numbers and declarations start anew for each module, so
 that a module comes out as in a process of its own (`src/exact/hi/reuse.blood`).
 
@@ -86,7 +87,8 @@ that comes earlier in GHC's order (`src/ghc/plan.blood`). `ghc -c` always takes 
 
 **A module that doesn't see what is new in an interface stays as it is** (`src/drive/stay.blood`). When an interface comes out different, fhc notes which declarations
 aren't what they were and which names have come into the export list or left it (`src/exact/hi/change.blood`). A module is compiled again if its interface file says
-that it uses one of these declarations, if its text mentions one of these names, or if its splices asked about one of either. For all others only the hashes in the interface file change, to
+that it uses one of these declarations, if its text mentions one of these names, if it is a name that syntax can use without a mention (`guard` in a monad comprehension with
+`RebindableSyntax`, or the `main` of a program), or if its splices asked about one of either. For all others only the hashes in the interface file change, to
 those that GHC would write now. A change without a name, for example an instance for another module's type, concerns every module that reaches it. GHC compares the
 declarations too, but compiles every module again that imports one with a new export list. For a module of another package an interface file has a single hash, so fhc keeps a list
 of its own of the names that are used from the project's other packages (`Store.used_elsewhere`).

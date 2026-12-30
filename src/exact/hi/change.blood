@@ -67,17 +67,20 @@ priv struct ViewDecl { hash: Fingerprint, names: Vec<str> }
 /// `names` are those that stand in the list, with their module and kind, and `words` how a text mentions them and the name that they belong to.
 priv struct ViewExport { names: Vec<str>, words: Vec<str> }
 
-/// Whether a module can take this name from scope without mentioning it, with `RebindableSyntax`, `QualifiedDo` or `OverloadedLabels`.
+/// Whether a module can take this name from scope without mentioning it: with `RebindableSyntax`, `QualifiedDo` or `OverloadedLabels`, or as the program that `Main` is
+/// (`lookupSyntax`, `lookupQualifiedDo`, `lookupIfThenElse` and `checkMain` in GHC).
 priv fn is_unmentioned(name: str) -> bool {
     for n in [
         ">>=", ">>", "return", "fail", "mfix", "join", "fmap", "<*>", "<$$>", "ifThenElse", "fromInteger", "fromRational", "fromString", "fromLabel", "fromList", "fromListN", "toList", "enumFrom"
         "enumFromThen", "enumFromTo", "enumFromThenTo", "negate", "-", "==", ">=", "arr", ">>>", "first", "app", "|||", "loop", "getField", "setField", "mzip", "mgroupWith"
+        "guard", "pure", "main"
     ] { if n == name { return true } }
     false
 }
 
-/// Compares two versions of a module's interface file. If one can't be read, everything may have changed.
-pub fn IfaceChange.between(old: [u8], new: [u8], unit: str, name: str) -> IfaceChange {
+/// Compares two versions of a module's interface file. If one can't be read, everything may have changed. `builtin` is the file with GHC's own names (`Store.initial`). It is
+/// read only if one of them is among the differences.
+pub fn IfaceChange.between(old: [u8], new: [u8], unit: str, name: str, builtin: str) -> IfaceChange needs { std.sys.Fs } {
     let c = IfaceChange.unknown()
     let .Some(a) = IfaceView.of(old, unit, name) else { return c }
     let .Some(b) = IfaceView.of(new, unit, name) else { return c }
@@ -94,21 +97,59 @@ pub fn IfaceChange.between(old: [u8], new: [u8], unit: str, name: str) -> IfaceC
     a.note_fixities(b, mut names)
     b.note_fixities(a, mut names)
     c.old = names.items()
-    c.old.sort()
     let classes = Set.new<str>()
     a.note_classes(b, mut classes)
     b.note_classes(a, mut classes)
     c.classes = classes.items()
-    c.classes.sort()
     let moved = Set.new<str>()
     c.importers = a.note_exports(b, mut moved) || b.note_exports(a, mut moved)
     c.exports = !moved.is_empty()
     c.moved = moved.items()
+    if [c.old.view_of(), c.classes.view_of(), c.moved.view_of()].any({ list => list.any({ n: str => n.starts_with(ONLY_NUMBER) }) }) {
+        let texts = texts_of_numbers(std.sys.Fs.read(builtin) catch { _ => { return IfaceChange.unknown() } })
+        if !name_numbers(texts, mut c.old) || !name_numbers(texts, mut c.classes) || !name_numbers(texts, mut c.moved) { return IfaceChange.unknown() }
+    }
+    c.old.sort()
+    c.classes.sort()
     c.moved.sort()
     for n in c.moved { c.importers = c.importers || is_unmentioned(n) }
     // There must be something, and what has no name concerns everybody. A new declaration that isn't exported concerns nobody.
     if !c.exports && c.old.is_empty() && c.classes.is_empty() && a.decls.len() == b.decls.len() && a.packages == b.packages { c.all = true }
     c
+}
+
+/// An interface file has only a number for the names that GHC knows from the start, such as `map`, `guard` or `Show`. Here this and the number stand for such a name until somebody
+/// needs its text.
+priv const ONLY_NUMBER: str = "\u{1}"
+
+/// Makes all names that an interface file has by their numbers.
+priv fn Store.stand_for_numbers(mut s: Store, file: u32) {
+    for u in s.unknown_numbers(file) {
+        if s.known_name(u).id != 0 { continue }
+        let tag = fhc.exact.unique_tag(u)
+        let space: fhc.exact.Space = if tag == '6' { .Data } else if tag == '2' || tag == '3' { .TcCls } else { .Var }
+        s.names.know(s.names.add(fhc.exact.Name { unique: u, module_: 0, occ: s.intern("$ONLY_NUMBER$u").id, space, sort: .External }))
+    }
+}
+
+/// By the stand-ins, the texts of the names in the image that `Store.initial` reads.
+priv fn texts_of_numbers(move image: Vec<u8>) -> Map<str, str> {
+    let r = fhc.exact.DumpReader.new(move image)
+    let names = r.names("builtin")
+    let out: Map<str, str> = Map.new()
+    if r.is_bad() { return move out }
+    for n in names.names { if n.is_external() { out.insert("$ONLY_NUMBER${n.unique}", std.text.from_utf8_lossy(names.text_of(n.occ))) } }
+    out
+}
+
+/// Puts in the texts of names for their stand-ins. Whether all are known.
+priv fn name_numbers(texts: Map<str, str>, mut names: Vec<str>) -> bool {
+    for i in 0..names.len() {
+        if !names[i].starts_with(ONLY_NUMBER) { continue }
+        let .Some(text) = texts.get_cloned(names[i]) else { return false }
+        names[i] = move text
+    }
+    true
 }
 
 /// Notes the classes of which the other version has other instances.
@@ -159,6 +200,7 @@ priv fn IfaceView.of(bytes: [u8], unit: str, name: str) -> Option<IfaceView> {
     let me = ModId { id: s.names.module_id(s.intern(unit).id, s.intern(name).id) }
     let file = s.add_iface_file(me, bytes)
     if s.read_iface_file(file) != "" { return .None }
+    s.stand_for_numbers(file)
     let f = s.hi.files[file.to_u64()]
     let o = HiOut.new(.Literal)
     o.bool(f.orphan)
@@ -402,16 +444,34 @@ pub fn mentioned(text: [u8], names: Vec<str>) -> Option<str> {
 priv fn has_word(text: [u8], word: [u8]) -> bool {
     if word.len() == 0 { return false }
     let symbol = is_symbol(word[0])
+    let plain = !word.any({ c: u8 => c > 127 })
+    // With `MagicHash`, `x#y` is two names.
+    let hash = !symbol && word[word.len() - 1] == '#'
     loop (from: u64 = 0) {
         let at = std.bytes.find(text, from, text.len(), word)
         if at + word.len() > text.len() { return false }
         let before = if at == 0 { ' ' } else { text[at - 1] }
         let after = if at + word.len() == text.len() { ' ' } else { text[at + word.len()] }
-        // In front there can be a quote for a splice, and a module's name with a dot. Letters that aren't ASCII count as the end of a word.
-        let longer = if symbol { is_symbol(before) && before != '.' || is_symbol(after) } else { is_letter(before) || is_letter(after) || after == '\'' }
+        // In front there can be a quote for a splice, a module's name with a dot, and for an operator a name like `x#`. Letters and symbols that aren't ASCII count as the
+        // end of a word. A word that has some itself is mentioned wherever it stands: nobody looks here whether what is beside it belongs to it.
+        let longer = if !plain { false } else if symbol { is_symbol(before) && before != '.' && before != '#' || is_symbol(after) } else { is_inside_name(text, at) || !hash && (is_letter(after) || after == '\'') }
         if !longer { return true }
         continue(at + 1)
     }
+}
+
+/// How far `is_inside_name` looks. No name is longer.
+priv const LONGEST_NAME: u64 = 1000
+
+/// Whether the name or number that ends in front of a place is a name, which then goes on there. A name can follow a number at once: `max 1x` is `max 1 x`.
+priv fn is_inside_name(text: [u8], at: u64) -> bool {
+    if at == 0 || !is_letter(text[at - 1]) { return false }
+    let start = at - 1
+    while start > 0 && (is_letter(text[start - 1]) || text[start - 1] == '\'') {
+        start -= 1
+        if at - start > LONGEST_NAME { return false }
+    }
+    !(text[start] >= '0' && text[start] <= '9' || text[start] == '\'')
 }
 
 priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
@@ -425,6 +485,10 @@ test "names in a text" {
     let text = std.bytes.of_str("f = g' . M.h <$$> ''T ++ x `M.op` a:&:b M.+ 1")
     for n in ["f", "g'", "h", "T", "x", "op", ":&:", "<$$>", "++", "+"] { assert mentioned(text, [n.clone()]) == .Some(n.clone()) }
     for n in ["g", "o", "p", "&", "<$$", ":", "$$", "M.h1", ""] { assert mentioned(text, [n.clone()]) is .None }
+    // Names that aren't ASCII, names right behind a number, and those that end in `#` or stand behind one that does
+    let odd = std.bytes.of_str("k = succ∘pred; d = max 1x 0xfg a1b; é2 = u#v w#+1; f'y")
+    for n in ["∘", "pred", "succ", "x", "g", "é2", "u#", "v", "+"] { assert mentioned(odd, [n.clone()]) is .Some(_) }
+    for n in ["b", "1b", "a", "uc"] { assert mentioned(odd, [n.clone()]) is .None }
     assert mentioned(text, ["nothing", "T"]) is .Some(_) && mentioned(text, []) is .None && mentioned([], ["T"]) is .None
 }
 
