@@ -35,8 +35,9 @@ the user's own.
 A wrong command gets GHC's words: options that don't exist, with those that are spelled alike, wrong values, modes that exclude each other, packages and files that aren't
 there. The same goes for the options in a module's `OPTIONS_GHC`.
 
-One thing is different: a message about a module that another program writes (`-F`) names the module's own file, such as `Knot.hs:8:9`. GHC names its temporary copy,
+Two things are different. A message about a module that another program writes (`-F`) names the module's own file, such as `Knot.hs:8:9`. GHC names its temporary copy,
 `/tmp/ghc63527_0/ghc_1.hspp:8:9`, which is gone by then.
+And `-Rghc-timing` prints GHC's line with the time and memory that fhc took. In `fhc build` this option does nothing.
 
 ## What goes to the real GHC
 
@@ -46,8 +47,8 @@ One thing is different: a message about a module that another program writes (`-
 |---|---|
 | `-e`, `--interactive` | They run Haskell code inside of GHC, so GHC has to start anyway. |
 | `-prof` | One profiles a program once it is finished, not after each change, and then it should be optimized, too. |
-| plugins | A plugin is Haskell code that works on GHC's own data in memory. One of the 157 packages that we test with has one. |
-| signatures (Backpack) | None of the 157 packages has them. |
+| plugins | A plugin is Haskell code that works on GHC's own data in memory. About 20 of the 2,000 most popular packages on Hackage use one, most of them only in their tests. |
+| signatures (Backpack) | One of these 2,000 packages needs them. |
 | `-fvalidate-ide-info` | It has GHC look for mistakes of its own in the `.hie` files that it writes. |
 
 **Not there yet:**

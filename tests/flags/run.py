@@ -284,8 +284,10 @@ def answer(program, case, with_option=True):
 
 
 def without_places(found):
-    """GHC's folder for temporary files has another name each time, and a program after `-pgmF` can show it."""
+    """GHC's folder for temporary files has another name each time, and a program after `-pgmF` can show it. Times differ, too."""
     found['err'] = re.sub(r'/[^\s:]*/ghc\d+_\d+/', '@TMP@/', found['err'])
+    # `-Rghc-timing` tells how long it took.
+    found['err'] = re.sub(r'<<ghc: .* :ghc>>', lambda m: re.sub(r'\d[\d.]*', 'N', m[0]), found['err'])
     return found
 
 

@@ -181,7 +181,7 @@ wrong directory when a test suite of the same package uses it.
 | `user-config` | One needs it once, after an upgrade of cabal. |
 | `man` | It prints cabal's manual page, which isn't about fhc. |
 | `v1-build` and all others that begin with `v1-` | They are cabal's old way of working, and it keeps them only for old scripts. |
-| packages with `signatures` (Backpack), the build type `Make` | None of the 157 packages that we test with has either. |
+| packages with `signatures` (Backpack), the build type `Make` | Of the 2,000 most popular packages on Hackage, one has signatures and one has this build type. |
 | checkouts with darcs, Mercurial, Subversion and others | Those packages name 153 repositories, and 151 of them are git's. |
 | downloads with anything but curl | Every Mac has curl. |
 | signed repositories at a `file:` address | Signatures protect what comes through a network. Archives on the own disk work as a `file+noindex:` repository. |
