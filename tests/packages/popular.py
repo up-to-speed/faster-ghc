@@ -16,7 +16,8 @@ in the index that `fhc update` got last. If that doesn't help either, it may ign
 is an old one without bounds, the next call of `fetch` takes the next of these ways that leads to other versions. One more is mtl 2.2.2, the last one whose modules also export `Control.Monad`,
 if that is what it misses.
 
-Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE."""
+Needs what `snapshot.py fetch` gets. The list and the results are in list/popular.json and popular/ in $FHC_SNAPSHOT_PLACE. With FHC_POPULAR_RESULTS=other-ghc in the environment, `run` puts them into
+other-ghc/ there: for times with the GHC and cabal that ghcup installs, if others are first on PATH otherwise. The report compares both."""
 import csv, functools, hashlib, io, json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,7 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import picture, snapshot, times
 
-LIST, RESULTS, CHOOSING = snapshot.LIST + '/popular.json', snapshot.PLACE + '/popular', snapshot.PLACE + '/choosing'
+LIST, CHOOSING = snapshot.LIST + '/popular.json', snapshot.PLACE + '/choosing'
+RESULTS, OTHER = f'{snapshot.PLACE}/{os.environ.get("FHC_POPULAR_RESULTS") or "popular"}', snapshot.PLACE + '/other-ghc'
 TOP = snapshot.LIST + '/top.json'
 PAGE, LINES, PICTURE = (f'{snapshot.ROOT}/docs/popular.{end}' for end in ('md', 'csv', 'svg'))
 PICTURED = (('first', 'From nothing'), ('edit', 'After a change in one module'))
@@ -250,6 +252,18 @@ def at(share, values):
 def said(seconds): return f'{seconds / 3600:.1f} h' if seconds >= 36000 else f'{seconds / 60:.0f} min' if seconds >= 600 else f'{seconds:.0f} s' if seconds >= 20 else f'{seconds:.1f} s' if seconds >= 1 else f'{seconds:.2f} s'
 
 
+def with_other_ghc(lines):
+    """What the packages say that were also timed with ghcup's GHC and cabal: medians, and how many times as fast fhc is"""
+    pairs = [(l.times, r['times']) for l in lines if l.times and times.is_complete(r := snapshot.read_json(f'{OTHER}/{l.name}.json', {}))]
+    pairs = [(a, b) for a, b in pairs if all('edit' in t[who] for t in (a, b) for who in ('fhc', 'cabal'))]
+    if len(pairs) < 10: return []
+    half = lambda which, what: said(at(0.5, [p[which]['cabal'][what]['seconds'] for p in pairs]))
+    faster = lambda which, what: at(0.5, [p[which]['cabal'][what]['seconds'] / p[which]['fhc'][what]['seconds'] for p in pairs])
+    return ['', f'GHC and cabal come from Nix on this Mac, whose GHC starts the C compiler and the linker through slower scripts. {len(pairs)} packages, chosen by chance, were also timed with those that ghcup installs: '
+            f'from nothing half of them then take cabal less than {half(1, "first")}, instead of {half(0, "first")}, and after a change less than {half(1, "edit")}, instead of {half(0, "edit")}. '
+            f'So fhc is {faster(1, "first"):.0f} and {faster(1, "edit"):.0f} times as fast there, instead of {faster(0, "first"):.0f} and {faster(0, "edit"):.0f} times.']
+
+
 def report(words):
     known = results()
     lines = [Line(p, known.get(p['name'], {})) for p in snapshot.read_json(LIST, {'packages': []})['packages']]
@@ -336,6 +350,7 @@ def tables(lines):
     unplugged = [g for l in timed if l.times.get('battery') and (g := l.clock())]
     if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.'
                        + (f' {len(unplugged):,} packages were measured on battery, half of them at {at(0.5, unplugged):.1f} GHz or less.' if unplugged else '')]
+    out += with_other_ghc(lines)
     earlier = sum('with' in l.result['times'] for l in timed)
     if earlier: out += ['', f'The times of {earlier:,} packages were taken before the last repairs of fhc; the files were compared with the last version.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]

@@ -8,13 +8,16 @@ optimization, as it does by default.
 Both compile without optimization. `optimization: False` isn't enough for that: many packages have `-O2` among their `ghc-options`. fhc leaves it out, and cabal gets `-O0` after it.
 
 A package with a `configure` script or a `Setup.hs` of its own is built by fhc's cabal, which does what the real one does, with fhc in the place of `ghc`. Both build it as cabal does by default then,
-for static and shared code, with the options that the package asks for, and take what it needs from one store.
+for static and shared code, with the options that the package asks for, and take what it needs from the same store. In it is nothing but that.
 
 Both may use `JOBS` processors. cabal compiles components side by side if they don't need each other, but the modules of a component one after another: by default it gives `ghc --make` no `-j`."""
 import fcntl, hashlib, itertools, json, os, re, shutil, statistics, subprocess, threading, time
 
 import snapshot
 
+# Raised when builds are measured in another way, so that earlier times can't stand beside later ones. 2: what other packages need no longer makes the builds of this one longer. C libraries come from one
+# folder, as Homebrew's do, because the linker and `pkg-config` look into all there are, and the stores hold nothing but what the package needs (`own_store`, `own_cache`).
+WAY = 2
 # The lines of components that cabal builds side by side can be mixed, as in `[[27 of 31 of 48] Compiling34]`. The word itself stays whole.
 COMPILED = re.compile(r'(?<![A-Za-z])Compiling(?![a-z])')
 JOBS = 4
@@ -27,16 +30,20 @@ def measure(p):
     """Notes the times for a package that fhc has built (`snapshot.Package`), but none if the Mac has run on battery meanwhile, where it is slower.
     With `TIMES_ON_BATTERY=1` it takes them there, too, and says so in the result."""
     if on_battery(): return
-    r = p.result['times'] = {'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
+    r = p.result['times'] = {'way': WAY, 'jobs': JOBS, 'load': round(os.getloadavg()[0], 1)}
     if discharging(): r['battery'] = True
     edited = module_to_edit(p)
     if edited: r['edited'] = edited
     libraries = None if 'by cabal' in p.result else database(p)
+    # Without `libraries`, fhc's cabal builds the package although Hackage calls its build type Simple. Then its store is in the package's own home and holds nothing else.
+    store, cache = (own_store(p, '/dist-newstyle'), {}) if p.store else ([], {'FHC_CACHE': own_cache(p)} if libraries is not None else {})
     needs = libraries is None or needs_programs(p)
     written = written_sources(p, '/dist-newstyle')
     clock = Clock(p)
     delete_all(p)
-    r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *p.store, 'build', 'all', f'-j{JOBS}'], edited)
+    r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *store, 'build', 'all', f'-j{JOBS}'], edited, **cache)
+    if made := made_in(cache['FHC_CACHE'] + '/store' if cache else p.folder + '/store'): r['fhc']['others'] = made
+    if cache and not p.options.keep: shutil.rmtree(cache['FHC_CACHE'], ignore_errors=True)
     delete_all(p)
     r['cabal'] = by_cabal(p, edited, libraries, needs)
     if written: p.result['written'] = compared_sources(written, written_sources(p, '/dist-cabal'))
@@ -132,7 +139,7 @@ def delete_all(p):
     shutil.rmtree(p.folder + '/dist-newstyle', ignore_errors=True)
 
 
-def rounds(p, who, words, edited, limit=None):
+def rounds(p, who, words, edited, limit=None, **env):
     """What each of the three builds took: seconds, those of processors, and how many modules were compiled. A build that fails or takes longer than `limit` seconds is the last one."""
     done = {}
     for what in ('first', 'nothing', 'edit'):
@@ -140,12 +147,18 @@ def rounds(p, who, words, edited, limit=None):
             if not edited: break
             before = snapshot.read(f'{p.folder}/{edited}')
             with open(f'{p.folder}/{edited}', 'ab') as f: f.write(COMMENT)
-        got = p.command(f'{who}-{what}', words, seconds=limit or snapshot.Limits.seconds * 4)
+        got = p.command(f'{who}-{what}', words, seconds=limit or snapshot.Limits.seconds * 4, **env)
         if what == 'edit':
             with open(f'{p.folder}/{edited}', 'wb') as f: f.write(before)
         if got.code or got.why: return {**done, 'failed': f'{what}: {got.why or snapshot.message(got.text)}'}
         done[what] = {'seconds': round(got.seconds, 3), 'processor': round(got.processor, 2), 'modules': len(COMPILED.findall(got.text))}
+        if who == 'fhc' and (left := left_to_ghc(p)): done[what]['by_ghc'] = left
     return done
+
+
+def left_to_ghc(p):
+    """How many modules GHC has compiled in the build that fhc has just done. If there are more than in the build that was compared, something was wrong."""
+    return sum(bool(m['refused']) for m in snapshot.read_json(p.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules'])
 
 
 def module_to_edit(p):
@@ -178,8 +191,11 @@ def database(p, confs=None):
         # A library inside a package has a name of its own, and `package-name` is the package.
         names.add((field(text, 'package-name') or field(text, 'name'))[0])
         left += [f for d in field(text, 'depends') if os.path.exists(f := f'{os.path.dirname(conf)}/{d}.conf')]
-    subprocess.run([snapshot.tool('ghc-pkg'), 'recache', f'--package-db={to}'], env=snapshot.environment(p.folder, p.folder + '/home'), check=True, capture_output=True)
+    recache(p, to)
     return sorted(names)
+
+
+def recache(p, database): subprocess.run([snapshot.tool('ghc-pkg'), 'recache', f'--package-db={database}'], env=snapshot.environment(p.folder, p.folder + '/home'), check=True, capture_output=True)
 
 
 def named_place(p):
@@ -208,26 +224,67 @@ def needs_programs(p):
     return any(c.get('exe-depends') for u in plan if u.get('style') == 'local' for c in (u, *u.get('components', {}).values()))
 
 
+def own_store(p, dist):
+    """The option for a store with nothing in it but what this package needs by the plan in the folder `dist`, as links into the store that all packages share. cabal reads the descriptions of everything in its store for
+    each component that it configures, which takes 0.6 s with 1,300 packages, and GHC reads them at each start."""
+    shared, own = snapshot.CACHE + '/original', p.folder + '/store'
+    shutil.rmtree(own, ignore_errors=True)
+    os.mkdir(own)
+    units = [u['id'] for u in snapshot.read_json(f'{p.folder}{dist}/cache/plan.json', {'install-plan': []})['install-plan'] if u['type'] == 'configured' and u.get('style') == 'global']
+    for compiler in {c for c in os.listdir(shared) if c.startswith('ghc-') for u in units if os.path.isdir(f'{shared}/{c}/{u}')}:
+        there, here = f'{shared}/{compiler}', f'{own}/{compiler}'
+        os.makedirs(here + '/package.db')
+        for u in units:
+            if os.path.isdir(f'{there}/{u}'): os.symlink(f'{there}/{u}', f'{here}/{u}')
+            if os.path.exists(f'{there}/package.db/{u}.conf'): shutil.copy(f'{there}/package.db/{u}.conf', here + '/package.db')
+        recache(p, here + '/package.db')
+    return [f'--store-dir={own}']
+
+
+def own_cache(p):
+    """The same for fhc: a folder for what it keeps, with links to the shared one, but in its store is only what `database` has found out."""
+    # The path is short, because that of a server's socket can have 103 bytes. Otherwise GHC would compile modules with splices.
+    shared, own, needed = snapshot.CACHE, f'{snapshot.CACHE}/own/{hashlib.sha256(p.id.encode()).hexdigest()[:8]}', set(os.listdir(p.folder + '/packages.db'))
+    shutil.rmtree(own, ignore_errors=True)
+    os.makedirs(own + '/store')
+    for x in set(os.listdir(shared)) - {'store', 'original', 'own'}: os.symlink(f'{shared}/{x}', f'{own}/{x}')
+    for compiler in os.listdir(shared + '/store'):
+        there, here = f'{shared}/store/{compiler}', f'{own}/store/{compiler}'
+        os.mkdir(here)
+        libraries = set(os.listdir(there + '/package.db'))
+        for x in os.listdir(there):
+            if x != 'package.db' and (x + '.conf' not in libraries or x + '.conf' in needed): os.symlink(f'{there}/{x}', f'{here}/{x}')
+        shutil.copytree(p.folder + '/packages.db', here + '/package.db')
+    return own
+
+
+def made_in(store):
+    """What a build has put into such a store. Then it has done more than the other one."""
+    places = [f'{store}/{c}/{x}' for c in os.listdir(store) for x in os.listdir(f'{store}/{c}') if x not in ('package.db', 'incoming', 'lib')] if os.path.isdir(store) else []
+    return sorted(os.path.basename(x) for x in places if os.path.isdir(x) and not os.path.islink(x))
+
+
 def by_cabal(p, edited, libraries, needs, more=(), limit=None):
     """The times of cabal, with `more` options and `limit` seconds for each build. If it `needs` something of its own, such as programs that make source files, it builds that before. `libraries` are those of the database, or None if
     it takes all from its own store."""
-    words = [snapshot.tool('cabal'), f'--store-dir={snapshot.CACHE}/original', 'build', 'all', f'-j{JOBS}', *more, f'--builddir={p.folder}/dist-cabal']
+    cabal, words = snapshot.tool('cabal'), ['build', 'all', f'-j{JOBS}', *more, f'--builddir={p.folder}/dist-cabal']
     if libraries is not None: words.append(f'--project-file={project(p, libraries)}')
     if needs:
-        got = p.command('cabal-needs', [*words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
+        got = p.command('cabal-needs', [cabal, f'--store-dir={snapshot.CACHE}/original', *words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
         if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
+    store = own_store(p, '/dist-cabal')
     # What an earlier build with other options has left would spare this one its work.
     shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
-    done = rounds(p, 'cabal' + ''.join(more), words, edited, limit)
+    done = rounds(p, 'cabal' + ''.join(more), [cabal, *store, *words], edited, limit)
     plan = snapshot.read_json(p.folder + '/dist-cabal/cache/plan.json', {'install-plan': []})['install-plan']
-    # It has just put something into its store that fhc's plan doesn't have. The next time that is there.
+    # It has just built something for its store that fhc's plan doesn't have. The next time that is there.
     if not needs and any(u['type'] == 'configured' and u.get('style') == 'global' for u in plan):
         shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
         return by_cabal(p, edited, libraries, True, more, limit)
     built = [u for u in plan if u['type'] == 'configured' and u.get('style') == 'local']
     done['components'] = sorted({c for u in built if u['pkg-name'] == p.name for c in ([u['component-name']] if 'component-name' in u else u.get('components', {}))})
     # These it has built itself in the time that was measured, so the comparison isn't fair.
-    others = sorted({u['pkg-name'] for u in built} - {p.name})
+    others = sorted({u['pkg-name'] for u in built} - {p.name}) + made_in(p.folder + '/store')
     if others: done['others'] = others
     return done
 
@@ -249,10 +306,11 @@ def project(p, libraries):
 
 
 def is_complete(r):
-    """Whether both have done all three builds, of the same components. The numbers of modules can differ a little: lines of components that cabal builds side by side get mixed."""
+    """Whether both have done all three builds, of the same components, measured in the present way. The numbers of modules can differ a little: lines of components that cabal builds side by side get mixed."""
     t = r.get('times', {})
+    if t.get('way', 1) != WAY: return False
     ours, theirs = t.get('fhc', {}), t.get('cabal', {})
-    if not all('first' in x and 'nothing' in x and 'failed' not in x for x in (ours, theirs)) or 'others' in theirs: return False
+    if not all('first' in x and 'nothing' in x and 'failed' not in x for x in (ours, theirs)) or 'others' in ours or 'others' in theirs: return False
     return theirs['components'] == r['components'] if 'components' in theirs else ours['first']['modules'] == theirs['first']['modules']
 
 

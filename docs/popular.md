@@ -167,11 +167,15 @@ GHC 9.8 and nobody has adapted them.
   that both do the same work. A module that asks for it in its source is optimized by both.
 - **All that a package needs is there before the clock starts.** cabal gets the packages that fhc has built, in a package database with nothing else, so both read the same files. fhc has built
   the package once before, for the comparison of files. So the files are in memory, for cabal, too, and fhc knows already what `pkg-config` and the C compiler say about the C libraries that a
-  few packages need. It keeps such answers for all projects; cabal asks each time.
+  few packages need. It keeps such answers for all projects; cabal asks each time. fhc also keeps the interfaces of those packages in one file that it reads faster. Where that is missing, a build
+  takes 0.02 to 0.24 s longer, once.
+- **Nothing else is there.** cabal reads the descriptions of all packages in its store for each component, GHC reads them whenever it starts, and the linker looks for each library in every folder that it gets. With
+  everything that 2,000 packages need in one store, some builds took twice as long, with fhc as well. So the stores of both hold nothing but what the package needs, and all C libraries are in one
+  folder, as with Homebrew.
 - **Programs that make source files are there, too.** For cabal they are built with optimization, as it does by default. fhc has `happy`, `alex` and `hsc2hs` inside.
 - **Both make shared code only**, as fhc does. That is to cabal's advantage: by default it has GHC make each module's code twice, for shared and for static libraries.
 - **A package with a `configure` script or a `Setup.hs` of its own** is built by fhc's cabal, which does what the real one does, with fhc in the place of `ghc`. Both build it as cabal does by
-  default then: for shared and static libraries, and with `-O2` if its description asks for that. Both take what it needs from one store.
+  default then: for shared and static libraries, and with `-O2` if its description asks for that. Both take what it needs from the same store.
 - **"A change in one module"** is a comment that is added to a module of the library, always the same one, chosen by chance.
 - **Both may use four processors.** cabal compiles the modules of a component one after another unless its user asks for something else; fhc compiles those side by side that don't need
   each other.
