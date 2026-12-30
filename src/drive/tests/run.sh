@@ -403,6 +403,29 @@ printf 'foreign import ccall "far" far :: IO Int\nmain :: IO ()\nmain = far >>= 
 check "fhc's own linker finds a C library through LIBRARY_PATH" 0 '!leaves' env "LIBRARY_PATH=$tmp/none:$tmp/far/lib" "$fhc" build -v
 check "and the program runs" 0 '^7$' sh -c 'dist-newstyle/build/*/*/far-1/x/far/build/far/far'
 fi
+# With many C libraries it takes half a second to ask pkg-config about all of them, which a plan needs if a package says `pkgconfig-depends`. Other projects get to know the answer, until a file changes.
+mkdir -p "$tmp/pc/"{bin,known,one,two}; cd "$tmp/pc" || exit 1
+cat >bin/pkg-config <<'END'
+#!/bin/sh
+here=$(cd "$(dirname "$0")/.." && pwd)
+case $1 in
+  --version) echo 0.29.2 ;;
+  --variable*) echo "$here/known" ;;
+  --list-all) echo asked >>"$here/log"; echo "thing    Thing - a thing" ;;
+  --modversion) sed -n 's/^Version: //p' "$here/known/thing.pc" ;;
+  *) echo ;;
+esac
+END
+chmod +x bin/pkg-config; printf 'Name: thing\nDescription: a thing\nVersion: 1.5\n' >known/thing.pc
+for p in one two; do
+    printf 'cabal-version: 2.4\nname: %s\nversion: 1\nlibrary\n  exposed-modules: M\n  build-depends: base\n  pkgconfig-depends: thing >= 1.2\n  default-language: Haskell2010\n' $p >$p/$p.cabal
+    printf 'module M where\n' >$p/M.hs; printf 'packages: .\n' >$p/cabal.project
+done
+with_thing() { (cd "$1" && PATH=$tmp/pc/bin:$PATH "$fhc" build all) && echo "asked $(grep -c . log) times"; }
+check "a package with a C library that pkg-config knows is built" 0 '^asked 1 times$' with_thing one
+check "and pkg-config isn't asked again for the next project" 0 '^asked 1 times$' with_thing two
+printf 'Name: thing\nDescription: a thing\nVersion: 1.15\n' >known/thing.pc; rm -r two/dist-newstyle
+check "but it is once it knows another version" 0 '^asked 2 times$' with_thing two
 # What the project's settings say about programs, tools and suites. alex is a script here that makes a module of the words it gets. A folder is meant from the package's folder on, and
 # what is said about a package by its name counts more than the command line.
 mkdir -p "$tmp/told/tools" "$tmp/told/p/"{app,inc}; cd "$tmp/told" || exit 1
