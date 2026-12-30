@@ -48,6 +48,8 @@ def measure(p):
     if cache:
         p.command('fhc-before', build, seconds=snapshot.Limits.seconds * 4, **cache)
         delete_all(p)
+    # Those servers for splices, too, that fhc has started in the place of `ghc` when these files were made before: `fhc clean` ends only a project's own.
+    p.end_programs()
     # With `FHC_GHC_WHY`, fhc says in the place of `ghc` which modules it leaves to GHC (`left_to_ghc`).
     r['fhc'] = {**rounds(p, 'fhc', build, edited, FHC_GHC_WHY='1', **cache), 'way': FHC_WAY}
     if made := made_in(cache['FHC_CACHE'] + '/store' if cache else p.folder + '/store'): r['fhc']['others'] = made
