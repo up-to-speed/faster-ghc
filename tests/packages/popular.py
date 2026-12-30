@@ -22,11 +22,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import snapshot, times
+import picture, snapshot, times
 
 LIST, RESULTS, CHOOSING = snapshot.LIST + '/popular.json', snapshot.PLACE + '/popular', snapshot.PLACE + '/choosing'
 TOP = snapshot.LIST + '/top.json'
-PAGE, LINES = snapshot.ROOT + '/docs/popular.md', snapshot.ROOT + '/docs/popular.csv'
+PAGE, LINES, PICTURE = (f'{snapshot.ROOT}/docs/popular.{end}' for end in ('md', 'csv', 'svg'))
+PICTURED = (('first', 'From nothing'), ('edit', 'After a change in one module'))
 BEGIN, END = '<!-- written by tests/packages/popular.py report --write -->', '<!-- end -->'
 # How a package got its version
 STACKAGE, WITH_GHC, PINNED, FREE, NEW, NONE = 'as in the snapshot', 'as with GHC', 'chosen beside the snapshot', 'chosen alone', 'chosen from the newest', 'none for GHC 9.8.4'
@@ -253,6 +254,8 @@ def report(words):
     known = results()
     lines = [Line(p, known.get(p['name'], {})) for p in snapshot.read_json(LIST, {'packages': []})['packages']]
     if words != ['--write']: print(tables(lines)); return
+    timed = [l for l in lines if l.times]
+    if timed: snapshot.write(PICTURE, picture.picture(f'Build times of {len(timed):,} packages', [(title, [[x for l in timed if (x := l.seconds(who, what)) is not None] for who in ('cabal', 'fhc')]) for what, title in PICTURED], said))
     snapshot.write(PAGE, snapshot.put(snapshot.read(PAGE).decode(), BEGIN, END, tables(lines)))
     out = io.StringIO()
     csv.writer(out, lineterminator='\n').writerows([COLUMNS, *(l.cells() for l in lines)])
@@ -303,6 +306,10 @@ def tables(lines):
         of = [(l.seconds('fhc', what), l.seconds('cabal', what)) for l in timed if l.seconds('fhc', what) is not None and l.seconds('cabal', what) is not None]
         ours, theirs = [a for a, _ in of], [b for _, b in of]
         out.append(f'| {title} | {said(at(0.5, ours))} | {said(at(0.5, theirs))} | {said(at(0.95, ours))} | {said(at(0.95, theirs))} | {said(sum(ours))} | {said(sum(theirs))} | {at(0.5, [b / a for a, b in of]):.0f} |')
+    if timed:
+        half = lambda who, what: said(at(0.5, [x for l in timed if (x := l.seconds(who, what)) is not None]))
+        words = '; '.join(f'{title[0].lower() + title[1:]}, half take cabal less than {half("cabal", what)} and fhc less than {half("fhc", what)}' for what, title in PICTURED)
+        out += ['', f'![Build times of {len(timed):,} packages: {words}.]({os.path.basename(PICTURE)})']
     all_built = sum(l.is_built for l in lines if l.rank <= 2000)
     if timed and len(timed) < all_built:
         out += ['', f'So far times have been taken of {len(timed):,} of the {all_built:,} packages that fhc builds: first of one in eight, chosen by chance, then of the rest of the 200 most popular ones, then of the others.']
