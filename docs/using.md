@@ -84,7 +84,8 @@ Messages, exit codes and test logs follow cabal's and GHC's format. These things
 ### Programs aren't optimized
 
 - **fhc ignores `-O` settings in `.cabal` and project files**, because optimizing takes most of a build's time. Pass `-O1` if you want it. Results for `-O0` and `-O1` are
-  kept side by side. A module of your project whose source asks for it (`{-# OPTIONS_GHC -O2 #-}`) is optimized in any case.
+  kept side by side. A module of your project whose source asks for it (`{-# OPTIONS_GHC -O2 #-}`) is optimized in any case. So is a component whose `ghc-options` name the plugin
+  of `inspection-testing`, which tests what the optimizer makes of the code; its project gets optimized packages from the start.
 - **fhc ignores settings for files that it doesn't make**: `library-profiling`, `static`, `shared`, `library-for-ghci`, `split-sections`, `executable-stripping`, `library-stripping`,
   `build-info` and `documentation`. It follows the others in project files, in `~/.config/cabal/config` and on the command line, such as `test-options`, `extra-include-dirs` or
   `alex-options`.
