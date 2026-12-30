@@ -197,6 +197,7 @@ fhc says so on standard error, then cabal gets the same words:
 - **Packages** whose settings ask for `profiling`, `coverage` or `executable-static`.
 - **Components** that are foreign libraries or `detailed` test suites, or that have signatures
   (Backpack), `.chs` files (`c2hs`) or `-prof`.
+- **Projects that use a package from a database of their own** (`package-dbs`).
 - **Projects** with a package whose `cabal-version` is newer than the Cabal library that comes with the project's GHC.
 - **Projects with a compiler plugin of their own**, or a mixin for one of their own packages, if the GHC isn't 9.8.4: then one GHC process compiles all packages, and it can do neither.
 - **Targets** that name nothing in the project: cabal has the words for that.
