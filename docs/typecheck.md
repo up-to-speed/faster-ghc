@@ -63,7 +63,7 @@ time ([hi.md](hi.md) has the rules for interface files). In the type checker thi
 - **Which evidence a solved implication needs** is worked out when something looks at the list that `solveNestedImplications` gives back: `superClassesMightHelp`, the next round of
   the solver, the parent's `isSolvedWC`, or the end of the run. The last implication comes first.
 - **What only the final zonk looks at** waits in `tc.unread`, in the order of the bindings it belongs to: numbers of the variables in wrappers (`newSysLocalIds`), types with an unread
-  synonym, casts of patterns for data instances. Add bindings to the module with `tc.add_first` and `tc.add_last`, which keep that order. Names in the bindings for `Typeable` wait in
+  synonym, casts of patterns for data instances, the type of a method that an instance has no code for. Add bindings to the module with `tc.add_first` and `tc.add_last`, which keep that order. Names in the bindings for `Typeable` wait in
   `tc.unread_reps`.
 - **Call stacks as evidence** stay `PushCall` nodes until `s.ev_term_at(t)` makes the expression: the solver asks for its free variables (`tc.look_at_needs`), or the zonk for all of it.
 - **What inferring the context of a derived instance needs** is worked out when it is emitted (`PredSpec` in `tc/deriv_utils.blood`).

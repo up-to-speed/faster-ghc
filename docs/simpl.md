@@ -120,6 +120,7 @@ the simple optimiser and substitutions take none of their own. But they are ofte
 | the variables that a pattern has for unpacked fields | the occurrence analyser comes to it (`look_at_late`) |
 | the variables of the arm that `refineDefaultAlt` makes of a default | the simplifier uses the arm. They come one by one, and each type is looked at before the next number is taken (`LatePat`) |
 | types and declarations in interface files ([hi.md](hi.md)) | something looks at them: `tryEtaReduce` at the type of a body only once an argument fits, `rebuildCall` at a function's result type only after the last argument it knows about |
+| the coercion of a newtype whose constructor a match takes off, if its declaration is unread (`s.unwrap_newtype_later`) | the occurrence analyser comes to it, so never if nothing uses the field. Before that `exprType` looks at it for a `let` around the match, and `needsCaseBinding` if the field may be unlifted (`s.look_at_cast`) |
 | what `makeTrivial` finds out about the variables that it makes | all arguments have theirs (`finish_named`) |
 | the values of bindings at the top level, for SpecConstr | a later binding looks at its environment. Nobody asks for the last ones (`values_so_far`) |
 | the numbers of local functions that move to the top level | something looks at them, or at the levels of an expression inside their scope (`look_at_levels`) |
