@@ -9,6 +9,7 @@ The kinds of modules (all, if none is given; `modules.py` makes them from what `
   values        40 values of a library module, each bound once more without a signature
   calls         the functions among these, called with all their arguments. With --option=-O this reads their unfoldings
   classes       an instance without methods
+  instances     20 instances, each asked for at its own type
   exports       a library module exported once more as a whole
   deriving      types with a field of a library type that derive all there is to derive
   reify         what a splice hears about a type, a class or a family

@@ -136,6 +136,17 @@ def classes(l):
         yield f'{home}.{name}', module(OWN_TYPES, ' '.join([f'instance {head}'] + types), '', f'type Both {vs} = ({head} {vs}, Show Int)', imports=[f'import qualified "{package}" {module_} as Q'], language=language)
 
 
+def instances(l, size=20):
+    """Every instance asked for at its own type, given what its context wants."""
+    language = EVERYTHING.replace(' #-}', ', ConstraintKinds, QuantifiedConstraints, FlexibleContexts, AllowAmbiguousTypes, UndecidableInstances #-}')
+    every = sorted(l.lines['instance'])
+    for i in range(0, len(every), size):
+        b = ['data Has c where { Has :: c => Has c }', '']
+        for j, (_, variables, context, head) in enumerate(every[i:i + size], i):
+            b += [f'i{j} :: ' + (f'forall {variables}. ' if variables else '') + (f'{context} => ' if context != '()' else '') + f'Has ({head})', f'i{j} = Has', '']
+        yield f'{every[i][3]} and more', module(*b, imports=['import Prelude ()'] + [f'import qualified {m}' for m in dict.fromkeys(m for x in every[i:i + size] for m in x[0].split(','))], language=language)
+
+
 def exports(l):
     """Each library module exported once more as a whole."""
     for package, module_ in l.lines['module']:
@@ -199,6 +210,6 @@ def deriving(_):
             ]: yield f'{t.replace("X.", library + ".")}: {what}', module(*b, imports=[f'import {d}' for d in DERIVABLE] + [f'import qualified {library} as X'], language=DERIVING)
 
 
-KINDS = {'matches': matches, 'records': records, 'values': values, 'calls': calls, 'classes': classes, 'exports': exports, 'deriving': deriving, 'reify': reify, 'reify-values': reify_values}
+KINDS = {'matches': matches, 'records': records, 'values': values, 'calls': calls, 'classes': classes, 'instances': instances, 'exports': exports, 'deriving': deriving, 'reify': reify, 'reify-values': reify_values}
 # What GHC doesn't accept in these is left out: a line, or a paragraph.
-TRIMMED = ('records', 'values', 'calls', 'reify-values')
+TRIMMED = ('records', 'values', 'calls', 'instances', 'reify-values')
