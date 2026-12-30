@@ -38,7 +38,7 @@ project's modules use a plugin, GHC compiles everything.
 line of JSON for each module and reads one back. If the process crashes, only that module's work is lost.
 
 **All processes share one limit on memory** (`src/drive/memory.blood`), because a generated parser can need ten times as much as other modules. Together they may
-take half of the machine's memory, at most 16 GB (`FHC_MEMORY`). If they take more, the largest one ends, and its module is compiled again with nothing beside it. The notes
+take half of the machine's memory, at most 16 GB (`FHC_MEMORY`). If they take more, the largest one ends (only a child of the fhc that looks after them, because macOS gives the numbers of other processes out again), and its module is compiled again with nothing beside it. The notes
 remember that for the next build. fhc remembers the sources that a compiler couldn't compile by their hashes and tries again once they have changed.
 
 **GHC compiles single modules with `ghc -c`** (`src/drive/exact.blood`), which starts in 0.1 s. A package database in

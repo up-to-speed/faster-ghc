@@ -17,6 +17,8 @@ pub shareable extern service fhc.limit.Kernel {
     priv fn clock(which: i32, @ptr mut to: [i64]) -> i32 = "clock_gettime";
     priv fn exit(status: i32) = "_exit";
     priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    priv fn signal(number: i32, how: u64) -> u64 = "signal";
+    priv fn waitid(which: i32, pid: u32, @ptr mut to: [u64], options: i32) -> i32 = "waitid";
     priv fn setrlimit(which: i32, to: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
     priv fn relieve(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief";
     priv fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
@@ -45,6 +47,7 @@ pub fn memory(gib: u64) needs { Kernel, std.sys.Env, std.sys.Process } { confine
 /// The same for `mib` MB, and with `deep` the process gets the largest stack that macOS allows, on Linux too. The systems take such limits for a program
 /// that is being started, so this one starts once more, in the same process: call this first, before anything has been read or written.
 pub fn confine(mib: u64, deep: bool) needs { Kernel, std.sys.Env, std.sys.Process } {
+    keep_ended_children()
     let mac = std.os.target() is .MacOs
     if !mac && !(deep && std.os.target() is .Linux) || std.sys.Env.var(DONE) == .Some("${Kernel.getpid()}") { return }
     let me = std.sys.Process.self_path() catch { _ => return }
@@ -88,7 +91,7 @@ priv fn marked_environment() -> Vec<str> needs { Kernel, std.sys.Env } {
 pub fn end_beyond(mib: u64, over: std.sync.WaitFlag) needs { Kernel } {
     if !(std.os.target() is .Linux) { return }
     let me = Kernel.getpid().to_u32()
-    while !over.wait_timeout(50_000_000) { if taken_by(me) > mib { end(me) } }
+    while !over.wait_timeout(50_000_000) { if taken_by(me) > mib { let _ = Kernel.kill(Kernel.getpid(), 9) } }
 }
 
 /// Says in the environment how many of our programs wait for this one, each for the next.
@@ -172,10 +175,33 @@ pub fn give_back(mib: u64) needs { Kernel } {
     if std.os.target() is .MacOs && taken_by(Kernel.getpid().to_u32()) > mib { let _ = Kernel.relieve(0, 0) }
 }
 
-/// Ends a process of ours at once. To the system 0 is no process, but all of this one's group.
-pub fn end(pid: u32) needs { Kernel } { if pid > 1 { let _ = Kernel.kill(pid.to_i32(), 9) } }
+/// Has the system keep the number of a child that has ended until this process has asked how it ended. If whoever started this program ignores the ends of children, it
+/// inherits that, and then the system gives such numbers out again at once.
+pub fn keep_ended_children() needs { Kernel } {
+    // `SIGCHLD`, and `SIG_DFL`
+    match std.os.target() { .MacOs => { let _ = Kernel.signal(20, 0) }, .Linux => { let _ = Kernel.signal(17, 0) }, _ => {} }
+}
 
-/// Whether a process runs a program with this name. Numbers of processes are given out again, so ask before you end one that isn't a child of this process.
+/// `waitid` for one child, which keeps its number: only a later `wait` gives that back to the system. False if this process has no such child.
+priv fn look_at_child(pid: u32, options: i32) -> bool needs { Kernel } {
+    if pid < 2 || pid > 0x7fffffff { return false }
+    // `P_PID`, `WEXITED` and `WNOWAIT`
+    let keep: i32 = match std.os.target() { .MacOs => 0x20, .Linux => 0x1000000, _ => { return false } }
+    let about = Vec.filled(16, 0u64)
+    Kernel.waitid(1, pid, mut about, options | 4 | keep) == 0
+}
+
+/// Whether a process is a child of this one, running or ended, of which nobody has asked yet how it ended. Until then its number stays its own.
+pub fn is_child(pid: u32) -> bool needs { Kernel } { look_at_child(pid, 1) }
+
+/// Waits until a child has ended. Its number stays its own until somebody asks how it ended.
+pub fn wait_for_end(pid: u32) needs { Kernel } { while is_child(pid) && !look_at_child(pid, 0) {} }
+
+/// Ends a child of this process at once, and nothing else: the system gives the numbers of processes out again. **The caller makes sure that no other thread asks meanwhile
+/// how the child ended** (`IoChild.wait`, `abort` and so on), with a lock under which the number is struck out first.
+pub fn end(pid: u32) needs { Kernel } { if is_child(pid) { let _ = Kernel.kill(pid.to_i32(), 9) } }
+
+/// Whether a process runs a program with this name. Numbers of processes are given out again. This is no reason to send a signal: by then it may be another one.
 pub fn runs(pid: u32, name: str) -> bool needs { Kernel } {
     if std.os.target() is .Linux { return text_of_file("/proc/$pid/comm").trim() == name }
     if !(std.os.target() is .MacOs) { return false }
@@ -218,6 +244,35 @@ pub fn as_printed(text: str) -> str needs { Kernel, std.sys.Env } { if wants_asc
 test "what Linux says about a process's memory" {
     assert taken_in("Name:\tfhc\nVmRSS:\t   40960 kB\nRssAnon:\t   20480 kB\nVmSwap:\t    1024 kB\n") == 21
     assert taken_in("VmRSS:\t   40960 kB\n") == 40 && taken_in("") == 0
+}
+
+test "only children of this process are ended" {
+    provide { std.sys.Host, Kernel } {
+        try {
+            // The shell is a child of this process. What it starts isn't, and stands for a process of somebody else.
+            let c = std.sys.command("/bin/sh")
+            c.args = ["-c", "sleep 60 & echo $$!; wait"]
+            let shell = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+            let said = std.bytes.Bytes.new()
+            while said.len() == 0 || said.view_of()[said.len() - 1] != '\n' { if shell.read_stdout_some(mut said)? == 0 { break } }
+            let other = std.num.parse_u64(std.text.from_utf8_lossy(said.view_of()).trim())?.to_u32()
+            let pid = shell.pid()
+            assert other > 1 && pid > 1 && other != pid
+            // It is still a shell at first.
+            for _ in 0..500 { if runs(other, "sleep") { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert runs(other, "sleep")
+            assert is_child(pid) && !is_child(other) && !is_child(0) && !is_child(1)
+            end(other)
+            end(0)
+            assert runs(other, "sleep")
+            end(pid)
+            wait_for_end(pid)
+            // The number stays the child's until somebody asks.
+            assert is_child(pid) && (shell.try_wait()?).is_some() && !is_child(pid) && shell.pid() == 0
+            end(pid)
+            shell.abort()
+        } catch { _ => { assert false } }
+    }
 }
 
 test "the machine has memory" { provide { Kernel } { assert machine() >= 1 << 30 } }

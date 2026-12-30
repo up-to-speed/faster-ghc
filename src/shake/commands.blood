@@ -12,11 +12,15 @@ pub struct JobEnd {
     output: Vec<u8> = []
 }
 
-/// The processes that run now, each with its task.
+/// The processes that run now, each with its task. A process is struck out before anybody asks how it ended: from then on its number can be another's.
 struct Children { list: Vec<(u32, u32)> = [] }
 
+fn Children.strike(mut c: Children, task: u32) { c.list.retain({ x => x.0 != task }) }
+
+fn Children.signal(c: Children, signal: i32) needs { Kernel, fhc.limit.Kernel } { for (_, pid) in c.list { signal_group(pid, signal) } }
+
 /// What threads that run commands need.
-pub bundle Runners = { std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+pub bundle Runners = { std.sys.Process, std.sys.Stdio, std.tasks.Tasks, fhc.limit.Kernel }
 
 /// Runs commands until there are no more.
 fn serve(jobs: std.sync.Channel<Job>, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) needs { Runners } {
@@ -41,12 +45,18 @@ fn run_job(job: Job, children: std.sync.Mutex<Children>) -> JobEnd needs { Runne
     let _: () = children.with({ c => c.list.push((job.task, pid)) })
     child.close_stdin()
     if job.grab {
-        // This reads both streams at once, or the command could wait for ever until somebody reads the other one.
-        let out = child.close() catch { _ => return end }
-        end.output = std.bytes.of_str(out.stdout)
-        end.errors = std.bytes.of_str(out.stderr)
+        // Reading one stream takes in the other one, too, or the command could wait for ever until somebody reads that.
+        let output = std.bytes.Bytes.new()
+        while (child.read_stdout_some(mut output) catch { _ => 0 }) > 0 {}
+        let errors = std.bytes.Bytes.new()
+        while (child.read_stderr_some(mut errors) catch { _ => 0 }) > 0 {}
+        fhc.limit.wait_for_end(pid)
+        let _: () = children.with({ c => c.strike(job.task) })
+        let exit = child.wait() catch { _ => return end }
+        end.output = std.bytes.of_str(std.text.from_utf8_lossy(output.view_of()))
+        end.errors = std.bytes.of_str(std.text.from_utf8_lossy(errors.view_of()))
         std.sys.Stdio.write_err_bytes(end.errors) catch { _ => () }
-        end.status = status_of(out.status)
+        end.status = status_of(exit)
     } else {
         loop {
             let some = std.bytes.Bytes.with_capacity(65536)
@@ -55,10 +65,11 @@ fn run_job(job: Job, children: std.sync.Mutex<Children>) -> JobEnd needs { Runne
             std.sys.Stdio.write_err_bytes(some.view_of()) catch { _ => () }
             end.errors.push_bytes(some.view_of())
         }
+        fhc.limit.wait_for_end(pid)
+        let _: () = children.with({ c => c.strike(job.task) })
         let exit = child.wait() catch { _ => return end }
         end.status = status_of(exit)
     }
-    let _: () = children.with({ c => c.list.retain({ x => x.0 != job.task }) })
     end
 }
 
@@ -105,7 +116,7 @@ fn Engine.work(mut e: Engine) -> bool needs { Hands, Runners, Kernel, std.sys.Si
 }
 
 /// Hands out commands and goes on with rules when they end.
-fn Engine.drive(mut e: Engine, first: Option<Job>, jobs: std.sync.Channel<Job>, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) -> bool needs { Hands, Kernel, std.sys.Process, std.sys.Signals } fails { StoreFailed } {
+fn Engine.drive(mut e: Engine, first: Option<Job>, jobs: std.sync.Channel<Job>, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) -> bool needs { Hands, Kernel, fhc.limit.Kernel, std.sys.Process, std.sys.Signals } fails { StoreFailed } {
     let watcher = std.sys.Signals.open([.Int]) catch { _ => return false }
     let interrupted = false
     let result: Result<(), StoreFailed> = .Ok(())
@@ -153,9 +164,8 @@ fn Engine.drive(mut e: Engine, first: Option<Job>, jobs: std.sync.Channel<Job>, 
 }
 
 /// Ends the commands that run, as if somebody had pressed Ctrl-C, and more firmly after three seconds.
-fn Engine.end_commands(mut e: Engine, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) needs { std.sys.Process, Kernel } {
-    let running: Vec<(u32, u32)> = children.with({ c => c.list.clone() })
-    for (_, pid) in running { signal_group(pid, SIGNAL_INTERRUPT) }
+fn Engine.end_commands(mut e: Engine, ends: std.sync.Channel<JobEnd>, children: std.sync.Mutex<Children>) needs { std.sys.Process, Kernel, fhc.limit.Kernel } {
+    let _: () = children.with({ c => c.signal(SIGNAL_INTERRUPT) })
     let firm = false
     while e.busy > 0 {
         match ends.recv_timeout(3_000_000_000) {
@@ -163,8 +173,20 @@ fn Engine.end_commands(mut e: Engine, ends: std.sync.Channel<JobEnd>, children: 
             .Err(_) => {
                 if firm { return }
                 firm = true
-                for (_, pid) in running { signal_group(pid, SIGNAL_TERMINATE) }
+                let _: () = children.with({ c => c.signal(SIGNAL_TERMINATE) })
             }
         }
+    }
+}
+
+test "a command is struck out when it has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, fhc.limit.Kernel } {
+        let children = std.sync.Mutex.new(Children {})
+        let end = run_job(Job { task: 1, line: b"echo out; exit 3".to_vec(), grab: true }, children)
+        assert end.status == 3 && std.text.from_utf8_lossy(end.output) == "out\n" && end.errors.is_empty()
+        end = run_job(Job { task: 2, line: b"kill -TERM $$".to_vec(), grab: false }, children)
+        let left = children.with({ c => c.list.len() })
+        std.sync.Mutex.into_inner(move children)
+        assert end.status == -15 && left == 0
     }
 }
