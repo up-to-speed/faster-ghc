@@ -10,6 +10,7 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --plan              has the real cabal plan each package, too, and compares the plans
     --times             has fhc and the real cabal build each package again and measures how long both take (times.py)
     --semaphore         with --times: also how long cabal takes with its option of this name, which lets GHC compile the modules of a component side by side
+    --known-cabal       with --times: measures fhc alone if cabal's times are known from a run with another fhc, of the same version of the package and at the same clock
     --with OPTION       gives GHC this option, too, for the modules of the package. The results go into a folder of their own beside results/ and don't count for the report.
                         With `--with -ddump-splices --with -ddump-to-file` and --compare the files with dumps are compared, too
     --minutes M         begins nothing new after M minutes (default: 1)
@@ -919,7 +920,7 @@ def obstacle(why):
 
 
 class Options:
-    compare = tests = plan = times = semaphore = keep = False
+    compare = tests = plan = times = semaphore = keep = known_cabal = without_cabal = False
     minutes, first, jobs, again, most = 1.0, 0, 2, None, 0
     more = ()
 
@@ -929,7 +930,7 @@ def options(words):
     o, names, how, words = Options(), [], [], list(words)
     while words:
         w = words.pop(0)
-        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep'): setattr(o, w[2:], True); how.append(w); continue
+        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep', '--without-cabal'): setattr(o, w[2:].replace('-', '_'), True); how.append(w); continue
         value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with', '--most') else ''
         if w in ('-j', '--limit', '--suite', '--memory', '--with', '--most'): how += [w, value]
         if w == '--minutes': o.minutes = float(value)
@@ -941,6 +942,7 @@ def options(words):
         elif w == '--memory': Limits.memory = int(value) << 30
         elif w == '--with': o.more += (value,)
         elif w == '--again': o.again = []
+        elif w == '--known-cabal': o.known_cabal = True
         elif w.startswith('-'): sys.exit(f'snapshot.py has no option {w}.')
         elif o.again is not None and w in STATES: o.again.append(w)
         else: names.append(re.sub(r'-[0-9.]+$', '', w))
@@ -970,13 +972,15 @@ def run_packages(words, s, results_in, program=os.path.abspath(__file__)):
             if not in_these or before.get('fhc') == this and not ('uncompared' in o.again and lacks): continue
         turn = Turn(s, name)
         if not turn.claim(): continue
-        r = turn.take(how, o.keep, program)
+        known = times.of_cabal(before) if o.times and o.known_cabal else {}
+        r = turn.take([*how, '--without-cabal'] if known else how, o.keep, program)
         # The best time so far: a Mac on battery gives such a long run only slow cores.
         if r['state'] == 'built': r['best'] = min([r['seconds'], *(before[k] for k in ('seconds', 'best') if before and before.get('state') == 'built' and k in before)])
         # What else is known about the package from a run with other options, as long as fhc is the same
         if before and (before.get('fhc'), before.get('package')) == (r['fhc'], r['package']) and r['state'] == 'built':
             for k in ('compared', 'suites', 'plan', 'times'):
                 if k in before and k not in r: r[k] = before[k]
+        if before and r['state'] == 'built': times.keep_earlier(r, before, known)
         write(file, json.dumps(r, indent=1))
         print(line(r), flush=True)
 

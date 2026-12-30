@@ -137,7 +137,9 @@ GHC 9.8 and nobody has adapted them.
   default then: for shared and static libraries, and with `-O2` if its description asks for that. Both take what it needs from one store.
 - **"A change in one module"** is a comment that is added to a module of the library, always the same one, chosen by chance.
 - **Both may use four processors.** cabal compiles the modules of a component one after another unless its user asks for something else; fhc compiles those side by side that don't need
-  each other. Several packages are built at the same time, on an Apple M4 Max.
+  each other. Four packages are built at the same time, on an Apple M4 Max. Its clock is noted all the time: 4.5 GHz while one core is busy, 4 GHz while several are. Times that were taken
+  at a lower one don't count.
+- **cabal's times are taken once.** They don't depend on fhc. After a change in fhc, only its own builds are measured again.
 
 ## How failures are checked
 

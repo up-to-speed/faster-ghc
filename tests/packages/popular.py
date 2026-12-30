@@ -298,6 +298,9 @@ def tables(lines):
         of = [(l.seconds('fhc', what), l.seconds('cabal', what)) for l in timed if l.seconds('fhc', what) is not None and l.seconds('cabal', what) is not None]
         ours, theirs = [a for a, _ in of], [b for _, b in of]
         out.append(f'| {title} | {said(at(0.5, ours))} | {said(at(0.5, theirs))} | {said(at(0.95, ours))} | {said(at(0.95, theirs))} | {said(sum(ours))} | {said(sum(theirs))} | {at(0.5, [b / a for a, b in of]):.0f} |')
+    all_built = sum(l.is_built for l in lines if l.rank <= 2000)
+    if timed and len(timed) < all_built:
+        out += ['', f'So far times have been taken of {len(timed):,} of the {all_built:,} packages that fhc builds: first of one in eight, chosen by chance, then of the rest of the 200 most popular ones, then of the others.']
     slow = [l for l in timed if 'clock' in l.result['times']]
     if slow: out += ['', f'The processor ran at {slow[0].result["times"]["clock"]} for {"all" if len(slow) == len(timed) else f"{len(slow):,}"} of these packages, because the Mac had a weak charger. Its full clock is 4.5 GHz.']
     if timed: out += ['', 'From nothing, by size:', '', '| Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |', '|---|' + '---|' * 6]
