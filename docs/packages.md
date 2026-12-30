@@ -253,8 +253,8 @@ Different on purpose:
     tests/packages/history.py run shellcheck
 
 **Each package has a sandbox**, because it is other people's programs: they reach no other computer, write only to their own folder, don't see your home folder, and can end only processes in the same
-sandbox. They have 8 GB of memory, and one minute for a test suite. They can reach servers on this Mac, so `run --tests` refuses to start while a database listens at its usual port: tests of
-its clients delete what they find. The sandbox is macOS's; elsewhere there is none.
+sandbox. They have 8 GB of memory, and one minute for a test suite. They can start servers, but can't reach one that ran before: tests of a
+database's clients delete what they find. The sandbox is macOS's. Elsewhere there is none, so `run --tests` refuses to start there while a database listens at its usual port.
 
 Several `run` can work side by side. The results are a file for each package, so a run that was stopped goes on where it was. `run --again failed` tries those once more that failed with another fhc, and `run --keep NAME`
 leaves a package's folder with all logs.

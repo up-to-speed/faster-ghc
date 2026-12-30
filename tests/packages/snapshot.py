@@ -38,8 +38,8 @@ cache/ (fhc's own files with the packages that others need, about 3 MB for each 
 $FHC_SNAPSHOT names the snapshot (default: lts-23, the last one for GHC 9.8.4), $FHC_PROGRAM the fhc to test (default: out/fhc), $FHC_SNAPSHOT_PATH folders for PATH, such
 as those of pkg-config and other programs that packages look for. GHC 9.8.4 and cabal 3.14.1.0 have to be on PATH or there.
 
-The packages are other people's programs. On a Mac, all that happens with one of them happens in one sandbox, which `run` starts for it: without network except for servers on this
-Mac, with write access only to the package's folder and the cache, without a look at your home folder, and with signals only for processes in the same sandbox."""
+The packages are other people's programs. On a Mac, all that happens with one of them happens in one sandbox, which `run` starts for it: without network except for servers that it
+starts itself, with write access only to the package's folder and the cache, without a look at your home folder, and with signals only for processes in the same sandbox."""
 import calendar, ctypes, errno, glob, hashlib, json, mmap, os, platform, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -238,8 +238,7 @@ def tool(name):
 
 
 def services():
-    """Those ports of databases and the like where something listens on this Mac. The sandbox can't tell a package's own servers from others, and tests of clients delete what they find.
-    macOS doesn't tell everybody who has which port, so this tries to take each one."""
+    """Those ports of databases and the like where something listens on this machine. Tests of clients delete what they find, and on Linux no sandbox keeps them from it."""
     taken = []
     for port in (1433, 1521, 2181, 2379, 3306, 4222, 5432, 5672, 6379, 6432, 7687, 8086, 8123, 9042, 9092, 9200, 11211, 15672, 27017, 28015):
         for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
@@ -250,6 +249,13 @@ def services():
     return taken
 
 
+def taken():
+    """The ports where something listens on this Mac now: a program of this user, or a database at its usual port. A package's own servers aren't there yet, so all of these are none of
+    its business. (From Python, macOS's `netstat` prints nothing.)"""
+    text = subprocess.run(['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fn'], capture_output=True, text=True).stdout
+    return sorted({int(port) for port in re.findall(r'^n.*:(\d+)$', text, re.M)} | set(services()))
+
+
 def profile(folder):
     """The rules of macOS's sandbox for all that happens with a package. The last one that fits counts, but one for `file-read-data` or `network-outbound` before one with a star.
     Apple's `git` and `cc` keep a small file `xcrun_db`. Without it `git` says so, with a random name in it, and some packages have what it says in their programs."""
@@ -257,11 +263,13 @@ def profile(folder):
     ours = [p for p in (ROOT, os.path.dirname(os.path.dirname(FHC)), PLACE, os.path.realpath(sys.base_prefix)) if p.startswith(home + '/')]
     places = lambda paths: ' '.join(f'(subpath "{p}")' for p in paths)
     own = places([folder, CACHE, '/private/tmp/fhc-' + user(folder)])
+    others = ' '.join(f'(remote ip "localhost:{port}")' for port in taken())
     return f"""(version 1)
 (allow default)
 (deny network*)
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
+{f"(deny network-outbound {others})" if others else ''}
 (allow network-bind network-inbound network-outbound {own})
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (deny file-write*)
@@ -968,7 +976,7 @@ def run_packages(words, s, results_in, program=os.path.abspath(__file__)):
     began = time.time()
     unknown = [n for n in names if n not in s.packages]
     if unknown: sys.exit(f'{s.name} has no ' + ', '.join(unknown))
-    if o.tests and services(): sys.exit(f'Something listens on the ports {services()}. Tests of packages could change data there: stop it, or leave out --tests.')
+    if o.tests and not MAC and services(): sys.exit(f'Something listens on the ports {services()}. Tests of packages could change data there: stop it, or leave out --tests.')
     folder = results_in + re.sub(r'[^\w-]+', '_', ''.join(o.more))
     os.makedirs(folder, exist_ok=True)
     this = program_hash()
