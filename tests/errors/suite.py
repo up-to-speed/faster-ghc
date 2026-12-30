@@ -171,18 +171,28 @@ def run(words):
     new, saved = {}, time.time()
 
     def step(t): return one(compiler, t, keys[t.name]) if not end or time.time() < end else None
+
+    def differs(name): return any(state not in ('same', 'left') for _, _, _, state, _ in new[name]['modules'])
+
+    def tell(name):
+        for module, _, _, state, why in new[name]['modules']:
+            if state == 'same' and '--quiet' in flags: continue
+            print(f'{STATES[state]:20}{name}{"/" + module if module else ""}{": " + why if state in ("left", "files") else ""}')
+            if state not in ('same', 'left', 'files'): print(''.join('    ' + x for x in why.splitlines(True)[:int(o['--diff'])]), end='')
+        sys.stdout.flush()
     with concurrent.futures.ThreadPoolExecutor(int(o['-j'])) as pool:
         for r in pool.map(step, todo):
             if not r: continue
             name, new[r[0]] = r
-            for module, _, _, state, why in new[name]['modules']:
-                if state == 'same' and '--quiet' in flags: continue
-                print(f'{STATES[state]:20}{name}{"/" + module if module else ""}{": " + why if state in ("left", "files") else ""}')
-                if state not in ('same', 'left', 'files'): print(''.join('    ' + x for x in why.splitlines(True)[:int(o['--diff'])]), end='')
-            sys.stdout.flush()
+            if not differs(name): tell(name)
             if time.time() - saved > 20:
                 save(new)
                 saved = time.time()
+    # Splices of modules compiled at the same time run in one process, and what one prints can be told of another. So a test that differs gets another try alone.
+    for t in todo:
+        if t.name in new and differs(t.name):
+            new[t.name] = (step(t) or (None, new[t.name]))[1]
+            tell(t.name)
     save(new)
     if 'FHC_CACHE' not in os.environ: subprocess.run([sys.executable, '-I', ROOT + '/tests/ghc/servers.py', '--stop', OUT + '/cache'])   # those that ran splices
     every = results()

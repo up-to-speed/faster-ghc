@@ -38,16 +38,16 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
     tests/errors/suite.py show                  # each program about which fhc says something else
 
 <!-- written by tests/errors/suite.py report --write -->
-**Of the 5,441 modules that GHC accepts, fhc compiles 5,331 to the same interface and object files, byte for byte.** It leaves 110 to GHC.
+**Of the 5,441 modules that GHC accepts, fhc compiles 5,335 to the same interface and object files, byte for byte.** It leaves 106 to GHC.
 
-**fhc says the same as GHC about 2,382 of the 2,452 modules that GHC refuses, and about 606 of the 657 that it only warns of.**
+**fhc says the same as GHC about 2,385 of the 2,452 modules that GHC refuses, and about 606 of the 657 that it only warns of.**
 
 | Folder | Refused by GHC | In GHC's words | Left to GHC | Other words | With warnings | In GHC's words | Left to GHC | Other words |
 |---|---|---|---|---|---|---|---|---|
 | typecheck | 696 | 690 | 6 |  | 111 | 107 | 4 |  |
 | rename | 186 | 185 | 1 |  | 74 | 74 |  |  |
 | parser | 212 | 204 | 8 |  | 24 | 22 | 2 |  |
-| th | 143 | 130 | 13 |  | 57 | 56 | 1 |  |
+| th | 143 | 133 | 10 |  | 57 | 56 | 1 |  |
 | indexed-types | 155 | 155 |  |  | 20 | 20 |  |  |
 | module | 110 | 110 |  |  | 9 | 9 |  |  |
 | partial-sigs | 65 | 65 |  |  | 40 | 39 | 1 |  |
@@ -72,7 +72,7 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | pmcheck |  |  |  |  | 21 | 21 |  |  |
 | hiefile | 6 | 6 |  |  | 14 |  | 14 |  |
 | 37 others | 165 | 153 | 12 |  | 66 | 55 | 11 |  |
-| **All** | 2452 | 2382 | 70 |  | 657 | 606 | 51 |  |
+| **All** | 2452 | 2385 | 67 |  | 657 | 606 | 51 |  |
 <!-- end of suite.py -->
 
 ## Codes
