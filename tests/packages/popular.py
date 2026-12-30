@@ -289,7 +289,10 @@ def tables(lines):
            *(row(title, total(lambda l, f=f: sum(map(f, l.compared['others'].values())))) for f, title in ((snapshot.is_refused, 'that `ghc -c` refuses by mistake, though `ghc --make` compiles them'),
                (snapshot.is_random, 'for which GHC itself writes other files each time, because a splice asks for the time or for random numbers')) if any(f(v) for l in lines for v in l.compared['others'].values())),
            row('compared with `ghc -c`', total(lambda l: snapshot.comparable(l.compared))), row('both files the same, byte for byte', total(lambda l: l.compared['same'])),
+           *([row('of those, the interface also names files of fhc with code that a splice ran (see below)', total(lambda l: l.compared.get('names files', 0)))] if any(l.compared.get('names files') for l in lines) else ()),
            row('compared with `-O` or `-O2`', total(lambda l: l.compared.get('optimized', 0))), row('of those both files the same', total(lambda l: l.compared.get('optimized_same', 0))),
+           *([row('source files written by `alex`, `happy`, `hsc2hs` and such programs, compared where times were taken', total(lambda l: l.result.get('written', {}).get('files', 0))),
+              row('of those the same as from the original programs', total(lambda l: l.result.get('written', {}).get('same', 0)))] if any('written' in l.result for l in lines) else ()),
            row('the same but for numbers in names that nobody sees', total(lambda l: sum((v['interface'], v['object']) == ('same', 'numbers') for _, v in l.differ))),
            row('different', total(lambda l: sum((v['interface'], v['object']) != ('same', 'numbers') for _, v in l.differ))), '']
     timed = [l for l in lines if l.times]

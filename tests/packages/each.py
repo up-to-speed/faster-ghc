@@ -13,6 +13,7 @@ GHC = os.environ.get('GHC') or shutil.which('ghc') or sys.exit('this needs GHC 9
 ENVIRONMENT = None
 # `_LcAbC_info`, `_sX1_closure`, `lvl_rX2`: the number of a local name is a letter and digits to base 62.
 NUMBER = re.compile(rb'(?<![0-9A-Za-z])(_?L?)([a-zA-Z])[0-9a-zA-Z]+(?=_|$)')
+NAMES_FILES = 'names files'
 # `TH.dump-splices`, `Main.thr.dump-splices` and `TH.th.hs`: how the code was compiled can be a part of the name.
 DUMP = re.compile(r'(?:\.(?:thr|debug|p|dyn)(?:_(?:thr|debug|p|dyn))*)?\.(dump-[\w-]+|th\.hs)$')
 
@@ -166,6 +167,8 @@ class Module:
         self.below, self.helped = [], False
         # How the files with dumps compare, and lines about those that differ
         self.dumps, self.in_dumps = 'same', []
+        # Whether its interface is GHC's but for the names of files with code that a splice ran
+        self.names_files = False
         # The GHC for all modules of the component, if there is one
         self.forks = None
 
@@ -227,7 +230,7 @@ class Module:
             iface, notes = 'different', lines_that_differ(theirs, mine, 1000)
             # fhc's interface names the files with the code that a splice ran. GHC's doesn't if they came on its command line, or if they belong to a package that GHC
             # itself is linked with, such as filepath: then it runs its own copy.
-            if all(re.search(r'  interface hash: |^      fhc  addDependentFile ".*/dist-newstyle/fhc/', l) for l in notes): iface, notes = 'same', []
+            if all(re.search(r'  interface hash: |^      fhc  addDependentFile ".*/dist-newstyle/fhc/', l) for l in notes): iface, notes, self.names_files = 'same', [], True
             notes = [l for who in ('      GHC', '      fhc') for l in [l for l in notes if l.startswith(who)][:most]]
         if self.boot: return iface, 'same', notes
         if dumps:
@@ -249,9 +252,13 @@ def how_alike(pairs):
 
 def compare_all(modules, jobs, every=None, known=None):
     """What `Module.compare` finds about each of these modules, `jobs` at a time, with a second look. `every` has all modules of the project, if these are only some of them.
-    `known` has the hashes of files that turned out to be as GHC makes them, by `Module.given`. A module for which fhc has written the same ones again needs no GHC. Those of others are added."""
+    `known` has the hashes of files that turned out to be as GHC makes them, by `Module.given`, and `NAMES_FILES` behind those of a module with `names_files`. A module for which fhc has written the same
+    ones again needs no GHC. Those of others are added."""
     given = {i: m.given() for i, m in enumerate(modules)} if known is not None else {}
-    found = {i: ('same', 'same', []) for i, g in given.items() if g in known and known[g] == modules[i].hashes()}
+    found = {}
+    for i, g in given.items():
+        if g not in known or [h for h in known[g] if h != NAMES_FILES] != modules[i].hashes(): continue
+        found[i], modules[i].names_files = ('same', 'same', []), NAMES_FILES in known[g]
     with ThreadPoolExecutor(jobs) as pool:
         for words in dict.fromkeys(m.words for i, m in enumerate(modules) if i not in found):
             mine = [(i, m) for i, m in enumerate(modules) if m.words == words and i not in found]
@@ -262,7 +269,7 @@ def compare_all(modules, jobs, every=None, known=None):
                 if forks: forks.end()
                 for _, m in mine: m.forks = None
     result = third_look(modules, second_look(modules, [found[i] for i in range(len(modules))], every or modules))
-    if known is not None: known.update({given[i]: m.hashes() for i, m in enumerate(modules) if (*result[i][:2], m.dumps) == ('same', 'same', 'same')})
+    if known is not None: known.update({given[i]: m.hashes() + [NAMES_FILES] * m.names_files for i, m in enumerate(modules) if (*result[i][:2], m.dumps) == ('same', 'same', 'same')})
     return result
 
 

@@ -31,14 +31,51 @@ def measure(p):
     if edited: r['edited'] = edited
     libraries = None if 'by cabal' in p.result else database(p)
     needs = libraries is None or needs_programs(p)
+    written = written_sources(p, '/dist-newstyle')
     clock = Clock(p)
     delete_all(p)
     r['fhc'] = rounds(p, 'fhc', [snapshot.FHC, *p.store, 'build', 'all', f'-j{JOBS}'], edited)
     delete_all(p)
     r['cabal'] = by_cabal(p, edited, libraries, needs)
+    if written: p.result['written'] = compared_sources(written, written_sources(p, '/dist-cabal'))
     if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'])
     if ghz := clock.end(): r['ghz'] = ghz
     if on_battery(): del p.result['times']
+
+
+# What the files are called from which `alex`, `happy`, `hsc2hs` and such programs write modules
+WRITTEN_FROM = ('.x', '.y', '.ly', '.hsc', '.chs', '.gc', '.cpphs')
+
+
+def written_sources(p, folder):
+    """The modules that such programs have written in a build which has left its files in `folder`: their texts, by the names of the component and of the file."""
+    own, found = p.folder + '/' + p.id, {}
+    sources = {os.path.join(root, f).rsplit('.', 1)[0] for root, _, files in os.walk(own) for f in files if f.endswith(WRITTEN_FROM)}
+    if not sources: return found
+    for root, _, files in os.walk(p.folder + folder):
+        for f in files:
+            if not f.endswith('.hs'): continue
+            path = os.path.join(root, f)[len(p.folder + folder) + 1:]
+            # fhc's folder for a component, or cabal's
+            if m := re.fullmatch(r'fhc/o\d/%s-inplace(?:-([^/]+))?/gen/(.*)' % re.escape(p.id), path): component, file = m[1] or '', m[2]
+            elif m := re.fullmatch(r'build/[^/]+/[^/]+/%s/(?:[a-z]/([^/]+)/)?(?:(?:no)?opt/)?build/(.*)' % re.escape(p.id), path):
+                component, file = m[1] or '', m[2]
+                if n := re.fullmatch(r'([^/]+)/\1-tmp/(.*)', file): component, file = n[1], n[2]
+                elif component and file.startswith(component + '/'): file = file[len(component) + 1:]
+            else: continue
+            if any(s == own + '/' + file[:-3] or s.endswith('/' + file[:-3]) for s in sources): found[component, file] = snapshot.read(os.path.join(root, f))
+    return found
+
+
+def compared_sources(ours, theirs):
+    """How many of them cabal has, too, how many of those are the same, and the first line that differs in the others"""
+    both, others = sorted(ours.keys() & theirs.keys()), {}
+    for k in both:
+        if ours[k] == theirs[k]: continue
+        a, b = ours[k].split(b'\n'), theirs[k].split(b'\n')
+        i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        others['/'.join(filter(None, k))] = [f'{who} {i + 1}: ' + (l[i].decode(errors='replace')[:160] if i < len(l) else 'the end') for who, l in (('fhc', a), ('cabal', b))]
+    return {'files': len(both), 'same': len(both) - len(others), 'others': others, 'only one has': len(ours.keys() ^ theirs.keys())}
 
 
 class Clock(threading.Thread):

@@ -206,6 +206,8 @@ def environment(folder, home, **more):
     """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
     kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'HASKELL_GI_GIR_SEARCH_PATH', 'HASKELL_GI_TYPELIB_SEARCH_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
+    # The typelibs of GTK and others name their libraries without a folder.
+    if MAC and 'LIBRARY_PATH' in kept: kept['DYLD_FALLBACK_LIBRARY_PATH'] = kept['LIBRARY_PATH'] + ':/usr/local/lib:/usr/lib'
     return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
@@ -602,7 +604,7 @@ class Package:
             if m.is_optimized(): optimized = [optimized[0] + 1, optimized[1] + is_same]
             if is_same: same += 1
             else: others[os.path.relpath(m.out, out)] = {'interface': iface, 'object': object_, **({} if m.dumps == 'same' else {'dumps': m.dumps}), 'lines': [l[:300] for l in notes + m.in_dumps[:40]]}
-        self.result['compared'] = {'modules': len(modules), 'of': all_, 'same': same, 'optimized': optimized[0], 'optimized_same': optimized[1], 'others': others,
+        self.result['compared'] = {'modules': len(modules), 'of': all_, 'same': same, 'names files': sum(m.names_files for m in modules), 'optimized': optimized[0], 'optimized_same': optimized[1], 'others': others,
                                    'seconds': round(time.time() - began, 2)}
 
     def run_tests(self):
@@ -914,6 +916,7 @@ def obstacle(why):
                            (r"it can't be built", NEEDS_OTHERS),
                            (r'#error Unsupported GHC', 'it refuses this GHC with `#error`'), (r'Duplicate modules', 'cabal refuses its description, which names a module twice'),
                            (r'\.(?:c|h|hsc):\d+:\d+: error', "its C code doesn't compile on a Mac"), (r'error: \[GHC-\d+\]', NOT_HASKELL), (r'linker command failed', "a program of it can't be linked"),
+                           (r'permission denied \(Operation not permitted\)', "it writes outside of its folder, which the tests don't allow"),
                            (r'during the configure step', 'its `configure` step fails')):
         if re.search(pattern, why): return words
     return short(in_package(why))[:160]
