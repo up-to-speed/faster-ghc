@@ -1,6 +1,8 @@
 {-# LANGUAGE GADTs #-}
 -- | GHC takes a semicolon more than it needs before a constructor of a GADT.
-module Semicolons (Number (..), Shape (..)) where
+module Semicolons (Nobody, Number (..), Shape (..)) where
+
+data Nobody where
 
 data Number where { ; One :: Number ;; Two :: Number ; }
 
