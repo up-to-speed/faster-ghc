@@ -38,7 +38,8 @@ def measure(p):
     delete_all(p)
     r['cabal'] = by_cabal(p, edited, libraries, needs)
     if written: p.result['written'] = compared_sources(written, written_sources(p, '/dist-cabal'))
-    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'])
+    # cabal 3.14 sometimes loses its semaphore (`semWait: invalid argument (Bad file descriptor)`) and waits forever.
+    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'], 60 + 5 * r['cabal'].get('first', {}).get('seconds', 240))
     if ghz := clock.end(): r['ghz'] = ghz
     if on_battery(): del p.result['times']
 
@@ -123,15 +124,15 @@ def delete_all(p):
     shutil.rmtree(p.folder + '/dist-newstyle', ignore_errors=True)
 
 
-def rounds(p, who, words, edited):
-    """What each of the three builds took: seconds, those of processors, and how many modules were compiled. A build that fails is the last one."""
+def rounds(p, who, words, edited, limit=None):
+    """What each of the three builds took: seconds, those of processors, and how many modules were compiled. A build that fails or takes longer than `limit` seconds is the last one."""
     done = {}
     for what in ('first', 'nothing', 'edit'):
         if what == 'edit':
             if not edited: break
             before = snapshot.read(f'{p.folder}/{edited}')
             with open(f'{p.folder}/{edited}', 'ab') as f: f.write(COMMENT)
-        got = p.command(f'{who}-{what}', words, seconds=snapshot.Limits.seconds * 4)
+        got = p.command(f'{who}-{what}', words, seconds=limit or snapshot.Limits.seconds * 4)
         if what == 'edit':
             with open(f'{p.folder}/{edited}', 'wb') as f: f.write(before)
         if got.code or got.why: return {**done, 'failed': f'{what}: {got.why or snapshot.message(got.text)}'}
@@ -199,8 +200,8 @@ def needs_programs(p):
     return any(c.get('exe-depends') for u in plan if u.get('style') == 'local' for c in (u, *u.get('components', {}).values()))
 
 
-def by_cabal(p, edited, libraries, needs, more=()):
-    """The times of cabal, with `more` options. If it `needs` something of its own, such as programs that make source files, it builds that before. `libraries` are those of the database, or None if
+def by_cabal(p, edited, libraries, needs, more=(), limit=None):
+    """The times of cabal, with `more` options and `limit` seconds for each build. If it `needs` something of its own, such as programs that make source files, it builds that before. `libraries` are those of the database, or None if
     it takes all from its own store."""
     words = [snapshot.tool('cabal'), f'--store-dir={snapshot.CACHE}/original', 'build', 'all', f'-j{JOBS}', *more, f'--builddir={p.folder}/dist-cabal']
     if libraries is not None: words.append(f'--project-file={project(p, libraries)}')
@@ -209,12 +210,12 @@ def by_cabal(p, edited, libraries, needs, more=()):
         if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
     # What an earlier build with other options has left would spare this one its work.
     shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
-    done = rounds(p, 'cabal' + ''.join(more), words, edited)
+    done = rounds(p, 'cabal' + ''.join(more), words, edited, limit)
     plan = snapshot.read_json(p.folder + '/dist-cabal/cache/plan.json', {'install-plan': []})['install-plan']
     # It has just put something into its store that fhc's plan doesn't have. The next time that is there.
     if not needs and any(u['type'] == 'configured' and u.get('style') == 'global' for u in plan):
         shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
-        return by_cabal(p, edited, libraries, True, more)
+        return by_cabal(p, edited, libraries, True, more, limit)
     built = [u for u in plan if u['type'] == 'configured' and u.get('style') == 'local']
     done['components'] = sorted({c for u in built if u['pkg-name'] == p.name for c in ([u['component-name']] if 'component-name' in u else u.get('components', {}))})
     # These it has built itself in the time that was measured, so the comparison isn't fair.

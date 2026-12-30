@@ -60,6 +60,10 @@ LOCALE = 'en_US.UTF-8' if MAC else 'C.UTF-8'
 
 # The snapshot: what is in it, and in which order.
 
+# What the package's description says to switch on if the C library is as Homebrew has it: its GTK 2 knows no X11.
+FLAGS_ON_A_MAC = {'gtk': {'have-quartz-gtk': True}}
+
+
 class Snapshot:
     """What Stackage says about its packages (`list/snapshot.json`)."""
     def __init__(self):
@@ -68,7 +72,7 @@ class Snapshot:
         self.name, self.ghc, self.time = about['name'], about['ghc'], about['time']
         self.packages = about['packages']          # NAME: {version, depends, needed_by, build_type, kinds}
         self.pinned = self.packages                # those whose versions every project has to take
-        self.flags, self.skipped = about['flags'], about['skipped']
+        self.flags, self.skipped = {**about['flags'], **(FLAGS_ON_A_MAC if MAC else {})}, about['skipped']
         self.installed = about['installed']
         self.order = sorted(self.packages, key=lambda n: (-self.packages[n]['needed_by'], n.lower()))
 
@@ -506,10 +510,13 @@ class Package:
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
         notes = read_json(self.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules']
         # Those of components that fhc has left to its own cabal
-        self.called = calls.modules_of(self.calls, built.text, self.folder + '/compared') if 'by cabal' in r else []
-        r['modules'] = len(notes) + len(self.called)
+        called = calls.modules_of(self.calls, built.text, self.folder + '/compared') if 'by cabal' in r else []
+        self.called = [m for m in called if not m.left]
+        r['modules'] = len(notes) + len(called)
         r['by_ghc'] = {f'{n["unit"]} {n["name"]}{" (boot)" if n["boot"] else ""}': re.sub(r'^\S+: ', '', n['why']) or 'fhc sees an error where GHC sees none' for n in notes if n['refused']}
-        if self.called: r['by_ghc'].update({f'{self.id} {name}': why for name, why in calls.BY_GHC.findall(built.text)})
+        if called: r['by_ghc'].update({f'{self.id} {name}': why for name, why in calls.BY_GHC.findall(built.text)})
+        # Those of a component that has a plugin, for instance. Another component can have a module of the same name.
+        r['by_ghc'].update({f'{self.id} {m.name} in {os.path.basename(os.path.dirname(m.object)).removesuffix("-tmp")}': f'it is compiled with {m.left}' for m in called if m.left})
         # What fhc's own compiler said as it stopped
         log = self.folder + '/dist-newstyle/fhc/exact/log'
         if any('crashes' in why for why in r['by_ghc'].values()) and os.path.exists(log): r['crash'] = read(log).decode(errors='replace')[-1500:]

@@ -335,7 +335,7 @@ def with_its_own_tools(words, out):
     given, kept = read(words).decode().split('\n'), []
     while given:
         w = given.pop(0)
-        if w == '-pgma' or w == '-pgmP' and '\\ --cpp\\ ' in given[0]: given.pop(0)
+        if w == '-pgma' or w == '-pgmP' and '/fhc\\ --cpp\\ ' in given[0]: given.pop(0)
         elif not re.fullmatch(r'-opta(--assemble|-Qunused-arguments|--oldest-macos=\d+)', w): kept.append(w)
     os.makedirs(out, exist_ok=True)
     file = '%s/%s' % (out, os.path.basename(words))

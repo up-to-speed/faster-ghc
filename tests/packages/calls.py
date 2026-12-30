@@ -10,7 +10,9 @@ COMPILED = re.compile(r'(?<![A-Za-z])Compiling (\S+?)(\[boot\])? +\( (\S[^\n]*?)
 BY_GHC = re.compile(r'^ghc: the real GHC compiles (\S+?)(?:\[boot\])?: (.*)$', re.M)
 # Options that take the next word, among those that cabal and packages use
 WITH_WORD = {'-o', '-ohi', '-odir', '-hidir', '-hiedir', '-stubdir', '-dumpdir', '-tmpdir', '-outputdir', '-osuf', '-hisuf', '-dynosuf', '-dynhisuf', '-package-id', '-package-db', '-package', '-hide-package',
-             '-this-unit-id', '-main-is', '-x', '-framework', '-framework-path', '-jsem', '-pgmF', '-pgmP', '-pgmc', '-pgml', '-pgma', '-optF', '-optP', '-optc', '-optl', '-opta', '-L', '-I', '-l', '-i-'}
+             '-this-unit-id', '-main-is', '-x', '-framework', '-framework-path', '-jsem', '-pgmF', '-pgmL', '-pgmP', '-pgmc', '-pgml', '-pgma', '-optF', '-optL', '-optP', '-optc', '-optl', '-opta',
+             '-L', '-I', '-l', '-i-', '-fplugin', '-fplugin-opt', '-plugin-package', '-plugin-package-id', '-ignore-package', '-trust', '-distrust', '-package-env', '-with-rtsopts', '-hidden-module',
+             '-reexported-module', '-working-dir'}
 # Of these `ghc -c` needs nothing.
 NEEDLESS = {'--make', '-no-link', '-o', '-ohi', '-jsem'}
 
@@ -61,11 +63,11 @@ class Called(each.Module):
 
 
 def modules_of(log, text, out):
-    """The modules that the calls in the file `log` have compiled: `text` is the log of the build. GHC's files are to go into the folder `out`."""
+    """The modules that the calls in the file `log` have compiled: `text` is the log of the build. GHC's files are to go into the folder `out`. `left` says why fhc has left a module's call to GHC."""
     calls, found = [], {}
     for line in each.read(log).decode().splitlines() if os.path.exists(log) else []:
         call = json.loads(line)
-        if '--make' in call['words'] and not call['why']: calls.append(call)
+        if '--make' in call['words']: calls.append(call)
     os.makedirs(out, exist_ok=True)
     for n, call in enumerate(calls):
         call['place'] = os.path.join(call['dir'], value(call['words'], '-odir') or value(call['words'], '-outputdir', '.')).rstrip('/') + '/'
@@ -78,4 +80,5 @@ def modules_of(log, text, out):
         if not fitting or name == 'Main' and file.endswith('/setup/setup.hs'): continue
         call = max(fitting, key=lambda c: len(c['place']))
         found[object_] = Called(call, name, bool(boot), file, object_, call['words file'], out)
+        found[object_].left = call['why']
     return [m for m in found.values() if os.path.exists(m.files('')[0][0][0])]
