@@ -38,6 +38,7 @@ import GHC.Utils.Monad (mapMaybeM)
 
 import qualified Core
 import qualified Iface
+import qualified Parse
 import qualified Suite
 import qualified Taps
 
@@ -51,6 +52,7 @@ main = do
     ["--builtin", file] -> defaultErrorHandler defaultFatalMessager defaultFlushOut $ runGhc (Just LIBDIR) (liftIO (Core.writeBuiltin file))
     "--iface" : units : dir : flags -> createDirectoryIfMissing True dir >> interfaces (splitOn units) dir flags
     "--suite" : list : rest -> suite list rest
+    "--parse" : list : dir : flags -> createDirectoryIfMissing True dir >> parse list dir flags
     _ -> compile args
   where
     expand ('@' : f) = unescapeArgs <$> readFile f
@@ -76,6 +78,15 @@ suite list args = do
     (shared, _, _) <- parseDynamicFlags logger dflags { ghcMode = OneShot, verbosity = 1 } (map (mkGeneralLocated "on the commandline") ("-fno-code" : flags))
     setSessionDynFlags shared
     Suite.run ("--texts" `elem` args) (Taps.stages tap) (Taps.dir tap) list
+
+-- | `--parse LIST DIR GHC-FLAGS..`: see "Parse".
+parse :: FilePath -> FilePath -> [String] -> IO ()
+parse list dir args = defaultErrorHandler defaultFatalMessager defaultFlushOut $ runGhc (Just LIBDIR) $ do
+  dflags <- getSessionDynFlags
+  logger <- getLogger
+  (shared, _, _) <- parseDynamicFlags logger dflags { ghcMode = OneShot } (map (mkGeneralLocated "on the commandline") args)
+  setSessionDynFlags shared
+  Parse.run list dir
 
 compile :: [String] -> IO ()
 compile args = do
