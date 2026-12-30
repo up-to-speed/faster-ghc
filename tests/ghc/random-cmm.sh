@@ -23,4 +23,5 @@ export -f one
 first=${2:-1}
 seq "$first" $((first + ${1:-50} - 1)) | xargs -P 8 -I{} bash -c 'one {}' > "$tmp/all"
 echo "$(grep -c same "$tmp/all") objects are GHC's, $(grep -c refused "$tmp/all") files are too much for both, $(grep -c DIFFERENT "$tmp/all") differ"
-! grep DIFFERENT "$tmp/all" | head -20
+grep DIFFERENT "$tmp/all" | head -20
+! grep -q DIFFERENT "$tmp/all"
