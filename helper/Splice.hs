@@ -547,7 +547,7 @@ data Code = Code
     -- module.
   , path :: FilePath
   , stamp :: Word64
-    -- ^ Differs when an object file does. Libraries never change.
+    -- ^ Differs when an object file does. A library doesn't change while a server is there that has opened it. It has 0 if it never does.
   , isLibrary :: Bool
     -- ^ Not one of the project's modules. A library without a prefix has the project's C code.
   }
@@ -698,11 +698,11 @@ openLibrary s p = missing $ withMVar (opener s) $ \_ -> missing $ do
   where missing act = readIORef (libraries s) >>= \m -> unless (Map.member p m) act
 
 -- | Note which libraries splices need, for the next server of the project. Those that are no longer
--- among the project's packages are left out.
+-- among the project's packages are left out, and those that a build can still change: the server would keep them as they were.
 remember :: Shared -> FilePath -> IO ()
 remember s file = do
   open <- readIORef (libraries s)
-  mine <- Set.fromList . map path . concatMap Map.elems <$> readIORef (lists s)
+  mine <- Set.fromList . map path . filter ((== 0) . stamp) . concatMap Map.elems <$> readIORef (lists s)
   let new = BC.pack (unlines [p | (_, p) <- sort [(order l, p) | (p, l) <- Map.toList open], Set.member p mine])
   old <- atomicModifyIORef' (noted s) (\o -> (new, o))
   unless (new == old) (B.writeFile (file ++ ".new") new >> renameFile (file ++ ".new") file)
@@ -928,7 +928,7 @@ tableOf c = do
   Map.union mine <$> case Map.lookup (listed c) known' of
     Just t -> pure t
     Nothing -> do
-      t <- ask c 9 (const (pure ())) (Map.fromList <$> listOf ((\p f -> (p, Code p f 0 True)) <$> chunk <*> str)) (throwIO . ErrorCall)
+      t <- ask c 9 (const (pure ())) (Map.fromList <$> listOf ((\p f n -> (p, Code p f (fromIntegral n) True)) <$> chunk <*> str <*> word8)) (throwIO . ErrorCall)
       t <$ atomicModifyIORef' (lists (common c)) (\m -> (Map.insert (listed c) t m, ()))
 
 -- | The environment GHC's type checker starts a module with.
