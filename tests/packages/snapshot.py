@@ -498,7 +498,8 @@ class Package:
             stopped = built.why or archive and f'the archive of {archive[1]} is not there'
             state, why = 'no plan' if planless else 'stopped' if stopped else 'failed', stopped or message(built.text)
             # What stopped fhc says nothing about cabal, which would take longer still.
-            original = None if planless or stopped else self.lacking(built) or self.judge(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
+            original = None if stopped else self.original(['build', 'all', '--dry-run']) if planless else \
+                self.lacking(built) or self.with_ours(built) or self.original(['build', 'all', f'-j{self.options.jobs}'])
             if stopped or original and not original['code'] or not benchmarks and not tests: r.update({'state': state, 'why': why, 'original': original}); break
             r.setdefault('without', []).append({'tests': tests, 'benchmarks': benchmarks, 'why': why})
         r.update({'tests': tests, 'benchmarks': benchmarks, 'seconds': round(built.seconds, 2), 'processor': round(built.processor, 2), **told(built.text)})
@@ -525,18 +526,8 @@ class Package:
         if any(program[1] in names for _, names in said): return None
         return {'code': 1, 'seconds': 0, 'why': message(built.text), 'by': f'without {program[1]}, cabal'}
 
-    def judge(self, built):
-        """What GHC says if fhc finds a mistake in a module, provided that it says the same. That takes seconds, because the other packages are there; cabal takes minutes from nothing."""
-        mistakes = set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', built.text, re.M))
-        # fhc has built the other packages, so what goes wrong with them says nothing about cabal.
-        if not mistakes or not all(m.startswith(self.id + '/') for m in mistakes): return None
-        got = self.command('build-ghc', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
-        if not got.code or mistakes != set(re.findall(r'^\S+:\d+:\d+: error: \[GHC-\d+\]', got.text, re.M)): return None
-        return {'code': got.code, 'seconds': round(got.seconds, 2), 'why': message(got.text), 'by': 'GHC'}
-
     def with_ours(self, built):
-        """What the real cabal says if it gets those packages that fhc has built, provided that it stumbles over the same thing. That takes seconds, too, also if the mistake is in another package
-        or isn't one in a module."""
+        """What the real cabal says if it gets those packages that fhc has built, provided that it stumbles over the same thing. That takes seconds; from nothing, cabal takes minutes."""
         if self.store: return None
         needed = read_json(self.folder + '/dist-newstyle/fhc/plan.json', {'installed': []})['installed']
         confs = [f for u in needed for f in glob.glob(f'{glob.escape(CACHE)}/store/*/package.db/{glob.escape(u["id"])}.conf')]
