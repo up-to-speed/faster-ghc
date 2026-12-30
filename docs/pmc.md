@@ -29,7 +29,8 @@ Warnings go to `tc.warnings` with what their texts need: the patterns, and the v
 - **Copies of existential variables get their numbers late,** too: when GHC looks at them (`clone_late`, `look_at_type`). A `forall` in a field's type makes it look at all of them, because a
   substitution that meets one asks which variables are in scope (`ScopedVar`). So does one in the meaning of a type synonym, such as `type Lens s a = forall f. ..`, when GHC
   expands the synonym (`look_at_synonyms`).
-- **A new variable's type is looked at when somebody first asks about the variable** (`lookupVarInfo`): `isCoVarType` then expands a type synonym.
+- **A new variable's type is looked at when somebody first asks about the variable** (`lookupVarInfo`): `isCoVarType` then expands a type synonym. That holds only for variables that the
+  checker makes itself (`mkPmId`): for a field that a pattern names or matches with `_`, GHC may never read what a synonym in its type means.
 - **Whether a strict field can have a value is worked out once for each type** (`pm_instantiate`); after that, the answer comes with the numbers that GHC takes for the test. A module with 250 lenses
   for a record of 250 strict fields asks 62,500 times. Answers in which something known about types had a part aren't kept: for a constructor with a class constraint, GHC tests all other variables
   again.
