@@ -13,7 +13,7 @@ for static and shared code, with the options that the package asks for, and take
 Both may use `JOBS` processors. cabal compiles components side by side if they don't need each other, but the modules of a component one after another: by default it gives `ghc --make` no `-j`."""
 import fcntl, hashlib, itertools, json, os, re, shutil, statistics, subprocess, threading, time
 
-import snapshot
+import calls, snapshot
 
 # Raised when builds are measured in another way, so that earlier times can't stand beside later ones. 2: what other packages need no longer makes the builds of this one longer. C libraries come from one
 # folder, as Homebrew's do, because the linker and `pkg-config` look into all there are, and the stores hold nothing but what the package needs (`own_store`, `own_cache`).
@@ -39,7 +39,7 @@ def measure(p):
     libraries = None if 'by cabal' in p.result else database(p)
     # Without `libraries`, fhc's cabal builds the package although Hackage calls its build type Simple. Then its store is in the package's own home and holds nothing else.
     store, cache = (own_store(p, '/dist-newstyle'), {}) if p.store else ([], {'FHC_CACHE': own_cache(p)} if libraries is not None else {})
-    needs = libraries is None or needs_programs(p)
+    needs, planned, programs = libraries is None or needs_programs(p), planned_programs(p), []
     written = written_sources(p, '/dist-newstyle')
     clock = Clock(p)
     delete_all(p)
@@ -48,7 +48,8 @@ def measure(p):
     if cache:
         p.command('fhc-before', build, seconds=snapshot.Limits.seconds * 4, **cache)
         delete_all(p)
-    r['fhc'] = {**rounds(p, 'fhc', build, edited, **cache), 'way': FHC_WAY}
+    # With `FHC_GHC_WHY`, fhc says in the place of `ghc` which modules it leaves to GHC (`left_to_ghc`).
+    r['fhc'] = {**rounds(p, 'fhc', build, edited, FHC_GHC_WHY='1', **cache), 'way': FHC_WAY}
     if made := made_in(cache['FHC_CACHE'] + '/store' if cache else p.folder + '/store'): r['fhc']['others'] = made
     if cache and not p.options.keep: shutil.rmtree(cache['FHC_CACHE'], ignore_errors=True)
     delete_all(p)
@@ -57,13 +58,18 @@ def measure(p):
         if on_battery(): del p.result['times']
         return
     r['cabal'] = by_cabal(p, edited, libraries, needs)
-    if 'does not contain library' in r['cabal'].get('failed', ''):
-        # cabal's solver can't take a library inside a package, such as io-classes:si-timers, from a database.
+    if re.search('does not contain library|requires installed instance|There are files missing in the', r['cabal'].get('failed', '')):
+        # cabal's solver can't take a library inside a package, such as io-classes:si-timers, from a database. One that the real cabal has built for fhc isn't there. And if cabal
+        # has to build a dependency with a `Setup.hs`, that one needs the static files of cabal-doctest.
         libraries, needs = None, True
         r['cabal'] = by_cabal(p, edited, libraries, needs)
+    if 'Failed to download' in r['cabal'].get('failed', '') and libraries is not None and planned:
+        # cabal's solver has chosen a newer program than fhc's, such as the `ormolu` that a test of haskell-language-server calls, and its archive isn't there.
+        programs = planned
+        r['cabal'] = by_cabal(p, edited, libraries, needs, programs=programs)
     if written: p.result['written'] = compared_sources(written, written_sources(p, '/dist-cabal'))
     # cabal 3.14 sometimes loses its semaphore (`semWait: invalid argument (Bad file descriptor)`) and waits forever.
-    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'], 60 + 5 * r['cabal'].get('first', {}).get('seconds', 240))
+    if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'], 60 + 5 * r['cabal'].get('first', {}).get('seconds', 240), programs)
     if ghz := clock.end(): r['ghz'] = ghz
     if on_battery(): del p.result['times']
     elif discharging(): r['battery'] = True
@@ -167,13 +173,13 @@ def rounds(p, who, words, edited, limit=None, **env):
             with open(f'{p.folder}/{edited}', 'wb') as f: f.write(before)
         if got.code or got.why: return {**done, 'failed': f'{what}: {got.why or snapshot.message(got.text)}'}
         done[what] = {'seconds': round(got.seconds, 3), 'processor': round(got.processor, 2), 'modules': len(COMPILED.findall(got.text))}
-        if who == 'fhc' and (left := left_to_ghc(p)): done[what]['by_ghc'] = left
+        if who == 'fhc' and (left := left_to_ghc(p, got.text)): done[what]['by_ghc'] = left
     return done
 
 
-def left_to_ghc(p):
-    """How many modules GHC has compiled in the build that fhc has just done. If there are more than in the build that was compared, something was wrong."""
-    return sum(bool(m['refused']) for m in snapshot.read_json(p.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules'])
+def left_to_ghc(p, text):
+    """How many modules GHC has compiled in the build that fhc has just done, which has printed `text`. If there are more than in the build that was compared, something was wrong."""
+    return len(calls.BY_GHC.findall(text)) + sum(bool(m['refused']) for m in snapshot.read_json(p.folder + '/dist-newstyle/fhc/exact/notes.json', {'modules': []})['modules'])
 
 
 def module_to_edit(p):
@@ -239,6 +245,14 @@ def needs_programs(p):
     return any(c.get('exe-depends') for u in plan if u.get('style') == 'local' for c in (u, *u.get('components', {}).values()))
 
 
+def planned_programs(p):
+    """The programs of other packages that fhc's plan has for a build, as constraints, but not one whose library has another version there"""
+    plan = [u for u in snapshot.read_json(p.folder + '/dist-newstyle/cache/plan.json', {'install-plan': []})['install-plan'] if u.get('style') == 'global']
+    programs = {u['pkg-name'] for u in plan for c in ([u['component-name']] if 'component-name' in u else u.get('components', {})) if c.startswith('exe:')}
+    versions = {n: {u['pkg-version'] for u in plan if u['pkg-name'] == n} for n in programs}
+    return [f'any.{n} =={v}' for n, vs in sorted(versions.items()) if len(vs) == 1 for v in vs]
+
+
 def own_store(p, dist):
     """The option for a store with nothing in it but what this package needs by the plan in the folder `dist`, as links into the store that all packages share. cabal reads the descriptions of everything in its store for
     each component that it configures, which takes 0.6 s with 1,300 packages, and GHC reads them at each start."""
@@ -281,11 +295,11 @@ def made_in(store):
     return sorted(os.path.basename(x) for x in places if os.path.isdir(x) and not os.path.islink(x))
 
 
-def by_cabal(p, edited, libraries, needs, more=(), limit=None):
+def by_cabal(p, edited, libraries, needs, more=(), limit=None, programs=()):
     """The times of cabal, with `more` options and `limit` seconds for each build. If it `needs` something of its own, such as programs that make source files, it builds that before. `libraries` are those of the database, or None if
-    it takes all from its own store."""
+    it takes all from its own store. `programs` are constraints (`planned_programs`)."""
     cabal, words = snapshot.tool('cabal'), ['build', 'all', f'-j{JOBS}', *more, f'--builddir={p.folder}/dist-cabal']
-    if libraries is not None: words.append(f'--project-file={project(p, libraries)}')
+    if libraries is not None: words.append(f'--project-file={project(p, libraries, programs)}')
     if needs:
         got = p.command('cabal-needs', [cabal, f'--store-dir={snapshot.CACHE}/original', *words, '--only-dependencies'], seconds=snapshot.Limits.seconds * 4)
         if got.code or got.why: return {'failed': f'what it needs: {got.why or snapshot.message(got.text)}'}
@@ -297,7 +311,7 @@ def by_cabal(p, edited, libraries, needs, more=(), limit=None):
     # It has just built something for its store that fhc's plan doesn't have. The next time that is there.
     if not needs and any(u['type'] == 'configured' and u.get('style') == 'global' for u in plan):
         shutil.rmtree(p.folder + '/dist-cabal', ignore_errors=True)
-        return by_cabal(p, edited, libraries, True, more, limit)
+        return by_cabal(p, edited, libraries, True, more, limit, programs)
     built = [u for u in plan if u['type'] == 'configured' and u.get('style') == 'local']
     done['components'] = sorted({c for u in built if u['pkg-name'] == p.name for c in ([u['component-name']] if 'component-name' in u else u.get('components', {}))})
     # These it has built itself in the time that was measured, so the comparison isn't fair.
@@ -306,8 +320,8 @@ def by_cabal(p, edited, libraries, needs, more=(), limit=None):
     return done
 
 
-def project(p, libraries):
-    """Writes a project file with which cabal takes these packages from the database."""
+def project(p, libraries, programs=()):
+    """Writes a project file with which cabal takes these packages from the database, with these constraints for programs."""
     shared = 'shared: True\n{0}library-vanilla: False\n{0}executable-dynamic: True\n'
     text = snapshot.read(p.folder + '/cabal.project').decode()
     text = text.replace('optimization: False\n', f'optimization: False\n{shared.format("")}package-dbs: {named_place(p)}\n', 1)
@@ -316,7 +330,7 @@ def project(p, libraries):
     for archive in p.archives():
         if os.path.basename(archive).rsplit('-', 1)[0] in libraries: text = text.replace(' ' + archive, '', 1)
     # Without `any.`, this isn't about packages of which cabal needs a program while it builds.
-    if libraries: text += 'constraints:\n    ' + ',\n    '.join(f'{n} installed' for n in libraries) + '\n'
+    if constraints := [f'{n} installed' for n in libraries] + [*programs]: text += 'constraints:\n    ' + ',\n    '.join(constraints) + '\n'
     text += f'package {p.name}\n    ghc-options: -O0\n'
     snapshot.write(f'{p.folder}/{PROJECT}', text)
     return PROJECT
