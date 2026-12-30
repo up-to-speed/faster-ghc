@@ -193,7 +193,7 @@ fhc says so on standard error, then cabal gets the same words:
 - **Commands**: `haddock`, `install`, `exec`, `update` and the rest.
 - **Options** fhc doesn't know, such as `--dry-run`, `--enable-profiling` or `--enable-coverage`.
 - **Packages** of the project with a `Setup.hs` or a `configure` script of their own (`build-type: Custom` or `Configure`).
-  Those you depend on fhc builds itself.
+  fhc still compiles their modules and links their programs. Those you depend on fhc builds itself.
 - **Packages** whose settings ask for `profiling`, `coverage` or `executable-static`.
 - **Components** that are foreign libraries or `detailed` test suites, or that have signatures
   (Backpack), `.chs` files (`c2hs`) or `-prof`.

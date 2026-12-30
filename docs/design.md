@@ -178,7 +178,8 @@ steps it needs, whatever package they belong to, and the one with the longest ch
 (`src/packages/board.blood`, `site.blood`).
 
 **A package that doesn't fit is built as cabal does it** (`src/cabal/units`), for example one with a `Setup.hs` of its own. fhc compiles its modules, too: what cabal
-or the `Setup` calls as `ghc` is fhc. After that the packages that need it are built here again. If a package can't be built at all, that also gives the user cabal's message.
+or the `Setup` calls as `ghc`, `ghc-pkg`, `hsc2hs`, `alex` or `happy` is fhc (the last two if fhc has the version that the package gets), and fhc's own linker makes the programs, the
+`Setup` itself too. After that the packages that need it are built here again. If a package can't be built at all, that also gives the user cabal's message.
 
 ## Where the code is
 
@@ -188,7 +189,7 @@ or the `Setup` calls as `ghc` is fhc. After that the packages that need it are b
 | Packages | `src/packages` | builds the packages that no store has, for fhc's store |
 | Exact compiler | `src/exact` | a module → GHC's interface and object file; [exact.md](exact.md) has its stages |
 | Fast compiler | `src/compile` and others, see below | a module → an object file and an interface of its own kind |
-| Linker | `src/link` | object files and shared libraries → program, with only those object files of the project's libraries that it needs. What it doesn't know it leaves to Apple's `ld` |
+| Linker | `src/link` | object files, static libraries and shared ones → program, with only those object files of a static library or of the project's own that it needs. What it doesn't know it leaves to Apple's `ld` |
 | Tools | `src/cabal`, `src/alex`, `src/happy`, `src/hsc2hs`, `src/ghc_pkg`, `src/shake`, and `src/ghc` for GHC's own command line | ports of the originals, each with a page here |
 | Haskell helpers | `helper` | run splices and annotations, export interfaces for the fast compiler, compile what fhc can't; built with the project's own GHC |
 
