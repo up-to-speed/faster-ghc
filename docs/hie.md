@@ -46,3 +46,5 @@ these depend on all modules compiled before. Whoever reads the file sorts the na
 - **Places of names from other modules, if GHC compiles a module during our `--make`.** It does so in a process of its own, as `ghc -c`.
 - **A type that GHC has twice.** In the table for megaparsec's `Text.Megaparsec.Internal`, GHC doesn't find a `forall` type that is there already and adds it once more. Ours
   has it once, so all later numbers differ.
+- **Some nodes of files in which a line marker goes back.** The places of two declarations can then overlap. GHC loses one of two such nodes, and which one depends on the
+  order in which it merges them. With markers at random places, about 1 file in 30 has another node than GHC's.

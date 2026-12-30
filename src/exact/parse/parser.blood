@@ -26,7 +26,7 @@ pub struct Parser {
     /// The current token as the layout rule presents it: `VSemi` and `VClose` stand before a token that starts a line, until they are used up.
     kind: fhc.lex.Tok
     /// Where the current token starts and where the last used one ends. A position is one number, so that it copies and compares like one: the
-    /// file's index, the line and the column, 12, 28 and 24 bits long.
+    /// stretch of the file (`stretches`), the line and the column, 16, 24 and 24 bits long.
     here: u64
     end: u64
 
@@ -37,11 +37,11 @@ pub struct Parser {
     /// The enclosing blocks: `column * 2 + quiet`.
     blocks: Vec<u32>
 
-    /// Line markers (`# 12 "File.hs"`): the files they name, which one is in force, what it adds to line numbers, and where the next one is.
+    /// Line markers (`# 12 "File.hs"`): the file of each stretch between them, the stretch in force, what is added to line numbers there, and where the next marker is.
     marks: Vec<fhc.lex.Mark>
     lines: Vec<u32>
     files: Vec<Str>
-    file: u64
+    stretch: u64
     shift: u32
     next_mark: u64
     mark_from: u32
@@ -53,16 +53,12 @@ pub struct Parser {
     last_from: u64
     last_to: u64
     last_span: Span
-    /// The last thing that starts in one file and ends in another, and where the token before it ends.
-    split_from: u64
-    split_to: u64
-    split_before: u64
-    odd: Vec<Odd>
-    /// The things whose places had to be widened (`widest`), with their real start and end
-    widened: Vec<Widened>
-    /// How many places there were at the last line marker, and at the one before.
-    fresh: u64
-    fresh_before: u64
+    /// Whether a line marker between two tokens goes back to an earlier line, or to another file. The last part of something can then stand before the first one, and the
+    /// parser keeps what it has made so far, in the order in which it was finished, and the items of the open blocks.
+    jumps: bool
+    made: Vec<Made>
+    runs: Vec<ItemRun>
+    segments: Vec<TokenSegment>
 
     /// By the lexer's number for a name: its text, and the unqualified names made of it so far, in each name space.
     strs: Vec<Str>
@@ -103,12 +99,29 @@ pub struct Parser {
     parts: Vec<(HsPart, Span)>
 }
 
-/// Something with a line marker in its middle: its first and last position, and what its place covers.
+/// What a place covers: where it starts and ends in a file, each as line and column in one number. Something without a place has no file.
 @derive(Copy)
-priv struct Odd { from: u64, to: u64, low: u64, high: u64 }
+struct Cover { file: Str = Str {}, low: u64 = 0, high: u64 = 0 }
 
+/// `combineSrcSpans`: GHC puts a place together from those of its parts. One without a place doesn't count, and two in different files have none together.
+fn Cover.and(a: Cover, b: Cover) -> Cover {
+    if a.file.id == 0 { return b }
+    if b.file.id == 0 { return a }
+    if a.file != b.file { return Cover {} }
+    Cover { file: a.file, low: std.num.min(a.low, b.low), high: std.num.max(a.high, b.high) }
+}
+
+/// Something that was made: where its first token starts, where its last one ends, and what its place covers.
 @derive(Copy)
-priv struct Widened { span: Span, from: u64, to: u64 }
+struct Made { span: Span, from: u64, to: u64, cover: Cover }
+
+/// The items so far of the block that is the `depth`th: where the first and the current one start, where the last one ends, and what they cover together.
+@derive(Copy)
+priv struct ItemRun { depth: u64, from: u64, item: u64, to: u64 = 0, cover: Cover = Cover {} }
+
+/// The tokens between two line markers: their stretch of the file, and what the marker adds to line numbers
+@derive(Copy)
+struct TokenSegment { from: u64, to: u64, stretch: u64, shift: u32 }
 
 /// How a block began, and so how it ends.
 @derive(Copy, Eq)
@@ -128,19 +141,14 @@ fn Parser.new(move s: Store, src: [u8], path: str, exts: fhc.ext.Exts, move lexe
     let count = names.len()
     let own: Vec<Str> = []
     for i in 0..files.len() { own.push(if i == 0 { s.intern(path) } else { s.intern(files[i]) }) }
-    // Places are only put together when their files have the same name.
-    for i in 0..marks.len() {
-        let same = 0u64
-        while own[same] != own[marks[i].file.to_u64()] { same += 1 }
-        marks[i].file = same.to_u32()
-    }
+    let (own, jumps) = stretches(tokens, ends, lines, mut marks, own)
     let p = Parser {
         s: move s, src, exts, toks: move tokens, ends: move ends, words: move names, skipped: move skipped, next_skipped: 0
         at: 0, kind: first, here: 0, end: 0
         indent: 0, quiet: false, blocks: Vec.with_capacity(32)
         mark_from: if marks.len() > 0 { marks[0].at } else { LAST_MARK }
-        marks: move marks, lines: move lines, files: move own, file: 0, shift: 0, next_mark: 0
-        last_from: 0, last_to: 0, last_span: Span {}, split_from: 0, split_to: 0, split_before: 0, odd: [], widened: [], fresh: 0, fresh_before: 0
+        marks: move marks, lines: move lines, files: move own, stretch: 0, shift: 0, next_mark: 0
+        last_from: 0, last_to: 0, last_span: Span {}, jumps, made: [], runs: [], segments: []
         strs: Vec.filled(count, Str {}), rdrs: Vec.filled(count * 4, Rdr {}), cons: Rdr {}, pun: Rdr {}
         in_lambda: MatchCtxt {}, in_case: MatchCtxt {}, in_lam_case: MatchCtxt {}, in_lam_cases: MatchCtxt {}, in_rules: false
         items: [], clauses: []
@@ -153,8 +161,46 @@ fn Parser.new(move s: Store, src: [u8], path: str, exts: fhc.ext.Exts, move lexe
     p.in_case = p.s.hs.add_match_ctxt(Span {}, .Case)
     p.in_lam_case = p.s.hs.add_match_ctxt(Span {}, .LamCase { variant: .LamCase })
     p.in_lam_cases = p.s.hs.add_match_ctxt(Span {}, .LamCase { variant: .LamCases })
+    if jumps { p.note_segments() }
     p.arrive()
     p
+}
+
+/// Divides a file into stretches in which the positions grow from token to token: a marker begins a new one if it goes to another file, or back to an earlier line.
+/// `Mark.file` becomes the stretch's number. The results are the file of each stretch, and whether there are tokens in more than one.
+priv fn stretches(tokens: Vec<fhc.lex.Token>, ends: Vec<fhc.lex.TokenEnd>, lines: Vec<u32>, mut marks: Vec<fhc.lex.Mark>, names: Vec<Str>) -> (Vec<Str>, bool) {
+    let files: Vec<Str> = [names[0]]
+    let jumps = false
+    // The current stretch, and where its last token so far ends
+    let current = 0u64
+    let last = 0u64
+    let shift = 0u32
+    // The first token after the marker
+    let t = 0u64
+    for i in 0..marks.len() {
+        let m = marks[i]
+        let before = t
+        while t < tokens.len() && tokens[t].start < m.at { t += 1 }
+        if t > before { last = position(0, ends[t - 1].end_line.wrapping_add(shift), ends[t - 1].end_col) }
+        shift = shift_of(lines, m)
+        let name = names[m.file.to_u64()]
+        if t == tokens.len() || i + 1 < marks.len() && tokens[t].start >= marks[i + 1].at {
+            // Only comments can stand here, so any stretch of this file will do.
+            let same = 0u64
+            while same < files.len() && files[same] != name { same += 1 }
+            if same == files.len() { files.push(name) }
+            marks[i].file = same.to_u32()
+            continue
+        }
+        if name != files[current] || position(0, ends[t].line.wrapping_add(shift), tokens[t].col) < last {
+            files.push(name)
+            current = files.len() - 1
+            jumps = jumps || last > 0
+            last = 0
+        }
+        marks[i].file = current.to_u32()
+    }
+    (move files, jumps)
 }
 
 // ---- Tokens ----
@@ -183,7 +229,7 @@ fn Parser.word_ahead(p: Parser, n: u64) -> u32 {
 @inline
 fn Parser.advance(mut p: Parser) {
     let e = p.ends[p.at]
-    p.end = p.file | e.end_line.wrapping_add(p.shift).to_u64() << 24 | e.end_col.to_u64()
+    p.end = position(p.stretch, e.end_line.wrapping_add(p.shift), e.end_col)
     if p.at + 1 < p.toks.len() { p.at += 1 }
     p.arrive()
 }
@@ -196,7 +242,7 @@ fn Parser.arrive(mut p: Parser) {
         p.pass_marks(t.start)
         if p.dead { return }
     }
-    p.here = p.file | p.ends[p.at].line.wrapping_add(p.shift).to_u64() << 24 | t.col.to_u64()
+    p.here = position(p.stretch, p.ends[p.at].line.wrapping_add(p.shift), t.col)
     if t.col <= p.indent && (t.flags & fhc.lex.FIRST_ON_LINE) != 0 {
         p.kind = if t.col < p.indent { .VClose } else if p.quiet { t.kind } else { .VSemi }
     } else {
@@ -239,28 +285,24 @@ priv fn Parser.item_ends_at_pragma(p: Parser, i: u64) -> bool {
     false
 }
 
-/// Line numbers in a position (`Parser.here`) are smaller than this.
-priv const MOST_LINES: u64 = 1 << 28
-
 /// Puts the line markers before byte `at` in force.
 @cold
 priv fn Parser.pass_marks(mut p: Parser, at: u32) {
     while p.next_mark < p.marks.len() && p.marks[p.next_mark].at <= at {
         let m = p.marks[p.next_mark]
         p.next_mark += 1
-        p.file = m.file.to_u64() << 52
+        p.stretch = m.file.to_u64()
         // The lines up to the next marker have to fit as well.
-        if m.next.to_u64() + p.lines.len() >= MOST_LINES { return p.lacks("a line marker with a number of 2^28 or more") }
-        p.shift = p.shift_of(m)
-        p.fresh_before = p.fresh
-        p.fresh = p.s.spans.len()
+        if m.next.to_u64() + p.lines.len() > MOST { return p.lacks("a line marker with a number of 2^24 or more") }
+        if p.stretch > MOST_STRETCHES { return p.lacks("too many line markers that go back") }
+        p.shift = shift_of(p.lines, m)
     }
     p.mark_from = if p.next_mark < p.marks.len() { p.marks[p.next_mark].at } else { LAST_MARK }
 }
 
 /// What a line marker adds to the numbers of the lines after it. Its `next` is the number of the line below its own.
-fn Parser.shift_of(p: Parser, m: fhc.lex.Mark) -> u32 {
-    let on = fhc.lex.line_of(p.lines, m.at).to_u32()
+priv fn shift_of(lines: Vec<u32>, m: fhc.lex.Mark) -> u32 {
+    let on = fhc.lex.line_of(lines, m.at).to_u32()
     if m.next == 0 { 0u32.wrapping_sub(on) } else { m.next.wrapping_sub(1).wrapping_sub(on) }
 }
 
@@ -330,6 +372,7 @@ fn Parser.open_block(mut p: Parser, equal: bool) -> LayoutBlock {
         // `hopefully_open_brace`
         if t.col < p.indent && !p.exts.has(.RelaxedLayout) { p.refuse("PsErrMissingBlock") }
         p.push_block(0, false)
+        if p.jumps { p.start_run() }
         p.advance()
         return .Braces
     }
@@ -353,17 +396,21 @@ fn Parser.open_block(mut p: Parser, equal: bool) -> LayoutBlock {
 /// first item.
 fn Parser.block_next(mut p: Parser, block: LayoutBlock, first: bool) -> bool {
     if block is .Empty { return false }
+    let noted = p.jumps && block is .Layout
+    if noted { p.end_item(first) }
     let separated = first
     while p.kind is .Semi | .VSemi {
         // A virtual semicolon has no width, and stands where the next token (or a pragma before it) starts. The block's place includes it.
-        if p.kind is .VSemi { p.end = if p.pragma_before() is .Some(x) { p.file | x.line.wrapping_add(p.shift).to_u64() << 24 | x.col.to_u64() } else { p.here } }
+        if p.kind is .VSemi { p.end = if p.pragma_before() is .Some(x) { position(p.stretch, x.line.wrapping_add(p.shift), x.col) } else { p.here } }
         p.semicolon()
         separated = true
     }
     if block is .Braces {
         if p.kind is .RBrace {
+            let from = p.start_of_braces()
             p.pop_block()
             p.advance()
+            p.group(from)
             return false
         }
         if !separated || p.kind is .Eof {
@@ -374,139 +421,266 @@ fn Parser.block_next(mut p: Parser, block: LayoutBlock, first: bool) -> bool {
         return true
     }
     if p.kind is .VClose {
+        p.end_items()
         p.pop_block()
         p.arrive()
         return false
     }
     // The next token can't continue the last item: the block ends right before it.
     if !separated || p.kind is .Eof {
+        p.end_items()
         p.pop_block()
         return false
     }
+    if noted && p.runs.len() > 0 { p.runs[p.runs.len() - 1].item = p.here }
     true
+}
+
+/// Notes that a block starts here, with its brace or its first item.
+@cold
+priv fn Parser.start_run(mut p: Parser) {
+    let depth = p.blocks.len()
+    let n = p.runs.len()
+    while n > 0 && p.runs[n - 1].depth >= depth { n -= 1 }
+    p.runs.truncate(n)
+    p.runs.push(ItemRun { depth, from: p.here, item: p.here })
+}
+
+/// Where the brace stands that opened the current block
+priv fn Parser.start_of_braces(p: Parser) -> u64 {
+    if p.jumps {
+        for x in p.runs { if x.depth == p.blocks.len() { return x.from } }
+    }
+    p.here
+}
+
+/// Adds the item that ends here to those before it in its block. GHC puts the block's place together from those of all its items.
+@cold
+priv fn Parser.end_item(mut p: Parser, first: bool) {
+    if first { return p.start_run() }
+    let depth = p.blocks.len()
+    let n = p.runs.len()
+    while n > 0 && p.runs[n - 1].depth > depth { n -= 1 }
+    p.runs.truncate(n)
+    if n > 0 {
+        let x = p.runs[n - 1]
+        x.cover = x.cover.and(p.cover(x.item, p.end))
+        x.to = p.end
+        p.runs[n - 1] = x
+    }
+}
+
+/// Before the end of a block without braces: its items together are a part of what holds the block.
+fn Parser.end_items(mut p: Parser) {
+    let n = p.runs.len()
+    if n == 0 || p.runs[n - 1].depth != p.blocks.len() { return }
+    let x = p.runs[n - 1]
+    p.runs.truncate(n - 1)
+    if x.to == 0 { return }
+    p.made.push(Made { span: Span {}, from: x.from, to: x.to, cover: x.cover })
+    // With a semicolon behind the last item
+    if p.end > x.to { p.made.push(Made { span: Span {}, from: x.from, to: p.end, cover: x.cover.and(p.token_cover(p.end, true)) }) }
 }
 
 /// Closes a layout block whose next item can't start with the current token. In braces that's a syntax error.
 fn Parser.block_stop(mut p: Parser, block: LayoutBlock) {
-    if block is .Braces { p.syntax_error() }
+    if block is .Braces { p.syntax_error() } else { p.end_items() }
     p.pop_block()
 }
 
 // ---- Places ----
 
+/// A position (`Parser.here`)
+@inline
+fn position(stretch: u64, line: u32, col: u32) -> u64 { stretch << 48 | line.to_u64() << 24 | col.to_u64() }
+
+/// The largest line or column in a position, and the last stretch
+priv const MOST: u64 = 0xff_ffff
+priv const MOST_STRETCHES: u64 = 0xffff
+
+@inline
+priv fn line_at(pos: u64) -> u32 { (pos >> 24 & MOST).to_u32() }
+
+@inline
+priv fn column_at(pos: u64) -> u32 { (pos & MOST).to_u32() }
+
+/// Line and column in one number
+@inline
+priv fn in_file(pos: u64) -> u64 { pos & 0xffff_ffff_ffff }
+
 /// The place between two positions.
 fn Parser.span(mut p: Parser, from: u64, to: u64) -> Span {
     if from == p.last_from && to == p.last_to { return p.last_span }
-    let (key_from, key_to) = (from, to)
-    let from = from
-    let to = to
-    if (to < from || p.odd.len() > 0 && p.odd[p.odd.len() - 1].to == to) && from >> 52 == to >> 52 {
-        let x = p.widest(from, to)
-        from = x.low
-        to = x.high
-    }
-    if from >> 52 != to >> 52 {
-        // A part that goes on in another file has no place. What holds it ends before it.
-        if to == p.split_to && from < p.split_from { return p.span(from, p.split_before) }
-        p.note_split(from, to)
-    }
-    let at: SpanData = if from >> 52 != to >> 52 {
+    let span = if p.jumps { p.make_span(from, to) } else { p.span_as_is(from, to) }
+    p.last_from = from
+    p.last_to = to
+    p.last_span = span
+    span
+}
+
+/// The same without a look at line markers between them (`mkPsSpan`).
+@inline
+fn Parser.span_as_is(mut p: Parser, from: u64, to: u64) -> Span {
+    let (from, to) = if to < from { (to, from) } else { (from, to) }
+    p.s.spans.push(SpanData { file: p.files[from >> 48], line: line_at(from), col: column_at(from), end_line: line_at(to), end_col: column_at(to) })
+    Span { id: (p.s.spans.len() - 1).to_u32() }
+}
+
+@cold
+priv fn Parser.make_span(mut p: Parser, from: u64, to: u64) -> Span {
+    let cover = p.cover(from, to)
+    p.s.spans.push(if cover.file.id == 0 {
         // `combineSrcSpans` of different files
         SpanData { file: Str {}, line: 4, col: 0, end_line: 0, end_col: 0 }
     } else {
-        SpanData {
-            file: p.files[from >> 52]
-            line: line_at(from), col: column_at(from), end_line: line_at(to), end_col: column_at(to)
-        }
-    }
-    p.s.spans.push(at)
-    p.last_from = key_from
-    p.last_to = key_to
-    p.last_span = Span { id: (p.s.spans.len() - 1).to_u32() }
-    if from != key_from || to != key_to { p.widened.push(Widened { span: p.last_span, from: key_from, to: key_to }) }
-    p.last_span
+        SpanData { file: cover.file, line: line_at(cover.low), col: column_at(cover.low), end_line: line_at(cover.high), end_col: column_at(cover.high) }
+    })
+    let span = Span { id: (p.s.spans.len() - 1).to_u32() }
+    p.made.push(Made { span, from, to, cover })
+    span
 }
 
-/// What the place of a thing covers that ends before it starts, or that holds such a thing: a macro call over several lines leaves a line marker in
-/// its middle. GHC puts a place together from those of the first and the last part, with the least start and the greatest end
-/// (`combineRealSrcSpans`).
+/// So many things at most are finished only after something that comes behind them: a function when the next declaration has been read.
+priv const LATE: u64 = 16
+
+/// What something covers that goes from one position to another. GHC puts a place together from those of the first and the last part, with the least start and the greatest
+/// end (`combineRealSrcSpans`). A macro call over several lines leaves line markers between its parts, and either can then reach farther than the other.
+fn Parser.cover(p: Parser, from: u64, to: u64) -> Cover {
+    if to < from { return p.token_cover(from, false) }
+    // The two parts are the widest things that were made with the same start, and with the same end.
+    let first = Made { span: Span {}, from, to: 0, cover: Cover {} }
+    let last = Made { span: Span {}, from: std.u64.MAX, to, cover: Cover {} }
+    let before = 0u64
+    let i = p.made.len()
+    while i > 0 && before < LATE {
+        i -= 1
+        let x = p.made[i]
+        if x.to <= from {
+            before += 1
+        } else if x.from == from {
+            if x.to == to { return x.cover }
+            if x.to < to && x.to > first.to { first = x }
+        } else if x.to == to && x.from > from && x.from < last.from { last = x }
+    }
+    // Otherwise they are single tokens.
+    if first.to == 0 { first.cover = p.token_cover(from, false) }
+    if last.from == std.u64.MAX { last.cover = p.token_cover(to, true) }
+    first.cover.and(last.cover)
+}
+
+/// Adds what goes from a position to the end of the last token used, unless that is nothing, to the parts of something. For places that GHC puts together from more parts
+/// than the first and the last one.
+@inline
+fn Parser.take_in(p: Parser, mut parts: Vec<Cover>, from: u64) { if p.jumps && p.end > from { parts.push(p.cover(from, p.end)) } }
+
+/// What goes from a position to here has a rule of its own in GHC's grammar: it is one part of what holds it, even if nothing in the tree has this place.
+@inline
+fn Parser.group(mut p: Parser, from: u64) { if p.jumps { p.make_group(from) } }
+
 @cold
-priv fn Parser.widest(mut p: Parser, from: u64, to: u64) -> Odd {
-    let x = Odd { from, to, low: std.num.min(from, to), high: std.num.max(from, to) }
-    // The parts are the widest things made so far that start or end there, or else single tokens.
-    let first = false
-    let last = false
-    let ended = false
-    for i in 0..p.odd.len() {
-        let y = p.odd[p.odd.len() - 1 - i]
-        if y.from != from && y.to != to { continue }
-        x.low = std.num.min(x.low, y.low)
-        x.high = std.num.max(x.high, y.high)
-        first = first || y.from == from
-        last = last || y.to == to
-        break
-    }
-    let file = p.files[from >> 52]
-    let i = p.s.spans.len()
-    while i > p.fresh_before && !(first && last) {
-        i -= 1
-        let y = p.s.spans[i]
-        if y.file != file { continue }
-        // The last part was made after the marker.
-        if i < p.fresh { last = true }
-        if !first && y.line == line_at(from) && y.col == column_at(from) {
-            first = true
-            x.high = std.num.max(x.high, from >> 52 << 52 | y.end_line.to_u64() << 24 | y.end_col.to_u64())
-        }
-        if !last && y.end_line == line_at(to) && y.end_col == column_at(to) {
-            last = true
-            x.low = std.num.min(x.low, from >> 52 << 52 | y.line.to_u64() << 24 | y.col.to_u64())
-        }
-    }
-    let i = p.at + 1
-    while i > 0 && !(first && ended) {
-        i -= 1
-        let (start, end) = p.token_place(i)
-        if !ended && end == to {
-            ended = true
-            x.low = std.num.min(x.low, start)
-        }
-        if start == from {
-            if !first { x.high = std.num.max(x.high, end) }
-            break
-        }
-    }
-    p.odd.push(x)
-    x
-}
+priv fn Parser.make_group(mut p: Parser, from: u64) { p.join_parts(from, p.end, [p.cover(from, p.end)], false) }
 
-/// Remembers a thing that starts in one file and ends in another, and where the token before it ends.
+/// The place of something with these parts is about to be made. `list`: they come from a rule that calls itself on the left, otherwise from `comb3`, `comb4` or
+/// `comb5`. The order only matters if they are in several files.
+@inline
+fn Parser.join(mut p: Parser, from: u64, to: u64, parts: Vec<Cover>, list: bool) { if p.jumps { p.join_parts(from, to, parts, list) } }
+
 @cold
-priv fn Parser.note_split(mut p: Parser, from: u64, to: u64) {
-    p.split_from = from
-    p.split_to = to
-    let i = p.at
-    while i > 0 {
-        let (start, _) = p.token_place(i)
-        i -= 1
-        if start == from { break }
-    }
-    let (_, end) = p.token_place(i)
-    p.split_before = end
+priv fn Parser.join_parts(mut p: Parser, from: u64, to: u64, parts: Vec<Cover>, list: bool) {
+    let n = parts.len()
+    if n == 0 { return }
+    let cover = Cover {}
+    for i in 0..n { cover = if list { cover.and(parts[i]) } else { parts[n - 1 - i].and(cover) } }
+    p.made.push(Made { span: Span {}, from, to, cover })
+    // The last thing that was made can have the same two positions.
+    p.last_from = 0
+    p.last_to = 0
 }
 
-/// The positions where token `i` starts and ends.
-priv fn Parser.token_place(p: Parser, i: u64) -> (u64, u64) {
-    let t = p.toks[i]
-    let file = 0u64
+/// The same place as `span`, which also covers these parts
+@cold
+fn Parser.widened(mut p: Parser, span: Span, parts: Vec<Cover>) -> Span {
+    let cover = p.cover_of(span)
+    for x in parts { cover = cover.and(x) }
+    p.s.spans.push(SpanData { file: cover.file, line: line_at(cover.low), col: column_at(cover.low), end_line: line_at(cover.high), end_col: column_at(cover.high) })
+    let wide = Span { id: (p.s.spans.len() - 1).to_u32() }
+    p.note_made(wide, span, span)
+    wide
+}
+
+/// What a place covers that is made already.
+fn Parser.cover_of(p: Parser, span: Span) -> Cover {
+    let x = p.s.spans[span.id.to_u64()]
+    Cover { file: x.file, low: position(0, x.line, x.col), high: position(0, x.end_line, x.end_col) }
+}
+
+/// A place was made of two others: it goes from where `a` starts to where `b` ends.
+@cold
+fn Parser.note_made(mut p: Parser, span: Span, a: Span, b: Span) {
+    let from: Option<u64> = .None
+    let to: Option<u64> = .None
+    let i = p.made.len()
+    while i > 0 && (from is .None || to is .None) {
+        i -= 1
+        let x = p.made[i]
+        if x.span == a { from = .Some(x.from) }
+        if x.span == b { to = .Some(x.to) }
+    }
+    if from is .Some(from) && to is .Some(to) { p.made.push(Made { span, from, to, cover: p.cover_of(span) }) }
+}
+
+/// What the token covers that starts, or ends, at a position. A semicolon of the layout rule has no width.
+priv fn Parser.token_cover(p: Parser, at: u64, end: bool) -> Cover {
+    let file = p.files[at >> 48]
+    match p.token_at(at, end) {
+        .Some((i, s)) => Cover { file, low: in_file(p.edge_of(i, s, false)), high: in_file(p.edge_of(i, s, true)) }
+        .None => Cover { file, low: in_file(at), high: in_file(at) }
+    }
+}
+
+/// Fills `Parser.segments`.
+@cold
+fn Parser.note_segments(mut p: Parser) {
+    let last = p.toks.len() - 1
+    let from = 0u64
+    let stretch = 0u64
     let shift = 0u32
-    for m in p.marks {
-        if m.at > t.start { break }
-        file = m.file.to_u64() << 52
-        shift = p.shift_of(m)
+    for m in 0..p.marks.len() + 1 {
+        let to = from
+        if m == p.marks.len() { to = last } else { while to < last && p.toks[to].start < p.marks[m].at { to += 1 } }
+        if to > from { p.segments.push(TokenSegment { from, to, stretch, shift }) }
+        from = to
+        if m < p.marks.len() {
+            stretch = p.marks[m].file.to_u64()
+            shift = shift_of(p.lines, p.marks[m])
+        }
     }
+}
+
+/// The position where a token starts, or ends
+fn Parser.edge_of(p: Parser, i: u64, s: TokenSegment, end: bool) -> u64 {
     let e = p.ends[i]
-    (file | e.line.wrapping_add(shift).to_u64() << 24 | t.col.to_u64(), file | e.end_line.wrapping_add(shift).to_u64() << 24 | e.end_col.to_u64())
+    if end { position(s.stretch, e.end_line.wrapping_add(s.shift), e.end_col) } else { position(s.stretch, e.line.wrapping_add(s.shift), p.toks[i].col) }
+}
+
+/// The token that starts, or ends, at a position, with the tokens between the same two line markers
+fn Parser.token_at(p: Parser, at: u64, end: bool) -> Option<(u64, TokenSegment)> {
+    let k = 0u64
+    let most = p.segments.len()
+    while k < most {
+        let mid = k + (most - k) / 2
+        let s = p.segments[mid]
+        if p.edge_of(s.from, s, end) <= at { k = mid + 1 } else { most = mid }
+    }
+    if k == 0 { return .None }
+    let s = p.segments[k - 1]
+    let i = s.from
+    let most = s.to
+    while i < most {
+        let mid = i + (most - i) / 2
+        if p.edge_of(mid, s, end) < at { i = mid + 1 } else { most = mid }
+    }
+    if i < s.to && p.edge_of(i, s, end) == at { .Some((i, s)) } else { .None }
 }
 
 /// The place from a position to the end of the last token that was used.
@@ -516,15 +690,8 @@ fn Parser.from(mut p: Parser, from: u64) -> Span { p.span(from, p.end) }
 /// The place of the current token.
 fn Parser.token_span(mut p: Parser) -> Span {
     let t = p.ends[p.at]
-    let to = p.file | t.end_line.wrapping_add(p.shift).to_u64() << 24 | t.end_col.to_u64()
-    p.span(p.here, to)
+    p.span(p.here, position(p.stretch, t.end_line.wrapping_add(p.shift), t.end_col))
 }
-
-@inline
-priv fn line_at(pos: u64) -> u32 { (pos >> 24 & 0xfff_ffff).to_u32() }
-
-@inline
-priv fn column_at(pos: u64) -> u32 { (pos & 0xff_ffff).to_u32() }
 
 // ---- Names ----
 
@@ -653,7 +820,7 @@ fn Parser.refuse_at(mut p: Parser, span: Span, why: str) { p.stop(span, why, tru
 @cold
 fn Parser.lacks(mut p: Parser, what: str) {
     let here = p.here
-    p.stop(p.span(here, here), what, false)
+    p.stop(p.span_as_is(here, here), what, false)
 }
 
 @cold
