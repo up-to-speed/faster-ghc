@@ -46,6 +46,10 @@ def measure(p):
     if cache and not p.options.keep: shutil.rmtree(cache['FHC_CACHE'], ignore_errors=True)
     delete_all(p)
     r['cabal'] = by_cabal(p, edited, libraries, needs)
+    if 'does not contain library' in r['cabal'].get('failed', ''):
+        # cabal's solver can't take a library inside a package, such as io-classes:si-timers, from a database.
+        libraries, needs = None, True
+        r['cabal'] = by_cabal(p, edited, libraries, needs)
     if written: p.result['written'] = compared_sources(written, written_sources(p, '/dist-cabal'))
     # cabal 3.14 sometimes loses its semaphore (`semWait: invalid argument (Bad file descriptor)`) and waits forever.
     if p.options.semaphore: r[WITH_SEMAPHORE] = by_cabal(p, '', libraries, needs, ['--semaphore'], 60 + 5 * r['cabal'].get('first', {}).get('seconds', 240))
