@@ -58,6 +58,8 @@ And `-Rghc-timing` prints GHC's line with the time and memory that fhc took. In 
   (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
 - `--make` with another C preprocessor (`-pgmP`) on the command line, because that program decides about the imports as well. In a module, or with `-c`, it's no reason.
+- What some options show of a module, such as `-ddump-simpl`. If only a pragma asks for that, `--make` leaves the module to the real GHC when it has to be compiled, and
+  finds out by itself when it hasn't.
 
 `FHC_GHC_WHY=1` says on standard error why a command goes to the real GHC. With `FHC_GHC_ONLY=1` such a command fails instead.
 `FHC_GHC_LOG=FILE` adds a line of JSON for each command: how long it took, why the real GHC did it, directory and words.
@@ -86,7 +88,8 @@ before, so it depends on all modules that come first. A module that may have C c
 
 **Splices, quasi-quotes and annotations run in a server**, the one that `fhc` has for projects ([design.md](design.md)). The first command that needs one starts it for the
 directory in which the command runs. It stays for the next commands, so a build that calls `ghc -c` for each module waits only once until the libraries are loaded. The
-server makes way for a new one when a package that it has loaded is built anew, and it ends after 20 minutes without work. At most eight of them run at once, those of `fhc`
+server makes way for a new one when a package that it has loaded is built anew, or when that package's own modules are compiled again: GHC's linker refuses code that it
+gets twice, from a library and from an object file. It ends after 20 minutes without work. At most eight of them run at once, those of `fhc`
 included. With `FHC_SERVER=off` the real GHC compiles such modules. What splices print to standard output and to standard error comes out there again.
 
 An interface file names the object files that splices needed, those first that splices of earlier modules had loaded already. When `--make` compiles several modules with splices
