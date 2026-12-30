@@ -323,14 +323,14 @@ client shared line = go Nothing
         i <- newIORef Map.empty >>= \ms -> input ms id bytes
         verb <- runGet word8 i
         case (verb, conn) of
-          (1, _) -> runGet (opening shared line) i >>= \c -> go (Just c)
+          (1, _) -> runGet (opening shared line) i >>= begun
           (2, Just c) -> do
             batch <- runGet getBatch i
             answering c (runBatch c batch)
             go conn
           (3, Just c) -> answering c (finishing c) >> go conn
           (4, _) -> exitImmediately ExitSuccess
-          (5, _) -> runGet (openingExactly shared line) i >>= \c -> go (Just c)
+          (5, _) -> runGet (openingExactly shared line) i >>= begun
           (6, Just c) -> do
             one <- runGet getOne i
             answering c (runOne c one)
@@ -345,6 +345,7 @@ client shared line = go Nothing
             answering c (\o -> readIORef (lastMade c) >>= \made -> string (made n) o)
             go conn
           _ -> pure ()
+    begun c = go (Just c) `finally` (readIORef (temps c) >>= mapM_ (ignoringIO . removeFile))
     answering c act = do
       o <- output (exact c)
       number 1 o
@@ -361,6 +362,7 @@ client shared line = go Nothing
         bytesOf (t <> e) o
         when (exact c) (bytesOf B.empty o)
       send (to line) o
+      when (exact c) (writeIORef (temps c) [])
       release o
 
 -- | Stop splices whose client has hung up. While they run it sends nothing but answers.
@@ -424,9 +426,9 @@ data Shared = Shared
   , leaked :: IORef Integer
     -- ^ Bytes that stay in memory for nothing: object code that was replaced, or what a splice used that never stopped.
   , written :: IORef Int
-    -- ^ How many object files the exact compiler's splices have had.
+    -- ^ How many names for object files and temporary files there have been.
   , filesIn :: FilePath
-    -- ^ The folder where each of them lies until it is loaded.
+    -- ^ The folder where these files are.
   }
 
 -- | Something that there is only once in the process: what it is now, and how many splices rely on that; -1 while it changes.
@@ -852,7 +854,8 @@ data Conn = Conn
   , lastMade :: IORef (Int -> String)
     -- ^ The code that the exact compiler's last splice made, as Haskell: of a list of declarations the one with that number. An error message shows it if the code can't be used.
   , temps :: IORef [FilePath]
-    -- ^ The files that `addTempFile` has made, the last one first. GHC counts them, and fhc deletes them when it has compiled the module.
+    -- ^ The names that `addTempFile` has given to files, the last one first. GHC counts them, and fhc deletes the files when it is done with the module. Those that it hasn't
+    -- been told about are deleted here.
   , foreigns :: IORef [(Word8, FilePath)]
     -- ^ Code in other languages for the exact compiler (`addForeignFilePath`), the last one first
   }
@@ -1031,16 +1034,17 @@ annotation (AnnotationWrapper a) o = do
   Binary.put_ bh (toSerialized serializeWithData a)
   withBinBuffer bh (\b -> bytesOf b o)
 
--- | What follows the result of an exact compiler's splice: as `trailer`, how many finalizers it leaves, and which files it has made or added. The finalizers stay here until the
+-- | What follows the result of an exact compiler's splice: the names from `addTempFile`, the same as from `trailer`, how many finalizers it leaves, and which files it has added. The finalizers stay here until the
 -- compiler asks for them.
 ending :: Conn -> Out -> IO ()
 ending c o = do
+  -- They come first, so that the compiler knows them even if it reads no further. `client` forgets them once they are sent.
+  readIORef (temps c) >>= \names -> listOut string (reverse names) o
   -- GHC looks at the declarations of each call when it is made.
   trailer (listOut decs . reverse) c o
   fs <- atomicModifyIORef' (finals c) (\qs -> ([], qs))
   unless (null fs) (modifyIORef' (kept c) (\m -> Map.insert (Map.size m) (map snd fs) m))
   number (length fs) o
-  atomicModifyIORef' (temps c) (\made -> ([], reverse made)) >>= \made -> listOut string made o
   atomicModifyIORef' (foreigns c) (\added -> ([], reverse added)) >>= \added -> listOut (\(language, f) -> word8Out language <> string f) added o
 
 -- | The finalizers of an earlier splice: the number for the first new name, the place that they see as theirs, and which splice it was.
@@ -1271,9 +1275,14 @@ instance Quasi S where
     act
   qAddDependentFile f = conn $ \c -> modifyIORef' (files c) (f :)
   qAddTempFile suffix = conn $ \c -> do
-    dir <- getTemporaryDirectory
-    (f, h) <- openTempFile dir ("splice" <.> suffix)
-    hClose h
+    -- As with GHC, there is no such file yet. Nobody else can write in this folder.
+    me <- getProcessID
+    let unused = do
+          n <- atomicModifyIORef' (written (common c)) (\n -> (n + 1, n))
+          let f = filesIn (common c) </> ("ghc" ++ show me ++ "_" ++ show n) <.> suffix
+          there <- doesFileExist f
+          if there then unused else pure f
+    f <- unused
     f <$ modifyIORef' (temps c) (f :)
   qAddTopDecls ds = conn $ \c -> modifyIORef' (tops c) (ds :)
   qAddForeignFilePath language f = conn (pure . exact) >>= \e -> if e then conn (\c -> modifyIORef' (foreigns c) ((languageNumber language, f) :)) else lacks "addForeignSource"
