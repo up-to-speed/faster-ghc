@@ -15,6 +15,8 @@ snapshot.py run [OPTION..] [NAME..]     builds those packages, or the next ones 
     --keep-files        with --compare: doesn't compare again what has been compared with this fhc already, and keeps the result. For taking the times of such packages
     --with OPTION       gives GHC this option, too, for the modules of the package. The results go into a folder of their own beside results/ and don't count for the report.
                         With `--with -ddump-splices --with -ddump-to-file` and --compare the files with dumps are compared, too
+    --optimized         has fhc build the package with `-O1`, which also obeys what the package itself says about optimization. The packages that it needs stay as they are.
+                        These results go into a folder of their own, too
     --minutes M         begins nothing new after M minutes (default: 1)
     --first N           only the first N packages of the order
     --again [STATE..]   those that another fhc has left in one of these states, such as `failed`; without a state all that it has built. With --compare, `uncompared` are
@@ -426,6 +428,7 @@ class Package:
         self.first, self.loose = [], set()
         # fhc leaves a package with another build type to its own cabal. What such packages need is built only once for all of them, in this store.
         self.store = [] if self.about['build_type'] == 'Simple' else [f'--store-dir={CACHE}/original']
+        self.level = ['-O1'] if options.optimized else []
         # The calls of `ghc` by cabal, and the modules that these have compiled
         self.calls, self.called = self.folder + '/log/calls', []
         self.result = {'package': self.id, 'fhc': program_hash(), 'began': time.strftime('%Y-%m-%d %H:%M:%S'), 'state': ''}
@@ -513,7 +516,7 @@ class Package:
         for tests, benchmarks in ((True, True), (True, False), (False, False)):
             self.project(tests, benchmarks)
             if os.path.exists(self.calls): os.remove(self.calls)
-            built = self.command('build', [FHC, *self.store, 'build', 'all', '-v2', f'-j{self.options.jobs}'], FHC_GHC_LOG=self.calls, FHC_GHC_WHY='1')
+            built = self.command('build', [FHC, *self.store, 'build', 'all', *self.level, '-v2', f'-j{self.options.jobs}'], FHC_GHC_LOG=self.calls, FHC_GHC_WHY='1')
             if not built.code and not built.why: break
             planless = built.code and re.search(r'Could not resolve dependencies|\[Cabal-7107\]', built.text)
             # Without a network here, an archive that `fetch` hasn't got can't be had.
@@ -637,11 +640,11 @@ class Package:
         failed = [s for s in suites if found[s]['fhc']['code'] and 'ghc' not in found[s]]
         if not failed: return
         self.clean()
-        built = self.command('build-ghc', [FHC, 'build', 'all', '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
+        built = self.command('build-ghc', [FHC, 'build', 'all', *self.level, '-v2', f'-j{self.options.jobs}'], seconds=Limits.seconds * 4, FHC_COMPILER='ghc-modules')
         for s in failed: found[s]['ghc'] = self.run_suite(s, 'ghc', FHC_COMPILER='ghc-modules') if not built.code else {'code': -1, 'why': 'GHC cannot build it: ' + (built.why or message(built.text))}
 
     def run_suite(self, suite, who, **more):
-        got = self.command(f'test-{who}-{suite}', [FHC, 'test', f'{self.name}:test:{suite}', '--test-show-details=direct', f'-j{self.options.jobs}'], seconds=Limits.suite, **more)
+        got = self.command(f'test-{who}-{suite}', [FHC, 'test', f'{self.name}:test:{suite}', *self.level, '--test-show-details=direct', f'-j{self.options.jobs}'], seconds=Limits.suite, **more)
         r = {'code': got.code, 'seconds': round(got.seconds, 2)}
         if got.why: r['stopped'] = got.why
         elif got.code: r['failures'] = failures(got.text); r['why'] = '\n'.join(got.text.strip().splitlines()[-12:])[-1500:]
@@ -954,7 +957,7 @@ def obstacle(why):
 
 
 class Options:
-    compare = tests = plan = times = semaphore = keep = keep_times = keep_files = fhc_times = False
+    compare = tests = plan = times = semaphore = keep = keep_times = keep_files = fhc_times = optimized = False
     minutes, first, jobs, again, most = 1.0, 0, 2, None, 0
     more = ()
 
@@ -964,7 +967,7 @@ def options(words):
     o, names, how, words = Options(), [], [], list(words)
     while words:
         w = words.pop(0)
-        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep', '--keep-times', '--keep-files', '--fhc-times'): setattr(o, w[2:].replace('-', '_'), True); how.append(w); continue
+        if w in ('--compare', '--tests', '--plan', '--times', '--semaphore', '--keep', '--keep-times', '--keep-files', '--fhc-times', '--optimized'): setattr(o, w[2:].replace('-', '_'), True); how.append(w); continue
         value = words.pop(0) if w in ('--minutes', '--first', '-j', '--limit', '--suite', '--memory', '--with', '--most') else ''
         if w in ('-j', '--limit', '--suite', '--memory', '--with', '--most'): how += [w, value]
         if w == '--minutes': o.minutes = float(value)
@@ -989,7 +992,7 @@ def run_packages(words, s, results_in, program=os.path.abspath(__file__)):
     unknown = [n for n in names if n not in s.packages]
     if unknown: sys.exit(f'{s.name} has no ' + ', '.join(unknown))
     if o.tests and not MAC and services(): sys.exit(f'Something listens on the ports {services()}. Tests of packages could change data there: stop it, or leave out --tests.')
-    folder = results_in + re.sub(r'[^\w-]+', '_', ''.join(o.more))
+    folder = results_in + ('-O1' if o.optimized else '') + re.sub(r'[^\w-]+', '_', ''.join(o.more))
     os.makedirs(folder, exist_ok=True)
     this = program_hash()
     order = s.order[:o.first or None]
