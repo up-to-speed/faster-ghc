@@ -102,6 +102,11 @@ priv enum Frame {
 @derive(Copy)
 priv struct Unseen { unique: u64, ty: fhc.exact.core.Ty, fun: bool }
 
+/// A binding by its place in `Store.pairs`, whose right side still lacks lambdas for `arity` arguments. GHC adds them when something looks at the right side, and that can read what a
+/// newtype or a synonym stands for. For a binding that this pass has made for an argument see `Prep.check_bind`, for the others `Prep.expand`.
+@derive(Copy)
+priv struct Unexpanded { pair: u64, arity: u32 }
+
 /// CorePrep of one module.
 priv struct Prep {
     us: fhc.exact.Supply
@@ -120,6 +125,11 @@ priv struct Prep {
     groups: Vec<Group>
     pairs: Vec<fhc.exact.core.Pair>
     unseen: Vec<Unseen>
+    unexpanded: Vec<Unexpanded>
+    /// The types of new variables behind a function's first one, if the first look at them reads something: that comes with the next pass (`Store.eta_expand_lazily`).
+    unread: Vec<fhc.exact.core.Ty>
+    /// The same as `unexpanded` for a recursive group that isn't complete: the variable, and how many lambdas it lacks.
+    lacking: Vec<(fhc.exact.core.Var, u32)>
 }
 
 /// `corePrepPgm`. `tycons` are the types declared in the module.
@@ -164,7 +174,7 @@ pub fn core_prep_expr(mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> fh
 priv fn Prep.new(mut s: fhc.exact.core.Store) -> Prep {
     Prep {
         us: s.uniques.supply('s'), going: false, env: Env {}, expr: fhc.exact.core.Expr {}, floats: NO_FLOATS, ropes: [.Two { a: 0, b: 0 }], frames: []
-        apps: [], args: [], demands: [], cases: [], alts: [], groups: [], pairs: [], unseen: []
+        apps: [], args: [], demands: [], cases: [], alts: [], groups: [], pairs: [], unseen: [], unexpanded: [], unread: [], lacking: []
     }
 }
 
@@ -293,7 +303,13 @@ priv fn Prep.look(mut p: Prep, mut s: fhc.exact.core.Store, v: fhc.exact.core.Va
 priv fn Prep.look_at_rest(mut p: Prep, mut s: fhc.exact.core.Store) {
     for u in p.unseen { let _ = s.core_full_view(u.ty) }
     p.unseen.truncate(0)
+    for u in p.unexpanded { s.pairs[u.pair].rhs = s.eta_expand(u.arity, s.pairs[u.pair].rhs) }
+    p.unexpanded.truncate(0)
+    for ty in p.unread { s.look_through_synonym(ty) }
+    p.unread.truncate(0)
 }
+
+priv fn Prep.nothing_waits(p: Prep) -> bool { p.unseen.len() == 0 && p.unexpanded.len() == 0 }
 
 /// Looks at the arguments of an application, to see which of them are types: at all, or only at those from the last one to the last that isn't a type
 /// (`exprIsTrivial`).
@@ -321,7 +337,7 @@ priv fn Prep.check(mut p: Prep, mut s: fhc.exact.core.Store, v: fhc.exact.core.V
 
 /// Looks at what is below the lambdas of a function (`exprArity`, `manifestArity`): of bindings from `wrapBinds` at the outermost.
 priv fn Prep.look_into(mut p: Prep, mut s: fhc.exact.core.Store, rhs: fhc.exact.core.Expr) {
-    if p.unseen.len() == 0 { return }
+    if p.nothing_waits() { return }
     let at = rhs
     while s.expr(at) is .Lam { body, .. } { at = body }
     match s.expr(at) {
@@ -332,7 +348,7 @@ priv fn Prep.look_into(mut p: Prep, mut s: fhc.exact.core.Store, rhs: fhc.exact.
 
 /// `exprType`: looks at every binding around the expression, and at all arguments of an application.
 priv fn Prep.look_for_type(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exact.core.Expr) {
-    if p.unseen.len() == 0 { return }
+    if p.nothing_waits() { return }
     let at = e
     loop { match s.expr(at) {
         .Lam { body, .. } => at = body
@@ -348,13 +364,22 @@ priv fn Prep.look_for_type(mut p: Prep, mut s: fhc.exact.core.Store, e: fhc.exac
 
 priv fn Prep.check_bind(mut p: Prep, mut s: fhc.exact.core.Store, b: fhc.exact.core.Bind) {
     if b.rec { return }
-    let pair = s.pairs[b.pairs.from.to_u64()]
-    p.check(mut s, pair.v, pair.rhs)
+    let at = b.pairs.from.to_u64()
+    p.check(mut s, s.pairs[at].v, s.pairs[at].rhs)
+    for i in 0..p.unexpanded.len() {
+        let u = p.unexpanded[i]
+        if u.pair != at { continue }
+        for k in i + 1..p.unexpanded.len() { p.unexpanded[k - 1] = p.unexpanded[k] }
+        p.unexpanded.truncate(p.unexpanded.len() - 1)
+        // `mkFloat` asks whether it is a value.
+        s.pairs[u.pair].rhs = s.eta_expand_lazily(u.arity, s.pairs[u.pair].rhs, mut p.unread)
+        return
+    }
 }
 
 /// Asks of all floats how far they may go, the outermost first. `combine` stops at one that may not go anywhere.
 priv fn Prep.check_all(mut p: Prep, mut s: fhc.exact.core.Store, floats: Floats) {
-    if p.unseen.len() == 0 { return }
+    if p.nothing_waits() { return }
     let all: Vec<Floating> = []
     p.flatten(floats.list, mut all)
     for f in all {
@@ -585,12 +610,16 @@ priv fn Prep.back(mut p: Prep, mut s: fhc.exact.core.Store, frame: Frame) {
         .NonRec { top, env, after, v, new, body } => {
             let dmd = s.id_info(v).demand
             let unlifted = s.is_unlifted_type(s.var_type(v))
-            let (more, rhs) = p.pair(mut s, top, false, dmd, unlifted, env, new, floats, e)
+            let (more, rhs, lacks) = p.pair(mut s, top, false, dmd, unlifted, env, new, floats, e)
             p.look_at_args(mut s, rhs, false)
-            let trivial = s.expr_is_trivial(rhs)
+            let trivial = lacks == 0 && s.expr_is_trivial(rhs)
             let outside = after
             if trivial { extend_expr(mut s, mut outside, v, rhs) }
-            if !trivial || s.names.names[s.var_name(v).id.to_u64()].is_external() { more = p.add_float(more, mk_float(mut s, env, dmd, unlifted, new, rhs)) }
+            if !trivial || s.names.names[s.var_name(v).id.to_u64()].is_external() {
+                let float = mk_float(mut s, env, dmd, unlifted, new, rhs)
+                if lacks > 0 { if float is .Let { bind } { p.unexpanded.push(Unexpanded { pair: bind.pairs.from.to_u64(), arity: lacks }) } else { s.panic("a function that is no value") } }
+                more = p.add_float(more, float)
+            }
             if top {
                 p.env = outside
                 p.floats = more
@@ -602,7 +631,8 @@ priv fn Prep.back(mut p: Prep, mut s: fhc.exact.core.Store, frame: Frame) {
         .Rec => {
             let g = p.groups[p.groups.len() - 1]
             let new = s.var_at(g.vars, g.done)
-            let (more, rhs) = p.pair(mut s, g.top, true, 0, false, g.inside, new, floats, e)
+            let (more, rhs, lacks) = p.pair(mut s, g.top, true, 0, false, g.inside, new, floats, e)
+            if lacks > 0 { p.lacking.push((new, lacks)) }
             p.pairs.push(fhc.exact.core.Pair { v: new, rhs })
             g.floats = p.both(g.floats, more.list)
             g.done += 1
@@ -745,7 +775,9 @@ priv fn Prep.next_pair(mut p: Prep, mut s: fhc.exact.core.Store) {
     for pair in p.pairs[from..] { all.push(pair) }
     p.pairs.truncate(from)
     p.groups.truncate(p.groups.len() - 1)
-    let made = p.add_float(NO_FLOATS, .Let(s.rec(all)))
+    let bind = s.rec(all)
+    if p.lacking.len() > 0 { p.place_lacking(bind, s.pairs) }
+    let made = p.add_float(NO_FLOATS, .Let(bind))
     if g.top {
         p.going = false
         p.env = g.env
@@ -754,6 +786,21 @@ priv fn Prep.next_pair(mut p: Prep, mut s: fhc.exact.core.Store) {
     }
     p.frames.push(.Let(made))
     p.go(g.env, g.body)
+}
+
+/// A group is complete: what its functions still lack is now known by their places.
+priv fn Prep.place_lacking(mut p: Prep, bind: fhc.exact.core.Bind, pairs: [fhc.exact.core.Pair]) {
+    for i in bind.pairs.from.to_u64()..(bind.pairs.from + bind.pairs.len).to_u64() {
+        for k in 0..p.lacking.len() {
+            let (v, arity) = p.lacking[k]
+            if pairs[i].v != v { continue }
+            p.unexpanded.push(Unexpanded { pair: i, arity })
+            let last = p.lacking[p.lacking.len() - 1]
+            p.lacking[k] = last
+            p.lacking.truncate(p.lacking.len() - 1)
+            break
+        }
+    }
 }
 
 /// The same for a group of join points.
@@ -790,10 +837,31 @@ priv fn join_pair(mut s: fhc.exact.core.Store, new: fhc.exact.core.Var, vars: fh
     fhc.exact.core.Pair { v: s.set_id_info(new, info), rhs: s.mk_lams(vars, body) }
 }
 
-/// The rest of `cpePair`, when `cpeRhsE` has done the right-hand side.
+/// `cpeEtaExpand` for the right side of a binding, and how many lambdas it still lacks. Of a plain binding GHC looks at the first variable at once, to tell whether the right side is
+/// trivial, of a recursive group at nothing. The rest is seen by the next pass.
+priv fn Prep.expand(mut p: Prep, mut s: fhc.exact.core.Store, rec: bool, arity: u32, e: fhc.exact.core.Expr) -> (fhc.exact.core.Expr, u32) {
+    if arity == 0 { return (e, 0) }
+    if (rec || has_first(s, e)) && s.reads_to_expand(arity, e) { return (e, arity) }
+    (s.eta_expand_lazily(arity, e, mut p.unread), 0)
+}
+
+/// Whether an expression begins with a lambda for a value.
+priv fn has_first(s: fhc.exact.core.Store, e: fhc.exact.core.Expr) -> bool {
+    let at = e
+    loop { match s.expr(at) {
+        .Cast { e: inner, .. } => at = inner
+        .Lam { v, body } => {
+            if !s.is_ty_var(v) { return true }
+            at = body
+        }
+        _ => return false
+    } }
+}
+
+/// The rest of `cpePair`, when `cpeRhsE` has done the right-hand side. The number is the one of `Prep.expand`.
 priv fn Prep.pair(
     mut p: Prep, mut s: fhc.exact.core.Store, top: bool, rec: bool, dmd: u32, unlifted: bool, env: Env, v: fhc.exact.core.Var, floats: Floats, rhs: fhc.exact.core.Expr
-) -> (Floats, fhc.exact.core.Expr) {
+) -> (Floats, fhc.exact.core.Expr, u32) {
     let arity = s.id_info(v).arity
     let (floats2, rhs2) = (floats, rhs)
     if floats.list != 0 {
@@ -808,13 +876,16 @@ priv fn Prep.pair(
     }
     // `manifestArity`
     if s.expr(rhs) is .Lam { .. } { p.look_into(mut s, rhs) }
-    if s.manifest_arity(rhs) <= arity { return (floats2, eta_expanded(mut s, arity, rhs2)) }
+    if s.manifest_arity(rhs) <= arity {
+        let (whole, lacks) = p.expand(mut s, rec, arity, rhs2)
+        return (floats2, whole, lacks)
+    }
     // "CorePrep: silly extra arguments"
     let ty = s.var_type(v)
     let new = p.new_var_of(mut s, ty)
     let float = mk_float(mut s, env, 0, false, new, rhs2)
     let e = s.mk_var(new)
-    (p.add_float(floats2, float), eta_expanded(mut s, arity, e))
+    (p.add_float(floats2, float), eta_expanded(mut s, arity, e), 0)
 }
 
 // ---- Applications ----
@@ -979,8 +1050,13 @@ priv fn Prep.arg(mut p: Prep, mut s: fhc.exact.core.Store, env: Env, dmd: u32, f
     if s.expr(arg2) is .Lit { .. } || s.expr_is_trivial(arg2) { return (floats2, arg2) }
     let v = p.new_var(mut s, arg)
     let arity = s.expr_arity(arg2)
-    let arg3 = eta_expanded(mut s, arity, arg2)
-    let float = mk_float(mut s, env, dmd, unlifted, v, arg3)
+    if arity > 0 && s.reads_to_expand(arity, arg2) {
+        // With its lambdas it is a value, and so a `let`.
+        let bind = s.non_rec(v, arg2)
+        p.unexpanded.push(Unexpanded { pair: bind.pairs.from.to_u64(), arity })
+        return (p.add_float(floats2, .Let { bind }), s.var_to_core_expr(v))
+    }
+    let float = mk_float(mut s, env, dmd, unlifted, v, eta_expanded(mut s, arity, arg2))
     (p.add_float(floats2, float), s.var_to_core_expr(v))
 }
 

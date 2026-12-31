@@ -66,7 +66,10 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 | the type of the variable of a `case` or a lambda in an unfolding, and what a synonym at its head means | the same: GHC asks whether the variable is a coercion (`s.look_at_local`). For a `case` an alternative with a constructor asks, too, before the constructor is read (`tcIfaceAlt`) |
 | the types of a tuple's parts in an unfolding | each by itself, usually the occurrence analyser (`s.expr_type_later`) |
 | the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't: they keep the substitution with it (`s.subst_ty_later`) |
-| whether `C a => t` is a type or a constraint | the arrow of a type or its kind. That reads as much of `t` as its own kind needs (`s.arrow_sort`) |
+| whether `C a => t` is a type or a constraint, in the type of a class's selector (`s.open_arrows`) | the arrow of that type or its kind. That reads as much of `t` as its own kind needs (`s.arrow_sort`). Types from interface files say it themselves |
+| the right side of a newtype's axiom | that side. For a newtype without parameters a look at the left side reads nothing (`s.branch_left`) |
+| the file that an axiom in a coercion comes from | the axiom, before its arguments are read |
+| a type under a substitution | the same type, and that looks at all its parts: of an application at the argument before the function, of a cast at the coercion before the type. So a type waits, too, if only a part of it does (`s.subst_looks`) |
 | the coercion between the kinds of an argument that nothing depends on | nobody, if both types are the same (`s.opt_phantom_univ`) |
 | whether the arrow in a coercion between functions is `->` or `=>` (`FunFlag.Later`) | the finished coercion, in the simplifier: `s.look_at_co` (`seqCo`) |
 | the type on one side of a coercion's part, if the equation of an axiom gives it | that type (`s.part_kind`). To see that a cast does something (`isReflexiveCo`), GHC compares both sides from the outside in, and mostly needs no part |
@@ -130,6 +133,10 @@ within reach. The driver offers both files (`SessionModule.boots`, `s.offer_boot
 an interface mentions a type of the module that isn't checked yet: GHC takes the declaration from there. Our types mean the module's own type from the start, so
 that copy takes the numbers that GHC takes, and tells what the type is as long as the module's own isn't checked (`s.stand_in`): the check of another type or a splice
 may ask for that. The names in both copies have names of their own in the store, without numbers of their own.
+
+Some of what GHC took from the second copy stays as it was when the module's own type is there. A type that an interface file named then has no constructors for whoever asks later what it is
+made of (`s.hides_constructors`). An instance of the module's own class and a pattern with one of its own constructors, both in an unfolding, read the declaration in the second copy, too
+(`s.meet_own`).
 
 **The comparison reads the first copy.** Before it compares anything, GHC reads everything that the file declares, in the order of the unique numbers
 (`Tc.boot_dfuns`). It compares a class from its last part to its first: associated types, methods, superclasses. A closed family's axiom isn't in the

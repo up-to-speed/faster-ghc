@@ -65,21 +65,24 @@ priv fn SimpleEnv.within(env: SimpleEnv, scope: Scope) -> SimpleEnv { SimpleEnv 
 @derive(Copy)
 priv struct SimpleClo { env: SimpleEnv, e: Expr, next: u32 = 0, was: Expr = Expr {} }
 
-/// An expression that nobody has looked at yet: its place, where there is `.Missing` until then, and what goes there.
+/// An expression that nobody has looked at yet: its place, where there is `.Missing` until then, and what goes there: `e` applied to `args` and optimised in `env`, or with `is_subst` only what the
+/// substitution makes of it.
 @derive(Copy)
-priv struct SimpleDelay { at: Expr, env: SimpleEnv, e: Expr }
+priv struct SimpleDelay { at: Expr, env: SimpleEnv, e: Expr, args: u32 = 0, is_subst: bool = false }
 
 /// `steps` is how many steps of `SimpleOpt.expr` are left: GHC has no limit here. Until they are used up it is the limit for an empty program, and nobody looks at the size of what is optimised:
 /// `program` or `e`.
 ///
 /// In GHC everything here is lazy. That shows where a rule is matched with a function's unfolding: the match mostly fails at the first look, and what it doesn't get to is never read. So with `lazy`,
-/// `expr` only works out the outermost part of an expression and leaves the rest in `delays`, for `settle`.
-struct SimpleOpt { opts: SimpleOpts, clos: Vec<SimpleClo>, steps: u64, program: Vec<Bind>, e: Expr, measured: bool = false, lazy: bool = false, delays: Vec<SimpleDelay> }
+/// `expr` only works out the outermost part of an expression and leaves the rest in `delays`, for `settle`. `lets` are the variables whose right sides may still wait.
+struct SimpleOpt {
+    opts: SimpleOpts, clos: Vec<SimpleClo>, steps: u64, program: Vec<Bind>, e: Expr, measured: bool = false, lazy: bool = false, delays: Vec<SimpleDelay>, lets: Vec<Pair>
+}
 
-priv fn SimpleOpt.new(opts: SimpleOpts, move program: Vec<Bind>, e: Expr) -> SimpleOpt { SimpleOpt { opts, clos: [], steps: most_steps(0), program, e, delays: [] } }
+priv fn SimpleOpt.new(opts: SimpleOpts, move program: Vec<Bind>, e: Expr) -> SimpleOpt { SimpleOpt { opts, clos: [], steps: most_steps(0), program, e, delays: [], lets: [] } }
 
 /// For the unfoldings that one rule is matched with.
-fn SimpleOpt.for_rule() -> SimpleOpt { SimpleOpt { opts: DEFAULT_SIMPLE_OPTS, clos: [], steps: 0, program: [], e: Expr {}, lazy: true, delays: [] } }
+fn SimpleOpt.for_rule() -> SimpleOpt { SimpleOpt { opts: DEFAULT_SIMPLE_OPTS, clos: [], steps: 0, program: [], e: Expr {}, lazy: true, delays: [], lets: [] } }
 
 /// Leaves an expression to whoever looks at it first. What is no work is done at once, so types never wait.
 priv fn SimpleOpt.later(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr) -> Expr {
@@ -94,6 +97,14 @@ priv fn SimpleOpt.later(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr)
     at
 }
 
+/// The same for an application (`simple_app`).
+priv fn SimpleOpt.later_app(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr, args: u32) -> Expr {
+    if args == 0 { return o.later(mut s, env, e) }
+    let at = s.add_expr(.Missing)
+    o.delays.push(SimpleDelay { at, env, e, args })
+    at
+}
+
 /// Somebody looks at an expression: if it still waits, its outermost part is worked out.
 fn SimpleOpt.settle(mut o: SimpleOpt, mut s: Store, e: Expr) {
     if !(s.expr(e) is .Missing) { return }
@@ -105,9 +116,99 @@ fn SimpleOpt.settle(mut o: SimpleOpt, mut s: Store, e: Expr) {
         let last = o.delays[o.delays.len() - 1]
         o.delays[i] = last
         o.delays.truncate(o.delays.len() - 1)
-        let found = o.expr(mut s, d.env, d.e)
+        let found = if d.is_subst { o.subst(mut s, d.env.subst, d.e) } else { o.app(mut s, d.env, d.e, d.args) }
         s.exprs[e.id.to_u64()] = s.expr(found)
         return
+    }
+}
+
+/// `substExpr` of an expression that may wait itself. If `lazy`, only the outermost part of the result is there.
+priv fn SimpleOpt.subst(mut o: SimpleOpt, mut s: Store, from_u: Subst, e: Expr) -> Expr {
+    if !o.lazy {
+        o.settle_inside(mut s, e)
+        return s.subst_expr(from_u, e)
+    }
+    let u = from_u
+    u.in_scope = Scope.of(s.force(from_u.in_scope))
+    o.settle(mut s, e)
+    match s.expr(e) {
+        .App { fun, arg } => {
+            let new_fun = o.subst_later(mut s, u, fun)
+            let new_arg = o.subst_later(mut s, u, arg)
+            s.add_expr(.App { fun: new_fun, arg: new_arg })
+        }
+        .Cast { e: inner, co } => {
+            let new = o.subst_later(mut s, u, inner)
+            s.add_expr(.Cast { e: new, co: s.subst_co(u, co) })
+        }
+        .Tick { tick, e: inner } => {
+            // `mkTick` looks at what is below.
+            let new = o.subst_later(mut s, u, inner)
+            o.settle_under_casts(mut s, new)
+            s.mk_tick(tick, new)
+        }
+        .Lam { v, body } => {
+            let (inside, w) = s.subst_bndr(u, v)
+            let new = o.subst_later(mut s, inside, body)
+            s.add_expr(.Lam { v: w, body: new })
+        }
+        .Let { bind, body } => {
+            let vs: Vec<Var> = []
+            for p in s.pairs_of(bind) { vs.push(p.v) }
+            let inside = u
+            let new: Vec<Var> = []
+            if bind.rec {
+                let (all, ws) = s.subst_rec_bndrs(u, vs)
+                inside = all
+                new = ws
+            } else {
+                let (one, w) = s.subst_bndr(u, vs[0])
+                inside = one
+                new.push(w)
+            }
+            let made: Vec<Pair> = []
+            for i in 0..new.len() {
+                let right = s.right_side(s.pairs[bind.pairs.from.to_u64() + i])
+                made.push(Pair { v: new[i], rhs: o.subst_later(mut s, if bind.rec { inside } else { u }, right) })
+            }
+            let new_bind = Bind { rec: bind.rec, pairs: s.add_pairs(made) }
+            let new_body = o.subst_later(mut s, inside, body)
+            s.add_expr(.Let { bind: new_bind, body: new_body })
+        }
+        .Case { scrut, binder, ty, alts } => {
+            let new_scrut = o.subst_later(mut s, u, scrut)
+            let (inside, w) = s.subst_bndr(u, binder)
+            let new_ty = s.subst_ty_later(u, ty)
+            let made: Vec<Alt> = []
+            for i in 0..alts.len {
+                let a = s.alts[(alts.from + i).to_u64()]
+                let (under, vars) = s.subst_bndrs(inside, a.vars)
+                made.push(Alt { con: a.con, vars, rhs: o.subst_later(mut s, under, a.rhs) })
+            }
+            let new_alts = s.add_alts(made)
+            s.add_expr(.Case { scrut: new_scrut, binder: w, ty: new_ty, alts: new_alts })
+        }
+        .Var { .. } | .Lit { .. } | .Type { .. } | .Coercion { .. } | .Missing => s.subst_expr(u, e)
+    }
+}
+
+/// `substExpr`, for whoever looks at the result first
+priv fn SimpleOpt.subst_later(mut o: SimpleOpt, mut s: Store, u: Subst, e: Expr) -> Expr {
+    if s.expr(e) is .Var { .. } | .Lit { .. } | .Type { .. } | .Coercion { .. } { return s.subst_expr(u, e) }
+    let at = s.add_expr(.Missing)
+    o.delays.push(SimpleDelay { at, env: SimpleEnv { subst: u }, e, is_subst: true })
+    at
+}
+
+/// Somebody looks through the casts and ticks around an expression.
+priv fn SimpleOpt.settle_under_casts(mut o: SimpleOpt, mut s: Store, e: Expr) {
+    let at = e
+    loop {
+        o.settle(mut s, at)
+        match s.expr(at) {
+            .Cast { e: inner, .. } | .Tick { e: inner, .. } => at = inner
+            _ => return
+        }
     }
 }
 
@@ -124,11 +225,67 @@ fn SimpleOpt.settle_for_type(mut o: SimpleOpt, mut s: Store, from: Expr) {
                 for arg in args { o.settle(mut s, arg) }
                 e = fun
             }
-            .Lam { body, .. } | .Let { body, .. } => e = body
+            .Lam { body, .. } => e = body
+            .Let { bind, body } => {
+                if !bind.rec { o.settle(mut s, s.pairs[bind.pairs.from.to_u64()].rhs) }
+                e = body
+            }
             .Tick { e: inner, .. } => e = inner
             _ => return
         }
     }
+}
+
+/// `exprIsTrivial` looks at it.
+priv fn SimpleOpt.settle_if_trivial(mut o: SimpleOpt, mut s: Store, from: Expr) {
+    let e = from
+    loop {
+        o.settle(mut s, e)
+        match s.expr(e) {
+            .App { fun, arg } => {
+                o.settle(mut s, arg)
+                if !s.is_type_arg(arg) { return }
+                e = fun
+            }
+            .Lam { v, body } => {
+                if s.is_id(v) { return }
+                e = body
+            }
+            .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+            .Case { scrut, alts, .. } if alts.len == 0 => e = scrut
+            _ => return
+        }
+    }
+}
+
+/// `exprIsConApp_maybe` looks at it: at the arguments' types, those of the last one first, and at the function. Of a call that is no constructor's it needs no more.
+priv fn SimpleOpt.settle_con_app(mut o: SimpleOpt, mut s: Store, from: Expr) {
+    let e = from
+    loop {
+        o.settle(mut s, e)
+        match s.expr(e) {
+            .Tick { e: inner, .. } | .Cast { e: inner, .. } => e = inner
+            .App { fun, arg } => {
+                o.settle(mut s, arg)
+                if !s.is_type_arg(arg) && !(s.expr(arg) is .Lit { .. } | .Lam { .. }) {
+                    o.settle_for_type(mut s, arg)
+                    if s.might_be_unlifted_type(s.expr_type(arg)) { o.settle_inside(mut s, arg) }
+                }
+                e = fun
+            }
+            .Var { v } => {
+                let here = o.lets.any(|p| s.same_var(p.v, v))
+                let key = s.unique(v)
+                let unpacks = key == fhc.exact.builtin.UNPACK_C_STRING_ID_KEY || key == fhc.exact.builtin.UNPACK_C_STRING_UTF8_ID_KEY
+                if !here && !unpacks && s.id_info(v).arity > 0 && !(s.id_details(v) is .DataConWork { .. } | .DataConWrap { .. } | .DFun { .. }) { return }
+                break
+            }
+            _ => break
+        }
+    }
+    let lets = std.mem.take(mut o.lets)
+    for p in lets { o.settle_inside(mut s, p.rhs) }
+    o.settle_inside(mut s, from)
 }
 
 /// Somebody looks at all of it, the last part first: so `exprFreeVars` goes.
@@ -241,12 +398,15 @@ priv fn Store.simple_cast(mut s: Store, from: Expr, by: Co, was: Expr) -> Expr {
 }
 
 /// `simple_opt_expr`. If `lazy`, only the outermost part of the result is there.
-priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from: Expr) -> Expr {
+priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr) -> Expr { o.app(mut s, env, e, 0) }
+
+/// `simple_app`, or `simple_opt_expr` if there are no `args`
+priv fn SimpleOpt.app(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from: Expr, from_args: u32) -> Expr {
     let env = from_env
     env.subst.in_scope = Scope.of(s.force(env.subst.in_scope))
     let e = from
-    let args = 0u32
-    let step = SimpleStep.Expr
+    let args = from_args
+    let step: SimpleStep = if args == 0 { .Expr } else { .App }
     let frames: Vec<SimpleFrame> = []
     let around: Vec<Alt> = []
     while o.has_steps(mut s) { match step {
@@ -314,8 +474,9 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
             }
             .Case { scrut, binder, ty, alts } => {
                 let dead = s.is_dead_binder(binder)
-                let new_scrut = if o.lazy && !dead { o.later(mut s, env, scrut) } else { o.whole(mut s, env, scrut) }
+                let new_scrut = if o.lazy { o.later(mut s, env, scrut) } else { o.expr(mut s, env, scrut) }
                 if dead {
+                    if o.lazy { o.settle_con_app(mut s, new_scrut) }
                     if o.known_case(mut s, env, new_scrut, scrut, binder, alts) is .Some((inner, rhs, binds)) {
                         for p in binds { frames.push(.Let { bind: s.non_rec(p.v, p.rhs) }) }
                         env = inner
@@ -404,7 +565,15 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                     } else {
                         let (under, pair) = o.bind_pair(mut s, inner, v, w, a, false)
                         env = under
-                        if pair is .Some(p) { frames.push(.Let { bind: s.non_rec(p.v, p.rhs) }) }
+                        if pair is .Some(p) {
+                            frames.push(.Let { bind: s.non_rec(p.v, p.rhs) })
+                            if o.lazy {
+                                fun = o.later_app(mut s, env, body, args)
+                                args = 0
+                                step = .Done
+                                break
+                            }
+                        }
                     }
                     fun = body
                 }
@@ -419,9 +588,16 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                 if new is .Some(b) {
                     if s.is_join_bind(b) {
                         frames.push(.Apply { env, args })
+                        args = 0
                         step = .Expr
                     }
                     frames.push(.Let { bind: b })
+                    if o.lazy {
+                        e = o.later_app(mut s, inner, body, args)
+                        args = 0
+                        step = .Done
+                        continue
+                    }
                 }
                 env = inner
                 e = body
@@ -602,18 +778,18 @@ priv fn SimpleOpt.bind_pair(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, v: V
                 inner = next
                 ws.push(w)
             }
-            s.mk_lams_of(ws, o.whole(mut s, inner, body))
+            s.mk_lams_of(ws, if o.lazy { o.later(mut s, inner, body) } else { o.expr(mut s, inner, body) })
         }
-        .None => o.closure(mut s, scope, at)
+        .None => if o.lazy { o.later(mut s, c.env.within(scope), c.e) } else { o.closure(mut s, scope, at) }
     }
-    s.simple_out_pair(env, v, new, rhs, info.occ, active, stable, top)
+    o.out_pair(mut s, env, v, new, rhs, info.occ, active, stable, top)
 }
 
 /// `safe_to_inline`
 priv fn safe_to_inline(o: Occ) -> bool { o is .Dead | .One { in_lam: false, branches: 1, .. } }
 
 /// `simple_out_bind`, not at top level.
-priv fn SimpleOpt.out_bind(_o: SimpleOpt, mut s: Store, env: SimpleEnv, v: Var, rhs: Expr) -> (SimpleEnv, Option<Pair>) {
+priv fn SimpleOpt.out_bind(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, v: Var, rhs: Expr) -> (SimpleEnv, Option<Pair>) {
     let out = env
     match s.expr(rhs) {
         .Type { ty } => {
@@ -624,35 +800,43 @@ priv fn SimpleOpt.out_bind(_o: SimpleOpt, mut s: Store, env: SimpleEnv, v: Var, 
             out.subst = s.extend_cv_subst(env.subst, v, co)
             (out, .None)
         }
-        _ => s.simple_out_pair(env, v, Var {}, rhs, s.id_occ(v), true, false, false)
+        _ => o.out_pair(mut s, env, v, Var {}, rhs, s.id_occ(v), true, false, false)
     }
 }
 
 /// `simple_out_bind_pair`
-priv fn Store.simple_out_pair(mut s: Store, env: SimpleEnv, v: Var, new: Var, rhs: Expr, occ: Occ, active: bool, stable: bool, top: bool) -> (SimpleEnv, Option<Pair>) {
+priv fn SimpleOpt.out_pair(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, v: Var, new: Var, rhs: Expr, occ: Occ, active: bool, stable: bool, top: bool) -> (SimpleEnv, Option<Pair>) {
     let (inner, w) = if new.id != 0 { (env, new) } else { s.simple_bndr(env, v) }
     // `post_inline_unconditionally`
-    if !s.is_exported_id(v) && !stable && active && !(occ is .LoopBreaker { .. }) && (s.expr_is_trivial(rhs) || s.is_coercible_con_app(rhs)) {
-        inner.subst = s.extend_id_subst(env.subst, v, rhs)
-        return (inner, .None)
+    if !s.is_exported_id(v) && !stable && active && !(occ is .LoopBreaker { .. }) {
+        if o.lazy { o.settle_if_trivial(mut s, rhs) }
+        if s.expr_is_trivial(rhs) || o.is_coercible_con_app(mut s, rhs) {
+            inner.subst = s.extend_id_subst(env.subst, v, rhs)
+            return (inner, .None)
+        }
     }
     // `add_info`
     let old = s.id_info(v)
     let info = s.id_info(w)
     info.rules = s.subst_rule_info(inner.subst, w, old.rules)
     info.unfolding = if s.is_stable_at(old.unfolding) { s.subst_unfolding(inner.subst, old.unfolding) } else { s.add_unfolding(.Later { of: .Rhs { top, bottoming: false, e: rhs } }) }
-    (inner, .Some(Pair { v: s.set_id_info(w, info), rhs }))
+    let pair = Pair { v: s.set_id_info(w, info), rhs }
+    if o.lazy { o.lets.push(pair) }
+    (inner, .Some(pair))
 }
 
 /// `coercible_hack`
-priv fn Store.is_coercible_con_app(mut s: Store, e: Expr) -> bool {
+priv fn SimpleOpt.is_coercible_con_app(mut o: SimpleOpt, mut s: Store, e: Expr) -> bool {
     let (fun, args) = s.collect_args(e)
     let v = match s.expr(fun) { .Var { v } => v, _ => return false }
     let con = s.data_con_of_work_id(v)
     if con.id == 0 { return false }
     let key = s.name_unique(s.datacon_header(con).name)
     if key != fhc.exact.builtin.HEQ_DATACON_KEY && key != fhc.exact.builtin.COERCIBLE_DATACON_KEY { return false }
-    for a in args { if !s.expr_is_trivial(a) { return false } }
+    for a in args {
+        if o.lazy { o.settle_if_trivial(mut s, a) }
+        if !s.expr_is_trivial(a) { return false }
+    }
     true
 }
 
@@ -665,7 +849,7 @@ priv fn Store.simple_bndr(mut s: Store, env: SimpleEnv, v: Var) -> (SimpleEnv, V
         return (out, w)
     }
     let set = s.force(env.subst.in_scope)
-    let new = s.zap_fragile_id_info(s.subst_id_type(env.subst, s.uniq_away(set, v)))
+    let new = s.zap_fragile_id_info(s.subst_id_type_always(env.subst, s.uniq_away(set, v)))
     let key = s.unique(v)
     out.subst.in_scope = Scope.of(s.add_to_set(set, new))
     out.subst.ids = if s.unique(new) == key { s.maps.delete(env.subst.ids, key) } else { s.maps.insert(env.subst.ids, key, s.mk_var(new).id) }
@@ -725,13 +909,13 @@ pub enum FloatBind { Let { bind: Bind }, Case { scrut: Expr, binder: Var, con: A
 pub struct ConApp { pub in_scope: Scope, pub floats: Vec<FloatBind>, pub con: DataCon, tys: Tys, args: Vec<Expr>, casts: ArgCasts, late: LateOps = LateOps {} }
 
 /// For a call of a dictionary function: its unfolding, whose operations after this substitution are the types and the arguments. They are only read, from the interface file, when
-/// somebody looks at them.
+/// somebody looks at them, and the analysis of each waits until somebody looks at that one. Under a cast the types are in `ConApp.tys`.
 @derive(Copy)
 struct LateOps { of: Unfolding = .None, by: Subst = Subst {} }
 
 /// The types that the constructor is applied to
 pub fn Store.con_tys(mut s: Store, a: ConApp) -> Tys {
-    if a.late.of is .None { return a.tys }
+    if a.late.of is .None || a.tys.len > 0 { return a.tys }
     let ops = s.dfun_ops(a.late.of)
     let out: Vec<Ty> = []
     for i in 0..s.datacon_header(a.con).univ_tvs.len {
@@ -750,9 +934,14 @@ pub fn Store.con_len(mut s: Store, a: ConApp) -> u64 {
 
 /// One of them: work is done for it only now.
 pub fn Store.con_arg(mut s: Store, a: ConApp, at: u64) -> Expr {
-    if a.late.of is .None { return s.cast_arg(a.casts, a.args[at], at) }
-    let ops = s.dfun_ops(a.late.of)
-    s.subst_expr(a.late.by, s.dfun_op(ops, s.datacon_header(a.con).univ_tvs.len + at.to_u32()))
+    // `mkCast` looks at the coercion first.
+    let co = s.arg_cast(a.casts, at)
+    let e = Expr {}
+    if a.late.of is .None { e = a.args[at] } else {
+        let ops = s.dfun_ops(a.late.of)
+        e = s.subst_expr(a.late.by, s.dfun_op(ops, s.datacon_header(a.con).univ_tvs.len + at.to_u32()))
+    }
+    if co.id == 0 { e } else { s.mk_cast(e, co) }
 }
 
 /// The unfolding that may be looked at.
@@ -876,12 +1065,14 @@ pub fn Store.expr_is_con_app(mut s: Store, env: InScopeEnv, from: Expr) -> Optio
                 let none: Vec<Expr> = []
                 let app = ConApp { in_scope: u.in_scope, floats, con: s.dfun_con(unfolding), tys: Tys {}, args: none, casts: ArgCasts {}, late: LateOps { of: unfolding, by } }
                 if co.id == 0 || s.is_refl_co(co) || s.eq_type(s.coercion_l_kind(co), s.coercion_r_kind(co)) { return .Some(move app) }
-                let all: Vec<Expr> = []
+                // The constructor of a class has no existential variables: `pushCoDataCon` needs only its types.
+                let types: Vec<Expr> = []
                 let tys = s.con_tys(app)
-                for i in 0..tys.len { all.push(s.mk_ty_arg(s.ty_at(tys, i))) }
-                for i in 0..s.con_len(app) { all.push(s.con_arg(app, i)) }
-                let con = app.con
-                return s.con_app(u.in_scope, app.floats, con, all, co)
+                for i in 0..tys.len { types.push(s.mk_ty_arg(s.ty_at(tys, i))) }
+                let .Some((outer, _, casts)) = s.push_co_data_con(app.con, types, co) else { return .None }
+                app.tys = outer
+                app.casts = casts
+                return .Some(move app)
             }
             if info.arity == 0 { if unfolding is .Core { cache, .. } && cache.is_expandable {
                 let template = s.unfolding_template(unfolding)
@@ -957,8 +1148,13 @@ fn Store.expr_is_lambda(mut s: Store, mut o: SimpleOpt, scope: InScopeEnv, unfol
         }
         .Cast { e: inner, co } => {
             if s.expr_is_lambda(mut o, scope, unfold, inner, mut ticks) is .Some((v, body)) { if s.is_id(v) && !s.is_co_var(v) {
-                o.settle_inside(mut s, body)
-                if s.push_coercion_into_lambda(scope.in_scope, v, body, co) is .Some(new) { return .Some(new) }
+                // `pushCoercionIntoLambda`
+                if s.push_coercion_past_binder(scope.in_scope, v, co) is .Some((new, u, under)) {
+                    let rest = o.subst_later(mut s, u, body)
+                    if s.is_refl_co(under) { return .Some((new, rest)) }
+                    o.settle_under_casts(mut s, rest)
+                    return .Some((new, s.mk_cast(rest, under)))
+                }
             } }
         }
         _ => {}

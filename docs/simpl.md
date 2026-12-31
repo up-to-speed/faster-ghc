@@ -83,7 +83,9 @@ looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: eve
 
 - **CSE misses some expressions.** GHC's `CoreMap` compares a key as a whole while it has only one, and branches on the parts of its keys once it has more. The two ways disagree about
   a `let` that isn't recursive, about coercions as arguments, and about types that name a variable of their own below a cast. So the first proof of `Bool ~ Bool` in a module may be lost, and GHC
-  makes a second one. fhc has the same map (`core/core_map.blood`) and asks it wherever that matters. All other lookups go through a map by a hash (`Cse.find`).
+  makes a second one. The map also tells the variables of a key apart by the number of binders around them, counted from the outside: two functions that begin alike, but with groups of
+  local functions of different size, share nothing from the first variable on (`Store.enter_level`). fhc has the same map (`core/core_map.blood`) and asks it wherever that matters. All
+  other lookups go through a map by a hash (`Cse.find`).
 - **CSE and SpecConstr read declarations.** Comparing `Nothing @UserID` with `Nothing @GroupID` asks what the two synonyms mean, and that may be the first time anybody does. It takes unique
   numbers, so fhc compares the same parts in the same order, and leaves the parts of a type that nobody looks at (`expand_synonyms_later`).
 - **A call knows the rewrite rules from before its arguments.** Simplifying an argument can open an interface file with rules for the function that is called. They count from the next look on
@@ -96,6 +98,11 @@ looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: eve
 - **Joining two ordered maps puts the shorter one into the longer one**, so the order of joined bags in Specialise depends on their sizes (`Maps.dplus`).
 - **A join point's `let` ends the continuation without `-fcase-of-case`**, as in the first run of the simplifier: what comes after it is done outside.
 - **Rules of the module count even if they are never used**: a function that has some gets its arguments simplified as if a rule might match.
+- **A binding that FloatOut moves keeps the type that its expression had before parts of it moved out** (`Floated.ty`). What is left can have the same type in another form, `String` instead of
+  `[Char]`.
+- **The simple optimiser rebuilds the type of each binder once it has replaced anything,** types without variables included, and drops casts in them that do nothing. The simplifier leaves such
+  types alone (`s.subst_id_type_always`).
+- **A worker passes a text instead of an argument that nobody uses.** The text names the argument's type as a dump prints it: `Type` instead of `*`, and with casts (`s.absent_message`).
 - **`uniqAway` depends on everything in scope**: it takes the number after the greatest one below the end of tag `X`. A scope with one variable too many gives other names.
 - **Tidying numbers functions in the order in which they are found** from the exported ones on, those sorted by name. Local functions are visible from outside only if an
   exported unfolding mentions them, and at `-O0` only compulsory unfoldings are exported.
@@ -121,6 +128,12 @@ the simple optimiser and substitutions take none of their own. But they are ofte
 |---|---|
 | the variables of a pattern in an unfolding from an interface file | the occurrence analyser comes to the pattern, or something looks up a local variable in its arm ([hi.md](hi.md), `look_at_late_alt`) |
 | the variables for the parts of a result that a worker returns unboxed | the next pass goes through the program. If the function isn't divided in the end, they never get any (`size_late`) |
+| how the constructor of such a result stores its fields | the function is divided |
+| the operations of a dictionary function that is an argument under a cast | something asks for one of them. The cast around it comes after that (`s.arg_cast`) |
+| the variables of patterns in an `INLINE` function without its lambdas | the search for the function's free variables comes to the pattern (`LateVars.walks`) |
+| the types of the variables that eta expansion adds | the simplifier has added them: it looks at all of them at once. CorePrep is lazier ([tostg.md](tostg.md)) |
+| the type of an argument, when somebody works out how large a function is | the argument gets a discount (`s.add_discount`) |
+| in an unfolding that a rule is matched against: the right side and the body of a `let`, what a `case` examines, the body under a cast | the match comes to it (`SimpleOpt.settle_for_type`) |
 | the variables for a constructor's fields where `case dataToTag# x of` becomes `case x of` | something looks at the pattern: a `case` around it that may be an identity, the arity of the function, another turn of the simplifier; at the latest the next pass or round, which goes through the program first. If the `case` merges into one that has the constructor already, they never get any (`waiting_pat_vars`) |
 | the variables that a pattern has for unpacked fields | the occurrence analyser comes to it (`look_at_late`) |
 | the variables of the arm that `refineDefaultAlt` makes of a default | the simplifier uses the arm. They come one by one, and each type is looked at before the next number is taken (`LatePat`) |

@@ -124,6 +124,33 @@ tar czf foo-0.1.tar.gz foo-0.1; package p "executable p" ", foo"; printf 'import
 # Not with `both`: fhc would take the package that cabal has built.
 echo "packages: p foo-0.1.tar.gz" >cabal.project; is "a data file that two patterns name" "some words" "$("$fhc" build p -v0 2>&1 && "$("$fhc" list-bin p)")"
 
+# ---- An hs-boot file that no import leads to ----
+# GHC compiles it if it lies beside its module. In a package, the module then has what the file promises to others.
+fresh promises; package q "executable q" "" "other-modules: Low"
+printf 'module Low where\nlow :: Int\nlow = 1\n' >q/Low.hs; printf 'module Low where\nlow :: Itn\n' >q/Low.hs-boot; printf 'import Low\nmain = print low\n' >q/Main.hs
+# fhc writes the names of files as the project's folder sees them.
+said() { grep -v '^Error\|^$' <<<"$1" | sed 's,^q/,,'; }
+is "a mistake in an hs-boot file that nobody imports" "$(said "$(cabal build q --offline -v0 --builddir="$tmp/theirs" 2>&1)")" "$(said "$("$fhc" build q -v0 2>&1)")"
+mkdir foo-0.1; printf 'cabal-version: 2.4\nname: foo\nversion: 0.1\n\nlibrary\n  exposed-modules: Shape, Tell\n  build-depends: base\n  default-language: Haskell2010\n' >foo-0.1/foo.cabal
+printf 'module Shape where\nnewtype Shape = Square Int\ninstance Show Shape where show (Square n) = "a square of " ++ show n\n' >foo-0.1/Shape.hs
+printf 'module Shape where\ndata Shape\ninstance Show Shape\n' >foo-0.1/Shape.hs-boot
+printf 'module Tell where\nimport {-# SOURCE #-} Shape\ntell :: Shape -> String\ntell s = "It is " ++ show s\n' >foo-0.1/Tell.hs
+tar czf foo-0.1.tar.gz foo-0.1; package p "executable p" ", foo"; printf 'import Shape\nimport Tell\nmain = putStrLn (tell (Square 2))\n' >p/Main.hs
+echo "packages: p foo-0.1.tar.gz" >cabal.project; is "an instance that a package's hs-boot file promises" "It is a square of 2" "$("$fhc" build p -v0 2>&1 && "$("$fhc" list-bin p)" 2>&1)"
+# cabal copies such a file to beside what a preprocessor makes of the module.
+fresh generated; package g "executable g" "" "other-modules: Low, High"
+printf 'module Low where\nimport High\n#define SEVEN 7\nlow :: Int\nlow = high (#const SEVEN)\n' >g/Low.hsc; printf 'module Low where\nlow :: Int\n' >g/Low.hs-boot
+printf 'module High where\nimport {-# SOURCE #-} Low\nhigh :: Int -> Int\nhigh n = if n > 100 then n + length [low | n < 0] else high (n * 3)\n' >g/High.hs; printf 'import Low\nmain = print low\n' >g/Main.hs
+both "an hs-boot file beside a module for hsc2hs" g
+FHC_COMPILER=ghc both "an hs-boot file beside a module for hsc2hs, with GHC" g
+
+# ---- What a package says to unlit, and headers among its C sources ----
+fresh words; package l "executable l" "" "ghc-options: -optL -q"; sed 's/main-is: .*/main-is: README.lhs/' l/l.cabal >l/new && mv l/new l/l.cabal
+printf 'Text right beside the program:\n> main = print 1\nand after it.\n' >l/README.lhs; both "-optL -q for a program without blank lines around it" l
+package c "executable c" "" "c-sources: seven.c seven.h"
+printf '#include "seven.h"\nint seven(void) { return SEVEN; }\n' >c/seven.c; printf '#define SEVEN 7\nint seven(void);\n' >c/seven.h
+printf 'foreign import ccall seven :: IO Int\nmain = seven >>= print\n' >c/Main.hs; both "a header among the C sources" c
+
 # ---- Ctrl-C while packages are built ----
 fresh interrupted; package foo library ""; package bar library ", foo"
 printf 'module FOO where\nfoo :: Int\nfoo = 7\n' >foo/FOO.hs

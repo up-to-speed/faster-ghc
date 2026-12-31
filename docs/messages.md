@@ -159,7 +159,8 @@ line says, whatever the file's pragmas say. `ghc --make`, and so cabal, follows 
 that is accepted always follow the pragmas.
 
 **Instances that a message counts** ("...plus 35 instances involving out-of-scope types") are those of the interface files that were open when the constraint was reported. With
-`ghc --make` that depends on the modules compiled before in the same process; fhc gives the numbers of `ghc -c`.
+`ghc --make` that depends on the modules compiled before in the same process; fhc gives the numbers of `ghc -c`. An instance is in scope if the module can write all names in it, and it can
+always write a tuple.
 
 ## Tests
 

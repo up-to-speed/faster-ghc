@@ -85,6 +85,10 @@ splices ran. Files that CPP and splices read are checked by time and size, then 
 compiled a module, everybody gets that instead of its `hs-boot` file, and their interface files have its hashes. So a module that imports only the file waits for the module itself, if
 that comes earlier in GHC's order (`src/ghc/plan.blood`). `ghc -c` always takes the file.
 
+**An `hs-boot` file counts even if no import leads to it.** GHC compiles it whenever it lies beside its module, because the module has to define what the file promises: `instance Show Shape` in the
+file means a name `$fxShowShape` in the module, and whoever imports the file uses that name. If it is missing, a program that needs it doesn't start. So `Builder` and `Site.find_reach`, which
+builds packages, both hand the file to its module, and preprocessors copy it to the place of the module that they make (`Preprocess.copy_boot`).
+
 **A module that doesn't see what is new in an interface stays as it is** (`src/drive/stay.blood`). When an interface comes out different, fhc notes which declarations
 aren't what they were and which names have come into the export list or left it (`src/exact/hi/change.blood`). A module is compiled again if its interface file says
 that it uses one of these declarations, if its text mentions one of these names, if it is a name that syntax can use without a mention (`guard` in a monad comprehension with

@@ -58,6 +58,7 @@ And `-Rghc-timing` prints GHC's line with the time and memory that fhc took. In 
   (`-fprefer-byte-code`) or in a process of GHC's own (`-fexternal-interpreter`). The same goes for a GHC that doesn't use dynamic libraries itself.
 - Messages in other colours than GHC's own, which `GHC_COLORS` asks for.
 - `--make` with another C preprocessor (`-pgmP`) on the command line, because that program decides about the imports as well. In a module, or with `-c`, it's no reason.
+- Words for `unlit` (`-optL`) other than `-q`, `-n`, `-c` and `-#`, which fhc's own knows.
 - What some options show of a module, such as `-ddump-simpl`. If only a pragma asks for that, `--make` leaves the module to the real GHC when it has to be compiled, and
   finds out by itself when it hasn't.
 

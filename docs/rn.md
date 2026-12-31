@@ -40,6 +40,9 @@ tree of every module we tried is GHC's: 1,347 of 1,348 of Hackage, 1,072 of 1,07
 - **New names take their numbers where GHC's do,** also those that nobody sees, because later stages sort by them.
 - **An interface file is opened when GHC opens it.** Imported names get their numbers then, and these decide the order of tables in object files. Some lookups only serve that: `declare_inst`
   looks up the class of every instance, because GHC does it to find data instances in it.
+- **Fields beside `..` are looked up before anything in the construction is renamed.** If several fields have the same name, their constructors decide which is looked at first: the one whose
+  text GHC has met first (`Tc.by_name_space`).
+- **The quoter of a quasi-quote that makes declarations doesn't count as used** (`tc.drop_uses`), so the interface file doesn't list it.
 
 ## Errors
 
