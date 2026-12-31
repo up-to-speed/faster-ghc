@@ -48,7 +48,7 @@ Where the stages stand:
 | Syntax tree | done: read and printed at all three stages, for every module of the corpus and of GHC ([syntax.md](syntax.md)) |
 | Reading interfaces | done: what we load from GHC's own files and a cabal store's is what GHC loads ([hi.md](hi.md)) |
 | Writing interfaces | done: from GHC's own inputs, whole files come out byte for byte, with all fingerprints: 1,288 modules of 126 Hackage packages and GHC's `base`, `containers`, `template-haskell` ([hi.md](hi.md)) |
-| Parser | done but for `OverloadedRecordUpdate`, which goes to GHC. Of the 190,603 source files in 9,003 archives from Hackage, every other one that GHC accepts gives GHC's tree |
+| Parser | done: of the 190,603 source files in 9,003 archives from Hackage, every one that GHC accepts gives GHC's tree |
 | Renamer | done: 3,225 of 3,226 modules of Hackage and GHC's own packages are GHC's |
 | Type checker | done: 1,347 of 1,348 modules of Hackage are GHC's; the last one has a splice, which the tool for this comparison doesn't run ([typecheck.md](typecheck.md)) |
 | Splices and annotations | done but for a few functions (see "How splices run"). Of 636 modules that have some, nearly all of them from GHC's test suite, 418 come out as GHC's in every byte, also with `-ddump-splices`; 200 are refused in GHC's words; 18 go to GHC. Of Cubix's 254 modules all objects are GHC's in every byte |

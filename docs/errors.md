@@ -81,10 +81,10 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Who reports it | Codes | 9.8.4 can print | GHC's words | GHC's words, but not in every test | Left to GHC | Other words |
 |---|---|---|---|---|---|---|
 | Desugarer | 26 | 26 | 24 |  | 2 |  |
-| Parser | 118 | 116 | 109 | 3 | 4 |  |
+| Parser | 118 | 116 | 110 | 3 | 3 |  |
 | Driver | 29 | 27 | 20 |  | 5 | 2 |
 | Constraint solver | 21 | 17 | 13 | 2 |  | 2 |
-| Renamer and type checker | 340 | 306 | 300 |  | 4 | 2 |
+| Renamer and type checker | 340 | 306 | 302 |  | 2 | 2 |
 | Template Haskell | 44 | 42 | 41 |  | 1 |  |
 | Foreign functions | 14 | 14 | 14 |  |  |  |
 | Interface files | 15 | 12 | 4 |  | 5 | 3 |
@@ -92,9 +92,9 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 | Deriving | 27 | 24 | 24 |  |  |  |
 | hs-boot files | 6 | 4 | 4 |  |  |  |
 | Codes of earlier versions | 11 | 0 |  |  |  |  |
-| **All** | 659 | 596 | 559 | 5 | 22 | 10 |
+| **All** | 659 | 596 | 562 | 5 | 19 | 10 |
 
-1195 modules and builds show them: fhc has GHC's words in 1149, leaves 32 to GHC, and says something else in 14.
+1211 modules and builds show them: fhc has GHC's words in 1168, leaves 29 to GHC, and says something else in 14.
 
 ## Other words than GHC's
 
@@ -115,7 +115,6 @@ byte, and how they end. The suite isn't a part of this repository; `GHC_TESTS` n
 |---|---|---|
 | interface files that are gone or broken | 22211, 47808, 51294, 53693 | commands/InterfaceChanged, commands/InterfaceChangedReexport, +6 |
 | rare messages that fhc has no words for | 03790, 19551, 52083, 66043, 69441, 95822 | parser/CommandShapes, solver/SimplifierTooManyIterations, +3 |
-| `OverloadedRecordUpdate` | 57365, 65945, 94863 | names/NoFieldPunsRecordDot, names/NoRebindableSyntaxRecordDot, +1 |
 | `-fprint-unicode-syntax` and `-fprint-typechecker-elaboration` | 25897, 83865 | everyday/PrintingElaboration, everyday/PrintingUnicode |
 | plugins | 86463 | commands/PluginMissing, splices/AddInvalidCorePlugin |
 | several packages in one run (`-unit`) | 03271 | commands/HomePackagesNotClosed, commands/SeveralUnits |
@@ -206,7 +205,7 @@ The tests are in `tests/errors`.
 | Code | GHC's name | Tests | fhc |
 |---|---|---|---|
 | 68686 | PsErrParseLanguagePragma | HeadDash, HeadDigit, +9 | GHC's words |
-| 46537 | PsErrUnsupportedExt | HeadAfterOthers, HeadCpp, +9 | GHC's words |
+| 46537 | PsErrUnsupportedExt | HeadAfterOthers, HeadCpp, +10 | GHC's words |
 | 24342 | PsErrParseOptionsPragma | HeadOpenQuote, HeadQuotes | GHC's words |
 | 04924 | PsErrUnknownOptionsPragma | HeadOptionExtension, commands/UnknownFlagsInPragma | GHC's words |
 | 03272 | PsWarnBidirectionalFormatChars | parser/BidirectionalFormatCharsTwo, parser/WarnBidirectionalFormatChars | GHC's words |
@@ -224,7 +223,7 @@ The tests are in `tests/errors`.
 | 21231 | PsErrLexer | ParseHashInDo, ParseHashLine, +9 | GHC's words |
 | 75725 | PsErrCmmLexer | commands/CmmLexer | left to GHC |
 | 09848 | PsErrCmmParser | commands/CmmErrors | left to GHC |
-| 58481 | PsErrParse | ParseArrowType, ParseAtPrimString, +80 | GHC's words, one test left to GHC |
+| 58481 | PsErrParse | ParseArrowType, ParseAtPrimString, +85 | GHC's words, one test left to GHC |
 | 84077 | PsErrTypeAppWithoutSpace | parser/TypeAppWithoutSpace | GHC's words |
 | 27207 | PsErrLazyPatWithoutSpace | parser/LazyPatWithoutSpace | GHC's words |
 | 95644 | PsErrBangPatWithoutSpace | ParseStarNoted, parser/BangPatInExpr, +2 | GHC's words |
@@ -241,7 +240,7 @@ The tests are in `tests/errors`.
 | 79767 | PsErrIllegalBangPattern | ParseBang, everyday/ExtensionsOffBang | GHC's words |
 | 26832 | PsErrOverloadedRecordDotInvalid | ParseDotConstruct, ParseDotPattern | GHC's words |
 | 89515 | PsErrIllegalPatSynExport | ParseBundle2 | GHC's words |
-| 94863 | PsErrOverloadedRecordUpdateNoQualifiedFields | parser/OverloadedRecordUpdateNoQualifiedFields | left to GHC |
+| 94863 | PsErrOverloadedRecordUpdateNoQualifiedFields | parser/OverloadedRecordUpdateNoQualifiedFields | GHC's words |
 | 25955 | PsErrExplicitForall | NoRankN, everyday/ExtensionsOffForall, +1 | GHC's words |
 | 40280 | PsErrIllegalQualifiedDo | parser/IllegalQualifiedDo, parser/IllegalQualifiedMdo | GHC's words |
 | 54089 | PsErrQualifiedDoInCmd | parser/QualifiedDoInCmd | GHC's words |
@@ -266,7 +265,7 @@ The tests are in `tests/errors`.
 | 18208 | PsErrVarForTyCon | ParseOperatorSubordinates, ParseSubordinates, +2 | GHC's words |
 | 26204 | PsErrMalformedEntityString | ForeignEntity | GHC's words |
 | 70712 | PsErrDotsInRecordUpdate | ParseDots | GHC's words |
-| 46574 | PsErrInvalidDataCon | ParseBareRecord | GHC's words |
+| 46574 | PsErrInvalidDataCon | ParseBareRecord, ParseUnboxedConstructor | GHC's words |
 | 30670 | PsErrInvalidInfixDataCon | ParseConOperators, ParseConTick | GHC's words |
 | 80236 | PsErrIllegalPromotionQuoteDataCon | ParseConTick | GHC's words |
 | 40845 | PsErrUnpackDataCon | parser/UnpackDataCon | GHC's words |
@@ -306,14 +305,14 @@ The tests are in `tests/errors`.
 | 25078 | PsErrPrecedenceOutOfRange | parser/PrecedenceOutOfRange | GHC's words |
 | 75254 | PsErrSemiColonsInCondExpr | ParseSemicolons, parser/SemiColonsInCondExpr | GHC's words |
 | 18910 | PsErrSemiColonsInCondCmd | parser/SemiColonsInCondCmd, parser/CommandParts | GHC's words |
-| 08382 | PsErrAtInPatPos | ParseSpacedAs3, ParseSpacedAsTwice, +2 | GHC's words |
+| 08382 | PsErrAtInPatPos | ParseSpacedAs3, ParseSpacedAsTwice, +3 | GHC's words |
 | 66418 | PsErrParseErrorOnInput | parser/ParseErrorOnInput | GHC's words |
 | 85316 | PsErrMalformedDecl |  | – |
 | 25742 | PsErrNotADataCon | ParseConArrow, ParseConLower, +3 | GHC's words |
 | 57342 | PsErrInferredTypeVarNotAllowed | ParseInferredBinder, ParseInferredEquation, +2 | GHC's words |
 | 65719 | PsErrIllegalTraditionalRecordSyntax | parser/IllegalTraditionalRecordPattern, parser/IllegalTraditionalRecordSyntax, +2 | GHC's words |
 | 03790 | PsErrParseErrorInCmd | arrows/CommandRecordUpdate, arrows/CommandRecordUpdateOfCommands, +6 | GHC's words, one test left to GHC |
-| 07626 | PsErrInPat | ParseOperatorClause, ParsePattern, +7 | GHC's words |
+| 07626 | PsErrInPat | ParseAppliedBinding, ParseAppliedParens, +12 | GHC's words |
 | 09009 | PsErrIllegalRoleName | ParseRole, ParseRoleUnknown | GHC's words |
 | 94426 | PsErrInvalidTypeSignature | ParseForeign, ParsePatternSignature, +3 | GHC's words |
 | 77878 | PsErrUnexpectedTypeInDecl | ParseDataHead, ParseFamilyHead, +1 | GHC's words |
@@ -374,9 +373,9 @@ The tests are in `tests/errors`.
 | 39999 | CannotResolveInstance | Ambiguous, DerivingFields, +24 | GHC's words |
 | 43085 | OverlappingInstances | Overlap, builds/InstanceTwice, +3 | other words in one test |
 | 36705 | UnsafeOverlap | solver/UnsafeOverlap | GHC's words |
-| 18872 | BasicMismatch | Coerce, Fields, +12 | GHC's words |
+| 18872 | BasicMismatch | Coerce, Fields, +13 | GHC's words |
 | 89223 | KindMismatch |  | – |
-| 83865 | TypeEqMismatch | Argument, Arity, +110 | other words in one test |
+| 83865 | TypeEqMismatch | Argument, Arity, +111 | other words in one test |
 | 05617 | CouldNotDeduce | types/IllegalWildcardNamedConstraint, KindSynonymsInValues, +1 | GHC's words |
 | 91028 | CannotUnifyWithPolytype | splices/TypedTHWithPolyType, PolytypeArguments | GHC's words |
 | 27958 | OccursCheck | solver/OccursCheck | GHC's words |
@@ -461,7 +460,7 @@ The tests are in `tests/errors`.
 | 64649 | TcRnNullExportedModule | names/NullExportedModule | GHC's words |
 | 85401 | TcRnMissingExportList | names/MissingExportList | GHC's words |
 | 94558 | TcRnExportHiddenComponents |  | – |
-| 47854 | TcRnDuplicateExport | names/DuplicateExport, names/IncompleteExportWarnings, +1 | GHC's words |
+| 47854 | TcRnDuplicateExport | names/AssociatedTypeTwice, names/DuplicateExport, +2 | GHC's words |
 | 88993 | TcRnExportedParentChildMismatch | ExportOtherParent, names/ParentsOfFieldTwins, +1 | GHC's words |
 | 69158 | TcRnConflictingExports | Exports2 | GHC's words |
 | 97219 | TcRnDuplicateFieldExport | names/DuplicateFieldExport | GHC's words |
@@ -484,8 +483,8 @@ The tests are in `tests/errors`.
 | 62547 | TcRnIllegalTypeOperator | Extensions | GHC's words |
 | 58008 | TcRnGADTMonoLocalBinds | warnings/GADTMonoLocalBinds | GHC's words |
 | 31891 | TcRnIncorrectNameSpace | TypeAsConstructor | GHC's words |
-| 65945 | TcRnNoRebindableSyntaxRecordDot | names/NoRebindableSyntaxRecordDot | left to GHC |
-| 57365 | TcRnNoFieldPunsRecordDot | names/NoFieldPunsRecordDot | left to GHC |
+| 65945 | TcRnNoRebindableSyntaxRecordDot | names/NoRebindableSyntaxRecordDot | GHC's words |
+| 57365 | TcRnNoFieldPunsRecordDot | names/NoFieldPunsRecordDot | GHC's words |
 | 81232 | TcRnListComprehensionDuplicateBinding | Statements | GHC's words |
 | 55814 | TcRnLastStmtNotExpr | everyday/DoWithoutLast, Statements2, +1 | GHC's words |
 | 42026 | TcRnUnexpectedStatementInContext | Statements2 | GHC's words |
@@ -633,7 +632,7 @@ The tests are in `tests/errors`.
 | 17999 | TcRnGhciUnliftedBind |  | – |
 | 44990 | TcRnGhciMonadLookupFail |  | – |
 | 27346 | TcRnArityMismatch | PatternArguments, MethodArguments, +4 | GHC's words |
-| 62412 | TcRnSimplifiableConstraint | warnings/SimplifiableConstraint | GHC's words |
+| 62412 | TcRnSimplifiableConstraint | warnings/SimplifiableConstraint, warnings/SimplifiableInSynonym | GHC's words |
 | 77343 | TcRnIllegalQuasiQuotes |  | – |
 | 16382 | TcRnImplicitRhsQuantification | warnings/ImplicitRhsQuantification | GHC's words |
 | 87279 | TcRnBadTyConTelescope | types/BadTyConTelescope, types/TelescopeSpecified | GHC's words |
@@ -675,8 +674,8 @@ The tests are in `tests/errors`.
 | 10237 | BadImportNotExportedSubordinates | ImportChildren, names/BadImportNotExported, +2 | GHC's words |
 | 56449 | BadImportAvailTyCon | ImportKinds | GHC's words |
 | 12112 | BadImportAvailVar | names/BadImportAvailVar | GHC's words |
-| 63394 | WarningTxt | warnings/WarningTxt, warnings/DeprecatedModule | GHC's words |
-| 68441 | DeprecatedTxt | warnings/DeprecatedTxt, warnings/PragmaWarningReexported, +1 | GHC's words |
+| 63394 | WarningTxt | warnings/WarningTxt, names/WarnedInOrder, +1 | GHC's words |
+| 68441 | DeprecatedTxt | warnings/DeprecatedTxt, names/WarnedInOrder, +2 | GHC's words |
 | 99623 | DodgyImportsEmptyParent | names/DodgyImportsEmptyParent | GHC's words |
 | 48795 | ImportLookupQualified | ImportQualified | GHC's words |
 | 14752 | ImportLookupIllegal | names/ImportLookupIllegal | GHC's words |

@@ -16,7 +16,7 @@ authors never thought of. PROJECT can also be the folder of a package that `snap
 
 If a case differs, it is tried again without each of its options, so that only those are named that it takes. The states: `same`, `left` (fhc leaves the module to GHC), `files` (others than
 GHC's), `words` (other messages), `accepted` (only GHC refuses it), `refused` (only fhc does), `random` (GHC itself writes other files each time) and `gave up` (GHC did)."""
-import collections, difflib, importlib.util, json, os, random, re, shutil, subprocess, sys, tempfile
+import collections, difflib, glob, importlib.util, json, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -100,6 +100,7 @@ def chosen(rnd):
     if level and rnd.random() < 0.3: out.append(number(rnd))
     if level and rnd.random() < 0.2: out.append(rnd.choice(WHOLE))
     if rnd.random() < 0.2: out.append('-haddock')
+    if rnd.random() < 0.15: out.append('-fwrite-ide-info')
     if rnd.random() < 0.6:
         out.append(rnd.choice(('-Weverything', '-Weverything', '-Wall', '-Wextra', '-Wcompat', '-w')))
         for _ in range(rnd.choice((0, 0, 1, 3))): out.append(rnd.choice(('-W', '-Wno-', '-Werror=', '-Wwarn=')) + rnd.choice(warnings()))
@@ -140,12 +141,12 @@ class Case:
             if not m.boot and os.path.exists(m.iface + '-boot'): shutil.copyfile(m.iface + '-boot', f'{place}/M.{kind}-boot')
         def run(who, objects):
             place = '%s/%s' % (out, who)
-            names = f'{place}/M.{kind}', f'{place}/M.{code}'
+            names, words = (f'{place}/M.{kind}', f'{place}/M.{code}'), options + ['-hiedir', place + '/hie'] * ('-fwrite-ide-info' in options)
             if who == 'ghc' and m.forks:
-                r = m.forks.compile(cleaned(m.named), place + '/says', [names], '', '', objects, options)
+                r = m.forks.compile(cleaned(m.named), place + '/says', [names], '', '', objects, words)
                 if r: return r
             command = [each.GHC] if who == 'ghc' else [FHC, '--as-ghc']
-            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', *command, '-c', '-v0', '@' + m.words, *options, m.named, *objects, '-o', names[1], '-ohi', names[0]], cwd=m.dir,
+            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', *command, '-c', '-v0', '@' + m.words, *words, m.named, *objects, '-o', names[1], '-ohi', names[0]], cwd=m.dir,
                                   env={**os.environ, 'FHC_GHC_ONLY': '1', 'FHC_GHC_WHY': '1', 'TERM': 'dumb'}, capture_output=True, text=True, errors='replace')
         objects = []
         r = run('ghc', objects)
@@ -157,6 +158,7 @@ class Case:
             for end in (kind,) if m.boot else (kind, code):
                 path = f'{place}/M.{end}'
                 files.append(each.read(path) if os.path.exists(path) else None)
+            if '-fwrite-ide-info' in options: files.append([each.read(f) for f in glob.glob(place + '/hie/**/*.hie*', recursive=True)])
             left = LEFT.search(r.stderr)
             answers.append((r.returncode, plain(LEFT.sub('', r.stderr), place), files, left[1] if left else ''))
         return answers
@@ -170,14 +172,14 @@ class Case:
         if code != our_code: return ('accepted', theirs.split('\n')) if code else ('refused', ours.split('\n') if ours.strip() else ['exit code %d' % our_code])
         if theirs != ours: return 'words', [l for l in list(difflib.unified_diff(theirs.split('\n'), ours.split('\n'), lineterm='', n=0))[2:] if not l.startswith('@@')]
         if code == 0 and files != our_files:
-            names = ('interface', 'object')
+            names = ('interface', 'file for editors') if self.module.boot else ('interface', 'object', 'file for editors')
             lines = [n for n, a, b in zip(names, files, our_files) if a != b]
             if self.ask(options, out + '/twice')[0][2] != files: return 'random', []
             if 'interface' in lines:
                 kind = self.module.kinds[0][0]
                 lines += [l.strip() for l in each.lines_that_differ(f'{out}/ghc/M.{kind}', f'{out}/fhc/M.{kind}', LINES)]
                 if all(re.search(r'interface hash: |^fhc  addDependentFile ".*/dist-newstyle/fhc/', l) for l in lines[1:]) and lines[1:]: return 'same', []
-            elif each.shape(files[1]) == each.shape(our_files[1]): lines.append('only the numbers in local names')
+            elif 'object' in lines and each.shape(files[1]) == each.shape(our_files[1]): lines.append('only the numbers in local names')
             return 'files', lines
         return 'same', []
 
