@@ -83,7 +83,8 @@ fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs, s
     let unused = g.unused_packages(job)
     let out: Vec<AboutUnit> = []
     for u in 0..job.units.len() {
-        let others = g.about_names(job, u)
+        let twice = g.about_twice(job, u)
+        let others = if twice != "" { twice } else { g.about_names(job, u) }
         if others != "" {
             out.push(AboutUnit { text: others, fatal: true })
             continue
@@ -93,6 +94,26 @@ fn Graph.about_units(g: Graph, job: Job) -> Vec<AboutUnit> needs { std.sys.Fs, s
         out.push(AboutUnit { text: std.text.join([t.clone() for t in [fhc.limit.as_printed(unlisted[u]), unused[u].clone()] if t != ""], "\n"), fatal })
     }
     out
+}
+
+/// What GHC says if a program lists its main module among the others (`DriverDuplicatedModuleDeclaration`), or nothing. It gets the main file and the module's name then, and
+/// finds the same file for both, unless there is one with this name where it runs (`Source.named`).
+fn Graph.about_twice(g: Graph, job: Job, unit: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fhc.limit.Kernel } {
+    let s = job.units[unit]
+    if s.main == "" { return "" }
+    for n in g.nodes {
+        if n.unit != unit || n.file != s.main || !s.modules.contains(n.header.name) { continue }
+        let file = under(s.dir, n.file)
+        let other = file.clone()
+        for ending in ["lhs", "hs"] { if exists("${s.dir}/${n.header.name}.$ending") { other = "${n.header.name}.$ending" } }
+        let said = fhc.ghc.about_twice(s.options, n.header.name, [file.clone(), other.clone()])
+        if said != "" { return if said.ends_with("\n") { said[..said.len() - 1].clone() } else { said } }
+        let start = "    module ‘${s.id}:${n.header.name}’ is defined in multiple files: "
+        let wide: u64 = 0
+        for _ in start.chars() { wide += 1 }
+        return fhc.limit.as_printed("<no location info>: error: [GHC-29235]\n$start$file\n${std.text.repeat(" ", wide)}$other")
+    }
+    ""
 }
 
 /// What GHC says about files of a unit with other modules than their names say (`DriverFileModuleNameMismatch`), or nothing.
@@ -398,20 +419,47 @@ fn Text.of(u: Source, file: str) -> Text needs { std.sys.Fs } fails { std.sys.Io
     Text { hash, size, runs, header: move h, doubtful }
 }
 
-/// Whether a C header that a module includes has a part of the module in it: its name, or some of its imports. In `vault` that is the whole module.
+/// Whether a C header that a module includes has a part of the module in it: its name, or some of its imports. In `vault` and `ad` that is the whole module.
 fn Source.has_imports_in_headers(u: Source, text: [u8], file: str) -> bool needs { std.sys.Fs } {
     let dirs: Vec<str> = [std.path.parent(file) catch { NotFound => "." }]
     for o in u.options { if o.starts_with("-I") && o.len() > 2 { dirs.push(within(u.dir, o[2..].clone())) } }
+    has_imports_in(dirs, text, 4)
+}
+
+/// The same for a file that gets others `deep` levels below it.
+fn has_imports_in(dirs: [str], text: [u8], deep: u64) -> bool needs { std.sys.Fs } {
     for line in included(text) {
-        let parts = line.split("\"")
-        if parts.len() < 3 || !parts[1].ends_with(".h") { continue }
+        let name = header_named(line)
+        if name == "" { continue }
         for d in dirs {
-            let found = std.sys.Fs.read("$d/${parts[1]}") catch { _ => continue }
-            if starts_line(found, "import") || starts_line(found, "module") { return true }
+            let found = std.sys.Fs.read("$d/$name") catch { _ => continue }
+            if starts_line(found, "import") || starts_line(found, "module") || deep > 0 && has_imports_in(dirs, found, deep - 1) { return true }
             break
         }
     }
     false
+}
+
+/// The C header that a line of `included` names, `x.h` in `include "x.h"` as in `include <x.h>`, or nothing if it names something else.
+fn header_named(line: str) -> str {
+    let quoted = line.split("\"")
+    if quoted.len() > 2 { return if quoted[1].ends_with(".h") { quoted[1].clone() } else { "" } }
+    let after = line.split("<")
+    if after.len() < 2 { return "" }
+    let name = after[1].split(">")
+    if name.len() > 1 && name[0].ends_with(".h") { name[0].clone() } else { "" }
+}
+
+test "imports in the headers that a module includes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/include")?
+        std.sys.Fs.write_atomic("/a/include/whole.h", "MODULE (x) where\nimport B\n")?
+        std.sys.Fs.write_atomic("/a/include/outer.h", "#define X 1\n#include <whole.h>\n")?
+        std.sys.Fs.write_atomic("/a/include/plain.h", "#define X 1\n#include \"plain.h\"\n")?
+        let u = Source { id: "a", package: "a", version: "1", component: "lib", dir: "/a", out: "/o/a", options: ["-Iinclude"], source_dirs: ["/a"], modules: [], main: "", objects: [], inputs: [], depends: [] }
+        for line in ["#include <whole.h>", "#include \"whole.h\"", "# include <outer.h>"] { assert u.has_imports_in_headers(std.bytes.of_str("#define MODULE module A\n$line\n"), "/a/A.hs") }
+        for line in ["#include <plain.h>", "#include <missing.h>", "#include \"plain.h\" /* whole.h */", "import A"] { assert !u.has_imports_in_headers(std.bytes.of_str("$line\n"), "/a/A.hs") }
+    }
 }
 
 /// Reads the modules that the units list side by side, in the place where most are.
@@ -577,6 +625,8 @@ fn Builder.add_file(mut b: Builder, sources: [Source], installed: [Installed], u
     }
     let me = b.nodes.len()
     b.at.insert("$unit $name $boot", me)
+    // For GHC the main file is the module that it says it is, wherever that is named.
+    if name == MAIN_FILE { b.at.insert("$unit ${h.name} false", me) }
     b.state.push(1)
     b.nodes.push(Node { unit, file: file.clone(), text, hash, given, size, runs, header: h.clone(), boot, imports: [], twin: .None })
     let (found, passes) = (Vec.new<u64>(), Vec.new<u64>())

@@ -12,6 +12,7 @@
 --   * object files with code that the module's splices need, separated by spaces
 --   * the object file and the interface to write
 --   * the same for `-dynamic-too`, or nothing
+--   * more options for this module, separated by spaces, or nothing
 --
 -- When a module is done, its number and GHC's exit code are a line of the standard output.
 --
@@ -24,6 +25,7 @@ import Control.Monad.IO.Class
 import Data.IORef
 import System.Environment
 import System.Exit
+import System.FilePath (normalise)
 import System.IO
 import System.Mem (performMajorGC)
 import System.Posix.IO
@@ -72,6 +74,15 @@ session args = do
     -- So that no copy has to collect the garbage of the start.
     liftIO $ performMajorGC >> serve env
 
+-- | What the options of the component are with more behind them. GHC says what it thinks of these as it does at its start.
+optionsToo :: HscEnv -> [String] -> IO DynFlags
+optionsToo env more = do
+  here <- Session <$> newIORef env
+  flip reflectGhc here $ failing $ do
+    (d, _, warns) <- parseDynamicFlags (hsc_logger env) (hsc_dflags env) (map (mkGeneralLocated "on the commandline") more)
+    liftIO $ printOrThrowDiagnostics (setLogFlags (hsc_logger env) (initLogFlags d)) (initPrintConfig d) (initDiagOpts d) (GhcDriverMessage <$> warns)
+    pure d
+
 failing :: Ghc a -> Ghc a
 failing = handleSourceError (\e -> printException e >> liftIO (exitWith (ExitFailure 1)))
 
@@ -90,21 +101,21 @@ fields s = case break (== '\t') s of
   (a, []) -> [a]
 
 one :: MVar () -> HscEnv -> [String] -> IO ()
-one answers env [number, file, dumps, ifaces, says, objects, object, iface, dynObject, dynIface] = do
+one answers env [number, file, dumps, ifaces, says, objects, object, iface, dynObject, dynIface, more] = do
   -- Not while another thread writes an answer: then the copy would wait forever for the standard output, which that thread had locked.
   copy <- withMVar answers $ \_ -> forkProcess $ do
     out <- openFd says WriteOnly defaultFileFlags { creat = Just 0o644, trunc = True }
     nothing <- openFd "/dev/null" ReadOnly defaultFileFlags
     forM_ [(nothing, stdInput), (out, stdOutput), (out, stdError)] (uncurry dupTo)
-    let d = hsc_dflags env
-        given new old = if null new then old else Just new
+    d <- if null more then pure (hsc_dflags env) else optionsToo env (words more)
+    let given new old = if null new then old else Just new
         flags = d
           { outputFile_ = Just object, outputHi = Just iface, dynOutputFile_ = given dynObject (dynOutputFile_ d), dynOutputHi = given dynIface (dynOutputHi d)
           , dumpDir = given dumps (dumpDir d), hiDir = given ifaces (hiDir d), ldInputs = map (FileOption "") (words objects) ++ ldInputs d }
         env' = hscSetFlags flags env
     here <- Session <$> newIORef env'
     defaultErrorHandler defaultFatalMessager defaultFlushOut $
-      reflectGhc (withCleanupSession (prettyPrintGhcErrors (hsc_logger env') (failing (liftIO (oneShot env' NoStop [(file, Nothing)]))))) here
+      reflectGhc (withCleanupSession (prettyPrintGhcErrors (hsc_logger env') (failing (liftIO (oneShot env' NoStop [(normalise file, Nothing)]))))) here
   status <- getProcessStatus True False copy
   let code = case status of
         Just (Exited ExitSuccess) -> 0

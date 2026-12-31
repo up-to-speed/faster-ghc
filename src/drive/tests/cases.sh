@@ -60,6 +60,24 @@ printf '#!/bin/sh\necho "main = putStrLn \\"<$4>\\"" >"$3"\n' >convert.sh; chmod
 echo '{-# OPTIONS_GHC -F -pgmF ./convert.sh -optF a,b #-}' >Main.hs; both "a comma in a pragma" o
 echo '{-# OPTIONS_GHC -F -pgmF ./convert.sh "-optFa b" #-}' >Main.hs; both "a string in a pragma" o
 
+# ---- The main module among the other modules ----
+# cabal takes it out for old descriptions, whichever file it is in. GHC gets it twice for newer ones and refuses it.
+fresh mains
+other_main() {
+    mkdir -p "$1"
+    printf 'cabal-version: %s\nname: %s\nversion: 0.1\nbuild-type: Simple\nexecutable %s\n  main-is: %s\n  other-modules: Main, Low\n  build-depends: base\n  default-language: Haskell2010\n' "$2" "$1" "$1" "$3" >"$1/$1.cabal"
+    printf 'module Low where\nlow :: Int\nlow = 1\n' >"$1/Low.hs"
+    # The main module of another program, which this one can't compile
+    printf 'module Main where\nimport Data.Map\nmain = print empty\n' >"$1/Main.hs"
+    printf 'module Main where\nimport Low\nmain :: IO ()\nmain = putStrLn "%s has $low"\n' "$1" >"$1/$3"
+}
+other_main old 1.12 Main.hs; other_main older 1.10 Driver.hs; other_main new 2.4 Main.hs; other_main newer 3.0 Driver.hs
+for p in old older new newer; do
+    theirs=$(cabal build "$p" --offline -v1 --builddir="$tmp/theirs" 2>&1; "$(find "$tmp/theirs" -type f -name "$p" -perm -100 | head -1)" 2>&1); ours=$("$fhc" build "$p" -v1 2>&1; "$("$fhc" list-bin "$p")" 2>&1)
+    spoken() { grep -A 1 'orkaround\|GHC-29235\|defined in\| has ' <<<"$1" | grep -v '^\[\|^--\|^Error'; }
+    is "Main among the other modules of $p" "$(spoken "$theirs")" "$(spoken "$ours")"
+done
+
 # ---- A preprocessor that writes nothing ----
 fresh silent .; package s "executable s" ""; mv s/s.cabal .
 printf '#!/bin/sh\nif grep -q skip "$2"; then exit 0; fi\ncat "$2" >"$3"\n' >convert.sh; chmod +x convert.sh

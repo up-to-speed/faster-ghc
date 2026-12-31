@@ -205,8 +205,9 @@ It compiles about 0.9 million lines a second on one core. These are its stages o
 ## The exact compiler leaves out what nobody can see
 
 - **Closed type families over long lists are worked out without a proof of each step** (`src/exact/core/quick_families.blood`). To find a type in a list of two hundred, GHC takes a
-  step for each type and proves every one. Without `-O` none of these proofs gets into a file. Cubix's `SuiMove.IPS.Trans` took 1.0 s with them and takes 0.5 now.
-  Only what the module has already looked up is used this way, so that interface files are still read in GHC's order, and `-freduction-depth` stops at the same place.
+  step for each type and proves every one. Without `-O` such a proof gets into a file only if it is about kinds, and then it has all its steps. Cubix's `SuiMove.IPS.Trans` took 1.0 s
+  with all proofs and takes 0.5 now. Only what the module has already looked up is used this way, so that interface files are still read in GHC's order, and `-freduction-depth` stops
+  at the same place.
 
 ## The exact compiler can make a big module's code on several processors
 

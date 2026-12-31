@@ -127,8 +127,9 @@ class Forks:
             self.ended = True
             for f in self.waiting.values(): f.set_result(None)
 
-    def compile(self, file, says, outputs, dumps='', ifaces='', objects=()):
-        """How `ghc -c` went for a file, or None if this GHC has ended, or if something ended the copy. `outputs` are one or two pairs: the interface and the object file to write."""
+    def compile(self, file, says, outputs, dumps='', ifaces='', objects=(), more=()):
+        """How `ghc -c` went for a file, or None if this GHC has ended, or if something ended the copy. `outputs` are one or two pairs: the interface and the object file to write.
+        `more` are options besides those of the component."""
         said = Future()
         with self.lock:
             if self.ended: return None
@@ -136,7 +137,7 @@ class Forks:
             self.waiting[self.count] = said
             try:
                 names = [w for i, o in outputs for w in (o, i)]
-                self.process.stdin.write('\t'.join([str(self.count), file, dumps, ifaces, says, ' '.join(objects), *names, *[''] * (4 - len(names))]) + '\n')
+                self.process.stdin.write('\t'.join([str(self.count), file, dumps, ifaces, says, ' '.join(objects), *names, *[''] * (4 - len(names)), ' '.join(more)]) + '\n')
                 self.process.stdin.flush()
             except OSError: return None
         code = said.result()

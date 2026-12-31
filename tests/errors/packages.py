@@ -14,10 +14,14 @@ packages.py run [OPTION..] [NAME..]     takes those packages, or the next ones t
     --keep              leaves a package's folder in work/
     --plain             no mistakes: the modules as they are, --count of them. The results are in plain/ beside those of the mistakes
     --with WORDS        more options of GHC for every module, such as '-Weverything'
-packages.py show [WORD..]               each mistake where fhc doesn't have GHC's words, or those whose package, kind, module or state has one of these words
+    --mixed             no mistakes: modules as they are, each with a few options that chance picks, --count of them, and what is compared are the files, too
+                        (tests/packages/mixed.py). The results are in mixed/
+    --passes N          with --mixed: N options of the optimiser for each module, and no others
+packages.py show [--mixed] [WORD..]     each mistake where fhc doesn't have GHC's words, or those whose package, kind, module or state has one of these words
 packages.py report [--write]            the numbers; --write puts them into docs/errors.md
 
-The states: `same`, `left` (fhc leaves the module to GHC), `different` (other words), `accepted` (only GHC refuses it), `refused` (only fhc does) and `gave up` (GHC did).
+The states: `same`, `left` (fhc leaves the module to GHC), `different` (other words), `accepted` (only GHC refuses it), `refused` (only fhc does) and `gave up` (GHC did). With --mixed there
+are also `files` (other files) and `random` (GHC itself writes other files each time), and other words are `words`.
 
 tests/packages/snapshot.py fetches the snapshot, builds the packages and runs all their code in a sandbox; the results are in mistakes/ beside its own. Several `run` can work side by side."""
 import collections, importlib.util, json, os, random, re, shutil, subprocess, sys, time
@@ -35,17 +39,19 @@ def program(name, path):
 
 snapshot = program('snapshot', os.environ.get('FHC_SNAPSHOT_PROGRAM') or ROOT + '/tests/packages/snapshot.py')
 edits = program('edits', HERE + '/edits.py')
-RESULTS = os.path.join(snapshot.PLACE, 'mistakes')
 # How project.py asks GHC. It asks again about mistakes that it asked about in another way.
 ASKED = 'ghc --make'
-STATES = ('same', 'left', 'different', 'accepted', 'refused', 'gave up')
+STATES = ('same', 'left', 'files', 'different', 'words', 'accepted', 'refused', 'random', 'gave up')
 
 
 class Options(snapshot.Options):
-    count, seed, kinds, max, minutes, first, jobs, again, keep, plain, extra = 10, 1, '', 1000, 1.0, 0, 2, None, False, False, ''
+    count, seed, kinds, max, minutes, first, jobs, again, keep, plain, mixed, passes, extra = 10, 1, '', 1000, 1.0, 0, 2, None, False, False, False, 0, ''
 
 
-def result_file(name, o): return os.path.join(os.path.join(snapshot.PLACE, 'plain') if o.plain else RESULTS, f'{name}.{o.seed}.json')
+def results_of(o): return os.path.join(snapshot.PLACE, 'mixed' if o.mixed else 'plain' if o.plain else 'mistakes')
+
+
+def result_file(name, o): return f'{results_of(o)}/{name}.{o.seed}.json'
 
 
 def chosen_kinds(name, o):
@@ -68,6 +74,12 @@ def work(words):
         order = p.folder + '/dist-newstyle/fhc/exact/order.json'
         if built.code or built.why: r['why'] = 'not built: ' + (built.why or snapshot.message(built.text))
         elif not os.path.exists(order): r['why'] = 'nothing to compile'
+        elif o.mixed:
+            os.makedirs(out)
+            told = p.command('mixed', [sys.executable, '-I', ROOT + '/tests/packages/mixed.py', p.folder, '-n', str(o.count), '--seed', str(o.seed), '-j', str(o.jobs), '--lines', '60',
+                                       '--fhc', snapshot.FHC, '--json', out + '/cases.json', '--with', o.extra, '--passes', str(o.passes)])
+            r['cases'] = snapshot.read_json(out + '/cases.json', [])
+            if told.why or not r['cases']: r['why'] = 'nothing compiled: ' + (told.why or told.text.strip()[-300:])
         else:
             os.makedirs(out + '/src')
             for c in before.get('cases', []):
@@ -93,12 +105,13 @@ def options(words):
     o, names, words = Options(), [], list(words)
     while words:
         w = words.pop(0)
-        if w in ('--count', '--seed', '--max', '--first'): setattr(o, w[2:], int(words.pop(0)))
+        if w in ('--count', '--seed', '--max', '--first', '--passes'): setattr(o, w[2:], int(words.pop(0)))
         elif w == '--kinds': o.kinds = words.pop(0)
         elif w == '--minutes': o.minutes = float(words.pop(0))
         elif w == '-j': o.jobs = int(words.pop(0))
         elif w == '--keep': o.keep = True
         elif w == '--plain': o.plain = True
+        elif w == '--mixed': o.mixed = True
         elif w == '--with': o.extra = words.pop(0)
         elif w == '--again': o.again = []
         elif w.startswith('-'): sys.exit(f'packages.py has no option {w}.')
@@ -121,20 +134,23 @@ def run(words):
         if o.again is not None and (not before or before['began'] >= began or before['fhc'] == snapshot.program_hash() or o.again and not any(c['state'] in o.again for c in before['cases'])): continue
         turn = snapshot.Turn(s, name)
         if not turn.claim(): continue
-        r = {'cases': [], **turn.take(['--count', str(o.count), '--seed', str(o.seed), '--max', str(o.max), '-j', str(o.jobs), *(['--kinds', o.kinds] if o.kinds else []), *['--plain'] * o.plain, *(['--with', o.extra] if o.extra else [])], o.keep, os.path.abspath(__file__))}
+        r = {'cases': [], **turn.take(['--count', str(o.count), '--seed', str(o.seed), '--max', str(o.max), '-j', str(o.jobs), *(['--kinds', o.kinds] if o.kinds else []), *['--plain'] * o.plain, *['--mixed'] * o.mixed, *['--passes', str(o.passes)] * (o.passes > 0), *(['--with', o.extra] if o.extra else [])], o.keep, os.path.abspath(__file__))}
         snapshot.write(result_file(name, o), json.dumps(r, indent=1))
         print(line(r), flush=True)
 
 
-def results():
-    return [snapshot.read_json(os.path.join(RESULTS, f), {'cases': []}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')]
+def results(o=Options()):
+    place = results_of(o)
+    return [snapshot.read_json(os.path.join(place, f), {'cases': []}) for f in sorted(os.listdir(place)) if f.endswith('.json')]
 
 
 def show(words):
-    for r in results():
+    o = Options()
+    if words[:1] == ['--mixed']: o.mixed, words = True, words[1:]
+    for r in results(o):
         for c in r['cases']:
-            about = f'{c["state"]}: {r["package"]} {c["case"]} ({c["module"]})'
-            if c['state'] in ('same', 'gave up') and not words or words and not any(w in about for w in words): continue
+            about = f'{c["state"]}: {r["package"]} {" ".join(c["options"]) if o.mixed else c["case"]} ({c["module"]})'
+            if c['state'] in ('same', 'gave up', 'random') and not words or words and not any(w in about for w in words): continue
             print(about + (': ' + c['why'] if c.get('why') else ''))
             for l in c['lines']: print('      ' + l)
 

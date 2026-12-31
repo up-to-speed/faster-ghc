@@ -21,6 +21,7 @@ import System.FilePath (takeDirectory)
 import System.IO (hSetEncoding, stdout, utf8)
 import System.Info (arch, fullCompilerVersion, os)
 
+import Distribution.CabalSpecVersion (CabalSpecVersion (CabalSpecV2_0))
 import Distribution.Compiler
 import Distribution.Package
 import Distribution.PackageDescription
@@ -141,6 +142,7 @@ describe cabal pd = do
     , ("name", S (unPackageName (pkgName (package pd))))
     , ("version", S (prettyShow (pkgVersion (package pd))))
     , ("build_type", S (prettyShow (buildType pd)))
+    , ("before_2", B (specVersion pd < CabalSpecV2_0))
     , ("data_dir", S dataRoot)
     , ("data_files", strs [if dataRoot == "." then f else dataRoot ++ "/" ++ f | f <- datas])
     , ("extra_files", strs extra)
