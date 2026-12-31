@@ -121,7 +121,8 @@ fresh data; mkdir foo-0.1; echo "some words" >foo-0.1/words.txt; chmod 444 foo-0
 printf 'cabal-version: 2.4\nname: foo\nversion: 0.1\ndata-files: *.txt, words.txt\n\nlibrary\n  exposed-modules: FOO\n  other-modules: Paths_foo\n  autogen-modules: Paths_foo\n  build-depends: base\n  default-language: Haskell2010\n' >foo-0.1/foo.cabal
 printf 'module FOO where\nimport Paths_foo\nfoo :: IO String\nfoo = getDataFileName "words.txt" >>= readFile\n' >foo-0.1/FOO.hs
 tar czf foo-0.1.tar.gz foo-0.1; package p "executable p" ", foo"; printf 'import FOO\nmain = foo >>= putStr\n' >p/Main.hs
-echo "packages: p foo-0.1.tar.gz" >cabal.project; both "a data file that two patterns name" p
+# Not with `both`: fhc would take the package that cabal has built.
+echo "packages: p foo-0.1.tar.gz" >cabal.project; is "a data file that two patterns name" "some words" "$("$fhc" build p -v0 2>&1 && "$("$fhc" list-bin p)")"
 
 # ---- Ctrl-C while packages are built ----
 fresh interrupted; package foo library ""; package bar library ", foo"

@@ -565,7 +565,7 @@ class Package:
         # Only the package that failed, not others that fhc hadn't built yet
         failed = set(re.findall(r'^Failed to build (\S+?)\.?$', built.text, re.M))
         names = sorted({u['name'] for u in needed if u['id'] in failed}) or ['all']
-        got = self.command('original-with', [tool('cabal'), f'--store-dir={CACHE}/original', 'build', *names, f'-j{self.options.jobs}', f'--builddir={self.folder}/dist-original', f'--project-file={project}'],
+        got = self.command('original-with', [tool('cabal'), f'--store-dir={CACHE}/original', 'build', *names, *self.level, f'-j{self.options.jobs}', f'--builddir={self.folder}/dist-original', f'--project-file={project}'],
                            seconds=Limits.seconds * 2)
         shutil.rmtree(self.folder + '/dist-original', ignore_errors=True)
         if not got.code or not signs(built.text) & signs(got.text): return None
@@ -578,7 +578,7 @@ class Package:
 
     def original(self, words):
         """Whether the real cabal, with GHC, can do what fhc can't."""
-        got = self.command('original', [tool('cabal'), f'--store-dir={CACHE}/original', *words, f'--builddir={self.folder}/dist-original'], seconds=Limits.seconds * 4)
+        got = self.command('original', [tool('cabal'), f'--store-dir={CACHE}/original', *words, *self.level, f'--builddir={self.folder}/dist-original'], seconds=Limits.seconds * 4)
         return {'code': got.code, 'seconds': round(got.seconds, 2), **({'why': got.why or message(got.text)} if got.code or got.why else {})}
 
     def look_closer(self):

@@ -303,17 +303,18 @@ def second_look(modules, found, every):
         def when(m):
             path = '%s/%s.%s%s' % (whole, m.name.replace('.', '/'), interface, '-boot' if m.boot else '')
             return os.stat(path).st_mtime_ns if os.path.exists(path) else None
-        there = {o.name: o for o in others if not o.boot}
+        there, boots = {o.name: o for o in others if not o.boot}, {o.name: o for o in others if o.boot}
         forks = Forks(words, mine[0][1].dir) if Forks.program else None
         for i, m in mine:
             if found[i][:2] == ('same', 'same') or not when(m): continue
-            # A folder with the interfaces: the module's own in place of its `hs-boot` file's where `ghc --make` had it
+            # A folder with the interfaces. For a module with an `hs-boot` file `ghc --make` knows one of two, whoever asks: the module's own if it has compiled it by then, else that of the `hs-boot`
+            # file. `ghc -c` may ask for either: for the module's own if nothing that it imports says that there is an `hs-boot` file.
             had = m.out + '.had'
             shutil.rmtree(had, ignore_errors=True)
             for o in others:
                 if o.name == m.name: continue
-                own = o.boot and o.name in there and (when(there[o.name]) or when(m)) < when(m)
-                for (file, _), _ in (there[o.name] if own else o).files(''):
+                known = there[o.name] if o.name in there and (when(there[o.name]) or when(m)) < when(m) else boots.get(o.name, o)
+                for (file, _), _ in known.files(''):
                     link = '%s/%s%s%s' % (had, o.name.replace('.', '/'), re.search(r'\.(dyn_)?hi', os.path.basename(file))[0], '-boot' if o.boot else '')
                     os.makedirs(os.path.dirname(link), exist_ok=True)
                     os.symlink(file, link)
