@@ -57,14 +57,18 @@ the order of blocks and the names of local labels. `Graph.looks` says which uniq
   finished**, by its last statement or by the next label.
 - The statements are a list that is only evaluated on demand. Items added with `snocOL` (`emitAssign`, `emitStore`, `emitLabel`,
   `emitOutOfLine`) wait. Items added with `appOL` (`emit`, for what `mkAssign`, `mkJump`, `mkCmmIfThenElse` and the like return) are evaluated
-  with the list they end: a run of them, first to last. Going through a list evaluates its runs, last to first, before its first
+  with the list they end, as a run. Going through a list evaluates its runs, last to first, before its first
   item comes. `Code` in `monad.blood` and `Gen.flatten` in `graph.blood` have the details.
+- **GHC's optimizer decides whether a new item or the list before it is evaluated first.** It inlines `emit` into some functions of the code generator, and there the new
+  item comes first: in calls and evaluations whose result is needed or returned (`emitCallWithExtraStack`, `emitEnter`), in returns to the caller (`emitReturn`), in
+  safe foreign calls, and in the code before a recursive group. Everywhere else the list comes first. So of a run GHC evaluates these items first, last to first, and then the
+  others, first to last. `Gen.start_ahead` marks the first kind. Only GHC's final STG of its own modules shows which kind an item is.
 - Evaluating such an item looks at few uniques:
 
 | Item | GHC looks at |
 |---|---|
 | `mkAssign l r` | `r`, if it is a register or loads through one; if it is a register, `l` too, because it compares them |
-| `copyOutOflow` (calls, jumps, returns) | the label to return to, then the arguments whose types it needs: up to the first that finds no register |
+| `copyOutOflow` (calls, jumps, returns) | the label to return to, then the arguments whose types it needs: up to the first that finds no register. The other types come with the first store to the stack, last to first, because each place there is the sum of the sizes after it (`SlotLook`) |
 | `copyInOflow` (parameters, results) | the registers, up to the first that finds no register |
 | `mkCmmIfThenElse'` with an unlikely condition | the condition |
 

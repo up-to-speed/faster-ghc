@@ -65,14 +65,108 @@ priv fn SimpleEnv.within(env: SimpleEnv, scope: Scope) -> SimpleEnv { SimpleEnv 
 @derive(Copy)
 priv struct SimpleClo { env: SimpleEnv, e: Expr, next: u32 = 0, was: Expr = Expr {} }
 
+/// An expression that nobody has looked at yet: its place, where there is `.Missing` until then, and what goes there.
+@derive(Copy)
+priv struct SimpleDelay { at: Expr, env: SimpleEnv, e: Expr }
+
 /// `steps` is how many steps of `SimpleOpt.expr` are left: GHC has no limit here. Until they are used up it is the limit for an empty program, and nobody looks at the size of what is optimised:
 /// `program` or `e`.
-priv struct SimpleOpt { opts: SimpleOpts, clos: Vec<SimpleClo>, steps: u64, program: Vec<Bind>, e: Expr, measured: bool = false }
+///
+/// In GHC everything here is lazy. That shows where a rule is matched with a function's unfolding: the match mostly fails at the first look, and what it doesn't get to is never read. So with `lazy`,
+/// `expr` only works out the outermost part of an expression and leaves the rest in `delays`, for `settle`.
+struct SimpleOpt { opts: SimpleOpts, clos: Vec<SimpleClo>, steps: u64, program: Vec<Bind>, e: Expr, measured: bool = false, lazy: bool = false, delays: Vec<SimpleDelay> }
 
-priv fn SimpleOpt.new(opts: SimpleOpts, move program: Vec<Bind>, e: Expr) -> SimpleOpt {
-    // Place 0 means none.
-    let clos: Vec<SimpleClo> = [SimpleClo { env: SimpleEnv {}, e: Expr {} }]
-    SimpleOpt { opts, clos, steps: most_steps(0), program, e }
+priv fn SimpleOpt.new(opts: SimpleOpts, move program: Vec<Bind>, e: Expr) -> SimpleOpt { SimpleOpt { opts, clos: [], steps: most_steps(0), program, e, delays: [] } }
+
+/// For the unfoldings that one rule is matched with.
+fn SimpleOpt.for_rule() -> SimpleOpt { SimpleOpt { opts: DEFAULT_SIMPLE_OPTS, clos: [], steps: 0, program: [], e: Expr {}, lazy: true, delays: [] } }
+
+/// Leaves an expression to whoever looks at it first. What is no work is done at once, so types never wait.
+priv fn SimpleOpt.later(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr) -> Expr {
+    let at_once = match s.expr(e) {
+        .Var { v } => s.maps.get(env.inl, s.unique(v)) == 0
+        .Type { .. } | .Coercion { .. } | .Lit { .. } | .Missing => true
+        _ => false
+    }
+    if at_once { return o.expr(mut s, env, e) }
+    let at = s.add_expr(.Missing)
+    o.delays.push(SimpleDelay { at, env, e })
+    at
+}
+
+/// Somebody looks at an expression: if it still waits, its outermost part is worked out.
+fn SimpleOpt.settle(mut o: SimpleOpt, mut s: Store, e: Expr) {
+    if !(s.expr(e) is .Missing) { return }
+    let i = o.delays.len()
+    while i > 0 {
+        i -= 1
+        let d = o.delays[i]
+        if d.at != e { continue }
+        let last = o.delays[o.delays.len() - 1]
+        o.delays[i] = last
+        o.delays.truncate(o.delays.len() - 1)
+        let found = o.expr(mut s, d.env, d.e)
+        s.exprs[e.id.to_u64()] = s.expr(found)
+        return
+    }
+}
+
+/// Somebody asks for its type. GHC's `exprType` goes on in the body of a function or a `let`, and looks only at the outermost part of an argument, to tell types
+/// from values (`applyTypeToArgs`).
+fn SimpleOpt.settle_for_type(mut o: SimpleOpt, mut s: Store, from: Expr) {
+    let e = from
+    while !o.delays.is_empty() {
+        o.settle(mut s, e)
+        match s.expr(e) {
+            .App { .. } => {
+                let (fun, args) = s.collect_args(e)
+                o.settle(mut s, fun)
+                for arg in args { o.settle(mut s, arg) }
+                e = fun
+            }
+            .Lam { body, .. } | .Let { body, .. } => e = body
+            .Tick { e: inner, .. } => e = inner
+            _ => return
+        }
+    }
+}
+
+/// Somebody looks at all of it, the last part first: so `exprFreeVars` goes.
+fn SimpleOpt.settle_inside(mut o: SimpleOpt, mut s: Store, e: Expr) {
+    let lazy = o.lazy
+    o.lazy = false
+    let work: Vec<Expr> = [e]
+    while !o.delays.is_empty() {
+        let at = work.pop() catch { _ => break }
+        match s.expr(at) {
+            .Missing => o.settle(mut s, at)
+            .App { fun, arg } => {
+                work.push(fun)
+                work.push(arg)
+            }
+            .Lam { body, .. } => work.push(body)
+            .Cast { e: inner, .. } | .Tick { e: inner, .. } => work.push(inner)
+            .Let { bind, body } => {
+                for p in s.pairs_of(bind) { work.push(p.rhs) }
+                work.push(body)
+            }
+            .Case { scrut, alts, .. } => {
+                work.push(scrut)
+                for i in 0..alts.len { work.push(s.alts[(alts.from + i).to_u64()].rhs) }
+            }
+            .Var { .. } | .Lit { .. } | .Type { .. } | .Coercion { .. } => {}
+        }
+    }
+    o.lazy = lazy
+}
+
+/// All of an expression at once
+priv fn SimpleOpt.whole(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, e: Expr) -> Expr {
+    let lazy = o.lazy
+    o.lazy = false
+    let out = o.expr(mut s, env, e)
+    o.lazy = lazy
+    out
 }
 
 /// Counts a step. False if there were too many: then the module is refused and the result doesn't matter.
@@ -110,6 +204,8 @@ priv enum SimpleFrame {
 priv enum SimpleStep { Expr, App, Apply, Done }
 
 priv fn SimpleOpt.clo(mut o: SimpleOpt, c: SimpleClo) -> u32 {
+    // Place 0 means none.
+    if o.clos.is_empty() { o.clos.push(SimpleClo { env: SimpleEnv {}, e: Expr {} }) }
     o.clos.push(c)
     (o.clos.len() - 1).to_u32()
 }
@@ -117,7 +213,7 @@ priv fn SimpleOpt.clo(mut o: SimpleOpt, c: SimpleClo) -> u32 {
 /// `simple_opt_clo`
 priv fn SimpleOpt.closure(mut o: SimpleOpt, mut s: Store, scope: Scope, at: u32) -> Expr {
     let c = o.clos[at.to_u64()]
-    o.expr(mut s, c.env.within(scope), c.e)
+    o.whole(mut s, c.env.within(scope), c.e)
 }
 
 /// `optCoercion`
@@ -144,7 +240,7 @@ priv fn Store.simple_cast(mut s: Store, from: Expr, by: Co, was: Expr) -> Expr {
     e
 }
 
-/// `simple_opt_expr`
+/// `simple_opt_expr`. If `lazy`, only the outermost part of the result is there.
 priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from: Expr) -> Expr {
     let env = from_env
     env.subst.in_scope = Scope.of(s.force(env.subst.in_scope))
@@ -193,8 +289,14 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
             .Let { bind, body } => {
                 let (inner, new) = o.bind(mut s, env, bind, false)
                 env = inner
-                if new is .Some(b) { frames.push(.Let { bind: b }) }
                 e = body
+                if new is .Some(b) {
+                    frames.push(.Let { bind: b })
+                    if o.lazy {
+                        e = o.later(mut s, env, body)
+                        step = .Done
+                    }
+                }
             }
             .Lam { .. } => {
                 let base = s.stack.len()
@@ -205,10 +307,15 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                     e = body
                 }
                 frames.push(.Lams { binders: s.pop_vars(base), rec_ids: env.rec_ids })
+                if o.lazy && !o.opts.eta_reduce {
+                    e = o.later(mut s, env, e)
+                    step = .Done
+                }
             }
             .Case { scrut, binder, ty, alts } => {
-                let new_scrut = o.expr(mut s, env, scrut)
-                if s.is_dead_binder(binder) {
+                let dead = s.is_dead_binder(binder)
+                let new_scrut = if o.lazy && !dead { o.later(mut s, env, scrut) } else { o.whole(mut s, env, scrut) }
+                if dead {
                     if o.known_case(mut s, env, new_scrut, scrut, binder, alts) is .Some((inner, rhs, binds)) {
                         for p in binds { frames.push(.Let { bind: s.non_rec(p.v, p.rhs) }) }
                         env = inner
@@ -216,11 +323,21 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                         continue
                     }
                 }
-                // Nobody looked at the type yet: then nobody does now.
-                let new_ty = if alts.len > 0 && s.is_later(ty) { Ty {} } else { s.subst_ty(env.subst, ty) }
+                let new_ty = s.subst_ty_later(env.subst, ty)
                 let (inner, w) = s.simple_bndr(env, binder)
                 if alts.len == 0 {
                     e = s.add_expr(.Case { scrut: new_scrut, binder: w, ty: new_ty, alts })
+                    step = .Done
+                    continue
+                }
+                if o.lazy {
+                    let made: Vec<Alt> = []
+                    for i in 0..alts.len {
+                        let a = s.alts[(alts.from + i).to_u64()]
+                        let (under, vars) = s.simple_bndrs(inner, a.vars)
+                        made.push(Alt { con: a.con, vars, rhs: o.later(mut s, under, a.rhs) })
+                    }
+                    e = s.add_expr(.Case { scrut: new_scrut, binder: w, ty: new_ty, alts: s.add_alts(made) })
                     step = .Done
                     continue
                 }
@@ -329,6 +446,15 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                 } }
             } }
             let scope = env.subst.in_scope
+            if o.lazy {
+                while args != 0 {
+                    let c = o.clos[args.to_u64()]
+                    e = s.app_again(c.was, e, o.later(mut s, c.env.within(scope), c.e))
+                    args = c.next
+                }
+                step = .Done
+                continue
+            }
             while o.clos[args.to_u64()].next != 0 {
                 let arg = o.closure(mut s, scope, args)
                 e = s.app_again(o.clos[args.to_u64()].was, e, arg)
@@ -360,13 +486,17 @@ priv fn SimpleOpt.expr(mut o: SimpleOpt, mut s: Store, from_env: SimpleEnv, from
                 .Let { bind } => e = s.add_expr(.Let { bind, body: e })
                 .Cast { co, was } => e = s.simple_cast(e, co, was)
                 .Tick { tick } => e = s.mk_tick(tick, e)
-                .DefaultCase { scrut, binder } => e = s.mk_default_case(scrut, binder, e)
+                .DefaultCase { scrut, binder } => {
+                    // This needs the type.
+                    if o.lazy { o.settle_inside(mut s, e) }
+                    e = s.mk_default_case(scrut, binder, e)
+                }
                 .Case { scrut, binder, ty, alts } => {
                     let last = around.len() - 1
                     around[last].rhs = e
                     let made = s.add_alts(around[alts..])
                     around.truncate(alts)
-                    e = s.add_expr(.Case { scrut, binder, ty: if ty.id == 0 { s.later_case_ty(made) } else { ty }, alts: made })
+                    e = s.add_expr(.Case { scrut, binder, ty, alts: made })
                 }
                 .Apply { env: outer, args: rest } => {
                     env = outer
@@ -472,7 +602,7 @@ priv fn SimpleOpt.bind_pair(mut o: SimpleOpt, mut s: Store, env: SimpleEnv, v: V
                 inner = next
                 ws.push(w)
             }
-            s.mk_lams_of(ws, o.expr(mut s, inner, body))
+            s.mk_lams_of(ws, o.whole(mut s, inner, body))
         }
         .None => o.closure(mut s, scope, at)
     }
@@ -816,16 +946,18 @@ pub fn Store.expr_is_literal(mut s: Store, env: InScopeEnv, from: Expr) -> Optio
     .None
 }
 
-/// `exprIsLambda_maybe`: the variable and the body. The floatable ticks around it come into `ticks`. Without `unfold` no unfolding is looked at.
-pub fn Store.expr_is_lambda(mut s: Store, scope: InScopeEnv, unfold: bool, e: Expr, mut ticks: Vec<Tick>) -> Option<(Var, Expr)> {
+/// `exprIsLambda_maybe`: the variable and the body, which may wait in `o`. The floatable ticks around it come into `ticks`. Without `unfold` no unfolding is looked at.
+fn Store.expr_is_lambda(mut s: Store, mut o: SimpleOpt, scope: InScopeEnv, unfold: bool, e: Expr, mut ticks: Vec<Tick>) -> Option<(Var, Expr)> {
+    o.settle(mut s, e)
     match s.expr(e) {
         .Lam { v, body } => return .Some((v, body))
         .Tick { tick, e: inner } => if tickish_floatable(tick) {
             ticks.push(tick)
-            return s.expr_is_lambda(scope, unfold, inner, mut ticks)
+            return s.expr_is_lambda(mut o, scope, unfold, inner, mut ticks)
         }
         .Cast { e: inner, co } => {
-            if s.expr_is_lambda(scope, unfold, inner, mut ticks) is .Some((v, body)) { if s.is_id(v) && !s.is_co_var(v) {
+            if s.expr_is_lambda(mut o, scope, unfold, inner, mut ticks) is .Some((v, body)) { if s.is_id(v) && !s.is_co_var(v) {
+                o.settle_inside(mut s, body)
                 if s.push_coercion_into_lambda(scope.in_scope, v, body, co) is .Some(new) { return .Some(new) }
             } }
         }
@@ -847,7 +979,12 @@ pub fn Store.expr_is_lambda(mut s: Store, scope: InScopeEnv, unfold: bool, e: Ex
     if !is_expandable_unfolding(u) { return .None }
     args.reverse()
     let template = s.unfolding_template(u)
-    let whole = s.mk_apps(template, args)
-    let short = s.simple_opt_expr_with(DEFAULT_SIMPLE_OPTS, Subst { in_scope: scope.in_scope }, whole)
-    s.expr_is_lambda(scope, unfold, short, mut ticks)
+    // The arguments and what is in scope come into the unfolding.
+    o.settle_inside(mut s, e)
+    let whole = s.occur_analyse_expr(s.mk_apps(template, args))
+    o.e = whole
+    o.steps = most_steps(0)
+    o.measured = false
+    let short = o.expr(mut s, SimpleEnv { subst: Subst { in_scope: scope.in_scope } }, whole)
+    s.expr_is_lambda(mut o, scope, unfold, short, mut ticks)
 }

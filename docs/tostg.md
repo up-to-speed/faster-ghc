@@ -42,7 +42,9 @@ Programs have long chains of `let`s, in bodies and in right-hand sides, so every
 - **A type from an `hs-boot` file is abstract**, so GHC takes it for one that may be a function. Whether it has that version of a type or the
   real one is a matter of the module's imports ([hi.md](hi.md)). The exporter gives such types rows of their own.
 - **Unariser.** Each unboxed tuple or sum that is built takes one unique, which nothing uses. Casts of a sum's fields take theirs only when
-  something looks at them: the free variable pass, for all but the outermost ones. `look_at_casts` has the order.
+  something looks at them: the free variable pass, for all but the outermost ones. `look_at_casts` has the order. The lambda lifter looks before that, if it runs: it takes one top-level
+  binding after the other, and what it lifts out of a binding gets its numbers before the casts of the next (`look_at_casts_in`). The right side of an alternative is evaluated as soon as
+  it is done, so casts that stand directly there take their numbers at once. That includes what stands inside the casts of the pattern's own fields (`put_casts`).
 - **Many functions have the same parameter.** A function whose arguments all have no value gets the parameter `void`, always the same one. Inside another such function the two passes
   of `-O` rename it (`enter_params`), each by its own idea of what is in scope.
 - **Tags.** The rewriting pass takes two uniques for each variable it makes and uses the second. Of a recursive group, GHC puts only functions

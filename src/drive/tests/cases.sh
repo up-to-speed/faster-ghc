@@ -111,6 +111,18 @@ package d "executable d" ", foo"; mv d/d.cabal .
 printf 'packages: .\npackage-dbs: clear, global, %s/db\n' "$PWD" >cabal.project; printf 'import Foo\nmain = print foo\n' >Main.hs
 "$fhc" build -v0 >out 2>&1; is "a package from a database of the project" 7 "$(grep -v "^fhc: leaving this to cabal: foo-0.1 is in a package database of the project" out; find dist-newstyle -type f -name d -perm -100 -exec {} \; -quit)"
 
+# ---- Before version 1.8 of the format every component sees the packages that any of them names ----
+fresh whole; mkdir o; printf 'module O where\no :: Int\no = 5\n' >o/O.hs; printf 'import O\nmain = print o\n' >o/Main.hs
+printf 'name: o\nversion: 0.1\nbuild-type: Simple\ncabal-version: >= 1.2\n\nlibrary\n  exposed-modules: O\n\nexecutable whole\n  main-is: Main.hs\n  other-modules: O\n  build-depends: base\n' >o/o.cabal
+both "a library that names no packages in an old description" whole all
+
+# ---- A data file that two patterns name, and that nobody may write to ----
+fresh data; mkdir foo-0.1; echo "some words" >foo-0.1/words.txt; chmod 444 foo-0.1/words.txt
+printf 'cabal-version: 2.4\nname: foo\nversion: 0.1\ndata-files: *.txt, words.txt\n\nlibrary\n  exposed-modules: FOO\n  other-modules: Paths_foo\n  autogen-modules: Paths_foo\n  build-depends: base\n  default-language: Haskell2010\n' >foo-0.1/foo.cabal
+printf 'module FOO where\nimport Paths_foo\nfoo :: IO String\nfoo = getDataFileName "words.txt" >>= readFile\n' >foo-0.1/FOO.hs
+tar czf foo-0.1.tar.gz foo-0.1; package p "executable p" ", foo"; printf 'import FOO\nmain = foo >>= putStr\n' >p/Main.hs
+echo "packages: p foo-0.1.tar.gz" >cabal.project; both "a data file that two patterns name" p
+
 # ---- Ctrl-C while packages are built ----
 fresh interrupted; package foo library ""; package bar library ", foo"
 printf 'module FOO where\nfoo :: Int\nfoo = 7\n' >foo/FOO.hs

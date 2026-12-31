@@ -52,7 +52,7 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 |---|---|
 | a declaration | the name, or a type that mentions it |
 | the context of a constructor (`CON_CONTEXT`); its arguments (`CON_ARGS`) | any of its equalities or constraints; any argument |
-| how a constructor stores its arguments (`dcRep`, `CON_REP`) | its worker or wrapper. If it has a wrapper, the wrapper's variables take their numbers now: those for the context before the arguments are read, the others after |
+| how a constructor stores its arguments (`dcRep`, `CON_REP`) | its worker or wrapper. If it has a wrapper, the wrapper's variables take their numbers now: those for the context before the arguments are read, the others after. A field that is unpacked through a newtype has the synonym in its type read before its variable takes a number |
 | the kind of a promoted constructor after its `forall`s | that part: it needs the constructor's arguments (`s.promoted_kind`) |
 | the right side of a synonym or of a newtype; the flavour and the equations of a family | the same |
 | what is known about a synonym (`isTauTyCon`, `isFamFreeTyCon` ..), each fact by itself | the same question (`s.syn_fact`) |
@@ -65,7 +65,9 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 | the variables of a pattern in an unfolding, and with them the arguments of its constructor (`HiPattern`) | the pattern, or any local variable in its arm: then those of the patterns around it come first. Existential ones come as soon as something in the arm looks up a type variable |
 | the type of the variable of a `case` or a lambda in an unfolding, and what a synonym at its head means | the same: GHC asks whether the variable is a coercion (`s.look_at_local`). For a `case` an alternative with a constructor asks, too, before the constructor is read (`tcIfaceAlt`) |
 | the types of a tuple's parts in an unfolding | each by itself, usually the occurrence analyser (`s.expr_type_later`) |
-| the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't |
+| the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't: they keep the substitution with it (`s.subst_ty_later`) |
+| whether `C a => t` is a type or a constraint | the arrow of a type or its kind. That reads as much of `t` as its own kind needs (`s.arrow_sort`) |
+| the coercion between the kinds of an argument that nothing depends on | nobody, if both types are the same (`s.opt_phantom_univ`) |
 | whether the arrow in a coercion between functions is `->` or `=>` (`FunFlag.Later`) | the finished coercion, in the simplifier: `s.look_at_co` (`seqCo`) |
 | the type on one side of a coercion's part, if the equation of an axiom gives it | that type (`s.part_kind`). To see that a cast does something (`isReflexiveCo`), GHC compares both sides from the outside in, and mostly needs no part |
 
@@ -77,10 +79,14 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
   `s.looked_up_id(x)` the variable.
 - A lookup among instances reads them one after another, the module's own first, and stops when the answer is known. `s.lookup_inst_env` gives those that
   match; `s.inst_unifiers`, for callers that need to know, whether others may match later.
+- The front end takes the instances of type families that are in sight, and then reduces a type with them. If a synonym in the type opens a file with more instances, they count only for
+  the next type (`s.fix_instances_for_type`).
 - `s.can_unfold_id(v)`, `s.id_discounts(v)` and `s.is_compulsory_at(i)` answer questions about an unfolding without working it out.
 - With `-O`, the passes work out much of what they know about a function only if they need it: the simplifier its rules and unfolding (`ArgInfo.is_full`), the demand analyser the types
   of the parts of a dictionary (`s.field_tys(con, args)`), the CPR analyser the results of arguments (`CprScope`), FloatOut whether an expression surely fails (`BotStr`), and all of them
   whether a lambda is called only once (`ShotAsk`).
+- The specialiser looks for a call's last dictionary that is worth a copy, and leaves the dictionaries before it until something asks what is free in that call: the next `let`, or
+  the binding of the function (`Specialise.settle`).
 - `s.occur_analyse_template(e)` goes through an unfolding as it was read, and looks at each variable that it comes to. Right sides of dead bindings aren't analysed: patterns in them
   never get their numbers.
 - A new instance of a type family opens all interfaces with family instances that the imports reach (`tc.load_dependent_fam_inst_modules`). Each `deriving Generic`

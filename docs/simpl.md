@@ -88,6 +88,11 @@ looks at it. `s.open_unfolding(at)` reads an unfolding and everything in it: eve
   numbers, so fhc compares the same parts in the same order, and leaves the parts of a type that nobody looks at (`expand_synonyms_later`).
 - **A call knows the rewrite rules from before its arguments.** Simplifying an argument can open an interface file with rules for the function that is called. They count from the next look on
   (`ArgInfo.rules_until`).
+- **Matching a rule looks at an argument only as far as the template goes.** For a template with a lambda and a function with an unfolding GHC optimizes the unfolding applied to its
+  arguments (`exprIsLambda_maybe`). That result is lazy, and the match mostly fails early, so the call stacks in it are never read. Our optimizer has a mode for that
+  (`SimpleOpt.lazy`): `settle` works out the outermost part of an expression, `settle_inside` all of it.
+- **Nobody asks what is in scope when a coercion is pushed into a constructor** (`pushCoDataCon`): the substitution is mostly empty. So `Scope` keeps the coercions that would tell, and works
+  the set out when it is needed (`Store.force`).
 - **Joining two ordered maps puts the shorter one into the longer one**, so the order of joined bags in Specialise depends on their sizes (`Maps.dplus`).
 - **A join point's `let` ends the continuation without `-fcase-of-case`**, as in the first run of the simplifier: what comes after it is done outside.
 - **Rules of the module count even if they are never used**: a function that has some gets its arguments simplified as if a rule might match.

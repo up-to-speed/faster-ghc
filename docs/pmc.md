@@ -38,7 +38,9 @@ Warnings go to `tc.warnings` with what their texts need: the patterns, and the v
   dictionaries of one class at one type count as equal. A map with one key compares it with the expression, functions before arguments, and stops at the first difference. A map
   with more keys looks at the outermost part of all of them, the newest first. `core/core_map.blood` does the same looks, and `pmc/core_map.blood` skips them when hashes show the answer.
 - **Lists of constructors are sorted as `Data.List.sortBy` does it,** step by step, because GHC's comparison isn't an order.
-- **A `COMPLETE` pragma of another module is read when somebody looks at it.** That may open interface files, and their order counts, too.
+- **A `COMPLETE` pragma of another module is read when somebody looks at it.** That may open interface files, and their order counts, too. The names in it and the type it is for come
+  first (`con_set_result`): that is enough to say that the set is for another type. The pattern synonyms themselves are read when somebody searches the set (`con_set`). A match on a constructor
+  does that with all sets, also with those for other types, because it takes the constructor out of each (`mark_matched`).
 
 ## Tests
 

@@ -61,6 +61,8 @@ priv struct Specialise {
     bags: Vec<SpecBag>
     /// The first stands for none.
     sets: Vec<SpecCalls>
+    /// How many calls are open
+    open: u32 = 0
     depth: u32 = 0
 }
 
@@ -75,10 +77,13 @@ priv enum SpecArg {
     Any
     /// `SpecDict`
     Dict { e: Expr }
+    /// A dictionary for a constraint `ty`: nothing has asked yet whether something is known of it.
+    Open { e: Expr, ty: Ty }
 }
 
-/// `CallInfo`: a call's arguments up to the last dictionary, and the variables in them.
-priv struct SpecCall { args: Vec<SpecArg>, free: fhc.exact.Map64 }
+/// `CallInfo`: a call's arguments up to the last dictionary, and the variables in them. GHC looks at the dictionaries before the last one only when it needs
+/// these variables, and that can read the superclasses of a class. Until then the call is `open`, and `gone` are the variables whose scope it has left.
+priv struct SpecCall { args: Vec<SpecArg>, free: fhc.exact.Map64, open: bool = false, gone: fhc.exact.Map64 = fhc.exact.Map64 {} }
 
 /// A `Bag` of calls: indexes into `Specialise.calls`, or into `Specialise.bags`.
 @derive(Copy)
@@ -249,7 +254,10 @@ priv fn Specialise.dump(mut z: Specialise, mut s: Store, vars: [Var], mut u: Spe
         let x = z.sets[at.to_u64()]
         let all = z.calls_in(x.bag)
         let keep: Vec<u32> = []
-        for c in all { if s.maps.disjoint(z.calls[c.to_u64()].free, set) { keep.push(c) } }
+        for c in all {
+            if z.calls[c.to_u64()].open { z.calls[c.to_u64()].gone = s.maps.plus(z.calls[c.to_u64()].gone, set) } else if !s.maps.disjoint(z.calls[c.to_u64()].free, set) { continue }
+            keep.push(c)
+        }
         if keep.len() == all.len() { continue }
         let bag = 0u32
         for c in keep {
@@ -264,14 +272,49 @@ priv fn Specialise.dump(mut z: Specialise, mut s: Store, vars: [Var], mut u: Spe
 }
 
 /// `dumpBindUDs`: the same for the variables of a binding. Calls that mention what is taken out stay; then the binding must leave with them, as the second result says.
-priv fn Specialise.dump_for_bind(z: Specialise, mut s: Store, vars: [Var], mut u: SpecUses) -> (Vec<DictBind>, bool) {
+priv fn Specialise.dump_for_bind(mut z: Specialise, mut s: Store, vars: [Var], mut u: SpecUses) -> (Vec<DictBind>, bool) {
     let set = s.add_all_to_set(fhc.exact.Map64 {}, vars)
     let out = u.take_binds(mut s, mut set)
     u.forget_calls_of(mut s, vars)
-    for (_, at) in s.maps.dentries(u.calls) {
-        for c in z.calls_in(z.sets[at.to_u64()].bag) { if !s.maps.disjoint(z.calls[c.to_u64()].free, set) { return (move out, true) } }
+    let leave = false
+    for (_, at) in s.maps.dentries(u.calls) { for c in z.calls_in(z.sets[at.to_u64()].bag) {
+        // `callDetailsFVs`: this looks at every call.
+        if leave && z.open == 0 { return (move out, true) }
+        if z.settle(mut s, c) && !s.maps.disjoint(z.calls[c.to_u64()].free, set) { leave = true }
+    } }
+    (move out, leave)
+}
+
+/// Decides what is open about a call. False if the call mentions a variable whose scope it has left: then it isn't there any more.
+priv fn Specialise.settle(mut z: Specialise, mut s: Store, c: u32) -> bool {
+    let at = c.to_u64()
+    if z.calls[at].open {
+        let args = std.mem.take(mut z.calls[at].args)
+        let i = args.len()
+        while i > 0 {
+            i -= 1
+            if args[i] is .Open { e, ty } { args[i] = if s.is_interesting_dict(e, ty) { .Dict { e } } else { .Any } }
+        }
+        z.calls[at].free = z.free_in(mut s, args)
+        z.calls[at].args = move args
+        z.calls[at].open = false
+        z.open -= 1
     }
-    (move out, false)
+    z.calls[at].gone.is_empty() || s.maps.disjoint(z.calls[at].free, z.calls[at].gone)
+}
+
+/// `call_fvs` in `singleCall`
+priv fn Specialise.free_in(z: Specialise, mut s: Store, args: [SpecArg]) -> fhc.exact.Map64 {
+    let free = fhc.exact.Map64 {}
+    for a in args {
+        let more = match a {
+            .Type { ty } if !z.polymorphic => s.ty_co_vars_of_type(ty)
+            .Dict { e } => if z.polymorphic { s.expr_free_ids(e) } else { s.expr_free_vars(e) }
+            _ => fhc.exact.Map64 {}
+        }
+        free = s.maps.plus(free, more)
+    }
+    free
 }
 
 // ---- Expressions ----
@@ -396,37 +439,30 @@ priv fn Specialise.call_uses(mut z: Specialise, mut s: Store, from: Expr, args: 
     if !(s.expr(s.without_ticks_on_top(from)) is .Var { .. }) { return none }
     let .Var { v: fun } = s.expr(s.without_ticks_on_top(from)) else { return none }
     let (pis, _) = s.split_pi_tys(s.var_type(fun))
+    // `ci_key`: up to the last dictionary that something is known of
+    let last = std.num.min(args.len(), pis.len())
+    while last > 0 && !(pis[last - 1] is .Anon { ty, af } && !af.is_visible() && s.is_interesting_dict(args[last - 1], ty.ty)) { last -= 1 }
+    if last == 0 { return none }
     let known: Vec<SpecArg> = []
-    let last = 0u64
+    let open = false
     let constrained = fhc.exact.Map64 {}
     for b in pis { if b is .Anon { ty, af } { if !af.is_visible() { constrained = s.maps.plus(constrained, s.ty_co_vars_of_type(ty.ty)) } } }
-    for i in 0..std.num.min(args.len(), pis.len()) { match pis[i] {
+    for i in 0..last { match pis[i] {
         .Named { v, .. } => {
             if !s.in_set(constrained, v) { known.push(.AnyType) } else if s.expr(args[i]) is .Type { ty } { known.push(.Type { ty }) } else {
                 s.panic("ci_key")
                 known.push(.AnyType)
             }
         }
-        .Anon { ty, af } => {
-            if !af.is_visible() && s.is_interesting_dict(args[i], ty.ty) {
-                known.push(.Dict { e: args[i] })
-                last = known.len()
-            } else { known.push(.Any) }
+        .Anon { ty, af } => if af.is_visible() { known.push(.Any) } else if i + 1 == last { known.push(.Dict { e: args[i] }) } else {
+            open = true
+            known.push(.Open { e: args[i], ty: ty.ty })
         }
     } }
-    if last == 0 { return none }
-    known.truncate(last)
     // `singleCall`
-    let free = fhc.exact.Map64 {}
-    for a in known {
-        let more = match a {
-            .Type { ty } if !z.polymorphic => s.ty_co_vars_of_type(ty)
-            .Dict { e } => if z.polymorphic { s.expr_free_ids(e) } else { s.expr_free_vars(e) }
-            _ => fhc.exact.Map64 {}
-        }
-        free = s.maps.plus(free, more)
-    }
-    z.calls.push(SpecCall { args: move known, free })
+    let free = if open { fhc.exact.Map64 {} } else { z.free_in(mut s, known) }
+    if open { z.open += 1 }
+    z.calls.push(SpecCall { args: move known, free, open })
     z.bags.push(.One { call: (z.calls.len() - 1).to_u32() })
     let set = z.add_set(fun, (z.bags.len() - 1).to_u32())
     none.calls = s.maps.dinsert(none.calls, s.unique(fun), set)
@@ -448,7 +484,7 @@ priv fn Store.is_interesting_dict(mut s: Store, from: Expr, ty: Ty) -> bool {
     if !s.type_determines_value(ty) { return false }
     let e = from
     while true { match s.expr(e) {
-        .Var { v } => return s.id_details(v) is .DataConWork { .. } || has_some_unfolding(s.id_unfolding(v))
+        .Var { v } => return s.id_details(v) is .DataConWork { .. } || s.id_has_some_unfolding(v)
         .Type { .. } | .Coercion { .. } => return false
         .App { fun, arg } => {
             if !(s.expr(arg) is .Type { .. } | .Coercion { .. }) { return true }
@@ -650,11 +686,12 @@ priv fn Specialise.definition(mut z: Specialise, mut s: Store, env: Subst, mut u
 }
 
 /// `filterCalls`: without those for which there is a better one, and without loops through an instance.
-priv fn Specialise.good_calls(z: Specialise, mut s: Store, set: u32, binds: [DictBind]) -> Vec<u32> {
+priv fn Specialise.good_calls(mut z: Specialise, mut s: Store, set: u32, binds: [DictBind]) -> Vec<u32> {
     let x = z.sets[set.to_u64()]
     // `remove_dups`
     let out: Vec<u32> = []
-    let all = z.calls_in(x.bag)
+    let all: Vec<u32> = []
+    for c in z.calls_in(x.bag) { if z.settle(mut s, c) { all.push(c) } }
     let i = all.len()
     while i > 0 {
         i -= 1
@@ -876,7 +913,7 @@ priv fn Specialise.header(mut z: Specialise, mut s: Store, from: Subst, vars: [V
                     continue
                 }
             }
-            .Any => {}
+            .Any | .Open { .. } => {}
         }
         let (inner, w) = s.subst_bndr(h.env, if s.is_id(v) { s.set_id_occ(v, NO_OCC) } else { v })
         h.env = inner

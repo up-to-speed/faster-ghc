@@ -329,6 +329,16 @@ def farther(lines):
                 f'the same files as from GHC.' + (f' {said[0].upper()}{said[1:]}.' if said else '')]
 
 
+def with_optimization():
+    """What came of the packages that fhc has built once more with `-O1`"""
+    place = RESULTS + '-O1'
+    found = [snapshot.read_json(os.path.join(place, f), {}) for f in sorted(os.listdir(place)) if f.endswith('.json')] if os.path.isdir(place) else []
+    built = [r for r in found if r.get('state') == 'built' and r.get('compared', {}).get('modules')]
+    if not built: return []
+    compared, same = sum(snapshot.comparable(r['compared']) for r in built), sum(r['compared']['same'] for r in built)
+    return ['', f'**With `-O1`, {same:,} of {compared:,} modules have the same files as from GHC.** They are those of {len(built):,} of these packages, which fhc has built once more with optimization (`fhc build -O1`).']
+
+
 def tables(lines):
     parts = [n for n in (100, 500, 1000, 2000, 5000, 10000) if n < len(lines)] + [len(lines)]
     firsts = [[l for l in lines if l.rank <= n] for n in parts]
@@ -336,7 +346,7 @@ def tables(lines):
     row = lambda name, f: f'| {name} | ' + ' | '.join(f(part) for part in firsts) + ' |'
     total = lambda f: lambda part: f'{sum(f(l) for l in part):,}'
     waits = lambda l: l.result['modules'] - len(l.result['by_ghc']) if l.is_built and not l.compared['modules'] else 0
-    out = [opening([l for l in lines if l.rank <= 2000]), *farther([l for l in lines if l.rank > 2000]), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
+    out = [opening([l for l in lines if l.rank <= 2000]), *farther([l for l in lines if l.rank > 2000]), *with_optimization(), '', '### Files', '', *head('Packages'), *(row(b, total(lambda l, b=b: l.became == b)) for b in (BUILT, OWN, WHOLE, LEFT, PART, NO_VERSION, NOBODY, ONLY_CABAL, OPEN) if any(l.became == b for l in lines)),
            *(row(f'of the first two, built {title}', total(lambda l, ways=ways: l.is_built and l.how in ways)) for ways, title in ((LOOSE, 'without upper bounds'), ([OLD_MTL], 'without upper bounds and with mtl 2.2.2')) if any(l.is_built and l.how in ways for l in lines)), '',
            *head('Modules of those built with fhc'), row('all, with tests and benchmarks', total(lambda l: l.result['modules'] if l.is_built else 0)),
            row('compiled by GHC, because fhc leaves them to it', total(lambda l: len(l.result['by_ghc']) if l.is_built else 0)),

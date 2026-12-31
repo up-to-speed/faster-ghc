@@ -37,9 +37,19 @@ enum What {
     Nested { code: Code }
 }
 
+/// Whether GHC evaluates a piece of code before what comes in front of it. It does if the call of `emit` got the piece as an expression: GHC inlines `emit`, and
+/// so it finds a constructor there when it evaluates the longer list. It doesn't if the call got a variable, the result of an action.
+@derive(Copy)
+enum Ahead {
+    No
+    /// The first item of such a piece
+    First
+    Rest
+}
+
 /// An item of a list and the one before it. `appended`: with `appOL`, not with `snocOL`.
 @derive(Copy)
-struct Cell { before: u32, appended: bool, what: What }
+struct Cell { before: u32, appended: bool, ahead: Ahead = .No, what: What }
 
 // ---- Declarations ----
 
@@ -209,6 +219,8 @@ pub struct Gen {
     priv upd_frame: i32 = 8
 
     priv cells: Vec<Cell>
+    /// For the next item.
+    priv ahead: Ahead = .No
     priv lasts: Vec<fhc.exact.cmm.Last>
     priv pending: Vec<Pending>
     priv decls: Vec<fhc.exact.cmm.Decl>
@@ -244,6 +256,7 @@ pub struct Gen {
     priv outer: Vec<OpenBlock>
     priv walk: Vec<u32>
     priv run: Vec<u32>
+    priv run_ahead: Vec<u32>
     /// `Source.work` and `Source.tops`
     priv work: view Vec<Work>
     priv places: view Vec<TopPlace>
@@ -261,7 +274,7 @@ pub fn Gen.new(source: view Source) -> Gen {
     let c = Gen {
         binds: Vec.filled<u32>(source.names.names.len(), 0), names: source.names, labels, uniques, program: source.program, options: source.options, module_: source.module_
         g: fhc.exact.cmm.Group.new(source.options.target.arch), supply, self_loop: no_self_loop(), cells: [], lasts: [], pending: [], decls: [], tops: [], top_lists: [], run_looks: [], size_looks: []
-        infos: [], undo: [], top_infos: [], top_names: [], waiting: [], waiting_fvs: [], frames: [], alt_codes: [], facts: source.facts, open: [], outer: [], walk: [], run: []
+        infos: [], undo: [], top_infos: [], top_names: [], waiting: [], waiting_fvs: [], frames: [], alt_codes: [], facts: source.facts, open: [], outer: [], walk: [], run: [], run_ahead: []
         work: source.work, places: source.tops
     }
     c.cells.push(Cell { before: 0, appended: false, what: .Nothing })
@@ -307,11 +320,17 @@ fn Gen.temp(mut c: Gen, type_: fhc.exact.cmm.Type) -> fhc.exact.cmm.LocalReg {
 
 fn Gen.push(mut c: Gen, what: What, appended: bool) -> u32 {
     let cell = c.cells.len().to_u32()
-    c.cells.push(Cell { before: c.code.last, appended, what })
+    c.cells.push(Cell { before: c.code.last, appended, ahead: c.ahead, what })
+    if c.ahead is .First { c.ahead = .Rest }
     if c.code.first == 0 { c.code.first = cell }
     c.code.last = cell
     cell
 }
+
+/// What comes until `end_ahead` is a piece of code that GHC evaluates before what comes in front of it (see `Ahead`).
+fn Gen.start_ahead(mut c: Gen) { c.ahead = .First }
+
+fn Gen.end_ahead(mut c: Gen) { c.ahead = .No }
 
 /// `emit` of a piece that has its own list.
 fn Gen.append(mut c: Gen, code: Code) { if code.first != 0 { let _ = c.push(.Nested { code }, true) } }
@@ -432,31 +451,40 @@ fn Gen.emit_if_then(mut c: Gen, cond: u32, then_: Code, likely: fhc.exact.cmm.Li
 
 // ---- When GHC looks at an expression ----
 
-/// GHC evaluates an expression with a piece of code, up to its constructor, whose fields are strict.
-fn Gen.look_at_head(mut c: Gen, e: u32) {
+/// What GHC looks at when it evaluates an expression up to its constructor, whose fields are strict, or 0.
+fn Gen.asked_by_head(c: Gen, e: u32) -> u64 {
     match c.g.at(e) {
-        .Reg { reg } | .RegOff { reg, .. } => if reg is .Local { reg: r } { c.look_with_piece(r.unique) }
-        .Load { addr, .. } => c.look_at_head(addr)
-        .Lit { lit } => c.look_with_piece(if lit is .Block { id } { id } else { c.g.ask_of(lit) })
-        _ => {}
+        .Reg { reg } | .RegOff { reg, .. } => if reg is .Local { reg: r } { r.unique } else { 0 }
+        .Load { addr, .. } => c.asked_by_head(addr)
+        .Lit { lit } => if lit is .Block { id } { id } else { c.g.ask_of(lit) }
+        _ => 0
     }
 }
 
-/// GHC needs the type of an expression (`cmmExprType`) with a piece of code. The type of a label depends on what it is a label of, and
-/// for a string that takes the whole of it.
-fn Gen.look_at_type(mut c: Gen, e: u32) {
+/// What GHC looks at when it needs the type of an expression (`cmmExprType`), or 0. The type of a label depends on what it is a label of, and for a string
+/// that takes the whole of it.
+fn Gen.asked_by_type(c: Gen, e: u32) -> u64 {
     match c.g.at(e) {
         .Lit { lit } => match lit {
-            .Label { label } | .LabelOff { label, .. } => if c.g.ask_of(lit) != 0 { c.look_at_head(e) } else if c.labels.info(label) is .StringLit { unique } { c.look_with_piece(unique) }
-            _ => c.look_at_head(e)
+            .Label { label } | .LabelOff { label, .. } => {
+                let ask = c.g.ask_of(lit)
+                if ask != 0 { ask } else if c.labels.info(label) is .StringLit { unique } { unique } else { 0 }
+            }
+            _ => c.asked_by_head(e)
         }
         .MachOp { op, args } => match op {
-            .Add { .. } | .Sub { .. } | .And { .. } | .Or { .. } | .Xor { .. } => c.look_at_type(c.g.words[args.from.to_u64()])
-            _ => {}
+            .Add { .. } | .Sub { .. } | .And { .. } | .Or { .. } | .Xor { .. } => c.asked_by_type(c.g.words[args.from.to_u64()])
+            _ => 0
         }
-        _ => c.look_at_head(e)
+        _ => c.asked_by_head(e)
     }
 }
+
+/// GHC evaluates an expression with a piece of code.
+fn Gen.look_at_head(mut c: Gen, e: u32) { c.look_with_piece(c.asked_by_head(e)) }
+
+/// GHC needs the type of an expression with a piece of code.
+fn Gen.look_at_type(mut c: Gen, e: u32) { c.look_with_piece(c.asked_by_type(e)) }
 
 fn Gen.look_with_piece(mut c: Gen, unique: u64) { if fhc.exact.is_waiting(unique) { let _ = c.push(.Look { unique }, true) } }
 

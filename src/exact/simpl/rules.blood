@@ -12,8 +12,8 @@ priv struct RuleMatchEnv { lcl: RnEnv2, tmpls: fhc.exact.Map64, flt: Subst, unfo
 @derive(Copy)
 priv enum RuleWrap { Let { bind: Bind }, Tick { tick: Tick } }
 
-/// `RuleSubst`: `wraps` is `rs_binds`, the outermost first, and `binders` is `rs_bndrs`. `ids` gives expressions.
-priv struct RuleSubst { tvs: fhc.exact.Map64, ids: fhc.exact.Map64, wraps: Vec<RuleWrap>, binders: Vec<Var> }
+/// `RuleSubst`: `wraps` is `rs_binds`, the outermost first, and `binders` is `rs_bndrs`. `ids` gives expressions. What the target is may still wait in `opt`; nothing that waits gets into `ids` or `wraps`.
+priv struct RuleSubst { tvs: fhc.exact.Map64, ids: fhc.exact.Map64, wraps: Vec<RuleWrap>, binders: Vec<Var>, opt: SimpleOpt }
 
 /// A rule that matches: what its variables stand for (`matched_es`), and what the result is wrapped in.
 priv struct RuleMatch { at: u32 = 0, args: Vec<Expr>, wraps: Vec<RuleWrap> }
@@ -27,8 +27,6 @@ fn Store.has_rule(mut s: Store, scope: InScopeEnv, phase: Phase, args: [Expr], r
 
 /// `lookupRule` for the rules that aren't built in: the best one that matches, and what it makes of the call.
 fn Store.lookup_rule(mut s: Store, scope: InScopeEnv, phase: Phase, from: [Expr], rules: [u32]) -> Option<(u32, Expr)> {
-    let ticks: Vec<Tick> = []
-    for a in from { s.floatable_ticks(a, mut ticks) }
     let found = s.matching_rules(scope, phase, from, rules)
     let .Some(best) = found.try_pop() else { return .None }
     // `findBest`
@@ -43,6 +41,8 @@ fn Store.lookup_rule(mut s: Store, scope: InScopeEnv, phase: Phase, from: [Expr]
         .Let { bind } => e = s.add_expr(.Let { bind, body: e })
         .Tick { tick } => e = s.mk_tick(tick, e)
     } }
+    let ticks: Vec<Tick> = []
+    for a in from { s.floatable_ticks(a, mut ticks) }
     .Some((best.at, s.mk_ticks(ticks, e)))
 }
 
@@ -127,7 +127,7 @@ priv fn Store.match_rule(mut s: Store, scope: InScopeEnv, unfold: bool, binders:
         tmpls = s.add_to_set(tmpls, w)
     }
     let env = RuleMatchEnv { lcl, tmpls, flt: Subst { in_scope: lcl.in_scope }, unfold, phase: scope.phase }
-    let m = RuleSubst { tvs: fhc.exact.Map64 {}, ids: fhc.exact.Map64 {}, wraps: [], binders: [] }
+    let m = RuleSubst { tvs: fhc.exact.Map64 {}, ids: fhc.exact.Map64 {}, wraps: [], binders: [], opt: SimpleOpt.for_rule() }
     for i in 0..templates.len() { if !s.match_exprs(mut m, env, templates[i], targets[i]) { return .None } }
     // `lookup_tmpl`
     let u = Subst { in_scope: scope.in_scope }
@@ -182,6 +182,7 @@ priv fn Store.match_exprs(mut s: Store, mut m: RuleSubst, from: RuleMatchEnv, te
             s.panic("too many steps in a rule")
             return false
         }
+        m.opt.settle(mut s, b)
         if s.expr(b) is .Tick { tick, e } {
             if !tickish_floatable(tick) { return false }
             m.wraps.push(.Tick { tick })
@@ -208,7 +209,10 @@ priv fn Store.match_exprs(mut s: Store, mut m: RuleSubst, from: RuleMatchEnv, te
         }
         if s.expr(a) is .Cast { e, co } {
             let other = mco
-            if mco.id == 0 { other = s.mk_refl_co(.Representational, s.expr_type(b)) }
+            if mco.id == 0 {
+                m.opt.settle_for_type(mut s, b)
+                other = s.mk_refl_co(.Representational, s.expr_type(b))
+            }
             if !s.match_rule_co(mut m, env, co, other) { return false }
             todo.push(RulePair { env, template: e, target: b, co: Co {} })
             continue
@@ -263,9 +267,9 @@ priv fn Store.match_exprs(mut s: Store, mut m: RuleSubst, from: RuleMatchEnv, te
         }
         if s.expr(a) is .Lam { v, body } {
             let casted = s.mk_cast_mco(b, mco)
-            let set = s.maps.plus(s.force(env.lcl.in_scope), s.expr_free_vars(casted))
+            let in_scope = Scope { set: s.force(env.lcl.in_scope), expr: casted }
             let ticks: Vec<Tick> = []
-            if s.expr_is_lambda(InScopeEnv { in_scope: Scope.of(set), phase: env.phase }, env.unfold, casted, mut ticks) is .Some((w, inner)) {
+            if s.expr_is_lambda(mut m.opt, InScopeEnv { in_scope, phase: env.phase }, env.unfold, casted, mut ticks) is .Some((w, inner)) {
                 // `flip (foldr mkTick) ts`
                 for t in ticks { m.wraps.push(.Tick { tick: t }) }
                 todo.push(RulePair { env: s.under_rule_binders(env, v, w), template: body, target: inner, co: Co {} })
@@ -273,7 +277,7 @@ priv fn Store.match_exprs(mut s: Store, mut m: RuleSubst, from: RuleMatchEnv, te
             }
         }
         if s.expr(b) is .Lam { .. } {
-            if s.rule_eta_reduce(env, b) is .Some((inner, short)) {
+            if s.rule_eta_reduce(mut m.opt, env, b) is .Some((inner, short)) {
                 todo.push(RulePair { env: inner, template: a, target: short, co: mco })
                 continue
             }
@@ -326,9 +330,13 @@ priv fn Store.match_template_lambda(mut s: Store, mut m: RuleSubst, env: RuleMat
         vars.push(new)
     }
     // `can_decompose_app_instead`
-    if s.expr(a) is .App { arg, .. } { if s.expr(arg) is .Var { v: v1 } { if s.expr(b) is .App { fun, arg: arg2 } { if s.expr(arg2) is .Var { v: v2 } {
-        if s.same_var(s.rn_occ_l(env.lcl, v1), s.rn_occ_r(env.lcl, v2)) && !s.in_set(s.expr_free_vars(fun), v2) { return .None }
-    } } } }
+    if s.expr(a) is .App { arg, .. } { if s.expr(arg) is .Var { v: v1 } { if s.expr(b) is .App { fun, arg: arg2 } {
+        m.opt.settle(mut s, arg2)
+        if s.expr(arg2) is .Var { v: v2 } { if s.same_var(s.rn_occ_l(env.lcl, v1), s.rn_occ_r(env.lcl, v2)) {
+            m.opt.settle_inside(mut s, fun)
+            if !s.in_set(s.expr_free_vars(fun), v2) { return .None }
+        } }
+    } } }
     // `to_target`: the variable as the target calls it.
     let keys: Vec<u64> = []
     s.maps.keys(env.lcl.right, mut keys)
@@ -344,12 +352,12 @@ priv fn Store.match_template_lambda(mut s: Store, mut m: RuleSubst, env: RuleMat
 }
 
 /// `eta_reduce`
-priv fn Store.rule_eta_reduce(mut s: Store, from: RuleMatchEnv, start: Expr) -> Option<(RuleMatchEnv, Expr)> {
+priv fn Store.rule_eta_reduce(mut s: Store, mut o: SimpleOpt, from: RuleMatchEnv, start: Expr) -> Option<(RuleMatchEnv, Expr)> {
     let env = from
     let e = start
     let binds: Vec<Bind> = []
     let vars: Vec<Var> = []
-    while true { match s.expr(e) {
+    while true { o.settle(mut s, e); match s.expr(e) {
         .Let { bind, body } => {
             binds.push(bind)
             e = body
@@ -362,6 +370,7 @@ priv fn Store.rule_eta_reduce(mut s: Store, from: RuleMatchEnv, start: Expr) -> 
         }
         .App { fun, arg } => {
             let v = vars.pop() catch { _ => break }
+            o.settle(mut s, arg)
             let given = match s.expr(arg) { .Var { v: a } => a, .Type { ty } => s.get_ty_var(ty), _ => Var {} }
             if given.id == 0 || !s.same_var(v, s.rn_occ_r(env.lcl, given)) { return .None }
             e = fun
@@ -399,6 +408,7 @@ priv fn Store.match_rule_var(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, 
 
 /// `match_tmpl_var`
 priv fn Store.match_template_var(mut s: Store, mut m: RuleSubst, env: RuleMatchEnv, v: Var, from: Expr) -> bool {
+    m.opt.settle_inside(mut s, from)
     if !s.maps.disjoint(s.expr_free_vars(from), env.lcl.right) { return false }
     let e = if m.binders.is_empty() { from } else { s.subst_expr(env.flt, from) }
     let key = s.unique(v)
