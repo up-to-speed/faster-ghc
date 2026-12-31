@@ -745,6 +745,14 @@ def results():
     return {f[:-5].removesuffix(CAPITAL): read_json(os.path.join(RESULTS, f), {}) for f in sorted(os.listdir(RESULTS)) if f.endswith('.json')} if os.path.isdir(RESULTS) else {}
 
 
+def with_popular(all_):
+    """The results, with that of `popular.py` for each package whose modules only it has compared. For a package of the snapshot it takes the same versions."""
+    for n, r in all_.items():
+        other = {} if 'compared' in r else read_json(f'{PLACE}/popular/{n}.json', {})
+        if other.get('package') == r['package'] and 'compared' in other: all_[n] = {**other, **{k: r[k] for k in ('first', 'suites', 'plan') if k in r}}
+    return all_
+
+
 def plans(all_):
     """How each plan compares with cabal's, whether the package was built, too, or only planned (`plans.py`): {package: plan}"""
     return {n: r['plan'] for n, r in [*read_json(PLANS, {}).items(), *all_.items()] if 'same' in (r.get('plan') or {})}
@@ -802,7 +810,7 @@ PLATFORM = ('macOS' if MAC else 'Linux') + ' on ' + {'aarch64': 'arm64', 'x86_64
 
 
 def report(words):
-    s, all_ = Snapshot(), results()
+    s, all_ = Snapshot(), with_popular(results())
     own = numbers(all_)
     if words != ['--write']: print('\n'.join(platforms([own])) + '\n\n' + tables(s, all_)); return
     os.makedirs(NUMBERS, exist_ok=True)
@@ -831,6 +839,9 @@ def is_left_out(m): return is_refused(m) or is_random(m)
 def comparable(c): return c['modules'] - sum(map(is_left_out, c['others'].values()))
 
 
+SUITES_WORSE = 'that did something else than when GHC builds them'
+
+
 def numbers(all_):
     """What the results of this platform come to."""
     built = [r for r in all_.values() if r['state'] == 'built']
@@ -841,14 +852,15 @@ def numbers(all_):
     return {'platform': PLATFORM, 'packages tried': len(all_), 'built with fhc': len(built), 'that only cabal with GHC builds': sum('ours' in states(r) for r in all_.values()),
             'modules compared with `ghc -c`': sum(map(comparable, compared)), 'both files the same, byte for byte': sum(c['same'] for c in compared),
             'the same but for numbers in names that nobody sees': others.count(('same', 'numbers')), 'different': sum(o != ('same', 'numbers') for o in others),
-            'test suites run': len(suites), 'that did something else than when GHC builds them': sum(map(is_worse, suites)),
+            'test suites run': len(suites), SUITES_WORSE: sum(map(is_worse, suites)),
             'plans compared with cabal\'s': len(planned), 'other plans than cabal\'s': sum(not p['same'] for p in planned)}
 
 
 def platforms(known):
     """A table with a column for each platform."""
+    suites = any(n['test suites run'] for n in known)
     return ['| | ' + ' | '.join(n['platform'] for n in known) + ' |', '|' + '---|' * (len(known) + 1),
-            *(f'| {k} | ' + ' | '.join(f'{n[k]:,}' for n in known) + ' |' for k in known[0] if k != 'platform')]
+            *(f'| {k} | ' + ' | '.join(f'{n[k]:,}' for n in known) + ' |' for k in known[0] if k != 'platform' and (suites or k not in ('test suites run', SUITES_WORSE)))]
 
 
 def tables(s, all_):
@@ -886,9 +898,9 @@ def tables(s, all_):
            *([f'| .. for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | {by_chance} |'] if by_chance else []), f'| both files the same, byte for byte | {sum(c["same"] for c in compared):,} |',
            f'| the same but for numbers in names that nobody sees | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) == ("same", "numbers")):,} |',
            f'| different | {sum(1 for _, _, v in differ if (v["interface"], v["object"]) != ("same", "numbers")):,} |', '',
-           '| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
-           f'| failed or took too long, as they do when GHC builds them | {count(lambda x: x["fhc"]["code"] and not is_worse(x) and not is_open(x), suites)} |', f'| did something else than when GHC builds them | {count(is_worse, suites)} |',
-           *([f'| failed, and we have no run with GHC to compare with | {count(is_open, suites)} |'] if count(is_open, suites) else []), '',
+           *(['| Test suites of these packages | |', '|---|---|', f'| run | {len(suites):,} |', f'| passed | {count(lambda x: not x["fhc"]["code"], suites)} |',
+              f'| failed or took too long, as they do when GHC builds them | {count(lambda x: x["fhc"]["code"] and not is_worse(x) and not is_open(x), suites)} |', f'| did something else than when GHC builds them | {count(is_worse, suites)} |',
+              *([f'| failed, and we have no run with GHC to compare with | {count(is_open, suites)} |'] if count(is_open, suites) else []), ''] if suites else []),
            '| Plans | |', '|---|---|', f'| compared with cabal\'s | {len(plans(all_)):,} |', f'| the same | {sum(p["same"] for p in plans(all_).values()):,} |', '']
     out += table('Modules that GHC compiled', ('Reason', 'Modules', 'Packages', 'For example'), grouped(by_ghc))
     once = lambda pairs: [(why, n, example) for why, n, _, example in grouped(pairs)]
@@ -928,7 +940,7 @@ OF_VERSIONS = NOT_HASKELL, NEEDS_OTHERS, NEEDS_HASKELL = "its Haskell code doesn
 def obstacle(why):
     """What keeps cabal from building a package, in a few words."""
     for pattern, words in ((r'cabal cannot unpack it', "cabal can't unpack it"), (r'pkg-config package|The pkg-config|not found in the pkg-config', 'a library for `pkg-config` is missing'), (r'Missing \(or bad\) (?:header file|C librar)|Missing dependency on a foreign library|library not found for', 'a C library is missing'),
-                           (r'configure: error: .*(?:not found|cannot be built|is required)', 'a C library is missing'), (r"file not found|\.h' file", 'a C header is missing'),
+                           (r'configure: error: .*(?:not found|cannot be built|is required)', 'a C library is missing'), (r"requires '[^']*' but version of", 'its C libraries want another version of each other'), (r"file not found|\.h' file", 'a C header is missing'),
                            (r"The program '\S+' is required but it could not be found|couldn't find the executable|locate your CUDA", 'a program is missing, such as `mysql_config`'),
                            (r'could not execute: \S+', "its description doesn't name a program that it runs, such as `hspec-discover`"),
                            (r'Could not resolve dependencies|Cabal-7107', 'no plan fits this Mac'), (r'buildable: False', "it isn't for macOS"),

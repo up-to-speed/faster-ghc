@@ -7,15 +7,13 @@ GHC 9.8.4. The program writes the tables below: what it has found so far.
 | | macOS on arm64 |
 |---|---|
 | packages tried | 3,184 |
-| built with fhc | 2,984 |
+| built with fhc | 3,135 |
 | that only cabal with GHC builds | 0 |
-| modules compared with `ghc -c` | 4,268 |
-| both files the same, byte for byte | 4,267 |
-| the same but for numbers in names that nobody sees | 1 |
+| modules compared with `ghc -c` | 44,860 |
+| both files the same, byte for byte | 44,860 |
+| the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
-| test suites run | 296 |
-| that did something else than when GHC builds them | 0 |
-| plans compared with cabal's | 665 |
+| plans compared with cabal's | 611 |
 | other plans than cabal's | 0 |
 <!-- end of the platforms -->
 
@@ -24,10 +22,9 @@ GHC 9.8.4. The program writes the tables below: what it has found so far.
 Each package is a project of its own. In this order:
 
 1. fhc builds all its components from nothing, with test suites, benchmarks and `optimization: False`. What the package needs from the snapshot, fhc builds, too.
-2. GHC compiles modules that fhc has compiled, at most 40 of each package at first, chosen by chance. It does so as `ghc -O0 -c` does, and both files, `.hi` and `.o`, have to be the same
-   in every byte. To save time GHC starts only once for a component and compiles every module in a copy of itself (`tests/packages/forks.hs`). Where modules import each other in a circle,
-   it gets the interfaces that `ghc --make` would have used. For the numbers here, GHC called fhc's C preprocessor and assembler instead of clang, as it does in a build with fhc. Since then the
-   comparison has GHC call its own ([popular.md](popular.md)), so that mistakes in these two would show as well.
+2. GHC compiles every module that fhc has compiled. It does so as `ghc -O0 -c` does, and both files, `.hi` and `.o`, have to be the same in every byte. To save time GHC starts only once
+   for a component and compiles every module in a copy of itself (`tests/packages/forks.hs`). Where modules import each other in a circle, it gets the interfaces that `ghc --make` would
+   have used. For packages that are also among the most popular ones, that is the comparison in [popular.md](popular.md).
 3. The test suites run. One that fails, or that takes more than a minute, runs again as GHC builds it, and has to do the same there. If it only takes too long and all modules are the
    same, it doesn't run again.
 4. The real cabal plans the project, and has to choose the same versions and flags. `tests/packages/plans.py` asks that about all packages of the snapshot, without building them.
@@ -37,100 +34,96 @@ The packages that the most others need come first. A package that cabal and GHC 
 ## The Mac in detail
 
 <!-- written by tests/packages/snapshot.py report --write -->
-fhc has tried all 3,184 packages in lts-23.28. For 113 of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.
+fhc has tried all 3,184 packages in lts-23.28. For 116 of them it takes the description of a package as it was first published, because on Hackage somebody has changed its version bounds since Stackage built these versions together.
 
 | Packages | |
 |---|---|
-| built with fhc | 2,984 |
-| .. where GHC compiled nothing | 2,900 |
-| .. which fhc left to cabal | 41 |
-| .. with these components | 2,930 libraries, 42 sublibraries, 382 programs, 1,803 test suites, 318 benchmarks |
+| built with fhc | 3,135 |
+| .. where GHC compiled nothing | 3,021 |
+| .. which fhc left to cabal | 76 |
+| .. with these components | 3,074 libraries, 44 sublibraries, 439 programs, 2,108 test suites, 368 benchmarks |
 | built by cabal with GHC, but not by fhc | 0 |
-| that nobody can build here | 200 |
-| time for all components of one: half of them take less than | 0.4 s |
-| 19 of 20 take less than | 5.2 s |
+| that nobody can build here | 49 |
+| time for all components of one: half of them take less than | 0.1 s |
+| 19 of 20 take less than | 1.5 s |
 
 | Modules of these packages | |
 |---|---|
-| all, with tests and benchmarks | 37,840 |
-| compiled by GHC | 150 |
-| compared with `ghc -c` | 4,268, from 458 packages |
-| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | 1 |
-| both files the same, byte for byte | 4,267 |
-| the same but for numbers in names that nobody sees | 1 |
+| all, with tests and benchmarks | 45,056 |
+| compiled by GHC | 173 |
+| compared with `ghc -c` | 44,860, from 3,115 packages |
+| .. that `ghc -c` refuses, though `ghc --make` compiles them, so there is nothing to compare | 2 |
+| .. for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 20 |
+| both files the same, byte for byte | 44,860 |
+| the same but for numbers in names that nobody sees | 0 |
 | different | 0 |
-
-| Test suites of these packages | |
-|---|---|
-| run | 296 |
-| passed | 241 |
-| failed or took too long, as they do when GHC builds them | 55 |
-| did something else than when GHC builds them | 0 |
-| failed, and we have no run with GHC to compare with | 0 |
 
 | Plans | |
 |---|---|
-| compared with cabal's | 665 |
-| the same | 665 |
+| compared with cabal's | 611 |
+| the same | 611 |
 
 ### Modules that GHC compiled
 
 | Reason | Modules | Packages | For example |
 |---|---|---|---|
-| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 35 | 5 | clash-prelude-1.8.2 |
+| it asks for -fplugin GHC.TypeLits.KnownNat.Solver | 46 | 7 | clash-prelude-1.8.2 |
 | it asks for -fplugin GHC.TypeLits.Normalise | 18 | 6 | clash-prelude-1.8.2 |
 | type checker: a splice that uses addCorePlugin | 16 | 4 | generic-optics-2.2.1.0 |
-| it asks for -fplugin Test.Inspection.Plugin | 11 | 5 | generic-lens-2.2.2.0 |
+| it asks for -fplugin Test.Inspection.Plugin | 12 | 6 | generic-lens-2.2.2.0 |
+| it is compiled with -fplugin Polysemy.Plugin | 12 | 1 | polysemy-plugin-0.4.5.3 |
 | it asks for -fplugin Test.Tasty.AutoCollect.ConvertTest | 11 | 2 | persistent-mtl-0.5.1 |
-| type checker: a splice that uses addTopDecls | 10 | 3 | apecs-physics-0.4.6 |
 | it asks for -fplugin GHC.TypeLits.Extra.Solver | 9 | 1 | clash-prelude-1.8.2 |
 | it asks for -ddump-simpl | 7 | 3 | clash-prelude-1.8.2 |
 | it asks for -fplugin Test.Tasty.Inspection.Plugin | 6 | 4 | infinite-list-0.1.2 |
+| it is compiled with -fplugin Rattus.Plugin | 6 | 1 | Rattus-0.5.1.1 |
+| options: -fplugin Rattus.Plugin (:0:0) | 6 | 1 | Rattus-0.5.1.1 |
 | it asks for -fplugin GHC.TypeLits.Presburger | 4 | 2 | ghc-typelits-presburger-0.7.4.2 |
 | it asks for -fplugin Plugin.TypeCheck.Nat.Simple | 4 | 2 | ranged-list-0.1.2.1 |
 | it asks for -fplugin Data.Type.Natural.Presburger.MinMaxSolver | 3 | 2 | sized-1.1.0.2 |
-| it asks for -pgmP cpphs --layout --hashes --cpp | 3 | 1 | HTF-0.15.0.2 |
 | it is compiled with -fplugin Debug.Breakpoint | 3 | 1 | breakpoint-0.1.5.0 |
-| type checker: a splice that uses reifyAnnotations | 3 | 2 | clash-prelude-1.8.2 |
-| dependent-sum-0.7.2.0-inplace is compiled with -trust base | 1 | 1 | dependent-sum-0.7.2.0 |
+| type checker: a splice that asks for more than fhc knows: reifyModule: no interface | 2 | 1 | clash-prelude-1.8.2 |
 | fast-builder-0.1.5.0-inplace-aeson is compiled with -g | 1 | 1 | fast-builder-0.1.5.0 |
 | it asks for -ddump-rule-rewrites | 1 | 1 | concise-0.1.0.1 |
 | it asks for -fhpc | 1 | 1 | inspection-testing-0.5.0.3 |
 | it asks for -fplugin Effectful.Plugin | 1 | 1 | effectful-plugin-1.1.0.4 |
 | it asks for -fplugin RecordDotPreprocessor | 1 | 1 | record-dot-preprocessor-0.2.17 |
+| it is compiled with -fhpc | 1 | 1 | xml-picklers-0.3.6 |
 | it is compiled with -finfo-table-map | 1 | 1 | wherefrom-compat-0.1.1.1 |
-| type checker: a splice that needs Witch/Instances.dyn_o, which can't be made | 1 | 1 | witch-1.2.4.0 |
-| type checker: a splice that uses the code of a splice can't be linked | 1 | 1 | pcre2-2.2.2 |
+| options: -ddump-simpl (:0:0) | 1 | 1 | Agda-2.7.0.1 |
+| type checker: a splice that uses addCorePlugin (test/FusionSpec.hs:44:21) | 1 | 1 | polysemy-1.9.2.0 |
 
 ### What fhc left to cabal
 
 | Reason | Packages | For example |
 |---|---|---|
-| has build-type Custom | 31 | Agda-2.7.0.1 |
-| has build-type Configure | 6 | curl-1.3.8 |
+| has build-type Custom | 58 | Agda-2.7.0.1 |
+| has build-type Configure | 8 | X11-1.10.3 |
+| GI/Cairo/Render/Matrix.chs needs a preprocessor fhc doesn't run | 1 | gi-cairo-render-0.1.2 |
+| Sound/File/Sndfile/Interface.chs needs a preprocessor fhc doesn't run | 1 | hsndfile-0.8.0 |
+| lib/Control/Distributed/MPI.chs needs a preprocessor fhc doesn't run | 1 | mpi-hs-0.7.3.1 |
+| src/Bindings/NFC.chs needs a preprocessor fhc doesn't run | 1 | nfc-0.1.1 |
 | src/Codec/Compression/BZip/Common.chs needs a preprocessor fhc doesn't run | 1 | bz2-1.0.1.2 |
 | src/Codec/Compression/Heatshrink/Internal.chs needs a preprocessor fhc doesn't run | 1 | heatshrink-0.1.0.0 |
 | src/Exomizer/Extern/Args.chs needs a preprocessor fhc doesn't run | 1 | exomizer-1.0.0 |
+| src/Kafka/Internal/RdKafka.chs needs a preprocessor fhc doesn't run | 1 | hw-kafka-client-5.3.0 |
+| src/NanoVG/Internal.chs needs a preprocessor fhc doesn't run | 1 | nanovg-0.8.1.0 |
 | the project asks for -fhpc | 1 | xml-picklers-0.3.6 |
-
-### Modules that differ
-
-| Package | Module | Interface | Object file |
-|---|---|---|---|
-| generic-arbitrary-1.0.1.2 | ParametersTest | same | numbers |
 
 ### What nobody can build here
 
 | Reason | Packages | For example |
 |---|---|---|
-| a library for `pkg-config` is missing | 112 | Chart-cairo-1.9.4.1 |
-| a C library is missing | 59 | ALUT-2.4.0.3 |
-| its C code doesn't compile on a Mac | 8 | freetype2-0.2.0 |
-| a program is missing, such as `mysql_config` | 7 | cuda-0.11.0.1 |
+| a library for `pkg-config` is missing | 14 | alsa-pcm-0.6.1.1 |
+| its C code doesn't compile on a Mac | 10 | discount-0.1.1 |
 | no plan fits this Mac | 6 | Win32-notify-0.3.0.3 |
-| a C header is missing | 3 | btrfs-0.2.1.0 |
+| a C library is missing | 5 | alsa-core-0.5.0.1 |
+| its C libraries want another version of each other | 3 | gi-gdk4-4.0.10 |
 | its Haskell code doesn't compile | 3 | OrderedBits-0.0.2.0 |
+| a C header is missing | 2 | btrfs-0.2.1.0 |
+| a program is missing, such as `mysql_config` | 2 | cuda-0.11.0.1 |
 | it isn't for macOS | 2 | lzma-clib-5.2.2 |
+| its `configure` step fails | 2 | gi-gtksource-3.0.30 |
 <!-- end -->
 
 ## Projects from GitHub
