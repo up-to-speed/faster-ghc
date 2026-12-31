@@ -10,6 +10,7 @@
 | Function changed in `Cubix.Language.Info`, which most modules need | 87 s | 0.1 s |
 | Function added to a module that no other one imports | 7.6 s | 0.1 s |
 | GHC 9.8.4 itself, 3,416 modules, with its own build system | 681 s | 152 s |
+| 1,632 of the [2,000 most popular packages](docs/popular.md) on Hackage, each from nothing: half take less than | 9.1 s | 0.18 s |
 
 **Its compiler is a port of GHC 9.8.4**, `-O` and `-O2` included. It writes the same object and interface files, byte for byte, and the same warnings, so its files mix with GHC's.
 GHC itself comes out of it [the same to the last byte](docs/ghc.md). GHC still

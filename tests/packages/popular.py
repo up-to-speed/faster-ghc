@@ -368,7 +368,7 @@ def tables(lines):
     clocks = [g for l in timed if (g := l.clock())]
     unplugged = [g for l in timed if l.times.get('battery') and (g := l.clock())]
     if clocks: out += ['', f'The processor ran at {at(0.5, clocks):.1f} GHz or less for half of these packages and at {at(0.1, clocks):.1f} GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz.'
-                       + (f' {len(unplugged):,} packages were measured on battery, half of them at {at(0.5, unplugged):.1f} GHz or less.' if unplugged else '')]
+                       + (f' {len(unplugged):,} packages were measured on battery, half of them at {at(0.5, unplugged):.1f} GHz or less.' if len(unplugged) > 1 else ' One package was measured on battery.' if unplugged else '')]
     out += with_nothing_beside(lines) + with_other_ghc(lines)
     earlier = sum('with' in l.result['times'] for l in timed)
     if earlier: out += ['', f'The times of {earlier:,} packages were taken before the last repairs of fhc; the files were compared with the last version.']

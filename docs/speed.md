@@ -1,7 +1,7 @@
 # Speed
 
 fhc is fast because nothing is done twice and nobody waits for what they don't need. Every point on this page was a measured
-gain, so measure before you undo one.
+gain, so measure before you undo one. [popular.md](popular.md) has the times of the most popular packages on Hackage, beside those of cabal and GHC.
 
 Building our second project (74 modules, 155 packages, six programs) on a 16-core Mac:
 
