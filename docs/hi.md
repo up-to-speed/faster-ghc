@@ -67,6 +67,7 @@ GHC wraps parts of a declaration in `forkM`: they are read when something first 
 | the types of a tuple's parts in an unfolding | each by itself, usually the occurrence analyser (`s.expr_type_later`) |
 | the type of a `case` in an unfolding | that type. The simple optimiser and substitutions don't |
 | whether the arrow in a coercion between functions is `->` or `=>` (`FunFlag.Later`) | the finished coercion, in the simplifier: `s.look_at_co` (`seqCo`) |
+| the type on one side of a coercion's part, if the equation of an axiom gives it | that type (`s.part_kind`). To see that a cast does something (`isReflexiveCo`), GHC compares both sides from the outside in, and mostly needs no part |
 
 **The first look at any name that comes with a declaration** (a constructor, a method, a selector) makes `dcRep` for all constructors of the type.
 

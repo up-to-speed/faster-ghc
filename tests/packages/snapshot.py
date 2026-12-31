@@ -217,12 +217,12 @@ def count_dependents(about):
 # Commands: what they may do, how long, and with how much memory.
 
 def environment(folder, home, **more):
-    """What a command sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets."""
+    """What a command that starts in `folder` sees of ours: a home folder, and nothing that says who we are. `USER` names the folder of fhc's sockets. A shell would set `PWD`; some splices read it."""
     path = [os.path.dirname(tool('ghc')), *filter(None, MORE_PATH.split(':')), os.path.dirname(tool('cabal')), '/usr/bin', '/bin', '/usr/sbin', '/sbin']
     kept = {k: os.environ[k] for k in ('PKG_CONFIG_PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'HASKELL_GI_GIR_SEARCH_PATH', 'HASKELL_GI_TYPELIB_SEARCH_PATH', 'DEVELOPER_DIR', 'SDKROOT') if k in os.environ}
     # The typelibs of GTK and others name their libraries without a folder.
     if MAC and 'LIBRARY_PATH' in kept: kept['DYLD_FALLBACK_LIBRARY_PATH'] = kept['LIBRARY_PATH'] + ':/usr/local/lib:/usr/lib'
-    return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
+    return {**kept, 'PATH': ':'.join(dict.fromkeys(path)), 'PWD': folder, 'HOME': home, 'USER': user(folder), 'LOGNAME': user(folder), 'TMPDIR': folder + '/tmp', 'LANG': LOCALE, 'LC_ALL': LOCALE,
             'TERM': 'dumb', 'FHC_CACHE': CACHE, 'FHC_SHARE': 'off', 'FHC_BUNDLE': 'off', 'FHC_PACKAGES': 'plain', 'HSPEC_SEED': '1', 'TASTY_QUICKCHECK_REPLAY': '1', **more}
 
 

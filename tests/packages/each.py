@@ -93,6 +93,11 @@ def dumps_of(folder, module):
     return found
 
 
+def limited(*words):
+    """A command with the largest stack that there is. It finds `PWD` as in `ENVIRONMENT`, though it starts elsewhere: that is what a splice in fhc's build reads."""
+    return ['bash', '-c', 'ulimit -s 65520; PWD=$0; exec "$@"', (ENVIRONMENT or os.environ).get('PWD', os.getcwd()), *words]
+
+
 class Forks:
     """A GHC that has read a component's options and package databases, and compiles each of its modules in a copy of itself (`forks.hs`)."""
     # Where `forks.hs` is compiled, and GHC's folder with libraries
@@ -115,7 +120,7 @@ class Forks:
         self.lock, self.waiting, self.count, self.ended = threading.Lock(), {}, 0, False
         # Without this, macOS ends a copy that loads one of Apple's libraries for a splice.
         env = {**(ENVIRONMENT or os.environ), 'OBJC_DISABLE_INITIALIZE_FORK_SAFETY': 'YES'}
-        self.process = subprocess.Popen(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', self.program, self.folder, '@' + words], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.process = subprocess.Popen(limited(self.program, self.folder, '@' + words), cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True)
         threading.Thread(target=self.listen, daemon=True).start()
 
@@ -170,12 +175,15 @@ class Module:
         self.dumps, self.in_dumps = 'same', []
         # Whether its interface is GHC's but for the names of files with code that a splice ran
         self.names_files = False
+        # Whether the build compiles it twice in the same place. GHC reads the interface that lies there, also with `-fforce-recomp`, and that moves its numbers.
+        self.twice = False
         # The GHC for all modules of the component, if there is one
         self.forks = None
 
     def given(self):
         """A hash of what GHC gets for it, without the interfaces of other modules"""
         what = [GHC.encode(), self.name.encode(), str(self.boot).encode(), self.named.encode(), read(self.words), read(os.path.join(self.dir, self.file))]
+        if self.twice: what.append(b'twice')
         return hashlib.sha256(b'\0'.join(what)).hexdigest()[:32]
 
     def hashes(self):
@@ -201,12 +209,12 @@ class Module:
                 if r: return r
             options = [w for option, value in (('-dumpdir', dumps), ('-hidir', ifaces)) if value for w in (option, value)]
             names = [w for n, (i, o) in enumerate(outputs) for w in ('-dyno' if n else '-o', o, '-dynohi' if n else '-ohi', i)]
-            return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '-c', '-v0', '@' + self.words, *options, self.named, *objects, *names],
+            return subprocess.run(limited(GHC, '-c', '-v0', '@' + self.words, *options, self.named, *objects, *names),
                                   cwd=self.dir, env=ENVIRONMENT, capture_output=True, text=True, errors='replace')
         r = run([])
         # A splice that runs code of another component of the project
         if r.returncode and self.below and 'find the following symbol' in r.stderr: r, self.helped = run(self.below), True
-        return r
+        return run([]) if self.twice and not r.returncode else r
 
     def is_optimized(self):
         """Whether GHC optimizes it, because its package or the module itself asks for that"""
@@ -290,8 +298,8 @@ def second_look(modules, found, every):
         whole, targets = os.path.dirname(mine[0][1].out) + '/whole', [m.file if m.name == 'Main' else m.name for m in others if not m.boot]
         shutil.rmtree(whole, ignore_errors=True)
         interface, object_ = mine[0][1].kinds[0]
-        subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', GHC, '--make', '-j1', '-v0', '-no-link', '@' + words, '-outputdir', whole, '-hisuf', interface, '-osuf', object_, *targets,
-                        *mine[0][1].below], cwd=mine[0][1].dir, env=ENVIRONMENT, capture_output=True)
+        subprocess.run(limited(GHC, '--make', '-j1', '-v0', '-no-link', '@' + words, '-outputdir', whole, '-hisuf', interface, '-osuf', object_, *targets,
+                        *mine[0][1].below), cwd=mine[0][1].dir, env=ENVIRONMENT, capture_output=True)
         def when(m):
             path = '%s/%s.%s%s' % (whole, m.name.replace('.', '/'), interface, '-boot' if m.boot else '')
             return os.stat(path).st_mtime_ns if os.path.exists(path) else None

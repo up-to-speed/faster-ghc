@@ -79,6 +79,8 @@ def modules_of(log, text, out):
         # The package's `Setup` itself is no module of the package.
         if not fitting or name == 'Main' and file.endswith('/setup/setup.hs'): continue
         call = max(fitting, key=lambda c: len(c['place']))
+        # To link a program, cabal calls `ghc --make` once more. With `-fforce-recomp` that compiles its modules again.
+        twice = object_ in found and '-fforce-recomp' in call['words']
         found[object_] = Called(call, name, bool(boot), file, object_, call['words file'], out)
-        found[object_].left = call['why']
+        found[object_].left, found[object_].twice = call['why'], twice
     return [m for m in found.values() if os.path.exists(m.files('')[0][0][0])]
