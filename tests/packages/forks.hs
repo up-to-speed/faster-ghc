@@ -25,7 +25,6 @@ import Control.Monad.IO.Class
 import Data.IORef
 import System.Environment
 import System.Exit
-import System.FilePath (normalise)
 import System.IO
 import System.Mem (performMajorGC)
 import System.Posix.IO
@@ -115,7 +114,7 @@ one answers env [number, file, dumps, ifaces, says, objects, object, iface, dynO
         env' = hscSetFlags flags env
     here <- Session <$> newIORef env'
     defaultErrorHandler defaultFatalMessager defaultFlushOut $
-      reflectGhc (withCleanupSession (prettyPrintGhcErrors (hsc_logger env') (failing (liftIO (oneShot env' NoStop [(normalise file, Nothing)]))))) here
+      reflectGhc (withCleanupSession (prettyPrintGhcErrors (hsc_logger env') (failing (liftIO (oneShot env' NoStop [(file, Nothing)]))))) here
   status <- getProcessStatus True False copy
   let code = case status of
         Just (Exited ExitSuccess) -> 0

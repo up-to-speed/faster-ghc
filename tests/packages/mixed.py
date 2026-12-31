@@ -90,6 +90,11 @@ def of_passes(rnd, count):
 
 # ---- Cases ----
 
+def cleaned(path):
+    """What `ghc -c` makes of a path before it compiles the file (`normalise`). `ghc --make`, and so the forks, leave `./X.hs` as it is."""
+    return re.sub(r'(^|/)(?:\./+)+', r'\1', re.sub('//+', '/', path))
+
+
 class Case:
     def __init__(self, number, module, options): self.number, self.module, self.options, self.state, self.code, self.lines = number, module, options, '', 0, []
 
@@ -107,7 +112,7 @@ class Case:
             place = '%s/%s' % (out, who)
             names = f'{place}/M.{kind}', f'{place}/M.{code}'
             if who == 'ghc' and m.forks:
-                r = m.forks.compile(m.named, place + '/says', [names], '', '', objects, options)
+                r = m.forks.compile(cleaned(m.named), place + '/says', [names], '', '', objects, options)
                 if r: return r
             command = [each.GHC] if who == 'ghc' else [FHC, '--as-ghc']
             return subprocess.run(['bash', '-c', 'ulimit -s 65520; exec "$@"', '-', *command, '-c', '-v0', '@' + m.words, *options, m.named, *objects, '-o', names[1], '-ohi', names[0]], cwd=m.dir,
