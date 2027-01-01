@@ -4,49 +4,53 @@
 those that GHC makes of it. The program writes the tables below. [popular.csv](popular.csv) has a line about each package.
 
 <!-- written by tests/packages/popular.py report --write -->
-**fhc builds 1,632 of the 2,000 most popular packages, half of them more than 52 times as fast as cabal with GHC**, and after a change in one module more than 40 times as fast. **54,717 of the 54,717 modules that were compared have the same files as from GHC, byte for byte**: 1,134 of them with `-O` or `-O2`, all others with `-O0`. Of the other 368, 16 are parts of GHC, 187 have no version for GHC 9.8.4, 161 can't be built with cabal and GHC on this Mac either and 4 are compiled by GHC as a whole.
+**fhc builds 1,634 of the 2,000 most popular packages, half of them more than 52 times as fast as cabal with GHC**, and after a change in one module more than 40 times as fast. **54,886 of the 54,886 modules that were compared have the same files as from GHC, byte for byte**: 1,134 of them with `-O` or `-O2`, all others with `-O0`. Of the other 366, 15 are parts of GHC, 187 have no version for GHC 9.8.4, 160 can't be built with cabal and GHC on this Mac either and 4 are compiled by GHC as a whole.
 
-**Of the next 339 packages that were tried, fhc builds 182**, and 383 of their 383 modules have the same files as from GHC. 133 have no version for GHC 9.8.4, 21 can't be built with cabal and GHC on this Mac either and 3 are parts of GHC.
+**Of the next 4,256 packages that were tried, fhc builds 2,598**, and 33,527 of their 33,529 modules have the same files as from GHC. 904 have no version for GHC 9.8.4, 733 can't be built with cabal and GHC on this Mac either, 6 are built by cabal with GHC only, 12 are left to GHC as a whole and 3 are parts of GHC.
+
+**With `-O1`, 74,649 of 74,651 modules have the same files as from GHC.** They are those of 3,941 of these packages, which fhc has built once more with optimization (`fhc build -O1`).
 
 ### Files
 
-| Packages | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 5,000 | the first 6,000 |
+| Packages | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 5,000 | the first 10,000 |
 |---|---|---|---|---|---|---|
-| built with fhc | 89 | 433 | 831 | 1,555 | 1,736 | 1,736 |
-| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 6 | 22 | 36 | 77 | 78 | 78 |
-| compiled by GHC, because fhc leaves the whole package to it | 0 | 0 | 0 | 4 | 4 | 4 |
-| part of GHC, compared with GHC itself | 1 | 6 | 10 | 16 | 19 | 19 |
-| no version for GHC 9.8.4 | 2 | 17 | 67 | 187 | 294 | 320 |
-| neither fhc nor cabal with GHC can build it on this Mac | 2 | 22 | 56 | 161 | 182 | 182 |
-| not tried yet | 0 | 0 | 0 | 0 | 2,687 | 3,661 |
-| of the first two, built without upper bounds | 0 | 1 | 7 | 45 | 59 | 59 |
+| built with fhc | 89 | 434 | 832 | 1,557 | 3,401 | 4,092 |
+| built with fhc by its cabal, because of a `configure` script or a `Setup.hs` | 6 | 22 | 36 | 77 | 133 | 140 |
+| compiled by GHC, because fhc leaves the whole package to it | 0 | 0 | 0 | 4 | 10 | 13 |
+| built by the real cabal with GHC, because fhc leaves packages with signatures (Backpack) to them | 0 | 0 | 0 | 0 | 2 | 3 |
+| part of GHC, compared with GHC itself | 1 | 5 | 9 | 15 | 18 | 18 |
+| no version for GHC 9.8.4 | 2 | 17 | 67 | 187 | 714 | 1,091 |
+| neither fhc nor cabal with GHC can build it on this Mac | 2 | 22 | 56 | 160 | 673 | 893 |
+| only cabal with GHC builds it | 0 | 0 | 0 | 0 | 5 | 6 |
+| not tried yet | 0 | 0 | 0 | 0 | 44 | 3,744 |
+| of the first two, built without upper bounds | 0 | 1 | 7 | 45 | 191 | 251 |
 | of the first two, built without upper bounds and with mtl 2.2.2 | 2 | 4 | 5 | 11 | 11 | 11 |
 
-| Modules of those built with fhc | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 5,000 | the first 6,000 |
+| Modules of those built with fhc | the first 100 | the first 500 | the first 1,000 | the first 2,000 | the first 5,000 | the first 10,000 |
 |---|---|---|---|---|---|---|
-| all, with tests and benchmarks | 8,250 | 20,686 | 35,673 | 54,855 | 55,239 | 55,239 |
-| compiled by GHC, because fhc leaves them to it | 4 | 50 | 72 | 124 | 125 | 125 |
-| that `ghc -c` refuses by mistake, though `ghc --make` compiles them | 0 | 1 | 1 | 7 | 7 | 7 |
-| for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 3 | 3 | 7 | 7 | 7 |
-| compared with `ghc -c` | 8,246 | 20,632 | 35,597 | 54,717 | 55,100 | 55,100 |
-| both files the same, byte for byte | 8,246 | 20,632 | 35,597 | 54,717 | 55,100 | 55,100 |
-| of those, the interface also names files of fhc with code that a splice ran (see below) | 100 | 242 | 306 | 442 | 444 | 444 |
-| compared with `-O` or `-O2` | 774 | 855 | 957 | 1,134 | 1,134 | 1,134 |
-| of those both files the same | 774 | 855 | 957 | 1,134 | 1,134 | 1,134 |
-| source files written by `alex`, `happy`, `hsc2hs` and such programs, compared where times were taken | 39 | 160 | 250 | 810 | 810 | 810 |
-| of those the same as from the original programs | 39 | 160 | 250 | 810 | 810 | 810 |
-| the same but for numbers in names that nobody sees | 0 | 0 | 0 | 0 | 0 | 0 |
+| all, with tests and benchmarks | 8,250 | 20,823 | 35,810 | 55,024 | 80,618 | 88,782 |
+| compiled by GHC, because fhc leaves them to it | 4 | 50 | 72 | 124 | 272 | 322 |
+| that `ghc -c` refuses by mistake, though `ghc --make` compiles them | 0 | 1 | 1 | 7 | 8 | 8 |
+| for which GHC itself writes other files each time, because a splice asks for the time or for random numbers | 0 | 3 | 3 | 7 | 8 | 8 |
+| compared with `ghc -c` | 8,246 | 20,769 | 35,734 | 54,886 | 80,301 | 88,415 |
+| both files the same, byte for byte | 8,246 | 20,769 | 35,734 | 54,886 | 80,299 | 88,413 |
+| of those, the interface also names files of fhc with code that a splice ran (see below) | 100 | 242 | 306 | 442 | 735 | 766 |
+| compared with `-O` or `-O2` | 774 | 855 | 957 | 1,134 | 1,394 | 1,396 |
+| of those both files the same | 774 | 855 | 957 | 1,134 | 1,394 | 1,396 |
+| source files written by `alex`, `happy`, `hsc2hs` and such programs, compared where times were taken | 39 | 160 | 250 | 810 | 811 | 811 |
+| of those the same as from the original programs | 39 | 160 | 250 | 810 | 811 | 811 |
+| the same but for numbers in names that nobody sees | 0 | 0 | 0 | 0 | 2 | 2 |
 | different | 0 | 0 | 0 | 0 | 0 | 0 |
 
 ### Times
 
-| 1,632 packages | fhc: half take less than | cabal: half take less than | fhc: 19 of 20 | cabal: 19 of 20 | fhc: all together | cabal: all together | times as fast, half of them more than |
+| 1,666 packages | fhc: half take less than | cabal: half take less than | fhc: 19 of 20 | cabal: 19 of 20 | fhc: all together | cabal: all together | times as fast, half of them more than |
 |---|---|---|---|---|---|---|---|
-| from nothing | 0.18 s | 9.1 s | 2.3 s | 33 s | 29 min | 390 min | 52 |
-| after a change in one module | 0.04 s | 2.1 s | 0.21 s | 5.4 s | 267 s | 69 min | 40 |
-| nothing to do | 0.01 s | 0.08 s | 0.01 s | 0.13 s | 9.9 s | 141 s | 15 |
+| from nothing | 0.18 s | 9.2 s | 2.3 s | 33 s | 30 min | 398 min | 52 |
+| after a change in one module | 0.04 s | 2.1 s | 0.21 s | 5.5 s | 272 s | 71 min | 39 |
+| nothing to do | 0.01 s | 0.08 s | 0.01 s | 0.13 s | 10.3 s | 145 s | 15 |
 
-![Build times of 1,632 packages: from nothing, half take cabal less than 9.1 s and fhc less than 0.18 s; after a change in one module, half take cabal less than 2.1 s and fhc less than 0.04 s.](popular.svg)
+![Build times of 1,666 packages: from nothing, half take cabal less than 9.2 s and fhc less than 0.18 s; after a change in one module, half take cabal less than 2.1 s and fhc less than 0.04 s.](popular.svg)
 
 The processor ran at 3.9 GHz or less for half of these packages and at 3.6 GHz or less for one in ten. A single build on a cool Mac gets up to 4.5 GHz. One package was measured on battery.
 
@@ -58,11 +62,11 @@ From nothing, by size:
 
 | Modules | Packages | fhc: half take less than | cabal: half take less than | times as fast: 9 of 10 more than | half more than | 1 of 10 more than |
 |---|---|---|---|---|---|---|
-| 1 | 106 | 0.07 s | 4.9 s | 37 | 66 | 89 |
-| 2 to 3 | 219 | 0.11 s | 7.1 s | 33 | 59 | 80 |
-| 4 to 10 | 425 | 0.15 s | 8.0 s | 23 | 52 | 77 |
-| 11 to 30 | 486 | 0.20 s | 10.1 s | 20 | 51 | 72 |
-| 31 to 100 | 281 | 0.32 s | 16.1 s | 20 | 47 | 73 |
+| 1 | 113 | 0.07 s | 4.9 s | 36 | 67 | 89 |
+| 2 to 3 | 220 | 0.11 s | 7.1 s | 29 | 58 | 80 |
+| 4 to 10 | 437 | 0.15 s | 8.1 s | 23 | 52 | 78 |
+| 11 to 30 | 495 | 0.20 s | 10.1 s | 20 | 51 | 72 |
+| 31 to 100 | 285 | 0.32 s | 16.1 s | 17 | 47 | 73 |
 | more than 100 | 99 | 0.90 s | 40 s | 10 | 44 | 71 |
 
 With `--semaphore`, GHC compiles the modules of a component side by side, too. From nothing, half of 87 packages then take cabal less than 12.5 s, instead of 13.6 s without it and 0.31 s with fhc.
@@ -122,23 +126,54 @@ With `--semaphore`, GHC compiles the modules of a component side by side, too. F
 | 49 | Agda-2.7.0.1 | 345 | 436 | 11.8 s | 251 s | 1.8 s | 7.5 s | 435 of 435 |
 | 50 | fast-logger-3.2.6 | 345 | 15 | 0.14 s | 8.8 s | 0.06 s | 2.3 s | 15 of 15 |
 
+### Modules that differ
+
+| Package | Module | Interface | Object file |
+|---|---|---|---|
+| large-records-0.4.3 | Test.Record.Sanity.QualifiedImports | same | numbers |
+| large-records-0.4.3 | Main | same | numbers |
+
 ### What nobody can build here
 
 | Reason | Packages | For example |
 |---|---|---|
-| its Haskell code doesn't compile | 94 | HXQ-0.20.1 |
-| the Haskell code of a package that it needs doesn't compile | 49 | BiobaseXNA-0.11.1.1 |
-| a C library is missing | 13 | CV-0.3.7 |
-| its C code doesn't compile on a Mac | 9 | Hipmunk-5.2.0.17 |
-| its `configure` step fails | 5 | beam-duckdb-0.3.2.0 |
-| a library for `pkg-config` is missing | 4 | gi-dbusmenugtk3-0.4.16 |
-| cabal refuses its description, which names a module twice | 2 | hat-2.9.4 |
-| a C header is missing | 1 | Raincat-1.2.3 |
-| a package that it needs can't be built here | 1 | bioinformatics-toolkit-0.10.0 |
-| a program is missing, such as `mysql_config` | 1 | cuda-0.11.0.1 |
+| its Haskell code doesn't compile | 540 | AERN-Real-0.9.8 |
+| the Haskell code of a package that it needs doesn't compile | 193 | ADPfusion-0.6.0.0 |
+| a C library is missing | 52 | BerkeleyDBXML-0.7.2 |
+| its C code doesn't compile on a Mac | 34 | Hipmunk-5.2.0.17 |
+| its `configure` step fails | 17 | Combinatorrent-0.2.2 |
+| a program is missing, such as `mysql_config` | 10 | accelerate-llvm-ptx-1.4.0.0 |
+| a library for `pkg-config` is missing | 9 | alsa-pcm-0.6.1.1 |
+| a C header is missing | 5 | gtk-traymanager-1.0.1 |
+| cabal refuses its description, which names a module twice | 5 | Rasenschach-0.1.3.2 |
+| no plan fits this Mac | 5 | gitlib-libgit2-3.1.2.1 |
+| a package that it needs can't be built here | 2 | bioinformatics-toolkit-0.10.0 |
+| error: Gpgme.hsc:10:5: warning: variable length array folded to constant array as an extension [-Wgnu-folding-constant] 10 \| hsc_integral_t (off_t); \| ^~~~~~~~~ | 2 | bindings-gpgme-0.1.8 |
+| 0x0005): symbol not found in flat namespace '_vlknzm3zi26zi4zmd3336b21_VulkanziCore11ziOriginallyzuBasedzuOnzuVKzuKHRzusubgroup_zdfxFromCStructPhysicalDeviceSub | 1 | keid-frp-banana-0.1.2.1 |
+| Error: .. | 1 | lambdabot-novelty-plugins-5.3.1.2 |
+| Error: [Cabal-7125] Failed to build HsHTSLib-1.9.2.2-inplace. Error: [Cabal-7125] Failed to build HsHTSLib-1.9.2.2. | 1 | HsHTSLib-1.9.2.2 |
+| Error: [Cabal-7125] Failed to build blucontrol-0.7.1.0 (which is required by test:test from blucontrol-0.7.1.0 and exe:blucontrol from blucontrol-0.7.1.0). | 1 | blucontrol-0.7.1.0 |
+| Error: [Cabal-7125] Failed to build fudgets-0.18.4 (which is required by exe:texteditor from fudgets-0.18.4, exe:fudgetclock from fudgets-0.18.4 and others). Co | 1 | fudgets-0.18.4 |
+| Error: [Cabal-7125] Failed to build vector-static-0.3.0. Error: [Cabal-7125] Failed to build vector-static-0.3.0. | 1 | vector-static-0.3.0 |
+| Error: [Cabal-7554] can't find source for StackTraceDebug in ., build/aarch64-osx/ghc-9.8.4/print-debugger-0.0/noopt/build/autogen, build/aarch64-osx/ghc-9.8. E | 1 | print-debugger-0.0 |
+| Error: [Cabal-7620] The program 'c2hs' version >=0.15 is required but it could not be found. Error: [Cabal-7125] Failed to build gntls-0.3.1-a79ea25a. Error: [C | 1 | network-protocol-xmpp-0.5.2 |
+| Error: [Cabal-7620] The program 'c2hs' version >=0.15 is required but it could not be found. Error: [Cabal-7125] Failed to build gnutls-0.3.1-inplace. Error: [C | 1 | gnutls-0.3.1 |
+| Error: [Cabal-7620] The program 'c2hs' version >=0.15 is required but it could not be found. Error: [Cabal-7125] Failed to build hsshellscript-3.6.4-inplace. Er | 1 | hsshellscript-3.6.4 |
+| Error: setup: can't find source for Language/CoCoSpec/AbsCoCoSpec in src, build/aarch64-osx/ghc-9.8.4/ogma-language-cocospec-1.0.6/noopt/build/autogen, build/aa | 1 | ogma-language-cocospec-1.0.6 |
+| In file included from cbits/Cbc.cpp:1:0: error: In file included from cbits/coin/CbcModel.hpp:14:0: error: In file included from cbits/coin/CoinWarmStartBasis.h | 1 | limp-cbc-0.3.2.3 |
+| aeson-gadt-th-0.2.5.4/README.lhs:1:1: error: `unlit' failed in phase `Literate pre-processor'. (Exit code: 1) \| 1 \| aeson-gadt-th \| ^ Error: [Cabal-7125] Failed | 1 | aeson-gadt-th-0.2.5.4 |
+| c2hs: .. not found in: .. . .local/state/cabal/store/ghc-9.8.4-inplace/c2hs-0.28.8-2b7 | 1 | chiphunk-0.1.0.3 |
 | cabal can't unpack it | 1 | hackport-0.9.1.0 |
+| checking for llvm-config... configure: line 2371: error:: command not found no configure: line 2388: --cppflags: command not found configure: line 2389: --inclu | 1 | llvm-0.5.0.1 |
+| error: Undefined symbols for architecture arm64: .., referenced from: _main in Types_hsc_make.o .., referenced from: _main in Typ | 1 | zoovisitor-0.2.7.0 |
+| error: unknown argument: '--cpp' `cc' failed in phase `C Compiler'. (Exit code: 1) /nix/store/149bdvyldc5jg3wb1d6klmljn9wwab4i-ghc-9.8.4/bin/ghc returned ExitFa | 1 | layers-game-0.8.0 |
+| error: unknown argument: '--cpp' `cc' failed in phase `C Compiler'. (Exit code: 1) Error: [Cabal-7125] Failed to build Gamgine-0.7.0. error: unknown argument: ' | 1 | Gamgine-0.7.0 |
 | it refuses this GHC with `#error` | 1 | vacuum-2.2.0.0 |
-| no plan fits this Mac | 1 | hlibgit2-0.18.0.16 |
+| its C libraries want another version of each other | 1 | gi-gsk-4.0.9 |
+| its description doesn't name a program that it runs, such as `hspec-discover` | 1 | hecc-0.4.1.1 |
+| libtorch not found in local cache, installing to .cache/libtorch/2.5.0/macos-arm64/cpu Downloading libtorch from: .. | 1 | libtorch-ffi-2.0.1.8 |
+| libtorch not found in local cache, installing to .cache/libtorch/2.9.1/macos-arm64/cpu Downloading libtorch from: .. | 1 | dataframe-hasktorch-0.4.0.4 |
+| reflex-process-0.3.3.2/README.lhs:1:1: error: `unlit' failed in phase `Literate pre-processor'. (Exit code: 1) \| 1 \| reflex-process \| ^ Error: [Cabal-7125] Fail | 1 | reflex-process-0.3.3.2 |
 <!-- end -->
 
 ## How the packages are chosen
